@@ -104,7 +104,7 @@ extendedKeyUsage=codeSigning
             helper = support / 'native/KiteKeychainHelper-v1'
             helper_hash = hashlib.sha256(helper.read_bytes()).hexdigest()
             helper_inode = helper.stat().st_ino
-            requirement = 'certificate leaf = H"' + fingerprint + '"'
+            requirement = '=certificate leaf = H"' + fingerprint + '"'
             call('codesign', '--verify', '--deep', '--strict', '-R', requirement, str(destination))
             call(str(package / 'Install Kite.command'), env=environment)
             call('codesign', '--verify', '--deep', '--strict', '-R', requirement, str(destination))
@@ -119,8 +119,9 @@ extendedKeyUsage=codeSigning
         finally:
             cleanup('security', 'default-keychain', '-d', 'user', '-s', original_default)
             cleanup('security', 'list-keychains', '-d', 'user', '-s', *original_keychains)
-            cleanup('sudo', 'security', 'remove-trusted-cert', '-d', str(certificate))
             if fingerprint:
+                # Delete only the owned public certificate. This hosted VM is
+                # disposable; interactive trust-settings removal can prompt.
                 cleanup('sudo', 'security', 'delete-certificate', '-Z', fingerprint, '/Library/Keychains/System.keychain')
             cleanup('security', 'delete-keychain', str(keychain))
             if destination.exists():
