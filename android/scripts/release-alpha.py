@@ -143,9 +143,24 @@ def verify_build_run(repo, run_id, tag, head):
     completed = {job["name"]: job["conclusion"] for job in jobs}
     required = ("Build Release APK", "Build and verify Windows client / cross-build",
                 "Build and verify Windows client / windows-runtime")
+    if (ROOT / "macos/scripts/package-release.py").is_file():
+        required += ("Build and verify Mac client / build",)
     require(all(completed.get(name) == "success" for name in required),
-            "Android/Linux builds and Windows runtime validation must pass before recovery.")
+            "Required platform builds and Windows runtime validation must pass before recovery.")
     return metadata
+
+
+def include_macos(artifact_dir, output, version, head, code):
+    candidates = list(artifact_dir.rglob(f"kite-{version}-macos-arm64.zip"))
+    require(len(candidates) == 1, "Expected exactly one Mac client ZIP")
+    archive = candidates[0]
+    checksum = archive.with_suffix(".zip.sha256")
+    require(checksum.is_file() and checksum.read_text().strip() == f"{digest(archive)}  {archive.name}", "Mac ZIP checksum mismatch")
+    metadata = json.loads(run(sys.executable, str(ROOT / "macos/scripts/package-release.py"),
+                              "--verify", str(archive), "--version", version, "--commit", head, "--version-code", str(code)))
+    destination = output / archive.name
+    shutil.copyfile(archive, destination)
+    return destination, metadata
 
 
 def inspect_apk(apk, tools, version, code, *, v3=True):
@@ -217,6 +232,7 @@ def main():
     parser.add_argument("--notes-file", type=Path)
     parser.add_argument("--windows-artifact-dir", type=Path,
                         help="include the Windows package after its CI runtime checks pass")
+    parser.add_argument("--macos-artifact-dir", type=Path, help="include the tagged Mac client package")
     parser.add_argument("--windows", action="store_true", help="publish the Windows-only client from main")
     parser.add_argument("--source-dir", type=Path, help="immutable source checkout for publication recovery")
     parser.add_argument("--verified-run-id", help="completed tagged build whose verified artifacts are being recovered")
@@ -263,7 +279,8 @@ def main():
         require(not args.build_only, "Use windows/scripts/build-linux.sh for local Windows builds")
         require(notes.is_file(), "Provide Windows release notes with --notes-file")
         targets = runpy.run_path(str(ROOT / "scripts/release-targets.py"))
-        require(targets["select_targets"]("tag", notes.read_text()) == {"android": False, "windows": True},
+        selected = targets["select_targets"]("tag", notes.read_text())
+        require(selected.get("android") is False and selected.get("windows") is True and not selected.get("macos"),
                 "Windows releases require the Windows-only release-target marker")
         if args.publish_only:
             publisher = runpy.run_path(str(ROOT / "windows/scripts/release.py"))
@@ -368,10 +385,19 @@ def main():
         assets.append(windows)
         checksummed.append(windows)
         manifest["windowsClient"] = windows_manifest
+    if (ROOT / "macos/scripts/package-release.py").is_file():
+        import runpy
+        release_targets = runpy.run_path(str(ROOT / "scripts/release-targets.py"))["select_targets"]("tag", notes.read_text())
+        require(not release_targets.get("macos") or args.macos_artifact_dir, "The release requires its verified Mac package")
+    if args.macos_artifact_dir:
+        macos, macos_manifest = include_macos(args.macos_artifact_dir, output, version, head, code)
+        assets.append(macos)
+        checksummed.append(macos)
+        manifest["macosClient"] = macos_manifest
     if args.verified_run_id:
         manifest["publicationRecovery"] = {"buildRun": int(args.verified_run_id),
                                            "toolsCommit": os.environ.get("GITHUB_SHA", "")}
-    if args.windows_artifact_dir or args.verified_run_id:
+    if args.windows_artifact_dir or args.macos_artifact_dir or args.verified_run_id:
         manifest_file.write_text(json.dumps(manifest, indent=2) + "\n")
         sums.write_text("".join(f"{digest(p)}  {p.name}\n" for p in checksummed))
     release = release_info(repo, tag)

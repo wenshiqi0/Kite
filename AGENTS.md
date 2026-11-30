@@ -8,6 +8,6 @@
 - 正式版使用 `X.Y.Z` / `vX.Y.Z`，发布为非 prerelease 并标为 latest；Alpha 使用 `X.Y.Z-alpha.N` / `vX.Y.Z-alpha.N`，必须标记为 prerelease，不能标为 latest。每次新发布递增版本号和 Android versionCode。
 - GitHub 的 `Publish Release` 工作流是正式发版入口：从 `main` 输入新版本和发布说明，自动更新 `android/version.properties`、提交版本、创建注释标签并启动同标签构建。`android/scripts/release-alpha.py` 保留既有 CLI 和构建/发布校验。源码必须已提交；标签和附件不可覆盖，重复执行只能恢复同一提交、同一内容的发布。
 - 发布签名密钥必须稳定并留在仓库外；CI 签名材料只能配置到 GitHub Actions encrypted secrets，不得提交到源码、附件或日志。设备私钥与本机测试授权不上传。发布前后保留其他工作区的未提交修改。
-- Android CI 在 main / PR 构建 Release 变体；PR 只生成未签名校验包，不获得签名密钥。标签 CI 同时验证 Android/Linux 包和 Windows 客户端，通过后将全部产物发布到同一 GitHub Release；对用户交付包以该 Release 附件为准。
+- Android CI 在 main / PR 构建 Release 变体；PR 只生成未签名校验包，不获得签名密钥。标签 CI 同时验证 Android/Linux、Windows 和 Mac 客户端及安装包，通过后将全部产物发布到同一 GitHub Release；对用户交付包以该 Release 附件为准。Mac 采用预构建应用加本机固定证书安装入口时，必须明确本机签名与未公证的边界，不得把 ad hoc 应用直接描述为可运行的正式安装版。
 
 工程架构遵循 [SPEC.md](SPEC.md)（分模块规范见 `docs/spec/`，独立设计提案见 [rfcs/](rfcs/README.md)），发布方法见 [docs/releases.md](docs/releases.md)。

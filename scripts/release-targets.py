@@ -11,15 +11,15 @@ ALL_MARKER = "<!-- Kite-Release-Targets: all -->"
 
 def select_targets(ref_type, notes=""):
     if ref_type != "tag":
-        return {"android": True, "windows": True}
+        return {"android": True, "windows": True, "macos": True}
     markers = [line.strip() for line in notes.splitlines() if "Kite-Release-Targets:" in line]
     if not markers:
-        return {"android": True, "windows": False}
+        return {"android": True, "windows": False, "macos": False}
     if markers == [ALL_MARKER]:
-        return {"android": True, "windows": True}
+        return {"android": True, "windows": True, "macos": True}
     if markers != [WINDOWS_MARKER]:
         raise ValueError("Unknown or duplicate release-target marker")
-    return {"android": False, "windows": True}
+    return {"android": False, "windows": True, "macos": False}
 
 
 def main():

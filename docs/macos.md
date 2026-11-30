@@ -4,6 +4,10 @@ Kite's Mac app uses SwiftUI/AppKit and the same Rust Core as Android. Its client
 
 ## Build and run
 
+GitHub Releases include an Apple Silicon Mac ZIP built from the same immutable tag as the other platforms. Extract it, quit Kite, then open **Install Kite.command**. The installer signs the prebuilt application with this Mac's pinned certificate, verifies the existing Keychain helper and installs into `~/Applications/Kite.app`. Updates reuse the helper without replacing it; neither SSH keys nor signing private keys are uploaded.
+
+The ZIP is not Developer ID signed or notarized. It is an installation kit using the existing local certificate model; opening the archive's ad hoc signed `Kite.app` directly cannot access the identity store. First setup requires a persistent Code Signing certificate, `scripts/configure-signing.sh <certificate-SHA-1>` and Apple's Command Line Tools for the one-time helper compilation. Existing configured Macs can install updates without rebuilding the client or helper. Follow macOS Privacy & Security authorization for the downloaded installer when requested.
+
 Requires macOS 14+, Xcode 16+, Rust stable, Bun and XcodeGen. Initialize the native submodules and workspace dependencies first:
 
 ```sh

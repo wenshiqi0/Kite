@@ -153,7 +153,7 @@ class PublicationTests(unittest.TestCase):
                     "event": "push", "status": "completed"}
         jobs = {"jobs": [{"name": name, "conclusion": "success"} for name in (
             "Build Release APK", "Build and verify Windows client / cross-build",
-            "Build and verify Windows client / windows-runtime")]}
+            "Build and verify Windows client / windows-runtime", "Build and verify Mac client / build")]}
         with patch.object(publisher, "run", side_effect=[json.dumps(metadata), json.dumps(jobs)]):
             self.assertEqual(publisher.verify_build_run("fixture/kite", "17", tag, head), metadata)
         for wrong in ({"head_sha": "b" * 40}, {"head_branch": "v0.2.2"}, {"status": "in_progress"},
