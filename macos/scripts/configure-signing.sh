@@ -15,6 +15,8 @@ mkdir -p "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR"
 umask 077
 printf '%s\n' "$IDENTITY" > "$CONFIG_DIR/signing-identity"
-mkdir -p "$MAC_DIR/build"
-printf 'KITE_MAC_SIGNING_IDENTITY = %s\n' "$IDENTITY" > "$MAC_DIR/build/local-signing.xcconfig"
+if [ -f "$MAC_DIR/project.yml" ]; then
+    mkdir -p "$MAC_DIR/build"
+    printf 'KITE_MAC_SIGNING_IDENTITY = %s\n' "$IDENTITY" > "$MAC_DIR/build/local-signing.xcconfig"
+fi
 echo 'Pinned the local Kite signing identity.'

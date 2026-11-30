@@ -151,11 +151,14 @@ def verify_build_run(repo, run_id, tag, head):
 
 
 def include_macos(artifact_dir, output, version, head, code):
-    candidates = list(artifact_dir.rglob(f"kite-{version}-macos-arm64.zip"))
-    require(len(candidates) == 1, "Expected exactly one Mac client ZIP")
+    # Recovery follows the immutable tag's format, including published ZIP tags.
+    import runpy
+    extension = runpy.run_path(str(ROOT / "macos/scripts/package-release.py")).get("DISTRIBUTION_EXTENSION", ".zip")
+    candidates = list(artifact_dir.rglob(f"kite-{version}-macos-arm64{extension}"))
+    require(len(candidates) == 1, "Expected exactly one Mac client package")
     archive = candidates[0]
-    checksum = archive.with_suffix(".zip.sha256")
-    require(checksum.is_file() and checksum.read_text().strip() == f"{digest(archive)}  {archive.name}", "Mac ZIP checksum mismatch")
+    checksum = archive.with_name(archive.name + ".sha256")
+    require(checksum.is_file() and checksum.read_text().strip() == f"{digest(archive)}  {archive.name}", "Mac package checksum mismatch")
     metadata = json.loads(run(sys.executable, str(ROOT / "macos/scripts/package-release.py"),
                               "--verify", str(archive), "--version", version, "--commit", head, "--version-code", str(code)))
     destination = output / archive.name

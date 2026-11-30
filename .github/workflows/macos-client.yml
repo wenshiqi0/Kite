@@ -77,7 +77,7 @@ jobs:
           python3 macos/scripts/package-release.py --app macos/build/DerivedData/Build/Products/Release/Kite.app \
             --output macos/build/release --version "$KITE_MAC_VERSION" --version-code "$KITE_MAC_CODE" --commit "$GITHUB_SHA"
       - name: Check installation with an isolated signing identity
-        run: python3 macos/scripts/test-install-release.py macos/build/release/*.zip
+        run: python3 macos/scripts/test-install-release.py macos/build/release/*.dmg
       - name: Upload verified Mac package
         if: inputs.bundled_release == true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
