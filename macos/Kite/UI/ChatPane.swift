@@ -52,7 +52,7 @@ struct ChatPane: View {
                             }
                             Color.clear.frame(height: 28).id("tail")
                                 .background(GeometryReader { g in Color.clear.preference(key: TailPosition.self, value: g.frame(in: .named("conversation")).maxY) })
-                        }.padding(22)
+                        }.padding(16)
                     }
                     .coordinateSpace(name: "conversation")
                     .onPreferenceChange(TailPosition.self) { y in following = y < geometry.size.height + 70 }
@@ -75,69 +75,73 @@ struct ChatPane: View {
             if let state = model.snapshot, let agent = state.selectedAgent {
                 let settings = state.composer.settings.filter { $0.id != "service_tier" }
                 if !settings.isEmpty {
-                    HStack {
-                        ForEach(settings, id: \.id) { setting in
+                    ScrollView(.horizontal) {
+                        HStack {
+                            ForEach(settings, id: \.id) { setting in
+                                Menu {
+                                    ForEach(setting.options, id: \.value) { choice in
+                                        Button(choice.name) { model.command { try await $0.setChatSetting(hostId: state.selectedHost ?? "", agentId: agent, setting: setting.id, value: choice.value) } }
+                                    }
+                                } label: {
+                                    Label(setting.options.first(where: { $0.value == setting.currentValue })?.name ?? setting.name, systemImage: "lock.shield")
+                                }.menuStyle(.borderlessButton).fixedSize().disabled(!state.composer.ready || state.composer.loading)
+                            }
+                            Spacer()
+                        }.font(.caption)
+                    }.scrollIndicators(.hidden).frame(height: 24)
+                }
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        Menu {
+                            ForEach(state.composer.models, id: \.model) { choice in
+                                Button(choice.name) { model.command { try await $0.setChatModel(hostId: state.selectedHost ?? "", agentId: agent, model: choice.model, effort: choice.defaultEffort) } }
+                            }
+                            Divider()
+                            Button(tr("refresh")) { model.command { try await $0.reloadComposer() } }
+                        } label: { Label(state.composer.model.isEmpty ? tr("model") : state.composer.model, systemImage: "cpu") }
+                            .menuStyle(.borderlessButton).fixedSize().disabled(state.composer.loading)
+                        if let selected = state.composer.models.first(where: { $0.model == state.composer.model }), !selected.efforts.isEmpty {
+                            Menu(state.composer.effort) {
+                                ForEach(selected.efforts, id: \.self) { effort in
+                                    Button(effort) { model.command { try await $0.setChatModel(hostId: state.selectedHost ?? "", agentId: agent, model: state.composer.model, effort: effort) } }
+                                }
+                            }.menuStyle(.borderlessButton).fixedSize()
+                        }
+                        if let speed = state.composer.settings.first(where: { $0.id == "service_tier" }) {
                             Menu {
-                                ForEach(setting.options, id: \.value) { choice in
-                                    Button(choice.name) { model.command { try await $0.setChatSetting(hostId: state.selectedHost ?? "", agentId: agent, setting: setting.id, value: choice.value) } }
+                                ForEach(speed.options, id: \.value) { choice in
+                                    Button {
+                                        model.command { try await $0.setChatSetting(hostId: state.selectedHost ?? "", agentId: agent, setting: speed.id, value: choice.value) }
+                                    } label: {
+                                        if choice.value == speed.currentValue { Label(tr(choice.name), systemImage: "checkmark") }
+                                        else { Text(tr(choice.name)) }
+                                    }
                                 }
                             } label: {
-                                Label(setting.options.first(where: { $0.value == setting.currentValue })?.name ?? setting.name, systemImage: "lock.shield")
-                            }.menuStyle(.borderlessButton).fixedSize().disabled(!state.composer.ready || state.composer.loading)
+                                Label(tr(speed.options.first(where: { $0.value == speed.currentValue })?.name ?? speed.name), systemImage: "bolt")
+                            }.menuStyle(.borderlessButton).fixedSize()
+                                .help(tr("Speed"))
+                                .disabled(!state.composer.ready || state.composer.loading)
                         }
                         Spacer()
-                    }.font(.caption)
-                }
-                HStack(spacing: 8) {
-                    Menu {
-                        ForEach(state.composer.models, id: \.model) { choice in
-                            Button(choice.name) { model.command { try await $0.setChatModel(hostId: state.selectedHost ?? "", agentId: agent, model: choice.model, effort: choice.defaultEffort) } }
-                        }
-                        Divider()
-                        Button(tr("refresh")) { model.command { try await $0.reloadComposer() } }
-                    } label: { Label(state.composer.model.isEmpty ? tr("model") : state.composer.model, systemImage: "cpu") }
-                        .menuStyle(.borderlessButton).fixedSize().disabled(state.composer.loading)
-                    if let selected = state.composer.models.first(where: { $0.model == state.composer.model }), !selected.efforts.isEmpty {
-                        Menu(state.composer.effort) {
-                            ForEach(selected.efforts, id: \.self) { effort in
-                                Button(effort) { model.command { try await $0.setChatModel(hostId: state.selectedHost ?? "", agentId: agent, model: state.composer.model, effort: effort) } }
-                            }
-                        }.menuStyle(.borderlessButton).fixedSize()
-                    }
-                    if let speed = state.composer.settings.first(where: { $0.id == "service_tier" }) {
-                        Menu {
-                            ForEach(speed.options, id: \.value) { choice in
-                                Button {
-                                    model.command { try await $0.setChatSetting(hostId: state.selectedHost ?? "", agentId: agent, setting: speed.id, value: choice.value) }
-                                } label: {
-                                    if choice.value == speed.currentValue { Label(tr(choice.name), systemImage: "checkmark") }
-                                    else { Text(tr(choice.name)) }
+                        let providerId = model.selectedSession?.provider ?? state.agents.first(where: { $0.id == agent })?.agent
+                        let usageSupported = state.providers.first(where: { $0.id == providerId })?.usage == true
+                        if usageSupported {
+                            Button {
+                                showUsage = true
+                                model.command { try await $0.refreshAccountUsage() }
+                            } label: {
+                                Label(usageSummary(state.composer.usage, model: state.composer.model), systemImage: "gauge.with.dots.needle.67percent")
+                                    .font(.caption)
+                                    .foregroundStyle(state.composer.usage.stale || state.composer.usage.status == .failed ? .orange : .secondary)
+                            }.buttonStyle(.borderless)
+                                .popover(isPresented: $showUsage) {
+                                    AccountUsagePopover(model: model, usage: state.composer.usage, provider: providerId, connected: state.connection == .connected && state.composer.ready)
+                                        .frame(width: 340)
                                 }
-                            }
-                        } label: {
-                            Label(tr(speed.options.first(where: { $0.value == speed.currentValue })?.name ?? speed.name), systemImage: "bolt")
-                        }.menuStyle(.borderlessButton).fixedSize()
-                            .help(tr("Speed"))
-                            .disabled(!state.composer.ready || state.composer.loading)
-                    }
-                    Spacer()
-                    let providerId = model.selectedSession?.provider ?? state.agents.first(where: { $0.id == agent })?.agent
-                    let usageSupported = state.providers.first(where: { $0.id == providerId })?.usage == true
-                    if usageSupported {
-                        Button {
-                            showUsage = true
-                            model.command { try await $0.refreshAccountUsage() }
-                        } label: {
-                            Label(usageSummary(state.composer.usage, model: state.composer.model), systemImage: "gauge.with.dots.needle.67percent")
-                                .font(.caption)
-                                .foregroundStyle(state.composer.usage.stale || state.composer.usage.status == .failed ? .orange : .secondary)
-                        }.buttonStyle(.borderless)
-                            .popover(isPresented: $showUsage) {
-                                AccountUsagePopover(model: model, usage: state.composer.usage, provider: providerId, connected: state.connection == .connected && state.composer.ready)
-                                    .frame(width: 340)
-                            }
-                    }
-                }.font(.caption)
+                        }
+                    }.font(.caption)
+                }.scrollIndicators(.hidden).frame(height: 24)
                 if !state.composer.skills.selected.isEmpty {
                     ScrollView(.horizontal) {
                         HStack {
@@ -147,7 +151,7 @@ struct ChatPane: View {
                                 }.buttonStyle(.bordered).font(.caption)
                             }
                         }
-                    }
+                    }.frame(height: 28)
                 }
                 if !state.composer.uploads.isEmpty {
                     ForEach(state.composer.uploads, id: \.file.id) { upload in

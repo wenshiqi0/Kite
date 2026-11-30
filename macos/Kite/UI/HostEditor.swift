@@ -86,6 +86,7 @@ func providerLabel(_ id: String) -> String {
 
 struct SessionEditor: View {
     let model: ClientModel
+    let onCreated: () -> Void
     @State private var provider = ""
     @State private var machine = ""
     @State private var loadedHostRecommendation = false
@@ -93,6 +94,8 @@ struct SessionEditor: View {
     private func selectProvider() { if !available.contains(where: { $0.id == provider }) { provider = available.first(where: { $0.id == "codex" })?.id ?? available.first?.id ?? "" } }
     @State private var title = ""
     @State private var cwd = ""
+    @State private var saving = false
+    @State private var failed = false
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -107,19 +110,28 @@ struct SessionEditor: View {
                 }
                 TextField(tr("session_title"), text: $title)
                 TextField(tr("working_directory"), text: $cwd)
-            }.textFieldStyle(.roundedBorder)
+            }.textFieldStyle(.roundedBorder).disabled(saving)
+            if failed {
+                Text(model.nativeError ?? tr("action_failed")).font(.caption).foregroundStyle(.orange).lineLimit(3)
+            }
             HStack {
-                Spacer(); Button(tr("cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+                if saving { ProgressView().controlSize(.small) }
+                Spacer(); Button(tr("cancel")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
                 Button(tr("create")) {
-                    let provider = provider, title = title, cwd = cwd
-                    if !machine.isEmpty {
-                        let host = machine
-                        model.command(scoped: false) { try await $0.createSession(hostId: host, provider: provider, cwd: cwd, title: title) }
+                    let host = machine, provider = provider, title = title, cwd = cwd
+                    saving = true
+                    failed = false
+                    Task {
+                        if await model.createSession(hostId: host, provider: provider, cwd: cwd, title: title) {
+                            onCreated()
+                            dismiss()
+                        } else { failed = true }
+                        saving = false
                     }
-                    dismiss()
-                }.buttonStyle(.borderedProminent).disabled(provider.isEmpty || available.isEmpty)
+                }.buttonStyle(.borderedProminent).disabled(saving || model.busy || machine.isEmpty || provider.isEmpty || available.isEmpty)
             }
         }.padding(28).frame(width: 460)
+            .interactiveDismissDisabled(saving)
             .onAppear {
                 guard !loadedHostRecommendation else { return }
                 loadedHostRecommendation = true

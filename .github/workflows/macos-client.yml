@@ -40,6 +40,13 @@ jobs:
         run: cargo test -p kite-ffi -p kite-app -p kite-stream -p kite-ssh -p kite-herdr -p kite-store -p kite-agent
       - name: Check native decoders and viewport
         run: macos/scripts/test.sh
+      - name: Upload native presentation fixtures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-presentation
+          path: macos/build/presentation/*.png
+          if-no-files-found: ignore
       - name: Build locally signed client
         env:
           KITE_MAC_ADHOC: '1'
