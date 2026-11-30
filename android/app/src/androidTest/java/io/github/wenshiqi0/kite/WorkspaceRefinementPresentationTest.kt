@@ -1010,6 +1010,49 @@ class WorkspaceRefinementPresentationTest {
         }
     }
 
+    @Test fun workspaceUsageCombinesEqualReadoutsAcrossHostsAndRetainsThemOnRefreshFailure() {
+        val reading = usage()
+        val hosts = listOf(
+            HostAccountUsageInfo("owned-mac", "QA-Mac", HostAccountUsageStatus.READY,
+                listOf(ProviderAccountUsageInfo("codex", reading))),
+            HostAccountUsageInfo("owned-linux", "QA-Linux", HostAccountUsageStatus.READY,
+                listOf(ProviderAccountUsageInfo("codex", reading.copy(updatedMs = reading.updatedMs!! + 1000)))),
+        )
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        overlay({ WorkspaceUsageDialog(load = {
+            if (requests.getAndIncrement() > 0) error("Owned refresh failure")
+            hosts
+        }, close = {}) }) {
+            waitFor("One combined source row") { find(text = "来源：QA-Mac、QA-Linux（读数一致）") != null }
+            assertNotNull(find(text = "5小时 · 剩余 73% · 已用 27%"))
+            assertNotNull(find(text = "7天 · 剩余 52% · 已用 48%"))
+            screenshot("quota-unified-sources.png")
+            val refresh = test.targetContext.getString(R.string.usage_refresh)
+            assertTrue(actionNode(requireNotNull(find(text = refresh)), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Refresh error keeps the previous observation") {
+                find(text = test.targetContext.getString(R.string.usage_failed)) != null &&
+                    find(text = "5小时 · 剩余 73% · 已用 27%") != null
+            }
+            assertNotNull(find(text = "来源：QA-Mac、QA-Linux（读数一致）"))
+            screenshot("quota-refresh-retains-readout.png")
+        }
+    }
+
+    @Test fun antigravitySharedPoolKeepsItsServiceScopeVisible() {
+        val pool = UsageBucketInfo("3p", "Claude and GPT models", UsageWindowInfo(88u, 300uL, null),
+            UsageWindowInfo(64u, 10080uL, null), null, false, false)
+        val reading = usage().copy(plan = null, buckets = listOf(pool), ordinaryUsageAllowed = null)
+        val hosts = listOf(HostAccountUsageInfo("owned-source", "QA-Source", HostAccountUsageStatus.READY,
+            listOf(ProviderAccountUsageInfo("antigravity", reading))))
+        overlay({ WorkspaceUsageDialog(load = { hosts }, close = {}) }) {
+            waitFor("A shared pool clearly belongs to Antigravity") { find(text = "Antigravity · Claude / GPT 共享池") != null }
+            assertNotNull(find(text = "Antigravity 内的 Claude / GPT 模型共用此额度"))
+            assertNotNull(find(text = "5小时 · 剩余 88% · 已用 12%"))
+            assertNull(find(text = "Claude and GPT models"))
+            screenshot("quota-antigravity-shared-pool.png")
+        }
+    }
+
     @Test fun resetCardCountAndCountdownRemainSeparateFromMissingExpiry() {
         val at=System.currentTimeMillis()/1000+2*86400+3*3600+300
         overlay({AccountUsageDialog(usage().copy(resetCredits=UsageResetCreditsInfo(2uL,at,true)),"codex",true,{},{})}) {
