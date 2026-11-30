@@ -30,18 +30,15 @@ def call(*args, env=None):
 
 
 def main():
-    if os.environ.get("GITHUB_ACTIONS") != "true":
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise RuntimeError("The signing/install fixture runs only on the disposable GitHub Mac")
     archive = Path(sys.argv[1]).resolve()
     support = Path.home() / 'Library/Application Support/io.github.wenshiqi0.kite.mac'
     destination = Path.home() / 'Applications/Kite.app'
     if support.exists() or destination.exists():
         raise RuntimeError("Refuse to touch existing Kite app or application-support data")
-    for account in ['ssh-ed25519', 'sunshine-identity']:
-        query = subprocess.run(['security', 'find-generic-password', '-s', 'io.github.wenshiqi0.kite.mac', '-a', account], capture_output=True)
-        if query.returncode != 44:
-            raise RuntimeError("Refuse to access an existing or unavailable Kite Keychain item")
     original_keychains = shlex.split(call('security', 'list-keychains', '-d', 'user'))
+    original_default = shlex.split(call('security', 'default-keychain', '-d', 'user'))[0]
     original_backups = set(destination.parent.glob('.Kite-previous-*'))
     with tempfile.TemporaryDirectory(prefix='kite-install-qa-') as temporary:
         root = Path(temporary)
@@ -77,7 +74,10 @@ extendedKeyUsage=codeSigning
             call('security', 'unlock-keychain', '-p', password, str(keychain))
             call('security', 'import', str(root / 'identity.p12'), '-k', str(keychain), '-P', password, '-T', '/usr/bin/codesign')
             call('security', 'set-key-partition-list', '-S', 'apple-tool:,apple:,codesign:', '-s', '-k', password, str(keychain))
-            call('security', 'list-keychains', '-d', 'user', '-s', *original_keychains, str(keychain))
+            # Native helper queries are confined to the owned unlocked fixture,
+            # including --authorize. Never search or unlock the CI login keychain.
+            call('security', 'default-keychain', '-d', 'user', '-s', str(keychain))
+            call('security', 'list-keychains', '-d', 'user', '-s', str(keychain))
             call('sudo', 'security', 'add-trusted-cert', '-d', '-r', 'trustRoot', '-p', 'codeSign', '-k', '/Library/Keychains/System.keychain', str(certificate))
             call('ditto', '-x', '-k', str(archive), str(root / 'package'))
             package = root / 'package/Kite-macos-arm64'
@@ -104,6 +104,7 @@ extendedKeyUsage=codeSigning
             call('codesign', '--verify', '--deep', '--strict', '-R', requirement, str(destination))
             print('Real certificate signing, install/update, immutable helper, data retention and unavailable-identity rejection passed.')
         finally:
+            subprocess.run(['security', 'default-keychain', '-d', 'user', '-s', original_default], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
             subprocess.run(['security', 'list-keychains', '-d', 'user', '-s', *original_keychains], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(['sudo', 'security', 'remove-trusted-cert', '-d', str(certificate)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if fingerprint:
