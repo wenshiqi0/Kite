@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise a real certificate-signed install/update only on an owned CI Mac."""
 import hashlib
+from contextlib import ExitStack
+import importlib.util
 import os
 from pathlib import Path
 import shlex
@@ -53,7 +55,7 @@ def main():
     original_keychains = shlex.split(call('security', 'list-keychains', '-d', 'user'))
     original_default = shlex.split(call('security', 'default-keychain', '-d', 'user'))[0]
     original_backups = set(destination.parent.glob('.Kite-previous-*'))
-    with tempfile.TemporaryDirectory(prefix='kite-install-qa-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='kite-install-qa-') as temporary, ExitStack() as images:
         root = Path(temporary)
         root.chmod(0o700)
         keychain = root / 'fixture.keychain-db'
@@ -92,9 +94,15 @@ extendedKeyUsage=codeSigning
             call('security', 'default-keychain', '-d', 'user', '-s', str(keychain))
             call('security', 'list-keychains', '-d', 'user', '-s', str(keychain))
             call('sudo', 'security', 'add-trusted-cert', '-d', '-r', 'trustRoot', '-p', 'codeSign', '-k', '/Library/Keychains/System.keychain', str(certificate))
-            call('ditto', '-x', '-k', str(archive), str(root / 'package'))
-            package = root / 'package/Kite-macos-arm64'
+            if archive.suffix != '.dmg':
+                raise RuntimeError('Installation validation requires the published DMG format')
+            spec = importlib.util.spec_from_file_location('macos_dmg_install', Path(__file__).with_name('package-release.py'))
+            packager = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(packager)
+            package = images.enter_context(packager.mounted_disk_image(archive))
+            assert os.statvfs(package).f_flag & os.ST_RDONLY
             call(str(package / 'scripts/configure-signing.sh'), fingerprint)
+            assert not (package / 'build').exists(), 'Configuration must not write into the read-only image'
             sentinel = support / 'core/install-fixture.json'
             sentinel.parent.mkdir(parents=True)
             sentinel.write_text('{"fixture":"preserve-hosts-trust-and-identity-data"}\n')
@@ -115,7 +123,7 @@ extendedKeyUsage=codeSigning
             rejected = subprocess.run([str(package / 'Install Kite.command')], env=wrong, capture_output=True, timeout=30)
             assert rejected.returncode != 0 and sentinel.read_bytes() == before
             call('codesign', '--verify', '--deep', '--strict', '-R', requirement, str(destination))
-            print('Real certificate signing, install/update, immutable helper, data retention and unavailable-identity rejection passed.')
+            print('Read-only DMG installation, real certificate signing, install/update, immutable helper, data retention and unavailable-identity rejection passed.')
         finally:
             cleanup('security', 'default-keychain', '-d', 'user', '-s', original_default)
             cleanup('security', 'list-keychains', '-d', 'user', '-s', *original_keychains)

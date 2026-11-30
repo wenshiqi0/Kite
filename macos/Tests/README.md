@@ -1,5 +1,7 @@
 # Mac client checks
 
+The native installation fixture creates a UDZO DMG, verifies it with `hdiutil`, mounts it read-only and installs directly from the mounted volume. It also checks first-time certificate configuration writes outside the image. The independent probe runs on an Intel Mac with a cross-compiled arm64 payload and never launches that payload; the full client build/tests remain on Apple Silicon. Packaging checks the actual Mach-O architecture. Linux publisher fixtures verify the image hash, native validation receipt, internal payload and source/version binding; those synthetic image receipts do not replace native mount/install checks.
+
 Mac CI also packages the actual app and runs `scripts/test-install-release.py` with an owned temporary certificate/keychain. It installs twice, verifies real certificate signatures, checks the helper's bytes/inode and a synthetic data sentinel survive the update, and rejects an unavailable identity. It refuses existing Kite application/support data and confines Keychain queries to its owned unlocked fixture, restoring the original default/search list afterward. It never launches the app or a host service and removes only its owned fixture certificate and files. Fixture commands have bounded timeouts and phase diagnostics.
 
 `macos/scripts/test.sh` runs the offline checks and skips live integration. H.264 and Opus fixtures are synthetic data generated with FFmpeg; no recorded user media is included.
