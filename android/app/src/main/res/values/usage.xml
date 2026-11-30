@@ -3,6 +3,14 @@
     <string name="usage_title">套餐余量</string>
     <string name="usage_overview_open">额度</string>
     <string name="usage_overview">额度总览</string>
+    <string name="usage_bucket_provider">%1$s · %2$s</string>
+    <string name="usage_antigravity_shared_pool">Claude / GPT 共享池</string>
+    <string name="usage_antigravity_shared_scope">Antigravity 内的 Claude / GPT 模型共用此额度</string>
+    <string name="usage_sources">来源：%1$s</string>
+    <string name="usage_same_reading_sources">来源：%1$s（读数一致）</string>
+    <string name="usage_source_status">%1$d 个来源尚未就绪</string>
+    <string name="usage_source_status_detail">%1$s · %2$s</string>
+    <string name="usage_no_readings">暂无可显示的额度</string>
     <string name="usage_host_offline">主机未连接</string>
     <string name="usage_host_unavailable">主机额度暂不可用</string>
     <string name="usage_host_no_providers">暂无支持的额度来源</string>

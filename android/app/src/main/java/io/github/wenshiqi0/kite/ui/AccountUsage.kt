@@ -79,12 +79,12 @@ private fun primaryUsageBucket(buckets: List<UsageBucketInfo>, model: String?): 
 }
 
 @Composable
-private fun AccountUsageDetails(usage: AccountUsageInfo?, provider: String?, showProvider: Boolean = false) {
+private fun AccountUsageDetails(usage: AccountUsageInfo?, provider: String?, showProvider: Boolean = false, showHeading: Boolean = true) {
     val isAntigravity = provider == "antigravity"
     val providerName = providerLabel(provider ?: "codex")
     val plan = usage?.plan
-    if (plan != null) Text(stringResource(R.string.usage_plan_provider, providerName, plan.replaceFirstChar(Char::uppercaseChar)), fontSize = 16.sp)
-    else if (showProvider || isAntigravity) Text(providerName, fontSize = 16.sp)
+    if (showHeading && plan != null) Text(stringResource(R.string.usage_plan_provider, providerName, plan.replaceFirstChar(Char::uppercaseChar)), fontSize = 16.sp)
+    else if (showHeading && (showProvider || isAntigravity)) Text(providerName, fontSize = 16.sp)
     if (usage?.loading == true) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
         Text(stringResource(R.string.usage_loading), fontSize = 12.sp)
@@ -99,7 +99,11 @@ private fun AccountUsageDetails(usage: AccountUsageInfo?, provider: String?, sho
     usage?.buckets?.forEach { bucket ->
         Surface(shape = RoundedCornerShape(12.dp), color = KiteColors.Surface, border = BorderStroke(1.dp, KiteColors.Line)) {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(bucket.name?.takeIf { it.isNotBlank() } ?: bucket.id.takeIf { it.isNotBlank() } ?: providerName, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val sharedPool = isAntigravitySharedPool(provider, bucket.id)
+                val title = if (sharedPool) stringResource(R.string.usage_antigravity_shared_pool)
+                    else bucket.name?.takeIf { it.isNotBlank() } ?: bucket.id.takeIf { it.isNotBlank() } ?: providerName
+                Text(if (title.equals(providerName, ignoreCase = true)) providerName else stringResource(R.string.usage_bucket_provider, providerName, title), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (sharedPool) Text(stringResource(R.string.usage_antigravity_shared_scope), fontSize = 11.sp, color = KiteColors.Muted)
                 for (window in listOfNotNull(bucket.primary, bucket.secondary)) {
                     val remaining = window.remainingPercent.toInt().coerceIn(0, 100)
                     val used = 100 - remaining
@@ -142,7 +146,6 @@ internal fun WorkspaceUsageDialog(load: suspend () -> List<HostAccountUsageInfo>
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            hosts = null
             failed = true
         } finally {
             loading = false
@@ -161,18 +164,41 @@ internal fun WorkspaceUsageDialog(load: suspend () -> List<HostAccountUsageInfo>
                 }
                 if (failed) Text(stringResource(R.string.usage_failed), color = KiteColors.Warning)
                 if (hosts?.isEmpty() == true) Text(stringResource(R.string.hosts_empty), color = KiteColors.Muted)
+                val services = remember(hosts) { workspaceUsageServices(hosts.orEmpty()) }
+                val unavailable = hosts.orEmpty().filter { it.status != HostAccountUsageStatus.READY || it.providers.isEmpty() }
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    items(hosts.orEmpty(), key = { it.hostId }) { host ->
-                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(host.host, style = MaterialTheme.typography.titleMedium)
-                            val message = when (host.status) {
-                                HostAccountUsageStatus.OFFLINE -> R.string.usage_host_offline
-                                HostAccountUsageStatus.UNAVAILABLE -> R.string.usage_host_unavailable
-                                HostAccountUsageStatus.READY -> R.string.usage_host_no_providers.takeIf { host.providers.isEmpty() }
+                    if (hosts?.isNotEmpty() == true && services.isEmpty()) item {
+                        Text(stringResource(R.string.usage_no_readings), color = KiteColors.Muted)
+                    }
+                    for (service in services) {
+                        item(key = "service/${service.provider}") {
+                            Text(providerLabel(service.provider), style = MaterialTheme.typography.titleMedium)
+                        }
+                        items(service.observations, key = { listOf(service.provider) + it.key }) { observation ->
+                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(stringResource(if (observation.sources.size > 1) R.string.usage_same_reading_sources else R.string.usage_sources,
+                                        observation.sources.joinToString("、") { it.host }),
+                                        modifier = Modifier.weight(1f), color = KiteColors.Muted, fontSize = 11.sp)
+                                    observation.usage.plan?.let { Text(it.replaceFirstChar(Char::uppercaseChar), color = KiteColors.Muted, fontSize = 12.sp) }
+                                }
+                                AccountUsageDetails(observation.usage, service.provider, showHeading = false)
                             }
-                            if (message != null) Text(stringResource(message), color = KiteColors.Muted, fontSize = 13.sp)
-                            for (profile in host.providers) {
-                                AccountUsageDetails(profile.usage, profile.provider, showProvider = true)
+                        }
+                    }
+                    if (unavailable.isNotEmpty()) item(key = "source-status") {
+                        var expanded by remember { mutableStateOf(false) }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TextButton(onClick = { expanded = !expanded }, contentPadding = PaddingValues(0.dp)) {
+                                Text(stringResource(R.string.usage_source_status, unavailable.size), fontSize = 12.sp)
+                            }
+                            if (expanded) for (host in unavailable) {
+                                val message = when (host.status) {
+                                    HostAccountUsageStatus.OFFLINE -> R.string.usage_host_offline
+                                    HostAccountUsageStatus.UNAVAILABLE -> R.string.usage_host_unavailable
+                                    HostAccountUsageStatus.READY -> R.string.usage_host_no_providers
+                                }
+                                Text(stringResource(R.string.usage_source_status_detail, host.host, stringResource(message)), color = KiteColors.Muted, fontSize = 11.sp)
                             }
                         }
                     }
