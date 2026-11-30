@@ -45,15 +45,17 @@ my-linux.local = server:force-syslib
 
 Also include the specific local name in `[General]`'s `always-real-ip` list to avoid a fake address on the media path. Merge these entries into an existing profile rather than replacing it. Validate and reload the profile, then check TCP and UDP with `surge-cli rule explain ... process-path=/path/to/Kite.app/Contents/MacOS/Kite`. See Surge's [process rules](https://manual.nssurge.com/rules/process.html) and [local DNS mapping](https://manual.nssurge.com/dns/local-dns-mapping.html).
 
-## Workspace
+## Menu bar and conversations
 
-The sidebar contains machines and remote sessions, including archived sessions. New sessions use the host's reported harness catalog. Chat shows full synchronized history, native Markdown, collapsible tool output, attachments, approvals and questions. The composer offers the selected harness's models, reasoning levels, attachments and skills. Initialization gates sending until the actual session is ready. Command-Return sends a message.
+Kite lives in the macOS menu bar, without a Dock icon or a workspace window at launch. Click the paperplane icon to open a compact conversation list with message previews, activity, host/provider labels and search. Click a conversation to read and reply, then use the back arrow to return to the list. Archived sessions and sorting remain available. Creating a session opens its chat after creation succeeds.
 
-The desktop opens separately and defaults to Watch. Operate enables physical mouse, keyboard and committed IME text. Watch-mode dragging/scrolling pans a zoomed image without sending remote input. Video and pointer mapping share the same aspect-fit/zoom transform. Window deactivation or closure releases keys and buttons; Command-Option-W exits operation from the video surface. Agent pause is a separate control.
+The footer provides machine management, account usage, remote desktop, Settings and a More menu for the local host panel and **Quit Kite**. New sessions use the host's reported harness catalog. Chat shows full synchronized history, native Markdown, collapsible tool output, attachments, approvals and questions. The composer offers the selected harness's models, reasoning levels, attachments and skills; long option rows scroll horizontally in the compact panel. Initialization gates sending until the actual session is ready. Command-Return sends a message.
 
-Text clipboard sharing is off by default and can be enabled in Settings. Synchronization requires the foreground workspace and Operate mode. Disconnecting/closing the Mac client leaves remote agents and independently running host services alive.
+The desktop button opens a separate, resizable window and starts the stream in Watch mode. Repeated clicks bring the same window forward. Its expand button toggles native full screen. Operate enables physical mouse, keyboard and committed IME text. Watch-mode dragging/scrolling pans a zoomed image without sending remote input. Video and pointer mapping share the same aspect-fit/zoom transform. Window deactivation or closure releases keys and buttons; Command-Option-W exits operation from the video surface. Agent pause is a separate control.
 
-The Dock/Finder icon is the existing four-panel orange Kite mark in native Mac icon sizes. Its editable generator is `macos/scripts/generate-icon.swift`.
+Text clipboard sharing is off by default and can be enabled in Settings. Synchronization requires the foreground desktop window and Operate mode. Hiding the menu bar panel preserves SSH and chat connections, and initialization/recovery continues while it is hidden. Closing the desktop window stops only its stream; Kite stays in the menu bar. Use **Quit Kite** to exit. Disconnecting/quitting the Mac client leaves remote agents and independently running host services alive.
+
+The Finder icon is the existing four-panel orange Kite mark in native Mac icon sizes. Its editable generator is `macos/scripts/generate-icon.swift`.
 
 ## Validation boundaries
 

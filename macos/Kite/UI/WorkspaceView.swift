@@ -2,17 +2,25 @@ import SwiftUI
 
 struct WorkspaceView: View {
     @Bindable var model: ClientModel
+    let openDesktop: () -> Void
+    let openLocalHost: () -> Void
+    @Environment(\.openSettings) private var openSettings
     @State private var editor: HostDraft?
     @State private var creatingSession = false
     @State private var showingWorkspaceUsage = false
     @State private var sessionSearch = ""
+    @State private var showingConversation = false
+    @State private var opening: WorkspaceSessionKey?
+    @State private var taskSelection: TaskSelection?
+
     private struct TaskSelection: Identifiable {
         let host: String
         let parent: String
         let task: SubagentInfo
         var id: String { "\(host)/\(parent)/\(task.id)" }
     }
-    private struct SidebarSession: Identifiable {
+
+    private struct SessionRow: Identifiable {
         let host: HostRecord
         let session: SessionInfo
         let connection: ConnectionStatus
@@ -26,84 +34,92 @@ struct WorkspaceView: View {
                 }
         }
     }
-    @State private var taskSelection: TaskSelection?
-    @State private var desktopOnly = false
-    @State private var visibility: NavigationSplitViewVisibility = .all
-    @Environment(\.scenePhase) private var phase
-    @Environment(\.openWindow) private var openWindow
+
+    private var canCreateSession: Bool {
+        !model.busy && model.snapshot?.hostConnections.contains { $0.connection == .connected } == true
+    }
+
     var body: some View {
-        NavigationSplitView(columnVisibility: $visibility) {
-            sidebar.navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 330)
-        } detail: {
-            VStack(spacing: 0) {
-                if let error = model.nativeError ?? model.snapshot?.failure?.details {
-                    HStack(alignment: .top) {
-                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(tr("action_failed")).fontWeight(.medium)
-                            DisclosureGroup(tr("details")) { Text(error).font(.caption.monospaced()).textSelection(.enabled) }
-                        }
-                        Spacer()
-                        Button { model.clearError() } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
-                    }.padding(12).background(.orange.opacity(0.08))
-                    Divider()
+        VStack(spacing: 0) {
+            if showingConversation { conversationHeader }
+            else { listHeader }
+            Divider()
+            ClientErrorBanner(model: model)
+            if opening != nil {
+                ProgressView(tr("opening_session")).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if showingConversation {
+                VStack(spacing: 0) {
+                    if !model.connected { connectionNotice }
+                    ChatPane(model: model)
                 }
-                if model.connected {
-                    if desktopOnly { DesktopPane(model: model, expanded: $desktopOnly) }
-                    else {
-                        HSplitView {
-                            ChatPane(model: model).frame(minWidth: 340, idealWidth: 520)
-                            DesktopPane(model: model, expanded: $desktopOnly).frame(minWidth: 340, idealWidth: 640)
-                        }
-                    }
-                } else { disconnected }
+            } else {
+                sessionList
             }
-            .navigationTitle(model.selectedSession?.title.isEmpty == false ? model.selectedSession!.title : "Kite")
-            .navigationSubtitle(model.selectedHost.map { "\($0.username)@\($0.host)" } ?? tr("native_workspace"))
-            .toolbar {
-                ToolbarItemGroup {
-                    if model.recovering {
-                        Button(tr("cancel_reconnect")) { model.disconnect() }
-                    }
-                    if model.connected {
-                        Button { model.disconnect() } label: { Label(tr("disconnect"), systemImage: "bolt.slash") }
-                    }
-                    SettingsLink { Image(systemName: "gearshape") }
-                }
-            }
+            Divider()
+            footer
         }
-        .background(WindowLifecycle(model: model).frame(width: 0, height: 0))
+        .frame(width: 560, height: min(700, (NSScreen.main?.visibleFrame.height ?? 760) - 40))
+        .background(Color(nsColor: .windowBackgroundColor))
         .tint(Color(red: 0.25, green: 0.78, blue: 0.77))
         .sheet(item: $editor) { draft in HostEditor(model: model, draft: draft) }
-        .sheet(isPresented: $creatingSession) { SessionEditor(model: model) }
+        .sheet(isPresented: $creatingSession) {
+            SessionEditor(model: model) { showingConversation = true }
+        }
         .sheet(isPresented: $showingWorkspaceUsage) { WorkspaceAccountUsageSheet(model: model) }
         .sheet(isPresented: Binding(get: { model.snapshot?.pendingHostKey != nil }, set: { _ in })) {
             if let pending = model.snapshot?.pendingHostKey { TrustSheet(model: model, pending: pending) }
         }
-        .onChange(of: phase) { _, next in if next != .active { model.lostFocus() } }
-        .onChange(of: desktopOnly) { _, value in visibility = value ? .detailOnly : .all }
         .sheet(item: $taskSelection) { value in
             AssociatedTaskPreview(model: model, host: value.host, parent: value.parent, task: value.task)
         }
     }
-    private var sidebar: some View {
+
+    private var listHeader: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "paperplane.fill").font(.title3).foregroundStyle(.orange)
+            Text(tr("sessions")).font(.title3.weight(.semibold))
+            Spacer()
+            Button { creatingSession = true } label: { Label(tr("new_session"), systemImage: "square.and.pencil") }
+                .buttonStyle(.borderless).disabled(!canCreateSession)
+        }.padding(16)
+    }
+
+    private var conversationHeader: some View {
+        HStack(spacing: 12) {
+            Button {
+                showingConversation = false
+                opening = nil
+            } label: { Image(systemName: "chevron.left").font(.body.weight(.semibold)).frame(width: 24, height: 28) }
+                .buttonStyle(.plain).help(tr("back_to_sessions")).accessibilityLabel(tr("back_to_sessions"))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(opening == nil ? (model.selectedSession?.title.isEmpty == false ? model.selectedSession!.title : tr("untitled_session")) : tr("opening_session"))
+                    .font(.headline).lineLimit(1)
+                if opening == nil, let host = model.selectedHost {
+                    Text([providerLabel(model.selectedSession?.provider ?? ""), host.host].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            Button(action: openDesktop) { Image(systemName: "display").font(.title3) }
+                .buttonStyle(.borderless).help(tr("open_desktop")).accessibilityLabel(tr("open_desktop"))
+                .disabled(!model.connected || opening != nil || model.busy)
+        }.padding(.horizontal, 16).padding(.vertical, 12)
+    }
+
+    private var sessionList: some View {
         let query = sessionSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rows = sidebarSessions(matching: query)
+        let rows = sessions(matching: query)
         return VStack(spacing: 0) {
-            HStack {
-                Text(tr("sessions")).font(.title3.weight(.semibold))
-                Spacer()
-            }.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 8)
             HStack(spacing: 8) {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField(tr("search_sessions"), text: $sessionSearch).textFieldStyle(.plain)
-                }.font(.callout).padding(.horizontal, 9).frame(height: 32)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
-                Button { creatingSession = true } label: { Image(systemName: "plus").font(.title3) }
-                    .buttonStyle(.plain).frame(width: 30, height: 32).help(tr("new_session"))
-                    .disabled(model.busy || model.snapshot?.hostConnections.contains { $0.connection == .connected } != true)
-            }.padding(.horizontal, 12)
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField(tr("search_sessions"), text: $sessionSearch).textFieldStyle(.plain)
+                    .accessibilityLabel(tr("search_sessions"))
+                if !sessionSearch.isEmpty {
+                    Button { sessionSearch = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                        .buttonStyle(.plain).accessibilityLabel(tr("clear_search"))
+                }
+            }.padding(10).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 9))
+                .padding(.horizontal, 16).padding(.top, 12)
             HStack {
                 Picker(tr("sessions"), selection: $model.showArchived) {
                     Text(tr("active_sessions")).tag(false)
@@ -116,26 +132,23 @@ struct WorkspaceView: View {
                     sortOption("sort_title", order: .title)
                 } label: { Image(systemName: "line.3.horizontal.decrease") }
                     .menuStyle(.borderlessButton).fixedSize().help(tr("session_sort"))
-            }.padding(.horizontal, 12).padding(.vertical, 8)
-            List {
-                ForEach(rows) { row in
-                    sessionRow(row, searching: !query.isEmpty)
+            }.padding(.horizontal, 16).padding(.vertical, 12)
+            if rows.isEmpty {
+                emptyList(searching: !query.isEmpty)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(rows) { row in
+                            sessionRow(row, searching: !query.isEmpty)
+                            Divider().padding(.leading, 70)
+                        }
+                    }.padding(.horizontal, 10)
                 }
-                if rows.isEmpty {
-                    Text(tr(query.isEmpty ? "no_sessions" : "no_session_matches")).font(.caption).foregroundStyle(.secondary)
-                }
-            }.listStyle(.sidebar)
-            Divider()
-            HStack {
-                hostMenu
-                Button(tr("usage_overview_open")) { showingWorkspaceUsage = true }
-                    .buttonStyle(.plain).help(tr("usage_overview"))
-                Spacer()
-                Button { openWindow(id: "local-host") } label: { Image(systemName: "server.rack") }.buttonStyle(.plain).help(tr("local_host"))
-            }.font(.caption).padding(14)
+            }
         }
     }
-    private func sidebarSessions(matching query: String) -> [SidebarSession] {
+
+    private func sessions(matching query: String) -> [SessionRow] {
         guard let snapshot = model.snapshot else { return [] }
         let hosts = Dictionary(uniqueKeysWithValues: snapshot.hosts.map { ($0.id, $0) })
         let connections = Dictionary(uniqueKeysWithValues: snapshot.hostConnections.map { ($0.hostId, $0.connection) })
@@ -147,46 +160,132 @@ struct WorkspaceView: View {
                   session.archived == model.showArchived else { return nil }
             let selected = snapshot.selectedHost == key.hostId && snapshot.selectedSession == key.sessionId
             if session.delegatedChild && !model.showArchived && query.isEmpty && !selected { return nil }
-            let row = SidebarSession(host: host, session: session, connection: connections[key.hostId] ?? .disconnected)
+            let row = SessionRow(host: host, session: session, connection: connections[key.hostId] ?? .disconnected)
             return row.matches(query) ? row : nil
         }
     }
-    private func sessionRow(_ row: SidebarSession, searching: Bool) -> some View {
+
+    private func sessionRow(_ row: SessionRow, searching: Bool) -> some View {
         let session = row.session
         let selected = model.snapshot?.selectedHost == row.host.id && model.snapshot?.selectedSession == session.id
-        let connected = row.connection == .connected
-        let metadata = [providerLabel(session.provider), row.host.host, connected ? "" : connectionLabel(for: row.connection)]
-            .filter { !$0.isEmpty }.joined(separator: " · ")
-        return VStack(alignment: .leading, spacing: 3) {
-            Button { model.open(session, hostId: row.host.id) } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(session.title.isEmpty ? tr("untitled_session") : session.title)
-                        .font(.callout.weight(selected ? .semibold : .regular)).lineLimit(1)
-                    Text(metadata).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    if !session.preview.isEmpty {
-                        Text(session.preview).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                let key = row.id
+                opening = key
+                showingConversation = true
+                Task {
+                    let opened = await model.open(session, hostId: row.host.id)
+                    guard opening == key else { return }
+                    opening = nil
+                    if !opened { showingConversation = false }
+                }
+            } label: {
+                HStack(alignment: .top, spacing: 12) {
+                    RoundedRectangle(cornerRadius: 13).fill(.orange.opacity(0.12)).frame(width: 44, height: 44)
+                        .overlay { Image(systemName: "bubble.left.and.bubble.right.fill").font(.title3).foregroundStyle(.orange) }
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(session.title.isEmpty ? tr("untitled_session") : session.title)
+                                .font(.callout.weight(.semibold)).lineLimit(1)
+                            Spacer(minLength: 6)
+                            if session.updatedMs > 0 {
+                                Text(Date(timeIntervalSince1970: Double(session.updatedMs) / 1000), style: .relative)
+                                    .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                            }
+                        }
+                        Text(session.preview.isEmpty ? tr("session_no_preview") : session.preview)
+                            .font(.callout).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.leading)
+                        HStack(spacing: 5) {
+                            Circle().fill(sessionStatusColor(session.status, connection: row.connection)).frame(width: 5, height: 5)
+                            Text(sessionStatusLabel(session.status, connection: row.connection))
+                            Text("·")
+                            Text("\(providerLabel(session.provider)) · \(row.host.host)").lineLimit(1)
+                        }.font(.caption2).foregroundStyle(.secondary)
                     }
-                }.padding(.vertical, 3).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-            .contextMenu {
-                Button(tr(session.archived ? "restore_session" : "archive_session")) {
-                    model.command(scoped: false) { try await $0.archiveSession(hostId: row.host.id, sessionId: session.id, archived: !session.archived) }
-                }.disabled(!connected)
-            }
-            SubagentTree(agents: session.subagents, failed: session.subagentsError, connected: connected, searching: searching) {
+                }.padding(12).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(model.busy)
+                .contextMenu {
+                    Button(tr(session.archived ? "restore_session" : "archive_session")) {
+                        model.command(scoped: false) { try await $0.archiveSession(hostId: row.host.id, sessionId: session.id, archived: !session.archived) }
+                    }.disabled(row.connection != .connected)
+                }
+            SubagentTree(agents: session.subagents, failed: session.subagentsError, connected: row.connection == .connected, searching: searching) {
                 taskSelection = TaskSelection(host: row.host.id, parent: session.id, task: $0)
-            }.padding(.leading, 12)
-        }.listRowBackground(selected ? Color.cyan.opacity(0.12) : Color.clear)
+            }.padding(.leading, 68).padding(.trailing, 12)
+        }.background(selected ? Color.cyan.opacity(0.07) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
     }
+
+    private func emptyList(searching: Bool) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: searching ? "magnifyingglass" : "bubble.left.and.bubble.right")
+                .font(.system(size: 36, weight: .light)).foregroundStyle(.secondary)
+            if model.snapshot?.initialized != true {
+                if model.nativeError != nil {
+                    Button(tr("retry")) { Task { await model.initialize() } }
+                } else { ProgressView(tr("initializing_identity")) }
+            } else {
+                Text(tr(searching ? "no_session_matches" : "no_sessions")).font(.headline)
+                if !searching {
+                    Text(tr("session_list_hint")).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    if canCreateSession {
+                        Button(tr("new_session")) { creatingSession = true }.buttonStyle(.borderedProminent)
+                    } else if model.snapshot?.connection == .connecting || model.recovering {
+                        ProgressView(tr(model.recovering ? "reconnecting" : "connecting"))
+                        Button(tr("disconnect")) { model.disconnect() }
+                    } else if let host = model.selectedHost {
+                        Button(tr("connect")) { model.connect(host.id) }.buttonStyle(.borderedProminent).disabled(model.busy)
+                    } else {
+                        Button(tr("add_host")) { editor = HostDraft() }.buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+        }.padding(28).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var connectionNotice: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "wifi.slash")
+            Text(connectionLabel(model.snapshot?.connection ?? .disconnected)).font(.caption)
+            Spacer()
+            if model.recovering {
+                Button(tr("cancel_reconnect")) { model.disconnect() }
+            } else if let host = model.selectedHost {
+                Button(tr("connect")) { model.connect(host.id) }.disabled(model.busy || model.snapshot?.connection == .connecting)
+            }
+        }.padding(12).background(.orange.opacity(0.08))
+    }
+
+    private var footer: some View {
+        HStack(spacing: 16) {
+            hostMenu
+            Button { showingWorkspaceUsage = true } label: { Label(tr("usage_overview_open"), systemImage: "gauge.with.dots.needle.67percent") }
+                .buttonStyle(.plain).help(tr("usage_overview"))
+            Spacer(minLength: 0)
+            Button(action: openDesktop) { Image(systemName: "display") }
+                .buttonStyle(.plain).help(tr("open_desktop")).accessibilityLabel(tr("open_desktop"))
+                .disabled(!model.connected || model.busy)
+            Button {
+                NSApp.activate(ignoringOtherApps: true)
+                openSettings()
+            } label: { Image(systemName: "gearshape") }
+                .buttonStyle(.plain).help(tr("settings")).accessibilityLabel(tr("settings"))
+            Menu {
+                Button(tr("local_host"), action: openLocalHost)
+                Divider()
+                Text(tr("menu_bar_hint"))
+                Button(tr("quit_kite")) { NSApp.terminate(nil) }.keyboardShortcut("q")
+            } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).fixedSize().help(tr("more_actions"))
+        }.font(.callout).padding(.horizontal, 18).padding(.vertical, 14)
+    }
+
     private func sortOption(_ key: String, order: SessionSortOrder) -> some View {
         Button { model.command(scoped: false) { try await $0.setWorkspaceSort(order: order) } } label: {
-            if model.snapshot?.workspaceSessionSort == order {
-                Label(tr(key), systemImage: "checkmark")
-            } else {
-                Text(tr(key))
-            }
+            if model.snapshot?.workspaceSessionSort == order { Label(tr(key), systemImage: "checkmark") }
+            else { Text(tr(key)) }
         }
     }
+
     private var hostMenu: some View {
         Menu {
             Button(tr("add_host")) { editor = HostDraft() }
@@ -197,102 +296,32 @@ struct WorkspaceView: View {
                     if status == .connected {
                         Button(tr("disconnect")) { model.command(scoped: false) { try await $0.disconnectHost(hostId: host.id) } }
                     } else {
-                        Button(tr("connect")) { model.connect(host.id) }
+                        Button(tr("connect")) { model.connect(host.id) }.disabled(model.busy)
                     }
-                } label: {
-                    Text("\(host.host) · \(connectionLabel(for: status))")
-                }
+                } label: { Text("\(host.host) · \(connectionLabel(status))") }
             }
-        } label: {
-            Label(tr("hosts"), systemImage: "desktopcomputer")
-        }.menuStyle(.borderlessButton).fixedSize()
-    }
-    private var connectionLabel: String {
-        connectionLabel(for: model.snapshot?.connection ?? .disconnected)
-    }
-    private func connectionLabel(for connection: ConnectionStatus) -> String {
-        switch connection {
-        case .connected: tr("connected")
-        case .connecting: tr("connecting")
-        case .reconnecting: tr("reconnecting")
-        case .awaitingTrust: tr("awaiting_trust")
-        case .failed: tr("connection_failed")
-        default: tr("disconnected")
-        }
-    }
-    private var disconnected: some View {
-        VStack(spacing: 20) {
-            Image(systemName: "laptopcomputer.and.arrow.down").font(.system(size: 56, weight: .ultraLight)).foregroundStyle(.tint)
-            Text(tr("welcome_title")).font(.largeTitle.weight(.semibold))
-            Text(tr("welcome_description")).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 440)
-            if model.snapshot?.initialized != true {
-                if model.nativeError != nil {
-                    Button(tr("retry")) { Task { await model.initialize() } }.buttonStyle(.borderedProminent)
-                } else { ProgressView(tr("initializing_identity")) }
-            } else if model.snapshot?.connection == .connecting { ProgressView(tr("connecting")) }
-            else if let host = model.selectedHost {
-                Button(tr("connect")) { model.connect(host.id) }.buttonStyle(.borderedProminent).controlSize(.large)
-            } else { Button(tr("add_host")) { editor = HostDraft() }.buttonStyle(.borderedProminent).controlSize(.large) }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(36)
+        } label: { Label(tr("hosts"), systemImage: "desktopcomputer") }
+            .menuStyle(.borderlessButton).fixedSize()
     }
 }
 
-struct DesktopPane: View {
-    @Bindable var model: ClientModel
-    @Binding var expanded: Bool
-    @State private var zoom: CGFloat = 1
+struct ClientErrorBanner: View {
+    let model: ClientModel
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Label(tr("remote_desktop"), systemImage: "display").font(.callout.weight(.medium))
+        if let error = model.nativeError ?? model.snapshot?.failure?.details {
+            HStack(alignment: .top) {
+                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(tr("action_failed")).fontWeight(.medium)
+                    DisclosureGroup(tr("details")) {
+                        ScrollView { Text(error).font(.caption.monospaced()).textSelection(.enabled) }.frame(maxHeight: 100)
+                    }
+                }
                 Spacer()
-                if model.snapshot?.desktop.status == .streaming {
-                    Text("\(model.snapshot?.desktop.width ?? 0) × \(model.snapshot?.desktop.height ?? 0)")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                }
-                Button { expanded.toggle() } label: { Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }.buttonStyle(.plain).help(tr("expand_desktop"))
-            }.padding(14)
+                Button { model.clearError() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.plain).accessibilityLabel(tr("dismiss_error"))
+            }.padding(12).background(.orange.opacity(0.08))
             Divider()
-            ZStack {
-                Color.black.opacity(0.7)
-                // The first presented frame advances Core from Starting to
-                // Streaming, so the native surface must exist during setup.
-                if let desktop = model.snapshot?.desktop,
-                   [.starting, .streaming, .stopping].contains(desktop.status) {
-                    DesktopSurface(receiver: model.media, source: CGSize(width: Int(desktop.width), height: Int(desktop.height)), zoom: zoom, takeover: desktop.takeover)
-                }
-                if model.snapshot?.desktop.status != .streaming {
-                    VStack(spacing: 16) {
-                        Image(systemName: "display").font(.system(size: 46, weight: .ultraLight)).foregroundStyle(.secondary)
-                        if model.snapshot?.desktop.status == .pairing {
-                            Text(tr("pairing_instruction")).multilineTextAlignment(.center)
-                            Text(model.snapshot?.desktop.pin ?? "").font(.system(size: 36, weight: .medium, design: .monospaced)).textSelection(.enabled)
-                            Button(tr("approve_pairing")) {
-                                if let pin = model.snapshot?.desktop.pin, let host = model.snapshot?.selectedHost { model.command { try await $0.approvePairing(hostId: host, pin: pin) } }
-                            }
-                        } else if model.snapshot?.desktop.status == .starting || model.snapshot?.desktop.status == .stopping {
-                            ProgressView(tr("desktop_connecting"))
-                            Button(tr("cancel")) { model.desktop() }
-                        } else {
-                            Text(tr(model.snapshot?.desktop.status == .failed ? "desktop_failed" : "desktop_description")).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                            Button(tr("open_desktop")) { model.desktop() }.buttonStyle(.borderedProminent)
-                        }
-                    }.padding(28)
-                }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
-            HStack {
-                Picker(tr("input_mode"), selection: Binding(get: { model.snapshot?.desktop.takeover == true }, set: { model.takeover($0) })) {
-                    Text(tr("watch")).tag(false); Text(tr("operate")).tag(true)
-                }.pickerStyle(.segmented).frame(width: 150).disabled(model.snapshot?.desktop.status != .streaming)
-                Spacer()
-                Button { zoom = max(1, zoom - 0.25) } label: { Image(systemName: "minus.magnifyingglass") }.buttonStyle(.plain)
-                Button("\(Int(zoom * 100))%") { zoom = 1 }.buttonStyle(.plain).font(.caption.monospacedDigit())
-                Button { zoom = min(3, zoom + 0.25) } label: { Image(systemName: "plus.magnifyingglass") }.buttonStyle(.plain)
-                Button { model.muted.toggle() } label: { Image(systemName: model.muted ? "speaker.slash" : "speaker.wave.2") }.buttonStyle(.plain).help(tr("mute"))
-                if model.snapshot?.desktop.status == .streaming { Button { model.desktop() } label: { Image(systemName: "stop.circle") }.buttonStyle(.plain).help(tr("stop_desktop")) }
-            }.padding(14)
         }
-        .background(Color(nsColor: .underPageBackgroundColor))
     }
 }

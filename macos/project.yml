@@ -43,6 +43,7 @@ targets:
         CFBundleVersion: "1"
         KiteReleaseChannel: alpha
         LSApplicationCategoryType: public.app-category.developer-tools
+        LSUIElement: true
         NSLocalNetworkUsageDescription: Kite 需要通过 SSH 和桌面串流连接局域网内的远程机器。
         NSHighResolutionCapable: true
     settings:

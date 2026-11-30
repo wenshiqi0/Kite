@@ -94,7 +94,7 @@ final class LiveClientTests: XCTestCase {
             let source = CGSize(width: 1920, height: 1080)
             // Exercise the actual SwiftUI panel's Starting -> first frame ->
             // Streaming lifecycle, not a manually pre-mounted Metal canvas.
-            let surface = NSHostingView(rootView: DesktopPane(model: model, expanded: .constant(false)))
+            let surface = NSHostingView(rootView: DesktopPane(model: model))
             let panel = NSWindow(contentRect: CGRect(x: 100, y: 100, width: 960, height: 540), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             panel.isReleasedWhenClosed = false
             panel.title = "Kite Mac owned integration"; panel.contentView = surface

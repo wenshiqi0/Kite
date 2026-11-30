@@ -2,6 +2,8 @@
 
 `macos/scripts/test.sh` runs the offline checks and skips live integration. H.264 and Opus fixtures are synthetic data generated with FFmpeg; no recorded user media is included.
 
+The menu bar checks open and close an offline native desktop window, verify that closing releases input without ending the app, and reopen the same window. Synthetic conversation-list and long-composer fixtures render through SwiftUI/AppKit into `macos/build/presentation/`; macOS CI uploads the PNGs as `macos-presentation`. These checks use no Keychain identity, SSH connection, real conversation or remote desktop, and do not replace installed-app Computer Use or live-host acceptance.
+
 Live integration is explicit and uses a different bundle identifier from the installed client. Supply an absolute JSON path through the `KITE_MAC_LIVE_CONFIG` Xcode build setting:
 
 ```sh

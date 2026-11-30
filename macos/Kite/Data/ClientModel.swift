@@ -157,9 +157,25 @@ final class ClientModel {
             try await core.disconnect()
         }
     }
-    func open(_ session: SessionInfo, hostId: String? = nil) {
-        guard !busy, let host = hostId ?? snapshot?.selectedHost else { return }
-        command(scoped: false) { try await $0.openWorkspaceSession(hostId: host, sessionId: session.id) }
+    func open(_ session: SessionInfo, hostId: String) async -> Bool {
+        guard !busy, let core else { return false }
+        busy = true
+        defer { busy = false }
+        do {
+            try await core.openWorkspaceSession(hostId: hostId, sessionId: session.id)
+            accept(try core.snapshot())
+            return true
+        } catch { nativeError = String(describing: error); return false }
+    }
+    func createSession(hostId: String, provider: String, cwd: String, title: String) async -> Bool {
+        guard !busy, let core else { return false }
+        busy = true
+        defer { busy = false }
+        do {
+            try await core.createSession(hostId: hostId, provider: provider, cwd: cwd, title: title)
+            accept(try core.snapshot())
+            return true
+        } catch { nativeError = String(describing: error); return false }
     }
     func inspectTask(host: String, parent: String, child: String) async throws -> SubagentInspectionInfo? {
         try await core?.inspectSubagent(hostId: host, parentId: parent, childId: child)
@@ -179,7 +195,13 @@ final class ClientModel {
         if state.desktop.status == .streaming || state.desktop.status == .starting || state.desktop.status == .pairing {
             media.input.cancel()
             command { try await $0.stopDesktop(hostId: host) }
-        } else { let handle = media.handle; command { try await $0.startDesktop(hostId: host, mediaTarget: handle) } }
+        } else { startDesktop() }
+    }
+    func startDesktop() {
+        guard connected, let state = snapshot, let host = state.selectedHost,
+              [.idle, .failed].contains(state.desktop.status) else { return }
+        let handle = media.handle
+        command { try await $0.startDesktop(hostId: host, mediaTarget: handle) }
     }
     func takeover(_ value: Bool) {
         guard let host = snapshot?.selectedHost else { return }
@@ -193,9 +215,11 @@ final class ClientModel {
         if snapshot?.desktop.takeover == true { takeover(false) }
     }
     func gainedFocus() { windowFocused = true }
-    func closeWorkspace() {
+    func closeDesktop() {
         lostFocus()
-        command { try await $0.disconnect() }
+        guard let state = snapshot, let host = state.selectedHost,
+              state.desktop.status != .idle else { return }
+        command(scoped: false) { try await $0.stopDesktop(hostId: host) }
     }
     func shutdown() async {
         lostFocus()

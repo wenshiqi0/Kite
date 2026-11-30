@@ -4,69 +4,97 @@ import Darwin
 @main
 struct KiteApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @State private var model = ClientModel()
-    @State private var host = LocalHostModel()
     var body: some Scene {
-        Window("Kite", id: "workspace") {
-            WorkspaceView(model: model)
+        MenuBarExtra("Kite", systemImage: "paperplane") {
+            WorkspaceView(model: delegate.model, openDesktop: delegate.showDesktop, openLocalHost: delegate.showLocalHost)
                 .preferredColorScheme(.dark)
-                .frame(minWidth: 920, minHeight: 640)
-                .task {
-                    delegate.model = model
-                    await model.initialize()
-                    await host.refresh()
-                    #if DEBUG
-                    if let index = CommandLine.arguments.firstIndex(of: "--identity-probe"),
-                       CommandLine.arguments.indices.contains(index + 1) {
-                        model.writeIdentityProbe(to: URL(fileURLWithPath: CommandLine.arguments[index + 1]))
-                        // A probe initializes storage only and opens no remote
-                        // connection. Exit directly to leave no test instance.
-                        exit(0)
-                    }
-                    #endif
-                }
-                .task { await model.runClipboard() }
         }
-        .defaultSize(width: 1400, height: 880)
+        .menuBarExtraStyle(.window)
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandMenu(tr("connection")) {
-                Button(tr("disconnect")) { model.disconnect() }.disabled(!model.connected && !model.recovering)
-                Button(tr("watch")) { model.takeover(false) }.keyboardShortcut("w", modifiers: [.command, .option])
+                Button(tr("disconnect")) { delegate.model.disconnect() }.disabled(!delegate.model.connected && !delegate.model.recovering)
+                Button(tr("watch")) { delegate.model.takeover(false) }.keyboardShortcut("w", modifiers: [.command, .option])
             }
-            CommandGroup(after: .appSettings) { HostWindowButton() }
+            CommandGroup(after: .appSettings) {
+                Button(tr("local_host")) { delegate.showLocalHost() }
+            }
         }
-        Window(tr("local_host"), id: "local-host") {
-            LocalHostView(host: host).preferredColorScheme(.dark)
-        }.defaultSize(width: 680, height: 760)
-        MenuBarExtra("Kite", systemImage: "paperplane") {
-            Text(host.statusLabel)
-            HostWindowButton()
-            Divider()
-            WorkspaceWindowButton()
-        }
-        Settings { SettingsView(model: model).preferredColorScheme(.dark) }
+        Settings { SettingsView(model: delegate.model).preferredColorScheme(.dark) }
     }
-}
-
-private struct HostWindowButton: View {
-    @Environment(\.openWindow) private var openWindow
-    var body: some View { Button(tr("local_host")) { openWindow(id: "local-host") } }
-}
-private struct WorkspaceWindowButton: View {
-    @Environment(\.openWindow) private var openWindow
-    var body: some View { Button(tr("remote_workspace")) { openWindow(id: "workspace") } }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var model: ClientModel?
+    let model = ClientModel()
+    let host = LocalHostModel()
+    private var startup: Task<Void, Never>?
+    private var clipboard: Task<Void, Never>?
+    private var desktopWindow: NSWindowController?
+    private var hostWindow: NSWindowController?
     private var terminating = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        // These tasks belong to the app, so hiding the menu bar panel cannot
+        // cancel initialization, connection recovery or clipboard monitoring.
+        startup = Task {
+            await model.initialize()
+            #if DEBUG
+            if let index = CommandLine.arguments.firstIndex(of: "--identity-probe"),
+               CommandLine.arguments.indices.contains(index + 1) {
+                model.writeIdentityProbe(to: URL(fileURLWithPath: CommandLine.arguments[index + 1]))
+                exit(0)
+            }
+            #endif
+        }
+        clipboard = Task { await model.runClipboard() }
+    }
+
+    func showDesktop() {
+        if desktopWindow == nil {
+            desktopWindow = makeWindow(title: tr("remote_desktop"), name: "KiteDesktop", size: NSSize(width: 1100, height: 740),
+                                       content: DesktopWindow(model: model).preferredColorScheme(.dark))
+        }
+        show(desktopWindow)
+        model.startDesktop()
+    }
+
+    func showLocalHost() {
+        if hostWindow == nil {
+            hostWindow = makeWindow(title: tr("local_host"), name: "KiteLocalHost", size: NSSize(width: 680, height: 760),
+                                    content: LocalHostView(host: host).preferredColorScheme(.dark))
+        }
+        show(hostWindow)
+    }
+
+    // Auxiliary windows are created only on demand. No regular Window scene is
+    // restored at launch, including on the macOS 14 deployment baseline.
+    private func makeWindow<Content: View>(title: String, name: String, size: NSSize, content: Content) -> NSWindowController {
+        let window = NSWindow(contentViewController: NSHostingController(rootView: content))
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.title = title
+        window.isReleasedWhenClosed = false
+        window.setContentSize(size)
+        window.center()
+        window.setFrameAutosaveName(name)
+        return NSWindowController(window: window)
+    }
+
+    private func show(_ controller: NSWindowController?) {
+        NSApp.activate(ignoringOtherApps: true)
+        controller?.showWindow(nil)
+        controller?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    func applicationDidResignActive(_ notification: Notification) { model.lostFocus() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !terminating, let model else { return .terminateNow }
+        guard !terminating else { return .terminateLater }
         terminating = true
+        clipboard?.cancel()
         Task {
+            await startup?.value
             await model.shutdown()
             sender.reply(toApplicationShouldTerminate: true)
         }
@@ -88,7 +116,7 @@ final class LifecycleView: NSView {
     deinit { observers.forEach(NotificationCenter.default.removeObserver) }
     override func viewDidMoveToWindow() {
         observers.forEach(NotificationCenter.default.removeObserver); observers.removeAll()
-        guard let window else { return }
+        guard let window else { model.lostFocus(); return }
         if window.isKeyWindow { model.gainedFocus() }
         observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.model.gainedFocus() }
@@ -97,7 +125,7 @@ final class LifecycleView: NSView {
             MainActor.assumeIsolated { self?.model.lostFocus() }
         })
         observers.append(NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.model.closeWorkspace() }
+            MainActor.assumeIsolated { self?.model.closeDesktop() }
         })
     }
 }
