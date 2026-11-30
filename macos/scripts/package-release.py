@@ -134,7 +134,8 @@ def verify(archive, version, commit, version_code):
 def package(app, output, version, commit, version_code):
     require(re.fullmatch(r"\d+\.\d+\.\d+(?:-alpha\.[1-9]\d*)?", version), "Invalid Mac version")
     require(re.fullmatch(r"[0-9a-f]{40}", commit), "Invalid source commit")
-    require(subprocess.check_output(["uname", "-m"], text=True).strip() == "arm64", "Mac release requires an arm64 runner")
+    architectures = subprocess.check_output(["lipo", "-archs", str(app / "Contents/MacOS/Kite")], text=True).split()
+    require(architectures == ["arm64"], "Mac release requires an arm64 application")
     require(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() == commit, "Wrong source checkout")
     require(not subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip(), "Commit source before packaging")
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)

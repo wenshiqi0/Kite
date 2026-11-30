@@ -21,7 +21,7 @@ def main():
         binary.parent.mkdir(parents=True)
         source = root / 'fixture.swift'
         source.write_text('print("Owned Kite installer fixture; no application or host services")\n')
-        subprocess.run(['xcrun', 'swiftc', str(source), '-o', str(binary)], check=True)
+        subprocess.run(['xcrun', 'swiftc', '-target', 'arm64-apple-macosx14.0', str(source), '-o', str(binary)], check=True)
         info = {'CFBundleIdentifier': 'io.github.wenshiqi0.kite.mac', 'CFBundleExecutable': 'Kite', 'CFBundlePackageType': 'APPL',
                 'CFBundleShortVersionString': properties['versionName'], 'CFBundleVersion': properties['versionCode'], 'LSUIElement': True}
         (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))

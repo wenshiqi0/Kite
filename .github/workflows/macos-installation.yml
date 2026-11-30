@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   installation:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
