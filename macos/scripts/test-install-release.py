@@ -14,6 +14,10 @@ import uuid
 
 def call(*args, env=None):
     label = Path(args[0]).name
+    if label in ['security', 'openssl', 'codesign'] and len(args) > 1:
+        label += ' ' + args[1]
+    if label == 'sudo' and len(args) > 2:
+        label += ' ' + args[1] + ' ' + args[2]
     print(f'Installation fixture: {label}', flush=True)
     started = time.monotonic()
     try:
@@ -22,11 +26,20 @@ def call(*args, env=None):
         output = error.stdout or b''
         if isinstance(output, bytes):
             output = output.decode('utf-8', errors='replace')
-        raise RuntimeError(f'Fixture command {label} timed out; output: {output}') from None
+        print(f'Fixture command {label} timed out; output: {output}', flush=True)
+        raise RuntimeError(f'Fixture command {label} timed out') from None
     if result.returncode:
         raise RuntimeError(f"Fixture command {label} failed: {result.stderr.strip()}")
     print(f'Installation fixture: {label} completed in {time.monotonic() - started:.1f}s', flush=True)
     return result.stdout.strip()
+
+
+def cleanup(*args):
+    print('Installation fixture cleanup: ' + Path(args[0]).name, flush=True)
+    try:
+        subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    except subprocess.TimeoutExpired:
+        print('Owned fixture cleanup timed out: ' + Path(args[0]).name, flush=True)
 
 
 def main():
@@ -104,12 +117,12 @@ extendedKeyUsage=codeSigning
             call('codesign', '--verify', '--deep', '--strict', '-R', requirement, str(destination))
             print('Real certificate signing, install/update, immutable helper, data retention and unavailable-identity rejection passed.')
         finally:
-            subprocess.run(['security', 'default-keychain', '-d', 'user', '-s', original_default], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-            subprocess.run(['security', 'list-keychains', '-d', 'user', '-s', *original_keychains], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(['sudo', 'security', 'remove-trusted-cert', '-d', str(certificate)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cleanup('security', 'default-keychain', '-d', 'user', '-s', original_default)
+            cleanup('security', 'list-keychains', '-d', 'user', '-s', *original_keychains)
+            cleanup('sudo', 'security', 'remove-trusted-cert', '-d', str(certificate))
             if fingerprint:
-                subprocess.run(['sudo', 'security', 'delete-certificate', '-Z', fingerprint, '/Library/Keychains/System.keychain'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(['security', 'delete-keychain', str(keychain)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                cleanup('sudo', 'security', 'delete-certificate', '-Z', fingerprint, '/Library/Keychains/System.keychain')
+            cleanup('security', 'delete-keychain', str(keychain))
             if destination.exists():
                 shutil.rmtree(destination)
             for backup in set(destination.parent.glob('.Kite-previous-*')) - original_backups:
