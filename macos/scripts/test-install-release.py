@@ -8,13 +8,24 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 
 def call(*args, env=None):
-    result = subprocess.run(args, env=env, text=True, capture_output=True)
+    label = Path(args[0]).name
+    print(f'Installation fixture: {label}', flush=True)
+    started = time.monotonic()
+    try:
+        result = subprocess.run(args, env=env, text=True, capture_output=True, timeout=180)
+    except subprocess.TimeoutExpired as error:
+        output = error.stdout or b''
+        if isinstance(output, bytes):
+            output = output.decode('utf-8', errors='replace')
+        raise RuntimeError(f'Fixture command {label} timed out; output: {output}') from None
     if result.returncode:
-        raise RuntimeError(f"Fixture command {Path(args[0]).name} failed: {result.stderr.strip()}")
+        raise RuntimeError(f"Fixture command {label} failed: {result.stderr.strip()}")
+    print(f'Installation fixture: {label} completed in {time.monotonic() - started:.1f}s', flush=True)
     return result.stdout.strip()
 
 
@@ -88,7 +99,7 @@ extendedKeyUsage=codeSigning
             assert hashlib.sha256(helper.read_bytes()).hexdigest() == helper_hash and helper.stat().st_ino == helper_inode
             assert (support / 'build/signing-identity').read_text().strip() == fingerprint
             wrong = dict(environment, KITE_MAC_SIGNING_IDENTITY='0' * 40)
-            rejected = subprocess.run([str(package / 'Install Kite.command')], env=wrong, capture_output=True)
+            rejected = subprocess.run([str(package / 'Install Kite.command')], env=wrong, capture_output=True, timeout=30)
             assert rejected.returncode != 0 and sentinel.read_bytes() == before
             call('codesign', '--verify', '--deep', '--strict', '-R', requirement, str(destination))
             print('Real certificate signing, install/update, immutable helper, data retention and unavailable-identity rejection passed.')

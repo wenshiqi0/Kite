@@ -22,9 +22,12 @@ unset KITE_MAC_ADHOC
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/kite-release-install.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT HUP INT TERM
 /usr/bin/ditto "$PACKAGE_DIR/Kite.app" "$STAGE/Kite.app"
+printf '%s\n' 'Preparing Kite with the existing signing identity…'
 "$PACKAGE_DIR/scripts/sign-app.sh" "$STAGE/Kite.app"
 # Existing helpers are verified and retained byte-for-byte. Only first setup
 # compiles the small native helper; no Rust, Bun or full app build is needed.
+printf '%s\n' 'Preparing secure identity access…'
 "$PACKAGE_DIR/scripts/install-keychain-helper.sh"
+printf '%s\n' 'Installing Kite…'
 "$PACKAGE_DIR/scripts/install.sh" "$STAGE/Kite.app"
 if [ "${KITE_MAC_INSTALL_NO_OPEN:-0}" != 1 ]; then /usr/bin/open "$HOME/Applications/Kite.app"; fi
