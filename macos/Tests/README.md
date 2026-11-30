@@ -1,5 +1,7 @@
 # Mac client checks
 
+Mac CI also packages the actual app and runs `scripts/test-install-release.py` with an owned temporary certificate/keychain. It installs twice, verifies real certificate signatures, checks the helper's bytes/inode and a synthetic data sentinel survive the update, and rejects an unavailable identity. It refuses existing Kite application/support data and confines Keychain queries to its owned unlocked fixture, restoring the original default/search list afterward. It never launches the app or a host service and removes only its owned fixture certificate and files. Fixture commands have bounded timeouts and phase diagnostics.
+
 `macos/scripts/test.sh` runs the offline checks and skips live integration. H.264 and Opus fixtures are synthetic data generated with FFmpeg; no recorded user media is included.
 
 The menu bar checks open and close an offline native desktop window, verify that closing releases input without ending the app, and reopen the same window. Synthetic conversation-list and long-composer fixtures render through SwiftUI/AppKit into `macos/build/presentation/`; macOS CI uploads the PNGs as `macos-presentation`. These checks use no Keychain identity, SSH connection, real conversation or remote desktop, and do not replace installed-app Computer Use or live-host acceptance.

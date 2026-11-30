@@ -49,12 +49,12 @@ class ReleaseTests(unittest.TestCase):
 
     def test_windows_tag_excludes_android_and_host_publication(self):
         self.assertEqual(targets["select_targets"]("tag", targets["WINDOWS_MARKER"]),
-                         {"android": False, "windows": True})
+                         {"android": False, "windows": True, "macos": False})
         self.assertEqual(targets["select_targets"]("tag", "ordinary Alpha"),
-                         {"android": True, "windows": False})
-        self.assertEqual(targets["select_targets"]("branch"), {"android": True, "windows": True})
+                         {"android": True, "windows": False, "macos": False})
+        self.assertEqual(targets["select_targets"]("branch"), {"android": True, "windows": True, "macos": True})
         self.assertEqual(targets["select_targets"]("tag", targets["ALL_MARKER"]),
-                         {"android": True, "windows": True})
+                         {"android": True, "windows": True, "macos": True})
 
     def test_unknown_and_duplicate_release_markers_fail_closed(self):
         for notes in ("<!-- Kite-Release-Targets: typo -->", "\n".join([targets["WINDOWS_MARKER"]] * 2)):

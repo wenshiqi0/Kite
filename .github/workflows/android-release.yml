@@ -32,6 +32,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  macos:
+    name: Build and verify Mac client
+    needs: release-target
+    if: github.ref_type == 'tag' && needs.release-target.outputs.macos == 'true'
+    uses: ./.github/workflows/macos-client.yml
+    with:
+      bundled_release: true
+
   windows:
     name: Build and verify Windows client
     needs: release-target
@@ -48,6 +56,7 @@ jobs:
     outputs:
       android: ${{ steps.targets.outputs.android }}
       windows: ${{ steps.targets.outputs.windows }}
+      macos: ${{ steps.targets.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -252,8 +261,8 @@ jobs:
 
   publish:
     name: Publish Release
-    needs: [release-target, build, windows]
-    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.build.result == 'success' && (needs.release-target.outputs.windows != 'true' || needs.windows.result == 'success') }}
+    needs: [release-target, build, windows, macos]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.build.result == 'success' && (needs.release-target.outputs.windows != 'true' || needs.windows.result == 'success') && (needs.release-target.outputs.macos != 'true' || needs.macos.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -282,14 +291,25 @@ jobs:
           test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = tag
           git for-each-ref --format='%(contents)' "refs/tags/$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.release-target.outputs.macos == 'true'
+        with:
+          name: Kite-macos-arm64
+          path: ${{ runner.temp }}/macos-release-artifact
+
       - name: Publish and verify GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           INCLUDE_WINDOWS: ${{ needs.release-target.outputs.windows }}
           WINDOWS_ARTIFACT_DIR: ${{ runner.temp }}/windows-release-artifact
+          INCLUDE_MACOS: ${{ needs.release-target.outputs.macos }}
+          MACOS_ARTIFACT_DIR: ${{ runner.temp }}/macos-release-artifact
         run: |
           windows_args=()
           if [ "$INCLUDE_WINDOWS" = true ]; then
             windows_args=(--windows-artifact-dir "$WINDOWS_ARTIFACT_DIR")
+          fi
+          if [ "$INCLUDE_MACOS" = true ]; then
+            windows_args+=(--macos-artifact-dir "$MACOS_ARTIFACT_DIR")
           fi
           python3 android/scripts/release-alpha.py --publish-only --notes-file "$RUNNER_TEMP/release-notes.md" "${windows_args[@]}"

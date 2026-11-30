@@ -1,0 +1,23 @@
+name: macOS Installation
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'macos/scripts/**'
+      - '.github/workflows/macos-installation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-installation-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  installation:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Exercise certificate signing and installation with owned native fixtures
+        run: python3 macos/scripts/probe-installer.py
