@@ -105,6 +105,10 @@ export async function packageHost(
     ["LICENSE", { bytes: readFileSync(join(repository, "LICENSE")), mode: 0o644 }],
     ["strings.json", { bytes: readFileSync(join(assets, "strings.json")), mode: 0o644 }],
     [
+      "kite-antigravity-dbus.service",
+      { bytes: readFileSync(join(assets, "kite-antigravity-dbus.service")), mode: 0o644 },
+    ],
+    [
       "skills/kite/SKILL.md",
       { bytes: readFileSync(join(repository, "skills/kite/SKILL.md")), mode: 0o644 },
     ],

@@ -179,7 +179,7 @@ export async function main(argv: string[]): Promise<void> {
       break;
     case "harness-scan":
       output({
-        providers: await providers(),
+        providers: await providers({ checkAntigravityAuth: false }),
         agents: await harnessAgents((await catalogRead()).sessions),
       });
       break;

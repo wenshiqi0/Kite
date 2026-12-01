@@ -40,14 +40,14 @@ import {
   sleep,
   startTicks,
 } from "@kite/runtime";
-import { RpcProcess } from "@kite/runtime/rpc";
+import { type RpcClient, RpcProcess } from "@kite/runtime/rpc";
 import { bridgeSocket, listening, requirePrivateSocket } from "@kite/runtime/socket";
 import { catalogRead, catalogRoot, patchSession, sessionLock, stateDir } from "./catalog";
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
 import { harnessDirectory, harnessInfo, openHarness } from "./harness";
 import { codexConfigOverrides, KITE_SYSTEM_PROMPT } from "./kite-context";
 import { attachSubagents, codexSubagents } from "./subagents";
-import { websocketProxy } from "./websocket";
+import { websocketProxy, websocketRpc } from "./websocket";
 export interface Registry extends OwnerIdentity {
   protocol: 1;
   socket: string;
@@ -292,7 +292,17 @@ export async function backendRpc(
   params: Json,
   timeout = 10000,
 ): Promise<Json> {
-  const rpc = new RpcProcess(selfCommand("proxy", "--pane", pane), home());
+  return withBackendRpc(pane, timeout, (rpc) => rpc.call(method, params, timeout));
+}
+
+async function withBackendRpc<T>(
+  pane: string,
+  timeout: number,
+  run: (rpc: RpcClient) => Promise<T>,
+): Promise<T> {
+  const rpc = pane.startsWith("kite-harness-")
+    ? new RpcProcess(selfCommand("proxy", "--pane", pane), home())
+    : websocketRpc(readRegistry(pane).socket);
   try {
     await rpc.call(
       "initialize",
@@ -300,19 +310,13 @@ export async function backendRpc(
       timeout,
     );
     rpc.write({ method: "initialized" });
-    return await rpc.call(method, params, timeout);
+    return await run(rpc);
   } finally {
     rpc.close();
   }
 }
 async function createMacThread(pane: string, cwd: string, title: string): Promise<string> {
-  const rpc = new RpcProcess(selfCommand("proxy", "--pane", pane), home());
-  try {
-    await rpc.call("initialize", {
-      clientInfo: { name: "kite-host", version: "1" },
-      capabilities: { experimentalApi: true },
-    });
-    rpc.write({ method: "initialized" });
+  return withBackendRpc(pane, 40_000, async (rpc) => {
     const thread = string(
       object(
         object(
@@ -337,9 +341,7 @@ async function createMacThread(pane: string, cwd: string, title: string): Promis
       "new Codex thread was not persisted",
     );
     return thread;
-  } finally {
-    rpc.close();
-  }
+  });
 }
 export async function reportSessionBinding(
   pane: string,

@@ -66,13 +66,18 @@ export async function bridgeSocket(path: string): Promise<void> {
     socket.once("connect", resolve);
     socket.once("error", reject);
   });
+  const input = Bun.stdin.stream().getReader();
   const read = (async () => {
     for await (const data of Readable.toWeb(socket) as ReadableStream<Uint8Array>)
       process.stdout.write(data);
   })();
   const write = (async () => {
-    for await (const data of Bun.stdin.stream()) {
-      if (!socket.write(data)) await new Promise<void>((r) => socket.once("drain", r));
+    for (;;) {
+      const { done, value } = await input.read();
+      if (done) break;
+      await new Promise<void>((resolve, reject) => {
+        socket.write(value, (error) => (error ? reject(error) : resolve()));
+      });
     }
     socket.end();
   })();
@@ -80,6 +85,9 @@ export async function bridgeSocket(path: string): Promise<void> {
     await Promise.race([read, write]);
   } finally {
     socket.destroy();
+    // The client may keep stdin open after the owner disconnects.
+    await input.cancel().catch(() => {});
+    input.releaseLock();
   }
 }
 export async function requestJson(

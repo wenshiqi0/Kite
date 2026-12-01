@@ -46,3 +46,45 @@ test("a stale socket path or regular file is not a live backend", async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a managed proxy exits when its owner closes while the client input stays open", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-proxy-close-")),
+    path = join(root, "owner.sock"),
+    source = join(import.meta.dir, "../src/socket.ts");
+  let request = "";
+  const server = createServer((socket) => {
+    socket.once("data", (data) => {
+      request = data.toString();
+      socket.end("final response\n");
+    });
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(path, resolve);
+    });
+    const proxy = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `import { bridgeSocket } from ${JSON.stringify(source)}; await bridgeSocket(${JSON.stringify(path)});`,
+      ],
+      { stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      proxy.stdin.write("client request\n");
+      await proxy.stdin.flush();
+      const output = new Response(proxy.stdout).text();
+      const exit = await Promise.race([proxy.exited, Bun.sleep(2000).then(() => "still open")]);
+      expect(exit).toBe(0);
+      expect(await output).toBe("final response\n");
+      expect(request).toBe("client request\n");
+    } finally {
+      if (proxy.exitCode === null) proxy.kill();
+      await proxy.exited;
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});

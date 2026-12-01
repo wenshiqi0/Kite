@@ -290,7 +290,16 @@ test("discovery keeps the parent owner when a separate Codex child reports its i
       }),
     );
     const herdr = join(home, "herdr.ts"),
-      nativeRequests = join(home, "native-requests");
+      nativeRequests = join(home, "native-requests"),
+      unexpectedProxy = join(home, "unexpected-proxy"),
+      childAdapter = join(home, "child-adapter.ts");
+    writeFileSync(
+      childAdapter,
+      `import {writeFileSync} from "node:fs";
+writeFileSync(${JSON.stringify(unexpectedProxy)}, "child adapter was launched");
+process.exit(1);
+`,
+    );
     writeFileSync(
       herdr,
       `#!${process.execPath}
@@ -309,7 +318,7 @@ console.log(JSON.stringify({id:request.id,result}));
     chmodSync(herdr, 0o700);
     // SSH clients wait for a response before closing stdin.
     const bridgeProcess = Bun.spawn([process.execPath, cli, "herdr-api", "--herdr", herdr], {
-      env: env(home),
+      env: env(home, { KITE_HOST_BACKEND_PATH: childAdapter }),
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -323,6 +332,7 @@ console.log(JSON.stringify({id:request.id,result}));
       await bridgeProcess.stdin.flush();
       const response = object(parse(await new Response(bridgeProcess.stdout).text()));
       const agent = object(array(object(response.result).agents)[0]);
+      expect(existsSync(unexpectedProxy)).toBe(false);
       expect(response.id).toBe(23);
       expect(object(agent.agent_session).value).toBe(parent);
       expect(agent.terminal_id).toBe("parent-terminal");
@@ -972,7 +982,7 @@ for (const provider of ["dsh", "ply"] as const)
       }
     }, 15000);
   });
-test("Antigravity discovery uses native authentication and one owner restores the same conversation", async () => {
+test("Antigravity discovery stays passive and authenticated opens restore the same conversation", async () => {
   const home = fresh(),
     id = "a".repeat(32);
   const configured = {
@@ -993,7 +1003,20 @@ test("Antigravity discovery uses native authentication and one owner restores th
     return array(object(parse(result.stdout.toString())).providers).map(object);
   };
   const provider = "antigravity";
-  expect((await scan(configured)).some((row) => row.id === provider)).toBe(false);
+  expect(
+    (await scan({ ...configured, KITE_ENABLE_ANTIGRAVITY: "0" })).some(
+      (row) => row.id === provider,
+    ),
+  ).toBe(false);
+  expect(
+    (
+      await scan({
+        ...configured,
+        KITE_ANTIGRAVITY_COMMAND: JSON.stringify([join(home, "missing-agy")]),
+      })
+    ).some((row) => row.id === provider),
+  ).toBe(false);
+  expect((await scan(configured)).some((row) => row.id === provider)).toBe(true);
   expect((await scan(signedIn)).find((row) => row.id === provider)).toMatchObject({
     managed_chat: true,
     models: true,
@@ -1003,20 +1026,18 @@ test("Antigravity discovery uses native authentication and one owner restores th
     terminal: false,
   });
   const trace = join(home, "agy-fixture-methods");
-  expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual([
-    "initialize",
-    "session/list",
-    "initialize",
-    "session/list",
-  ]);
+  expect(existsSync(join(home, "agy-fixture-launches"))).toBe(false);
   const created = await command(
     home,
     ["catalog-write"],
     JSON.stringify({ revision: 0, sessions: [row(id, provider)] }),
   );
   expect(created.code).toBe(0);
-  const open = () =>
-    command(home, ["session-open", "--id", id, "--herdr", "unused"], undefined, signedIn);
+  const open = (extra = signedIn) =>
+    command(home, ["session-open", "--id", id, "--herdr", "unused"], undefined, extra);
+  const unauthenticated = await open({ ...signedIn, KITE_FIXTURE_AGY_SIGNED_IN: "0" });
+  expect(unauthenticated.code).not.toBe(0);
+  expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual(["initialize", "session/list"]);
   const reference = (value: Awaited<ReturnType<typeof open>>) => {
     expect(value.code, value.stderr.toString()).toBe(0);
     return object(object(object(parse(value.stdout.toString())).agent).agent_session);

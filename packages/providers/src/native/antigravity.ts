@@ -409,7 +409,13 @@ export class Antigravity extends AcpAdapter {
       const saved = this.options.saved === undefined ? undefined : object(this.options.saved);
       const sessionId = saved && string(saved.sessionId);
       if (sessionId !== undefined) check(UUID.test(sessionId), "invalid Antigravity session ID");
-      const listed = sessionId ? await this.listed(sessionId) : false;
+      let listed = false;
+      if (sessionId) {
+        listed = await this.listed(sessionId);
+      } else {
+        // Verify sign-in before creating a native session.
+        await this.list();
+      }
       const useLoad = Boolean(
         sessionId && saved?.hasHistory === true && !listed && this.supportsLoad,
       );
