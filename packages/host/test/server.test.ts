@@ -290,7 +290,16 @@ test("discovery keeps the parent owner when a separate Codex child reports its i
       }),
     );
     const herdr = join(home, "herdr.ts"),
-      nativeRequests = join(home, "native-requests");
+      nativeRequests = join(home, "native-requests"),
+      unexpectedProxy = join(home, "unexpected-proxy"),
+      childAdapter = join(home, "child-adapter.ts");
+    writeFileSync(
+      childAdapter,
+      `import {writeFileSync} from "node:fs";
+writeFileSync(${JSON.stringify(unexpectedProxy)}, "child adapter was launched");
+process.exit(1);
+`,
+    );
     writeFileSync(
       herdr,
       `#!${process.execPath}
@@ -309,7 +318,7 @@ console.log(JSON.stringify({id:request.id,result}));
     chmodSync(herdr, 0o700);
     // SSH clients wait for a response before closing stdin.
     const bridgeProcess = Bun.spawn([process.execPath, cli, "herdr-api", "--herdr", herdr], {
-      env: env(home),
+      env: env(home, { KITE_HOST_BACKEND_PATH: childAdapter }),
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -323,6 +332,7 @@ console.log(JSON.stringify({id:request.id,result}));
       await bridgeProcess.stdin.flush();
       const response = object(parse(await new Response(bridgeProcess.stdout).text()));
       const agent = object(array(object(response.result).agents)[0]);
+      expect(existsSync(unexpectedProxy)).toBe(false);
       expect(response.id).toBe(23);
       expect(object(agent.agent_session).value).toBe(parent);
       expect(agent.terminal_id).toBe("parent-terminal");

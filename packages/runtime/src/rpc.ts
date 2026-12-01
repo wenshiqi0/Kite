@@ -19,8 +19,13 @@ export class RpcTimeoutError extends Error {
     super("native request timed out; delivery may have occurred");
   }
 }
-export class RpcProcess {
-  readonly child: Bun.Subprocess<"pipe", "pipe", "ignore">;
+interface RpcTransport {
+  incoming: AsyncIterable<string | Uint8Array>;
+  write(data: string): void;
+  close(): void;
+  alive?(): boolean;
+}
+export class RpcClient {
   private counter = 0;
   private pending = new Map<
     string | number,
@@ -33,32 +38,23 @@ export class RpcProcess {
   >();
   private closed = false;
   constructor(
-    command: string[],
-    cwd: string,
+    private transport: RpcTransport,
     private notification: (value: RpcMessage) => void = () => {},
     private request: (value: RpcMessage) => void = () => {},
-    env: NodeJS.ProcessEnv = process.env,
   ) {
-    this.child = Bun.spawn(command, {
-      cwd,
-      env: { ...env },
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "ignore",
-      detached: true,
-    });
-    void this.read().catch(() => this.close());
-    void this.child.exited.then(() => this.close());
+    void this.read().then(
+      () => this.close(),
+      () => this.close(),
+    );
   }
   alive(): boolean {
-    return !this.closed && this.child.exitCode === null && this.child.signalCode === null;
+    return !this.closed && (this.transport.alive?.() ?? true);
   }
   write(value: RpcMessage): void {
     check(!this.closed, "native runtime is closed");
     const data = `${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`;
     check(Buffer.byteLength(data) <= RPC_LIMIT, "native request exceeds limit");
-    this.child.stdin.write(data);
-    void this.child.stdin.flush();
+    this.transport.write(data);
   }
   call(
     method: string,
@@ -107,8 +103,8 @@ export class RpcProcess {
     }
   }
   private async read(): Promise<void> {
-    for await (const line of lines(this.child.stdout, RPC_LIMIT)) {
-      const value = object(parse(line));
+    for await (const line of this.transport.incoming) {
+      const value = object(parse(typeof line === "string" ? line : Buffer.from(line).toString()));
       if (value.id !== undefined && !value.method) {
         check(typeof value.id === "string" || typeof value.id === "number", "invalid RPC ID");
         const p = this.pending.get(value.id);
@@ -133,13 +129,51 @@ export class RpcProcess {
       p.reject(p.cancellation ?? new Error("native runtime disconnected"));
     }
     this.pending.clear();
-    this.child.stdin.end();
-    if (this.child.exitCode === null && this.child.signalCode === null) {
-      try {
-        process.kill(-this.child.pid, "SIGTERM");
-      } catch {
-        this.child.kill();
-      }
-    }
+    this.transport.close();
+  }
+}
+
+export class RpcProcess extends RpcClient {
+  readonly child: Bun.Subprocess<"pipe", "pipe", "ignore">;
+  constructor(
+    command: string[],
+    cwd: string,
+    notification?: (value: RpcMessage) => void,
+    request?: (value: RpcMessage) => void,
+    env: NodeJS.ProcessEnv = process.env,
+  ) {
+    const child = Bun.spawn(command, {
+      cwd,
+      env: { ...env },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "ignore",
+      detached: true,
+    });
+    const alive = () => child.exitCode === null && child.signalCode === null;
+    super(
+      {
+        incoming: lines(child.stdout, RPC_LIMIT),
+        alive,
+        write(data) {
+          child.stdin.write(data);
+          void child.stdin.flush();
+        },
+        close() {
+          child.stdin.end();
+          if (alive()) {
+            try {
+              process.kill(-child.pid, "SIGTERM");
+            } catch {
+              child.kill();
+            }
+          }
+        },
+      },
+      notification,
+      request,
+    );
+    this.child = child;
+    void child.exited.then(() => this.close());
   }
 }

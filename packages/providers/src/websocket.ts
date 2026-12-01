@@ -3,6 +3,7 @@ import { createConnection, type Socket } from "node:net";
 import { Readable } from "node:stream";
 import { check } from "@kite/protocol";
 import { lines } from "@kite/runtime";
+import { RpcClient } from "@kite/runtime/rpc";
 
 const LIMIT = 2 * 1024 * 1024;
 class Bytes {
@@ -29,12 +30,10 @@ class Bytes {
     return Buffer.concat(parts, count);
   }
 }
-async function write(socket: Socket, data: Uint8Array): Promise<void> {
-  if (!socket.write(data))
-    await new Promise<void>((resolve, reject) => {
-      socket.once("drain", resolve);
-      socket.once("error", reject);
-    });
+function write(socket: Socket, data: Uint8Array): Promise<void> {
+  return new Promise((resolve, reject) => {
+    socket.write(data, (error) => (error ? reject(error) : resolve()));
+  });
 }
 export function maskedFrame(opcode: number, data: Buffer): Buffer {
   const mask = randomBytes(4),
@@ -52,19 +51,22 @@ export function maskedFrame(opcode: number, data: Buffer): Buffer {
   for (let i = 0; i < payload.length; i++) payload[i] = (payload[i] ?? 0) ^ (mask[i % 4] ?? 0);
   return Buffer.concat([prefix, mask, payload]);
 }
-export async function websocketProxy(
-  path: string,
-  source: ReadableStream<Uint8Array> = Bun.stdin.stream(),
-  output: (data: Buffer) => void = (data) => {
-    process.stdout.write(data);
-  },
-): Promise<void> {
-  const socket = createConnection(path);
-  socket.setTimeout(20000, () => socket.destroy(new Error("backend handshake timed out")));
-  try {
+class WebSocketConnection {
+  private socket: Socket;
+  private ready: Promise<Bytes>;
+
+  constructor(path: string) {
+    this.socket = createConnection(path);
+    this.ready = this.handshake();
+  }
+
+  private async handshake(): Promise<Bytes> {
+    const socket = this.socket;
+    socket.setTimeout(20000, () => socket.destroy(new Error("backend handshake timed out")));
     await new Promise<void>((resolve, reject) => {
       socket.once("connect", resolve);
       socket.once("error", reject);
+      socket.once("close", () => reject(new Error("backend disconnected")));
     });
     const bytes = new Bytes(socket),
       key = randomBytes(16).toString("base64");
@@ -97,56 +99,96 @@ export async function websocketProxy(
       "WebSocket handshake rejected",
     );
     socket.setTimeout(0);
+    return bytes;
+  }
+
+  async send(opcode: number, data: Buffer): Promise<void> {
+    await this.ready;
+    await write(this.socket, maskedFrame(opcode, data));
+  }
+
+  async *messages(): AsyncGenerator<Buffer> {
+    const bytes = await this.ready;
+    let fragments: Buffer[] = [],
+      total = 0,
+      continuing = false;
+    while (true) {
+      const h = await bytes.exact(2),
+        a = h[0] ?? 0,
+        b = h[1] ?? 0,
+        opcode = a & 15,
+        final = Boolean(a & 128);
+      check(!(a & 0x70) && !(b & 128), "invalid server WebSocket frame");
+      let size = b & 127;
+      if (size === 126) size = (await bytes.exact(2)).readUInt16BE();
+      else if (size === 127) {
+        const big = (await bytes.exact(8)).readBigUInt64BE();
+        check(big <= BigInt(LIMIT), "oversized backend frame");
+        size = Number(big);
+      }
+      check(size <= LIMIT && total + size <= LIMIT, "oversized backend frame");
+      check(opcode < 8 || (final && size <= 125), "invalid control frame");
+      const data = await bytes.exact(size);
+      if (opcode === 8) {
+        await this.send(8, data.subarray(0, 125));
+        return;
+      }
+      if (opcode === 9) {
+        await this.send(10, data);
+        continue;
+      }
+      if (opcode === 10) continue;
+      check([0, 1].includes(opcode) && (opcode === 0) === continuing, "unexpected backend frame");
+      fragments.push(data);
+      total += data.length;
+      continuing = !final;
+      if (final) {
+        const result = Buffer.concat(fragments);
+        check(!result.includes(10), "invalid JSONL frame");
+        yield result;
+        fragments = [];
+        total = 0;
+      }
+    }
+  }
+
+  close(): void {
+    this.socket.destroy();
+  }
+}
+
+export function websocketRpc(path: string): RpcClient {
+  const connection = new WebSocketConnection(path);
+  return new RpcClient({
+    incoming: connection.messages(),
+    write(data) {
+      const message = Buffer.from(data.slice(0, -1));
+      check(message.length <= LIMIT, "line exceeds limit");
+      void connection.send(1, message).catch(() => connection.close());
+    },
+    close: () => connection.close(),
+  });
+}
+
+export async function websocketProxy(
+  path: string,
+  source: ReadableStream<Uint8Array> = Bun.stdin.stream(),
+  output: (data: Buffer) => void = (data) => {
+    process.stdout.write(data);
+  },
+): Promise<void> {
+  const connection = new WebSocketConnection(path);
+  try {
     const input = (async () => {
-      for await (const line of lines(source, LIMIT))
-        await write(socket, maskedFrame(1, Buffer.from(line)));
-      await write(socket, maskedFrame(8, Buffer.alloc(0)));
+      for await (const line of lines(source, LIMIT)) await connection.send(1, Buffer.from(line));
+      await connection.send(8, Buffer.alloc(0));
     })();
     const receive = (async () => {
-      let fragments: Buffer[] = [],
-        total = 0,
-        continuing = false;
-      while (true) {
-        const h = await bytes.exact(2),
-          a = h[0] ?? 0,
-          b = h[1] ?? 0,
-          opcode = a & 15,
-          final = Boolean(a & 128);
-        check(!(a & 0x70) && !(b & 128), "invalid server WebSocket frame");
-        let size = b & 127;
-        if (size === 126) size = (await bytes.exact(2)).readUInt16BE();
-        else if (size === 127) {
-          const big = (await bytes.exact(8)).readBigUInt64BE();
-          check(big <= BigInt(LIMIT), "oversized backend frame");
-          size = Number(big);
-        }
-        check(size <= LIMIT && total + size <= LIMIT, "oversized backend frame");
-        check(opcode < 8 || (final && size <= 125), "invalid control frame");
-        const data = await bytes.exact(size);
-        if (opcode === 8) {
-          await write(socket, maskedFrame(8, data.subarray(0, 125)));
-          return;
-        }
-        if (opcode === 9) {
-          await write(socket, maskedFrame(10, data));
-          continue;
-        }
-        if (opcode === 10) continue;
-        check([0, 1].includes(opcode) && (opcode === 0) === continuing, "unexpected backend frame");
-        fragments.push(data);
-        total += data.length;
-        continuing = !final;
-        if (final) {
-          const result = Buffer.concat(fragments);
-          check(!result.includes(10), "invalid JSONL frame");
-          output(Buffer.concat([result, Buffer.from("\n")]));
-          fragments = [];
-          total = 0;
-        }
-      }
+      for await (const message of connection.messages())
+        output(Buffer.concat([message, Buffer.from("\n")]));
     })();
     await Promise.race([input, receive]);
   } finally {
-    socket.destroy();
+    connection.close();
   }
 }
