@@ -175,7 +175,7 @@ async function probe(provider: ManagedProvider): Promise<void> {
   });
   native.close();
 }
-export async function providers(): Promise<Json[]> {
+export async function providers({ checkAntigravityAuth = true } = {}): Promise<Json[]> {
   const values = Object.fromEntries(
     Object.entries(process.env).filter(
       ([key]) =>
@@ -190,10 +190,8 @@ export async function providers(): Promise<Json[]> {
         ].includes(key),
     ),
   );
-  const file = join(
-    harnessRoot(),
-    `probe-${sha256(JSON.stringify(Object.entries(values).sort()))}.json`,
-  );
+  const key = sha256(JSON.stringify(Object.entries(values).sort()));
+  const file = join(harnessRoot(), `probe-${checkAntigravityAuth ? "" : "inventory-"}${key}.json`);
   try {
     const value = object(readJson(file));
     if (Date.now() - Number(value.at) < 20000) return array(value.rows);
@@ -203,7 +201,9 @@ export async function providers(): Promise<Json[]> {
   const rows = await Promise.all(
     PROVIDERS.map(async (p) => {
       try {
-        if (isManagedProvider(p)) await probe(p);
+        // Passive session refresh must not trigger operating-system credential prompts.
+        if (p === "antigravity" && !checkAntigravityAuth) configuration(p);
+        else if (isManagedProvider(p)) await probe(p);
         else if (!Bun.which(p)) return null;
         if (p === "codex" && process.platform === "darwin") {
           const version = (await run(["codex", "--version"], { timeout: 10000 })).stdout.toString();
