@@ -38,6 +38,7 @@ test("produces identical archives with only distribution files and a standalone 
       "host-manifest.json",
       "install.js",
       "strings.json",
+      "kite-antigravity-dbus.service",
       "LICENSE",
       "skills/kite/SKILL.md",
       ...["ready", "degraded", "offline", "busy"].map((state) => `icons/kite-${state}.png`),
@@ -50,6 +51,9 @@ test("produces identical archives with only distribution files and a standalone 
   expect(manifest.runtime).toBe("bun");
   expect(manifest.installer).toBe("install.js");
   expect(manifest.nodeApi).toBe(1);
+  expect(
+    (await command(["tar", "-xzOf", a, `${prefix}/kite-antigravity-dbus.service`])).stdout,
+  ).toBe(readFileSync("desktop/linux/kite-antigravity-dbus.service", "utf8"));
   const headers = gunzipSync(readFileSync(a));
   for (let offset = 0; headers[offset]; ) {
     const number = (start: number, length: number) =>

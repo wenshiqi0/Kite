@@ -1,0 +1,27 @@
+[Unit]
+Description=Kite Antigravity desktop D-Bus filter
+Requires=dbus.socket
+After=dbus.socket
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/xdg-dbus-proxy unix:path=%t/bus %t/kite-antigravity-dbus/bus \
+    --filter --talk=org.xfce.Xfconf --see=org.freedesktop.secrets \
+    --call=org.freedesktop.secrets=org.freedesktop.DBus.Properties.Get \
+    --call=org.freedesktop.secrets=org.freedesktop.DBus.Properties.GetAll \
+    --call=org.freedesktop.secrets=org.freedesktop.Secret.Service.OpenSession \
+    --call=org.freedesktop.secrets=org.freedesktop.Secret.Service.SearchItems \
+    --call=org.freedesktop.secrets=org.freedesktop.Secret.Service.GetSecrets \
+    --call=org.freedesktop.secrets=org.freedesktop.Secret.Service.ReadAlias \
+    --call=org.freedesktop.secrets=org.freedesktop.Secret.Service.Unlock \
+    --call=org.freedesktop.secrets=org.freedesktop.Secret.Collection.SearchItems \
+    --call=org.freedesktop.secrets=org.freedesktop.Secret.Item.GetSecret \
+    --call=org.freedesktop.secrets=org.freedesktop.Secret.Session.Close
+Restart=on-failure
+RestartSec=1s
+RuntimeDirectory=kite-antigravity-dbus
+RuntimeDirectoryMode=0700
+UMask=0077
+
+[Install]
+WantedBy=default.target

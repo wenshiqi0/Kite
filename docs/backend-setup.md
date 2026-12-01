@@ -44,9 +44,31 @@ Use a Kite client and host node with Antigravity support. Install Antigravity CL
 
 In the host's private `~/.config/kite/node.json`, add `"KITE_ENABLE_ANTIGRAVITY": "1"` to the existing `environment` object. Kite looks up `agy` on the host PATH and in `~/.local/bin`. For another location, set `KITE_ANTIGRAVITY_COMMAND` to a JSON argv string such as `["/absolute/path/to/agy","acp"]`.
 
-Refresh the host connection and choose **Antigravity** in **New session**. Kite verifies that the CLI can list sessions before showing it. Models, thinking levels and modes come from Antigravity. Kite stores the chat and tool output for sessions created through Kite and resumes the original Antigravity session when you return.
+Refresh the host connection and choose **Antigravity** in **New session**. Kite checks the launch command during discovery and lists Antigravity sessions when opening or restoring a session. Models, thinking levels and modes come from Antigravity. Kite stores the chat and tool output for sessions created through Kite and resumes the original Antigravity session when you return.
 
 For Gemini API key authentication, configure Antigravity's `modelProvider` as `gemini` and supply `GEMINI_API_KEY` to the host service. For ADC, set `AGY_ADC_AUTH` after configuring the host's application default credentials. [Google authentication guide](https://antigravity.google/docs/install?tab=cli).
+
+### Filter automatic Keyring prompts on Linux
+
+Hosts using the systemd user bus can opt in to the Antigravity D-Bus filter. Install `xdg-dbus-proxy` and run these commands as the Kite Node user from the extracted Linux host archive.
+
+```sh
+install -Dm644 kite-antigravity-dbus.service "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/kite-antigravity-dbus.service"
+systemctl --user daemon-reload
+systemctl --user enable --now kite-antigravity-dbus.service
+```
+
+Set `KITE_ANTIGRAVITY_COMMAND` in the existing `environment` object in `~/.config/kite/node.json`. Use the host user's numeric UID and the absolute path to its Antigravity CLI.
+
+```json
+{
+  "KITE_ANTIGRAVITY_COMMAND": "[\"/usr/bin/env\",\"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/kite-antigravity-dbus/bus\",\"/home/kite/.local/bin/agy\",\"acp\"]"
+}
+```
+
+The proxy allows Xfce settings and the Secret Service methods used to find and read accessible credentials. It rejects the method that opens an unlock dialog. Tools that call the desktop bus directly need their services in the allowlist. Kite desktop tools use the host node's X11 connection.
+
+The launch command applies when a Kite-managed Antigravity process starts, including for quota queries. An existing owner picks up the command the next time it is started. When authentication is needed, run `agy acp --login` directly in the host terminal.
 
 ## Sessions and model questions
 
