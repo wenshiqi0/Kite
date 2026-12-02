@@ -98,37 +98,105 @@ async function rawHerdrRequest(binary: string, request: ObjectValue): Promise<Ob
   return result;
 }
 
-/** A descendant's SessionStart hook can inherit its parent's Herdr pane identity. */
+export function codexAgentStatus(status: ObjectValue, current: unknown): string | undefined {
+  const type = optionalString(status.type);
+  if (type === "active") {
+    const flags = Array.isArray(status.activeFlags) ? status.activeFlags : [];
+    return flags.includes("waitingOnApproval") || flags.includes("waitingOnUserInput")
+      ? "blocked"
+      : "working";
+  }
+  if (type === "idle") return current === "done" ? "done" : "idle";
+  if (type === "systemError") return "failed";
+  return undefined;
+}
+
+/** Reconcile Kite-managed Codex pane identity and status against the authoritative owner. */
 export async function reconcileAgentSessions(
   agents: ObjectValue[],
-  loadedThreads: (pane: string) => Promise<string[] | undefined> = async (pane) => {
-    if (!existsSync(registryPath(pane))) return undefined;
-    readRegistry(pane);
-    return array(object(await backendRpc(pane, "thread/loaded/list", {}, 2000)).data).map(string);
-  },
+  loadedThreads?: (pane: string) => Promise<string[] | undefined>,
+  readThreadStatus?: (pane: string, thread: string) => Promise<ObjectValue | undefined>,
 ): Promise<ObjectValue[]> {
   return Promise.all(
     agents.map(async (agent) => {
       if (agent.agent !== "codex" || typeof agent.pane_id !== "string") return agent;
-      let loaded: string[] | undefined;
-      try {
-        loaded = await loadedThreads(agent.pane_id);
-      } catch {
-        // Keep the terminal, but do not attach an unverified child's history or input.
-        return { ...agent, agent_session: null, interactive_ready: false };
-      }
-      if (loaded === undefined) return agent; // External, non-managed Codex terminal.
+      const pane = agent.pane_id;
       const reference = agent.agent_session ? object(agent.agent_session) : undefined,
-        reported = reference?.agent === "codex" && reference.kind === "id" ? reference.value : null,
-        thread =
-          typeof reported === "string" && loaded.includes(reported)
-            ? reported
-            : loaded.length === 1
-              ? loaded[0]
-              : undefined;
-      if (!thread) return { ...agent, agent_session: null, interactive_ready: false };
+        reported = reference?.agent === "codex" && reference.kind === "id" ? reference.value : null;
+      const resolveThread = (loaded: string[]) =>
+        typeof reported === "string" && loaded.includes(reported)
+          ? reported
+          : loaded.length === 1
+            ? loaded[0]
+            : undefined;
+      let loaded: string[] | undefined;
+      let thread: string | undefined;
+      let status: ObjectValue | undefined;
+      if (loadedThreads) {
+        try {
+          loaded = await loadedThreads(pane);
+        } catch {
+          // Keep the terminal, but do not attach an unverified child's history or input.
+          return { ...agent, agent_session: null, interactive_ready: false };
+        }
+        if (loaded === undefined) return agent; // External, non-managed Codex terminal.
+        thread = resolveThread(loaded);
+        if (thread && readThreadStatus) {
+          try {
+            status = await readThreadStatus(pane, thread);
+          } catch {
+            /* preserve reported terminal status when owner status read fails */
+          }
+        }
+      } else {
+        if (!existsSync(registryPath(pane))) return agent; // External, non-managed Codex terminal.
+        try {
+          readRegistry(pane);
+          ({ loaded, thread, status } = await withBackendRpc(pane, 2000, async (rpc) => {
+            const loadedList = array(
+              object(await rpc.call("thread/loaded/list", {}, 2000)).data,
+            ).map(string);
+            const activeThread = resolveThread(loadedList);
+            let threadStatus: ObjectValue | undefined;
+            if (activeThread) {
+              try {
+                const read = object(
+                  object(
+                    await rpc.call(
+                      "thread/read",
+                      { threadId: activeThread, includeTurns: false },
+                      2000,
+                    ),
+                  ).thread,
+                );
+                if (read.id === activeThread && read.status) threadStatus = object(read.status);
+              } catch {
+                /* preserve reported terminal status when owner status read fails */
+              }
+            }
+            return { loaded: loadedList, thread: activeThread, status: threadStatus };
+          }));
+        } catch {
+          // Keep the terminal, but do not attach an unverified child's history or input.
+          return { ...agent, agent_session: null, interactive_ready: false };
+        }
+      }
+      if (!thread) {
+        const idleUnloaded =
+          loaded.length === 0 &&
+          !agent.launch_pending &&
+          ["working", "blocked"].includes(String(agent.agent_status));
+        return {
+          ...agent,
+          agent_session: null,
+          interactive_ready: false,
+          ...(idleUnloaded ? { agent_status: "idle" } : {}),
+        };
+      }
+      const reconciled = status ? codexAgentStatus(status, agent.agent_status) : undefined;
       return {
         ...agent,
+        ...(reconciled ? { agent_status: reconciled } : {}),
         agent_session: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
       };
     }),

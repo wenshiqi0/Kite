@@ -17,7 +17,9 @@ Bun.serve({
       const request = object(parse(String(body)));
       if (request.id === undefined) return;
       check(
-        ["initialize", "thread/loaded/list", "thread/list"].includes(String(request.method)),
+        ["initialize", "thread/loaded/list", "thread/read", "thread/list"].includes(
+          String(request.method),
+        ),
         "unexpected mutation",
       );
       appendFileSync(requests, `${request.method}\n`);
@@ -29,20 +31,27 @@ Bun.serve({
               ? {}
               : request.method === "thread/loaded/list"
                 ? { data: [thread] }
-                : {
-                    data: object(request.params).archived
-                      ? []
-                      : [
-                          {
-                            id: child,
-                            parentThreadId: thread,
-                            agentNickname: "Worker",
-                            status: { type: "active", activeFlags: [] },
-                            updatedAt: 1793800000,
-                          },
-                        ],
-                    nextCursor: null,
-                  },
+                : request.method === "thread/read"
+                  ? {
+                      thread: {
+                        id: object(request.params).threadId,
+                        status: { type: "idle" },
+                      },
+                    }
+                  : {
+                      data: object(request.params).archived
+                        ? []
+                        : [
+                            {
+                              id: child,
+                              parentThreadId: thread,
+                              agentNickname: "Worker",
+                              status: { type: "active", activeFlags: [] },
+                              updatedAt: 1793800000,
+                            },
+                          ],
+                      nextCursor: null,
+                    },
         }),
       );
     },
