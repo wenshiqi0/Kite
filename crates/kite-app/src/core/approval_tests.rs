@@ -81,6 +81,12 @@ impl server::Handler for Peer {
         }
         if command.contains("session-open") {
             let agent = lock(&self.opened).clone();
+            if let Some(details) = agent["startup_error"].as_str() {
+                session.extended_data(channel, 1, details.as_bytes().to_vec())?;
+                session.exit_status_request(channel, 1)?;
+                session.eof(channel)?;
+                return session.close(channel);
+            }
             return finish(session, channel, json!({"agent":agent}));
         }
         if command.ends_with("catalog-read") {
@@ -777,6 +783,27 @@ async fn a_notice_routes_a_waiting_request_to_its_own_conversation() {
         core.read_live(&ConversationKey::new("owned-host", "gone"), |_| ())
             .is_none()
     );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn a_startup_failure_reports_its_cause_only_in_the_selected_conversation() {
+    let fixture = Fixture::start("ply").await;
+    let core = &fixture.core;
+    let key = ConversationKey::new("owned-host", "failed-start");
+    let details = "Provider connection timed out during session initialization";
+    *lock(&fixture.opened) = json!({ "startup_error": details });
+    core.select(Some(key), |_| {});
+    assert!(
+        core.activate_session(&fixture.connection, "failed-start")
+            .await
+            .is_err()
+    );
+    let failed = core.snapshot().failure.unwrap();
+    assert_eq!(failed.code, FailureCode::AgentStart);
+    assert!(failed.details.contains(details));
+    core.select(Some(ConversationKey::new("owned-host", "other")), |_| {});
+    assert!(core.snapshot().failure.is_none());
     fixture.stop().await;
 }
 

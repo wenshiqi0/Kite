@@ -862,7 +862,24 @@ impl AppCore {
         .await
     }
     pub(super) async fn activate_session(&self, c: &Connected, id: &str) -> Result<(), AppError> {
-        let agent = Repository::new(&c.ssh).resume(id, &c.path).await?;
+        let key = ConversationKey::new(&c.host.id, id);
+        let agent = match Repository::new(&c.ssh).resume(id, &c.path).await {
+            Ok(agent) => agent,
+            Err(error) => {
+                self.update_state(|state| {
+                    if state.selected.as_ref() == Some(&key) {
+                        state.snapshot.failure = Some(Failure {
+                            code: FailureCode::AgentStart,
+                            details: error.to_string(),
+                            username: c.host.username.clone(),
+                            trusted: String::new(),
+                            presented: String::new(),
+                        });
+                    }
+                });
+                return Err(error.into());
+            }
+        };
         let catalog = Repository::new(&c.ssh).archive(id, false).await?;
         self.install_catalog(&c.host.id, &catalog)?;
         lock(&self.session_book)
@@ -880,10 +897,10 @@ impl AppCore {
                     pane: agent.pane_id.clone(),
                     workspace: agent.workspace_id.clone(),
                     since: Instant::now(),
+                    conversation: Some(key.clone()),
                 },
             );
         }
-        let key = ConversationKey::new(&c.host.id, id);
         self.select_state(Some(key.clone()), |state| {
             state.snapshot.agents = agents;
             state.snapshot.failure = None;

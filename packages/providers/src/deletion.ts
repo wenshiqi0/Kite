@@ -14,6 +14,7 @@ import {
   array,
   type Catalog,
   check,
+  isManagedProvider,
   type ObjectValue,
   object,
   type Provider,
@@ -34,7 +35,7 @@ import {
   sessionLock,
 } from "./catalog";
 import { api, backendRpc, ownerLock, readRegistry, registryPath, sameReference } from "./codex";
-import { harnessDirectory, harnessInfo } from "./harness";
+import { harnessDirectory, harnessInfo, newHarnessThread } from "./harness";
 
 export interface SessionTerminator {
   ownerLock(record: SessionRecord): string;
@@ -266,7 +267,8 @@ export function sessionTerminators(binary: string): Record<Provider, SessionTerm
   };
   const managed: SessionTerminator = {
     ownerLock: (record) => join(harnessDirectory(string(record.reference?.value)), "owner.lock"),
-    sharesOwner: (record, other) => same(record.reference, other.reference),
+    sharesOwner: (record, other) =>
+      Boolean(record.reference && same(record.reference, other.reference)),
     terminate: async (record): Promise<Reference | undefined> => {
       const ref = record.reference;
       check(
@@ -321,15 +323,16 @@ export async function sessionDelete(
   adapters: Partial<Record<Provider, SessionTerminator>> = sessionTerminators(binary),
 ): Promise<Catalog> {
   return locked(sessionLock(id), async () => {
-    const record = (await catalogRead()).sessions.find((r) => r.id === id);
-    if (!record) return catalogRead();
+    const saved = (await catalogRead()).sessions.find((r) => r.id === id);
+    if (!saved) return catalogRead();
+    const record = deletionTarget(saved);
     const adapter = adapters[record.provider];
     const remove = () =>
       locked(join(catalogRoot(), "sessions.lock"), async () => {
         const catalog = catalogUnlocked(),
           current = catalog.sessions.find((r) => r.id === id),
           peers = catalog.sessions.filter((r) => r.id !== id);
-        check(same(record, current), "session changed during deletion");
+        check(same(saved, current), "session changed during deletion");
         check(
           !peers.some((r) => record.reference && same(record.reference, r.reference)),
           "session owner is shared",
@@ -354,4 +357,16 @@ export async function sessionDelete(
       });
     return record.pane_id && adapter ? locked(adapter.ownerLock(record), remove) : remove();
   });
+}
+
+function deletionTarget(record: SessionRecord): SessionRecord {
+  if (!isManagedProvider(record.provider) || record.pane_id || record.reference) return record;
+  // Startup may have launched an owner before it could attach its identity to the catalog.
+  const thread = newHarnessThread(record.id);
+  if (!existsSync(join(harnessDirectory(thread), "session.json"))) return record;
+  return {
+    ...record,
+    pane_id: `kite-harness-${thread}`,
+    reference: { source: "kite:harness", agent: record.provider, kind: "id", value: thread },
+  };
 }

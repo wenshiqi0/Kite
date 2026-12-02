@@ -2,7 +2,17 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { sanitizedProxyEnv } from "../src/native/acp";
 import { Antigravity } from "../src/native/antigravity";
+
+test("keeps the SOCKS fallback unless both protocols have HTTP proxies", () => {
+  const fallback = { ALL_PROXY: "socks5h://127.0.0.1:1080" };
+  const http = { http_proxy: "http://127.0.0.1:8080" };
+  const https = { HTTPS_PROXY: "http://127.0.0.1:8080" };
+  expect(sanitizedProxyEnv({ ...fallback, ...http })).toEqual({ ...fallback, ...http });
+  expect(sanitizedProxyEnv({ ...fallback, ...https })).toEqual({ ...fallback, ...https });
+  expect(sanitizedProxyEnv({ ...fallback, ...http, ...https })).toEqual({ ...http, ...https });
+});
 
 test("Antigravity waits for the native prompt result without a turn deadline", async () => {
   const root = mkdtempSync(join(tmpdir(), "kite-antigravity-test-"));
@@ -27,7 +37,7 @@ test("Antigravity waits for the native prompt result without a turn deadline", a
   try {
     await agy.initialize();
     await agy.run([{ type: "text", text: "continue" }], agy.currentModel, agy.currentEffort);
-    expect(call.mock.calls.find(([method]) => method === "session/new")?.[2]).toBe(15_000);
+    expect(call.mock.calls.find(([method]) => method === "session/new")?.[2]).toBe(20_000);
     expect(call.mock.calls.find(([method]) => method === "session/prompt")?.[2]).toBeNull();
   } finally {
     call.mockRestore();

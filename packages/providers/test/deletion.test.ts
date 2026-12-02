@@ -27,6 +27,8 @@ function record(archived = false): SessionRecord {
     archived,
     pane_id: "owned:p1",
     terminal_id: "owned-terminal",
+    workspace_id: "",
+    agent_name: "",
     reference: { source: "herdr:codex", agent: "codex", kind: "id", value: crypto.randomUUID() },
   };
 }

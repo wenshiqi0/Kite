@@ -22,9 +22,9 @@ import {
   kiteMcpServers,
 } from "../kite-context";
 import { permissionValues } from "../permissions";
-import { AcpAdapter } from "./acp";
+import { AcpAdapter, sanitizedProxyEnv } from "./acp";
 
-const SESSION_LIST_TIMEOUT_MS = 12_000;
+const SESSION_LIST_TIMEOUT_MS = 20_000;
 const USAGE_TIMEOUT_MS = 20_000;
 const SKIP_PERMISSIONS = "--dangerously-skip-permissions";
 const COMMAND_WAIT_MS = 400;
@@ -290,6 +290,7 @@ function decodeUsageResponse(stdout: string, stderr: string, code: number): Obje
 export async function readAntigravityUsage(command: string[], cwd: string): Promise<ObjectValue> {
   const { stdout, stderr, code } = await run(usageCommand(command), {
     cwd,
+    env: sanitizedProxyEnv(),
     timeout: USAGE_TIMEOUT_MS,
     allowFailure: true,
   });
@@ -436,7 +437,7 @@ export class Antigravity extends AcpAdapter {
             ...(sessionId ? { sessionId } : {}),
             ...(meta ? { _meta: meta } : {}),
           }),
-          15000,
+          20_000,
         ),
       );
       const id =

@@ -32,6 +32,7 @@ import {
 } from "@kite/runtime";
 import { listening, nativeModelId, requestJson } from "@kite/runtime/socket";
 import { connectNative } from "./native";
+export const HARNESS_STARTUP_TIMEOUT_EXIT = 124;
 export const harnessRoot = () => {
   const path = process.env.KITE_HARNESS_STATE_DIR || join(home(), ".local/state/kite/harnesses");
   check(isAbsolute(path), "harness state directory must be absolute");
@@ -41,6 +42,16 @@ export const harnessDirectory = (thread: string) => {
   check(UUID.test(thread), "invalid harness reference");
   return join(harnessRoot(), thread);
 };
+export function newHarnessThread(id: string): string {
+  const digest = sha256(id);
+  return [
+    digest.slice(0, 8),
+    digest.slice(8, 12),
+    digest.slice(12, 16),
+    digest.slice(16, 20),
+    digest.slice(20, 32),
+  ].join("-");
+}
 export interface HarnessInfo {
   id: string;
   thread: string;
@@ -280,16 +291,8 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
     "invalid managed session reference",
   );
   // A retry can find the same owner even if startup succeeded after its caller disconnected.
-  const digest = sha256(record.id),
-    newThread = [
-      digest.slice(0, 8),
-      digest.slice(8, 12),
-      digest.slice(12, 16),
-      digest.slice(16, 20),
-      digest.slice(20, 32),
-    ].join("-");
   const conf = configuration(record.provider),
-    thread = reference?.value ?? newThread,
+    thread = reference?.value ?? newHarnessThread(record.id),
     path = privateDir(harnessDirectory(thread));
   if (await listening(join(path, "owner.sock"))) {
     const info = harnessInfo(readJson(join(path, "session.json")));
@@ -349,7 +352,11 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
   closeSync(log);
   child.unref();
   for (let i = 0; i < 300; i++) {
-    check(child.exitCode === null, "harness owner initialization failed");
+    if (child.exitCode === HARNESS_STARTUP_TIMEOUT_EXIT) break;
+    check(
+      child.exitCode === null && child.signalCode === null,
+      "harness owner initialization failed",
+    );
     if (await listening(join(path, "owner.sock"))) {
       if (budgeted) {
         const ticks = startTicks(child.pid);
@@ -365,7 +372,9 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
     }
     await sleep(100);
   }
-  throw new Error("harness owner initialization timed out");
+  throw new Error(
+    `Timed out waiting for ${record.provider} during session initialization. Check the host's network and proxy.`,
+  );
 }
 export function migrationContext(path: string): string | undefined {
   const file = join(path, "history.jsonl");

@@ -16,6 +16,7 @@ import {
   type SessionDelegation,
   type SessionRecord,
   type SessionSelection,
+  session,
   string,
 } from "@kite/protocol";
 import {
@@ -94,7 +95,7 @@ const repository: AcpRepository = {
           check(children < ACP_MAX_CHILDREN_PER_PARENT, "parent session child quota exceeded");
         }
       }
-      const record: SessionRecord = {
+      const record = session({
         id: crypto.randomUUID().replaceAll("-", ""),
         provider,
         cwd,
@@ -107,7 +108,7 @@ const repository: AcpRepository = {
         updated_ms: at,
         ...(delegation ? { delegation } : {}),
         ...(selection ? { acp_selection: selection } : {}),
-      };
+      });
       catalog.sessions.push(record);
       saveCatalogUnlocked(catalog);
       return record;

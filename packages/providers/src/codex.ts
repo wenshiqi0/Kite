@@ -46,6 +46,7 @@ import { catalogRead, catalogRoot, patchSession, sessionLock, stateDir } from ".
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
 import { harnessDirectory, harnessInfo, openHarness } from "./harness";
 import { codexConfigOverrides, KITE_SYSTEM_PROMPT } from "./kite-context";
+import { sanitizedProxyEnv } from "./native/acp";
 import { attachSubagents, codexSubagents } from "./subagents";
 import { websocketProxy, websocketRpc } from "./websocket";
 export interface Registry extends OwnerIdentity {
@@ -189,7 +190,10 @@ export async function ensure(pane: string, binary: string): Promise<Registry> {
       shell = Number(processInfo.shell_pid),
       context = processContext(shell),
       cwd = context.cwd;
-    const env: NodeJS.ProcessEnv = { ...process.env, KITE_HOST_BACKEND_PATH: entry() };
+    const env: NodeJS.ProcessEnv = {
+      ...sanitizedProxyEnv(process.env),
+      KITE_HOST_BACKEND_PATH: entry(),
+    };
     delete env.CODEX_THREAD_ID;
     delete env.KITE_SESSION_ID;
     if (process.platform === "darwin") {
@@ -315,26 +319,46 @@ async function withBackendRpc<T>(
     rpc.close();
   }
 }
-async function createMacThread(pane: string, cwd: string, title: string): Promise<string> {
-  return withBackendRpc(pane, 40_000, async (rpc) => {
+async function codexMinorVersion(): Promise<[number, number] | null> {
+  try {
+    const version = (await run(["codex", "--version"], { timeout: 10000 })).stdout.toString(),
+      match = /(\d+)\.(\d+)\.(\d+)/.exec(version);
+    return match ? [Number(match[1]), Number(match[2])] : null;
+  } catch {
+    return null;
+  }
+}
+
+async function createOwnedThread(pane: string, cwd: string, title: string): Promise<string> {
+  return withBackendRpc(pane, 25_000, async (rpc) => {
+    try {
+      await rpc.call("account/read", { refreshToken: false }, 20_000);
+    } catch {
+      /* read-only warmup is optional for non-ChatGPT auth */
+    }
     const thread = string(
       object(
         object(
-          await rpc.call("thread/start", {
-            cwd,
-            historyMode: "legacy",
-            serviceName: "kite",
-            developerInstructions: KITE_SYSTEM_PROMPT,
-          }),
+          await rpc.call(
+            "thread/start",
+            {
+              cwd,
+              historyMode: "legacy",
+              serviceName: "kite",
+              developerInstructions: KITE_SYSTEM_PROMPT,
+            },
+            20_000,
+          ),
         ).thread,
       ).id,
     );
     check(UUID.test(thread), "invalid new Codex thread identity");
     // Naming persists an otherwise empty legacy rollout. Keep the creating
     // connection alive until this succeeds so the TUI can resume it immediately.
-    await rpc.call("thread/name/set", { threadId: thread, name: title || "Kite" });
+    await rpc.call("thread/name/set", { threadId: thread, name: title || "Kite" }, 10_000);
     const saved = object(
-      object(await rpc.call("thread/read", { threadId: thread, includeTurns: false })).thread,
+      object(await rpc.call("thread/read", { threadId: thread, includeTurns: false }, 10_000))
+        .thread,
     );
     check(
       saved.id === thread && typeof saved.path === "string",
@@ -560,18 +584,24 @@ export async function sessionOpen(id: string, binary: string, allowArchived = tr
       } else info = await ensure(pane, binary);
       await noteSessionOpen(pane);
       await reserveExisting(info);
-      if (process.platform === "darwin" && !reference) {
-        // The current Mac TUI initially shows its home screen without a thread.
-        // Create the Kite-owned conversation before attaching the terminal;
-        // explicit legacy history matches Kite's existing history contract.
-        const thread = await createMacThread(pane, record.cwd ?? home(), record.title);
+      const version = !reference ? await codexMinorVersion() : null;
+      const precreate =
+        !reference &&
+        (process.platform === "darwin" ||
+          (version !== null && (version[0] > 0 || version[1] >= 166)));
+      if (precreate) {
+        // Codex 0.166+ TUI can open on its home screen without a loaded thread
+        // or fail bootstrap if workspace routing discovery is still warming up.
+        // Pre-warm and persist the Kite-owned thread before attaching the TUI.
+        const thread = await createOwnedThread(pane, record.cwd ?? home(), record.title);
         reference = { source: "herdr:codex", agent: "codex", kind: "id", value: thread };
         record = await patchSession(id, { reference });
-      }
-      try {
-        await backendRpc(pane, "account/read", { refreshToken: false });
-      } catch {
-        /* read-only warmup is optional */
+      } else {
+        try {
+          await backendRpc(pane, "account/read", { refreshToken: false }, 20_000);
+        } catch {
+          /* read-only warmup is optional */
+        }
       }
       args = [
         "--remote",
@@ -604,7 +634,7 @@ export async function sessionOpen(id: string, binary: string, allowArchived = tr
       workspace_id: string(started.workspace_id),
       agent_name: name,
     });
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 40; i++) {
       if (provider === "codex")
         try {
           await bind(pane, binary, reference?.value);

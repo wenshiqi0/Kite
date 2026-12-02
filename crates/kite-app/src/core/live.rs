@@ -566,6 +566,15 @@ impl AppCore {
             if let Some(key) = &next {
                 state.live.view(key, seed);
             }
+            if state.selected != next
+                && state
+                    .snapshot
+                    .failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.code == FailureCode::AgentStart)
+            {
+                state.snapshot.failure = None;
+            }
             state.selected = next;
             f(state);
             // Promote (including the destination's seed) before applying the bound.

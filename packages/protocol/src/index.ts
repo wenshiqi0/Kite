@@ -176,9 +176,10 @@ export function session(value: unknown): SessionRecord {
   check(SESSION_ID.test(id), "invalid session ID");
   check(provider === "claude" || isChatProvider(provider), "invalid provider");
   const result: SessionRecord = { ...row, id, provider, title };
-  for (const key of ["cwd", "terminal_id", "pane_id", "workspace_id", "agent_name"] as const) {
+  if (row.cwd !== undefined) result.cwd = row.cwd === null ? null : string(row.cwd);
+  for (const key of ["terminal_id", "pane_id", "workspace_id", "agent_name"] as const) {
     const value = row[key];
-    if (value !== undefined) result[key] = value === null ? null : string(value);
+    result[key] = value === undefined || value === null ? "" : string(value);
   }
   if (row.reference !== undefined) {
     result.reference = row.reference === null ? null : reference(row.reference);

@@ -60,6 +60,18 @@ function toolContentBlocks(value: Json | undefined): ObjectValue[] {
   return blocks;
 }
 
+export function sanitizedProxyEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...source };
+  const http = env.http_proxy || env.HTTP_PROXY || "";
+  const https = env.https_proxy || env.HTTPS_PROXY || "";
+  if (/^https?:\/\//i.test(http) && /^https?:\/\//i.test(https)) {
+    // Both schemes already have an HTTP proxy that these providers can use.
+    if (env.ALL_PROXY && /^socks5h:/i.test(env.ALL_PROXY)) delete env.ALL_PROXY;
+    if (env.all_proxy && /^socks5h:/i.test(env.all_proxy)) delete env.all_proxy;
+  }
+  return env;
+}
+
 /** The stdio, turn and interaction mechanics shared by the ACP providers. */
 export abstract class AcpAdapter implements NativeAdapter {
   models: Model[] = [];
@@ -89,6 +101,7 @@ export abstract class AcpAdapter implements NativeAdapter {
       this.options.cwd,
       (message) => this.update(message),
       (message) => this.request(message),
+      sanitizedProxyEnv(),
     );
   }
   protected async closeSessionGracefully(): Promise<void> {

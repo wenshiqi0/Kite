@@ -340,7 +340,9 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 state?.let { WorkspaceConnectionNotice(it, {diagnostics=true}, {vm.openMachineSettings()}, vm::disconnect) }
                 ChatViewport(chatScroll,conversationContext,{followTail && !vm.inPip && !vm.pipTransition},Modifier.weight(1f).fillMaxWidth()){
                 if (showInitialization) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
-                    SessionInitializationMessage(failed=initializationFailed,retryEnabled=!vm.sessionBusy,onRetry={
+                    val details = state?.failure?.takeIf { it.kind == FailureKind.AGENT_START }?.details
+                        ?: state?.composer?.details
+                    SessionInitializationMessage(failed=initializationFailed,details=details,retryEnabled=!vm.sessionBusy,onRetry={
                         if(currentSession!=null&&(agent==null||state?.failure?.kind==FailureKind.AGENT_START))vm.resumeSession(currentSession.id)
                         else if(agent!=null)vm.engine.command{vm.engine.core.reloadComposer()}
                         else newSession=true

@@ -6,6 +6,7 @@ use crate::{
 use kite_herdr::api::{Agent, AgentSession};
 use kite_ssh::Session;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,21 +41,34 @@ pub struct SessionDelegation {
     pub write_lock: Option<bool>,
 }
 
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub id: String,
     pub provider: String,
     pub reference: Option<AgentSession>,
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub title: String,
+    #[serde(default)]
     pub automatic_title: bool,
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub preview: String,
+    #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
     pub archived: bool,
     pub created_ms: i64,
     pub updated_ms: i64,
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub terminal_id: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub pane_id: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub workspace_id: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub agent_name: String,
     #[serde(default)]
     pub subagents: Vec<crate::subagents::Subagent>,
@@ -222,9 +236,13 @@ impl<'a> Repository<'a> {
             )
             .await?;
         if output.exit_status != Some(0) || output.stdout.len() > 1024 * 1024 {
-            return Err(Error::Remote(
-                "session deletion failed; refresh sessions before retrying".into(),
-            ));
+            let details = String::from_utf8_lossy(&output.stderr);
+            let details = details.trim();
+            return Err(Error::Remote(if details.is_empty() {
+                "session deletion failed; refresh sessions before retrying".into()
+            } else {
+                details.chars().take(2048).collect()
+            }));
         }
         Ok(serde_json::from_slice(&output.stdout)?)
     }
@@ -279,20 +297,23 @@ impl<'a> Repository<'a> {
         .map(|(c, ())| c)
     }
     pub async fn resume(&self, id: &str, herdr: &str) -> Result<Agent, Error> {
+        // Provider initialization has its own deadline. Let its error arrive over SSH.
         let result = self
             .ssh
-            .exec(
+            .exec_with_timeout(
                 &composer::helper_command(&format!(
                     "session-open --id {} --herdr {}",
                     composer::quote(id),
                     composer::quote(herdr)
                 )),
                 &[],
+                Duration::from_secs(90),
             )
             .await?;
         if result.exit_status != Some(0) {
             return Err(Error::Remote(
                 String::from_utf8_lossy(&result.stderr)
+                    .trim()
                     .chars()
                     .take(2048)
                     .collect(),
@@ -323,6 +344,23 @@ mod tests {
         assert_eq!(serde_json::to_value(row).unwrap()["delegation"], delegation);
     }
     use super::*;
+    #[test]
+    fn older_draft_records_accept_missing_and_null_terminal_fields() {
+        let wire = serde_json::json!({
+            "id": "draft",
+            "provider": "antigravity",
+            "reference": null,
+            "title": "Pending",
+            "created_ms": 1,
+            "updated_ms": 2,
+            "terminal_id": null
+        });
+        let draft: Record = serde_json::from_value(wire).unwrap();
+        assert!(draft.terminal_id.is_empty());
+        assert!(draft.pane_id.is_empty());
+        assert!(draft.workspace_id.is_empty());
+        assert!(draft.agent_name.is_empty());
+    }
     #[test]
     fn provider_is_part_of_session_identity_and_drafts_are_not_provider_history() {
         let a = AgentSession {

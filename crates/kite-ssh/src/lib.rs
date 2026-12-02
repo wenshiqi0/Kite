@@ -161,7 +161,17 @@ impl Session {
     /// Runs `command` in a new exec channel, writes `stdin` and closes it, then
     /// collects output until the channel closes.
     pub async fn exec(&self, command: &str, stdin: &[u8]) -> Result<ExecOutput, SshError> {
-        tokio::time::timeout(Duration::from_secs(30), self.exec_inner(command, stdin))
+        self.exec_with_timeout(command, stdin, Duration::from_secs(30))
+            .await
+    }
+
+    pub async fn exec_with_timeout(
+        &self,
+        command: &str,
+        stdin: &[u8],
+        timeout: Duration,
+    ) -> Result<ExecOutput, SshError> {
+        tokio::time::timeout(timeout, self.exec_inner(command, stdin))
             .await
             .map_err(|_| SshError::Timeout("executing command"))?
     }

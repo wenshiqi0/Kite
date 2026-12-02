@@ -33,7 +33,12 @@ import {
   upgrade,
 } from "@kite/providers/codex";
 import { sessionDelete } from "@kite/providers/deletion";
-import { harnessAgents, harnessDirectory, providers } from "@kite/providers/harness";
+import {
+  HARNESS_STARTUP_TIMEOUT_EXIT,
+  harnessAgents,
+  harnessDirectory,
+  providers,
+} from "@kite/providers/harness";
 import { historyProjection, historyStamp } from "@kite/providers/history";
 import {
   archiveReleasedCodex,
@@ -45,6 +50,7 @@ import { nativeHistoryFile } from "@kite/providers/native-history";
 import { serveOwner } from "@kite/providers/owner";
 import { attachmentRead, readGeneratedImage, upload } from "@kite/providers/uploads";
 import { exec, input, lines } from "@kite/runtime";
+import { RpcTimeoutError } from "@kite/runtime/rpc";
 import { acpMain } from "./acp";
 export async function main(argv: string[]): Promise<void> {
   process.umask(0o077);
@@ -69,7 +75,13 @@ export async function main(argv: string[]): Promise<void> {
     return;
   }
   if (action === "harness-owner") {
-    await serveOwner(string(argv[1]));
+    try {
+      await serveOwner(string(argv[1]));
+    } catch (error) {
+      if (!(error instanceof RpcTimeoutError)) throw error;
+      process.stderr.write(`${error.message}\n`);
+      process.exitCode = HARNESS_STARTUP_TIMEOUT_EXIT;
+    }
     return;
   }
   if (action === "desktop") {

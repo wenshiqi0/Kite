@@ -336,6 +336,7 @@ struct PendingAgentStart {
     pane: String,
     workspace: String,
     since: Instant,
+    conversation: Option<ConversationKey>,
 }
 
 pub struct AppCore {
@@ -917,6 +918,7 @@ impl AppCore {
                             pane: agent.pane_id.clone(),
                             workspace: agent.workspace_id.clone(),
                             since: Instant::now(),
+                            conversation: None,
                         },
                     );
                 }
@@ -1045,18 +1047,32 @@ impl AppCore {
                             if pending.since.elapsed() < Duration::from_secs(5) {
                                 return true;
                             }
-                            failed_starts.push((pending.workspace.clone(), pending.pane.clone()));
+                            failed_starts.push((
+                                id.clone(),
+                                pending.conversation.clone(),
+                                pending.workspace.clone(),
+                                pending.pane.clone(),
+                            ));
                             false
                         });
                     }
-                    for (workspace, pane) in failed_starts {
+                    for (terminal, conversation, workspace, pane) in failed_starts {
                         let output = connection.api.read_pane(&pane).await.unwrap_or_default();
                         if self.generation.load(Ordering::SeqCst) == generation {
-                            self.update(|s| s.failure = Some(Failure {
-                                code: FailureCode::AgentStart,
-                                details: format!("Agent did not become ready in {workspace} ({pane}). Check installation and sign-in in this terminal.\n{output}"),
-                                username: connection.host.username.clone(), trusted: String::new(), presented: String::new(),
-                            }));
+                            self.update_state(|state| {
+                                let selected = match conversation.as_ref() {
+                                    Some(target) => state.selected.as_ref() == Some(target),
+                                    None => state.selected.is_none()
+                                        || state.snapshot.selected_agent.as_deref() == Some(terminal.as_str()),
+                                };
+                                if selected {
+                                    state.snapshot.failure = Some(Failure {
+                                        code: FailureCode::AgentStart,
+                                        details: format!("Agent did not become ready in {workspace} ({pane}).\n{output}"),
+                                        username: connection.host.username.clone(), trusted: String::new(), presented: String::new(),
+                                    });
+                                }
+                            });
                         }
                     }
                     agents.sort_by_key(|a| {

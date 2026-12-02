@@ -1149,8 +1149,10 @@ class WorkspaceRefinementPresentationTest {
             screenshot("session-initialization.png")
         }
         val retries=java.util.concurrent.atomic.AtomicInteger()
-        overlay({ Box(Modifier.fillMaxSize(),contentAlignment=androidx.compose.ui.Alignment.Center) { SessionInitializationMessage(failed=true,onRetry={retries.incrementAndGet()}) } }) {
+        val detail = "Timed out waiting for Antigravity during session initialization."
+        overlay({ Box(Modifier.fillMaxSize(),contentAlignment=androidx.compose.ui.Alignment.Center) { SessionInitializationMessage(failed=true,details=detail,onRetry={retries.incrementAndGet()}) } }) {
             waitFor("Initialization failure remains actionable"){find(text="会话初始化未完成")!=null}
+            assertNotNull(find(text=detail))
             assertNull(find(text="正在初始化会话…"))
             assertTrue(actionNode(requireNotNull(find(text="重试")),AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
             waitFor("Retry invoked once"){retries.get()==1}

@@ -1,6 +1,8 @@
 package io.github.wenshiqi0.kite.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -29,10 +31,19 @@ fun sessionStartupPhase(creating: Boolean, connected: Boolean, agent: AgentInfo?
 }
 
 @Composable
-fun SessionInitializationMessage(modifier: Modifier = Modifier, failed: Boolean = false, retryEnabled: Boolean = true, onRetry: () -> Unit = {}) {
-    Column(modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+fun SessionInitializationMessage(
+    modifier: Modifier = Modifier,
+    failed: Boolean = false,
+    details: String? = null,
+    retryEnabled: Boolean = true,
+    onRetry: () -> Unit = {},
+) {
+    Column(modifier.verticalScroll(rememberScrollState()).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (!failed) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = KiteColors.Muted)
         Text(stringResource(if(failed)R.string.session_initialization_failed else R.string.session_initializing), color = KiteColors.Muted, fontSize = 14.sp)
-        if (failed) TextButton(onClick = onRetry, enabled = retryEnabled) { Text(stringResource(R.string.retry)) }
+        if (failed) {
+            details?.trim()?.takeIf { it.isNotEmpty() }?.let { Text(it, color = KiteColors.Muted, fontSize = 13.sp) }
+            TextButton(onClick = onRetry, enabled = retryEnabled) { Text(stringResource(R.string.retry)) }
+        }
     }
 }

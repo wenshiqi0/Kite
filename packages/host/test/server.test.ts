@@ -82,6 +82,10 @@ const row = (id = "a".repeat(32), provider = "ply") => ({
   title: "Owned fixture",
   reference: null,
   cwd: root,
+  terminal_id: "",
+  pane_id: "",
+  workspace_id: "",
+  agent_name: "",
 });
 describe("catalog and owned upload CLI", () => {
   test("the CLI deletes drafts idempotently and fences stale catalog writes", async () => {
@@ -107,6 +111,43 @@ describe("catalog and owned upload CLI", () => {
       JSON.stringify({ revision: 2, sessions: [row()] }),
     );
     expect(object(parse(freshWrite.stdout.toString())).sessions).toEqual([]);
+  });
+  test("the CLI reads and deletes a legacy draft alongside other unbound sessions", async () => {
+    const home = fresh(),
+      id = "a".repeat(32),
+      peer = row("b".repeat(32), "antigravity");
+    const catalogPath = join(privateDir(join(home, ".local/share/kite")), "sessions.json");
+    writeFileSync(
+      catalogPath,
+      JSON.stringify({
+        version: 1,
+        revision: 1,
+        sessions: [
+          { id, provider: "antigravity", title: "Legacy draft", reference: null },
+          { ...peer, terminal_id: null },
+        ],
+      }),
+    );
+    const read = await command(home, ["catalog-read"]);
+    expect(read.code).toBe(0);
+    expect(object(parse(read.stdout.toString())).sessions).toMatchObject(
+      [id, peer.id].map((id) => ({
+        id,
+        terminal_id: "",
+        pane_id: "",
+        workspace_id: "",
+        agent_name: "",
+      })),
+    );
+    const deleted = await command(home, ["session-delete", "--id", id, "--herdr", "unavailable"]);
+    expect(deleted.code, deleted.stderr.toString()).toBe(0);
+    expect(object(parse(deleted.stdout.toString())).sessions).toMatchObject(
+      [peer].map((r) => ({
+        id: r.id,
+        reference: null,
+        terminal_id: "",
+      })),
+    );
   });
   test("accepts the Rust Catalog wire DTO without an on-disk version field", async () => {
     const home = fresh();
@@ -982,6 +1023,39 @@ for (const provider of ["dsh", "ply"] as const)
       }
     }, 15000);
   });
+test("a native startup timeout reaches the session-open caller", async () => {
+  const home = fresh(),
+    id = "a".repeat(32);
+  expect(
+    (
+      await command(
+        home,
+        ["catalog-write"],
+        JSON.stringify({ revision: 0, sessions: [row(id, "antigravity")] }),
+      )
+    ).code,
+  ).toBe(0);
+  const opened = await command(
+    home,
+    ["session-open", "--id", id, "--herdr", "unavailable"],
+    undefined,
+    {
+      KITE_ENABLE_ANTIGRAVITY: "1",
+      KITE_ANTIGRAVITY_COMMAND: JSON.stringify([
+        process.execPath,
+        "-e",
+        "setInterval(() => {}, 1000);",
+      ]),
+    },
+  );
+  expect(opened.code).toBe(1);
+  expect(opened.stderr.toString()).toContain(
+    "Timed out waiting for antigravity during session initialization",
+  );
+  const deleted = await command(home, ["session-delete", "--id", id, "--herdr", "unavailable"]);
+  expect(deleted.code, deleted.stderr.toString()).toBe(0);
+  expect(object(parse(deleted.stdout.toString())).sessions).toEqual([]);
+}, 25_000);
 test("Antigravity discovery stays passive and authenticated opens restore the same conversation", async () => {
   const home = fresh(),
     id = "a".repeat(32);
