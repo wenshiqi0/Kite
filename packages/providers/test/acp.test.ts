@@ -6,12 +6,14 @@ import {
   array,
   type Json,
   object,
+  preferredProviderSelection,
   type RpcMessage,
   type SessionRecord,
   string,
 } from "@kite/protocol";
 import { ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
 import { type AcpBackend, type AcpRepository, KiteAcp, kiteAcpConnector } from "../src/acp";
+import { selectModel } from "../src/acp-backend";
 
 const directories: string[] = [];
 afterEach(() => {
@@ -681,4 +683,115 @@ test("short waits return the completed reply and release is idempotent", async (
     });
   }
   client.close();
+});
+
+test("selectModel applies bundled Neon XHigh and Codex 6.2 max defaults when present in catalog", () => {
+  const neonBackend: AcpBackend = {
+    thread: "t-neon",
+    model: "gemini-4-neon",
+    effort: "high",
+    models: [
+      {
+        model: "gemini-4-neon",
+        defaultReasoningEffort: "high",
+        supportedReasoningEfforts: [
+          { reasoningEffort: "low" },
+          { reasoningEffort: "medium" },
+          { reasoningEffort: "high" },
+          { reasoningEffort: "xhigh" },
+        ],
+      },
+      {
+        model: "gemini-4-carbon",
+        defaultReasoningEffort: "medium",
+        supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "high" }],
+      },
+    ],
+    call: async () => ({}),
+    write: () => {},
+    close: () => {},
+  };
+  expect(
+    selectModel(neonBackend, {}, {}, false, preferredProviderSelection("antigravity", true)),
+  ).toEqual({
+    model: "gemini-4-neon",
+    effort: "xhigh",
+  });
+  expect(
+    selectModel(
+      neonBackend,
+      { effort: "medium" },
+      {},
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toEqual({
+    model: "gemini-4-neon",
+    effort: "medium",
+  });
+  expect(
+    selectModel(
+      neonBackend,
+      { model: "gemini-4-carbon" },
+      {},
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toEqual({
+    model: "gemini-4-carbon",
+    effort: "medium",
+  });
+
+  const codexBackend: AcpBackend = {
+    thread: "t-codex",
+    model: "gpt-6.1-sol",
+    effort: "low",
+    models: [
+      {
+        model: "gpt-6.1-sol",
+        defaultReasoningEffort: "low",
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "max" }],
+      },
+      {
+        model: "gpt-6.2-sol",
+        defaultReasoningEffort: "high",
+        supportedReasoningEfforts: [
+          { reasoningEffort: "low" },
+          { reasoningEffort: "high" },
+          { reasoningEffort: "max" },
+        ],
+      },
+    ],
+    call: async () => ({}),
+    write: () => {},
+    close: () => {},
+  };
+  expect(
+    selectModel(codexBackend, {}, {}, true, preferredProviderSelection("codex", true)),
+  ).toEqual({
+    model: "gpt-6.2-sol",
+    effort: "max",
+  });
+
+  const syntheticBackend: AcpBackend = {
+    thread: "t-mock",
+    model: "fixture-model",
+    effort: "low",
+    models: [
+      {
+        model: "fixture-model",
+        defaultReasoningEffort: "low",
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }],
+      },
+    ],
+    call: async () => ({}),
+    write: () => {},
+    close: () => {},
+  };
+  expect(
+    selectModel(syntheticBackend, {}, {}, false, preferredProviderSelection("antigravity", true)),
+  ).toEqual({
+    model: "fixture-model",
+    effort: "low",
+  });
 });

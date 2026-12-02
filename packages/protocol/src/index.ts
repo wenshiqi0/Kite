@@ -1,3 +1,5 @@
+import rawDefaults from "kite/kite.defaults.json";
+
 /** JSON enters packages as unknown and is checked before use. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json | undefined };
 export type ObjectValue = { [key: string]: Json | undefined };
@@ -305,4 +307,75 @@ export function rpcMessage(value: unknown): RpcMessage {
     message.error = { code: integer(error.code), message: string(error.message) };
   }
   return message;
+}
+
+export interface ProviderModelDefault {
+  model: string;
+  effort?: string;
+}
+
+export interface SubtaskDefault extends ProviderModelDefault {
+  provider: ChatProvider;
+}
+
+export interface RuntimeDefaults {
+  subtask: SubtaskDefault;
+  providers: Partial<Record<ChatProvider, ProviderModelDefault>>;
+}
+
+function providerModelDefault(value: unknown): ProviderModelDefault {
+  const row = object(value);
+  check(
+    Object.keys(row).every((key) => key === "model" || key === "effort"),
+    "unknown provider default field",
+  );
+  return {
+    model: boundedString(row.model, 256),
+    ...(row.effort === undefined ? {} : { effort: boundedString(row.effort, 64) }),
+  };
+}
+
+export function runtimeDefaults(value: unknown): RuntimeDefaults {
+  const root = object(value);
+  check(
+    Object.keys(root).every((key) => key === "subtask" || key === "providers"),
+    "unknown runtime defaults section",
+  );
+  const subtaskRow = object(root.subtask);
+  check(
+    Object.keys(subtaskRow).every(
+      (key) => key === "provider" || key === "model" || key === "effort",
+    ),
+    "unknown subtask default field",
+  );
+  const subtaskProvider = subtaskRow.provider;
+  check(isChatProvider(subtaskProvider), "invalid subtask default provider");
+  const subtask: SubtaskDefault = {
+    provider: subtaskProvider,
+    model: boundedString(subtaskRow.model, 256),
+    ...(subtaskRow.effort === undefined ? {} : { effort: boundedString(subtaskRow.effort, 64) }),
+  };
+  const providersRow = root.providers === undefined ? {} : object(root.providers);
+  const providers: Partial<Record<ChatProvider, ProviderModelDefault>> = {};
+  for (const [provider, entry] of Object.entries(providersRow)) {
+    check(isChatProvider(provider), "invalid runtime default provider");
+    providers[provider] = providerModelDefault(entry);
+  }
+  return { subtask, providers };
+}
+
+export const RUNTIME_DEFAULTS: RuntimeDefaults = runtimeDefaults(rawDefaults);
+
+export function preferredProviderSelection(
+  provider: string,
+  isSubtask = false,
+  defaults: RuntimeDefaults = RUNTIME_DEFAULTS,
+): ProviderModelDefault | undefined {
+  if (isSubtask && provider === defaults.subtask.provider) {
+    return {
+      model: defaults.subtask.model,
+      ...(defaults.subtask.effort === undefined ? {} : { effort: defaults.subtask.effort }),
+    };
+  }
+  return isChatProvider(provider) ? defaults.providers[provider] : undefined;
 }

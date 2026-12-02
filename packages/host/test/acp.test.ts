@@ -550,7 +550,13 @@ test("MCP keeps status and cancel available during multi-peer waits and closes l
     expect(object(responses.get(10)).isError).toBe(false);
     expect(object(responses.get(10)).structuredContent).toMatchObject({ peer: "b", sessionId: id });
     expect(created[0]).toMatchObject({
-      _meta: { kite: { delegation: { parent: caller.managed } } },
+      _meta: { kite: { provider: "codex", delegation: { parent: caller.managed } } },
+    });
+    call(11, "kite_session_spawn", { cwd: dir });
+    await until(() => responses.has(11));
+    expect(object(responses.get(11)).isError).toBe(false);
+    expect(created[1]).toMatchObject({
+      _meta: { kite: { provider: "antigravity", delegation: { parent: caller.managed } } },
     });
     const targets = [
       { peer: "a", sessionId: id },

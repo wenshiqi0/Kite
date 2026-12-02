@@ -10,6 +10,7 @@ import {
   object,
   optionalString,
   parse,
+  RUNTIME_DEFAULTS,
   type SessionSetting,
   string,
   UUID,
@@ -443,7 +444,22 @@ export class Antigravity extends AcpAdapter {
       const id =
         useLoad && result.sessionId === undefined ? string(sessionId) : string(result.sessionId);
       check(UUID.test(id) && (!sessionId || id === sessionId), "Antigravity session ID mismatch");
+      this.session = id;
       this.readConfig(result.configOptions);
+      const preferred = RUNTIME_DEFAULTS.providers.antigravity;
+      if (method === "session/new" && preferred) {
+        if (this.setting("model")?.options.some((option) => option.value === preferred.model)) {
+          await this.select("model", preferred.model);
+          if (
+            preferred.effort &&
+            this.setting("thought_level")?.options.some(
+              (option) => option.value === preferred.effort,
+            )
+          ) {
+            await this.select("thought_level", preferred.effort);
+          }
+        }
+      }
       const model = this.setting("model");
       check(model, "Antigravity model catalog unavailable");
       this.plan =
@@ -456,7 +472,6 @@ export class Antigravity extends AcpAdapter {
         this.setting("thought_level"),
         optionalObject(caps.promptCapabilities).image === true,
       );
-      this.session = id;
       this.persist(listed || useLoad);
       return this;
     } catch (error) {

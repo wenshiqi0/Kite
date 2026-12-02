@@ -5,6 +5,7 @@
 !bun.lock
 !bunfig.toml
 !tsconfig.json
+!kite.defaults.json
 !LICENSE
 !crates/
 !crates/**

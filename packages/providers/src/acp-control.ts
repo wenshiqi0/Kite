@@ -11,6 +11,7 @@ import {
   type ObjectValue,
   object,
   optionalString,
+  preferredProviderSelection,
   type RpcMessage,
   remoteSessionState,
   type SessionDelegation,
@@ -322,7 +323,13 @@ export class AcpControl {
     const title =
       delegation.label ?? (meta.title === undefined ? "" : boundedString(meta.title, 512));
     const release = await this.workLease(
-      { id: "", provider: this.options.defaultProvider, cwd, title, delegation },
+      {
+        id: "",
+        provider: isChatProvider(provider) ? provider : this.options.defaultProvider,
+        cwd,
+        title,
+        delegation,
+      },
       delegation.policy,
     );
     let record: SessionRecord | undefined;
@@ -330,7 +337,13 @@ export class AcpControl {
     try {
       record = await this.repo.create(provider, cwd, title, delegation, defaults);
       backend = await this.connect(record);
-      const selected = selectModel(backend, defaults, {}, provider === "codex");
+      const selected = selectModel(
+        backend,
+        defaults,
+        {},
+        provider === "codex",
+        preferredProviderSelection(provider, true),
+      );
       acpTurnSettings(provider, backend.settings, delegation.policy);
       await this.repo.configure?.(record.id, selectionForDisk(selected));
       return {

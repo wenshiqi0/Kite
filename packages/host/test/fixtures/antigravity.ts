@@ -105,25 +105,53 @@ const choice = (id: string, name: string, currentValue: string, options: string[
   currentValue,
   options: options.map((value) => ({ value, name: value })),
 });
+const withNeon = process.env.KITE_FIXTURE_AGY_WITH_NEON === "1";
 let sid = "",
   model = "gemini-pro",
   effort = "low",
   mode = "default";
 let pending: Json | undefined;
 function configOptions() {
+  const modelChoices = [
+    ...(withNeon ? ["gemini-4-neon"] : []),
+    "gemini-pro",
+    "gemini-flash",
+    "claude-opus-5-5",
+  ];
   return [
-    choice("model", "Model", model, ["gemini-pro", "gemini-flash", "claude-opus-5-5"]),
+    choice("model", "Model", model, modelChoices),
     choice(
       "thought_level",
       "Thinking Level",
       effort,
-      model === "gemini-pro"
-        ? ["low", "high"]
-        : model === "claude-opus-5-5"
-          ? ["low", "medium", "high"]
-          : ["medium", "high"],
+      model === "gemini-4-neon"
+        ? ["low", "medium", "high", "xhigh"]
+        : model === "gemini-pro"
+          ? ["low", "high"]
+          : model === "claude-opus-5-5"
+            ? ["low", "medium", "high"]
+            : ["medium", "high"],
     ),
     choice("mode", "Mode", mode, ["default", "accept-edits", "plan"]),
+  ];
+}
+function availableModels() {
+  return [
+    ...(withNeon
+      ? [
+          { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+          { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+          { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+          { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+        ]
+      : []),
+    { modelId: "gemini-pro-high", name: "gemini-pro-high" },
+    { modelId: "gemini-pro-low", name: "gemini-pro-low" },
+    { modelId: "gemini-flash-medium", name: "gemini-flash-medium" },
+    { modelId: "gemini-flash-high", name: "gemini-flash-high" },
+    { modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+    { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+    { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
   ];
 }
 function reply(id: Json | undefined, result: Json) {
@@ -194,17 +222,7 @@ for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
       });
       reply(value.id, {
         configOptions: configOptions(),
-        models: {
-          availableModels: [
-            { modelId: "gemini-pro-high", name: "gemini-pro-high" },
-            { modelId: "gemini-pro-low", name: "gemini-pro-low" },
-            { modelId: "gemini-flash-medium", name: "gemini-flash-medium" },
-            { modelId: "gemini-flash-high", name: "gemini-flash-high" },
-            { modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
-            { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
-            { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
-          ],
-        },
+        models: { availableModels: availableModels() },
         _meta: { antigravity: { tier: { name: "Google AI Ultra", id: "g1-ultra-tier" } } },
       });
       update({
@@ -222,17 +240,7 @@ for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
       reply(value.id, {
         sessionId: sid,
         configOptions: configOptions(),
-        models: {
-          availableModels: [
-            { modelId: "gemini-pro-high", name: "gemini-pro-high" },
-            { modelId: "gemini-pro-low", name: "gemini-pro-low" },
-            { modelId: "gemini-flash-medium", name: "gemini-flash-medium" },
-            { modelId: "gemini-flash-high", name: "gemini-flash-high" },
-            { modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
-            { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
-            { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
-          ],
-        },
+        models: { availableModels: availableModels() },
         _meta: { antigravity: { tier: { name: "Google AI Ultra", id: "g1-ultra-tier" } } },
       });
       update({
@@ -250,7 +258,7 @@ for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
       check(p.sessionId === sid, "fixture session mismatch");
       if (p.configId === "model") {
         model = string(p.value);
-        effort = model === "gemini-pro" ? "low" : "medium";
+        effort = model === "gemini-4-neon" ? "high" : model === "gemini-pro" ? "low" : "medium";
       } else if (p.configId === "thought_level") effort = string(p.value);
       else if (p.configId === "mode") mode = string(p.value);
       reply(value.id, { configOptions: configOptions() });
