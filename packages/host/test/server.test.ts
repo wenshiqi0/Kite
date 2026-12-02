@@ -376,6 +376,7 @@ console.log(JSON.stringify({id:request.id,result}));
       expect(existsSync(unexpectedProxy)).toBe(false);
       expect(response.id).toBe(23);
       expect(object(agent.agent_session).value).toBe(parent);
+      expect(agent.agent_status).toBe("idle");
       expect(agent.terminal_id).toBe("parent-terminal");
       expect(agent.interactive_ready).toBe(true);
       expect(agent.subagents_error).toBe(false);
@@ -413,6 +414,7 @@ console.log(JSON.stringify({id:request.id,result}));
     expect(readFileSync(requests, "utf8").trim().split("\n")).toEqual([
       "initialize",
       "thread/loaded/list",
+      "thread/read",
       "initialize",
       "thread/list",
       "initialize",
@@ -432,6 +434,7 @@ describe("archived Codex owner reclamation", () => {
     release: boolean;
     loaded?: boolean;
     status?: string;
+    agentStatus?: string;
     ready?: boolean;
     history?: boolean;
     archivedHistory?: boolean;
@@ -474,6 +477,26 @@ describe("archived Codex owner reclamation", () => {
       name: "a background thread without saved context",
       background: "idle",
       backgroundHistory: false,
+      ready: true,
+      release: false,
+    },
+    {
+      name: "an idle native thread whose TUI status stayed working",
+      agentStatus: "working",
+      ready: true,
+      release: true,
+    },
+    {
+      name: "an unloaded native thread whose TUI status stayed working",
+      loaded: false,
+      agentStatus: "working",
+      ready: true,
+      release: true,
+    },
+    {
+      name: "an active native thread whose TUI status reported done",
+      status: "active",
+      agentStatus: "done",
       ready: true,
       release: false,
     },
@@ -555,7 +578,7 @@ let alive = false;
 try { alive = !/\\) [ZX] /.test(readFileSync("/proc/${tui.pid}/stat", "utf8")); } catch {}
 let result;
 if (request.method === "agent.list") result = { agents: alive ? [{
-  agent: "codex", pane_id: ${JSON.stringify(pane)}, agent_status: "done",
+  agent: "codex", pane_id: ${JSON.stringify(pane)}, agent_status: ${JSON.stringify(mode.agentStatus ?? "done")},
   ${mode.ready === undefined ? "" : `interactive_ready: ${mode.ready},`}
   agent_session: ${JSON.stringify(record.reference)}
 }] : [] };

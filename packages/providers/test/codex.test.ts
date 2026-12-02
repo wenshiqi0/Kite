@@ -3,7 +3,12 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ObjectValue } from "@kite/protocol";
-import { herdrRequest, reconcileAgentSessions, reportSessionBinding } from "../src/codex";
+import {
+  codexAgentStatus,
+  herdrRequest,
+  reconcileAgentSessions,
+  reportSessionBinding,
+} from "../src/codex";
 
 const root = mkdtempSync(join(tmpdir(), "kite-codex-binding-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -140,4 +145,69 @@ test("forwarded native errors retain the original request identity and leave sta
     },
   });
   expect(JSON.parse(readFileSync(state, "utf8")).thread).toBe("validation-thread");
+});
+
+test("codexAgentStatus maps authoritative app-server thread status accurately", () => {
+  expect(codexAgentStatus({ type: "idle" }, "working")).toBe("idle");
+  expect(codexAgentStatus({ type: "idle" }, "blocked")).toBe("idle");
+  expect(codexAgentStatus({ type: "idle" }, "done")).toBe("done");
+  expect(codexAgentStatus({ type: "active", activeFlags: [] }, "done")).toBe("working");
+  expect(codexAgentStatus({ type: "active", activeFlags: ["waitingOnApproval"] }, "working")).toBe(
+    "blocked",
+  );
+  expect(codexAgentStatus({ type: "active", activeFlags: ["waitingOnUserInput"] }, "working")).toBe(
+    "blocked",
+  );
+  expect(codexAgentStatus({ type: "systemError" }, "working")).toBe("failed");
+  expect(codexAgentStatus({ type: "notLoaded" }, "working")).toBeUndefined();
+});
+
+test("reconcileAgentSessions overrides stale Herdr working status with owner thread status", async () => {
+  const [idle] = await reconcileAgentSessions(
+    [agent("parent-thread")],
+    async () => ["parent-thread"],
+    async () => ({ type: "idle" }),
+  );
+  expect(idle?.agent_status).toBe("idle");
+
+  const [done] = await reconcileAgentSessions(
+    [{ ...agent("parent-thread"), agent_status: "done" }],
+    async () => ["parent-thread"],
+    async () => ({ type: "idle" }),
+  );
+  expect(done?.agent_status).toBe("done");
+
+  const [working] = await reconcileAgentSessions(
+    [{ ...agent("parent-thread"), agent_status: "done" }],
+    async () => ["parent-thread"],
+    async () => ({ type: "active", activeFlags: [] }),
+  );
+  expect(working?.agent_status).toBe("working");
+
+  const [blocked] = await reconcileAgentSessions(
+    [agent("parent-thread")],
+    async () => ["parent-thread"],
+    async () => ({ type: "active", activeFlags: ["waitingOnApproval"] }),
+  );
+  expect(blocked?.agent_status).toBe("blocked");
+
+  const [preservedOnError] = await reconcileAgentSessions(
+    [agent("parent-thread")],
+    async () => ["parent-thread"],
+    async () => {
+      throw new Error("thread/read failed");
+    },
+  );
+  expect(preservedOnError?.agent_status).toBe("working");
+  expect(preservedOnError?.agent_session).toEqual(agent("parent-thread").agent_session);
+
+  const [unloaded] = await reconcileAgentSessions([agent("parent-thread")], async () => []);
+  expect(unloaded?.agent_session).toBeNull();
+  expect(unloaded?.agent_status).toBe("idle");
+
+  const [launching] = await reconcileAgentSessions(
+    [{ ...agent("parent-thread"), launch_pending: true }],
+    async () => [],
+  );
+  expect(launching?.agent_status).toBe("working");
 });
