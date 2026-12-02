@@ -7,6 +7,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
@@ -503,10 +505,16 @@ class WorkspaceRefinementPresentationTest {
     private val test get()=InstrumentationRegistry.getInstrumentation()
     private fun main(block:()->Unit){var error:Throwable?=null;test.runOnMainSync{try{block()}catch(e:Throwable){error=e}};error?.let{throw it}}
     private fun waitFor(label:String,condition:()->Boolean){val end=SystemClock.uptimeMillis()+15000;while(!condition()&&SystemClock.uptimeMillis()<end)SystemClock.sleep(80);assertTrue(label,condition())}
-    private fun find(description:String?=null,text:String?=null):AccessibilityNodeInfo? {
+    private fun find(
+        description: String? = null,
+        text: String? = null,
+        matches: (AccessibilityNodeInfo) -> Boolean = { true },
+    ): AccessibilityNodeInfo? {
         fun walk(node:AccessibilityNodeInfo?):AccessibilityNodeInfo?{
             node?:return null
-            if(node.isVisibleToUser && (description!=null&&node.contentDescription?.toString()==description || text!=null&&node.text?.toString()?.contains(text)==true))return node
+            val descriptionMatches = description != null && node.contentDescription?.toString() == description
+            val textMatches = text != null && node.text?.toString()?.contains(text) == true
+            if (node.isVisibleToUser && (descriptionMatches || textMatches) && matches(node)) return node
             for(i in 0 until node.childCount)walk(node.getChild(i))?.let{return it}
             return null
         }
@@ -714,14 +722,117 @@ class WorkspaceRefinementPresentationTest {
     @Test fun deletionNamesTheSessionAndRequiresAnExplicitChoice() {
         val deletes=java.util.concurrent.atomic.AtomicInteger()
         val dismisses=java.util.concurrent.atomic.AtomicInteger()
-        overlay({DeleteSessionDialog("待删除的会话",true,{deletes.incrementAndGet()},{dismisses.incrementAndGet()})}) {
+        overlay({
+            DeleteSessionDialog(
+                title = "待删除的会话",
+                hostName = "deletion-host.example",
+                enabled = true,
+                deleting = false,
+                failure = null,
+                onDelete = { deletes.incrementAndGet() },
+                onDismiss = { dismisses.incrementAndGet() },
+            )
+        }) {
             waitFor("Deletion identifies the session"){find(text="待删除的会话")!=null}
+            assertNotNull(find(text = "deletion-host.example"))
             assertNotNull(find(text="立即停止"))
             assertNotNull(find(text="释放资源"))
             assertEquals(0,deletes.get())
             assertTrue(actionNode(requireNotNull(find(text=test.targetContext.getString(R.string.cancel))),AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
             waitFor("Cancel only dismisses"){dismisses.get()==1}
             assertEquals(0,deletes.get())
+        }
+    }
+
+    @Test fun deletionKeepsItsDialogWhileWorkingAndOffersRetryOnFailure() {
+        val context = test.targetContext
+        val title = "指定会话"
+        val host = "deletion-host.example"
+        val failure = "Remote session catalog update failed"
+        val cancel = context.getString(R.string.cancel)
+        val confirm = context.getString(R.string.delete_session)
+        val progress = context.getString(R.string.delete_session_in_progress)
+        val retry = context.getString(R.string.retry)
+        val deleting = androidx.compose.runtime.mutableStateOf(false)
+        val error = androidx.compose.runtime.mutableStateOf<String?>(null)
+        val deletes = java.util.concurrent.atomic.AtomicInteger()
+        val dismisses = java.util.concurrent.atomic.AtomicInteger()
+        val click = AccessibilityNodeInfo.ACTION_CLICK
+
+        fun availableButton(label: String): AccessibilityNodeInfo {
+            val labelNode = requireNotNull(find(text = label) { node ->
+                generateSequence(node) { it.parent }.any { candidate ->
+                    candidate.isEnabled && candidate.actionList.any { it.id == click }
+                }
+            }) { "No enabled dialog action with text $label" }
+            return actionNode(labelNode, click)
+        }
+
+        fun disabledButtonLabel(label: String): AccessibilityNodeInfo {
+            val labelNode = requireNotNull(find(text = label)) { "No dialog action with text $label" }
+            assertTrue("Expected $label to be disabled", generateSequence(labelNode) { it.parent }.any { !it.isEnabled })
+            return labelNode
+        }
+
+        overlay({
+            DeleteSessionDialog(
+                title = title,
+                hostName = host,
+                enabled = true,
+                deleting = deleting.value,
+                failure = error.value,
+                onDelete = {
+                    deletes.incrementAndGet()
+                    error.value = null
+                    deleting.value = true
+                },
+                onDismiss = { dismisses.incrementAndGet() },
+            )
+        }) {
+            waitFor("The confirmation names the session and host") { find(text = title) != null && find(text = host) != null }
+            assertTrue(availableButton(confirm).performAction(click))
+            waitFor("The same dialog shows deletion progress") { find(text = progress) != null }
+            assertNotNull(find(text = title))
+            assertNotNull(find(text = host))
+            val progressLabel = disabledButtonLabel(progress)
+            disabledButtonLabel(cancel)
+
+            // The progress indicator keeps scheduling frames, so wait only for input dispatch.
+            val progressBounds = Rect().also(progressLabel::getBoundsInScreen)
+            val tapTime = SystemClock.uptimeMillis()
+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val event = MotionEvent.obtain(
+                    tapTime, SystemClock.uptimeMillis(), action, progressBounds.exactCenterX(), progressBounds.exactCenterY(), 0,
+                ).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
+                try {
+                    assertTrue(test.uiAutomation.injectInputEvent(event, true))
+                } finally {
+                    event.recycle()
+                }
+            }
+            val backTime = SystemClock.uptimeMillis()
+            for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                val event = KeyEvent(
+                    backTime, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_BACK, 0, 0,
+                    KeyCharacterMap.VIRTUAL_KEYBOARD, 0, KeyEvent.FLAG_FROM_SYSTEM, InputDevice.SOURCE_KEYBOARD,
+                )
+                assertTrue(test.uiAutomation.injectInputEvent(event, true))
+            }
+            assertNotNull(find(text = progress))
+            assertEquals(1, deletes.get())
+            assertEquals(0, dismisses.get())
+
+            main { deleting.value = false; error.value = failure }
+            waitFor("The failed request shows its reason in the confirmation") { find(text = failure) != null }
+            assertNotNull(find(text = title))
+            assertNotNull(find(text = host))
+            assertTrue(availableButton(cancel).isEnabled)
+            assertTrue(availableButton(retry).performAction(click))
+            waitFor("Retry starts one more request and clears the previous failure") {
+                find(text = progress) != null && find(text = failure) == null
+            }
+            assertEquals(2, deletes.get())
+            assertEquals(0, dismisses.get())
         }
     }
 

@@ -601,14 +601,49 @@ impl AppCore {
         generation: u64,
     ) -> Result<(), AppError> {
         let catalog = Repository::new(&c.ssh).observe(agents).await?;
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return Ok(());
+        }
         let catalog = self.install_catalog(&c.host.id, &catalog)?;
         if self.generation.load(Ordering::SeqCst) != generation {
             return Ok(());
         }
+        let update_rows = |snapshot: &mut Snapshot| {
+            if self.generation.load(Ordering::SeqCst) != generation
+                || snapshot.selected_host.as_deref() != Some(c.host.id.as_str())
+            {
+                return;
+            }
+            // An operation may have installed a newer catalogue while this poll was running.
+            let book = lock(&self.session_book);
+            let Some(records) = book.catalogs.get(&c.host.id) else {
+                return;
+            };
+            let mut rows = views(records, &snapshot.agents, snapshot.session_sort);
+            for row in &mut rows {
+                if let Some(previous) = snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == row.id && s.agent_id == row.agent_id)
+                    && matches!(previous.status.as_str(), "question" | "paused" | "failed")
+                {
+                    // Retain refined state until this poll's batch reconciliation.
+                    row.status = previous.status.clone();
+                }
+            }
+            snapshot.sessions = rows;
+        };
         let Ok(_selection_guard) = self.operations.try_lock() else {
+            // The operation owns selection. The sidebar can still reflect the host catalogue.
+            self.update(update_rows);
             return Ok(());
         };
         let current = self.snapshot();
+        if self.generation.load(Ordering::SeqCst) != generation
+            || current.selected_host.as_deref() != Some(c.host.id.as_str())
+        {
+            return Ok(());
+        }
         let mut selected = current
             .selected_session
             .clone()
@@ -642,19 +677,7 @@ impl AppCore {
                 .as_ref()
                 .filter(|id| agents.iter().any(|a| &a.terminal_id == *id)))
             .map(|id| ConversationKey::new(&c.host.id, id));
-        let mut all_views = views(&catalog.sessions, agents, current.session_sort);
-        for view in &mut all_views {
-            if let Some(previous) = current
-                .sessions
-                .iter()
-                .find(|s| s.id == view.id && s.agent_id == view.agent_id)
-                && matches!(previous.status.as_str(), "question" | "paused" | "failed")
-            {
-                // Retain refined state until this poll's batch reconciliation.
-                view.status = previous.status.clone();
-            }
-        }
-        self.select(next, |s| s.sessions = all_views);
+        self.select(next, update_rows);
         let selected_changed = {
             let mut book = lock(&self.session_book);
             if book.selected.get(&c.host.id) != Some(&selected) {
@@ -993,6 +1016,7 @@ impl AppCore {
                     "session deletion belongs to another host".into(),
                 ));
             }
+            let before = core.snapshot();
             let catalog = Repository::new(&connection.ssh)
                 .delete(&id, &connection.path)
                 .await?;
@@ -1006,6 +1030,7 @@ impl AppCore {
                     })
                 })
                 .collect();
+            core.apply_session_deletion(&connection.host.id, &id, &catalog, &before, agents)?;
             if let Some(record) = &record {
                 let key = AgentKey::for_source(
                     &connection.host.id,
@@ -1023,7 +1048,6 @@ impl AppCore {
                     .remove(&pane_key(&connection.host.id, &record.terminal_id));
                 core.persist_pauses()?;
             }
-            core.apply_session_deletion(&connection.host.id, &id, &catalog, agents)?;
             core.refresh_resources(&connection, core.generation.load(Ordering::SeqCst))
                 .await;
             Ok(())
@@ -1036,20 +1060,26 @@ impl AppCore {
         host: &str,
         id: &str,
         catalog: &Catalog,
+        before: &Snapshot,
         agents: Vec<Agent>,
     ) -> Result<(), AppError> {
-        let before = self.snapshot();
-        let selected = before.selected_session.as_deref() == Some(id);
+        let key = ConversationKey::new(host, id);
+        let selected = self.selected().as_ref() == Some(&key);
         let catalog = self.install_catalog(host, catalog)?;
+        if catalog.sessions.iter().any(|record| record.id == id) {
+            return Err(AppError::State(
+                "the latest cached session catalog still lists the deleted session".into(),
+            ));
+        }
         let next = if selected {
             next_session(&before.sessions, id, &catalog.sessions, before.session_sort)
         } else {
-            before.selected_session
+            self.snapshot().selected_session
         };
         lock(&self.session_book)
             .selected
             .insert(host.into(), next.clone());
-        self.update_state(|state| state.live.forget(&ConversationKey::new(host, id)));
+        self.update_state(|state| state.live.forget(&key));
         let update = |snapshot: &mut Snapshot| {
             snapshot.sessions = views(&catalog.sessions, &agents, snapshot.session_sort);
             snapshot.agents = agents;
@@ -1494,28 +1524,61 @@ mod tests {
         assert!(effective.sessions[0].archived);
     }
     #[test]
+    fn deletion_does_not_clear_a_session_from_a_divergent_newer_cache() {
+        let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let key = ConversationKey::new("host", "target");
+        let record = Record::draft("target".into(), "codex".into(), "Topic".into(), None, 1);
+        let cached = Catalog {
+            revision: 3,
+            now_ms: 3,
+            sessions: vec![record.clone()],
+        };
+        core.install_catalog("host", &cached).unwrap();
+        core.select(Some(key.clone()), |s| {
+            s.selected_host = Some("host".into());
+            s.sessions = views(&cached.sessions, &s.agents, s.session_sort);
+        });
+        let before = core.snapshot();
+        let receipt = Catalog {
+            revision: 2,
+            now_ms: 2,
+            sessions: vec![],
+        };
+        let error = core
+            .apply_session_deletion("host", "target", &receipt, &before, vec![])
+            .unwrap_err();
+        assert!(
+            matches!(error, AppError::State(details) if details.contains("latest cached session catalog"))
+        );
+        assert_eq!(core.snapshot().revision, before.revision);
+        assert_eq!(core.session_record("host", "target"), Some(record));
+        assert_eq!(core.selected(), Some(key));
+    }
+    #[test]
     fn deleting_the_selected_session_clears_its_cache_and_selects_the_next_active_record() {
         let directory = tempfile::tempdir().unwrap();
         let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
         *lock(&core.store) = Some(Store::open(directory.path()).unwrap());
-        let removed = Record::draft("removed".into(), "codex".into(), "removed".into(), None, 1);
-        let next = Record::draft("next".into(), "codex".into(), "next".into(), None, 2);
+        let removed = Record::draft("removed".into(), "codex".into(), "removed".into(), None, 2);
+        let next = Record::draft("next".into(), "codex".into(), "next".into(), None, 1);
+        let newer = Record::draft("newer".into(), "codex".into(), "newer".into(), None, 3);
         let mut archived = Record::draft(
             "archived".into(),
             "codex".into(),
             "archived".into(),
             None,
-            3,
+            4,
         );
         archived.archived = true;
         let previous = Catalog {
             revision: 1,
             now_ms: 1,
-            sessions: vec![removed, next.clone(), archived.clone()],
+            sessions: vec![removed, next.clone(), newer.clone(), archived.clone()],
         };
         core.install_catalog("host", &previous).unwrap();
         core.select(Some(ConversationKey::new("host", "removed")), |s| {
             s.selected_host = Some("host".into());
+            s.sessions = views(&previous.sessions, &s.agents, s.session_sort);
         });
         let messages = Arc::new(vec![Arc::new(Item::new(
             "old".into(),
@@ -1529,9 +1592,14 @@ mod tests {
         let latest = Catalog {
             revision: 2,
             now_ms: 2,
-            sessions: vec![next, archived],
+            sessions: vec![next, newer, archived],
         };
-        core.apply_session_deletion("host", "removed", &latest, vec![])
+        let before = core.snapshot();
+        // A poll can see and publish the deletion before the command returns.
+        core.install_catalog("host", &latest).unwrap();
+        core.update(|s| s.sessions = views(&latest.sessions, &s.agents, s.session_sort));
+        assert!(core.snapshot().selected_session.is_none());
+        core.apply_session_deletion("host", "removed", &latest, &before, vec![])
             .unwrap();
         let snapshot = core.snapshot();
         assert_eq!(snapshot.selected_session.as_deref(), Some("next"));
@@ -1563,7 +1631,7 @@ mod tests {
                 .unwrap()
                 .sessions
                 .len(),
-            2
+            3
         );
         let stored: SessionBook = lock(&core.store)
             .as_ref()
@@ -1603,6 +1671,7 @@ mod tests {
                 now_ms: 2,
                 sessions: vec![selected],
             },
+            &core.snapshot(),
             vec![agent],
         )
         .unwrap();
@@ -1619,6 +1688,7 @@ mod tests {
                 now_ms: 3,
                 sessions: vec![],
             },
+            &core.snapshot(),
             vec![],
         )
         .unwrap();

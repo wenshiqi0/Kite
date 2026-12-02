@@ -3,6 +3,7 @@ import SwiftUI
 struct HostDraft: Identifiable {
     let id = UUID()
     var hostID = ""
+    var alias = ""
     var address = ""
     var port = "22"
     var username = NSUserName()
@@ -10,7 +11,8 @@ struct HostDraft: Identifiable {
     var streamHost = ""
     var sunshinePort = "47989"
     init() {}
-    init(_ host: HostRecord) {
+    init(_ host: HostRecord, alias: String?) {
+        self.alias = alias ?? ""
         hostID = host.id; address = host.host; port = String(host.port); username = host.username
         herdr = host.herdrPath ?? ""; streamHost = host.streamHost ?? ""; sunshinePort = String(host.sunshinePort)
     }
@@ -26,7 +28,8 @@ struct HostEditor: View {
         VStack(alignment: .leading, spacing: 20) {
             Text(tr(draft.hostID.isEmpty ? "add_host" : "edit_host")).font(.title2.weight(.semibold))
             Form {
-                TextField(tr("host_address"), text: $draft.address)
+                TextField(tr("host_alias"), text: $draft.alias, prompt: Text(tr("host_alias_placeholder")))
+                TextField(tr("ssh_host_address"), text: $draft.address)
                 TextField(tr("ssh_port"), text: $draft.port)
                 TextField(tr("ssh_username"), text: $draft.username)
                 DisclosureGroup(tr("advanced")) {
@@ -34,7 +37,7 @@ struct HostEditor: View {
                     TextField(tr("stream_address"), text: $draft.streamHost)
                     TextField(tr("sunshine_port"), text: $draft.sunshinePort)
                 }
-            }.textFieldStyle(.roundedBorder)
+            }.textFieldStyle(.roundedBorder).disabled(saving)
             Text(tr("host_setup_hint")).font(.callout).foregroundStyle(.secondary)
             if let key = model.snapshot?.deviceKey {
                 Text(key.publicKeyOpenssh).font(.caption.monospaced()).textSelection(.enabled).lineLimit(3)
@@ -43,10 +46,10 @@ struct HostEditor: View {
             if let validation { Text(validation).foregroundStyle(.orange).font(.callout) }
             HStack {
                 Spacer()
-                Button(tr("cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(tr("cancel")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
                 Button(tr("save")) { save() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(saving || model.snapshot?.initialized != true)
             }
-        }.padding(28).frame(width: 510)
+        }.padding(24).frame(width: WorkspaceView.sheetWidth).interactiveDismissDisabled(saving)
     }
     private func save() {
         let address = draft.address.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -55,8 +58,15 @@ struct HostEditor: View {
               let sunshine = UInt16(draft.sunshinePort), sunshine > 0 else { validation = tr("invalid_host"); return }
         let record = HostRecord(id: draft.hostID, host: address, port: port, username: username,
             herdrPath: draft.herdr.isEmpty ? nil : draft.herdr, streamHost: draft.streamHost.isEmpty ? nil : draft.streamHost, sunshinePort: sunshine)
+        let alias = draft.alias
+        validation = nil
         saving = true
-        Task { if await model.save(record) { dismiss() }; saving = false }
+        Task {
+            let saved = await model.save(record, alias: alias)
+            saving = false
+            if saved { dismiss() }
+            else { validation = model.nativeError ?? tr("action_failed") }
+        }
     }
 }
 
@@ -68,7 +78,8 @@ struct TrustSheet: View {
             Label(tr("verify_host"), systemImage: "lock.shield").font(.title2.weight(.semibold))
             Text(pending.address).font(.headline)
             Text(tr("trust_instruction")).foregroundStyle(.secondary)
-            Text(pending.fingerprint).font(.body.monospaced()).textSelection(.enabled)
+            Text(pending.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
                 Button(tr("cancel")) { model.disconnect() }.keyboardShortcut(.cancelAction)
@@ -76,7 +87,7 @@ struct TrustSheet: View {
                     model.command { try await $0.trustHost(hostId: pending.hostId, fingerprint: pending.fingerprint) }
                 }.buttonStyle(.borderedProminent)
             }
-        }.padding(28).frame(width: 540).interactiveDismissDisabled()
+        }.padding(24).frame(width: WorkspaceView.sheetWidth).interactiveDismissDisabled()
     }
 }
 
@@ -103,7 +114,9 @@ struct SessionEditor: View {
             Form {
                 Picker(tr("session_machine"), selection: $machine) {
                     if machine.isEmpty { Text(tr("choose_execution_host")).tag("") }
-                    ForEach((model.snapshot?.hosts ?? []).filter { host in model.snapshot?.hostConnections.contains { $0.hostId == host.id && $0.connection == .connected } == true }, id: \.id) { Text($0.host).tag($0.id) }
+                    ForEach((model.snapshot?.hosts ?? []).filter { host in model.snapshot?.hostConnections.contains { $0.hostId == host.id && $0.connection == .connected } == true }, id: \.id) { host in
+                        Text(model.displayName(for: host)).tag(host.id)
+                    }
                 }
                 Picker(tr("harness"), selection: $provider) {
                     ForEach(available, id: \.id) { Text(providerLabel($0.id)).tag($0.id) }
@@ -130,7 +143,7 @@ struct SessionEditor: View {
                     }
                 }.buttonStyle(.borderedProminent).disabled(saving || model.busy || machine.isEmpty || provider.isEmpty || available.isEmpty)
             }
-        }.padding(28).frame(width: 460)
+        }.padding(24).frame(width: WorkspaceView.sheetWidth)
             .interactiveDismissDisabled(saving)
             .onAppear {
                 guard !loadedHostRecommendation else { return }
@@ -144,6 +157,8 @@ struct SessionEditor: View {
 }
 
 struct SettingsView: View {
+    static let windowSize = NSSize(width: 420, height: 360)
+
     @Bindable var model: ClientModel
     var body: some View {
         Form {
@@ -159,6 +174,6 @@ struct SettingsView: View {
                     Button(tr("copy_public_key")) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(key.publicKeyOpenssh, forType: .string) }
                 }
             }
-        }.formStyle(.grouped).padding(12).frame(width: 520, height: 360)
+        }.formStyle(.grouped).padding(12).frame(width: Self.windowSize.width, height: Self.windowSize.height)
     }
 }

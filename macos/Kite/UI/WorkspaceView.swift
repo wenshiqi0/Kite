@@ -1,38 +1,25 @@
 import SwiftUI
 
 struct WorkspaceView: View {
+    static let sheetWidth: CGFloat = 400
+
     @Bindable var model: ClientModel
     let openDesktop: () -> Void
     let openLocalHost: () -> Void
-    @Environment(\.openSettings) private var openSettings
+    let openSettings: () -> Void
     @State private var editor: HostDraft?
     @State private var creatingSession = false
     @State private var showingWorkspaceUsage = false
     @State private var sessionSearch = ""
     @State private var showingConversation = false
     @State private var opening: WorkspaceSessionKey?
-    @State private var taskSelection: TaskSelection?
-
-    private struct TaskSelection: Identifiable {
-        let host: String
-        let parent: String
-        let task: SubagentInfo
-        var id: String { "\(host)/\(parent)/\(task.id)" }
-    }
+    @State private var taskSelection: AssociatedTaskSelection?
 
     private struct SessionRow: Identifiable {
         let host: HostRecord
         let session: SessionInfo
         let connection: ConnectionStatus
         var id: WorkspaceSessionKey { WorkspaceSessionKey(hostId: host.id, sessionId: session.id) }
-
-        func matches(_ query: String) -> Bool {
-            if query.isEmpty { return true }
-            return [host.host, session.title, session.preview, session.provider].contains { $0.localizedCaseInsensitiveContains(query) }
-                || session.subagents.contains { task in
-                    [task.name, task.task, task.machine ?? "", task.provider ?? ""].contains { $0.localizedCaseInsensitiveContains(query) }
-                }
-        }
     }
 
     private var canCreateSession: Bool {
@@ -44,13 +31,12 @@ struct WorkspaceView: View {
             if showingConversation { conversationHeader }
             else { listHeader }
             Divider()
-            ClientErrorBanner(model: model)
             if opening != nil {
                 ProgressView(tr("opening_session")).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if showingConversation {
                 VStack(spacing: 0) {
                     if !model.connected { connectionNotice }
-                    ChatPane(model: model)
+                    ChatPane(model: model, openDesktop: openDesktop)
                 }
             } else {
                 sessionList
@@ -58,7 +44,7 @@ struct WorkspaceView: View {
             Divider()
             footer
         }
-        .frame(width: 560, height: min(700, (NSScreen.main?.visibleFrame.height ?? 760) - 40))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .tint(Color(red: 0.25, green: 0.78, blue: 0.77))
         .sheet(item: $editor) { draft in HostEditor(model: model, draft: draft) }
@@ -70,17 +56,18 @@ struct WorkspaceView: View {
             if let pending = model.snapshot?.pendingHostKey { TrustSheet(model: model, pending: pending) }
         }
         .sheet(item: $taskSelection) { value in
-            AssociatedTaskPreview(model: model, host: value.host, parent: value.parent, task: value.task)
+            AssociatedTaskSheet(model: model, selection: value, takeOver: openSession)
         }
     }
 
     private var listHeader: some View {
         HStack(spacing: 12) {
-            Image(systemName: "paperplane.fill").font(.title3).foregroundStyle(.orange)
+            Image(nsImage: KiteMark.image).renderingMode(.template).foregroundStyle(.orange).accessibilityHidden(true)
             Text(tr("sessions")).font(.title3.weight(.semibold))
             Spacer()
-            Button { creatingSession = true } label: { Label(tr("new_session"), systemImage: "square.and.pencil") }
-                .buttonStyle(.borderless).disabled(!canCreateSession)
+            Button { creatingSession = true } label: { Image(systemName: "square.and.pencil").font(.title3) }
+                .buttonStyle(.borderless).help(tr("new_session")).accessibilityLabel(tr("new_session"))
+                .disabled(!canCreateSession)
         }.padding(16)
     }
 
@@ -95,11 +82,31 @@ struct WorkspaceView: View {
                 Text(opening == nil ? (model.selectedSession?.title.isEmpty == false ? model.selectedSession!.title : tr("untitled_session")) : tr("opening_session"))
                     .font(.headline).lineLimit(1)
                 if opening == nil, let host = model.selectedHost {
-                    Text([providerLabel(model.selectedSession?.provider ?? ""), host.host].filter { !$0.isEmpty }.joined(separator: " · "))
+                    Text([providerLabel(model.selectedSession?.provider ?? ""), model.displayName(for: host)].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             Spacer(minLength: 0)
+            if opening == nil, let state = model.snapshot, let hostID = state.selectedHost, let sessionID = state.selectedSession {
+                let parent = WorkspaceSessionKey(hostId: hostID, sessionId: sessionID)
+                if AssociatedTasks(parent: parent, in: state)?.hasContent == true {
+                    Button { taskSelection = AssociatedTaskSelection(parent: parent) } label: {
+                        Image(systemName: "arrow.triangle.branch").font(.title3)
+                    }
+                    .buttonStyle(.borderless).help(tr("associated_tasks_title"))
+                    .accessibilityLabel(tr("associated_tasks_title"))
+                    .accessibilityIdentifier("chat-associated-tasks")
+                }
+            }
+            if opening == nil, let state = model.snapshot, let agent = state.selectedAgent,
+               state.agents.first(where: { $0.id == agent })?.canPause == true {
+                let paused = state.agentPause == .paused
+                let action = tr(paused ? "resume_agent" : "pause_agent")
+                Button {
+                    model.command { try await $0.setAgentPaused(hostId: state.selectedHost ?? "", agentId: agent, paused: !paused) }
+                } label: { Image(systemName: paused ? "play.circle" : "pause.circle").font(.title3) }
+                    .buttonStyle(.borderless).help(action).accessibilityLabel(action)
+            }
             Button(action: openDesktop) { Image(systemName: "display").font(.title3) }
                 .buttonStyle(.borderless).help(tr("open_desktop")).accessibilityLabel(tr("open_desktop"))
                 .disabled(!model.connected || opening != nil || model.busy)
@@ -131,7 +138,8 @@ struct WorkspaceView: View {
                     sortOption("sort_activity", order: .recentActivity)
                     sortOption("sort_title", order: .title)
                 } label: { Image(systemName: "line.3.horizontal.decrease") }
-                    .menuStyle(.borderlessButton).fixedSize().help(tr("session_sort"))
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help(tr("session_sort")).accessibilityLabel(tr("session_sort"))
             }.padding(.horizontal, 16).padding(.vertical, 12)
             if rows.isEmpty {
                 emptyList(searching: !query.isEmpty)
@@ -160,26 +168,25 @@ struct WorkspaceView: View {
                   session.archived == model.showArchived else { return nil }
             let selected = snapshot.selectedHost == key.hostId && snapshot.selectedSession == key.sessionId
             if session.delegatedChild && !model.showArchived && query.isEmpty && !selected { return nil }
-            let row = SessionRow(host: host, session: session, connection: connections[key.hostId] ?? .disconnected)
-            return row.matches(query) ? row : nil
+            guard matches(query, session: session, host: host, hosts: hosts) else { return nil }
+            return SessionRow(host: host, session: session, connection: connections[key.hostId] ?? .disconnected)
         }
+    }
+
+    private func matches(_ query: String, session: SessionInfo, host: HostRecord, hosts: [String: HostRecord]) -> Bool {
+        if query.isEmpty || model.hostMatches(host, query: query) { return true }
+        return [session.title, session.preview, session.provider].contains { $0.localizedCaseInsensitiveContains(query) }
+            || session.subagents.contains { task in
+                if let id = task.hostId, let host = hosts[id], model.hostMatches(host, query: query) { return true }
+                return [task.name, task.task, task.machine ?? "", task.provider ?? ""].contains { $0.localizedCaseInsensitiveContains(query) }
+            }
     }
 
     private func sessionRow(_ row: SessionRow, searching: Bool) -> some View {
         let session = row.session
         let selected = model.snapshot?.selectedHost == row.host.id && model.snapshot?.selectedSession == session.id
         return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                let key = row.id
-                opening = key
-                showingConversation = true
-                Task {
-                    let opened = await model.open(session, hostId: row.host.id)
-                    guard opening == key else { return }
-                    opening = nil
-                    if !opened { showingConversation = false }
-                }
-            } label: {
+            Button { openSession(row.id) } label: {
                 HStack(alignment: .top, spacing: 12) {
                     RoundedRectangle(cornerRadius: 13).fill(.orange.opacity(0.12)).frame(width: 44, height: 44)
                         .overlay { Image(systemName: "bubble.left.and.bubble.right.fill").font(.title3).foregroundStyle(.orange) }
@@ -199,7 +206,7 @@ struct WorkspaceView: View {
                             Circle().fill(sessionStatusColor(session.status, connection: row.connection)).frame(width: 5, height: 5)
                             Text(sessionStatusLabel(session.status, connection: row.connection))
                             Text("·")
-                            Text("\(providerLabel(session.provider)) · \(row.host.host)").lineLimit(1)
+                            Text("\(providerLabel(session.provider)) · \(model.displayName(for: row.host))").lineLimit(1)
                         }.font(.caption2).foregroundStyle(.secondary)
                     }
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
@@ -209,10 +216,24 @@ struct WorkspaceView: View {
                         model.command(scoped: false) { try await $0.archiveSession(hostId: row.host.id, sessionId: session.id, archived: !session.archived) }
                     }.disabled(row.connection != .connected)
                 }
-            SubagentTree(agents: session.subagents, failed: session.subagentsError, connected: row.connection == .connected, searching: searching) {
-                taskSelection = TaskSelection(host: row.host.id, parent: session.id, task: $0)
+            SubagentTree(model: model, agents: session.subagents, failed: session.subagentsError, connected: row.connection == .connected, searching: searching) {
+                taskSelection = AssociatedTaskSelection(parent: row.id, childID: $0)
             }.padding(.leading, 68).padding(.trailing, 12)
         }.background(selected ? Color.cyan.opacity(0.07) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func openSession(_ key: WorkspaceSessionKey) {
+        guard opening == nil, !model.busy else { return }
+        let previousConversation = showingConversation
+        taskSelection = nil
+        opening = key
+        showingConversation = true
+        Task {
+            let opened = await model.open(key)
+            guard opening == key else { return }
+            opening = nil
+            if !opened { showingConversation = previousConversation }
+        }
     }
 
     private func emptyList(searching: Bool) -> some View {
@@ -258,16 +279,14 @@ struct WorkspaceView: View {
     private var footer: some View {
         HStack(spacing: 16) {
             hostMenu
-            Button { showingWorkspaceUsage = true } label: { Label(tr("usage_overview_open"), systemImage: "gauge.with.dots.needle.67percent") }
-                .buttonStyle(.plain).help(tr("usage_overview"))
+            Button { showingWorkspaceUsage = true } label: { Image(systemName: "gauge.with.dots.needle.67percent") }
+                .buttonStyle(.plain).help(tr("usage_overview")).accessibilityLabel(tr("usage_overview"))
             Spacer(minLength: 0)
+            ClientDiagnosticsButton(model: model)
             Button(action: openDesktop) { Image(systemName: "display") }
                 .buttonStyle(.plain).help(tr("open_desktop")).accessibilityLabel(tr("open_desktop"))
                 .disabled(!model.connected || model.busy)
-            Button {
-                NSApp.activate(ignoringOtherApps: true)
-                openSettings()
-            } label: { Image(systemName: "gearshape") }
+            Button(action: openSettings) { Image(systemName: "gearshape") }
                 .buttonStyle(.plain).help(tr("settings")).accessibilityLabel(tr("settings"))
             Menu {
                 Button(tr("local_host"), action: openLocalHost)
@@ -275,7 +294,8 @@ struct WorkspaceView: View {
                 Text(tr("menu_bar_hint"))
                 Button(tr("quit_kite")) { NSApp.terminate(nil) }.keyboardShortcut("q")
             } label: { Image(systemName: "ellipsis.circle") }
-                .menuStyle(.borderlessButton).fixedSize().help(tr("more_actions"))
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .help(tr("more_actions")).accessibilityLabel(tr("more_actions"))
         }.font(.callout).padding(.horizontal, 18).padding(.vertical, 14)
     }
 
@@ -292,36 +312,16 @@ struct WorkspaceView: View {
             ForEach(model.snapshot?.hosts ?? [], id: \.id) { host in
                 let status = model.snapshot?.hostConnections.first { $0.hostId == host.id }?.connection ?? .disconnected
                 Menu {
-                    Button(tr("machine_settings")) { editor = HostDraft(host) }
+                    Button(tr("machine_settings")) { editor = HostDraft(host, alias: model.hostAlias(for: host.id)) }
                     if status == .connected {
                         Button(tr("disconnect")) { model.command(scoped: false) { try await $0.disconnectHost(hostId: host.id) } }
                     } else {
                         Button(tr("connect")) { model.connect(host.id) }.disabled(model.busy)
                     }
-                } label: { Text("\(host.host) · \(connectionLabel(status))") }
+                } label: { Text("\(model.displayName(for: host)) · \(connectionLabel(status))") }
             }
-        } label: { Label(tr("hosts"), systemImage: "desktopcomputer") }
-            .menuStyle(.borderlessButton).fixedSize()
-    }
-}
-
-struct ClientErrorBanner: View {
-    let model: ClientModel
-    var body: some View {
-        if let error = model.nativeError ?? model.snapshot?.failure?.details {
-            HStack(alignment: .top) {
-                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(tr("action_failed")).fontWeight(.medium)
-                    DisclosureGroup(tr("details")) {
-                        ScrollView { Text(error).font(.caption.monospaced()).textSelection(.enabled) }.frame(maxHeight: 100)
-                    }
-                }
-                Spacer()
-                Button { model.clearError() } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.plain).accessibilityLabel(tr("dismiss_error"))
-            }.padding(12).background(.orange.opacity(0.08))
-            Divider()
-        }
+        } label: { Image(systemName: "server.rack") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help(tr("hosts")).accessibilityLabel(tr("hosts"))
     }
 }

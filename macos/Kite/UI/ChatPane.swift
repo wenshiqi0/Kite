@@ -1,196 +1,59 @@
 import SwiftUI
 
-private struct TailPosition: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
 struct ChatPane: View {
     @Bindable var model: ClientModel
-    @State private var following = true
-    @State private var showSkills = false
-    @State private var showUsage = false
+    var openDesktop: (() -> Void)?
+
     var body: some View {
+        let destination = model.destination
+        let state = model.snapshot
+        let working = state?.agents.first { $0.id == destination.agent }?.status == "working"
+        let context = destination.conversation.isEmpty ? nil : destination.conversation
         VStack(spacing: 0) {
-            HStack {
-                Label(tr("chat"), systemImage: "bubble.left.and.bubble.right").font(.callout.weight(.medium))
-                Spacer()
-                if let state = model.snapshot, let id = state.selectedAgent,
-                   state.agents.first(where: { $0.id == id })?.canPause == true {
-                    Button(tr(state.agentPause == .paused ? "resume_agent" : "pause_agent")) {
-                        model.command { try await $0.setAgentPaused(hostId: state.selectedHost ?? "", agentId: id, paused: state.agentPause != .paused) }
-                    }.buttonStyle(.borderless).font(.caption)
+            ChatTranscriptViewport(
+                scope: ChatTranscriptScope(host: destination.host, conversation: destination.conversation),
+                revision: model.messageRevision,
+                request: model.questionReopenTarget,
+                didScrollToRequest: { model.clearQuestionReopen(for: $0) }
+            ) { hold in
+                if model.chatEntries.isEmpty, state?.approval == nil, state?.question == nil {
+                    Text(tr(state?.history.waiting == true ? "history_waiting" : "chat_no_messages"))
+                        .font(.callout).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity).padding(.vertical, 24)
                 }
-            }.padding(14)
-            Divider()
-            GeometryReader { geometry in
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 20) {
-                            if model.messages.isEmpty {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    Text(tr("chat_empty_title")).font(.title2.weight(.medium))
-                                    Text(tr(model.snapshot?.selectedAgent != nil && !model.canSend ? "history_waiting" : "chat_empty_description")).foregroundStyle(.secondary)
-                                }.padding(.vertical, 32)
-                            }
-                            ForEach(model.messages, id: \.id) { message in MessageRow(model: model, message: message) }
-                            if model.snapshot?.history.loading == true { ProgressView().controlSize(.small) }
-                            if model.snapshot?.history.failed == true {
-                                Button(tr("retry_history")) { model.command { try await $0.retryHistory() } }
-                            }
-                            if let approval = model.snapshot?.approval, let agent = model.snapshot?.selectedAgent {
-                                ApprovalCard(model: model, approval: approval, agent: agent, host: model.snapshot?.selectedHost ?? "").id(approval.id)
-                            }
-                            if let question = model.snapshot?.question, let agent = model.snapshot?.selectedAgent {
-                                QuestionCard(model: model, question: question, agent: agent, host: model.snapshot?.selectedHost ?? "").id(question.id)
-                            }
-                            if let phase = model.snapshot?.responsePhase, phase != .idle {
-                                HStack(spacing: 8) {
-                                    if phase != .waiting && phase != .failed { ProgressView().controlSize(.small) }
-                                    Text(phaseLabel(phase)).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            Color.clear.frame(height: 28).id("tail")
-                                .background(GeometryReader { g in Color.clear.preference(key: TailPosition.self, value: g.frame(in: .named("conversation")).maxY) })
-                        }.padding(16)
-                    }
-                    .coordinateSpace(name: "conversation")
-                    .onPreferenceChange(TailPosition.self) { y in following = y < geometry.size.height + 70 }
-                    .onChange(of: model.messageRevision) { _, _ in if following { proxy.scrollTo("tail", anchor: .bottom) } }
-                    .onChange(of: model.snapshot?.conversationContext) { _, _ in following = true; showSkills = false; showUsage = false; proxy.scrollTo("tail", anchor: .bottom) }
-                    .overlay(alignment: .bottomTrailing) {
-                        if !following {
-                            Button { following = true; proxy.scrollTo("tail", anchor: .bottom) } label: { Label(tr("latest"), systemImage: "arrow.down") }
-                                .buttonStyle(.bordered).padding(16)
+                ForEach(model.chatEntries) { entry in
+                    ChatEntryRow(model: model, entry: entry, context: context, working: working,
+                                 streamingID: model.streamingMessageID, inspect: hold,
+                                 openDesktop: model.connected && !model.busy ? openDesktop : nil)
+                }
+                if state?.history.loading == true { ProgressView().controlSize(.small) }
+                if state?.history.failed == true {
+                    Button(tr("retry_history")) { model.command { try await $0.retryHistory() } }
+                }
+                if let approval = state?.approval, destination.agent != nil {
+                    ApprovalCard(model: model, approval: approval, target: destination)
+                        .id(ChatRequestTarget(destination: destination, request: approval.id))
+                }
+                if let question = state?.question, destination.agent != nil {
+                    QuestionCard(model: model, question: question, target: destination)
+                        .id(ChatRequestTarget(destination: destination, request: question.id))
+                }
+                if let phase = state?.responsePhase, phase != .idle {
+                    if phase == .failed {
+                        ChatTurnFailure(details: state?.composer.details ?? "")
+                    } else {
+                        HStack(spacing: 8) {
+                            if phase != .waiting { ProgressView().controlSize(.small) }
+                            Text(phaseLabel(phase)).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
             }
             Divider()
-            composer
+            ChatComposer(model: model)
         }.background(Color(nsColor: .textBackgroundColor))
     }
-    private var composer: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let state = model.snapshot, let agent = state.selectedAgent {
-                let settings = state.composer.settings.filter { $0.id != "service_tier" }
-                if !settings.isEmpty {
-                    ScrollView(.horizontal) {
-                        HStack {
-                            ForEach(settings, id: \.id) { setting in
-                                Menu {
-                                    ForEach(setting.options, id: \.value) { choice in
-                                        Button(choice.name) { model.command { try await $0.setChatSetting(hostId: state.selectedHost ?? "", agentId: agent, setting: setting.id, value: choice.value) } }
-                                    }
-                                } label: {
-                                    Label(setting.options.first(where: { $0.value == setting.currentValue })?.name ?? setting.name, systemImage: "lock.shield")
-                                }.menuStyle(.borderlessButton).fixedSize().disabled(!state.composer.ready || state.composer.loading)
-                            }
-                            Spacer()
-                        }.font(.caption)
-                    }.scrollIndicators(.hidden).frame(height: 24)
-                }
-                ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        Menu {
-                            ForEach(state.composer.models, id: \.model) { choice in
-                                Button(choice.name) { model.command { try await $0.setChatModel(hostId: state.selectedHost ?? "", agentId: agent, model: choice.model, effort: choice.defaultEffort) } }
-                            }
-                            Divider()
-                            Button(tr("refresh")) { model.command { try await $0.reloadComposer() } }
-                        } label: { Label(state.composer.model.isEmpty ? tr("model") : state.composer.model, systemImage: "cpu") }
-                            .menuStyle(.borderlessButton).fixedSize().disabled(state.composer.loading)
-                        if let selected = state.composer.models.first(where: { $0.model == state.composer.model }), !selected.efforts.isEmpty {
-                            Menu(state.composer.effort) {
-                                ForEach(selected.efforts, id: \.self) { effort in
-                                    Button(effort) { model.command { try await $0.setChatModel(hostId: state.selectedHost ?? "", agentId: agent, model: state.composer.model, effort: effort) } }
-                                }
-                            }.menuStyle(.borderlessButton).fixedSize()
-                        }
-                        if let speed = state.composer.settings.first(where: { $0.id == "service_tier" }) {
-                            Menu {
-                                ForEach(speed.options, id: \.value) { choice in
-                                    Button {
-                                        model.command { try await $0.setChatSetting(hostId: state.selectedHost ?? "", agentId: agent, setting: speed.id, value: choice.value) }
-                                    } label: {
-                                        if choice.value == speed.currentValue { Label(tr(choice.name), systemImage: "checkmark") }
-                                        else { Text(tr(choice.name)) }
-                                    }
-                                }
-                            } label: {
-                                Label(tr(speed.options.first(where: { $0.value == speed.currentValue })?.name ?? speed.name), systemImage: "bolt")
-                            }.menuStyle(.borderlessButton).fixedSize()
-                                .help(tr("Speed"))
-                                .disabled(!state.composer.ready || state.composer.loading)
-                        }
-                        Spacer()
-                        let providerId = model.selectedSession?.provider ?? state.agents.first(where: { $0.id == agent })?.agent
-                        let usageSupported = state.providers.first(where: { $0.id == providerId })?.usage == true
-                        if usageSupported {
-                            Button {
-                                showUsage = true
-                                model.command { try await $0.refreshAccountUsage() }
-                            } label: {
-                                Label(usageSummary(state.composer.usage, model: state.composer.model), systemImage: "gauge.with.dots.needle.67percent")
-                                    .font(.caption)
-                                    .foregroundStyle(state.composer.usage.stale || state.composer.usage.status == .failed ? .orange : .secondary)
-                            }.buttonStyle(.borderless)
-                                .popover(isPresented: $showUsage) {
-                                    AccountUsagePopover(model: model, usage: state.composer.usage, provider: providerId, connected: state.connection == .connected && state.composer.ready)
-                                        .frame(width: 340)
-                                }
-                        }
-                    }.font(.caption)
-                }.scrollIndicators(.hidden).frame(height: 24)
-                if !state.composer.skills.selected.isEmpty {
-                    ScrollView(.horizontal) {
-                        HStack {
-                            ForEach(state.composer.skills.selected, id: \.path) { skill in
-                                Button { model.command { try await $0.selectSkill(hostId: state.selectedHost ?? "", agentId: agent, path: skill.path, selected: false) } } label: {
-                                    Label(skill.displayName ?? skill.name, systemImage: "xmark.circle.fill")
-                                }.buttonStyle(.bordered).font(.caption)
-                            }
-                        }
-                    }.frame(height: 28)
-                }
-                if !state.composer.uploads.isEmpty {
-                    ForEach(state.composer.uploads, id: \.file.id) { upload in
-                        HStack {
-                            Image(systemName: upload.failed ? "exclamationmark.circle" : "paperclip")
-                            Text(upload.file.name).lineLimit(1)
-                            if !upload.ready && !upload.failed { ProgressView().controlSize(.small) }
-                            Spacer()
-                            Button { model.command { try await $0.removeAttachment(hostId: state.selectedHost ?? "", agentId: agent, uploadId: upload.file.id) } } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
-                        }.font(.caption)
-                    }
-                }
-            }
-            TextEditor(text: $model.draft).font(.body).scrollContentBackground(.hidden)
-                .frame(minHeight: 65, maxHeight: 130).padding(4)
-                .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
-                .accessibilityLabel(tr("message_input"))
-            HStack {
-                Menu {
-                    Button(tr("attach_file")) { chooseFiles() }
-                        .disabled(model.snapshot?.providers.first(where: { $0.id == model.selectedSession?.provider })?.attachments != true)
-                    Button(tr("choose_skills")) {
-                        if let id = model.snapshot?.selectedAgent { model.command { try await $0.refreshSkills(agentId: id) } }
-                        showSkills = true
-                    }.disabled(model.snapshot?.providers.first(where: { $0.id == model.selectedSession?.provider })?.skills != true)
-                } label: { Image(systemName: "plus.circle") }.menuStyle(.borderlessButton).fixedSize()
-                Text(tr("send_shortcut")).font(.caption2).foregroundStyle(.tertiary)
-                Spacer()
-                Button { model.send() } label: { Label(tr("send"), systemImage: "arrow.up") }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!model.canSend || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }.padding(16)
-            .popover(isPresented: $showSkills) { SkillPicker(model: model).frame(width: 360, height: 420) }
-    }
-    private func chooseFiles() {
-        let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = false
-        if panel.runModal() == .OK { model.upload(panel.urls) }
-    }
+
     private func phaseLabel(_ phase: ResponsePhase) -> String {
         switch phase {
         case .sending: tr("phase_sending")
@@ -198,106 +61,7 @@ struct ChatPane: View {
         case .tool: tr("phase_tool")
         case .responding: tr("phase_responding")
         case .waiting: tr("phase_waiting")
-        case .failed: tr("phase_failed")
         default: ""
-        }
-    }
-}
-
-struct MessageRow: View {
-    let model: ClientModel
-    let message: ItemInfo
-    var readOnly = false
-    private var skillContextOnly: Bool {
-        !message.blocks.isEmpty && message.blocks.allSatisfy {
-            if case .skillContext = $0 { return true }
-            return false
-        }
-    }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            if message.role == .error {
-                Label(tr("phase_failed"), systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(.orange)
-            } else if message.role != .tool && !skillContextOnly {
-                Text(tr(message.role == .user ? "you" : "agent"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(message.role == .user ? Color.secondary : Color.cyan)
-            }
-            ForEach(Array(message.blocks.enumerated()), id: \.offset) { entry in
-                switch entry.element {
-                case .text(let text):
-                    if message.role == .error {
-                        Text(text).font(.callout).textSelection(.enabled)
-                    } else {
-                        Text((try? AttributedString(markdown: text, options: .init(interpretedSyntax: .full))) ?? AttributedString(text))
-                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).lineSpacing(4)
-                    }
-                case .skillSelection(let names):
-                    Label(names.joined(separator: " · "), systemImage: "sparkles")
-                        .font(.caption).foregroundStyle(.secondary)
-                case .tool(let tool):
-                    DisclosureGroup {
-                        if !tool.arguments.isEmpty { Text(tool.arguments).font(.caption.monospaced()).textSelection(.enabled) }
-                        if !tool.output.isEmpty { Text(tool.output).font(.caption.monospaced()).textSelection(.enabled) }
-                    } label: {
-                        Label(tool.summary.isEmpty ? tool.label : tool.summary, systemImage: tool.failed ? "exclamationmark.circle" : "terminal")
-                            .font(.callout).foregroundStyle(tool.failed ? .orange : .secondary).lineLimit(2)
-                    }.padding(12).background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
-                case .questionReply(let reply):
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(reply.question).foregroundStyle(.secondary); Text(reply.answer)
-                    }.font(.callout).padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-                case .attachment(let file):
-                    if readOnly { Label(file.name, systemImage: "doc").font(.caption) }
-                    else { AttachmentRow(model: model, file: file, context: model.snapshot?.conversationContext ?? "") }
-                case .skillContext(let name, let path, let content):
-                    DisclosureGroup {
-                        Text(String(format: tr("skill_context_source"), path))
-                            .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                        Text((try? AttributedString(markdown: content, options: .init(interpretedSyntax: .full))) ?? AttributedString(content))
-                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    } label: {
-                        Label {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(tr("skill_context_title")).font(.caption).foregroundStyle(.secondary)
-                                Text(name).font(.callout)
-                            }
-                        } icon: { Image(systemName: "book.closed") }
-                    }.padding(12).background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
-                case .embed:
-                    Text(tr("chat_reference_pending")).font(.callout).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-}
-
-struct AttachmentRow: View {
-    let model: ClientModel
-    let file: AttachmentInfo
-    let context: String
-    @State private var image: NSImage?
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let image { Image(nsImage: image).resizable().scaledToFit().frame(maxHeight: 260) }
-            Button { save() } label: { Label(file.name, systemImage: "arrow.down.doc") }.buttonStyle(.link)
-        }.task(id: context + file.id) {
-            image = nil
-            guard file.mime.hasPrefix("image/") else { return }
-            model.command { core in
-                let data = try await core.chatAttachment(context: context, id: file.id)
-                guard model.snapshot?.conversationContext == context else { return }
-                image = NSImage(data: data)
-            }
-        }
-    }
-    private func save() {
-        let panel = NSSavePanel(); panel.nameFieldStringValue = file.name
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        model.command { core in
-            let data = try await core.chatAttachment(context: context, id: file.id)
-            try data.write(to: url, options: .atomic)
         }
     }
 }
@@ -305,114 +69,226 @@ struct AttachmentRow: View {
 struct ApprovalCard: View {
     let model: ClientModel
     let approval: ApprovalInfo
-    let agent: String
-    let host: String
+    let target: Destination
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label(tr("approval_required"), systemImage: "hand.raised").fontWeight(.medium)
-            Text(approval.prompt).textSelection(.enabled)
-            if let command = approval.command { Text(command).font(.callout.monospaced()).textSelection(.enabled) }
-            if let explanation = approval.explanation { Text(explanation).foregroundStyle(.secondary) }
-            if let operation = approval.operation { Text(operation).font(.caption).foregroundStyle(.secondary) }
-            ForEach(Array(approval.details.enumerated()), id: \.offset) { _, detail in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(detail.name).font(.caption).foregroundStyle(.secondary)
-                    Text(detail.value).font(.callout.monospaced()).textSelection(.enabled)
-                }
-            }
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                ForEach(Array(approval.choices.enumerated()), id: \.offset) { index, choice in
-                    Button(choice.label) { model.command { try await $0.respondApproval(hostId: host, agentId: agent, requestId: approval.id, choice: UInt32(index)) } }
-                }
+                Label(tr("approval_required"), systemImage: "hand.raised").fontWeight(.medium).foregroundStyle(.orange)
+                Spacer()
+                if model.chatAction == .approving { ProgressView().controlSize(.small) }
             }
+            ViewThatFits(in: .vertical) {
+                details.fixedSize(horizontal: false, vertical: true)
+                ScrollView { details }
+            }.frame(maxHeight: 240)
+            if approval.id.hasPrefix("rpc-") {
+                Text(tr("chat_approval_once_hint")).font(.caption).foregroundStyle(.secondary)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack { choices }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading) { choices }
+            }.disabled(!model.canRespond(to: approval, for: target))
         }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
             .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let operation = approval.operation {
+                Text(operationLabel(operation)).font(.callout.weight(.semibold))
+            }
+            if approval.command == nil && (approval.operation == nil || approval.details.isEmpty) && !approval.prompt.isEmpty {
+                Text(approval.prompt).font(.callout).textSelection(.enabled)
+            } else if let explanation = approval.explanation, !explanation.isEmpty {
+                ChatMarkdown(source: explanation)
+            }
+            if let command = approval.command, !command.isEmpty {
+                Text(command).font(.callout.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+            }
+            if let cwd = approval.workingDirectory, !cwd.isEmpty { detail(tr("chat_approval_directory"), value: cwd) }
+            ForEach(Array(approval.details.enumerated()), id: \.offset) { _, argument in
+                detail(argument.name, value: argument.value)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func detail(_ title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.callout.monospaced()).textSelection(.enabled)
+        }
+    }
+
+    private var choices: some View {
+        ForEach(Array(approval.choices.enumerated()), id: \.offset) { index, choice in
+            Button {
+                model.respond(to: approval, choice: index, for: target)
+            } label: {
+                Text(choiceLabel(choice.label)).fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityIdentifier("chat-approval-choice-\(index)")
+        }
+    }
+
+    private func choiceLabel(_ label: String) -> String {
+        switch label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "yes": return tr(approval.id.hasPrefix("rpc-") ? "chat_approval_allow_once" : "chat_approval_allow")
+        case "no": return tr("chat_approval_deny")
+        default: return label
+        }
+    }
+
+    private func operationLabel(_ operation: String) -> String {
+        switch operation.lowercased() {
+        case "bash", "shell", "terminal": return tr("chat_approval_run_command")
+        case "read": return tr("chat_approval_read_file")
+        case "create", "write": return tr("chat_approval_write_file")
+        case "edit": return tr("chat_approval_edit_file")
+        case "remove", "delete": return tr("chat_approval_delete_file")
+        case "agent": return tr("chat_approval_delegate")
+        default: return operation
+        }
     }
 }
 
 struct QuestionCard: View {
     let model: ClientModel
     let question: QuestionInfo
-    let agent: String
-    let host: String
-    @State private var answers: [String: String] = [:]
+    let target: Destination
+    @FocusState private var editingAnswer: Bool
+
+    private var request: ChatRequestTarget { ChatRequestTarget(destination: target, request: question.id) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Label(tr("question_required"), systemImage: "questionmark.bubble").fontWeight(.medium)
-            ForEach(question.fields, id: \.id) { field in
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(field.header).font(.caption).foregroundStyle(.secondary)
-                    Text(field.text).textSelection(.enabled)
-                    let optionLabels = Set(field.options.map(\.label))
-                    let parts = (answers[field.id] ?? "").split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-                    let selectedOptions = field.multiSelect ? parts.filter { optionLabels.contains($0) } : (optionLabels.contains(answers[field.id] ?? "") ? [answers[field.id] ?? ""] : [])
-                    let customParts = field.multiSelect ? parts.filter { !optionLabels.contains($0) } : ((answers[field.id] ?? "").isEmpty || optionLabels.contains(answers[field.id] ?? "") ? [] : [answers[field.id] ?? ""])
-                    ForEach(field.options, id: \.label) { option in
-                        let isSelected = field.multiSelect ? selectedOptions.contains(option.label) : answers[field.id] == option.label
-                        Button {
-                            if field.multiSelect {
-                                var next = selectedOptions
-                                if let idx = next.firstIndex(of: option.label) { next.remove(at: idx) } else { next.append(option.label) }
-                                answers[field.id] = (next + customParts).joined(separator: "\n")
-                            } else {
-                                answers[field.id] = option.label
-                            }
-                        } label: {
-                            HStack(alignment: .top) {
-                                Image(systemName: field.multiSelect ? (isSelected ? "checkmark.square.fill" : "square") : (isSelected ? "largecircle.fill.circle" : "circle"))
-                                VStack(alignment: .leading) {
-                                    Text(option.label); if !option.description.isEmpty { Text(option.description).font(.caption).foregroundStyle(.secondary) }
-                                }
-                            }.frame(maxWidth: .infinity, alignment: .leading)
-                        }.buttonStyle(.plain)
-                    }
-                    if field.options.isEmpty || field.allowOther {
-                        let value = Binding(
-                            get: { field.multiSelect ? customParts.joined(separator: "\n") : (optionLabels.contains(answers[field.id] ?? "") ? "" : (answers[field.id] ?? "")) },
-                            set: { input in
-                                if field.multiSelect {
-                                    answers[field.id] = (input.isEmpty ? selectedOptions : selectedOptions + [input]).joined(separator: "\n")
-                                } else {
-                                    answers[field.id] = input
-                                }
-                            }
-                        )
-                        if field.secret { SecureField(tr("answer"), text: value) }
-                        else { TextField(tr("answer"), text: value) }
+        let draft = model.questionDraft(for: request)
+        if !question.fields.isEmpty {
+            let last = question.fields.count - 1
+            let page = min(draft.page, last)
+            let field = question.fields[page]
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label(tr("question_required"), systemImage: "questionmark.bubble").fontWeight(.medium)
+                    Spacer()
+                    if draft.expanded {
+                        if last > 0 {
+                            Text(String(format: tr("chat_question_progress"), page + 1, question.fields.count))
+                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        Button(tr("chat_answer_later")) {
+                            editingAnswer = false
+                            model.dismissQuestion(request)
+                        }.buttonStyle(.link).accessibilityIdentifier("chat-answer-later")
+                    } else {
+                        Button(tr("chat_go_answer")) { model.reopenQuestion(request) }.buttonStyle(.link)
                     }
                 }
+                if draft.expanded {
+                    Text(tr(question.blocking ? "chat_question_blocking_hint" : "chat_question_async_hint"))
+                        .font(.caption).foregroundStyle(.secondary)
+                    ViewThatFits(in: .vertical) {
+                        answerField(field, draft: draft).fixedSize(horizontal: false, vertical: true)
+                        ScrollView { answerField(field, draft: draft) }
+                    }.frame(maxHeight: 220).id(field.id)
+                        .disabled(!model.canAnswer(request))
+                    HStack {
+                        if page > 0 {
+                            Button(tr("chat_question_previous")) {
+                                editingAnswer = false
+                                model.editQuestion(request) { $0.page = page - 1 }
+                            }.disabled(!model.canAnswer(request))
+                        }
+                        Spacer()
+                        if model.chatAction == .answering { ProgressView().controlSize(.small) }
+                        let fieldsToCheck = page == last ? question.fields : [field]
+                        Button(tr(page == last ? "submit_answer" : "chat_question_next")) {
+                            editingAnswer = false
+                            if page == last { model.answerQuestion(question, for: request) }
+                            else { model.editQuestion(request) { $0.page = page + 1 } }
+                        }.buttonStyle(.borderedProminent)
+                            .disabled(!model.canAnswer(request) || fieldsToCheck.contains { draft.value(for: $0).isEmpty })
+                            .accessibilityIdentifier(page == last ? "chat-submit-answer" : "chat-next-question")
+                    }
+                }
+            }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                .background(.cyan.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private func answerField(_ field: QuestionFieldInfo, draft: ChatQuestionDraft) -> some View {
+        let answer = draft.answers[field.id] ?? ChatQuestionAnswerDraft()
+        return VStack(alignment: .leading, spacing: 8) {
+            if !field.header.isEmpty { Text(field.header).font(.caption).foregroundStyle(.secondary) }
+            ChatMarkdown(source: field.text)
+            ForEach(Array(field.options.enumerated()), id: \.offset) { _, option in
+                let selected = answer.selected.contains(option.label)
+                Button {
+                    model.editQuestion(request) {
+                        $0.answers[field.id, default: ChatQuestionAnswerDraft()].select(option.label, multiSelect: field.multiSelect)
+                    }
+                } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: selectionSymbol(selected, multiSelect: field.multiSelect))
+                        VStack(alignment: .leading, spacing: 3) {
+                            ChatMarkdownLabel(source: option.label)
+                            if !option.description.isEmpty {
+                                ChatMarkdownLabel(source: option.description).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.padding(7).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .background(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.04),
+                                in: RoundedRectangle(cornerRadius: 6))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
             }
-            Button(tr("submit_answer")) {
-                let values = question.fields.map { QuestionAnswerInfo(questionId: $0.id, value: answers[$0.id] ?? "") }
-                model.command { try await $0.answerQuestion(hostId: host, agentId: agent, requestId: question.id, answers: values) }
-            }.buttonStyle(.borderedProminent).disabled(question.fields.contains { answers[$0.id]?.isEmpty != false })
-        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.cyan.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+            if field.options.isEmpty || field.allowOther {
+                let value = Binding(
+                    get: { model.questionDraft(for: request).answers[field.id]?.custom ?? "" },
+                    set: { input in
+                        model.editQuestion(request) {
+                            $0.answers[field.id, default: ChatQuestionAnswerDraft()].setCustom(input, multiSelect: field.multiSelect)
+                        }
+                    }
+                )
+                let title = tr(field.options.isEmpty ? "answer" : "chat_question_custom")
+                if field.secret { SecureField(title, text: value).focused($editingAnswer) }
+                else { TextField(title, text: value, axis: .vertical).lineLimit(1...4).focused($editingAnswer) }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func selectionSymbol(_ selected: Bool, multiSelect: Bool) -> String {
+        if multiSelect { return selected ? "checkmark.square.fill" : "square" }
+        return selected ? "largecircle.fill.circle" : "circle"
     }
 }
 
 struct SkillPicker: View {
     let model: ClientModel
+    let target: Destination
     @State private var search = ""
     var body: some View {
-        VStack {
-            TextField(tr("search_skills"), text: $search).textFieldStyle(.roundedBorder).padding()
-            if model.snapshot?.composer.skills.loading == true { ProgressView() }
-            List((model.snapshot?.composer.skills.available ?? []).filter { search.isEmpty || ($0.displayName ?? $0.name).localizedCaseInsensitiveContains(search) || $0.description.localizedCaseInsensitiveContains(search) }, id: \.path) { skill in
-                Button {
-                    if let id = model.snapshot?.selectedAgent, let host = model.snapshot?.selectedHost {
-                        let selected = model.snapshot?.composer.skills.selected.contains { $0.path == skill.path } == true
-                        model.command { try await $0.selectSkill(hostId: host, agentId: id, path: skill.path, selected: !selected) }
-                    }
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(skill.displayName ?? skill.name); Text(skill.shortDescription ?? skill.description).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+        if model.destination == target, let skills = model.snapshot?.composer.skills {
+            VStack {
+                TextField(tr("search_skills"), text: $search).textFieldStyle(.roundedBorder).padding()
+                if skills.loading { ProgressView() }
+                List(skills.available.filter { search.isEmpty || ($0.displayName ?? $0.name).localizedCaseInsensitiveContains(search) || $0.description.localizedCaseInsensitiveContains(search) }, id: \.path) { skill in
+                    let selected = skills.selected.contains { $0.path == skill.path }
+                    Button {
+                        model.selectSkill(skill.path, selected: !selected, for: target)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(skill.displayName ?? skill.name)
+                                Text(skill.shortDescription ?? skill.description).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                            }
+                            Spacer()
+                            if selected { Image(systemName: "checkmark") }
                         }
-                        Spacer()
-                        if model.snapshot?.composer.skills.selected.contains(where: { $0.path == skill.path }) == true { Image(systemName: "checkmark") }
-                    }
-                }.buttonStyle(.plain)
+                    }.buttonStyle(.plain).disabled(!model.canChooseSkills)
+                }
             }
         }
     }
@@ -442,8 +318,8 @@ private func primaryUsageBucket(_ buckets: [UsageBucketInfo], model: String) -> 
     return buckets.first
 }
 
-private func usageSummary(_ usage: AccountUsageInfo, model: String) -> String {
-    if usage.status == .notLoaded { return tr(usage.loading ? "usage_loading" : "usage_open") }
+func usageSummary(_ usage: AccountUsageInfo, model: String) -> String {
+    if usage.status == .notLoaded { return usage.loading ? tr("usage_loading") : "" }
     if usage.status == .failed || usage.stale { return tr("usage_stale_summary") }
     if usage.status == .unavailable { return tr("usage_not_provided") }
     if let bucket = primaryUsageBucket(usage.buckets, model: model) {
@@ -456,33 +332,7 @@ private func usageSummary(_ usage: AccountUsageInfo, model: String) -> String {
     return String(format: tr("usage_groups"), usage.buckets.count)
 }
 
-private struct AccountUsagePopover: View {
-    let model: ClientModel
-    let usage: AccountUsageInfo
-    let provider: String?
-    let connected: Bool
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(tr("usage_title")).font(.headline)
-                if let plan = usage.plan, !plan.isEmpty {
-                    Text(plan.capitalized).font(.caption).foregroundStyle(.secondary)
-                } else if provider == "antigravity" {
-                    Text("Antigravity").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if usage.loading { ProgressView().controlSize(.small) }
-                Button(tr("usage_refresh")) {
-                    model.command { try await $0.refreshAccountUsage() }
-                }.buttonStyle(.bordered).controlSize(.small).disabled(!connected || usage.loading)
-            }
-            ScrollView { AccountUsageDetails(usage: usage, provider: provider) }
-                .frame(maxHeight: 360)
-        }.padding(14)
-    }
-}
-
-private struct AccountUsageDetails: View {
+struct AccountUsageDetails: View {
     let usage: AccountUsageInfo
     let provider: String?
     var body: some View {
@@ -568,7 +418,7 @@ struct WorkspaceAccountUsageSheet: View {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(hosts ?? [], id: \.hostId) { host in
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(host.host).font(.headline)
+                            Text(model.hostAlias(for: host.hostId) ?? host.host).font(.headline)
                             switch host.status {
                             case .offline:
                                 Text(tr("usage_host_offline")).foregroundStyle(.secondary)
@@ -594,7 +444,7 @@ struct WorkspaceAccountUsageSheet: View {
                 }
             }
         }
-        .padding(20).frame(width: 540, height: 480)
+        .padding(20).frame(width: WorkspaceView.sheetWidth, height: 480)
         .task { await refresh() }
     }
 

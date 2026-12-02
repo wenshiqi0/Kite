@@ -7,7 +7,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -15,13 +17,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.*
 
@@ -199,12 +204,50 @@ internal fun ArchivedReleaseControls(enabled: Boolean, releasing: Boolean, resul
 }
 
 @Composable
-internal fun DeleteSessionDialog(title: String, enabled: Boolean, onDelete: () -> Unit, onDismiss: () -> Unit) {
+internal fun DeleteSessionDialog(
+    title: String,
+    hostName: String,
+    enabled: Boolean,
+    deleting: Boolean,
+    failure: String?,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(dismissOnBackPress = !deleting, dismissOnClickOutside = !deleting),
         title = { Text(stringResource(R.string.delete_session)) },
-        text = { Text(stringResource(R.string.delete_session_confirmation, title)) },
-        confirmButton = { TextButton(onClick = onDelete, enabled = enabled) { Text(stringResource(R.string.delete_session), color = MaterialTheme.colorScheme.error) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.delete_session_confirmation, title))
+                Text(stringResource(R.string.delete_session_host, hostName))
+                failure?.let {
+                    Text(
+                        stringResource(R.string.delete_session_failed, it),
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onDelete,
+                enabled = enabled && !deleting,
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) {
+                if (deleting) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                    Spacer(Modifier.width(8.dp))
+                }
+                val label = when {
+                    deleting -> R.string.delete_session_in_progress
+                    failure != null -> R.string.retry
+                    else -> R.string.delete_session
+                }
+                Text(stringResource(label))
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !deleting) { Text(stringResource(R.string.cancel)) } },
     )
 }

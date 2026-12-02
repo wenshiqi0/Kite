@@ -96,7 +96,7 @@ struct DesktopSurface: NSViewRepresentable {
         view.needsDisplay = true
     }
     static func dismantleNSView(_ view: VideoCanvas, coordinator: ()) {
-        view.receiver.input.cancel()
+        view.takeover = false
         if view.receiver.presenter.view === view { view.receiver.presenter.view = nil }
     }
 }
@@ -106,19 +106,32 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
     let receiver: MediaReceiver
     var source = CGSize(width: 1920, height: 1080)
     var zoom: CGFloat = 1 { didSet { if zoom == 1 { pan = .zero } } }
-    var takeover = false { didSet { if !takeover { resetInput() } } }
+    var takeover = false {
+        didSet {
+            guard oldValue, !takeover else { return }
+            resetInput()
+            if ownsKeyboard { window?.makeFirstResponder(nil) }
+        }
+    }
     private var pan = CGPoint.zero
     private var tracking: NSTrackingArea?
     private var marked = NSAttributedString(string: "")
     private var physical: Set<UInt16> = []
-    private var modifierFlags: NSEvent.ModifierFlags = []
+    private var discardingComposition = false
     private var lastPresented: UInt64 = 0
     private let commands: MTLCommandQueue?
     private let ci: CIContext?
     private var resignObserver: NSObjectProtocol?
     override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { takeover }
+    override var acceptsFirstResponder: Bool { takeover && receiver.input.enabled }
     var geometry: VideoGeometry { VideoGeometry(source: source, bounds: bounds.size, zoom: zoom, pan: pan) }
+
+    private var isInKeyWindow: Bool {
+        window?.isKeyWindow == true && window?.isVisible == true && !isHiddenOrHasHiddenAncestor
+    }
+    private var ownsKeyboard: Bool { isInKeyWindow && window?.firstResponder === self }
+    private var canSendRemoteInput: Bool { acceptsFirstResponder && isInKeyWindow }
+    private var canSendRemoteKeys: Bool { acceptsFirstResponder && ownsKeyboard && !discardingComposition }
 
     init(receiver: MediaReceiver) {
         self.receiver = receiver
@@ -170,18 +183,18 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
         command.present(drawable); command.commit()
     }
     private func move(_ event: NSEvent) -> Bool {
-        guard takeover, let point = geometry.sourcePoint(convert(event.locationInWindow, from: nil)) else { return false }
+        guard canSendRemoteInput, let point = geometry.sourcePoint(convert(event.locationInWindow, from: nil)) else { return false }
         receiver.input.move(point, source: source); return true
     }
     override func mouseMoved(with event: NSEvent) { _ = move(event) }
     override func mouseDown(with event: NSEvent) {
-        if takeover, move(event) { window?.makeFirstResponder(self); receiver.input.button(1, down: true) }
+        if move(event) { window?.makeFirstResponder(self); receiver.input.button(1, down: true) }
     }
-    override func mouseUp(with event: NSEvent) { if takeover { _ = move(event); receiver.input.button(1, down: false) } }
+    override func mouseUp(with event: NSEvent) { if canSendRemoteInput { _ = move(event); receiver.input.button(1, down: false) } }
     override func rightMouseDown(with event: NSEvent) { if move(event) { window?.makeFirstResponder(self); receiver.input.button(3, down: true) } }
-    override func rightMouseUp(with event: NSEvent) { if takeover { _ = move(event); receiver.input.button(3, down: false) } }
+    override func rightMouseUp(with event: NSEvent) { if canSendRemoteInput { _ = move(event); receiver.input.button(3, down: false) } }
     override func otherMouseDown(with event: NSEvent) { if move(event) { receiver.input.button(2, down: true) } }
-    override func otherMouseUp(with event: NSEvent) { if takeover { _ = move(event); receiver.input.button(2, down: false) } }
+    override func otherMouseUp(with event: NSEvent) { if canSendRemoteInput { _ = move(event); receiver.input.button(2, down: false) } }
     override func mouseDragged(with event: NSEvent) {
         if takeover { _ = move(event) }
         else if zoom > 1 { pan.x += event.deltaX; pan.y += event.deltaY; needsDisplay = true }
@@ -189,11 +202,11 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
     override func rightMouseDragged(with event: NSEvent) { _ = move(event) }
     override func otherMouseDragged(with event: NSEvent) { _ = move(event) }
     override func scrollWheel(with event: NSEvent) {
-        if takeover { receiver.input.scroll(horizontal: event.scrollingDeltaX * 6, vertical: event.scrollingDeltaY * 6) }
+        if canSendRemoteInput { receiver.input.scroll(horizontal: event.scrollingDeltaX * 6, vertical: event.scrollingDeltaY * 6) }
         else if zoom > 1 { pan.x += event.scrollingDeltaX; pan.y += event.scrollingDeltaY; needsDisplay = true }
     }
     override func keyDown(with event: NSEvent) {
-        guard takeover else { return }
+        guard canSendRemoteKeys else { super.keyDown(with: event); return }
         if event.modifierFlags.intersection([.command, .control]).isEmpty && !RemoteKeys.special.contains(event.keyCode) {
             interpretKeyEvents([event])
         } else if let key = RemoteKeys.map[event.keyCode] {
@@ -202,12 +215,14 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
         }
     }
     override func keyUp(with event: NSEvent) {
+        guard canSendRemoteKeys else { super.keyUp(with: event); return }
         if physical.remove(event.keyCode) != nil, let key = RemoteKeys.map[event.keyCode] {
             receiver.input.key(key, down: false, modifiers: RemoteKeys.modifiers(event.modifierFlags))
         }
     }
     override func flagsChanged(with event: NSEvent) {
-        guard takeover, let key = RemoteKeys.map[event.keyCode] else { return }
+        guard canSendRemoteKeys else { super.flagsChanged(with: event); return }
+        guard let key = RemoteKeys.map[event.keyCode] else { return }
         let flag: NSEvent.ModifierFlags
         switch event.keyCode {
         case 54, 55: flag = .command
@@ -217,11 +232,10 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
         default: return
         }
         let down = event.modifierFlags.contains(flag)
-        modifierFlags = event.modifierFlags
         receiver.input.key(key, down: down, modifiers: RemoteKeys.modifiers(event.modifierFlags))
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard takeover, window?.firstResponder === self else { return super.performKeyEquivalent(with: event) }
+        guard canSendRemoteKeys else { return super.performKeyEquivalent(with: event) }
         // A local escape hatch always stays available.
         if event.modifierFlags.contains([.command, .option]), event.keyCode == 13 {
             resetInput(); receiver.leaveOperation?(); return true
@@ -230,15 +244,23 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
     }
     override func resignFirstResponder() -> Bool { resetInput(); return super.resignFirstResponder() }
     private func resetInput() {
-        receiver.input.cancel(); physical.removeAll(); modifierFlags = []
-        marked = NSAttributedString(string: ""); inputContext?.discardMarkedText()
+        receiver.input.cancel()
+        physical.removeAll()
+        let hadMarkedText = hasMarkedText()
+        unmarkText()
+        // The desktop may be hidden while another window owns the active conversion.
+        guard hadMarkedText, ownsKeyboard, let context = inputContext, NSTextInputContext.current === context else { return }
+        discardingComposition = true
+        context.discardMarkedText()
+        discardingComposition = false
     }
     func insertText(_ string: Any, replacementRange: NSRange) {
-        guard takeover else { return }
+        guard canSendRemoteKeys else { return }
         let value = (string as? NSAttributedString)?.string ?? (string as? String ?? "")
         marked = NSAttributedString(string: ""); receiver.input.text(value)
     }
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        guard canSendRemoteKeys else { return }
         marked = (string as? NSAttributedString) ?? NSAttributedString(string: string as? String ?? "")
     }
     func unmarkText() { marked = NSAttributedString(string: "") }
@@ -252,6 +274,7 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
     }
     func characterIndex(for point: NSPoint) -> Int { NSNotFound }
     override func doCommand(by selector: Selector) {
+        guard canSendRemoteKeys else { return }
         let key: Int16?
         switch selector {
         case #selector(insertNewline(_:)): key = 0x0D

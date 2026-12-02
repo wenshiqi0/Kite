@@ -1,4 +1,4 @@
-//! Real AppCore approval and interruption commands over local SSH, including managed owners absent from Herdr.
+//! Client conversation commands over local SSH, including managed owners absent from Herdr.
 use super::*;
 use russh::keys::PrivateKey;
 use russh::server::{self, Auth, Msg, Session as ServerSession, VerifiedPublicKey};
@@ -8,12 +8,14 @@ use tokio::net::TcpListener;
 
 const THREAD: &str = "12345678-1234-1234-1234-123456789abc";
 type OnTurn = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
-struct Secrets;
+#[derive(Default)]
+struct Secrets(Mutex<Option<Vec<u8>>>);
 impl SecretStorage for Secrets {
     fn read(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
-        Ok(None)
+        Ok(lock(&self.0).clone())
     }
-    fn write(&self, _: &str, _: &[u8]) -> Result<(), String> {
+    fn write(&self, _: &str, value: &[u8]) -> Result<(), String> {
+        *lock(&self.0) = Some(value.to_vec());
         Ok(())
     }
 }
@@ -21,9 +23,17 @@ struct ObserverSink;
 impl Observer for ObserverSink {
     fn changed(&self, _: Snapshot) {}
 }
+#[derive(Clone, Copy, Default)]
+enum DeletionReply {
+    #[default]
+    Remove,
+    OwnerShared,
+    StillPresent,
+}
 struct Peer {
     agent: Value,
     catalog: Arc<Mutex<Value>>,
+    deletion_reply: Arc<Mutex<DeletionReply>>,
     opened: Arc<Mutex<Value>>,
     seen: Arc<Mutex<Vec<Value>>>,
     on_turn: OnTurn,
@@ -39,9 +49,46 @@ fn finish(
     value: Value,
 ) -> Result<(), russh::Error> {
     send(session, channel, value)?;
-    session.exit_status_request(channel, 0)?;
+    close_exec(session, channel, 0)
+}
+fn close_exec(
+    session: &mut ServerSession,
+    channel: ChannelId,
+    status: u32,
+) -> Result<(), russh::Error> {
+    session.exit_status_request(channel, status)?;
     session.eof(channel)?;
     session.close(channel)
+}
+impl Peer {
+    fn delete_session(
+        &self,
+        session: &mut ServerSession,
+        channel: ChannelId,
+        id: &str,
+    ) -> Result<(), russh::Error> {
+        let reply = *lock(&self.deletion_reply);
+        if matches!(reply, DeletionReply::OwnerShared) {
+            session.extended_data(channel, 1, b"session owner is shared\n".to_vec())?;
+            return close_exec(session, channel, 1);
+        }
+        let mut catalog = lock(&self.catalog);
+        let mut response = catalog.clone();
+        let rows = response["sessions"].as_array_mut().unwrap();
+        if matches!(reply, DeletionReply::StillPresent) {
+            // A bad success response could also omit unrelated rows.
+            rows.retain(|record| record["id"] == id);
+            response["revision"] = json!(catalog["revision"].as_u64().unwrap() + 1);
+            return finish(session, channel, response);
+        }
+        let count = rows.len();
+        rows.retain(|record| record["id"] != id);
+        if rows.len() != count {
+            response["revision"] = json!(catalog["revision"].as_u64().unwrap() + 1);
+            *catalog = response.clone();
+        }
+        finish(session, channel, response)
+    }
 }
 impl server::Handler for Peer {
     type Error = russh::Error;
@@ -69,6 +116,9 @@ impl server::Handler for Peer {
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8(data.to_vec()).unwrap();
         session.channel_success(channel)?;
+        if command == "true" {
+            return close_exec(session, channel, 0);
+        }
         if command.ends_with("api-version") {
             return finish(
                 session,
@@ -79,13 +129,25 @@ impl server::Handler for Peer {
         if command.ends_with("session-facts --herdr 'fixture-herdr'") {
             return finish(session, channel, json!({"facts":[]}));
         }
+        if command.ends_with(" resources") {
+            return finish(
+                session,
+                channel,
+                json!(crate::resources::HostResources::default()),
+            );
+        }
+        if command.starts_with("\"$HOME/.local/bin/kite-node\" notifications") {
+            return finish(
+                session,
+                channel,
+                json!({"version":1,"node_id":"fixture","cursor":"","events":[]}),
+            );
+        }
         if command.contains("session-open") {
             let agent = lock(&self.opened).clone();
             if let Some(details) = agent["startup_error"].as_str() {
                 session.extended_data(channel, 1, details.as_bytes().to_vec())?;
-                session.exit_status_request(channel, 1)?;
-                session.eof(channel)?;
-                return session.close(channel);
+                return close_exec(session, channel, 1);
             }
             return finish(session, channel, json!({"agent":agent}));
         }
@@ -93,11 +155,15 @@ impl server::Handler for Peer {
             let catalog = lock(&self.catalog).clone();
             return finish(session, channel, catalog);
         }
+        if let Some(id) = command
+            .strip_prefix("\"$HOME/.local/bin/kite-node\" backend session-delete --id '")
+            .and_then(|args| args.strip_suffix("' --herdr 'fixture-herdr'"))
+        {
+            return self.delete_session(session, channel, id);
+        }
         if command.contains("harness-history") {
             session.data(channel, b"kite-history-pending-v1\n".to_vec())?;
-            session.exit_status_request(channel, 0)?;
-            session.eof(channel)?;
-            return session.close(channel);
+            return close_exec(session, channel, 0);
         }
         if command.ends_with("harness-scan") {
             let managed = self.agent["agent"]
@@ -110,7 +176,8 @@ impl server::Handler for Peer {
             );
         }
         assert!(
-            command.contains("herdr-api")
+            command == "/bin/sh -s"
+                || command.contains("herdr-api")
                 || command.contains("proxy --pane")
                 || command.ends_with("catalog-write"),
             "unexpected command {command}"
@@ -125,6 +192,13 @@ impl server::Handler for Peer {
         session: &mut ServerSession,
     ) -> Result<(), Self::Error> {
         let (command, buffer) = self.channels.get_mut(&channel).unwrap();
+        if command == "/bin/sh -s" {
+            session.data(
+                channel,
+                b"path=fixture-herdr\ncapability=herdr-api-bridge-v1\nversion=fixture\n".to_vec(),
+            )?;
+            return close_exec(session, channel, 0);
+        }
         buffer.extend_from_slice(data);
         if command.ends_with("catalog-write") {
             if let Ok(mut catalog) = serde_json::from_slice::<Value>(buffer) {
@@ -139,12 +213,18 @@ impl server::Handler for Peer {
             let request: Value = serde_json::from_slice(&line).unwrap();
             lock(&self.seen).push(request.clone());
             if command.contains("herdr-api") {
-                assert_eq!(request["method"], "agent.list");
                 let herdr = self.agent["agent"] == "codex";
+                let result = match request["method"].as_str().unwrap() {
+                    "ping" => json!({"type":"pong","version":"fixture"}),
+                    "agent.list" => {
+                        json!({"type":"agent_list","agents":if herdr {vec![self.agent.clone()]} else {vec![]}})
+                    }
+                    method => panic!("unexpected Herdr request {method}"),
+                };
                 return finish(
                     session,
                     channel,
-                    json!({"id":request["id"],"result":{"type":"agent_list","agents":if herdr {vec![self.agent.clone()]} else {vec![]}}}),
+                    json!({"id":request["id"],"result":result}),
                 );
             }
             if request.get("method").is_none() {
@@ -232,11 +312,13 @@ struct Fixture {
     client: Arc<ChatClient>,
     agent: Agent,
     catalog: Arc<Mutex<Value>>,
+    deletion_reply: Arc<Mutex<DeletionReply>>,
     opened: Arc<Mutex<Value>>,
     connection: Arc<Connected>,
     seen: Arc<Mutex<Vec<Value>>>,
     on_turn: OnTurn,
     ssh: Arc<Session>,
+    host_key: String,
     listener: JoinHandle<()>,
     _directory: tempfile::TempDir,
 }
@@ -255,6 +337,8 @@ impl Fixture {
         let on_turn_request = on_turn.clone();
         let catalog = Arc::new(Mutex::new(json!({"revision":1,"now_ms":1,"sessions":[]})));
         let shared_catalog = catalog.clone();
+        let deletion_reply = Arc::new(Mutex::new(DeletionReply::default()));
+        let shared_deletion_reply = deletion_reply.clone();
         let opened = Arc::new(Mutex::new(Value::Null));
         let shared_opened = opened.clone();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -266,6 +350,7 @@ impl Fixture {
                 let handler = Peer {
                     agent: native_agent.clone(),
                     catalog: shared_catalog.clone(),
+                    deletion_reply: shared_deletion_reply.clone(),
                     opened: shared_opened.clone(),
                     seen: records.clone(),
                     on_turn: on_turn_request.clone(),
@@ -299,7 +384,7 @@ impl Fixture {
                 .await
                 .unwrap(),
         );
-        let core = AppCore::new(Arc::new(Secrets), Arc::new(ObserverSink));
+        let core = AppCore::new(Arc::new(Secrets::default()), Arc::new(ObserverSink));
         let directory = tempfile::tempdir().unwrap();
         *lock(&core.store) = Some(Store::open(directory.path()).unwrap());
         let connection = Arc::new(Connected {
@@ -344,11 +429,13 @@ impl Fixture {
             client,
             agent,
             catalog,
+            deletion_reply,
             opened,
             connection,
             seen,
             on_turn,
             ssh,
+            host_key: key.public_key_openssh,
             listener,
             _directory: directory,
         }
@@ -804,6 +891,270 @@ async fn a_startup_failure_reports_its_cause_only_in_the_selected_conversation()
     assert!(failed.details.contains(details));
     core.select(Some(ConversationKey::new("owned-host", "other")), |_| {});
     assert!(core.snapshot().failure.is_none());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn shared_client_deletion_requires_confirmation_and_syncs_to_another_connected_client() {
+    use kite_agent::sessions::{Catalog, Record};
+
+    // Both hosts expose drafts and have no visible live agents.
+    let fixture = Fixture::start("unlisted").await;
+    let other = Fixture::start("unlisted").await;
+    let host = fixture.connection.host.clone();
+    let other_host = Host {
+        id: "other-host".into(),
+        ..other.connection.host.clone()
+    };
+    let target = Record::draft("a".repeat(32), "ply".into(), "Target".into(), None, 2);
+    let retained = Record::draft(
+        format!("{}b", "a".repeat(31)),
+        "ply".into(),
+        "Retained".into(),
+        None,
+        1,
+    );
+    let before = Catalog {
+        revision: 1,
+        now_ms: 2,
+        sessions: vec![target.clone(), retained.clone()],
+    };
+    *lock(&fixture.catalog) = serde_json::to_value(&before).unwrap();
+    *lock(&other.catalog) = serde_json::to_value(Catalog {
+        sessions: vec![target.clone()],
+        ..before
+    })
+    .unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let mirror_directory = tempfile::tempdir().unwrap();
+    let client = ClientCore::new(Arc::new(Secrets::default()), Arc::new(ObserverSink));
+    let mirror = ClientCore::new(Arc::new(Secrets::default()), Arc::new(ObserverSink));
+    let doc = ConversationKey::new(&host.id, &target.id).cache_document();
+    let store = Store::open(directory.path()).unwrap();
+    let mirror_store = Store::open(mirror_directory.path()).unwrap();
+    for (core, path, store) in [
+        (&client, directory.path(), &store),
+        (&mirror, mirror_directory.path(), &mirror_store),
+    ] {
+        store
+            .write_document(&doc, &json!({"messages":[],"available":true,"viewed_ms":1}))
+            .unwrap();
+        core.initialize(
+            path.to_path_buf(),
+            "session-deletion-fixture".into(),
+            LegacyImport {
+                source: "fixture".into(),
+                host: Some(host.clone()),
+                trusted_keys: vec![
+                    (host.address(), fixture.host_key.clone()),
+                    (other_host.address(), other.host_key.clone()),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        core.connect(host.id.clone()).await.unwrap();
+        wait_for_catalog(core, &host.id, &[&target.id, &retained.id]).await;
+        core.open_session(host.id.clone(), target.id.clone())
+            .await
+            .unwrap();
+    }
+    client.save_host(other_host.clone()).await.unwrap();
+    client.connect(other_host.id.clone()).await.unwrap();
+    wait_for_catalog(&client, &other_host.id, &[&target.id]).await;
+
+    for (reply, detail) in [
+        (DeletionReply::OwnerShared, "session owner is shared"),
+        (
+            DeletionReply::StillPresent,
+            "host still lists the requested session",
+        ),
+    ] {
+        *lock(&fixture.deletion_reply) = reply;
+        let error = client
+            .delete_session(host.id.clone(), target.id.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AppError::Composer(composer::Error::Remote(message)) if message.contains(detail))
+        );
+        let snapshot = client.snapshot();
+        let workspace = snapshot
+            .host_connections
+            .iter()
+            .find(|row| row.host_id == host.id)
+            .unwrap();
+        assert_eq!(workspace.selected_session.as_ref(), Some(&target.id));
+        assert!(
+            workspace
+                .sessions
+                .iter()
+                .map(|row| &row.id)
+                .eq([&target.id, &retained.id])
+        );
+        assert_eq!(snapshot.sessions[0].id, target.id);
+        assert!(store.read_document::<Value>(&doc).unwrap().is_some());
+    }
+
+    *lock(&fixture.deletion_reply) = DeletionReply::Remove;
+    client
+        .delete_session(host.id.clone(), target.id.clone())
+        .await
+        .unwrap();
+    let snapshot = client.snapshot();
+    assert_eq!(snapshot.selected_host.as_ref(), Some(&other_host.id));
+    assert_eq!(snapshot.sessions[0].id, target.id);
+    let workspace = snapshot
+        .host_connections
+        .iter()
+        .find(|row| row.host_id == host.id)
+        .unwrap();
+    assert_eq!(workspace.selected_session.as_ref(), Some(&retained.id));
+    assert!(
+        workspace
+            .sessions
+            .iter()
+            .map(|row| &row.id)
+            .eq([&retained.id])
+    );
+    assert!(store.read_document::<Value>(&doc).unwrap().is_none());
+
+    wait_for_catalog(&mirror, &host.id, &[&retained.id]).await;
+    assert_eq!(
+        mirror.snapshot().selected_session.as_ref(),
+        Some(&retained.id)
+    );
+    assert!(mirror_store.read_document::<Value>(&doc).unwrap().is_none());
+    client
+        .delete_session(host.id.clone(), target.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(lock(&fixture.catalog)["revision"], 2);
+    assert_eq!(lock(&other.catalog)["sessions"][0]["id"], target.id);
+
+    let later = Record::draft("c".repeat(32), "ply".into(), "Later".into(), None, 3);
+    *lock(&fixture.catalog) = serde_json::to_value(Catalog {
+        revision: 3,
+        now_ms: 3,
+        sessions: vec![retained.clone(), later.clone()],
+    })
+    .unwrap();
+    wait_for_catalog(&mirror, &host.id, &[&later.id, &retained.id]).await;
+    assert_eq!(
+        mirror.snapshot().selected_session.as_ref(),
+        Some(&retained.id)
+    );
+
+    mirror.disconnect_all().await.unwrap();
+    client.disconnect_all().await.unwrap();
+    fixture.stop().await;
+    other.stop().await;
+}
+
+async fn wait_for_catalog(client: &ClientCore, host: &str, ids: &[&str]) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !client.snapshot().host_connections.iter().any(|workspace| {
+            workspace.host_id == host
+                && workspace.connection == ConnectionPhase::Connected
+                && workspace
+                    .sessions
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .eq(ids.iter().copied())
+        }) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {host} session rows {ids:?}: {:?}",
+            client.snapshot().host_connections
+        )
+    });
+}
+
+#[tokio::test]
+async fn catalog_sync_publishes_remote_removals_during_a_selection_operation() {
+    use kite_agent::sessions::{Catalog, Record};
+
+    let fixture = Fixture::start("ply").await;
+    let core = &fixture.core;
+    let host = &fixture.connection.host.id;
+    let sync = || async {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            core.sync_sessions(&fixture.connection, &[], 0),
+        )
+        .await
+        .expect("catalog sync waited for the operation lock")
+    };
+    let retained = Record::draft("retained".into(), "ply".into(), "Retained".into(), None, 1);
+    let removed = Record::draft("removed".into(), "ply".into(), "Removed".into(), None, 2);
+    let before = Catalog {
+        revision: 1,
+        now_ms: 1,
+        sessions: vec![retained.clone(), removed.clone()],
+    };
+    *lock(&fixture.catalog) = serde_json::to_value(&before).unwrap();
+    sync().await.unwrap();
+    core.open_session(retained.id.clone()).await.unwrap();
+    let selected = core.selected();
+    assert_eq!(core.snapshot().sessions.len(), 2);
+
+    let offline = AppCore::workspace(core, "offline".into(), Arc::new(ObserverSink));
+    offline
+        .install_catalog(
+            "offline",
+            &Catalog {
+                sessions: vec![removed.clone()],
+                ..before.clone()
+            },
+        )
+        .unwrap();
+    offline.restore_session_cache();
+
+    let operation = core.operations.lock().await;
+    *lock(&fixture.catalog) = json!({"revision":2,"now_ms":2,"sessions":null});
+    assert!(sync().await.is_err());
+    assert_eq!(core.snapshot().sessions.len(), 2);
+    assert!(core.session_record(host, &removed.id).is_some());
+
+    let mut unbound = serde_json::to_value(&retained).unwrap();
+    unbound.as_object_mut().unwrap().remove("terminal_id");
+    *lock(&fixture.catalog) = json!({"revision":2,"now_ms":2,"sessions":[unbound]});
+    sync().await.unwrap();
+    assert!(core.session_record(host, &removed.id).is_none());
+    assert!(
+        core.session_record(host, &retained.id)
+            .unwrap()
+            .terminal_id
+            .is_empty()
+    );
+    let snapshot = core.snapshot();
+    assert_eq!(snapshot.sessions.len(), 1);
+    assert_eq!(snapshot.sessions[0].id, retained.id);
+    assert_eq!(snapshot.selected_session.as_ref(), Some(&retained.id));
+    assert_eq!(core.selected(), selected);
+    assert_eq!(offline.snapshot().sessions[0].id, removed.id);
+
+    *lock(&fixture.catalog) = serde_json::to_value(before).unwrap();
+    sync().await.unwrap();
+    assert_eq!(core.snapshot().sessions.len(), 1);
+    assert!(core.session_record(host, &removed.id).is_none());
+
+    *lock(&fixture.catalog) = json!({"revision":3,"now_ms":3,"sessions":[]});
+    sync().await.unwrap();
+    assert!(core.snapshot().sessions.is_empty());
+    assert_eq!(core.selected(), selected);
+
+    core.generation.fetch_add(1, Ordering::SeqCst);
+    *lock(&fixture.catalog) = json!({"revision":4,"now_ms":4,"sessions":[removed]});
+    sync().await.unwrap();
+    assert!(core.snapshot().sessions.is_empty());
+    assert!(core.session_record(host, &removed.id).is_none());
+    drop(operation);
     fixture.stop().await;
 }
 

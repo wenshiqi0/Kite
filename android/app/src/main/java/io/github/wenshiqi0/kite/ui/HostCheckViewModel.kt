@@ -39,6 +39,14 @@ import kotlinx.coroutines.withTimeout
 
 enum class DesktopLayout { Closed, Floating, Docked, Split, Fullscreen }
 
+internal data class SessionDeletion(
+    val hostId: String,
+    val hostName: String,
+    val session: SessionInfo,
+    val inProgress: Boolean = false,
+    val failure: String? = null,
+)
+
 class HostCheckViewModel(application: Application) : AndroidViewModel(application) {
     val engine = (application as KiteApplication).engine
     var form by mutableStateOf(HostForm())
@@ -90,7 +98,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         private set
     var sessionBusy by mutableStateOf(false)
         private set
-    var sessionToDelete by mutableStateOf<Pair<String, SessionInfo>?>(null)
+    internal var sessionDeletion by mutableStateOf<SessionDeletion?>(null)
         private set
     var releasingArchived by mutableStateOf(false)
         private set
@@ -329,17 +337,33 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         sessionBusy = true
         engine.command { try { engine.core.archiveSession(host, id, archived) } finally { sessionBusy = false } }
     }
-    fun requestSessionDeletion(session: SessionInfo, hostId: String? = engine.state.value?.selectedHost) {
-        val host = hostId ?: return
-        if (!sessionBusy) sessionToDelete = host to session
+    fun requestSessionDeletion(session: SessionInfo, hostId: String) {
+        if (sessionBusy || sessionDeletion != null) return
+        val hostName = engine.state.value?.hosts?.find { it.id == hostId }?.host ?: hostId
+        sessionDeletion = SessionDeletion(hostId, hostName, session)
     }
-    fun dismissSessionDeletion() { sessionToDelete = null }
+    fun dismissSessionDeletion() {
+        if (sessionDeletion?.inProgress == false) sessionDeletion = null
+    }
     fun deleteSession() {
-        val (host, session) = sessionToDelete ?: return
+        val deletion = sessionDeletion ?: return
         if (sessionBusy) return
-        sessionToDelete = null
         sessionBusy = true
-        engine.command { try { engine.core.deleteSession(host, session.id) } finally { sessionBusy = false } }
+        sessionDeletion = deletion.copy(inProgress = true, failure = null)
+        engine.command {
+            try {
+                engine.core.deleteSession(deletion.hostId, deletion.session.id)
+                sessionDeletion = null
+            } catch (cancelled: CancellationException) {
+                sessionDeletion = deletion
+                throw cancelled
+            } catch (error: Exception) {
+                val details = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+                sessionDeletion = deletion.copy(failure = details)
+            } finally {
+                sessionBusy = false
+            }
+        }
     }
     fun releaseArchivedSessions(hostId: String? = engine.state.value?.selectedHost) {
         if (sessionBusy) return

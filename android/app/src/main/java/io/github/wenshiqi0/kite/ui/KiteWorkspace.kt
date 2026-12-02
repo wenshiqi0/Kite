@@ -302,7 +302,16 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             if(vm.showDesktop||state?.desktop?.status in listOf(DesktopStatus.STARTING,DesktopStatus.STREAMING,DesktopStatus.PAIRING))DropdownMenuItem(text={Text(stringResource(R.string.desktop_disconnect))},leadingIcon={ProductIcon(Mark.Close)},onClick={tools=false;videoReference.value?.closeRemoteKeyboard();softwareKeyboard?.hide();focusManager.clearFocus();vm.closeDesktop();updatePip()})
                             if(vm.showDesktop)DropdownMenuItem(text={Text(stringResource(if(vm.engine.desktopAudioEnabled)R.string.desktop_audio_mute else R.string.desktop_audio_enable))},onClick={vm.engine.setDesktopAudio(!vm.engine.desktopAudioEnabled);tools=false})
                             currentSession?.let { session -> DropdownMenuItem(text = { Text(stringResource(if (session.archived) R.string.restore_session else R.string.archive_session)) }, onClick = { tools = false; vm.archiveSession(session.id, !session.archived) }, enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy) }
-                            currentSession?.let { session -> DropdownMenuItem(text = { Text(stringResource(R.string.delete_session), color = MaterialTheme.colorScheme.error) }, onClick = { tools = false; vm.requestSessionDeletion(session) }, enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy) }
+                            currentSession?.let { session ->
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.delete_session), color = MaterialTheme.colorScheme.error) },
+                                    onClick = {
+                                        tools = false
+                                        state?.selectedHost?.let { hostId -> vm.requestSessionDeletion(session, hostId) }
+                                    },
+                                    enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy,
+                                )
+                            }
                             if (agent?.canPause == true) DropdownMenuItem(text = { Text(stringResource(if (state.agentPause == AgentPauseStatus.RUNNING) R.string.pause_agent else R.string.resume_agent)) }, onClick = { tools = false; vm.pauseAgent(agent.id) })
                             if (providerInfo?.terminal == true) DropdownMenuItem(text = { Text(stringResource(R.string.terminal_output)) }, onClick = { tools = false; terminal = true }, enabled = providerInfo?.terminal == true)
                             DropdownMenuItem(text={Text(stringResource(R.string.notice_center))},onClick={tools=false;noticeCenter=true;vm.engine.refreshAgentNotifications()})
@@ -665,10 +674,23 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     }
     val platformError by vm.engine.platformError.collectAsState()
     val error = warning ?: platformError
-    vm.sessionToDelete?.takeIf { !hideChrome }?.let { (host, session) ->
-        DeleteSessionDialog(sessionTitle(session), state?.hostConnections?.any { it.hostId == host && it.connection == ConnectionStatus.CONNECTED } == true && !vm.sessionBusy, vm::deleteSession, vm::dismissSessionDeletion)
+    val deletion = vm.sessionDeletion
+    if (deletion != null && !hideChrome) {
+        val connected = state?.hostConnections?.any {
+            it.hostId == deletion.hostId && it.connection == ConnectionStatus.CONNECTED
+        } == true
+        DeleteSessionDialog(
+            title = sessionTitle(deletion.session),
+            hostName = deletion.hostName,
+            enabled = connected && !vm.sessionBusy,
+            deleting = deletion.inProgress,
+            failure = deletion.failure,
+            onDelete = vm::deleteSession,
+            onDismiss = vm::dismissSessionDeletion,
+        )
+    } else if (error != null && !hideChrome) {
+        AlertDialog(onDismissRequest = { warning = null; vm.clearLocalError() }, title = { Text(stringResource(R.string.error_action)) }, text = { Text(error) }, confirmButton = { TextButton(onClick = { warning = null; vm.clearLocalError() }) { Text(stringResource(R.string.dismiss)) } })
     }
-    if (error != null && !hideChrome) AlertDialog(onDismissRequest = { warning = null; vm.clearLocalError() }, title = { Text(stringResource(R.string.error_action)) }, text = { Text(error) }, confirmButton = { TextButton(onClick = { warning = null; vm.clearLocalError() }) { Text(stringResource(R.string.dismiss)) } })
 }
 
 private fun Modifier.borderBottom() = border(0.5.dp, Line)

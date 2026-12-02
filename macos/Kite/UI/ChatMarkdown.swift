@@ -1,0 +1,508 @@
+import SwiftUI
+
+/// SwiftUI lays out each block from Foundation's Markdown parser.
+struct ChatMarkdown: View, Equatable {
+    let source: String
+    var streaming = false
+    var allowsAttachmentLinks = false
+
+    var body: some View {
+        EquatableView(content: MarkdownDrawing(
+            source: source, streaming: streaming, allowsAttachmentLinks: allowsAttachmentLinks
+        ))
+    }
+
+    private struct MarkdownDrawing: View, Equatable {
+        let source: String
+        let streaming: Bool
+        let allowsAttachmentLinks: Bool
+        @State private var selection: MarkdownSelection?
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.source == rhs.source && lhs.streaming == rhs.streaming
+                && lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks
+        }
+
+        var body: some View {
+            let document = ChatMarkdownDocument(source: source, streaming: streaming, allowsAttachmentLinks: allowsAttachmentLinks)
+            MarkdownBlocks(blocks: document.blocks)
+                .contextMenu {
+                    if !document.blocks.isEmpty {
+                        Button(tr("copy")) {
+                            let pasteboard = NSPasteboard.general
+                            pasteboard.clearContents()
+                            pasteboard.setString(document.selectionText, forType: .string)
+                        }
+                        Button(tr("chat_select_text") + "…") {
+                            selection = MarkdownSelection(text: document.selectionText)
+                        }
+                    }
+                }
+                .sheet(item: $selection) { selection in
+                    ChatTextSelectionSheet(text: selection.text)
+                }
+        }
+    }
+}
+
+private struct MarkdownSelection: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
+struct ChatTextSelectionSheet: View {
+    let text: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(tr("chat_select_text")).font(.headline)
+            ChatSelectableText(text: text).frame(height: 260)
+            HStack {
+                Spacer()
+                Button(tr("associated_task_close")) { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.frame(width: 360).padding(18)
+    }
+}
+
+private struct ChatSelectableText: NSViewRepresentable {
+    let text: String
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        scroll.autohidesScrollers = true
+        if let textView = scroll.documentView as? NSTextView {
+            textView.isEditable = false
+            textView.isSelectable = true
+            textView.isRichText = false
+            textView.font = .systemFont(ofSize: NSFont.systemFontSize)
+            textView.textContainerInset = NSSize(width: 8, height: 8)
+        }
+        return scroll
+    }
+
+    func updateNSView(_ view: NSScrollView, context: Context) {
+        if let textView = view.documentView as? NSTextView, textView.string != text {
+            textView.string = text
+        }
+    }
+}
+
+/// A styled label lets the surrounding control retain its own click and keyboard action.
+struct ChatMarkdownLabel: View {
+    let source: String
+
+    var body: some View {
+        Text(ChatMarkdownDocument.label(source))
+    }
+}
+
+struct ChatMarkdownDocument {
+    struct Block: Identifiable {
+        let id: Int
+        let kind: PresentationIntent.Kind
+        var text = AttributedString()
+        var children: [Block] = []
+        var taskChecked: Bool?
+
+        fileprivate mutating func append(
+            _ chunk: AttributedString, to path: ArraySlice<PresentationIntent.IntentType>, taskChecked: Bool?
+        ) {
+            guard let next = path.first else {
+                text += chunk
+                if let taskChecked { self.taskChecked = taskChecked }
+                return
+            }
+            if children.last?.id != next.identity {
+                children.append(Block(id: next.identity, kind: next.kind))
+            }
+            children[children.count - 1].append(chunk, to: path.dropFirst(), taskChecked: taskChecked)
+        }
+    }
+
+    let blocks: [Block]
+
+    var selectionText: String {
+        blocks.map(\.selectionText).joined(separator: "\n\n")
+    }
+
+    init(source: String, streaming: Bool = false, allowsAttachmentLinks: Bool = false) {
+        let display = normalizeChatMarkdown(source)
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .full, appliesSourcePositionAttributes: true
+        )
+        var parsed = (try? AttributedString(markdown: display, options: options)) ?? AttributedString(display)
+        if streaming, parsed.runs.last?.presentationIntent?.components.last?.kind == .paragraph {
+            let start = display.range(of: "\n\n", options: .backwards)?.upperBound ?? display.startIndex
+            let paragraph = display[start...]
+            if paragraph.hasPrefix("**"),
+               let first = paragraph.dropFirst(2).first, !first.isWhitespace,
+               !paragraph.dropFirst(2).contains("**"),
+               let completed = try? AttributedString(markdown: display + "**", options: options) {
+                parsed = completed
+            }
+        }
+
+        let sourceLines = display.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        var root = Block(id: 0, kind: .paragraph)
+        var lastLeaf: Int?
+        for run in parsed.runs {
+            let components = run.presentationIntent?.components ?? []
+            var chunk = Self.styled(AttributedString(parsed[run.range]), allowsAttachmentLinks: allowsAttachmentLinks)
+            guard let leaf = components.first else {
+                if let last = root.children.last, last.id < 0 {
+                    root.children[root.children.count - 1].text += chunk
+                } else {
+                    root.children.append(Block(id: -(root.children.count + 1), kind: .paragraph, text: chunk))
+                }
+                continue
+            }
+            var taskChecked: Bool?
+            if lastLeaf != leaf.identity, leaf.kind == .paragraph,
+               components.count >= 2, case .listItem = components[1].kind,
+               let position = run.markdownSourcePosition,
+               run.inlinePresentationIntent == nil, run.link == nil,
+               let check = Self.taskMarker(chunk, sourceLines: sourceLines, position: position) {
+                chunk.removeSubrange(chunk.startIndex..<chunk.characters.index(chunk.startIndex, offsetBy: 4))
+                taskChecked = check
+            }
+            root.append(chunk, to: Array(components.reversed())[...], taskChecked: taskChecked)
+            lastLeaf = leaf.identity
+        }
+        blocks = root.children
+    }
+
+    static func label(_ source: String) -> AttributedString {
+        let display = normalizeChatMarkdown(source)
+        let parsed = (try? AttributedString(
+            markdown: display, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )) ?? AttributedString(display)
+        return parsed.runs.reduce(into: AttributedString()) { result, run in
+            result += styled(AttributedString(parsed[run.range]), allowsAttachmentLinks: false, interactive: false)
+        }
+    }
+
+    private static func taskMarker(
+        _ chunk: AttributedString, sourceLines: [Substring], position: AttributedString.MarkdownSourcePosition
+    ) -> Bool? {
+        let prefix = String(chunk.characters.prefix(4))
+        guard ["[ ] ", "[x] ", "[X] "].contains(prefix),
+              sourceLines.indices.contains(position.startLine - 1), position.startColumn > 0,
+              sourceLines[position.startLine - 1].utf8.dropFirst(position.startColumn - 1).starts(with: prefix.utf8)
+        else { return nil }
+        return prefix != "[ ] "
+    }
+
+    private static func styled(
+        _ content: AttributedString, allowsAttachmentLinks: Bool, interactive: Bool = true
+    ) -> AttributedString {
+        var result = content
+        result.presentationIntent = nil
+        result.markdownSourcePosition = nil
+        result.imageURL = nil
+        if result.inlinePresentationIntent?.contains(.code) == true {
+            result.font = .system(.callout, design: .monospaced)
+            result.backgroundColor = Color.primary.opacity(0.10)
+        }
+        if let link = result.link {
+            let allowed = allowsAttachmentLinks && link.scheme == "kite-attachment" || isExternalChatLink(link)
+            if !interactive || !allowed { result.link = nil }
+            if !interactive && allowed { result.underlineStyle = .single }
+        }
+        return result
+    }
+}
+
+private extension ChatMarkdownDocument.Block {
+    var selectionText: String {
+        switch kind {
+        case .codeBlock:
+            return String(text.characters).trimmingOneTrailingNewline
+        case .orderedList, .unorderedList:
+            let ordered = kind == .orderedList
+            return children.map { item in
+                guard case .listItem(let ordinal) = item.kind else { return item.selectionText }
+                let marker: String
+                if let checked = item.children.first?.taskChecked {
+                    marker = checked ? "[x]" : "[ ]"
+                } else {
+                    marker = ordered ? "\(ordinal)." : "•"
+                }
+                return marker + " " + item.selectionText.replacingOccurrences(of: "\n", with: "\n  ")
+            }.joined(separator: "\n")
+        case .blockQuote, .listItem:
+            return children.map(\.selectionText).joined(separator: "\n\n")
+        case .table(let columns):
+            return children.map { row in
+                let cells = Dictionary(uniqueKeysWithValues: row.children.compactMap { cell -> (Int, String)? in
+                    guard case .tableCell(let index) = cell.kind else { return nil }
+                    return (index, cell.selectionText)
+                })
+                return columns.indices.map { cells[$0] ?? "" }.joined(separator: "\t")
+            }.joined(separator: "\n")
+        case .thematicBreak:
+            return "---"
+        default:
+            return String(text.characters)
+        }
+    }
+}
+
+private func isExternalChatLink(_ url: URL) -> Bool {
+    switch url.scheme?.lowercased() {
+    case "http", "https":
+        return url.host?.isEmpty == false
+    case "mailto":
+        return url.absoluteString.count > "mailto:".count
+    default:
+        return false
+    }
+}
+
+private struct MarkdownBlocks: View {
+    let blocks: [ChatMarkdownDocument.Block]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            ForEach(blocks) { block in MarkdownBlock(block: block) }
+        }
+    }
+}
+
+private struct MarkdownBlock: View {
+    let block: ChatMarkdownDocument.Block
+
+    var body: some View {
+        switch block.kind {
+        case .header(let level):
+            MarkdownText(text: block.text)
+                .font(.system(size: headingSize(level), weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+        case .orderedList:
+            list(ordered: true)
+        case .unorderedList:
+            list(ordered: false)
+        case .blockQuote:
+            MarkdownBlocks(blocks: block.children)
+                .foregroundStyle(.secondary)
+                .padding(.leading, 11)
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1).fill(.secondary.opacity(0.45)).frame(width: 3)
+                }
+        case .codeBlock(let language):
+            code(language: language)
+        case .table(let columns):
+            MarkdownTable(columns: columns, rows: block.children)
+        case .thematicBreak:
+            Divider()
+        default:
+            MarkdownText(text: block.text)
+        }
+    }
+
+    private func list(ordered: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(block.children) { item in
+                if case .listItem(let ordinal) = item.kind {
+                    HStack(alignment: .top, spacing: 7) {
+                        if let checked = item.children.first?.taskChecked {
+                            Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                .foregroundStyle(checked ? Color.accentColor : .secondary)
+                                .accessibilityLabel(tr(checked ? "markdown_task_checked" : "markdown_task_unchecked"))
+                        } else {
+                            Text(ordered ? "\(ordinal)." : "•").foregroundStyle(.secondary)
+                                .fixedSize().accessibilityHidden(true)
+                        }
+                        MarkdownBlocks(blocks: item.children)
+                            .accessibilityElement(children: .contain)
+                    }
+                }
+            }
+        }
+        .padding(.leading, 3)
+    }
+
+    private func code(language: String?) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let language, !language.isEmpty {
+                Text(language).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).padding(.horizontal, 10).padding(.top, 8)
+            }
+            ScrollView(.horizontal) {
+                Text(String(block.text.characters).trimmingOneTrailingNewline)
+                    .font(.callout.monospaced()).fixedSize()
+                    .lineSpacing(3).padding(10)
+            }
+        }.background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func headingSize(_ level: Int) -> CGFloat {
+        switch level {
+        case 1: 21
+        case 2: 18
+        case 3: 16
+        case 4: 15
+        default: 14
+        }
+    }
+}
+
+private struct MarkdownText: View {
+    let text: AttributedString
+    var alignment: TextAlignment = .leading
+
+    var body: some View {
+        Text(text).multilineTextAlignment(alignment)
+            .lineSpacing(4).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct MarkdownTable: View {
+    let columns: [PresentationIntent.TableColumn]
+    let rows: [ChatMarkdownDocument.Block]
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            Grid(alignment: .topLeading, horizontalSpacing: 1, verticalSpacing: 1) {
+                ForEach(rows) { row in
+                    let header = row.kind == .tableHeaderRow
+                    let cells: [Int: AttributedString] = Dictionary(uniqueKeysWithValues: row.children.compactMap { cell in
+                        guard case .tableCell(let index) = cell.kind else { return nil }
+                        return (index, cell.text)
+                    })
+                    GridRow {
+                        ForEach(columns.indices, id: \.self) { index in
+                            let alignment = alignment(for: columns[index].alignment)
+                            MarkdownText(text: cells[index] ?? AttributedString(" "), alignment: alignment.text)
+                                .font(.callout.weight(header ? .semibold : .regular))
+                                .padding(.vertical, 5).padding(.horizontal, 7)
+                                .frame(minWidth: 72, idealWidth: 122, maxWidth: 210, alignment: alignment.frame)
+                                .background {
+                                    Rectangle().fill(Color(nsColor: .textBackgroundColor))
+                                        .overlay { Rectangle().fill(Color.primary.opacity(header ? 0.11 : 0.04)) }
+                                }
+                                .accessibilityAddTraits(header ? .isHeader : [])
+                        }
+                    }
+                }
+            }
+            .padding(1)
+            .background(Color.primary.opacity(0.15))
+        }.clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func alignment(for alignment: PresentationIntent.TableColumn.Alignment) -> (
+        text: TextAlignment, frame: Alignment
+    ) {
+        switch alignment {
+        case .left: (.leading, .topLeading)
+        case .center: (.center, .top)
+        case .right: (.trailing, .topTrailing)
+        @unknown default: (.leading, .topLeading)
+        }
+    }
+}
+
+extension String {
+    fileprivate var trimmingOneTrailingNewline: String {
+        last?.isNewline == true ? String(dropLast()) : self
+    }
+}
+
+/// Match the Android display normalization for strong text ending in CJK punctuation.
+func normalizeChatMarkdown(_ source: String) -> String {
+    let punctuation = "。，！？：；、）》】」』”’"
+    guard source.contains("**"), source.contains(where: punctuation.contains) else { return source }
+
+    let characters = Array(source)
+    var output = ""
+    var index = 0
+    var lineStart = true
+    var opener: Int?
+    var inlineTicks = 0
+    var fence: (marker: Character, length: Int)?
+
+    while index < characters.count {
+        if lineStart {
+            var indentEnd = index
+            while indentEnd < characters.count, characters[indentEnd] == " " { indentEnd += 1 }
+            let indent = indentEnd - index
+            if indent < 4, indentEnd < characters.count {
+                let marker = characters[indentEnd]
+                if marker == "`" || marker == "~" {
+                    let length = characters[indentEnd...].prefix { $0 == marker }.count
+                    if length >= 3, fence == nil || (fence?.marker == marker && length >= (fence?.length ?? 0)) {
+                        fence = fence == nil ? (marker, length) : nil
+                        let end = characters[index...].firstIndex(where: \.isNewline).map { $0 + 1 } ?? characters.count
+                        output += String(characters[index..<end])
+                        index = end
+                        opener = nil
+                        inlineTicks = 0
+                        continue
+                    }
+                }
+            }
+            if fence != nil || indent >= 4 {
+                let end = characters[index...].firstIndex(where: \.isNewline).map { $0 + 1 } ?? characters.count
+                output += String(characters[index..<end])
+                index = end
+                opener = nil
+                continue
+            }
+            lineStart = false
+        }
+
+        let character = characters[index]
+        let next = index + 1
+        if character.isNewline {
+            lineStart = true
+            if next < characters.count, characters[next].isNewline { opener = nil }
+        } else if character == "\\", next < characters.count {
+            output += String(characters[index...next])
+            index = next + 1
+            continue
+        } else if character == "`" {
+            let count = characters[index...].prefix { $0 == "`" }.count
+            if inlineTicks == 0 { inlineTicks = count }
+            else if inlineTicks == count { inlineTicks = 0 }
+            output += String(characters[index..<(index + count)])
+            index += count
+            continue
+        } else if inlineTicks == 0,
+                  character == "<" || (character == "]" && next < characters.count && characters[next] == "("),
+                  let end = characters[next...].firstIndex(of: character == "<" ? ">" : ")") {
+            output += String(characters[index...end])
+            index = end + 1
+            continue
+        } else if inlineTicks == 0, character == "*" {
+            let count = characters[index...].prefix { $0 == "*" }.count
+            let end = index + count
+            output += String(characters[index..<end])
+            if count == 2 {
+                let before = index > 0 ? characters[index - 1] : nil
+                let after = end < characters.count ? characters[end] : nil
+                if let opening = opener, let before, let after, punctuation.contains(before),
+                   after.isLetter || after.isNumber,
+                   characters[(opening + 2)..<index].contains(where: { character in
+                       character.unicodeScalars.contains { (0x3400...0x9fff).contains($0.value) }
+                   }) {
+                    output += " "
+                    opener = nil
+                } else if opener != nil, let before, !before.isWhitespace,
+                          after == nil || after?.isWhitespace == true || !punctuation.contains(before) ||
+                              after.map(punctuation.contains) == true {
+                    opener = nil
+                } else if after?.isWhitespace == false {
+                    opener = index
+                }
+            }
+            index = end
+            continue
+        }
+        output.append(character)
+        index = next
+    }
+    return output
+}

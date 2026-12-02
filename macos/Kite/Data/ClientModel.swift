@@ -7,31 +7,136 @@ private final class StateObserver: CoreObserver, @unchecked Sendable {
     func stateChanged(snapshot: CoreSnapshot) { receive?(snapshot) }
 }
 
-struct Destination: Equatable {
+struct Destination: Hashable {
     let host: String?
     let agent: String?
     let conversation: String
 }
 
+struct ChatRequestTarget: Hashable {
+    let destination: Destination
+    let request: String
+}
+
+struct ChatQuestionAnswerDraft {
+    var selected: Set<String> = []
+    var custom = ""
+
+    mutating func select(_ option: String, multiSelect: Bool) {
+        if multiSelect {
+            if selected.remove(option) == nil { selected.insert(option) }
+        } else {
+            selected = [option]
+            custom = ""
+        }
+    }
+
+    mutating func setCustom(_ value: String, multiSelect: Bool) {
+        custom = value
+        if !multiSelect && !value.isEmpty { selected.removeAll() }
+    }
+
+    func value(for field: QuestionFieldInfo) -> String {
+        let options = field.options.map(\.label).filter { selected.contains($0) }
+        let trimmed = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowsCustom = field.options.isEmpty || field.allowOther
+        let typed = allowsCustom && !trimmed.isEmpty ? (field.secret ? custom : trimmed) : ""
+        if !field.multiSelect { return options.first ?? typed }
+        return (options + (typed.isEmpty ? [] : [typed])).joined(separator: "\n")
+    }
+}
+
+struct ChatQuestionDraft {
+    var page = 0
+    var expanded = true
+    var answers: [String: ChatQuestionAnswerDraft] = [:]
+
+    func value(for field: QuestionFieldInfo) -> String { answers[field.id]?.value(for: field) ?? "" }
+}
+
+enum ChatAction: String {
+    case sending = "chat_send_failed"
+    case interrupting = "chat_interrupt_failed"
+    case resuming = "chat_resume_failed"
+    case answering = "chat_answer_failed"
+    case approving = "chat_approval_failed"
+}
+
+enum ClientDiagnostic: Hashable, Identifiable {
+    case native(id: UUID, details: String)
+    case core(host: String?, failure: FailureInfo)
+
+    var id: Self { self }
+    var details: String {
+        switch self {
+        case .native(_, let details): details
+        case .core(_, let failure): failure.details
+        }
+    }
+}
+
 @MainActor @Observable
 final class ClientModel {
+    private static let hostAliasesKey = "hostAliases"
+    @ObservationIgnored private let defaults: UserDefaults
+    private var hostAliases: [String: String]
     private(set) var snapshot: CoreSnapshot?
-    private(set) var messages: [ItemInfo] = []
+    private var transcript = ChatTimeline()
     private(set) var messageRevision: UInt64 = 0
-    private(set) var nativeError: String?
+    var chatEntries: [ChatEntry] { transcript.entries }
+    var streamingMessageID: String? { snapshot?.responsePhase == .responding ? transcript.lastAssistantID : nil }
+    private var nativeFailure: NativeFailure?
+    private var dismissedNativeFailure: UUID?
+    private var dismissedCoreFailure: ClientDiagnostic?
+    var nativeError: String? { nativeFailure?.details }
+    var diagnostic: ClientDiagnostic? {
+        if let nativeFailure, nativeFailure.id != dismissedNativeFailure {
+            return .native(id: nativeFailure.id, details: nativeFailure.details)
+        }
+        guard let failure = snapshot?.failure else { return nil }
+        let diagnostic = ClientDiagnostic.core(host: snapshot?.selectedHost, failure: failure)
+        return diagnostic == dismissedCoreFailure ? nil : diagnostic
+    }
     private(set) var busy = false
     var draft = ""
     var showArchived = false
-    var clipboardEnabled = UserDefaults.standard.bool(forKey: "clipboardEnabled") { didSet { UserDefaults.standard.set(clipboardEnabled, forKey: "clipboardEnabled") } }
-    var muted = UserDefaults.standard.bool(forKey: "muted") { didSet { media.audio.muted = muted; UserDefaults.standard.set(muted, forKey: "muted") } }
+    var clipboardEnabled: Bool { didSet { defaults.set(clipboardEnabled, forKey: "clipboardEnabled") } }
+    var muted: Bool { didSet { media.audio.muted = muted; defaults.set(muted, forKey: "muted") } }
     let media = MediaReceiver()
     @ObservationIgnored private var core: KiteCore?
     @ObservationIgnored private var initialization: Task<Void, Never>?
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var windowFocused = false
+    @ObservationIgnored private var destinationGeneration: UInt64 = 0
+    private var desktopOperationRequested = false
     @ObservationIgnored private var draftContext: Destination?
     @ObservationIgnored private var drafts: [DestinationKey: String] = [:]
-    private struct DestinationKey: Hashable { let host: String?; let context: String }
+    private struct DestinationKey: Hashable {
+        let host: String?
+        let context: String
+        init(_ target: Destination) {
+            host = target.host
+            context = target.conversation
+        }
+    }
+    private var pendingChatActions: [DestinationKey: ChatAction] = [:]
+    private var draftOperations: Set<DestinationKey> = []
+    private var questionDrafts: [ChatRequestTarget: ChatQuestionDraft] = [:]
+    private(set) var questionReopenTarget: ChatRequestTarget?
+    private static let attachmentLimit = 5
+
+    private enum NativeFailureSource: Equatable {
+        case workspace
+        case initialization
+        case connect(String)
+        case conversation(Destination, ChatAction?)
+    }
+
+    private struct NativeFailure {
+        let id = UUID()
+        let source: NativeFailureSource
+        let details: String
+    }
 
     var destination: Destination { Destination(host: snapshot?.selectedHost, agent: snapshot?.selectedAgent, conversation: snapshot?.conversationContext ?? "") }
     var connected: Bool { snapshot?.connection == .connected }
@@ -41,21 +146,100 @@ final class ClientModel {
         return try await core.workspaceAccountUsage()
     }
     var recovering: Bool { snapshot?.connection == .reconnecting }
-    var canSend: Bool {
-        guard connected, let state = snapshot, let id = state.selectedAgent,
-              let agent = state.agents.first(where: { $0.id == id }), !agent.launchPending else { return false }
-        let managed = state.providers.first(where: { $0.id == agent.agent })?.managedChat == true
-        return !managed || state.composer.ready && !state.composer.loading
-    }
+    var desktopOperating: Bool { desktopOperationRequested && snapshot?.desktop.takeover == true }
     var selectedHost: HostRecord? { snapshot?.hosts.first { $0.id == snapshot?.selectedHost } }
     var selectedSession: SessionInfo? { snapshot?.sessions.first { $0.id == snapshot?.selectedSession } }
 
-    init() {
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+    private var selectedChatAgent: AgentInfo? { snapshot?.agents.first { $0.id == snapshot?.selectedAgent } }
+    var composerProvider: ProviderInfo? { snapshot?.providers.first { $0.id == selectedChatAgent?.agent } }
+    var sessionNeedingResume: SessionInfo? {
+        guard let session = selectedSession,
+              session.archived || selectedChatAgent == nil || snapshot?.failure?.kind == .agentStart else { return nil }
+        return session
+    }
+    var resumeProviderAvailable: Bool {
+        guard let session = sessionNeedingResume else { return false }
+        return snapshot?.providers.contains { $0.id == session.provider } == true
+    }
+    var canResumeSession: Bool { connected && destination.host != nil && resumeProviderAvailable && canStartChatAction }
+
+    var composerIssue: String? {
+        guard let state = snapshot, connected, state.selectedHost != nil else { return "disconnected" }
+        if sessionNeedingResume != nil { return "chat_session_not_running" }
+        guard let agent = selectedChatAgent else { return "chat_no_agent" }
+        guard let provider = composerProvider else { return "chat_provider_unavailable" }
+        if agent.launchPending { return "chat_session_starting" }
+        if provider.managedChat && !state.composer.ready {
+            return state.composer.loading ? "chat_session_starting" : "chat_backend_unavailable"
+        }
+        if state.agentPause == .paused { return "chat_agent_paused" }
+        if state.agentPause != .running { return "chat_agent_checking" }
+        if agent.status == "blocked" && state.question == nil && !responseInProgress {
+            return "chat_agent_blocked"
+        }
+        return nil
+    }
+
+    var canSend: Bool { canStartChatAction && promptReady && hasDraftContent(draft) }
+    var showsInterrupt: Bool { !hasDraftContent(draft) && (interruptibleTurn || chatAction == .interrupting) }
+    var canInterrupt: Bool { canStartChatAction && interruptibleTurn }
+    var chatAction: ChatAction? { pendingChatActions[DestinationKey(destination)] }
+    var attachmentSlots: Int { max(0, Self.attachmentLimit - (snapshot?.composer.uploads.count ?? 0)) }
+    var canAddAttachment: Bool { canEditComposerDraft && composerProvider?.attachments == true && attachmentSlots > 0 }
+    var canChooseSkills: Bool { canEditComposerDraft && composerProvider?.skills == true }
+    var canEditAttachments: Bool { canEditComposerDraft && composerProvider?.attachments == true }
+    var editingComposerDraft: Bool { draftOperations.contains(DestinationKey(destination)) }
+
+    private var canStartChatAction: Bool { !busy && chatAction == nil }
+    private var promptReady: Bool {
+        composerIssue == nil && !editingComposerDraft && snapshot?.composer.uploads.allSatisfy { $0.ready && !$0.failed } == true
+    }
+    private var canInteractWithAgent: Bool {
+        connected && destination.host != nil && selectedChatAgent?.launchPending == false &&
+            composerProvider != nil && sessionNeedingResume == nil && snapshot?.agentPause == .running
+    }
+    private var canEditComposerDraft: Bool { canStartChatAction && !editingComposerDraft && composerDraftReady }
+    private var composerDraftReady: Bool {
+        connected && destination.host != nil &&
+            selectedChatAgent?.launchPending == false && sessionNeedingResume == nil && snapshot?.composer.ready == true
+    }
+    private var responseInProgress: Bool {
+        guard let phase = snapshot?.responsePhase else { return false }
+        return [.sending, .thinking, .tool, .responding].contains(phase)
+    }
+    private var interruptibleTurn: Bool {
+        guard canInteractWithAgent, let provider = composerProvider else { return false }
+        if provider.managedChat {
+            return snapshot?.composer.ready == true && (responseInProgress || snapshot?.responsePhase == .waiting)
+        }
+        return provider.terminal && ["working", "blocked"].contains(selectedChatAgent?.status ?? "")
+    }
+
+    private func hasDraftContent(_ text: String) -> Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            snapshot?.composer.uploads.isEmpty == false || snapshot?.composer.skills.selected.isEmpty == false
+    }
+
+    func hostAlias(for id: String) -> String? { hostAliases[id] }
+    func displayName(for host: HostRecord) -> String { hostAlias(for: host.id) ?? host.host }
+    func displayMachine(for task: SubagentInfo) -> String? {
+        task.hostId.flatMap { hostAlias(for: $0) } ?? task.machine
+    }
+    func hostMatches(_ host: HostRecord, query: String) -> Bool {
+        host.host.localizedCaseInsensitiveContains(query) || hostAlias(for: host.id)?.localizedCaseInsensitiveContains(query) == true
+    }
+
+    init(defaults: UserDefaults = .standard, core: KiteCore? = nil) {
+        self.defaults = defaults
+        self.core = core
+        hostAliases = defaults.dictionary(forKey: Self.hostAliasesKey) as? [String: String] ?? [:]
+        clipboardEnabled = defaults.bool(forKey: "clipboardEnabled")
+        muted = defaults.bool(forKey: "muted")
+        guard core == nil, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         let observer = StateObserver()
         observer.receive = { [weak self] next in Task { @MainActor in self?.accept(next) } }
-        do { core = try KiteCore(secretStore: DeviceKeyStore(), observer: observer) }
-        catch { nativeError = String(describing: error) }
+        do { self.core = try KiteCore(secretStore: DeviceKeyStore(), observer: observer) }
+        catch { reportNativeError(String(describing: error), source: .initialization) }
         media.attach()
         media.audio.muted = muted
         media.leaveOperation = { [weak self] in self?.takeover(false) }
@@ -65,14 +249,16 @@ final class ClientModel {
         if snapshot?.initialized == true { return }
         if let initialization { await initialization.value; return }
         guard let core else { return }
+        let previousFailure = nativeFailureID(for: .initialization)
         let task = Task { @MainActor in
             do {
                 let folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
                     .appendingPathComponent("io.github.wenshiqi0.kite.mac/core", isDirectory: true)
                 try await core.initialize(dataDirectory: folder.path, deviceName: "kite@macOS", legacy: LegacyData(source: "macos-v1", host: nil, trustedKeys: []))
                 accept(try core.snapshot())
+                clearNativeError(previousFailure)
                 try await core.restoreConnection()
-            } catch { nativeError = String(describing: error) }
+            } catch { reportNativeError(String(describing: error), source: .initialization) }
         }
         initialization = task
         await task.value
@@ -97,27 +283,42 @@ final class ClientModel {
         let previous = destination
         let nextDestination = Destination(host: next.selectedHost, agent: next.selectedAgent, conversation: next.conversationContext)
         if previous != nextDestination {
-            drafts[DestinationKey(host: previous.host, context: previous.conversation)] = draft
-            draft = drafts[DestinationKey(host: nextDestination.host, context: nextDestination.conversation)] ?? ""
+            destinationGeneration &+= 1
+            if case .conversation = nativeFailure?.source { nativeFailure = nil }
+            let oldKey = DestinationKey(previous)
+            let newKey = DestinationKey(nextDestination)
+            if oldKey != newKey {
+                drafts[oldKey] = draft.isEmpty ? nil : draft
+                draft = drafts.removeValue(forKey: newKey) ?? ""
+            }
+            questionReopenTarget = nil
             media.input.cancel()
         }
-        let changed = next.conversationContext != snapshot?.conversationContext || next.conversationRevision != snapshot?.conversationRevision
+        if case .core(let host, let failure) = dismissedCoreFailure, host == next.selectedHost, next.failure != failure {
+            dismissedCoreFailure = nil
+        }
+        if questionReopenTarget?.request != next.question?.id { questionReopenTarget = nil }
+        let changed = next.selectedHost != snapshot?.selectedHost || next.conversationContext != snapshot?.conversationContext
+            || next.conversationRevision != snapshot?.conversationRevision
+        if previous.host != nextDestination.host || next.desktop.status != .streaming { desktopOperationRequested = false }
         snapshot = next
         if changed { synchronizeConversation() }
-        media.input.enabled = next.desktop.takeover && next.desktop.status == .streaming && NSApp.isActive && windowFocused
-        if !media.input.enabled { media.input.cancel() }
+        let enableInput = desktopOperating && NSApp.isActive && windowFocused
+        if media.input.enabled != enableInput { media.input.enabled = enableInput }
     }
 
     private func synchronizeConversation() {
         guard let core, let state = snapshot else { return }
         let reset = draftContext?.conversation != state.conversationContext || draftContext?.host != state.selectedHost
         let delta = core.conversationSince(context: state.conversationContext, revision: reset ? 0 : messageRevision)
-        guard delta.context == state.conversationContext else { return }
-        if reset || delta.reset { messages.removeAll(keepingCapacity: true) }
-        for edit in delta.edits {
-            guard edit.at <= UInt64(messages.count), edit.remove <= UInt64(messages.count) - edit.at else { return }
-            let at = Int(edit.at)
-            messages.replaceSubrange(at..<(at + Int(edit.remove)), with: edit.items)
+        guard delta.context == state.conversationContext,
+              reset || delta.reset || delta.revision >= messageRevision,
+              transcript.apply(delta, changingConversation: reset) else {
+            if reset {
+                transcript = ChatTimeline()
+                messageRevision = 0
+            }
+            return
         }
         messageRevision = delta.revision
         draftContext = destination
@@ -127,27 +328,45 @@ final class ClientModel {
     func command(scoped: Bool = true, _ action: @escaping @MainActor (KiteCore) async throws -> Void) {
         guard let core else { return }
         let target = destination
+        let generation = destinationGeneration
         Task { @MainActor in
             guard !scoped || target == destination else { return }
             do { try await action(core) }
-            catch { nativeError = String(describing: error) }
+            catch is CancellationError { return }
+            catch {
+                if !scoped || generation == destinationGeneration {
+                    reportNativeError(failureMessage(error), source: scoped ? .conversation(target, nil) : .workspace)
+                }
+            }
         }
     }
 
     func connect(_ id: String) {
         guard !busy, let core else { return }
+        let source = NativeFailureSource.connect(id)
+        let previousFailure = nativeFailureID(for: source)
         busy = true
         media.input.cancel()
         operation = Task { @MainActor in
             defer { busy = false }
-            do { try await core.connect(hostId: id) }
-            catch { nativeError = String(describing: error) }
+            do {
+                try await core.connect(hostId: id)
+                clearNativeError(previousFailure)
+            } catch { reportNativeError(String(describing: error), source: source) }
         }
     }
-    func save(_ host: HostRecord) async -> Bool {
+    func save(_ host: HostRecord, alias: String) async -> Bool {
         guard let core else { return false }
-        do { _ = try await core.saveHost(host: host); return true }
-        catch { nativeError = String(describing: error); return false }
+        do {
+            let id = try await core.saveHost(host: host)
+            let trimmedAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+            hostAliases[id] = trimmedAlias.isEmpty ? nil : trimmedAlias
+            defaults.set(hostAliases, forKey: Self.hostAliasesKey)
+            return true
+        } catch {
+            reportNativeError(String(describing: error))
+            return false
+        }
     }
     func disconnect() {
         media.input.cancel()
@@ -157,15 +376,18 @@ final class ClientModel {
             try await core.disconnect()
         }
     }
-    func open(_ session: SessionInfo, hostId: String) async -> Bool {
+    func open(_ session: WorkspaceSessionKey) async -> Bool {
         guard !busy, let core else { return false }
         busy = true
         defer { busy = false }
         do {
-            try await core.openWorkspaceSession(hostId: hostId, sessionId: session.id)
+            try await core.openWorkspaceSession(hostId: session.hostId, sessionId: session.sessionId)
             accept(try core.snapshot())
-            return true
-        } catch { nativeError = String(describing: error); return false }
+            return snapshot?.selectedHost == session.hostId && snapshot?.selectedSession == session.sessionId
+        } catch {
+            reportNativeError(String(describing: error), source: .conversation(destination, nil))
+            return false
+        }
     }
     func createSession(hostId: String, provider: String, cwd: String, title: String) async -> Bool {
         guard !busy, let core else { return false }
@@ -175,25 +397,206 @@ final class ClientModel {
             try await core.createSession(hostId: hostId, provider: provider, cwd: cwd, title: title)
             accept(try core.snapshot())
             return true
-        } catch { nativeError = String(describing: error); return false }
+        } catch {
+            reportNativeError(String(describing: error))
+            return false
+        }
     }
     func inspectTask(host: String, parent: String, child: String) async throws -> SubagentInspectionInfo? {
         try await core?.inspectSubagent(hostId: host, parentId: parent, childId: child)
     }
-    func send() {
-        guard canSend, let id = snapshot?.selectedAgent, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let text = draft, target = destination
-        command { [weak self] core in
-            try await core.promptAgent(hostId: target.host ?? "", agentId: id, text: text)
-            guard let self else { return }
-            if self.destination == target && self.draft == text { self.draft = "" }
-            else { self.drafts[DestinationKey(host: target.host, context: target.conversation)] = "" }
+
+    func loadChatAttachment(context: String, id: String) async throws -> Data {
+        let target = destination
+        try Task.checkCancellation()
+        guard !context.isEmpty, target.conversation == context else { throw CancellationError() }
+        guard let core else {
+            throw NSError(domain: "Kite", code: 1, userInfo: [NSLocalizedDescriptionKey: tr("chat_backend_unavailable")])
+        }
+        do {
+            let data = try await core.chatAttachment(context: context, id: id)
+            try Task.checkCancellation()
+            guard destination == target else { throw CancellationError() }
+            return data
+        } catch {
+            if Task.isCancelled || destination != target { throw CancellationError() }
+            throw error
         }
     }
+
+    @discardableResult
+    func send(for target: Destination) -> Task<Void, Never>? {
+        guard canSend, let host = target.host, let agent = target.agent else { return nil }
+        let original = draft
+        let text = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let blocking: ChatRequestTarget? = snapshot?.question.flatMap { question in
+            question.blocking ? ChatRequestTarget(destination: target, request: question.id) : nil
+        }
+        return performChatAction(.sending, for: target, validate: { self.promptReady && self.hasDraftContent(text) }) { core in
+            try await core.promptAgent(hostId: host, agentId: agent, text: text)
+            self.clearSentDraft(original, for: target)
+            if let blocking { self.questionDrafts.removeValue(forKey: blocking) }
+        }
+    }
+
+    private func clearSentDraft(_ original: String, for target: Destination) {
+        let key = DestinationKey(target)
+        if DestinationKey(destination) == key {
+            if draft == original { draft = "" }
+        } else {
+            if drafts[key] == original { drafts.removeValue(forKey: key) }
+        }
+    }
+
+    @discardableResult
+    func interrupt(for target: Destination) -> Task<Void, Never>? {
+        guard canInterrupt, let host = target.host, let agent = target.agent else { return nil }
+        return performChatAction(.interrupting, for: target, validate: { self.interruptibleTurn }) { core in
+            try await core.interruptAgent(hostId: host, agentId: agent)
+        }
+    }
+
+    @discardableResult
+    func resumeSession(_ session: SessionInfo, for target: Destination) -> Task<Void, Never>? {
+        guard canResumeSession, sessionNeedingResume?.id == session.id, let host = target.host else { return nil }
+        return performChatAction(.resuming, for: target, validate: {
+            self.connected && self.resumeProviderAvailable && self.sessionNeedingResume?.id == session.id
+        }) { core in
+            try await core.resumeSession(hostId: host, sessionId: session.id)
+        }
+    }
+
+    func canRespond(to approval: ApprovalInfo, for target: Destination) -> Bool {
+        canStartChatAction && destination == target && canInteractWithAgent && snapshot?.approval == approval
+    }
+
+    @discardableResult
+    func respond(to approval: ApprovalInfo, choice: Int, for target: Destination) -> Task<Void, Never>? {
+        guard canRespond(to: approval, for: target), approval.choices.indices.contains(choice),
+              let host = target.host, let agent = target.agent else { return nil }
+        return performChatAction(.approving, for: target, validate: {
+            self.canInteractWithAgent && self.snapshot?.approval == approval
+        }) { core in
+            try await core.respondApproval(hostId: host, agentId: agent, requestId: approval.id, choice: UInt32(choice))
+        }
+    }
+
+    func questionDraft(for request: ChatRequestTarget) -> ChatQuestionDraft { questionDrafts[request] ?? ChatQuestionDraft() }
+
+    func canAnswer(_ request: ChatRequestTarget) -> Bool {
+        canStartChatAction && canInteractWithAgent && isCurrentQuestion(request)
+    }
+
+    func editQuestion(_ request: ChatRequestTarget, _ edit: (inout ChatQuestionDraft) -> Void) {
+        guard canAnswer(request) else { return }
+        updateQuestionDraft(request, edit)
+    }
+
+    func dismissQuestion(_ request: ChatRequestTarget) {
+        guard isCurrentQuestion(request) else { return }
+        updateQuestionDraft(request) { $0.expanded = false }
+        clearQuestionReopen(for: request)
+    }
+
+    func reopenQuestion(_ request: ChatRequestTarget) {
+        guard isCurrentQuestion(request) else { return }
+        updateQuestionDraft(request) { $0.expanded = true }
+        questionReopenTarget = request
+    }
+
+    func clearQuestionReopen(for request: ChatRequestTarget) {
+        if questionReopenTarget == request { questionReopenTarget = nil }
+    }
+
+    private func isCurrentQuestion(_ request: ChatRequestTarget) -> Bool {
+        destination == request.destination && snapshot?.question?.id == request.request
+    }
+
+    private func updateQuestionDraft(_ request: ChatRequestTarget, _ edit: (inout ChatQuestionDraft) -> Void) {
+        edit(&questionDrafts[request, default: ChatQuestionDraft()])
+        if questionDrafts.count > 16, let older = questionDrafts.keys.first(where: { $0 != request }) {
+            questionDrafts.removeValue(forKey: older)
+        }
+    }
+
+    @discardableResult
+    func answerQuestion(_ question: QuestionInfo, for request: ChatRequestTarget) -> Task<Void, Never>? {
+        let target = request.destination
+        guard canAnswer(request), snapshot?.question == question, !question.fields.isEmpty,
+              let host = target.host, let agent = target.agent else { return nil }
+        let draft = questionDraft(for: request)
+        let answers = question.fields.map { field in QuestionAnswerInfo(questionId: field.id, value: draft.value(for: field)) }
+        guard answers.allSatisfy({ !$0.value.isEmpty }) else { return nil }
+        return performChatAction(.answering, for: target, validate: {
+            self.canInteractWithAgent && self.snapshot?.question == question
+        }) { core in
+            try await core.answerQuestion(hostId: host, agentId: agent, requestId: request.request, answers: answers)
+            self.questionDrafts.removeValue(forKey: request)
+        }
+    }
+
+    private func performChatAction(_ action: ChatAction, for target: Destination,
+                                   validate: @escaping @MainActor () -> Bool,
+                                   perform: @escaping @MainActor (KiteCore) async throws -> Void) -> Task<Void, Never>? {
+        guard destination == target, canStartChatAction, let core else { return nil }
+        let key = DestinationKey(target)
+        let generation = destinationGeneration
+        let previousFailure = nativeFailureID(for: .conversation(target, action))
+        pendingChatActions[key] = action
+        return Task { @MainActor in
+            defer { pendingChatActions.removeValue(forKey: key) }
+            do {
+                accept(try core.snapshot())
+                guard destination == target, !busy, validate() else { return }
+                try await perform(core)
+                if let next = try? core.snapshot() { accept(next) }
+                clearNativeError(previousFailure)
+            } catch {
+                if let next = try? core.snapshot() { accept(next) }
+                if generation == destinationGeneration {
+                    reportChatFailure(error, title: action.rawValue, for: target, action: action)
+                }
+            }
+        }
+    }
+
+    private func reportChatFailure(_ error: Error, title: String, for target: Destination, action: ChatAction? = nil) {
+        guard destination == target, !(error is CancellationError) else { return }
+        let message = failureMessage(error)
+        reportNativeError(message.isEmpty ? tr(title) : "\(tr(title))\n\(message)", source: .conversation(target, action))
+    }
+
+    private func reportNativeError(_ details: String, source: NativeFailureSource = .workspace) {
+        nativeFailure = NativeFailure(source: source, details: details)
+    }
+
+    private func nativeFailureID(for source: NativeFailureSource) -> UUID? {
+        nativeFailure?.source == source ? nativeFailure?.id : nil
+    }
+
+    private func clearNativeError(_ id: UUID?) {
+        if let id, nativeFailure?.id == id { nativeFailure = nil }
+    }
+
+    private func failureMessage(_ error: Error) -> String {
+        let message: String
+        switch error {
+        case KiteError.InvalidState(let details), KiteError.Connection(let details), KiteError.HerdrApi(let details),
+             KiteError.Storage(let details), KiteError.Probe(let details):
+            message = details
+        default:
+            message = error.localizedDescription
+        }
+        if message.contains("Failed to open channel (ConnectFailed)") {
+            return "\(tr("chat_ssh_channel_failed"))\n\(message)"
+        }
+        return message
+    }
+
     func desktop() {
         guard let state = snapshot, let host = state.selectedHost else { return }
         if state.desktop.status == .streaming || state.desktop.status == .starting || state.desktop.status == .pairing {
-            media.input.cancel()
+            releaseDesktopInput()
             command { try await $0.stopDesktop(hostId: host) }
         } else { startDesktop() }
     }
@@ -204,15 +607,20 @@ final class ClientModel {
         command { try await $0.startDesktop(hostId: host, mediaTarget: handle) }
     }
     func takeover(_ value: Bool) {
-        guard let host = snapshot?.selectedHost else { return }
-        if !value { media.input.enabled = false; media.input.cancel() }
-        command { try await $0.setTakeover(hostId: host, enabled: value) }
+        if !value { releaseDesktopInput() }
+        guard let host = snapshot?.selectedHost, !value || windowFocused else { return }
+        desktopOperationRequested = value
+        command(scoped: value) { try await $0.setTakeover(hostId: host, enabled: value) }
     }
     func lostFocus() {
+        let relinquish = windowFocused && (desktopOperationRequested || snapshot?.desktop.takeover == true)
         windowFocused = false
+        if relinquish { takeover(false) }
+        else { releaseDesktopInput() }
+    }
+    private func releaseDesktopInput() {
+        desktopOperationRequested = false
         media.input.enabled = false
-        media.input.cancel()
-        if snapshot?.desktop.takeover == true { takeover(false) }
     }
     func gainedFocus() { windowFocused = true }
     func closeDesktop() {
@@ -226,27 +634,83 @@ final class ClientModel {
         try? await core?.disconnectAll()
         media.detach()
     }
-    func clearError() {
-        nativeError = nil
-        command { try await $0.clearFailure() }
+    func dismissDiagnostic(_ diagnostic: ClientDiagnostic) {
+        switch diagnostic {
+        case .native(let id, _):
+            if nativeFailure?.id == id { dismissedNativeFailure = id }
+        case .core(let host, let failure):
+            if snapshot?.selectedHost == host, snapshot?.failure == failure { dismissedCoreFailure = diagnostic }
+        }
     }
-    func upload(_ urls: [URL]) {
-        guard let id = snapshot?.selectedAgent, let host = snapshot?.selectedHost else { return }
-        for url in urls {
-            let mime = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType?.preferredMIMEType ?? "application/octet-stream"
-            command { core in
-                try await core.uploadAttachment(hostId: host, agentId: id, localPath: url.path, name: url.lastPathComponent, mime: mime, retryId: nil)
+    func upload(_ urls: [URL], for target: Destination) {
+        guard canAddAttachment, !urls.isEmpty, let host = target.host, let agent = target.agent else { return }
+        modifyComposerDraft(for: target, failure: "chat_attachment_failed") { core in
+            for url in urls.prefix(self.attachmentSlots) {
+                guard self.destination == target, self.composerDraftReady, self.composerProvider?.attachments == true else { return }
+                let mime = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType?.preferredMIMEType ?? "application/octet-stream"
+                do {
+                    try await core.uploadAttachment(hostId: host, agentId: agent, localPath: url.path, name: url.lastPathComponent,
+                                                    mime: mime, retryId: nil)
+                } catch {
+                    self.reportChatFailure(error, title: "chat_attachment_failed", for: target)
+                }
+                if let next = try? core.snapshot() { self.accept(next) }
             }
+        }
+    }
+
+    func retryAttachment(_ upload: UploadInfo, for target: Destination) {
+        guard canEditAttachments, upload.failed, !upload.localPath.isEmpty,
+              let host = target.host, let agent = target.agent else { return }
+        modifyComposerDraft(for: target, failure: "chat_attachment_failed") { core in
+            guard self.snapshot?.composer.uploads.contains(upload) == true, self.composerProvider?.attachments == true else { return }
+            try await core.uploadAttachment(hostId: host, agentId: agent, localPath: upload.localPath, name: upload.file.name,
+                                            mime: upload.file.mime, retryId: upload.file.id)
+        }
+    }
+
+    func removeAttachment(_ upload: UploadInfo, for target: Destination) {
+        guard canEditAttachments, upload.ready || upload.failed, let host = target.host, let agent = target.agent else { return }
+        modifyComposerDraft(for: target, failure: "chat_attachment_remove_failed") { core in
+            guard self.snapshot?.composer.uploads.contains(upload) == true else { return }
+            try await core.removeAttachment(hostId: host, agentId: agent, uploadId: upload.file.id)
+        }
+    }
+
+    func selectSkill(_ path: String, selected: Bool, for target: Destination) {
+        guard canChooseSkills, let host = target.host, let agent = target.agent else { return }
+        modifyComposerDraft(for: target, failure: "chat_skill_selection_failed") { core in
+            guard let skills = self.snapshot?.composer.skills, self.composerProvider?.skills == true,
+                  skills.selected.contains(where: { $0.path == path }) != selected else { return }
+            try await core.selectSkill(hostId: host, agentId: agent, path: path, selected: selected)
+        }
+    }
+
+    private func modifyComposerDraft(for target: Destination, failure: String,
+                                     _ modify: @escaping @MainActor (KiteCore) async throws -> Void) {
+        guard destination == target, canEditComposerDraft, let core else { return }
+        let key = DestinationKey(target)
+        draftOperations.insert(key)
+        Task { @MainActor in
+            defer { draftOperations.remove(key) }
+            do {
+                accept(try core.snapshot())
+                guard destination == target, !busy, composerDraftReady else { return }
+                try await modify(core)
+            } catch {
+                reportChatFailure(error, title: failure, for: target)
+            }
+            if let next = try? core.snapshot() { accept(next) }
         }
     }
     func synchronizeClipboard() async {
         guard clipboardEnabled, NSApp.isActive, windowFocused, let core, let host = snapshot?.selectedHost,
-              snapshot?.desktop.takeover == true else { return }
+              desktopOperating else { return }
         let target = destination, board = NSPasteboard.general, change = board.changeCount
         let text = board.string(forType: .string)
         do {
             let remote = try await core.synchronizeClipboard(hostId: host, local: text)
-            guard clipboardEnabled, NSApp.isActive, windowFocused, destination == target, snapshot?.desktop.takeover == true,
+            guard clipboardEnabled, NSApp.isActive, windowFocused, destination == target, desktopOperating,
                   board.changeCount == change, let remote, remote != text else { return }
             board.clearContents(); board.setString(remote, forType: .string)
         } catch { /* Transient clipboard failure must not interrupt Chat. */ }

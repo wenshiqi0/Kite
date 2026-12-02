@@ -3,13 +3,9 @@ import SwiftUI
 struct DesktopWindow: View {
     @Bindable var model: ClientModel
     var body: some View {
-        VStack(spacing: 0) {
-            ClientErrorBanner(model: model)
-            DesktopPane(model: model)
-        }
-        .frame(minWidth: 720, minHeight: 480)
-        .background(WindowLifecycle(model: model).frame(width: 0, height: 0))
-        .tint(Color(red: 0.25, green: 0.78, blue: 0.77))
+        DesktopPane(model: model)
+            .frame(minWidth: 720, minHeight: 480)
+            .tint(Color(red: 0.25, green: 0.78, blue: 0.77))
     }
 }
 
@@ -21,7 +17,9 @@ struct DesktopPane: View {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Label(tr("remote_desktop"), systemImage: "display").font(.callout.weight(.medium))
-                    if let host = model.selectedHost { Text(host.host).font(.caption).foregroundStyle(.secondary) }
+                    if let host = model.selectedHost {
+                        Text(model.displayName(for: host)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
                 Spacer()
                 if model.snapshot?.desktop.status == .streaming {
@@ -38,7 +36,7 @@ struct DesktopPane: View {
                 // Core advances Starting to Streaming only after a native frame.
                 if let desktop = model.snapshot?.desktop,
                    [.starting, .streaming, .stopping].contains(desktop.status) {
-                    DesktopSurface(receiver: model.media, source: CGSize(width: Int(desktop.width), height: Int(desktop.height)), zoom: zoom, takeover: desktop.takeover)
+                    DesktopSurface(receiver: model.media, source: CGSize(width: Int(desktop.width), height: Int(desktop.height)), zoom: zoom, takeover: model.desktopOperating)
                 }
                 if model.snapshot?.desktop.status != .streaming {
                     VStack(spacing: 16) {
@@ -70,10 +68,11 @@ struct DesktopPane: View {
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             HStack {
-                Picker(tr("input_mode"), selection: Binding(get: { model.snapshot?.desktop.takeover == true }, set: { model.takeover($0) })) {
+                Picker(tr("input_mode"), selection: Binding(get: { model.desktopOperating }, set: { model.takeover($0) })) {
                     Text(tr("watch")).tag(false); Text(tr("operate")).tag(true)
                 }.pickerStyle(.segmented).frame(width: 150).disabled(model.snapshot?.desktop.status != .streaming)
                 Spacer()
+                ClientDiagnosticsButton(model: model)
                 Button { zoom = max(1, zoom - 0.25) } label: { Image(systemName: "minus.magnifyingglass") }.buttonStyle(.plain)
                 Button("\(Int(zoom * 100))%") { zoom = 1 }.buttonStyle(.plain).font(.caption.monospacedDigit())
                 Button { zoom = min(3, zoom + 0.25) } label: { Image(systemName: "plus.magnifyingglass") }.buttonStyle(.plain)

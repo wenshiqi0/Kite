@@ -244,7 +244,14 @@ impl<'a> Repository<'a> {
                 details.chars().take(2048).collect()
             }));
         }
-        Ok(serde_json::from_slice(&output.stdout)?)
+        let catalog: Catalog = serde_json::from_slice(&output.stdout)?;
+        if catalog.sessions.iter().any(|record| record.id == id) {
+            return Err(Error::Remote(
+                "host still lists the requested session after deletion. Refresh sessions before retrying."
+                    .into(),
+            ));
+        }
+        Ok(catalog)
     }
     pub async fn create(
         &self,

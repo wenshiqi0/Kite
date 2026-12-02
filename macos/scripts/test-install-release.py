@@ -44,6 +44,14 @@ def cleanup(*args):
         print('Owned fixture cleanup timed out: ' + Path(args[0]).name, flush=True)
 
 
+def install_artifacts(applications):
+    return {
+        *applications.glob('.Kite-previous-*'),
+        *applications.glob('.Kite-install-*'),
+        *Path(os.environ.get('TMPDIR') or '/tmp').glob('kite-release-install.*'),
+    }
+
+
 def main():
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise RuntimeError("The signing/install fixture runs only on the disposable GitHub Mac")
@@ -54,7 +62,7 @@ def main():
         raise RuntimeError("Refuse to touch existing Kite app or application-support data")
     original_keychains = shlex.split(call('security', 'list-keychains', '-d', 'user'))
     original_default = shlex.split(call('security', 'default-keychain', '-d', 'user'))[0]
-    original_backups = set(destination.parent.glob('.Kite-previous-*'))
+    original_artifacts = install_artifacts(destination.parent)
     with tempfile.TemporaryDirectory(prefix='kite-install-qa-') as temporary, ExitStack() as images:
         root = Path(temporary)
         root.chmod(0o700)
@@ -109,12 +117,14 @@ extendedKeyUsage=codeSigning
             before = sentinel.read_bytes()
             environment = dict(os.environ, KITE_MAC_SIGNING_IDENTITY=fingerprint, KITE_MAC_ADHOC='1', KITE_MAC_INSTALL_NO_OPEN='1')
             call(str(package / 'Install Kite.command'), env=environment)
+            assert install_artifacts(destination.parent) == original_artifacts, 'Initial installation left a backup or staging directory'
             helper = support / 'native/KiteKeychainHelper-v1'
             helper_hash = hashlib.sha256(helper.read_bytes()).hexdigest()
             helper_inode = helper.stat().st_ino
             requirement = '=certificate leaf = H"' + fingerprint + '"'
             call('codesign', '--verify', '--deep', '--strict', '-R', requirement, str(destination))
             call(str(package / 'Install Kite.command'), env=environment)
+            assert install_artifacts(destination.parent) == original_artifacts, 'Update left a backup or staging directory'
             call('codesign', '--verify', '--deep', '--strict', '-R', requirement, str(destination))
             assert sentinel.read_bytes() == before
             assert hashlib.sha256(helper.read_bytes()).hexdigest() == helper_hash and helper.stat().st_ino == helper_inode
@@ -134,8 +144,8 @@ extendedKeyUsage=codeSigning
             cleanup('security', 'delete-keychain', str(keychain))
             if destination.exists():
                 shutil.rmtree(destination)
-            for backup in set(destination.parent.glob('.Kite-previous-*')) - original_backups:
-                shutil.rmtree(backup)
+            for artifact in install_artifacts(destination.parent) - original_artifacts:
+                shutil.rmtree(artifact)
             if support.exists():
                 shutil.rmtree(support)
 
