@@ -65,6 +65,8 @@ The Finder icon is the existing four-panel orange Kite mark in native Mac icon s
 
 ## Validation boundaries
 
+See the [macOS client developer guide](development/macos-client.md) for chat freezes and Local Network connection failures.
+
 Desktop UI validation defaults to Codex Computer Use (`cua_repl`). Select the installed app by its full path rather than bundle ID when generated build copies exist. Use Tactero only when the user explicitly requests it. Record actual host SSH, Chat, visible desktop frames and controlled input separately from isolated media-fixture results.
 
 The [real-host Computer Use run](product/2026-11-02/macos-client/computer-use-validation.md) verifies the installed app's SSH, new Codex conversation, reply, history reconnect and actual desktop picture. It records the built-in CUA coordinate-input limitation separately; physical keyboard/mouse acceptance is still outstanding.

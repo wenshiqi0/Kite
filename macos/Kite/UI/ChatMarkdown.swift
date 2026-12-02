@@ -5,10 +5,12 @@ struct ChatMarkdown: View, Equatable {
     let source: String
     var streaming = false
     var allowsAttachmentLinks = false
+    var expandedSpacing = false
 
     var body: some View {
         EquatableView(content: MarkdownDrawing(
-            source: source, streaming: streaming, allowsAttachmentLinks: allowsAttachmentLinks
+            source: source, streaming: streaming, allowsAttachmentLinks: allowsAttachmentLinks,
+            expandedSpacing: expandedSpacing
         ))
     }
 
@@ -16,38 +18,58 @@ struct ChatMarkdown: View, Equatable {
         let source: String
         let streaming: Bool
         let allowsAttachmentLinks: Bool
-        @State private var selection: MarkdownSelection?
+        let expandedSpacing: Bool
 
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.source == rhs.source && lhs.streaming == rhs.streaming
-                && lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks
+                && lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks && lhs.expandedSpacing == rhs.expandedSpacing
         }
 
         var body: some View {
             let document = ChatMarkdownDocument(source: source, streaming: streaming, allowsAttachmentLinks: allowsAttachmentLinks)
-            MarkdownBlocks(blocks: document.blocks)
-                .contextMenu {
-                    if !document.blocks.isEmpty {
-                        Button(tr("copy")) {
-                            let pasteboard = NSPasteboard.general
-                            pasteboard.clearContents()
-                            pasteboard.setString(document.selectionText, forType: .string)
-                        }
-                        Button(tr("chat_select_text") + "…") {
-                            selection = MarkdownSelection(text: document.selectionText)
-                        }
-                    }
+            VStack(alignment: .leading, spacing: expandedSpacing ? 21 : 9) {
+                ForEach(document.sections) { section in
+                    MarkdownBlocks(blocks: section.blocks, spacing: expandedSpacing ? 13 : 9)
                 }
-                .sheet(item: $selection) { selection in
-                    ChatTextSelectionSheet(text: selection.text)
-                }
+            }
+            .chatTextActions(enabled: !document.blocks.isEmpty) { document.selectionText }
         }
     }
 }
 
-private struct MarkdownSelection: Identifiable {
-    let id = UUID()
-    let text: String
+extension View {
+    func chatTextActions(enabled: Bool = true, text: @escaping () -> String) -> some View {
+        modifier(ChatTextActions(enabled: enabled, text: text))
+    }
+}
+
+private struct ChatTextActions: ViewModifier {
+    let enabled: Bool
+    let text: () -> String
+    @State private var selection: Selection?
+
+    private struct Selection: Identifiable {
+        let id = UUID()
+        let text: String
+    }
+
+    func body(content: Content) -> some View {
+        // SwiftUI's inline selection adds a native overlay that can invalidate transcript layout.
+        content.contextMenu {
+            if enabled {
+                Button(tr("copy")) {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    pasteboard.setString(text(), forType: .string)
+                }
+                Button(tr("chat_select_text") + "…") {
+                    selection = Selection(text: text())
+                }
+            }
+        }.sheet(item: $selection) { selection in
+            ChatTextSelectionSheet(text: selection.text)
+        }
+    }
 }
 
 struct ChatTextSelectionSheet: View {
@@ -121,7 +143,26 @@ struct ChatMarkdownDocument {
         }
     }
 
+    struct Section: Identifiable {
+        let id: Int
+        let blocks: ArraySlice<Block>
+    }
+
     let blocks: [Block]
+
+    var sections: [Section] {
+        guard let first = blocks.indices.first else { return [] }
+        var start = first
+        var sections: [Section] = []
+        for index in blocks.indices.dropFirst() {
+            if case .header = blocks[index].kind {
+                sections.append(Section(id: blocks[start].id, blocks: blocks[start..<index]))
+                start = index
+            }
+        }
+        sections.append(Section(id: blocks[start].id, blocks: blocks[start...]))
+        return sections
+    }
 
     var selectionText: String {
         blocks.map(\.selectionText).joined(separator: "\n\n")
@@ -261,10 +302,11 @@ private func isExternalChatLink(_ url: URL) -> Bool {
 }
 
 private struct MarkdownBlocks: View {
-    let blocks: [ChatMarkdownDocument.Block]
+    let blocks: ArraySlice<ChatMarkdownDocument.Block>
+    var spacing: CGFloat = 9
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: spacing) {
             ForEach(blocks) { block in MarkdownBlock(block: block) }
         }
     }
@@ -284,7 +326,7 @@ private struct MarkdownBlock: View {
         case .unorderedList:
             list(ordered: false)
         case .blockQuote:
-            MarkdownBlocks(blocks: block.children)
+            MarkdownBlocks(blocks: block.children[...])
                 .foregroundStyle(.secondary)
                 .padding(.leading, 11)
                 .overlay(alignment: .leading) {
@@ -314,7 +356,7 @@ private struct MarkdownBlock: View {
                             Text(ordered ? "\(ordinal)." : "•").foregroundStyle(.secondary)
                                 .fixedSize().accessibilityHidden(true)
                         }
-                        MarkdownBlocks(blocks: item.children)
+                        MarkdownBlocks(blocks: item.children[...])
                             .accessibilityElement(children: .contain)
                     }
                 }
@@ -362,6 +404,13 @@ private struct MarkdownText: View {
 private struct MarkdownTable: View {
     let columns: [PresentationIntent.TableColumn]
     let rows: [ChatMarkdownDocument.Block]
+    private let columnWidths: [CGFloat]
+
+    init(columns: [PresentationIntent.TableColumn], rows: [ChatMarkdownDocument.Block]) {
+        self.columns = columns
+        self.rows = rows
+        columnWidths = Self.measureColumnWidths(count: columns.count, rows: rows)
+    }
 
     var body: some View {
         ScrollView(.horizontal) {
@@ -378,7 +427,8 @@ private struct MarkdownTable: View {
                             MarkdownText(text: cells[index] ?? AttributedString(" "), alignment: alignment.text)
                                 .font(.callout.weight(header ? .semibold : .regular))
                                 .padding(.vertical, 5).padding(.horizontal, 7)
-                                .frame(minWidth: 72, idealWidth: 122, maxWidth: 210, alignment: alignment.frame)
+                                .frame(width: columnWidths[index], alignment: alignment.frame)
+                                .frame(maxHeight: .infinity, alignment: alignment.frame)
                                 .background {
                                     Rectangle().fill(Color(nsColor: .textBackgroundColor))
                                         .overlay { Rectangle().fill(Color.primary.opacity(header ? 0.11 : 0.04)) }
@@ -388,9 +438,43 @@ private struct MarkdownTable: View {
                     }
                 }
             }
+            // Let the grid fit its rows while each cell fills its row.
+            .fixedSize(horizontal: false, vertical: true)
             .padding(1)
             .background(Color.primary.opacity(0.15))
         }.clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private static func measureColumnWidths(count: Int, rows: [ChatMarkdownDocument.Block]) -> [CGFloat] {
+        let minimumWidth: CGFloat = 48
+        let maximumWidth: CGFloat = 340
+        let calloutSize = NSFont.systemFontSize - 1
+        let regular = NSFont.systemFont(ofSize: calloutSize)
+        let semibold = NSFont.systemFont(ofSize: calloutSize, weight: .semibold)
+        var widths = Array(repeating: minimumWidth, count: count)
+        for row in rows {
+            let font = row.kind == .tableHeaderRow ? semibold : regular
+            for cell in row.children {
+                guard case .tableCell(let index) = cell.kind, widths.indices.contains(index),
+                      widths[index] < maximumWidth else { continue }
+                let text = String(cell.text.characters.prefix(160)) as NSString
+                let width = ceil(text.size(withAttributes: [.font: font]).width) + 14
+                widths[index] = min(maximumWidth, max(width, widths[index]))
+            }
+        }
+
+        // Reserve one point per separator and two for the border. Let short columns use
+        // their measured width first, then share the remaining space among longer ones.
+        let separatorsAndBorder = CGFloat(count + 1)
+        var available = max(358 - separatorsAndBorder, 122 * CGFloat(count))
+        var remainingColumns = count
+        for width in widths.sorted() {
+            let share = available / CGFloat(remainingColumns)
+            if width > share { return widths.map { min($0, floor(share)) } }
+            available -= width
+            remainingColumns -= 1
+        }
+        return widths
     }
 
     private func alignment(for alignment: PresentationIntent.TableColumn.Alignment) -> (

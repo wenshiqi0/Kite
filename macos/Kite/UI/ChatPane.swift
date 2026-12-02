@@ -99,12 +99,14 @@ struct ApprovalCard: View {
                 Text(operationLabel(operation)).font(.callout.weight(.semibold))
             }
             if approval.command == nil && (approval.operation == nil || approval.details.isEmpty) && !approval.prompt.isEmpty {
-                Text(approval.prompt).font(.callout).textSelection(.enabled)
+                Text(approval.prompt).font(.callout)
+                    .chatTextActions { approval.prompt }
             } else if let explanation = approval.explanation, !explanation.isEmpty {
                 ChatMarkdown(source: explanation)
             }
             if let command = approval.command, !command.isEmpty {
-                Text(command).font(.callout.monospaced()).textSelection(.enabled)
+                Text(command).font(.callout.monospaced())
+                    .chatTextActions { command }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
             }
@@ -118,7 +120,8 @@ struct ApprovalCard: View {
     private func detail(_ title: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.callout.monospaced()).textSelection(.enabled)
+            Text(value).font(.callout.monospaced())
+                .chatTextActions { value }
         }
     }
 

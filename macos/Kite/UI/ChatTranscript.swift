@@ -36,30 +36,47 @@ struct MessageRow: View {
         } else if message.role == .error {
             ChatTurnFailure(details: message.chatText)
         } else if message.isChatSkillContextOnly || message.role == .tool {
-            content.frame(maxWidth: .infinity, alignment: .leading)
+            content(chatItemRuns(message.blocks)).frame(maxWidth: .infinity, alignment: .leading)
         } else {
             let user = message.role == .user
             let alignment: Alignment = user ? .trailing : .leading
-            content
+            let runs = chatItemRuns(message.blocks)
+            let longReply = message.role == .assistant && isLongReply(runs)
+            content(runs, expandedSpacing: longReply)
                 .padding(.horizontal, user ? 12 : 15).padding(.vertical, user ? 10 : 11)
                 .background(user ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.07),
                             in: RoundedRectangle(cornerRadius: 19))
-                .frame(maxWidth: 340, alignment: alignment)
+                .frame(maxWidth: longReply ? 640 : 340, alignment: alignment)
                 .frame(maxWidth: .infinity, alignment: alignment)
                 .accessibilityElement(children: .contain).accessibilityLabel(tr(user ? "you" : "agent"))
         }
     }
 
-    private var content: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            ForEach(chatItemRuns(message.blocks)) { run in
+    private func isLongReply(_ runs: [ChatItemRun]) -> Bool {
+        // Bound the work here and let ChatMarkdown parse the prose once for rendering.
+        var remainingCodeUnits = 320
+        var remainingLines = 6
+        for run in runs {
+            guard case .prose(let markdown, _) = run.content, !markdown.isEmpty else { continue }
+            remainingCodeUnits -= markdown.utf16.prefix(remainingCodeUnits).count
+            if remainingCodeUnits == 0 { return true }
+            remainingLines -= 1 + markdown.lazy.filter(\.isNewline).prefix(remainingLines).count
+            if remainingLines <= 0 { return true }
+        }
+        return false
+    }
+
+    private func content(_ runs: [ChatItemRun], expandedSpacing: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: expandedSpacing ? 13 : 9) {
+            ForEach(runs) { run in
                 switch run.content {
                 case .prose(let markdown, let files):
                     if !files.isEmpty {
                         ChatAttachmentContent(model: model, files: files, context: context,
-                                              inlineMarkdown: markdown, streaming: streaming)
+                                              inlineMarkdown: markdown, streaming: streaming,
+                                              expandedSpacing: expandedSpacing)
                     } else if !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        ChatMarkdown(source: markdown, streaming: streaming)
+                        ChatMarkdown(source: markdown, streaming: streaming, expandedSpacing: expandedSpacing)
                     }
                 case .media(let files):
                     ChatAttachmentContent(model: model, files: files, context: context)
@@ -104,7 +121,8 @@ struct ChatTurnFailure: View {
             if message.isEmpty {
                 Text(tr("response_failure_no_details")).foregroundStyle(.secondary)
             } else {
-                Text(message).foregroundStyle(.orange).textSelection(.enabled)
+                Text(message).foregroundStyle(.orange)
+                    .chatTextActions { message }
             }
             if capacity {
                 Text(tr("response_model_capacity_hint")).foregroundStyle(.secondary)
@@ -144,8 +162,9 @@ private struct SkillTranscriptCard: View {
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(String(format: tr("skill_context_source"), path))
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                let source = String(format: tr("skill_context_source"), path)
+                Text(source).font(.caption).foregroundStyle(.secondary)
+                    .chatTextActions { source }
                 if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     ChatMarkdown(source: content)
                 }
@@ -172,7 +191,8 @@ private struct AnsweredQuestionCard: View {
                 ChatMarkdown(source: reply.question)
             }
             section(tr("answered_reply"), background: Color.accentColor.opacity(0.15), tint: .accentColor) {
-                Text(reply.answer).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(reply.answer).fixedSize(horizontal: false, vertical: true)
+                    .chatTextActions { reply.answer }
             }
         }.clipShape(RoundedRectangle(cornerRadius: 10))
     }

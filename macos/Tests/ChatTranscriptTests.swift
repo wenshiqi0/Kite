@@ -155,6 +155,128 @@ final class ChatTranscriptTests: XCTestCase {
         }
     }
 
+    func testReplySectionsKeepLeadingBlocksAndTheirMarkdownDuringStreaming() throws {
+        let prefix = """
+        附件是 [现场记录](kite-attachment:0)。
+
+        ## 检查结果
+
+        - 已完成构建
+        - 已查看 [日志](https://example.com)
+
+        > ### 引用的小标题
+        > 这条说明仍在引用里。
+
+        ```sh
+        # Keep this code line with the rest of the fence.
+        echo ready
+        ```
+
+        | 场景 | 结果 |
+        | --- | --- |
+        | 界面 | 通过 |
+        """
+        let partial = ChatMarkdownDocument(source: prefix + "\n\n## 下一步\n\n**正在", streaming: true,
+                                           allowsAttachmentLinks: true)
+        let complete = ChatMarkdownDocument(source: prefix + "\n\n## 下一步\n\n**正在检查**首屏显示。\n\n### 复查",
+                                            allowsAttachmentLinks: true)
+
+        let completedSections = complete.sections
+        XCTAssertEqual(completedSections.count, 4)
+        XCTAssertEqual(partial.sections.map(\.id), Array(completedSections.prefix(3).map(\.id)))
+        XCTAssertEqual(completedSections.flatMap(\.blocks).map(\.id), complete.blocks.map(\.id))
+
+        let first = try XCTUnwrap(completedSections.first?.blocks.first)
+        XCTAssertEqual(first.text.runs.compactMap(\.link).first?.absoluteString, "kite-attachment:0")
+        let results = try XCTUnwrap(completedSections.dropFirst().first?.blocks)
+        XCTAssertEqual(results.map(\.kind), [
+            .header(level: 2), .unorderedList, .blockQuote, .codeBlock(languageHint: "sh"),
+            .table(columns: [.init(alignment: .left), .init(alignment: .left)])
+        ])
+        XCTAssertEqual(partial.sections.dropFirst().first?.blocks.map(\.id), results.map(\.id))
+        XCTAssertTrue(complete.selectionText.contains("# Keep this code line with the rest of the fence.\necho ready"))
+        XCTAssertTrue(complete.selectionText.contains("场景\t结果\n界面\t通过"))
+    }
+
+    @MainActor
+    func testLongHeadinglessReplyKeepsWholeParagraphsAndGainsReadingRoom() throws {
+        let paragraphs = (1...6).map { index in
+            "第\(index)段。" + String(repeating: "这是一段需要连续阅读的说明，应该在可用的宽度内换行。", count: 3)
+        }
+        let source = paragraphs.joined(separator: "\n\n")
+        let document = ChatMarkdownDocument(source: source)
+        XCTAssertEqual(document.sections.count, 1)
+        let blocks = try XCTUnwrap(document.sections.first?.blocks)
+        XCTAssertEqual(blocks.map { String($0.text.characters) }, paragraphs)
+        XCTAssertEqual(document.selectionText, source)
+
+        func proseHeight(expandedSpacing: Bool) -> CGFloat {
+            NSHostingView(rootView: ChatMarkdown(source: source, expandedSpacing: expandedSpacing)
+                .frame(width: 358)).fittingSize.height
+        }
+        XCTAssertGreaterThan(proseHeight(expandedSpacing: true), proseHeight(expandedSpacing: false))
+
+        let model = ClientModel()
+        let longParagraph = paragraphs.joined()
+        func rowHeight(role: ItemRole) -> CGFloat {
+            let reply = item("width-fixture", role, [.text(text: longParagraph)])
+            return NSHostingView(rootView: MessageRow(model: model, message: reply)
+                .frame(width: 388)).fittingSize.height
+        }
+        XCTAssertLessThan(rowHeight(role: .assistant), rowHeight(role: .user))
+    }
+
+    @MainActor
+    func testLongChineseReplyAtChatWindowWidth() async throws {
+        let reply = """
+        可以把长回复按内容组织。先把判断放在开头，读者再按标题找依据和后续动作。
+
+        ## 展示调整
+
+        长回复会使用侧栏里更多的可用宽度，正文在可用空间内自然换行。
+
+        - 标题前留出更清楚的间距，回看历史时容易找到对应的小节。
+        - 代码、表格和列表保持完整，正文可以一次复制。
+
+        ## 验收结果
+
+        | 场景 | 实际表现 |
+        | --- | --- |
+        | 长回复 | 标题和段落便于扫读 |
+        | 流式补全 | 已输出的小节可以继续阅读 |
+        | 查看附件 | 按对话中的顺序打开 |
+
+        ## 下一步
+
+        在窄窗口里再检查一遍链接和横向滚动的表格。
+        """
+        let fixture = MixedTranscriptFixture(entries: ChatTimeline.project([
+            item("ask", .user, [.text(text: "聊天窗口里的长回复可以分段吗？")]),
+            item("acknowledge", .assistant, [.text(text: "可以。我先看一下现在的布局。")]),
+            item("reply", .assistant, [.text(text: reply)])
+        ]))
+        let hosting = NSHostingView(rootView: MixedTranscriptFixtureView(fixture: fixture)
+            .background(Color(nsColor: .textBackgroundColor)).preferredColorScheme(.dark))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 700),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = hosting
+        defer { window.contentView = nil }
+
+        try await waitForLayout(hosting) { fixture.appeared.contains(.message("reply")) }
+        let scroll = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertEqual(hosting.bounds.width, 420, accuracy: 1)
+        XCTAssertLessThanOrEqual(document.bounds.height, scroll.contentView.bounds.height + 2)
+
+        let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+        attachment.name = "long-chinese-reply-420pt"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
     @MainActor
     func testMarkdownSelectTextUsesOnlyOneReadOnlyNativeEditor() async throws {
         let code = "  let first = \"👩🏻‍💻\"\n" + String(repeating: "x", count: 6_000) + "\n  // end"
@@ -330,6 +452,41 @@ final class ChatTranscriptTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         hosting.layoutSubtreeIfNeeded()
         XCTAssertEqual(scroll.documentVisibleRect.minY, readingOffset, accuracy: 2)
+    }
+
+    @MainActor
+    func testMixedTranscriptRendersAnsweredQuestionsWithoutNativeSelectionOverlays() async throws {
+        let firstAnswer = "Keep the 🧪 fixture open."
+        let secondAnswer = "Use the existing setting.\nVerify it after the update."
+        let failure = "The fixture could not complete the check."
+        let fixture = MixedTranscriptFixture(entries: ChatTimeline.project([
+            item("start", .user, [.text(text: "Check the current setup.")]),
+            call("inspect", output: "Inspection complete"),
+            item("first-answer", .user, [.questionReply(reply: QuestionReplyInfo(
+                id: "first", question: "Can the fixture stay open?", answer: firstAnswer
+            ))]),
+            call("check", output: "Check complete"),
+            item("second-answer", .user, [.questionReply(reply: QuestionReplyInfo(
+                id: "second", question: "Which setting should I use?", answer: secondAnswer
+            ))]),
+            item("failure", .error, [.text(text: failure)]),
+            item("latest", .assistant, [.text(text: "I can continue after the check.")])
+        ]))
+        let hosting = NSHostingView(rootView: MixedTranscriptFixtureView(fixture: fixture))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 650),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = hosting
+        defer { window.contentView = nil }
+
+        try await waitForLayout(hosting) {
+            fixture.appeared.isSuperset(of: [.message("first-answer"), .message("second-answer"),
+                                            .message("failure"), .message("latest")])
+        }
+        let selectableText = [firstAnswer, secondAnswer, failure].filter { text in
+            nativeView(NSTextField.self, in: hosting) { $0.isSelectable && $0.stringValue == text } != nil
+        }
+        XCTAssertEqual(selectableText, [])
+        XCTAssertNil(nativeView(NSTextView.self, in: hosting))
     }
 
     func testToolDetailsKeepExactUnicodeWhenChunked() {

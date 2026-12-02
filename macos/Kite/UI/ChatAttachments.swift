@@ -64,6 +64,7 @@ struct ChatAttachmentContent: View {
     let context: String?
     var inlineMarkdown: String? = nil
     var streaming = false
+    var expandedSpacing = false
     @Environment(\.openURL) private var openURL
     @State private var selected: ChatAttachmentSelection?
 
@@ -73,7 +74,8 @@ struct ChatAttachmentContent: View {
         Group {
             if let inlineMarkdown {
                 if let target {
-                    ChatMarkdown(source: inlineMarkdown, streaming: streaming, allowsAttachmentLinks: true)
+                    ChatMarkdown(source: inlineMarkdown, streaming: streaming,
+                                 allowsAttachmentLinks: true, expandedSpacing: expandedSpacing)
                         .environment(\.openURL, OpenURLAction { url in
                             guard url.scheme?.lowercased() == chatAttachmentLinkScheme else {
                                 openURL(url)
@@ -85,7 +87,7 @@ struct ChatAttachmentContent: View {
                             return .handled
                         })
                 } else {
-                    ChatMarkdown(source: inlineMarkdown, streaming: streaming)
+                    ChatMarkdown(source: inlineMarkdown, streaming: streaming, expandedSpacing: expandedSpacing)
                 }
             } else {
                 VStack(alignment: .leading, spacing: 6) {
