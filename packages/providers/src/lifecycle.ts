@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { killScope, type OwnerIdentity, reclaimCache, scopeName, stopOwner } from "@kite/platform";
 import {
   array,
+  type Catalog,
   check,
   isChatProvider,
   isManagedProvider,
@@ -29,7 +30,7 @@ import {
   startTicks,
   stopped,
 } from "@kite/runtime";
-import { ownerPresent } from "./acp-owner";
+import { inspectOwner, isActive, type OwnerStatus, ownerPresent } from "./acp-owner";
 import { delegatedInteraction } from "./acp-state";
 import {
   catalogRead,
@@ -40,6 +41,7 @@ import {
 } from "./catalog";
 import { api, backendRpc, ownerLock, readRegistry, registryPath, sameReference } from "./codex";
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
+import { type SessionTerminator, sessionTerminators } from "./deletion";
 import { harnessAgents, harnessDirectory, harnessInfo } from "./harness";
 import { historyFiles, questionRecords } from "./history";
 
@@ -466,6 +468,156 @@ export async function releaseRemoteSession(id: string, binary: string): Promise<
       );
       await archive(fresh);
     });
+  });
+}
+
+export interface ForceArchiveOptions {
+  lifecycle?: Partial<Record<Provider, HarnessLifecycle>>;
+  terminators?: Partial<Record<Provider, SessionTerminator>>;
+  interrupt?: (record: SessionRecord, turnId: string) => Promise<void>;
+  inspect?: (record: SessionRecord) => Promise<OwnerStatus>;
+  present?: (record: SessionRecord) => Promise<boolean>;
+  cancelTimeoutMs?: number;
+}
+
+/** Archive a session and immediately cancel/release its unshared owner while retaining history. */
+export async function sessionArchiveRelease(
+  id: string,
+  binary: string,
+  options: ForceArchiveOptions = {},
+): Promise<Catalog> {
+  return locked(sessionLock(id), async () => {
+    const initial = (await catalogRead()).sessions.find((row) => row.id === id);
+    if (!initial) return catalogRead();
+    await locked(join(catalogRoot(), "sessions.lock"), () => {
+      const catalog = catalogUnlocked();
+      const current = catalog.sessions.find((row) => row.id === id);
+      if (current && !current.archived) {
+        current.archived = true;
+        current.updated_ms = Date.now();
+        saveCatalogUnlocked(catalog);
+      }
+    });
+    const record = (await catalogRead()).sessions.find((row) => row.id === id);
+    if (!record) return catalogRead();
+
+    const present = options.present ?? ownerPresent;
+    const inspect = options.inspect ?? inspectOwner;
+    const interrupt =
+      options.interrupt ??
+      (async (row: SessionRecord, turnId: string) => {
+        if (!row.pane_id || !row.reference) return;
+        await backendRpc(
+          row.pane_id,
+          "turn/interrupt",
+          { threadId: row.reference.value, turnId },
+          4000,
+        );
+      });
+    const cancelTimeoutMs = options.cancelTimeoutMs ?? 5000;
+
+    if (record.provider !== "claude" && (await present(record))) {
+      try {
+        let status = await inspect(record);
+        if (isActive(status.state) && status.activeTurnId) {
+          await interrupt(record, status.activeTurnId);
+          const deadline = Date.now() + cancelTimeoutMs;
+          while (Date.now() < deadline && (await present(record))) {
+            await sleep(100);
+            try {
+              status = await inspect(record);
+              if (!isActive(status.state)) break;
+            } catch {
+              break;
+            }
+          }
+        }
+      } catch {
+        // Unhealthy or unresponsive owners fall through to verified termination below.
+      }
+
+      const adapter = (options.lifecycle ?? lifecycleAdapters(binary))[record.provider];
+      if (adapter && (await present(record))) {
+        let shared = false;
+        let reclaimed = false;
+        try {
+          await locked(adapter.ownerLock(record), async () => {
+            if (!(await present(record))) {
+              reclaimed = true;
+              return;
+            }
+            const fresh = await adapter.snapshot(record);
+            if (!fresh.idle || !fresh.persisted) return;
+            await locked(join(catalogRoot(), "sessions.lock"), async () => {
+              const catalog = catalogUnlocked();
+              const current = catalog.sessions.find((row) => row.id === id);
+              if (
+                !current ||
+                !current.archived ||
+                ["reference", "provider", "pane_id", "cwd"].some(
+                  (key) => !same(current[key], record[key]),
+                )
+              )
+                return;
+              if (
+                catalog.sessions.some(
+                  (row) =>
+                    row.id !== id &&
+                    !row.archived &&
+                    adapter.sharesOwner(current, fresh.owner, row),
+                )
+              ) {
+                shared = true;
+                return;
+              }
+              const released = object(await adapter.release(current, fresh));
+              reclaimed = released.reclaimed === true;
+            });
+          });
+        } catch {
+          // Fall through to verified non-shared termination if graceful release cannot complete.
+        }
+        if (shared || reclaimed) return catalogRead();
+      }
+    }
+
+    const terminator = (options.terminators ?? sessionTerminators(binary))[record.provider];
+    const shouldTerminate =
+      Boolean(terminator && record.pane_id) &&
+      (record.provider === "claude" || (await present(record)));
+    if (terminator && record.pane_id && shouldTerminate) {
+      await locked(terminator.ownerLock(record), () =>
+        locked(join(catalogRoot(), "sessions.lock"), async () => {
+          const catalog = catalogUnlocked();
+          const current = catalog.sessions.find((row) => row.id === id);
+          if (
+            !current ||
+            !current.archived ||
+            !current.pane_id ||
+            ["reference", "provider", "pane_id", "cwd"].some(
+              (key) => !same(current[key], record[key]),
+            )
+          )
+            return;
+          const peers = catalog.sessions.filter((row) => row.id !== id);
+          const activePeers = peers.filter((row) => !row.archived);
+          if (
+            activePeers.some((row) => current.reference && same(current.reference, row.reference))
+          )
+            return;
+          const shared = activePeers.filter(
+            (row) =>
+              (current.pane_id && row.pane_id === current.pane_id) ||
+              terminator.sharesOwner(current, row),
+          );
+          const detached = shared.length > 0 && (await terminator.isDetached?.(current, shared));
+          if (shared.length > 0 && !detached) return;
+          if (!detached) await terminator.terminate(current, peers);
+        }),
+      );
+    }
+
+    return catalogRead();
   });
 }
 export async function notificationFacts(binary: string, includeArchived = false): Promise<Json> {

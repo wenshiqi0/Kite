@@ -86,7 +86,7 @@ pub(super) fn views(
                 subagents_error: live.is_some_and(|a| a.subagents_error),
                 associated_tasks: Vec::new(),
                 delegation: r.delegation.clone(),
-                delegated_child: false,
+                delegated_child: r.is_delegated_child(),
             }
         })
         .collect();
@@ -144,7 +144,7 @@ fn next_session(
     let available = |id: &str| {
         records
             .iter()
-            .any(|r| r.id == id && !r.archived && r.id != removed)
+            .any(|r| r.id == id && !r.archived && !r.is_delegated_child() && r.id != removed)
     };
     if let Some(at) = previous.iter().position(|s| s.id == removed)
         && let Some(next) = previous[at + 1..]
@@ -567,9 +567,11 @@ impl AppCore {
         if let Some(record) = selected.and_then(|id| records.iter().find(|r| &r.id == id)) {
             return Some(ConversationKey::new(host, &record.id));
         }
-        let agent = agents
-            .iter()
-            .find(|a| !records.iter().any(|r| r.archived && r.matches(a)))?;
+        let agent = agents.iter().find(|a| {
+            !records
+                .iter()
+                .any(|r| (r.archived || r.is_delegated_child()) && r.matches(a))
+        })?;
         let id = records
             .iter()
             .find(|r| r.matches(agent))
@@ -667,7 +669,7 @@ impl AppCore {
         if selected.is_none() && current.selected_agent.is_none() {
             selected = views(&catalog.sessions, agents, current.session_sort)
                 .into_iter()
-                .find(|r| !r.archived)
+                .find(|r| !r.archived && !r.delegated_child)
                 .map(|r| r.id);
         }
         let next = selected
@@ -712,7 +714,7 @@ impl AppCore {
                 .or_else(|| {
                     ordered
                         .iter()
-                        .find(|r| !r.archived)
+                        .find(|r| !r.archived && !r.delegated_child)
                         .and_then(|view| catalog.sessions.iter().find(|r| r.id == view.id))
                 });
             if let Some(record) = record.filter(|r| {
@@ -972,6 +974,66 @@ impl AppCore {
         .await
     }
 
+    pub async fn archive_and_release_session(self: &Arc<Self>, id: String) -> Result<(), AppError> {
+        let core = self.clone();
+        dispatch(async move {
+            let _guard = core.operations.lock().await;
+            let c = core.connection()?;
+            let before = core.snapshot();
+            let record = core.session_record(&c.host.id, &id);
+            let catalog = Repository::new(&c.ssh)
+                .archive_and_release(&id, &c.path)
+                .await?;
+            let shared_active = |record: &Record| {
+                catalog.sessions.iter().any(|other| {
+                    other.id != record.id
+                        && !other.archived
+                        && ((record.reference.is_some() && record.reference == other.reference)
+                            || (!record.pane_id.is_empty() && record.pane_id == other.pane_id))
+                })
+            };
+            let released = record.as_ref().filter(|record| !shared_active(record));
+            let agents: Vec<_> = before
+                .agents
+                .iter()
+                .filter(|a| {
+                    !released.is_some_and(|r| {
+                        r.matches(a) || (!r.pane_id.is_empty() && r.pane_id == a.pane_id)
+                    })
+                })
+                .cloned()
+                .collect();
+            if let Some(record) = released {
+                let key = AgentKey::for_source(
+                    &c.host.id,
+                    &record
+                        .reference
+                        .as_ref()
+                        .map(ConversationKey::history_key)
+                        .unwrap_or_else(|| fingerprint(&record.terminal_id)),
+                );
+                core.chat_clients.lock().await.remove(&key);
+                lock(&core.chat_failures).remove(&key);
+                lock(&core.paused_processes).remove(&pane_key(&c.host.id, &record.terminal_id));
+                core.persist_pauses()?;
+            }
+            core.apply_session_archive_with_agents(
+                &c.host.id,
+                &id,
+                true,
+                &catalog,
+                &before,
+                Some(agents.clone()),
+            )?;
+            let generation = core.generation.load(Ordering::SeqCst);
+            drop(_guard);
+            core.sync_sessions(&c, &agents, generation).await?;
+            core.refresh_resources(&c, generation).await;
+            Ok(())
+        })
+        .await
+    }
+
     fn apply_session_archive(
         &self,
         host: &str,
@@ -980,6 +1042,18 @@ impl AppCore {
         catalog: &Catalog,
         before: &Snapshot,
     ) -> Result<(), AppError> {
+        self.apply_session_archive_with_agents(host, id, archived, catalog, before, None)
+    }
+
+    fn apply_session_archive_with_agents(
+        &self,
+        host: &str,
+        id: &str,
+        archived: bool,
+        catalog: &Catalog,
+        before: &Snapshot,
+        agents: Option<Vec<Agent>>,
+    ) -> Result<(), AppError> {
         let catalog = self.install_catalog(host, catalog)?;
         let selected = archived && before.selected_session.as_deref() == Some(id);
         let next = if selected {
@@ -987,16 +1061,20 @@ impl AppCore {
         } else {
             before.selected_session.clone()
         };
+        let update = |s: &mut Snapshot| {
+            if let Some(agents) = &agents {
+                s.agents.clone_from(agents);
+            }
+            s.sessions = views(&catalog.sessions, &s.agents, s.session_sort);
+        };
         if selected {
             lock(&self.session_book)
                 .selected
                 .insert(host.to_owned(), next.clone());
             self.persist_session_book()?;
-            self.select(next.map(|id| ConversationKey::new(host, id)), |s| {
-                s.sessions = views(&catalog.sessions, &s.agents, s.session_sort);
-            });
+            self.select(next.map(|id| ConversationKey::new(host, id)), update);
         } else {
-            self.update(|s| s.sessions = views(&catalog.sessions, &s.agents, s.session_sort));
+            self.update(update);
         }
         Ok(())
     }
@@ -1325,6 +1403,38 @@ mod tests {
         );
         records[0].archived = true;
         assert!(next_session(&before, "b", &records, SessionSort::Newest).is_none());
+    }
+    #[test]
+    fn next_session_never_selects_delegated_children() {
+        use kite_agent::sessions::{DelegationPolicy, SessionDelegation, SessionParent};
+
+        let mut parent = Record::draft("parent".into(), "codex".into(), "Parent".into(), None, 30);
+        let mut child = Record::draft("child".into(), "ply".into(), "Child".into(), None, 20);
+        child.delegation = Some(SessionDelegation {
+            parent: Some(SessionParent {
+                machine: "host".into(),
+                session_id: "parent".into(),
+                provider: Some("codex".into()),
+            }),
+            label: Some("Worker".into()),
+            role: None,
+            policy: DelegationPolicy::HumanInTheLoop,
+            worktree_isolated: None,
+            write_lock: None,
+        });
+        let peer = Record::draft("peer".into(), "codex".into(), "Peer".into(), None, 10);
+        let mut records = vec![parent.clone(), child.clone(), peer];
+        let before = views(&records, &[], SessionSort::Newest);
+        assert!(before[1].delegated_child);
+        records[0].archived = true;
+        assert_eq!(
+            next_session(&before, "parent", &records, SessionSort::Newest).as_deref(),
+            Some("peer")
+        );
+        records.retain(|r| r.id != "peer");
+        parent.archived = true;
+        records[0] = parent;
+        assert!(next_session(&before, "parent", &records, SessionSort::Newest).is_none());
     }
     struct Secrets;
     impl SecretStorage for Secrets {

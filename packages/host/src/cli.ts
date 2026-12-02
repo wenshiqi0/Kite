@@ -45,6 +45,7 @@ import {
   lifecycleFacts,
   lifecycleReap,
   notificationFacts,
+  sessionArchiveRelease,
 } from "@kite/providers/lifecycle";
 import { nativeHistoryFile } from "@kite/providers/native-history";
 import { serveOwner } from "@kite/providers/owner";
@@ -283,6 +284,9 @@ export async function main(argv: string[]): Promise<void> {
       break;
     case "session-delete":
       output(json(await sessionDelete(arg("id"), arg("herdr"))));
+      break;
+    case "session-archive-release":
+      output(json(await sessionArchiveRelease(arg("id"), arg("herdr"))));
       break;
     case "lifecycle-facts":
       output(await lifecycleFacts(arg("herdr")));
