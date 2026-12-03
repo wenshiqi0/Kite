@@ -101,7 +101,7 @@ final class ChatTranscriptViewportTests: XCTestCase {
 @MainActor
 private struct TranscriptScrollFixture {
     let model: TranscriptScrollModel
-    let hosting: NSHostingView<UnevenTranscript>
+    let hosting: NSView
     let window: NSWindow
     let scrollView: NSScrollView
     let document: NSView
@@ -119,16 +119,15 @@ private struct TranscriptScrollFixture {
 
     private var geometry: String {
         let replyHeight = replyView?.bounds.height
-        let footer = transcriptFooterBottom(in: scrollView)
-        return "Document \(document.bounds), visible rect \(scrollView.documentVisibleRect), footer bottom \(String(describing: footer)), reply height \(String(describing: replyHeight))"
+        return "\(transcriptGeometry(in: scrollView)), reply height \(String(describing: replyHeight))"
     }
 
     static func open() async throws -> Self {
         let model = TranscriptScrollModel()
-        let hosting = NSHostingView(rootView: UnevenTranscript(model: model))
-        let window = presentTranscriptFixture(hosting)
+        let (hosting, window) = presentTranscriptFixture(UnevenTranscript(model: model))
         do {
-            try await waitForLayout(hosting, describing: "Expected the native transcript clip and document", every: .milliseconds(10)) {
+            let clipLayout = "Expected the native transcript clip and document"
+            try await waitForLayout(hosting, describing: "\(clipLayout). Hosted bounds \(hosting.bounds)", every: .milliseconds(10)) {
                 guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
                 return scroll.documentView != nil && scroll.contentView.bounds.height > 0
             }
@@ -151,10 +150,7 @@ private struct TranscriptScrollFixture {
     }
 
     func scroll(_ phase: CGScrollPhase, vertical: Int32 = 0, horizontal: Int32 = 0, in target: NSScrollView? = nil) throws {
-        let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
-                                          wheel1: vertical, wheel2: horizontal, wheel3: 0))
-        wheel.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
-        (target ?? scrollView).scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
+        try scrollTranscript(target ?? scrollView, phase, vertical: vertical, horizontal: horizontal)
     }
 
     func scrollToLatest() async throws {

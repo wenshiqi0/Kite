@@ -370,11 +370,13 @@ final class ChatTranscriptTests: XCTestCase {
     @MainActor
     func testViewportTracksTheNativeClipViewDuringRevisions() async throws {
         let fixture = TranscriptRowsFixture()
-        let hosting = NSHostingView(rootView: TranscriptFixtureView(fixture: fixture))
-        let window = presentTranscriptFixture(hosting)
+        let (hosting, window) = presentTranscriptFixture(TranscriptFixtureView(fixture: fixture))
         defer { window.close() }
 
-        try await waitForLayout(hosting, describing: "Expected the initial transcript to show the latest rows") {
+        func initialGeometry() -> String {
+            nativeView(NSScrollView.self, in: hosting).map { transcriptGeometry(in: $0) } ?? "No scroll view in \(hosting.bounds)"
+        }
+        try await waitForLayout(hosting, describing: "Expected the initial transcript to show the latest rows. \(initialGeometry())") {
             guard let scroll = nativeView(NSScrollView.self, in: hosting), let document = scroll.documentView else { return false }
             return document.bounds.height >= 4_000 && transcriptAtLatest(scroll)
         }
@@ -449,12 +451,15 @@ final class ChatTranscriptTests: XCTestCase {
         let fixture = MixedTranscriptFixture(entries: ChatTimeline.project(items + [
             item("latest", .assistant, [.text(text: "Latest response")])
         ]))
-        let hosting = NSHostingView(rootView: MixedTranscriptFixtureView(fixture: fixture))
-        let window = presentTranscriptFixture(hosting)
+        let (hosting, window) = presentTranscriptFixture(MixedTranscriptFixtureView(fixture: fixture))
         defer { window.close() }
 
+        func initialGeometry() -> String {
+            let geometry = nativeView(NSScrollView.self, in: hosting).map { transcriptGeometry(in: $0) } ?? "No scroll view in \(hosting.bounds)"
+            return "\(geometry), latest appeared \(fixture.appeared.contains(.message("latest"))), rows appeared \(fixture.appeared.count)"
+        }
         let latestLayout = "Expected the latest mixed transcript row to be visible at the bottom"
-        try await waitForLayout(hosting, describing: latestLayout) {
+        try await waitForLayout(hosting, describing: "\(latestLayout). \(initialGeometry())") {
             guard let scroll = nativeView(NSScrollView.self, in: hosting), let document = scroll.documentView else { return false }
             let latest = nativeView(NSView.self, in: document) { $0.identifier == MixedTranscriptFixture.latestProbe }
             guard let latest else { return false }
@@ -468,17 +473,30 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertFalse(fixture.appeared.contains(.message("reply-90")))
 
         let scroll = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
-        for _ in 0..<2 {
-            let offset = scroll.documentVisibleRect.minY
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: offset - 320))
-            scroll.reflectScrolledClipView(scroll.contentView)
-            try await waitForLayout(hosting) { scroll.documentVisibleRect.minY <= offset - 100 }
+        let document = try XCTUnwrap(scroll.documentView)
+        func latestRowInViewport() -> CGRect? {
+            let probe = nativeView(NSView.self, in: document) { $0.identifier == MixedTranscriptFixture.latestProbe }
+            let visible = scroll.documentVisibleRect
+            return probe.map { $0.convert($0.bounds, to: document).offsetBy(dx: -visible.minX, dy: -visible.minY) }
         }
-        let readingOffset = scroll.documentVisibleRect.minY
+        let originalRow = try XCTUnwrap(latestRowInViewport())
+        try scrollTranscript(scroll, .began)
+        try scrollTranscript(scroll, .changed, vertical: 44)
+        let readingLayout = "Expected the wheel to move the visible row down in the viewport"
+        try await waitForLayout(hosting, describing: "\(readingLayout). Row \(String(describing: latestRowInViewport())). \(transcriptGeometry(in: scroll))") {
+            guard let row = latestRowInViewport() else { return false }
+            return row.minY > originalRow.minY + 2 && row.minY < scroll.documentVisibleRect.height && !transcriptAtLatest(scroll)
+        }
+        try scrollTranscript(scroll, .ended)
+        let readingY = try XCTUnwrap(latestRowInViewport()).minY
         fixture.entries.append(.message(item("new", .assistant, [.text(text: "New response")])))
+        try await waitForLayout(hosting, describing: "Expected the mixed transcript to receive the appended reply") {
+            fixture.displayedRevision == fixture.revision
+        }
         try await Task.sleep(for: .milliseconds(100))
         hosting.layoutSubtreeIfNeeded()
-        XCTAssertEqual(scroll.documentVisibleRect.minY, readingOffset, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(latestRowInViewport()).minY, readingY, accuracy: 2)
+        XCTAssertFalse(transcriptAtLatest(scroll))
     }
 
     @MainActor
@@ -619,6 +637,27 @@ func transcriptAtLatest(_ scroll: NSScrollView) -> Bool {
 }
 
 @MainActor
+func transcriptGeometry(in scroll: NSScrollView) -> String {
+    let document = scroll.documentView?.bounds
+    let footer = transcriptFooterBottom(in: scroll)
+    let window = scroll.window
+    return "Document \(String(describing: document)), visible rect \(scroll.documentVisibleRect), footer \(String(describing: footer)), window visible \(window?.isVisible == true), key \(window?.isKeyWindow == true), app active \(NSApp.isActive)"
+}
+
+@MainActor
+func scrollTranscript(_ scroll: NSScrollView, _ phase: CGScrollPhase, vertical: Int32 = 0, horizontal: Int32 = 0) throws {
+    let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                      wheel1: vertical, wheel2: horizontal, wheel3: 0))
+    if let window = scroll.window, let primaryScreen = NSScreen.screens.first {
+        let center = NSPoint(x: scroll.bounds.midX, y: scroll.bounds.midY)
+        let location = window.convertPoint(toScreen: scroll.convert(center, to: nil))
+        wheel.location = CGPoint(x: location.x, y: primaryScreen.frame.maxY - location.y)
+    }
+    wheel.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+    scroll.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
+}
+
+@MainActor
 func waitForLayout(
     _ view: NSView, describing failure: @autoclosure () -> String = "The hosted view did not reach the expected layout",
     every interval: Duration = .milliseconds(20), file: StaticString = #filePath, line: UInt = #line,
@@ -630,21 +669,28 @@ func waitForLayout(
         try await Task.sleep(for: interval)
     }
     view.layoutSubtreeIfNeeded()
+    if !condition() { NSLog("TRANSCRIPT FIXTURE TIMEOUT %@", failure()) }
     _ = try XCTUnwrap(condition() ? () : nil, failure(), file: file, line: line)
 }
 
 @MainActor
-func presentTranscriptFixture<Content: View>(_ hosting: NSHostingView<Content>) -> NSWindow {
-    _ = NSApplication.shared
+func presentTranscriptFixture<Content: View>(_ content: Content) -> (NSView, NSWindow) {
+    let app = NSApplication.shared
+    let hosting = NSHostingController(rootView: content.preferredColorScheme(.dark))
     hosting.sizingOptions = []
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 340),
-                          styleMask: [.borderless], backing: .buffered, defer: false)
+    let size = NSSize(width: 420, height: 340)
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
-    window.ignoresMouseEvents = true
-    window.contentView = hosting
-    // Run the lazy stack in an ordered window, as in the client.
-    window.orderBack(nil)
-    return window
+    window.isRestorable = false
+    window.tabbingMode = .disallowed
+    window.collectionBehavior.insert(.moveToActiveSpace)
+    window.contentViewController = hosting
+    window.setContentSize(size)
+    window.center()
+    window.makeKeyAndOrderFront(nil)
+    if !app.isActive { app.activate(ignoringOtherApps: true) }
+    return (hosting.view, window)
 }
 
 struct TranscriptLayoutProbe: NSViewRepresentable {
@@ -692,6 +738,7 @@ private final class MixedTranscriptFixture: ObservableObject {
     static let latestProbe = NSUserInterfaceItemIdentifier("mixed-transcript-latest-fixture")
     @Published var entries: [ChatEntry] { didSet { revision &+= 1 } }
     private(set) var revision: UInt64 = 0
+    var displayedRevision: UInt64 = 0
     var appeared: Set<ChatEntry.ID> = []
 
     init(entries: [ChatEntry]) { self.entries = entries }
@@ -712,5 +759,6 @@ private struct MixedTranscriptFixtureView: View {
                     .onAppear { fixture.appeared.insert(entry.id) }
             }
         }
+        .onChange(of: fixture.revision) { _, revision in fixture.displayedRevision = revision }
     }
 }
