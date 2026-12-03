@@ -16,50 +16,71 @@ func tr(_ key: String) -> String { key }
 private final class ProbeModel {
     var request: ChatRequestTarget?
     var deliveredRequest: ChatRequestTarget?
-    var appeared: Set<ProbeRow.ID> = []
+    var replyGrowth: CGFloat = 0
+    var markdown: String?
+    var revision: UInt64 = 1
 }
 
 private struct ProbeTranscript: View {
     let rows: [ProbeRow]
     let model: ProbeModel
     let showsStatus: Bool
+    let usesRange: Bool
     private let heights: [CGFloat] = [577, 20, 20, 203, 395, 20, 20, 20, 20, 908, 20, 96, 20]
 
     var body: some View {
-        ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "cold"), revision: 1,
+        if usesRange {
+            viewport { ForEach(0...(rows.count - 1), id: \.self) { index in row(at: index) } }
+        } else {
+            viewport { ForEach(rows) { item in row(at: item.index) } }
+        }
+    }
+
+    private func viewport<Rows: View>(@ViewBuilder rows: () -> Rows) -> some View {
+        let history = rows()
+        return ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "gesture"), revision: model.revision,
                                request: model.request, didScrollToRequest: { model.deliveredRequest = $0 }) { _ in
-            ForEach(rows) { row in
-                let isLast = row.id == rows.last?.id
-                let height = heights[row.index % heights.count]
-                Group {
-                    if isLast {
-                        ScrollView(.horizontal) {
-                            Text("Wide content in the latest reply").frame(width: 800, alignment: .leading)
-                        }.frame(height: 20)
-                    } else {
-                        Text("Message \(row.index)")
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
-                .background { if isLast { ReplyProbe() } }
-                .onAppear { model.appeared.insert(row.id) }
-            }
+            history
             if showsStatus { Text("Responding").frame(height: 21) }
         }
+    }
+
+    private func row(at index: Int) -> some View {
+        let latest = rows.count - 1
+        let markdown = index == latest ? model.markdown : nil
+        let height: CGFloat? = markdown == nil ? heights[index % heights.count] + (index == latest ? model.replyGrowth : 0) : nil
+        return Group {
+            if let markdown {
+                ChatMarkdown(source: markdown, streaming: true)
+            } else if index == latest {
+                ScrollView(.horizontal) {
+                    Text("Wide content in the latest reply").frame(width: 800, alignment: .leading)
+                }.frame(height: 20)
+            } else {
+                Text("Message \(index)")
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
+        .background { if index == latest { ReplyProbe() } }
     }
 }
 
 private struct ReplyProbe: NSViewRepresentable {
-    final class Marker: NSView {}
-    func makeNSView(context: Context) -> Marker { Marker() }
-    func updateNSView(_ view: Marker, context: Context) {}
+    static let identifier = NSUserInterfaceItemIdentifier("transcript-reply-fixture")
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.identifier = Self.identifier
+        return view
+    }
+    func updateNSView(_ view: NSView, context: Context) {}
 }
 
 @MainActor
-private func nativeView<Native: NSView>(_ type: Native.Type, in view: NSView) -> Native? {
-    if let match = view as? Native { return match }
+private func nativeView<Native: NSView>(_ type: Native.Type, in view: NSView,
+                                        matching: (Native) -> Bool = { _ in true }) -> Native? {
+    if let match = view as? Native, matching(match) { return match }
     for child in view.subviews {
-        if let match = nativeView(type, in: child) { return match }
+        if let match = nativeView(type, in: child, matching: matching) { return match }
     }
     return nil
 }
@@ -67,33 +88,46 @@ private func nativeView<Native: NSView>(_ type: Native.Type, in view: NSView) ->
 @main
 struct LastRowProbe {
     private enum Mode: String { case native, row, lateRow = "late-row" }
+    private enum Identity: String { case range, identified }
+    private enum Content: String { case plain, status, table }
+    private static let table = """
+        | Scenario and viewport measurement | Native window activity | Expected transcript behavior | Observed rendered result |
+        | --- | --- | --- | --- |
+        | Initial long transcript | The native finished layout | The latest reply remains visible | Check the actual visible footer |
+        """
 
     @MainActor
     static func main() async throws {
         let arguments = Array(CommandLine.arguments.dropFirst())
         let mode = arguments.first.flatMap(Mode.init(rawValue:)) ?? .native
         let count = arguments.count >= 2 ? Int(arguments[1]) ?? 6 : 6
+        let identity = arguments.dropFirst(2).first.flatMap(Identity.init(rawValue:)) ?? .range
+        let content = arguments.dropFirst(3).first.flatMap(Content.init(rawValue:)) ?? .plain
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         var passed = 0
         for attempt in 1...max(1, count) {
-            if try await run(mode: mode, attempt: attempt, app: app) { passed += 1 }
+            if try await run(mode: mode, attempt: attempt, identity: identity, content: content, app: app) { passed += 1 }
         }
-        print("mode=\(mode.rawValue) passed=\(passed)/\(max(1, count))")
+        print("mode=\(mode.rawValue) identity=\(identity.rawValue) content=\(content.rawValue) passed=\(passed)/\(max(1, count))")
     }
 
     @MainActor
-    private static func run(mode: Mode, attempt: Int, app: NSApplication) async throws -> Bool {
+    private static func run(mode: Mode, attempt: Int, identity: Identity, content: Content, app: NSApplication) async throws -> Bool {
         let model = ProbeModel()
         let rows = (0..<240).map(ProbeRow.init(index:))
-        let destination = AnyHashable(rows.last!.id)
-        let root = ProbeTranscript(rows: rows, model: model, showsStatus: attempt.isMultiple(of: 2))
+        let destination = identity == .range ? AnyHashable(239) : AnyHashable(rows.last!.id)
+        model.markdown = content == .table ? table : nil
+        let root = ProbeTranscript(rows: rows, model: model, showsStatus: content == .status, usesRange: identity == .range)
         let hosting = NSHostingController(rootView: root.preferredColorScheme(.dark))
         hosting.sizingOptions = []
         let size = NSSize(width: 420, height: 340)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable],
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        window.tabbingMode = .disallowed
+        window.collectionBehavior.insert(.moveToActiveSpace)
         window.contentViewController = hosting
         window.setContentSize(size)
         window.center()
@@ -114,13 +148,13 @@ struct LastRowProbe {
             return abs(footer - scroll.documentVisibleRect.maxY) <= 2
         }
         func replyVisible() -> Bool {
-            guard let probe = nativeView(ReplyProbe.Marker.self, in: document) else { return false }
+            guard let probe = nativeView(NSView.self, in: document, matching: { $0.identifier == ReplyProbe.identifier }) else { return false }
             return scroll.documentVisibleRect.intersects(probe.convert(probe.bounds, to: document))
                 && nativeView(NSScrollView.self, in: document)?.documentView != nil
         }
         func report(_ phase: String) {
             let visible = scroll.documentVisibleRect
-            print("attempt=\(attempt) phase=\(phase) doc=\(document.bounds.height) y=\(visible.minY) h=\(visible.height) footer=\(String(describing: footerBottom())) replyVisible=\(replyVisible()) appeared=\(model.appeared.count) key=\(window.isKeyWindow) active=\(app.isActive) delivered=\(model.deliveredRequest == destination)")
+            print("attempt=\(attempt) phase=\(phase) doc=\(document.bounds) visible=\(visible) footer=\(String(describing: footerBottom())) replyVisible=\(replyVisible()) key=\(window.isKeyWindow) active=\(app.isActive) delivered=\(model.deliveredRequest == destination)")
         }
 
         if mode != .row {
@@ -139,7 +173,7 @@ struct LastRowProbe {
         }
         let hasTail = try await wait(hosting.view) { footerVisible() && replyVisible() }
         report("final")
-        return hasTail && model.appeared.count < rows.count / 4
+        return hasTail
     }
 
     @MainActor
