@@ -12,12 +12,18 @@ struct LocalHostView: View {
                         Text(tr("host_introduction")).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button { Task { await host.refresh() } } label: { Image(systemName: "arrow.clockwise") }.help(tr("refresh"))
+                    Button { Task { await host.refresh() } } label: { Image(systemName: "arrow.clockwise").iconHitArea() }
+                        .help(tr("refresh")).accessibilityLabel(tr("refresh"))
                         .disabled(host.busy || host.refreshing)
                 }
                 if let error = host.error {
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack { Text(tr("action_failed")).fontWeight(.semibold); Spacer(); Button { host.clearError() } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }
+                        HStack {
+                            Text(tr("action_failed")).fontWeight(.semibold)
+                            Spacer()
+                            Button { host.clearError() } label: { Image(systemName: "xmark").iconHitArea() }
+                                .buttonStyle(.plain).help(tr("dismiss_error")).accessibilityLabel(tr("dismiss_error"))
+                        }
                         Text(error).font(.caption.monospaced()).textSelection(.enabled)
                     }.padding(12).background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                 }
@@ -79,7 +85,7 @@ struct LocalHostView: View {
                             if report.dependencies.herdr == nil { Link(tr("host_install_herdr"), destination: URL(string: "https://herdr.dev/tui/docs/install/")!) }
                             Text(tr("host_platform_limits")).font(.caption).foregroundStyle(.secondary)
                         }.padding(.top, 10)
-                    }
+                    }.disclosureGroupStyle(FullWidthDisclosureStyle())
                 } else if host.refreshing { ProgressView(tr("loading")) }
                 if let date = host.updatedAt { Text("\(tr("host_updated")) \(date.formatted(date: .omitted, time: .standard))").font(.caption2).foregroundStyle(.tertiary) }
             }.padding(24)

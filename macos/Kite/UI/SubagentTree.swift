@@ -71,7 +71,9 @@ struct SubagentTree: View {
                 AssociatedTaskRows(model: model, tasks: agents, failed: failed, connected: connected, inspect: inspect)
             } label: {
                 Text(String(format: tr("subagents_count"), agents.count)).font(.caption).foregroundStyle(.secondary)
-            }.onChange(of: searching, initial: true) { _, value in expanded = value }
+            }
+            .disclosureGroupStyle(FullWidthDisclosureStyle())
+            .onChange(of: searching, initial: true) { _, value in expanded = value }
         }
     }
 }
@@ -105,7 +107,10 @@ private struct AssociatedTaskRows: View {
             Spacer(minLength: 4)
             AssociatedTaskStatus(status: task.status, available: task.isAvailable(parentConnected: connected),
                                  unreliable: failed && task.sessionId == nil)
-        }.padding(.vertical, 3).contentShape(Rectangle())
+        }
+        .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 
@@ -166,7 +171,7 @@ struct AssociatedTaskSheet: View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 if childID != nil, selection.childID == nil {
-                    Button { childID = nil } label: { Image(systemName: "chevron.left") }
+                    Button { childID = nil } label: { Image(systemName: "chevron.left").iconHitArea() }
                         .buttonStyle(.borderless).help(tr("associated_tasks_title"))
                         .accessibilityLabel(tr("associated_tasks_title"))
                 }
@@ -274,7 +279,7 @@ private struct AssociatedTaskPreview: View {
                     guard available, completedRequest == request, refresh == request.refresh else { return }
                     refresh &+= 1
                 } label: {
-                    Image(systemName: "arrow.clockwise").frame(width: 24, height: 20)
+                    Image(systemName: "arrow.clockwise").iconHitArea()
                 }
                 .buttonStyle(.borderless)
                 .help(tr("associated_task_refresh"))
@@ -287,14 +292,16 @@ private struct AssociatedTaskPreview: View {
                     .font(.caption).foregroundStyle(.orange)
             }
             if let entries = history.entries, !entries.isEmpty {
-                ChatTranscriptViewport(scope: ChatTranscriptScope(host: scope.parent.hostId, conversation: scope.childID),
-                                       revision: history.revision, contentInset: 0) { hold in
-                    ForEach(entries) { entry in
-                        // Binary attachments and desktop controls are scoped to the selected workspace chat.
-                        ChatEntryRow(model: model, entry: entry, context: nil,
-                                     working: available && !unreliable && task.status == "working", inspect: hold, openDesktop: nil)
-                    }
+                let transcript = ChatTranscriptScope(host: scope.parent.hostId, conversation: scope.childID)
+                ChatTranscriptViewport(scope: transcript,
+                                       revision: history.revision, contentInset: 0, entries: entries) { entry, hold in
+                    // Binary attachments and desktop controls are scoped to the selected workspace chat.
+                    ChatEntryRow(model: model, entry: entry, context: nil,
+                                 working: available && !unreliable && task.status == "working", inspect: hold, openDesktop: nil)
+                } trailing: { _ in
+                    EmptyView()
                 }
+                .chatTranscriptPresentation(in: transcript)
             } else if available && !loading && !history.failed {
                 Text(tr("associated_task_history_empty")).foregroundStyle(.secondary)
             }

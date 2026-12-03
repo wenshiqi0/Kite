@@ -46,7 +46,7 @@ struct ChatComposer: View {
                 .id(target)
                 .frame(height: 54).padding(4)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
-            HStack(spacing: 12) {
+            HStack(spacing: 4) {
                 if provider?.attachments == true || provider?.skills == true {
                     Menu {
                         if provider?.attachments == true {
@@ -60,7 +60,7 @@ struct ChatComposer: View {
                                 skills = PopoverTarget(destination: target)
                             }.disabled(!model.canChooseSkills)
                         }
-                    } label: { Image(systemName: "plus.circle").font(.title3) }
+                    } label: { IconMenuLabel.addToMessage }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                         .help(tr("add_to_message")).accessibilityLabel(tr("add_to_message"))
                         .popover(item: $skills, arrowEdge: .top) { selection in
@@ -72,7 +72,7 @@ struct ChatComposer: View {
                     Button {
                         skills = nil
                         options = options == nil ? PopoverTarget(destination: target) : nil
-                    } label: { Image(systemName: "slider.horizontal.3").font(.title3) }
+                    } label: { Image(systemName: "slider.horizontal.3").font(.title3).iconHitArea() }
                         .buttonStyle(.borderless)
                         .help(tr("session_options")).accessibilityLabel(tr("session_options"))
                         .accessibilityValue(model.snapshot?.composer.model ?? "")
@@ -98,7 +98,7 @@ struct ChatComposer: View {
                     .accessibilityIdentifier("chat-send").disabled(!model.canSend)
                 }
             }
-        }.padding(.horizontal, 12).padding(.vertical, 10)
+        }.padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 5)
             .onChange(of: target) { _, _ in
                 options = nil
                 skills = nil
@@ -116,7 +116,7 @@ struct ChatComposer: View {
         Group {
             if busy { ProgressView().controlSize(.small) }
             else { Image(systemName: symbol).font(.body.weight(.semibold)) }
-        }.frame(width: 18, height: 16)
+        }.iconHitArea()
     }
 
     private func resumeControls(_ session: SessionInfo, for target: Destination) -> some View {
@@ -160,7 +160,7 @@ struct ChatComposer: View {
     }
 
     private func attachmentDraft(_ upload: UploadInfo, for target: Destination) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Image(systemName: upload.failed ? "exclamationmark.circle" : "paperclip")
                 .foregroundStyle(upload.failed ? Color.orange : Color.secondary)
             VStack(alignment: .leading, spacing: 3) {
@@ -174,10 +174,11 @@ struct ChatComposer: View {
                         .accessibilityLabel(tr("chat_attachment_uploading"))
                 }
             }
-            Button { model.removeAttachment(upload, for: target) } label: { Image(systemName: "xmark") }
+            Button { model.removeAttachment(upload, for: target) } label: { Image(systemName: "xmark").iconHitArea(24) }
                 .buttonStyle(.plain).help(tr("remove_attachment")).accessibilityLabel(tr("remove_attachment"))
                 .disabled(!model.canEditAttachments || (!upload.ready && !upload.failed))
-        }.font(.caption).padding(7).background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+        }.font(.caption).padding(.leading, 7).padding(.trailing, 2).padding(.vertical, 4)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
     }
 
     private func chooseFiles(for target: Destination) {
@@ -205,7 +206,7 @@ struct SessionOptionsPopover: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     if page != nil {
-                        Button { page = nil } label: { Image(systemName: "chevron.left") }
+                        Button { page = nil } label: { Image(systemName: "chevron.left").iconHitArea() }
                             .buttonStyle(.borderless)
                             .help(tr("back_to_session_options")).accessibilityLabel(tr("back_to_session_options"))
                     }
@@ -314,7 +315,7 @@ struct SessionOptionsPopover: View {
                             }
                             Text(tr("permission_next_message")).font(.caption).foregroundStyle(.secondary)
                         }.padding(.top, 4)
-                    }
+                    }.disclosureGroupStyle(FullWidthDisclosureStyle())
                 }
             }
         }
@@ -327,11 +328,14 @@ struct SessionOptionsPopover: View {
     private func optionRow(_ title: String, value: String, valueColor: Color = .secondary, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                Text(title).lineLimit(1).layoutPriority(1)
+                Text(title).lineLimit(2).fixedSize(horizontal: false, vertical: true).layoutPriority(1)
                 Spacer(minLength: 0)
                 Text(value).foregroundStyle(valueColor).lineLimit(1)
                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-            }.padding(.vertical, 5).contentShape(Rectangle())
+            }
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
+            .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel(title).accessibilityValue(value)
     }
 
@@ -341,15 +345,18 @@ struct SessionOptionsPopover: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                     if let description { Text(description).font(.caption).foregroundStyle(.secondary) }
-                }
+                }.fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 if selected { Image(systemName: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor) }
-            }.padding(.vertical, 5).contentShape(Rectangle())
+            }
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
+            .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func refreshButton(_ label: String, action: @escaping @MainActor (KiteCore) async throws -> Void) -> some View {
-        Button { command(action) } label: { Image(systemName: "arrow.clockwise") }
+        Button { command(action) } label: { Image(systemName: "arrow.clockwise").iconHitArea() }
             .buttonStyle(.borderless).help(tr(label)).accessibilityLabel(tr(label))
     }
 

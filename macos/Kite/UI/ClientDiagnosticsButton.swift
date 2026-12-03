@@ -9,8 +9,7 @@ struct ClientDiagnosticsButton: View {
         Button { inspecting = diagnostic } label: {
             Image(systemName: "exclamationmark.circle.fill")
                 .foregroundStyle(.orange)
-                .frame(width: 18, height: 18)
-                .contentShape(Rectangle())
+                .iconHitArea()
         }
         .buttonStyle(.plain)
         .help(tr("error_diagnostics"))

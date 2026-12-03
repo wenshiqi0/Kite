@@ -9,22 +9,23 @@ struct ChatPane: View {
         let state = model.snapshot
         let working = state?.agents.first { $0.id == destination.agent }?.status == "working"
         let context = destination.conversation.isEmpty ? nil : destination.conversation
+        let scope = ChatTranscriptScope(host: destination.host, conversation: destination.conversation)
         VStack(spacing: 0) {
             ChatTranscriptViewport(
-                scope: ChatTranscriptScope(host: destination.host, conversation: destination.conversation),
+                scope: scope,
                 revision: model.messageRevision,
                 request: model.questionReopenTarget,
-                didScrollToRequest: { model.clearQuestionReopen(for: $0) }
-            ) { hold in
+                didScrollToRequest: { model.clearQuestionReopen(for: $0) },
+                entries: model.chatEntries
+            ) { entry, hold in
+                ChatEntryRow(model: model, entry: entry, context: context, working: working,
+                             streamingID: model.streamingMessageID, inspect: hold,
+                             openDesktop: model.connected && !model.busy ? openDesktop : nil)
+            } trailing: { _ in
                 if model.chatEntries.isEmpty, state?.approval == nil, state?.question == nil {
                     Text(tr(state?.history.waiting == true ? "history_waiting" : "chat_no_messages"))
                         .font(.callout).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity).padding(.vertical, 24)
-                }
-                ForEach(model.chatEntries) { entry in
-                    ChatEntryRow(model: model, entry: entry, context: context, working: working,
-                                 streamingID: model.streamingMessageID, inspect: hold,
-                                 openDesktop: model.connected && !model.busy ? openDesktop : nil)
                 }
                 if state?.history.loading == true { ProgressView().controlSize(.small) }
                 if state?.history.failed == true {
@@ -49,6 +50,7 @@ struct ChatPane: View {
                     }
                 }
             }
+            .chatTranscriptPresentation(in: scope)
             Divider()
             ChatComposer(model: model)
         }.background(Color(nsColor: .textBackgroundColor))

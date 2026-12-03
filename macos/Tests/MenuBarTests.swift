@@ -13,6 +13,29 @@ private final class PresentationObserver: CoreObserver, @unchecked Sendable {
     func stateChanged(snapshot: CoreSnapshot) {}
 }
 
+private struct DisclosureFixture: View {
+    let onExpansion: (Bool) -> Void
+    let onChildClick: () -> Void
+    @State private var expanded = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: Binding(get: { expanded }, set: { value in
+            expanded = value
+            onExpansion(value)
+        })) {
+            Button(action: onChildClick) {
+                Text("Child action")
+                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        } label: {
+            Text("Permissions")
+        }
+        .disclosureGroupStyle(FullWidthDisclosureStyle())
+        .frame(width: 280, height: 120, alignment: .topLeading)
+    }
+}
+
 final class MenuBarTests: XCTestCase {
     @MainActor
     func testWorkspaceAnchorsToTopRightOfSecondaryDisplay() {
@@ -30,6 +53,87 @@ final class MenuBarTests: XCTestCase {
         let narrowVisibleArea = NSRect(x: -140, y: 820, width: 12, height: 92)
         XCTAssertEqual(WorkspaceStatusItem.topRightFrame(of: size, in: narrowVisibleArea),
                        NSRect(x: -140, y: 828, width: 12, height: 76))
+    }
+
+    @MainActor
+    func testWorkspaceFooterAcceptsClicksInIconPaddingAtCompactWidths() async throws {
+        var settingsOpened = 0
+        let content = NSHostingController(rootView: WorkspaceView(
+            model: ClientModel(), openDesktop: {}, openLocalHost: {}, openSettings: { settingsOpened += 1 }
+        ))
+        content.sizingOptions = []
+        let window = NSWindow(contentViewController: content)
+        window.isReleasedWhenClosed = false
+        window.orderBack(nil)
+        defer { window.close() }
+
+        for width: CGFloat in [420, 296] {
+            let previousCount = settingsOpened
+            window.setContentSize(NSSize(width: width, height: 504))
+            try await Task.sleep(for: .milliseconds(100))
+            let view = content.view
+            view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(view.bounds.width, width, accuracy: 1)
+
+            let popups = popUpButtons(in: view)
+            let hosts = try XCTUnwrap(popups.first { $0.accessibilityLabel() == tr("hosts") })
+            let footerY = hosts.convert(hosts.bounds, to: view).midY
+            let moreActions = try XCTUnwrap(popups.first {
+                $0 !== hosts && abs($0.convert($0.bounds, to: view).midY - footerY) < 1
+            })
+            XCTAssertGreaterThanOrEqual(moreActions.bounds.width, 34)
+            XCTAssertGreaterThanOrEqual(moreActions.bounds.height, 34)
+            try assertPopupHit(moreActions, in: view, at: NSPoint(x: moreActions.bounds.midX, y: 3))
+
+            let menuFrame = moreActions.convert(moreActions.bounds, to: view)
+            // Click the Settings target beside the menu, above the gear itself.
+            try click(NSPoint(x: menuFrame.minX - 17, y: menuFrame.minY + 3), in: view)
+            XCTAssertEqual(settingsOpened, previousCount + 1)
+        }
+    }
+
+    @MainActor
+    func testDisclosureTitleAndPaddingToggleWithoutInterceptingChildClick() async throws {
+        var expansions: [Bool] = []
+        var childClicks = 0
+        let view = NSHostingView(rootView: DisclosureFixture(
+            onExpansion: { expansions.append($0) }, onChildClick: { childClicks += 1 }
+        ))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.orderBack(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(100))
+        view.layoutSubtreeIfNeeded()
+
+        let title = NSPoint(x: 42, y: 17)
+        let rowPadding = NSPoint(x: view.bounds.maxX - 5, y: 3)
+        try click(title, in: view)
+        XCTAssertEqual(expansions, [true])
+
+        try await Task.sleep(for: .milliseconds(50))
+        view.layoutSubtreeIfNeeded()
+        try click(NSPoint(x: 32, y: 51), in: view)
+        XCTAssertEqual(childClicks, 1)
+        XCTAssertEqual(expansions, [true])
+
+        try click(rowPadding, in: view)
+        XCTAssertEqual(expansions, [true, false])
+    }
+
+    @MainActor
+    private func click(_ point: NSPoint, in view: NSView) throws {
+        let window = try XCTUnwrap(view.window)
+        let location = view.convert(point, to: nil)
+        for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0
+            ))
+            window.sendEvent(event)
+        }
     }
 
     @MainActor
@@ -61,6 +165,9 @@ final class MenuBarTests: XCTestCase {
         let menu = try XCTUnwrap(popup.menu)
         XCTAssertTrue(popup.pullsDown)
         XCTAssertNotNil(popup.image)
+        XCTAssertGreaterThanOrEqual(popup.bounds.width, 34)
+        XCTAssertGreaterThanOrEqual(popup.bounds.height, 34)
+        try assertPopupHit(popup, in: XCTUnwrap(window.contentView), at: NSPoint(x: popup.bounds.midX, y: 3))
         let beforeTitle = "\(host.host) · \(connectionLabel(.disconnected))"
         let afterTitle = "after.fixture · \(connectionLabel(.connected))"
 
@@ -126,6 +233,12 @@ final class MenuBarTests: XCTestCase {
         defer { reopenTimer.invalidate() }
         popup.performClick(nil)
         await fulfillment(of: [reopened], timeout: 3)
+    }
+
+    @MainActor
+    private func assertPopupHit(_ popup: NSPopUpButton, in view: NSView, at point: NSPoint, line: UInt = #line) throws {
+        let hit = try XCTUnwrap(view.hitTest(popup.convert(point, to: view.superview)), line: line)
+        XCTAssertTrue(hit === popup || hit.isDescendant(of: popup), "A click in the padding must reach the native control", line: line)
     }
 
     @MainActor

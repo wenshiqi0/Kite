@@ -30,12 +30,12 @@ final class ChatTailTracker {
 
     var offersJump: Bool { !following && previous?.atLatest == false }
 
-    func record(_ next: ChatTailMeasurement, userScrolled: Bool = false) -> Bool {
+    func record(_ next: ChatTailMeasurement, userScrolled: Bool = false, movedTowardHistory: Bool = false) -> Bool {
         if previous?.scope != next.scope {
             following = true
         } else if userScrolled {
             // Only AppKit's user-scroll event changes intent. Lazy layout can move the clip in either direction.
-            following = next.atLatest
+            following = next.atLatest && !movedTowardHistory
         }
         previous = next
         return following && !next.alignedWithLatest
@@ -45,52 +45,91 @@ final class ChatTailTracker {
     func jump() { following = true }
 }
 
-struct ChatTranscriptViewport<Content: View>: View {
+struct ChatTranscriptViewport<Entry: Identifiable, Row: View, Trailing: View>: View {
     let scope: ChatTranscriptScope
     let revision: UInt64
     var contentInset: CGFloat = 16
     var request: ChatRequestTarget?
     var didScrollToRequest: (ChatRequestTarget) -> Void = { _ in }
-    @ViewBuilder let content: (_ hold: @escaping () -> Void) -> Content
+    let entries: [Entry]
+    @ViewBuilder let row: (_ entry: Entry, _ hold: @escaping () -> Void) -> Row
+    @ViewBuilder let trailing: (_ hold: @escaping () -> Void) -> Trailing
     @State private var tail = ChatTailTracker()
     @State private var nativeScroll = ChatNativeScroll()
+    @State private var tailBoundary: TailBoundary?
+
+    private struct TailBoundary: Equatable {
+        let scope: ChatTranscriptScope
+        let firstEntry: Entry.ID
+    }
+
+    private var tailStart: Int {
+        // Keep the recent rows together on ordinary appends and limit eager layout in a long-running chat.
+        let boundedSuffix = entries.suffix(8)
+        if let tailBoundary, tailBoundary.scope == scope,
+           let previous = boundedSuffix.firstIndex(where: { $0.id == tailBoundary.firstEntry }) {
+            return previous
+        }
+        return entries.suffix(4).startIndex
+    }
 
     var body: some View {
+        let firstEager = tailStart
+        let boundary = entries.indices.contains(firstEager) ? TailBoundary(scope: scope, firstEntry: entries[firstEager].id) : nil
         ScrollViewReader { proxy in
+            let hold = {
+                tail.hold()
+                nativeScroll.captureReadingPosition()
+                nativeScroll.refresh(tail)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        content {
-                            tail.hold()
-                            nativeScroll.refresh(tail)
+                    if firstEager > 0 {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            ForEach(entries[..<firstEager]) { row($0, hold) }
                         }
+                        .id(scope)
+                    }
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(entries[firstEager...]) { entry in
+                            row(entry, hold).background {
+                                ChatTranscriptReadingProbe(scope: scope, id: AnyHashable(entry.id), nativeScroll: nativeScroll)
+                                    .allowsHitTesting(false).accessibilityHidden(true)
+                            }
+                        }
+                        trailing(hold)
+
+                        ChatTranscriptFooter(scope: scope, nativeScroll: nativeScroll)
+                            .frame(height: 28 + contentInset)
+                            .accessibilityHidden(true)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView(axis: .vertical)) } action: { _ in
+                                nativeScroll.observer?.reportAfterLayout()
+                            }
                     }
                     .id(scope)
-
-                    ChatTranscriptFooter(scope: scope, nativeScroll: nativeScroll)
-                        .frame(height: 28 + contentInset)
-                        .accessibilityHidden(true)
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView(axis: .vertical)) } action: { _ in
-                            nativeScroll.observer?.reportAfterLayout()
-                        }
                 }
                 .padding(.horizontal, contentInset).padding(.top, contentInset)
                 .background(alignment: .topLeading) {
-                    ChatClipViewObserver(scope: scope, revision: revision, nativeScroll: nativeScroll) { scroll, measurement, isLiveScrolling, userScrolled in
-                        nativeScroll.observe(scroll, measurement: measurement, isLiveScrolling: isLiveScrolling)
-                        if tail.record(measurement, userScrolled: userScrolled) {
+                    ChatClipViewObserver(scope: scope, revision: revision, nativeScroll: nativeScroll) { scroll, observation in
+                        let measurement = observation.measurement
+                        nativeScroll.observe(scroll, measurement: measurement, isLiveScrolling: observation.isLiveScrolling)
+                        if tail.record(measurement, userScrolled: observation.userScrolled, movedTowardHistory: observation.movedTowardHistory) {
                             nativeScroll.requestFollow(in: scope)
                         } else {
                             nativeScroll.cancel(in: scope)
                         }
+                        nativeScroll.preserveReadingPosition(after: observation, following: tail.following)
                         nativeScroll.refresh(tail)
                     }
                     .frame(width: 1, height: 1).allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
+            .onChange(of: boundary, initial: true) { _, next in tailBoundary = next }
             .onChange(of: request) { _, request in
                 if let request {
                     tail.hold()
+                    nativeScroll.clearReadingPosition()
                     nativeScroll.cancel(in: scope)
                     proxy.scrollTo(request, anchor: .bottom)
                     didScrollToRequest(request)
@@ -100,6 +139,7 @@ struct ChatTranscriptViewport<Content: View>: View {
             .overlay(alignment: .bottomTrailing) {
                 ChatLatestButton(scroll: nativeScroll) {
                     tail.jump()
+                    nativeScroll.clearReadingPosition()
                     nativeScroll.cancel(in: scope)
                     nativeScroll.requestFollow(in: scope)
                     nativeScroll.refresh(tail)
@@ -107,6 +147,16 @@ struct ChatTranscriptViewport<Content: View>: View {
             }
         }
     }
+}
+
+private struct ChatScrollObservation {
+    enum Event { case clipChanged, layout, liveStarted, userMoved, liveEnded }
+
+    let measurement: ChatTailMeasurement
+    let event: Event
+    let isLiveScrolling: Bool
+    let userScrolled: Bool
+    let movedTowardHistory: Bool
 }
 
 private struct ChatLatestButton: View {
@@ -140,12 +190,15 @@ private final class ChatNativeScroll {
     @ObservationIgnored private var isLiveScrolling = false
     @ObservationIgnored private var pendingFollow: ChatTranscriptScope?
     @ObservationIgnored private var attemptedLayouts: Set<FollowLayout> = []
+    @ObservationIgnored private var readingProbes: [AnyHashable: WeakReadingProbe] = [:]
+    @ObservationIgnored private var readingPosition: [ReadingRow] = []
     @ObservationIgnored private var refreshScheduled = false
     private(set) var showJump = false
 
     func observe(_ scroll: NSScrollView, measurement: ChatTailMeasurement, isLiveScrolling: Bool) {
         if let scope = self.measurement?.scope, scope != measurement.scope {
             cancel(in: scope)
+            clearReadingPosition()
         }
         if self.measurement?.revision != measurement.revision || (self.isLiveScrolling && !isLiveScrolling) {
             attemptedLayouts.removeAll(keepingCapacity: true)
@@ -177,6 +230,79 @@ private final class ChatNativeScroll {
         guard pendingFollow == scope else { return }
         pendingFollow = nil
         attemptedLayouts.removeAll(keepingCapacity: true)
+    }
+
+    func register(_ probe: ChatTranscriptReadingProbe.ProbeView) {
+        guard let id = probe.identity else { return }
+        readingProbes[id] = WeakReadingProbe(view: probe)
+        observer?.reportAfterLayout()
+    }
+
+    func unregister(_ probe: ChatTranscriptReadingProbe.ProbeView) {
+        guard let id = probe.identity, readingProbes[id]?.view === probe else { return }
+        readingProbes.removeValue(forKey: id)
+    }
+
+    func clearReadingPosition() { readingPosition.removeAll(keepingCapacity: true) }
+
+    func captureReadingPosition() {
+        guard let scroll, let document = scroll.documentView, let measurement else { return }
+        let viewport = measurement.viewportHeight
+        readingPosition = measuredRows(in: document, measurement: measurement)
+            .filter { $0.bottom > 0 && $0.top < viewport }
+            .sorted { $0.top < $1.top }
+    }
+
+    func preserveReadingPosition(after observation: ChatScrollObservation, following: Bool) {
+        guard observation.isLiveScrolling || !following else {
+            clearReadingPosition()
+            return
+        }
+        if observation.event == .liveStarted || observation.event == .userMoved || readingPosition.isEmpty {
+            captureReadingPosition()
+            return
+        }
+        guard observation.event == .layout, let scroll, let document = scroll.documentView else { return }
+        let rows = measuredRows(in: document, measurement: observation.measurement)
+        guard let anchor = readingPosition.first(where: { anchor in rows.contains { $0.id == anchor.id } }),
+              let current = rows.first(where: { $0.id == anchor.id }) else {
+            captureReadingPosition()
+            return
+        }
+        let distance = current.top - anchor.top
+        guard abs(distance) > 2 else { return }
+        let clip = scroll.contentView
+        let y = clip.bounds.minY + (document.isFlipped ? distance : -distance)
+        let requested = NSRect(origin: NSPoint(x: clip.bounds.minX, y: y), size: clip.bounds.size)
+        guard abs(clip.constrainBoundsRect(requested).origin.y - y) <= 2 else {
+            // The original reading coordinate can disappear when AppKit clamps a shrinking document.
+            captureReadingPosition()
+            return
+        }
+        clip.scroll(to: requested.origin)
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    private func measuredRows(in document: NSView, measurement: ChatTailMeasurement) -> [ReadingRow] {
+        readingProbes.compactMap { id, probe in
+            guard let view = probe.view, view.scope == measurement.scope,
+                  !view.bounds.isEmpty, view.isDescendant(of: document) else { return nil }
+            let frame = view.convert(view.bounds, to: document)
+            let bounds = document.bounds
+            let top = document.isFlipped ? frame.minY - bounds.minY : bounds.maxY - frame.maxY
+            return ReadingRow(id: id, top: top + measurement.content.minY,
+                              bottom: top + measurement.content.minY + frame.height)
+        }
+    }
+
+    private struct WeakReadingProbe {
+        weak var view: ChatTranscriptReadingProbe.ProbeView?
+    }
+
+    private struct ReadingRow {
+        let id: AnyHashable
+        let top: CGFloat
+        let bottom: CGFloat
     }
 
     private var nextFollow: (ChatTailMeasurement, FollowLayout)? {
@@ -211,6 +337,40 @@ private final class ChatNativeScroll {
             height = measurement.content.height
             viewportHeight = measurement.viewportHeight
             footerBottom = measurement.footerBottom
+        }
+    }
+}
+
+private struct ChatTranscriptReadingProbe: NSViewRepresentable {
+    let scope: ChatTranscriptScope
+    let id: AnyHashable
+    let nativeScroll: ChatNativeScroll
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        updateNSView(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ view: ProbeView, context: Context) {
+        view.scope = scope
+        view.identity = id
+        view.nativeScroll = nativeScroll
+        nativeScroll.register(view)
+    }
+
+    static func dismantleNSView(_ view: ProbeView, coordinator: Void) {
+        view.nativeScroll?.unregister(view)
+    }
+
+    final class ProbeView: NSView {
+        var scope: ChatTranscriptScope?
+        var identity: AnyHashable?
+        weak var nativeScroll: ChatNativeScroll?
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            nativeScroll?.observer?.reportAfterLayout()
         }
     }
 }
@@ -251,7 +411,7 @@ private struct ChatClipViewObserver: NSViewRepresentable {
     let scope: ChatTranscriptScope
     let revision: UInt64
     let nativeScroll: ChatNativeScroll
-    let moved: (NSScrollView, ChatTailMeasurement, Bool, Bool) -> Void
+    let moved: (NSScrollView, ChatScrollObservation) -> Void
 
     func makeNSView(context: Context) -> ObserverView {
         let view = ObserverView()
@@ -273,7 +433,7 @@ private struct ChatClipViewObserver: NSViewRepresentable {
     }
 
     final class ObserverView: NSView {
-        var moved: ((NSScrollView, ChatTailMeasurement, Bool, Bool) -> Void)?
+        var moved: ((NSScrollView, ChatScrollObservation) -> Void)?
         weak var nativeScroll: ChatNativeScroll?
         var scope: ChatTranscriptScope?
         var revision: UInt64 = 0
@@ -335,7 +495,7 @@ private struct ChatClipViewObserver: NSViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 reportScheduled = false
-                report()
+                report(event: .layout)
             }
         }
 
@@ -343,17 +503,17 @@ private struct ChatClipViewObserver: NSViewRepresentable {
             isLiveScrolling = true
             liveOffset = nil
             pendingUserArrival = nil
-            report()
+            report(event: .liveStarted)
         }
 
-        @objc private func liveScrollMoved(_ notification: Notification) { report(userScrolled: true) }
+        @objc private func liveScrollMoved(_ notification: Notification) { report(event: .userMoved) }
 
         @objc private func liveScrollEnded(_ notification: Notification) {
             isLiveScrolling = false
-            report()
+            report(event: .liveEnded)
         }
 
-        private func report(userScrolled: Bool = false) {
+        private func report(event: ChatScrollObservation.Event = .clipChanged) {
             guard let scope, let scroll, let clip, let document, clip.bounds.height > 0 else { return }
             let visible = clip.documentVisibleRect
             let bounds = document.bounds
@@ -367,8 +527,15 @@ private struct ChatClipViewObserver: NSViewRepresentable {
             let measurement = ChatTailMeasurement(scope: scope, revision: revision,
                                                   content: CGRect(x: 0, y: -offset, width: bounds.width, height: bounds.height),
                                                   viewportHeight: clip.bounds.height, footerBottom: footerBottom)
-            let userInitiated = applyLiveScroll(to: measurement, offset: offset, userScrolled: userScrolled)
-            moved?(scroll, measurement, isLiveScrolling, userInitiated)
+            let userMoved = event == .userMoved
+            let movedTowardHistory = userMoved && offset < (liveOffset ?? offset)
+            let userInitiated = applyLiveScroll(to: measurement, offset: offset, userScrolled: userMoved)
+            moved?(scroll, ChatScrollObservation(measurement: measurement, event: event, isLiveScrolling: isLiveScrolling,
+                                                userScrolled: userInitiated, movedTowardHistory: movedTowardHistory))
+            if event == .layout && isLiveScrolling {
+                let corrected = clip.documentVisibleRect
+                liveOffset = document.isFlipped ? corrected.minY - bounds.minY : bounds.maxY - corrected.maxY
+            }
         }
 
         private func applyLiveScroll(to measurement: ChatTailMeasurement, offset: CGFloat, userScrolled: Bool) -> Bool {

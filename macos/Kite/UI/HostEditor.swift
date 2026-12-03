@@ -33,10 +33,12 @@ struct HostEditor: View {
                 TextField(tr("ssh_port"), text: $draft.port)
                 TextField(tr("ssh_username"), text: $draft.username)
                 DisclosureGroup(tr("advanced")) {
-                    TextField(tr("herdr_path"), text: $draft.herdr)
-                    TextField(tr("stream_address"), text: $draft.streamHost)
-                    TextField(tr("sunshine_port"), text: $draft.sunshinePort)
-                }
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField(tr("herdr_path"), text: $draft.herdr)
+                        TextField(tr("stream_address"), text: $draft.streamHost)
+                        TextField(tr("sunshine_port"), text: $draft.sunshinePort)
+                    }
+                }.disclosureGroupStyle(FullWidthDisclosureStyle())
             }.textFieldStyle(.roundedBorder).disabled(saving)
             Text(tr("host_setup_hint")).font(.callout).foregroundStyle(.secondary)
             HostEditorActions(model: model, validation: validation, saving: saving, cancel: { dismiss() }, save: save)

@@ -91,7 +91,7 @@ final class ChatTranscriptViewportTests: XCTestCase {
     func testPreciseWheelDeltasDisableFollowUntilTheUserReturnsToLatest() async throws {
         let fixture = try await TranscriptScrollFixture.open()
         defer { fixture.window.close() }
-        let latestOffset = fixture.offset
+        let readingY = try XCTUnwrap(fixture.replyYInViewport) + 8
 
         try fixture.scroll(.began)
         for _ in 0..<8 {
@@ -100,10 +100,10 @@ final class ChatTranscriptViewportTests: XCTestCase {
         }
         try fixture.scroll(.ended)
         try await fixture.settle()
-        XCTAssertEqual(fixture.offset, latestOffset - 8, accuracy: 1)
+        XCTAssertEqual(try XCTUnwrap(fixture.replyYInViewport), readingY, accuracy: 1)
 
         try await fixture.growReply(by: 94)
-        XCTAssertEqual(fixture.offset, latestOffset - 8, accuracy: 1)
+        XCTAssertEqual(try XCTUnwrap(fixture.replyYInViewport), readingY, accuracy: 1)
 
         try await fixture.scrollToLatest()
         try await fixture.growReply(by: 94)
@@ -342,29 +342,31 @@ private struct UnevenTranscript: View {
     let model: TranscriptScrollModel
     let showsStatus: Bool
     private let heights: [CGFloat] = [577, 20, 20, 203, 395, 20, 20, 20, 20, 908, 20, 96, 20]
-    private let latest = 239
+    private let entries = (0..<240).map(TranscriptFixtureRow.init(id:))
 
     var body: some View {
-        ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "gesture"), revision: model.revision) { _ in
-            ForEach(0...latest, id: \.self) { index in
-                let markdown = index == latest ? model.markdown : nil
-                let height: CGFloat? = markdown == nil ? heights[index % heights.count] + (index == latest ? model.replyGrowth : 0) : nil
-                Group {
-                    if let markdown {
-                        ChatMarkdown(source: markdown, streaming: true)
-                    } else if index == latest {
-                        ScrollView(.horizontal) {
-                            Text("Wide content in the latest reply").frame(width: 800, alignment: .leading)
-                        }.frame(height: 20)
-                    } else {
-                        Text("Message \(index)")
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
-                .background {
-                    if index == latest { TranscriptLayoutProbe(identifier: TranscriptScrollModel.replyProbe) }
+        ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "gesture"), revision: model.revision,
+                               entries: entries) { entry, _ in
+            let index = entry.id
+            let latest = entries.last?.id == index
+            let markdown = latest ? model.markdown : nil
+            let height: CGFloat? = markdown == nil ? heights[index % heights.count] + (latest ? model.replyGrowth : 0) : nil
+            Group {
+                if let markdown {
+                    ChatMarkdown(source: markdown, streaming: true)
+                } else if latest {
+                    ScrollView(.horizontal) {
+                        Text("Wide content in the latest reply").frame(width: 800, alignment: .leading)
+                    }.frame(height: 20)
+                } else {
+                    Text("Message \(index)")
                 }
             }
+            .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
+            .background {
+                if latest { TranscriptLayoutProbe(identifier: TranscriptScrollModel.replyProbe) }
+            }
+        } trailing: { _ in
             if showsStatus { Text("Responding").frame(height: 21) }
         }
     }

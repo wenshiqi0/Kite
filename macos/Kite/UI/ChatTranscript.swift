@@ -1,5 +1,77 @@
 import SwiftUI
 
+private enum ChatDisclosureID: Hashable {
+    case toolGroup(String)
+    case skill(message: String, block: Int)
+}
+
+@MainActor @Observable
+private final class ChatTranscriptPresentation {
+    struct Disclosure: Hashable {
+        let scope: ChatTranscriptScope
+        let id: ChatDisclosureID
+    }
+
+    struct Selection: Identifiable {
+        let scope: ChatTranscriptScope
+        let group: String
+        let inspection: ChatToolInspection
+        var id: String { inspection.id }
+    }
+
+    var expanded: Set<Disclosure> = []
+    var selection: Selection?
+}
+
+private struct ChatTranscriptPresentationContext {
+    let scope: ChatTranscriptScope
+    let presentation: ChatTranscriptPresentation
+
+    @MainActor
+    func expansion(for id: ChatDisclosureID) -> Binding<Bool> {
+        let disclosure = ChatTranscriptPresentation.Disclosure(scope: scope, id: id)
+        return Binding(get: { presentation.expanded.contains(disclosure) }, set: { isExpanded in
+            if isExpanded { presentation.expanded.insert(disclosure) }
+            else { presentation.expanded.remove(disclosure) }
+        })
+    }
+}
+
+private struct ChatTranscriptPresentationKey: EnvironmentKey {
+    static let defaultValue: ChatTranscriptPresentationContext? = nil
+}
+
+private extension EnvironmentValues {
+    var chatTranscriptPresentation: ChatTranscriptPresentationContext? {
+        get { self[ChatTranscriptPresentationKey.self] }
+        set { self[ChatTranscriptPresentationKey.self] = newValue }
+    }
+}
+
+private struct ChatTranscriptPresentationModifier: ViewModifier {
+    let scope: ChatTranscriptScope
+    @State private var presentation = ChatTranscriptPresentation()
+
+    func body(content: Content) -> some View {
+        @Bindable var presentation = presentation
+        content
+            .environment(\.chatTranscriptPresentation, ChatTranscriptPresentationContext(scope: scope, presentation: presentation))
+            .sheet(item: $presentation.selection) { selection in
+                ChatToolDetails(inspection: selection.inspection)
+            }
+            .onChange(of: scope) { _, next in
+                presentation.expanded = presentation.expanded.filter { $0.scope == next }
+                if presentation.selection?.scope != next { presentation.selection = nil }
+            }
+    }
+}
+
+extension View {
+    func chatTranscriptPresentation(in scope: ChatTranscriptScope) -> some View {
+        modifier(ChatTranscriptPresentationModifier(scope: scope))
+    }
+}
+
 struct ChatEntryRow: View {
     let model: ClientModel
     let entry: ChatEntry
@@ -93,7 +165,8 @@ struct MessageRow: View {
         case .skillSelection(let names):
             SkillTags(names: names)
         case .skillContext(let name, let path, let content):
-            SkillTranscriptCard(name: name, path: path, content: content, inspect: inspect)
+            SkillTranscriptCard(name: name, path: path, content: content,
+                                disclosure: .skill(message: message.id, block: index), inspect: inspect)
         case .tool(let tool):
             let id = "\(message.id):block:\(index)"
             ChatToolGroupCard(group: ChatWorkGroup(anchor: id, calls: [ChatToolCall(id: id, tool: tool)]),
@@ -156,11 +229,14 @@ private struct SkillTranscriptCard: View {
     let name: String
     let path: String
     let content: String
+    let disclosure: ChatDisclosureID
     let inspect: () -> Void
+    @Environment(\.chatTranscriptPresentation) private var presentation
     @State private var expanded = false
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
+        let expansion = presentation?.expansion(for: disclosure) ?? $expanded
+        DisclosureGroup(isExpanded: expansion) {
             VStack(alignment: .leading, spacing: 8) {
                 let source = String(format: tr("skill_context_source"), path)
                 Text(source).font(.caption).foregroundStyle(.secondary)
@@ -168,7 +244,9 @@ private struct SkillTranscriptCard: View {
                 if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     ChatMarkdown(source: content)
                 }
-            }.padding(.top, 8).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
         } label: {
             Label {
                 VStack(alignment: .leading, spacing: 3) {
@@ -176,9 +254,11 @@ private struct SkillTranscriptCard: View {
                     Text(name).font(.callout).lineLimit(2)
                 }
             } icon: { Image(systemName: "book.closed") }
+            .padding(.vertical, 8)
         }
-        .padding(12).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-        .onChange(of: expanded) { _, open in if open { inspect() } }
+        .disclosureGroupStyle(FullWidthDisclosureStyle(horizontalPadding: 12))
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .onChange(of: expansion.wrappedValue) { _, open in if open { inspect() } }
     }
 }
 
@@ -212,19 +292,28 @@ private struct ChatToolGroupCard: View {
     let working: Bool
     let inspect: () -> Void
     let openDesktop: (() -> Void)?
+    @Environment(\.chatTranscriptPresentation) private var presentation
     @State private var expanded = false
     @State private var selection: ChatToolInspection?
 
     private var running: Bool { group.calls.contains { !$0.tool.complete } }
     private var failedCount: Int { group.calls.count { $0.tool.failed } }
-    private var selectedTool: ToolInfo? { group.calls.first { $0.id == selection?.id }?.tool }
+    private var selectedInspection: ChatToolInspection? {
+        guard let presentation else { return selection }
+        guard let selection = presentation.presentation.selection,
+              selection.scope == presentation.scope, selection.group == group.anchor else { return nil }
+        return selection.inspection
+    }
+    private var selectedTool: ToolInfo? { group.calls.first { $0.id == selectedInspection?.id }?.tool }
 
     var body: some View {
+        let expansion = presentation?.expansion(for: .toolGroup(group.anchor)) ?? $expanded
+        let expanded = expansion.wrappedValue
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 0) {
                 Button {
-                    if !expanded { inspect() }
-                    expanded.toggle()
+                    if !expansion.wrappedValue { inspect() }
+                    expansion.wrappedValue.toggle()
                 } label: {
                     HStack(spacing: 9) {
                         if running && working { ProgressView().controlSize(.small) }
@@ -239,16 +328,19 @@ private struct ChatToolGroupCard: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                         Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption)
                             .foregroundStyle(.secondary).accessibilityHidden(true)
-                    }.contentShape(Rectangle())
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 9)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(String(format: tr(expanded ? "collapse_tool_group" : "expand_tool_group"), group.calls.count))
                 .accessibilityValue(status)
                 if let openDesktop, group.calls.contains(where: { $0.tool.computer }) {
-                    Button(action: openDesktop) { Image(systemName: "display") }
+                    Button(action: openDesktop) { Image(systemName: "display").iconHitArea() }
                         .buttonStyle(.borderless).help(tr("open_desktop")).accessibilityLabel(tr("open_desktop"))
+                        .padding(.trailing, 6)
                 }
-            }.padding(.horizontal, 12).padding(.vertical, 9)
+            }
             if expanded {
                 Divider()
                 ScrollView {
@@ -265,7 +357,7 @@ private struct ChatToolGroupCard: View {
             ChatToolDetails(inspection: inspection)
         }
         .onChange(of: selectedTool) { _, tool in
-            if let tool { selection?.tool = tool }
+            if let tool { selectedInspection?.tool = tool }
         }
     }
 
@@ -282,7 +374,12 @@ private struct ChatToolGroupCard: View {
         let tool = call.tool
         return Button {
             inspect()
-            selection = ChatToolInspection(call)
+            let inspection = ChatToolInspection(call)
+            if let presentation {
+                presentation.presentation.selection = .init(scope: presentation.scope, group: group.anchor, inspection: inspection)
+            } else {
+                selection = inspection
+            }
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: tool.computer ? "display" : "terminal")
@@ -349,7 +446,7 @@ struct ChatToolDetails: View {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(source, forType: .string)
                 } label: {
-                    Image(systemName: "doc.on.doc")
+                    Image(systemName: "doc.on.doc").iconHitArea()
                 }
                 .buttonStyle(.borderless).controlSize(.small).disabled(!hasContent)
                 .help(copyLabel).accessibilityLabel(copyLabel)

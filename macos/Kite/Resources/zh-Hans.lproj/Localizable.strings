@@ -89,6 +89,8 @@
 "Fast" = "快速";
 "Ultrafast" = "极速";
 "permission_settings" = "权限";
+"disclosure_expanded" = "已展开";
+"disclosure_collapsed" = "已收起";
 "permission_next_message" = "仅当前会话，从下一条消息起生效。";
 "permission_approval" = "操作确认";
 "permission_file_access" = "文件访问范围";

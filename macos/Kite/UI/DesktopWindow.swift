@@ -27,9 +27,9 @@ struct DesktopPane: View {
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Button { NSApp.keyWindow?.toggleFullScreen(nil) } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    Image(systemName: "arrow.up.left.and.arrow.down.right").iconHitArea()
                 }.buttonStyle(.plain).help(tr("expand_desktop")).accessibilityLabel(tr("expand_desktop"))
-            }.padding(14)
+            }.padding(.horizontal, 14).padding(.vertical, 6)
             Divider()
             ZStack {
                 Color.black.opacity(0.7)
@@ -67,20 +67,29 @@ struct DesktopPane: View {
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            HStack {
+            HStack(spacing: 4) {
                 Picker(tr("input_mode"), selection: Binding(get: { model.desktopOperating }, set: { model.takeover($0) })) {
                     Text(tr("watch")).tag(false); Text(tr("operate")).tag(true)
                 }.pickerStyle(.segmented).frame(width: 150).disabled(model.snapshot?.desktop.status != .streaming)
                 Spacer()
                 ClientDiagnosticsButton(model: model)
-                Button { zoom = max(1, zoom - 0.25) } label: { Image(systemName: "minus.magnifyingglass") }.buttonStyle(.plain)
-                Button("\(Int(zoom * 100))%") { zoom = 1 }.buttonStyle(.plain).font(.caption.monospacedDigit())
-                Button { zoom = min(3, zoom + 0.25) } label: { Image(systemName: "plus.magnifyingglass") }.buttonStyle(.plain)
-                Button { model.muted.toggle() } label: { Image(systemName: model.muted ? "speaker.slash" : "speaker.wave.2") }.buttonStyle(.plain).help(tr("mute"))
+                Button { zoom = max(1, zoom - 0.25) } label: {
+                    Image(systemName: "minus.magnifyingglass").iconHitArea()
+                }.buttonStyle(.plain)
+                Button { zoom = 1 } label: {
+                    Text("\(Int(zoom * 100))%").font(.caption.monospacedDigit()).iconHitArea()
+                }.buttonStyle(.plain)
+                Button { zoom = min(3, zoom + 0.25) } label: {
+                    Image(systemName: "plus.magnifyingglass").iconHitArea()
+                }.buttonStyle(.plain)
+                Button { model.muted.toggle() } label: {
+                    Image(systemName: model.muted ? "speaker.slash" : "speaker.wave.2").iconHitArea()
+                }.buttonStyle(.plain).help(tr("mute"))
                 if model.snapshot?.desktop.status == .streaming {
-                    Button { model.desktop() } label: { Image(systemName: "stop.circle") }.buttonStyle(.plain).help(tr("stop_desktop"))
+                    Button { model.desktop() } label: { Image(systemName: "stop.circle").iconHitArea() }
+                        .buttonStyle(.plain).help(tr("stop_desktop"))
                 }
-            }.padding(14)
+            }.padding(.horizontal, 14).padding(.vertical, 6)
         }
         .background(Color(nsColor: .underPageBackgroundColor))
         .onChange(of: model.snapshot?.selectedHost) { _, _ in zoom = 1 }

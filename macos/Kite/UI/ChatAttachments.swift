@@ -538,11 +538,11 @@ private struct ChatAttachmentImagePreview: View {
                     .updating($magnification) { value, state, _ in state = value.magnification }
                     .onEnded { zoom = min(8, max(1, zoom * $0.magnification)) })
             }
-            HStack {
+            HStack(spacing: 4) {
                 Spacer()
-                Button { zoom = max(1, zoom / 2) } label: { Image(systemName: "minus.magnifyingglass") }
+                Button { zoom = max(1, zoom / 2) } label: { Image(systemName: "minus.magnifyingglass").iconHitArea() }
                     .help(tr("chat_attachment_zoom_out")).accessibilityLabel(tr("chat_attachment_zoom_out")).disabled(zoom <= 1)
-                Button { zoom = min(8, zoom * 2) } label: { Image(systemName: "plus.magnifyingglass") }
+                Button { zoom = min(8, zoom * 2) } label: { Image(systemName: "plus.magnifyingglass").iconHitArea() }
                     .help(tr("chat_attachment_zoom_in")).accessibilityLabel(tr("chat_attachment_zoom_in")).disabled(zoom >= 8)
             }.buttonStyle(.borderless)
         }

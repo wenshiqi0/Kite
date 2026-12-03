@@ -404,7 +404,7 @@ final class ChatTranscriptTests: XCTestCase {
         // The table grew while SwiftUI reduced the height of estimated rows above it.
         XCTAssertTrue(tracker.record(measurement(offset: 114_658)))
         XCTAssertTrue(tracker.following)
-        XCTAssertFalse(tracker.record(measurement(offset: 114_658), userScrolled: true))
+        XCTAssertFalse(tracker.record(measurement(offset: 114_721), userScrolled: true, movedTowardHistory: true))
         XCTAssertFalse(tracker.following)
     }
 
@@ -581,14 +581,60 @@ final class ChatTranscriptTests: XCTestCase {
         let readingY = try XCTUnwrap(latestRowInViewport()).minY
         fixture.entries.append(.message(item("new", .assistant, [.text(text: "New response")])))
         try await waitForLayout(hosting, describing: "Expected the mixed transcript to receive the appended reply") {
-            fixture.latestLayouts.contains { $0.revision == fixture.revision }
+            fixture.latestLayoutRevision == fixture.revision
         }
-        hosting.layoutSubtreeIfNeeded()
-        for layout in fixture.latestLayouts where layout.revision == fixture.revision {
-            XCTAssertEqual(layout.frame.minY, readingY, accuracy: 2)
+        for _ in 0..<4 {
+            // The native clip reconciles the reading anchor after SwiftUI places the changed rows.
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+            XCTAssertEqual(try XCTUnwrap(latestRowInViewport()).minY, readingY, accuracy: 2)
+            XCTAssertFalse(transcriptAtLatest(scroll))
         }
-        XCTAssertEqual(try XCTUnwrap(latestRowInViewport()).minY, readingY, accuracy: 2)
-        XCTAssertFalse(transcriptAtLatest(scroll))
+    }
+
+    @MainActor
+    func testToolExpansionAndInspectionSurviveMovingIntoLazyHistory() async throws {
+        let tools = call("inspect", output: "Fixture output")
+        let messages = (1...3).map { index in item("message-\(index)", .assistant, [.text(text: "Reply \(index)")]) }
+        let fixture = MixedTranscriptFixture(entries: ChatTimeline.project([tools] + messages), trackedTool: .work("inspect"))
+        let (hosting, window) = presentTranscriptFixture(MixedTranscriptFixtureView(fixture: fixture))
+        defer {
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            window.close()
+        }
+
+        func toolProbe() -> NSView? {
+            nativeView(NSView.self, in: hosting) { $0.identifier == MixedTranscriptFixture.toolProbe }
+        }
+        try await waitForLayout(hosting, describing: "Expected the recent tool row to be mounted") { toolProbe() != nil }
+        let scroll = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let document = try XCTUnwrap(scroll.documentView)
+        let toolRow = try XCTUnwrap(toolProbe())
+        let toolFrame = toolRow.convert(toolRow.bounds, to: document)
+        try clickTranscript(NSPoint(x: toolFrame.midX, y: toolFrame.minY + 14), in: document)
+
+        try await waitForLayout(hosting, describing: "Expected the tool disclosure to expand") {
+            nativeView(NSScrollView.self, in: document)?.documentView != nil
+        }
+        let toolsScroll = try XCTUnwrap(nativeView(NSScrollView.self, in: document))
+        let toolsDocument = try XCTUnwrap(toolsScroll.documentView)
+        let visible = toolsScroll.documentVisibleRect
+        try clickTranscript(NSPoint(x: visible.midX, y: visible.midY), in: toolsDocument)
+        try await waitForLayout(hosting, describing: "Expected the tool inspection sheet") { window.attachedSheet != nil }
+        let inspectionSheet = try XCTUnwrap(window.attachedSheet)
+        let previousAppearances = fixture.toolAppearances
+        let readingY = scroll.documentVisibleRect.minY
+
+        fixture.entries.append(contentsOf: (4...8).map { index in
+            .message(item("message-\(index)", .assistant, [.text(text: "Reply \(index)")]))
+        })
+        try await waitForLayout(hosting, describing: "Expected the same tool row to mount in the lazy history") {
+            fixture.toolAppearances > previousAppearances && toolProbe() != nil
+        }
+        XCTAssertNotNil(nativeView(NSScrollView.self, in: document)?.documentView)
+        XCTAssertTrue(window.attachedSheet === inspectionSheet)
+        XCTAssertEqual(scroll.documentVisibleRect.minY, readingY, accuracy: 2)
     }
 
     @MainActor
@@ -704,6 +750,19 @@ final class ChatTranscriptTests: XCTestCase {
     ) -> ConversationDeltaInfo {
         ConversationDeltaInfo(context: "fixture", revision: revision, reset: reset,
                               edits: [ConversationEditInfo(at: at, remove: removing, items: items)])
+    }
+}
+
+@MainActor
+private func clickTranscript(_ point: NSPoint, in view: NSView) throws {
+    let window = try XCTUnwrap(view.window)
+    let location = view.convert(point, to: nil)
+    for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0
+        ))
+        window.sendEvent(event)
     }
 }
 
@@ -831,28 +890,40 @@ private struct TranscriptFixtureView: View {
     var body: some View {
         ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "scroll"),
                                revision: UInt64(fixture.count), request: fixture.request,
-                               didScrollToRequest: { fixture.revealed = $0 }) { _ in
-            ForEach(0..<fixture.count, id: \.self) { index in
-                Text("Message \(index)")
-                    .frame(maxWidth: .infinity, alignment: .leading).frame(height: 28)
-                    .background {
-                        if index == 24 { TranscriptLayoutProbe(identifier: TranscriptRowsFixture.questionProbe) }
-                    }
-                    .id(index == 24 ? AnyHashable(TranscriptRowsFixture.question) : AnyHashable(index))
-            }
+                               didScrollToRequest: { fixture.revealed = $0 },
+                               entries: (0..<fixture.count).map(TranscriptFixtureRow.init(id:))) { entry, _ in
+            let index = entry.id
+            Text("Message \(index)")
+                .frame(maxWidth: .infinity, alignment: .leading).frame(height: 28)
+                .background {
+                    if index == 24 { TranscriptLayoutProbe(identifier: TranscriptRowsFixture.questionProbe) }
+                }
+                .id(index == 24 ? AnyHashable(TranscriptRowsFixture.question) : AnyHashable(index))
+        } trailing: { _ in
+            EmptyView()
         }
     }
+}
+
+struct TranscriptFixtureRow: Identifiable {
+    let id: Int
 }
 
 @MainActor
 private final class MixedTranscriptFixture: ObservableObject {
     static let latestProbe = NSUserInterfaceItemIdentifier("mixed-transcript-latest-fixture")
+    static let toolProbe = NSUserInterfaceItemIdentifier("mixed-transcript-tool-fixture")
     @Published var entries: [ChatEntry] { didSet { revision &+= 1 } }
     private(set) var revision: UInt64 = 0
-    var latestLayouts: [TranscriptRowGeometry] = []
+    let trackedTool: ChatEntry.ID?
+    var toolAppearances = 0
+    var latestLayoutRevision: UInt64?
     var appeared: Set<ChatEntry.ID> = []
 
-    init(entries: [ChatEntry]) { self.entries = entries }
+    init(entries: [ChatEntry], trackedTool: ChatEntry.ID? = nil) {
+        self.entries = entries
+        self.trackedTool = trackedTool
+    }
 }
 
 struct TranscriptRowGeometry: Equatable, Sendable {
@@ -866,20 +937,28 @@ private struct MixedTranscriptFixtureView: View {
 
     var body: some View {
         let revision = fixture.revision
-        ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "mixed"),
-                               revision: revision) { hold in
-            ForEach(fixture.entries) { entry in
-                ChatEntryRow(model: model, entry: entry, inspect: hold)
-                    .background {
-                        if entry.id == .message("latest") {
-                            TranscriptLayoutProbe(identifier: MixedTranscriptFixture.latestProbe)
-                                .onGeometryChange(for: TranscriptRowGeometry.self) {
-                                    TranscriptRowGeometry(revision: revision, frame: $0.frame(in: .scrollView(axis: .vertical)))
-                                } action: { fixture.latestLayouts.append($0) }
-                        }
+        let scope = ChatTranscriptScope(host: "fixture", conversation: "mixed")
+        ChatTranscriptViewport(scope: scope,
+                               revision: revision, entries: fixture.entries) { entry, hold in
+            ChatEntryRow(model: model, entry: entry, inspect: hold)
+                .background {
+                    if entry.id == .message("latest") {
+                        TranscriptLayoutProbe(identifier: MixedTranscriptFixture.latestProbe)
+                            .onGeometryChange(for: TranscriptRowGeometry.self) {
+                                TranscriptRowGeometry(revision: revision, frame: $0.frame(in: .scrollView(axis: .vertical)))
+                            } action: { fixture.latestLayoutRevision = $0.revision }
+                    } else if entry.id == fixture.trackedTool {
+                        TranscriptLayoutProbe(identifier: MixedTranscriptFixture.toolProbe)
+                            .allowsHitTesting(false)
                     }
-                    .onAppear { fixture.appeared.insert(entry.id) }
-            }
+                }
+                .onAppear {
+                    fixture.appeared.insert(entry.id)
+                    if entry.id == fixture.trackedTool { fixture.toolAppearances += 1 }
+                }
+        } trailing: { _ in
+            EmptyView()
         }
+        .chatTranscriptPresentation(in: scope)
     }
 }
