@@ -290,9 +290,12 @@ private struct TranscriptScrollFixture {
         try updating()
         var observedFrames = 0
         for _ in 0..<100 {
-            // Sample each display turn once the row starts growing, including frames before it settles.
             try await Task.sleep(for: .milliseconds(8))
             hosting.layoutSubtreeIfNeeded()
+            // SwiftUI can position the row before the native clip has reconciled that layout.
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
             guard let replyView else { continue }
             let growth = replyView.bounds.height - previousHeight
             guard growth > 0 else { continue }
