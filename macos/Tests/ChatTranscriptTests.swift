@@ -352,12 +352,10 @@ final class ChatTranscriptTests: XCTestCase {
     func testViewportTracksTheNativeClipViewDuringRevisions() async throws {
         let fixture = TranscriptRowsFixture()
         let hosting = NSHostingView(rootView: TranscriptFixtureView(fixture: fixture))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 340),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
-        window.contentView = hosting
-        defer { window.contentView = nil }
+        let window = presentTranscriptFixture(hosting)
+        defer { window.close() }
 
-        try await waitForLayout(hosting) {
+        try await waitForLayout(hosting, describing: "Expected the initial transcript to show the latest rows") {
             guard let scroll = nativeView(NSScrollView.self, in: hosting), let document = scroll.documentView else { return false }
             return document.bounds.height >= 4_000 && document.bounds.maxY - scroll.documentVisibleRect.maxY <= 2
         }
@@ -385,14 +383,22 @@ final class ChatTranscriptTests: XCTestCase {
             document.bounds.height >= priorHeight + 280 && document.bounds.maxY - scroll.documentVisibleRect.maxY <= 2
         }
 
-        fixture.request = TranscriptRowsFixture.question
-        try await waitForLayout(hosting) {
-            fixture.revealed == TranscriptRowsFixture.question && (300...1_000).contains(scroll.documentVisibleRect.minY)
+        func questionBottomInViewport() -> CGFloat? {
+            let probe = nativeView(NSView.self, in: document) { $0.identifier == TranscriptRowsFixture.questionProbe }
+            return probe.map { $0.convert($0.bounds, to: document).maxY - scroll.documentVisibleRect.minY }
         }
-        let requestOffset = scroll.documentVisibleRect.minY
+
+        fixture.request = TranscriptRowsFixture.question
+        let questionLayout = "Expected the requested question to align with the bottom of the viewport"
+        try await waitForLayout(hosting, describing: questionLayout) {
+            guard fixture.revealed == TranscriptRowsFixture.question,
+                  let questionBottom = questionBottomInViewport() else { return false }
+            return abs(questionBottom - scroll.documentVisibleRect.height) <= 2
+        }
+        let questionBottom = try XCTUnwrap(questionBottomInViewport())
         fixture.count += 4
         try await waitForLayout(hosting) { document.bounds.height >= priorHeight + 440 }
-        XCTAssertEqual(scroll.documentVisibleRect.minY, requestOffset, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(questionBottomInViewport()), questionBottom, accuracy: 2)
     }
 
     @MainActor
@@ -425,15 +431,17 @@ final class ChatTranscriptTests: XCTestCase {
             item("latest", .assistant, [.text(text: "Latest response")])
         ]))
         let hosting = NSHostingView(rootView: MixedTranscriptFixtureView(fixture: fixture))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 340),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
-        window.contentView = hosting
-        defer { window.contentView = nil }
+        let window = presentTranscriptFixture(hosting)
+        defer { window.close() }
 
-        try await waitForLayout(hosting) {
+        let latestLayout = "Expected the latest mixed transcript row to be visible at the bottom"
+        try await waitForLayout(hosting, describing: latestLayout) {
             guard let scroll = nativeView(NSScrollView.self, in: hosting), let document = scroll.documentView else { return false }
-            return document.bounds.maxY - scroll.documentVisibleRect.maxY <= 2 &&
-                fixture.appeared.contains(.message("latest"))
+            let latest = nativeView(NSView.self, in: document) { $0.identifier == MixedTranscriptFixture.latestProbe }
+            guard let latest else { return false }
+            let visible = scroll.documentVisibleRect
+            return abs(document.bounds.maxY - visible.maxY) <= 2 &&
+                fixture.appeared.contains(.message("latest")) && visible.intersects(latest.convert(latest.bounds, to: document))
         }
         XCTAssertNil(nativeView(NSTextField.self, in: hosting) { $0.isSelectable })
         XCTAssertNil(nativeView(NSTextView.self, in: hosting))
@@ -568,31 +576,61 @@ final class ChatTranscriptTests: XCTestCase {
         ConversationDeltaInfo(context: "fixture", revision: revision, reset: reset,
                               edits: [ConversationEditInfo(at: at, remove: removing, items: items)])
     }
+}
 
-    @MainActor
-    private func nativeView<Native: NSView>(
-        _ type: Native.Type, in view: NSView, matching: @escaping (Native) -> Bool = { _ in true }
-    ) -> Native? {
-        if let view = view as? Native, matching(view) { return view }
-        return view.subviews.lazy.compactMap { self.nativeView(type, in: $0, matching: matching) }.first
+@MainActor
+func nativeView<Native: NSView>(
+    _ type: Native.Type, in view: NSView, matching: @escaping (Native) -> Bool = { _ in true }
+) -> Native? {
+    if let view = view as? Native, matching(view) { return view }
+    return view.subviews.lazy.compactMap { nativeView(type, in: $0, matching: matching) }.first
+}
+
+@MainActor
+func waitForLayout(
+    _ view: NSView, describing failure: @autoclosure () -> String = "The hosted view did not reach the expected layout",
+    every interval: Duration = .milliseconds(20), file: StaticString = #filePath, line: UInt = #line,
+    until condition: () -> Bool
+) async throws {
+    for _ in 0..<100 {
+        view.layoutSubtreeIfNeeded()
+        if condition() { return }
+        try await Task.sleep(for: interval)
+    }
+    view.layoutSubtreeIfNeeded()
+    _ = try XCTUnwrap(condition() ? () : nil, failure(), file: file, line: line)
+}
+
+@MainActor
+func presentTranscriptFixture<Content: View>(_ hosting: NSHostingView<Content>) -> NSWindow {
+    _ = NSApplication.shared
+    hosting.sizingOptions = []
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 340),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.ignoresMouseEvents = true
+    window.contentView = hosting
+    // Run the lazy stack in an ordered window, as in the client.
+    window.orderBack(nil)
+    return window
+}
+
+struct TranscriptLayoutProbe: NSViewRepresentable {
+    let identifier: NSUserInterfaceItemIdentifier
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.identifier = identifier
+        return view
     }
 
-    @MainActor
-    private func waitForLayout(
-        _ view: NSView, file: StaticString = #filePath, line: UInt = #line, until condition: () -> Bool
-    ) async throws {
-        for _ in 0..<100 {
-            view.layoutSubtreeIfNeeded()
-            if condition() { return }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        XCTFail("The hosted view did not reach the expected layout", file: file, line: line)
-    }
+    func updateNSView(_ view: NSView, context: Context) {}
 }
 
 private final class TranscriptRowsFixture: ObservableObject {
     static let question = ChatRequestTarget(destination: Destination(host: "fixture", agent: "agent", conversation: "scroll"),
                                             request: "question")
+    static let questionProbe = NSUserInterfaceItemIdentifier("transcript-question-fixture")
     @Published var count = 100
     @Published var request: ChatRequestTarget?
     var revealed: ChatRequestTarget?
@@ -608,6 +646,9 @@ private struct TranscriptFixtureView: View {
             ForEach(0..<fixture.count, id: \.self) { index in
                 Text("Message \(index)")
                     .frame(maxWidth: .infinity, alignment: .leading).frame(height: 28)
+                    .background {
+                        if index == 24 { TranscriptLayoutProbe(identifier: TranscriptRowsFixture.questionProbe) }
+                    }
                     .id(index == 24 ? AnyHashable(TranscriptRowsFixture.question) : AnyHashable(index))
             }
         }
@@ -616,6 +657,7 @@ private struct TranscriptFixtureView: View {
 
 @MainActor
 private final class MixedTranscriptFixture: ObservableObject {
+    static let latestProbe = NSUserInterfaceItemIdentifier("mixed-transcript-latest-fixture")
     @Published var entries: [ChatEntry] { didSet { revision &+= 1 } }
     private(set) var revision: UInt64 = 0
     var appeared: Set<ChatEntry.ID> = []
@@ -632,6 +674,9 @@ private struct MixedTranscriptFixtureView: View {
                                revision: fixture.revision) { hold in
             ForEach(fixture.entries) { entry in
                 ChatEntryRow(model: model, entry: entry, inspect: hold)
+                    .background {
+                        if entry.id == .message("latest") { TranscriptLayoutProbe(identifier: MixedTranscriptFixture.latestProbe) }
+                    }
                     .onAppear { fixture.appeared.insert(entry.id) }
             }
         }

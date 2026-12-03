@@ -7,7 +7,7 @@ final class ChatTranscriptViewportTests: XCTestCase {
     @MainActor
     func testStreamingGrowthWaitsForTheLiveTranscriptGesture() async throws {
         let fixture = try await TranscriptScrollFixture.open()
-        defer { fixture.window.contentView = nil }
+        defer { fixture.window.close() }
         let originalOffset = fixture.offset
 
         try fixture.scroll(.began)
@@ -31,7 +31,7 @@ final class ChatTranscriptViewportTests: XCTestCase {
     @MainActor
     func testPreciseWheelDeltasDisableFollowUntilTheUserReturnsToLatest() async throws {
         let fixture = try await TranscriptScrollFixture.open()
-        defer { fixture.window.contentView = nil }
+        defer { fixture.window.close() }
         let latestOffset = fixture.offset
 
         try fixture.scroll(.began)
@@ -59,8 +59,8 @@ final class ChatTranscriptViewportTests: XCTestCase {
     @MainActor
     func testHorizontalGestureInReplyDoesNotDetachTranscriptFromLatest() async throws {
         let fixture = try await TranscriptScrollFixture.open()
-        defer { fixture.window.contentView = nil }
-        let horizontal = try XCTUnwrap(TranscriptScrollFixture.nativeScrollView(in: fixture.document))
+        defer { fixture.window.close() }
+        let horizontal = try XCTUnwrap(fixture.horizontalScroll)
         try fixture.scroll(.began, horizontal: -16, in: horizontal)
         try await fixture.settle()
         try fixture.scroll(.changed, horizontal: -64, in: horizontal)
@@ -75,7 +75,7 @@ final class ChatTranscriptViewportTests: XCTestCase {
     @MainActor
     func testClampingToTheBottomDuringLayoutDoesNotResumeFollowing() async throws {
         let fixture = try await TranscriptScrollFixture.open()
-        defer { fixture.window.contentView = nil }
+        defer { fixture.window.close() }
 
         try await fixture.resizeReply(by: 250)
         try await fixture.waitForLatest()
@@ -112,26 +112,46 @@ private struct TranscriptScrollFixture {
     let document: NSView
 
     var offset: CGFloat { scrollView.documentVisibleRect.minY }
+    var horizontalScroll: NSScrollView? { nativeView(NSScrollView.self, in: document) }
 
-    static func open() async throws -> Self {
-        _ = NSApplication.shared
-        let model = TranscriptScrollModel()
-        let hosting = NSHostingView(rootView: UnevenTranscript(model: model))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 340),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
-        window.contentView = hosting
-        try await waitForLayout(hosting) { nativeScrollView(in: hosting)?.documentView != nil }
-        let scrollView = try XCTUnwrap(nativeScrollView(in: hosting))
-        let document = try XCTUnwrap(scrollView.documentView)
-        let fixture = Self(model: model, hosting: hosting, window: window, scrollView: scrollView, document: document)
-        try await fixture.waitForLatest()
-        try await fixture.settle()
-        return fixture
+    private var replyView: NSView? {
+        nativeView(NSView.self, in: document) { $0.identifier == TranscriptScrollModel.replyProbe }
     }
 
-    static func nativeScrollView(in view: NSView) -> NSScrollView? {
-        if let scrollView = view as? NSScrollView { return scrollView }
-        return view.subviews.lazy.compactMap { nativeScrollView(in: $0) }.first
+    private var atLatest: Bool {
+        document.bounds.height > 4_000 && abs(document.bounds.maxY - scrollView.documentVisibleRect.maxY) <= 2
+    }
+
+    private var geometry: String {
+        let replyHeight = replyView?.bounds.height
+        return "Document \(document.bounds), visible rect \(scrollView.documentVisibleRect), reply height \(String(describing: replyHeight))"
+    }
+
+    static func open() async throws -> Self {
+        let model = TranscriptScrollModel()
+        let hosting = NSHostingView(rootView: UnevenTranscript(model: model))
+        let window = presentTranscriptFixture(hosting)
+        do {
+            try await waitForLayout(hosting, describing: "Expected the native transcript clip and document", every: .milliseconds(10)) {
+                guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
+                return scroll.documentView != nil && scroll.contentView.bounds.height > 0
+            }
+            let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+            let document = try XCTUnwrap(scrollView.documentView)
+            XCTAssertTrue(document.isFlipped)
+            let fixture = Self(model: model, hosting: hosting, window: window, scrollView: scrollView, document: document)
+            let latestLayout = "Expected the latest reply's horizontal scroll view at the bottom"
+            try await waitForLayout(hosting, describing: "\(latestLayout). \(fixture.geometry)", every: .milliseconds(10)) {
+                guard fixture.atLatest, let horizontal = fixture.horizontalScroll,
+                      horizontal.documentView != nil, let reply = fixture.replyView else { return false }
+                return scrollView.documentVisibleRect.intersects(reply.convert(reply.bounds, to: document))
+            }
+            try await fixture.settle()
+            return fixture
+        } catch {
+            window.close()
+            throw error
+        }
     }
 
     func scroll(_ phase: CGScrollPhase, vertical: Int32 = 0, horizontal: Int32 = 0, in target: NSScrollView? = nil) throws {
@@ -147,15 +167,23 @@ private struct TranscriptScrollFixture {
     }
 
     func resizeReply(by height: CGFloat) async throws {
-        let previousHeight = document.bounds.height
+        let previousDocumentHeight = document.bounds.height
+        let expectedReplyHeight = try XCTUnwrap(replyView).bounds.height + height
         model.replyGrowth += height
-        try await Self.waitForLayout(hosting) { abs(document.bounds.height - previousHeight) > 2 }
+        try await waitForLayout(hosting, describing: "Expected the reply to resize to \(expectedReplyHeight) points. \(geometry)",
+                                every: .milliseconds(10)) {
+            guard let replyHeight = replyView?.bounds.height else { return false }
+            let documentGrowth = document.bounds.height - previousDocumentHeight
+            let documentResized = height > 0 ? documentGrowth > 2 : documentGrowth < -2
+            return abs(replyHeight - expectedReplyHeight) <= 1 && documentResized
+        }
         try await settle()
     }
 
-    func waitForLatest() async throws {
-        try await Self.waitForLayout(hosting) {
-            document.bounds.height > 4_000 && document.bounds.maxY - scrollView.documentVisibleRect.maxY <= 2
+    func waitForLatest(file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await waitForLayout(hosting, describing: "Expected the clip to reach the latest reply. \(geometry)",
+                                every: .milliseconds(10), file: file, line: line) {
+            atLatest
         }
     }
 
@@ -163,19 +191,11 @@ private struct TranscriptScrollFixture {
         try await Task.sleep(for: .milliseconds(32))
         hosting.layoutSubtreeIfNeeded()
     }
-
-    private static func waitForLayout(_ hosting: NSView, matching ready: () -> Bool) async throws {
-        for _ in 0..<100 {
-            hosting.layoutSubtreeIfNeeded()
-            if ready() { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTFail("Transcript did not reach the expected geometry")
-    }
 }
 
 @MainActor @Observable
 private final class TranscriptScrollModel {
+    static let replyProbe = NSUserInterfaceItemIdentifier("transcript-reply-fixture")
     var replyGrowth: CGFloat = 0
     var revision: UInt64 = 1
 }
@@ -199,6 +219,9 @@ private struct UnevenTranscript: View {
                     }
                 }
                 .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
+                .background {
+                    if index == latest { TranscriptLayoutProbe(identifier: TranscriptScrollModel.replyProbe) }
+                }
             }
         }
     }
