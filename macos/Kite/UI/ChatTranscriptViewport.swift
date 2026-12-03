@@ -17,9 +17,14 @@ struct ChatTailMeasurement: Equatable {
     var footerBottom: CGFloat? = nil
 
     var atLatest: Bool {
-        guard let footerBottom else { return content.maxY <= viewportHeight + 2 }
+        guard let footerBottom else { return false }
         let bottom = content.minY + footerBottom
         return bottom >= 0 && bottom <= viewportHeight + 2
+    }
+
+    var alignedWithLatest: Bool {
+        guard let footerBottom, atLatest else { return false }
+        return content.height <= viewportHeight + 2 || abs(content.minY + footerBottom - viewportHeight) <= 2
     }
 }
 
@@ -29,7 +34,7 @@ final class ChatTailTracker {
 
     var offersJump: Bool { !following && previous?.atLatest == false }
 
-    func record(_ next: ChatTailMeasurement, userScrolled: Bool = false) -> Bool {
+    func record(_ next: ChatTailMeasurement, userScrolled: Bool = false, positioning: Bool = false) -> Bool {
         defer { previous = next }
         guard let previous, previous.scope == next.scope else {
             following = true
@@ -43,7 +48,7 @@ final class ChatTailTracker {
             if userScrolled || movedToLatest { following = true }
             return false
         }
-        let leftLatest = userScrolled || (!layoutChanged && next.content.minY > previous.content.minY + 2)
+        let leftLatest = userScrolled || (!positioning && !layoutChanged && next.content.minY > previous.content.minY + 2)
         if following && !leftLatest {
             let tailChanged = previous.revision != next.revision || previous.footerBottom != next.footerBottom
             if layoutChanged || tailChanged { return true }
@@ -89,13 +94,12 @@ struct ChatTranscriptViewport<Content: View>: View {
                 .padding(.horizontal, contentInset).padding(.top, contentInset)
                 .background(alignment: .topLeading) {
                     ChatClipViewObserver(scope: scope, revision: revision, nativeScroll: nativeScroll) { scroll, measurement, isLiveScrolling, userScrolled in
-                        nativeScroll.scroll = scroll
-                        nativeScroll.scope = scope
-                        nativeScroll.isLiveScrolling = isLiveScrolling
-                        if tail.record(measurement, userScrolled: userScrolled) {
-                            nativeScroll.pendingFollow = scope
-                        } else if measurement.atLatest || !tail.following {
+                        nativeScroll.observe(scroll, measurement: measurement, isLiveScrolling: isLiveScrolling)
+                        let needsFollow = tail.record(measurement, userScrolled: userScrolled, positioning: nativeScroll.isPositioning)
+                        if measurement.alignedWithLatest || !tail.following {
                             nativeScroll.cancel(in: scope)
+                        } else if needsFollow {
+                            nativeScroll.requestFollow(in: scope)
                         }
                         nativeScroll.refresh(tail, scrollToLatest: scrollToLatest)
                     }
@@ -114,7 +118,8 @@ struct ChatTranscriptViewport<Content: View>: View {
             .overlay(alignment: .bottomTrailing) {
                 ChatLatestButton(scroll: nativeScroll) {
                     tail.jump()
-                    nativeScroll.pendingFollow = scope
+                    nativeScroll.cancel(in: scope)
+                    nativeScroll.requestFollow(in: scope)
                     nativeScroll.refresh(tail, scrollToLatest: scrollToLatest)
                 }
             }
@@ -146,38 +151,104 @@ private struct ChatLatestButton: View {
 
 @MainActor @Observable
 private final class ChatNativeScroll {
-    @ObservationIgnored weak var scroll: NSScrollView?
+    @ObservationIgnored private weak var scroll: NSScrollView?
     @ObservationIgnored weak var observer: ChatClipViewObserver.ObserverView?
     @ObservationIgnored weak var footer: ChatTranscriptFooterView?
-    @ObservationIgnored var scope: ChatTranscriptScope? {
-        didSet {
-            if oldValue != scope { pendingFollow = nil }
-        }
-    }
-    @ObservationIgnored var isLiveScrolling = false
-    @ObservationIgnored var pendingFollow: ChatTranscriptScope?
+    @ObservationIgnored private var measurement: ChatTailMeasurement?
+    @ObservationIgnored private var isLiveScrolling = false
+    @ObservationIgnored private var pendingFollow: ChatTranscriptScope?
+    @ObservationIgnored private var attemptedLayouts: Set<FollowLayout> = []
+    @ObservationIgnored private var lastAttempt: FollowLayout?
     @ObservationIgnored private var refreshScheduled = false
     private(set) var showJump = false
 
+    var isPositioning: Bool { pendingFollow != nil && lastAttempt != nil && !isLiveScrolling }
+
+    func observe(_ scroll: NSScrollView, measurement: ChatTailMeasurement, isLiveScrolling: Bool) {
+        if let scope = self.measurement?.scope, scope != measurement.scope {
+            cancel(in: scope)
+        }
+        if self.measurement?.revision != measurement.revision || (self.isLiveScrolling && !isLiveScrolling) {
+            attemptedLayouts.removeAll(keepingCapacity: true)
+        }
+        self.scroll = scroll
+        self.measurement = measurement
+        self.isLiveScrolling = isLiveScrolling
+    }
+
+    func requestFollow(in scope: ChatTranscriptScope) { pendingFollow = scope }
+
     func refresh(_ tail: ChatTailTracker, scrollToLatest: @escaping (ChatTranscriptScope) -> Void) {
-        guard !refreshScheduled, (pendingFollow != nil && !isLiveScrolling) || showJump != tail.offersJump else { return }
+        guard !refreshScheduled, nextFollow != nil || showJump != tail.offersJump else { return }
         refreshScheduled = true
         // Clip and document notifications can arrive together while AppKit is laying out.
         Task { @MainActor in
             refreshScheduled = false
-            guard let scope else { return }
-            if !tail.following { cancel(in: scope) }
-            else if !isLiveScrolling, pendingFollow == scope, scroll?.documentView != nil {
-                pendingFollow = nil
-                // SwiftUI resolves the tail view as the lazy stack refines its estimated height.
-                scrollToLatest(scope)
+            if tail.following, let (measurement, layout) = nextFollow, let scroll, scroll.documentView != nil {
+                attemptedLayouts.insert(layout)
+                lastAttempt = layout
+                if let footerBottom = measurement.footerBottom {
+                    align(footerBottom, measurement: measurement, in: scroll)
+                } else {
+                    scrollToLatest(measurement.scope)
+                    revealEstimatedEnd(after: layout, in: measurement.scope, tail: tail)
+                }
+            } else if !tail.following, let pendingFollow {
+                cancel(in: pendingFollow)
             }
             if showJump != tail.offersJump { showJump = tail.offersJump }
         }
     }
 
     func cancel(in scope: ChatTranscriptScope) {
-        if pendingFollow == scope { pendingFollow = nil }
+        guard pendingFollow == scope else { return }
+        pendingFollow = nil
+        attemptedLayouts.removeAll(keepingCapacity: true)
+        lastAttempt = nil
+    }
+
+    private var nextFollow: (ChatTailMeasurement, FollowLayout)? {
+        guard !isLiveScrolling, let measurement, pendingFollow == measurement.scope else { return nil }
+        let layout = FollowLayout(measurement)
+        guard !attemptedLayouts.contains(layout) else { return nil }
+        return (measurement, layout)
+    }
+
+    private func revealEstimatedEnd(after layout: FollowLayout, in scope: ChatTranscriptScope, tail: ChatTailTracker) {
+        // SwiftUI can leave a lazy target unmounted during a layout pass. Bring that region into view once per layout.
+        Task { @MainActor in
+            guard tail.following, !isLiveScrolling, pendingFollow == scope, lastAttempt == layout,
+                  let measurement, measurement.scope == scope, measurement.footerBottom == nil,
+                  FollowLayout(measurement) == layout, let scroll else { return }
+            align(measurement.content.height, measurement: measurement, in: scroll)
+        }
+    }
+
+    private func align(_ bottom: CGFloat, measurement: ChatTailMeasurement, in scroll: NSScrollView) {
+        guard let document = scroll.documentView else { return }
+        let offset = max(0, bottom - measurement.viewportHeight)
+        let distance = offset + measurement.content.minY
+        guard abs(distance) > 2 else { return }
+        let clip = scroll.contentView
+        let y = clip.bounds.minY + (document.isFlipped ? distance : -distance)
+        clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    private struct FollowLayout: Hashable {
+        let revision: UInt64
+        let width: CGFloat
+        let height: CGFloat
+        let viewportHeight: CGFloat
+        let footerBottom: CGFloat?
+
+        init(_ measurement: ChatTailMeasurement) {
+            revision = measurement.revision
+            width = measurement.content.width
+            height = measurement.content.height
+            viewportHeight = measurement.viewportHeight
+            footerBottom = measurement.footerBottom
+        }
     }
 }
 
