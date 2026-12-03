@@ -9,6 +9,8 @@ import {
   type ObjectValue,
   object,
   optionalString,
+  type ProviderModelDefault,
+  preferredProviderSelection,
   type RpcMessage,
   type SessionRecord,
   type SessionSelection,
@@ -108,37 +110,66 @@ export async function verifyRevision(cwd: string, value: unknown): Promise<void>
   check(dirty.code === 0 && !dirty.stdout.length, "remote build workspace is not clean");
 }
 
+export function applyPreferredBackendDefault(
+  models: ObjectValue[] | undefined,
+  fallbackModel: string,
+  fallbackEffort: string,
+  preferred: ProviderModelDefault | undefined,
+): { model: string; effort: string } {
+  if (!preferred || !models) return { model: fallbackModel, effort: fallbackEffort };
+  const spec = models.find((row) => row.model === preferred.model);
+  if (!spec) return { model: fallbackModel, effort: fallbackEffort };
+  const advertised = Array.isArray(spec.supportedReasoningEfforts)
+    ? spec.supportedReasoningEfforts.map((entry) => object(entry).reasoningEffort)
+    : undefined;
+  const effort =
+    (preferred.effort && (!advertised || advertised.includes(preferred.effort))
+      ? preferred.effort
+      : undefined) ??
+    (spec.model === fallbackModel && (!advertised || advertised.includes(fallbackEffort))
+      ? fallbackEffort
+      : optionalString(spec.defaultReasoningEffort));
+  return { model: preferred.model, effort };
+}
+
 export function selectModel(
   backend: AcpBackend,
   defaults: SessionSelection,
   requested: SessionSelection,
   codex: boolean,
+  preferred?: ProviderModelDefault,
 ) {
-  const model = requested.model ?? defaults.model ?? backend.model;
+  const base = applyPreferredBackendDefault(
+    backend.models,
+    backend.model,
+    backend.effort,
+    preferred,
+  );
+  const model = requested.model ?? defaults.model ?? base.model;
   const spec = backend.models?.find((row) => row.model === model);
-  check(spec || (!backend.models && model === backend.model), "model unavailable");
+  check(spec || (!backend.models && model === base.model), "model unavailable");
   const advertised = Array.isArray(spec?.supportedReasoningEfforts)
     ? spec.supportedReasoningEfforts.map((entry) => object(entry).reasoningEffort)
     : undefined;
   const effort =
     requested.effort ??
-    (model === (defaults.model ?? backend.model) ? defaults.effort : undefined) ??
-    (model === backend.model && (!advertised || advertised.includes(backend.effort))
-      ? backend.effort
+    (model === (defaults.model ?? base.model) ? defaults.effort : undefined) ??
+    (model === base.model && (!advertised || advertised.includes(base.effort))
+      ? base.effort
       : optionalString(spec?.defaultReasoningEffort));
   if (advertised)
     check(
       advertised.includes(effort) || (!advertised.length && !effort),
       "reasoning effort unavailable",
     );
-  else check(effort === backend.effort, "reasoning effort unavailable");
+  else check(effort === base.effort, "reasoning effort unavailable");
   const tiers = Array.isArray(spec?.serviceTiers)
     ? spec.serviceTiers.map((entry) => object(entry).id)
     : [];
   const configuredTier = backend.serviceTier;
   const chosen =
     requested.serviceTier ??
-    (model === (defaults.model ?? backend.model) ? defaults.serviceTier : undefined) ??
+    (model === (defaults.model ?? base.model) ? defaults.serviceTier : undefined) ??
     (codex &&
     model === backend.model &&
     (configuredTier === "default" || tiers.includes(configuredTier))
@@ -197,17 +228,22 @@ export async function connectBackend(
       cursor = next;
     } while (cursor);
     const config = optionalObject(object(await rpc.call("config/read", {})).config),
-      model =
+      fallbackModel =
         models.find((m) => m.model === config.model) ??
         models.find((m) => m.isDefault === true) ??
         models[0];
-    check(model, "owner model unavailable");
+    check(fallbackModel, "owner model unavailable");
+    const initialSelection = applyPreferredBackendDefault(
+      models,
+      string(fallbackModel.model),
+      optionalString(config.model_reasoning_effort) ||
+        optionalString(fallbackModel.defaultReasoningEffort),
+      preferredProviderSelection(record.provider, record.delegation !== undefined),
+    );
     const backend: AcpBackend = {
       thread,
-      model: string(model.model),
-      effort:
-        optionalString(config.model_reasoning_effort) ||
-        optionalString(model.defaultReasoningEffort),
+      model: initialSelection.model,
+      effort: initialSelection.effort,
       models,
       ...(typeof config.service_tier === "string" ? { serviceTier: config.service_tier } : {}),
       ...(Array.isArray(config.session_settings)

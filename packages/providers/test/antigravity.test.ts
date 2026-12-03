@@ -46,3 +46,38 @@ test("Antigravity waits for the native prompt result without a turn deadline", a
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Antigravity applies bundled gemini-4-neon xhigh default on new sessions when advertised", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-antigravity-neon-test-"));
+  const agy = new Antigravity({
+    command: [
+      "env",
+      `HOME=${root}`,
+      "KITE_FIXTURE_AGY_SIGNED_IN=1",
+      "KITE_FIXTURE_AGY_WITH_NEON=1",
+      process.execPath,
+      resolve("packages/host/test/fixtures/antigravity.ts"),
+    ],
+    cwd: root,
+    model: "gemini-pro",
+    route: "fixture",
+    event: () => {},
+    permission: () => {
+      throw new Error("unexpected permission request");
+    },
+    persist: () => {},
+  });
+  try {
+    await agy.initialize();
+    expect(agy.currentModel).toBe("gemini-4-neon");
+    expect(agy.currentEffort).toBe("xhigh");
+    expect(agy.models.find((row) => row.model === "gemini-4-neon")).toMatchObject({
+      isDefault: true,
+      defaultReasoningEffort: "xhigh",
+    });
+  } finally {
+    agy.close();
+    await agy.rpc.child.exited;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

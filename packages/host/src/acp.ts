@@ -21,6 +21,7 @@ import {
   parse,
   REMOTE_SESSION_STATES,
   type RpcMessage,
+  RUNTIME_DEFAULTS,
   SESSION_ID,
   sessionParent,
   string,
@@ -410,14 +411,17 @@ const operations = {
   spawn: {
     method: "session/new",
     description:
-      "Create a session under the verified Kite parent or an explicitly supplied parent. Omit peer to choose by capacity.",
-    schema: schema(["cwd", "provider"], {
+      "Create a session under the verified Kite parent or an explicitly supplied parent. Omit peer to choose by capacity; omit provider/model/effort to use Kite's runtime subtask defaults.",
+    schema: schema(["cwd"], {
       peer: {
         ...textField,
         description: "Optional execution peer. The result identifies the selected peer.",
       },
       cwd: textField,
-      provider: choices(...CHAT_PROVIDERS),
+      provider: {
+        ...choices(...CHAT_PROVIDERS),
+        description: `Optional provider (defaults to ${RUNTIME_DEFAULTS.subtask.provider}).`,
+      },
       title: textField,
       ...selectionFields,
       parent: schema(["machine", "sessionId"], {
@@ -710,12 +714,13 @@ async function sessionControl(
       writeLock,
       worktreeIsolated,
     } = params;
-    check(isChatProvider(provider), "invalid remote provider");
+    const resolvedProvider = provider === undefined ? RUNTIME_DEFAULTS.subtask.provider : provider;
+    check(isChatProvider(resolvedProvider), "invalid remote provider");
     const parent = await spawnParent(params);
     const directory = string(cwd);
     const destination =
       name === undefined
-        ? await defaultPeer(file, provider, boundedString(directory, 4096), signal)
+        ? await defaultPeer(file, resolvedProvider, boundedString(directory, 4096), signal)
         : { name: string(name), target: peer(file, string(name)) };
     try {
       const result = await controlPeer(
@@ -728,7 +733,7 @@ async function sessionControl(
           _meta: {
             kite: {
               controlPlaneVersion: 2,
-              provider,
+              provider: resolvedProvider,
               title,
               model,
               effort,
@@ -1006,18 +1011,23 @@ export async function acpMain(argv: string[]): Promise<void> {
     }
     const port = Number(values.port);
     check(Number.isInteger(port) && port >= 0 && port <= 65535, "invalid ACP port");
-    const defaultProvider = values.provider ?? "codex";
     const machine = process.env.KITE_ACP_MACHINE || hostname();
     check(
-      values.workspace?.length && isChatProvider(defaultProvider),
+      values.workspace?.length &&
+        (values.provider === undefined || isChatProvider(values.provider)),
       "ACP serve requires workspace roots and a supported default provider",
     );
     const newSessionProviders = (await providers())
       .map(object)
       .map((row) => optionalString(row.id))
       .filter(isChatProvider);
+    const defaultProvider =
+      values.provider ??
+      (newSessionProviders.includes(RUNTIME_DEFAULTS.subtask.provider)
+        ? RUNTIME_DEFAULTS.subtask.provider
+        : (newSessionProviders[0] ?? RUNTIME_DEFAULTS.subtask.provider));
     check(
-      newSessionProviders.includes(defaultProvider),
+      isChatProvider(defaultProvider) && newSessionProviders.includes(defaultProvider),
       "the default ACP provider is not verified on this host",
     );
     const node = process.env.KITE_ACP_NODE;

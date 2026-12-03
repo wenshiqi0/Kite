@@ -2,6 +2,7 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     for input in [
+        "kite.defaults.json",
         "packages",
         "scripts/build-host.ts",
         "bun.lock",

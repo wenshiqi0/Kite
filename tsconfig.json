@@ -6,7 +6,11 @@
     "noImplicitReturns": true, "noFallthroughCasesInSwitch": true,
     "noUnusedLocals": true, "noUnusedParameters": true,
     "verbatimModuleSyntax": true, "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "paths": {
+      "kite/kite.defaults.json": ["./kite.defaults.json"]
+    },
     "skipLibCheck": true
   },
-  "include": ["packages/**/*.ts", "scripts/**/*.ts"]
+  "include": ["packages/**/*.ts", "scripts/**/*.ts", "kite.defaults.json"]
 }

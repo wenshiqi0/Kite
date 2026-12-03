@@ -1,0 +1,17 @@
+{
+  "subtask": {
+    "provider": "antigravity",
+    "model": "gemini-4-neon",
+    "effort": "xhigh"
+  },
+  "providers": {
+    "antigravity": {
+      "model": "gemini-4-neon",
+      "effort": "xhigh"
+    },
+    "codex": {
+      "model": "gpt-6.2-sol",
+      "effort": "max"
+    }
+  }
+}

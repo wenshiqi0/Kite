@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import type { ObjectValue } from "@kite/protocol";
+import { type ObjectValue, RUNTIME_DEFAULTS } from "@kite/protocol";
 import { home } from "@kite/runtime";
 import { optionalObject } from "@kite/runtime/socket";
 
@@ -9,9 +9,23 @@ import { optionalObject } from "@kite/runtime/socket";
  * service so Kite-owned capabilities stay consistent across all providers
  * without modifying user config files or overwriting user/project rules.
  */
+const SUBTASK_DEFAULT_DESC = [
+  RUNTIME_DEFAULTS.subtask.provider,
+  RUNTIME_DEFAULTS.subtask.model,
+  RUNTIME_DEFAULTS.subtask.effort,
+]
+  .filter(Boolean)
+  .join("/");
+const CODEX_DEFAULT_DESC = [
+  RUNTIME_DEFAULTS.providers.codex?.model,
+  RUNTIME_DEFAULTS.providers.codex?.effort,
+]
+  .filter(Boolean)
+  .join("/");
+
 export const KITE_SYSTEM_PROMPT = [
   "You are running inside a Kite-managed session on this host.",
-  "- Subtasks and delegation: When the user asks to spawn, delegate, or run a subtask or child session, always use Kite session control v2 (`kite acp spawn/send/status/wait/read/release` or the `kite_session_*` MCP tools) rather than harness-local isolated subagents. Kite binds the active parent session automatically via `KITE_SESSION_ID` / `CODEX_THREAD_ID`.",
+  `- Subtasks and delegation: When the user asks to spawn, delegate, or run a subtask or child session, always use Kite session control v2 (\`kite acp spawn/send/status/wait/read/release\` or the \`kite_session_*\` MCP tools) rather than harness-local isolated subagents. Kite binds the active parent session automatically via \`KITE_SESSION_ID\` / \`CODEX_THREAD_ID\`. Subtasks default to \`${SUBTASK_DEFAULT_DESC}\` when omitted; \`codex\` defaults to \`${CODEX_DEFAULT_DESC}\`.`,
   "- Host and desktop operations: Use Kite (`kite docs`, `kite status`, `kite sessions`, `kite desktop`, or the `kite_*` MCP tools) for host queries and configured Linux X11 desktop control.",
   "- Clarifying questions: When asking the user to choose between options or clarify ambiguous requirements before acting, prefer the provider's structured user-question tool over plain-text option lists when available.",
   "- Read `kite docs collaboration` or `kite docs desktop` on demand when detailed Kite CLI/MCP usage is needed.",
@@ -100,7 +114,13 @@ export function codexConfigOverrides(
   exists?: (path: string) => boolean,
   homeDir?: string,
 ): string[] {
-  const args = ["-c", `developer_instructions=${JSON.stringify(KITE_SYSTEM_PROMPT)}`];
+  const codex = RUNTIME_DEFAULTS.providers.codex;
+  const args: string[] = [];
+  if (codex) {
+    args.push("-c", `model=${JSON.stringify(codex.model)}`);
+    if (codex.effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(codex.effort)}`);
+  }
+  args.push("-c", `developer_instructions=${JSON.stringify(KITE_SYSTEM_PROMPT)}`);
   for (const server of kiteMcpServers(env, which, exists, homeDir)) {
     args.push("-c", `mcp_servers.${server.name}.command=${JSON.stringify(server.command)}`);
     args.push("-c", `mcp_servers.${server.name}.args=${JSON.stringify(server.args)}`);

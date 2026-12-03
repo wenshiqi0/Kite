@@ -9,9 +9,11 @@ import {
   kiteMcpServers,
 } from "../src/kite-context";
 
-test("KITE_SYSTEM_PROMPT covers subtasks, host/desktop, and structured questions", () => {
+test("KITE_SYSTEM_PROMPT covers subtasks, runtime defaults, host/desktop, and structured questions", () => {
   expect(KITE_SYSTEM_PROMPT).toContain("kite acp");
   expect(KITE_SYSTEM_PROMPT).toContain("kite_session_*");
+  expect(KITE_SYSTEM_PROMPT).toContain("antigravity/gemini-4-neon/xhigh");
+  expect(KITE_SYSTEM_PROMPT).toContain("gpt-6.2-sol/max");
   expect(KITE_SYSTEM_PROMPT).toContain("kite desktop");
   expect(KITE_SYSTEM_PROMPT).toContain("structured user-question tool");
 });
@@ -114,7 +116,7 @@ test("system prompt metadata is capability-gated for Antigravity and generic ACP
   });
 });
 
-test("codexConfigOverrides emits developer_instructions and Kite MCP overrides", () => {
+test("codexConfigOverrides emits runtime model defaults, developer_instructions, and Kite MCP overrides", () => {
   const args = codexConfigOverrides(
     {},
     () => "/home/u/.local/bin/kite",
@@ -122,6 +124,10 @@ test("codexConfigOverrides emits developer_instructions and Kite MCP overrides",
     "/home/u",
   );
   expect(args).toEqual([
+    "-c",
+    'model="gpt-6.2-sol"',
+    "-c",
+    'model_reasoning_effort="max"',
     "-c",
     `developer_instructions=${JSON.stringify(KITE_SYSTEM_PROMPT)}`,
     "-c",

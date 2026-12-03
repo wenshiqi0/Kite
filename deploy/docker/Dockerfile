@@ -46,7 +46,7 @@ FROM rust:1.97.1-bookworm AS build
 COPY --from=runtime /usr/local/bin/bun /usr/local/bin/bun
 RUN apt-get update && apt-get install -y --no-install-recommends cmake pkg-config libopus-dev libx11-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml Cargo.lock package.json bun.lock bunfig.toml tsconfig.json ./
+COPY Cargo.toml Cargo.lock package.json bun.lock bunfig.toml tsconfig.json kite.defaults.json ./
 COPY crates ./crates
 COPY packages ./packages
 COPY scripts ./scripts
