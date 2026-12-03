@@ -16,6 +16,7 @@ struct ChatPane: View {
                 revision: model.messageRevision,
                 request: model.questionReopenTarget,
                 didScrollToRequest: { model.clearQuestionReopen(for: $0) },
+                didCancelScrollToRequest: { model.clearQuestionReopen(for: $0) },
                 entries: model.chatEntries
             ) { entry, hold in
                 ChatEntryRow(model: model, entry: entry, context: context, working: working,
@@ -33,11 +34,11 @@ struct ChatPane: View {
                 }
                 if let approval = state?.approval, destination.agent != nil {
                     ApprovalCard(model: model, approval: approval, target: destination)
-                        .id(ChatRequestTarget(destination: destination, request: approval.id))
+                        .chatRequestScrollTarget(ChatRequestTarget(destination: destination, request: approval.id))
                 }
                 if let question = state?.question, destination.agent != nil {
                     QuestionCard(model: model, question: question, target: destination)
-                        .id(ChatRequestTarget(destination: destination, request: question.id))
+                        .chatRequestScrollTarget(ChatRequestTarget(destination: destination, request: question.id))
                 }
                 if let phase = state?.responsePhase, phase != .idle {
                     if phase == .failed {

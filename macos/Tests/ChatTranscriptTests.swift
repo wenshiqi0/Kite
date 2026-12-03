@@ -440,7 +440,10 @@ final class ChatTranscriptTests: XCTestCase {
         window.ignoresMouseEvents = true
         window.contentView = hosting
         window.orderBack(nil)
-        defer { window.close() }
+        defer {
+            fixture.onReveal = nil
+            window.close()
+        }
 
         func initialGeometry() -> String {
             nativeView(NSScrollView.self, in: hosting).map { transcriptGeometry(in: $0) } ?? "No scroll view in \(hosting.bounds)"
@@ -496,17 +499,78 @@ final class ChatTranscriptTests: XCTestCase {
             return probe.map { $0.convert($0.bounds, to: document).maxY - scroll.documentVisibleRect.minY }
         }
 
+        var acknowledgedBottom: CGFloat?
+        fixture.onReveal = { acknowledgedBottom = questionBottomInViewport() }
         fixture.request = TranscriptRowsFixture.question
         let questionLayout = "Expected the requested question to align with the bottom of the viewport"
-        try await waitForLayout(hosting, describing: questionLayout) {
+        try await waitForLayout(hosting, describing: "\(questionLayout). Card bottom \(String(describing: questionBottomInViewport())). \(transcriptGeometry(in: scroll))") {
             guard fixture.revealed == TranscriptRowsFixture.question,
                   let questionBottom = questionBottomInViewport() else { return false }
             return abs(questionBottom - scroll.documentVisibleRect.height) <= 2
         }
+        XCTAssertEqual(try XCTUnwrap(acknowledgedBottom), scroll.documentVisibleRect.height, accuracy: 2)
         let questionBottom = try XCTUnwrap(questionBottomInViewport())
         fixture.count += 4
         try await waitForLayout(hosting) { document.bounds.height >= priorHeight + 440 }
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
         XCTAssertEqual(try XCTUnwrap(questionBottomInViewport()), questionBottom, accuracy: 2)
+    }
+
+    @MainActor
+    func testInitialQuestionRequestWaitsForItsCardAndCanBeRetriedAfterUserScroll() async throws {
+        let fixture = TranscriptRowsFixture()
+        fixture.showsQuestion = false
+        fixture.request = TranscriptRowsFixture.question
+        let (hosting, window) = presentTranscriptFixture(TranscriptFixtureView(fixture: fixture))
+        defer {
+            fixture.onReveal = nil
+            window.close()
+        }
+
+        try await waitForLayout(hosting, describing: "Expected the transcript to mount before its question") {
+            nativeView(NSScrollView.self, in: hosting)?.documentView != nil
+        }
+        let scroll = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let document = try XCTUnwrap(scroll.documentView)
+        func card() -> NSView? {
+            nativeView(NSView.self, in: document) { $0.identifier == TranscriptRowsFixture.questionProbe }
+        }
+        var acknowledgements: [CGFloat] = []
+        fixture.onReveal = {
+            guard let card = card() else { return XCTFail("The card must be mounted when its position is acknowledged") }
+            acknowledgements.append(card.convert(card.bounds, to: document).maxY - scroll.documentVisibleRect.maxY)
+        }
+        XCTAssertNil(fixture.revealed)
+
+        fixture.showsQuestion = true
+        try await waitForLayout(hosting, describing: "Expected the initial request to wait for the card and align") {
+            fixture.revealed == TranscriptRowsFixture.question
+        }
+        XCTAssertEqual(acknowledgements.count, 1)
+        XCTAssertEqual(try XCTUnwrap(acknowledgements.first), 0, accuracy: 2)
+
+        fixture.showsQuestion = false
+        fixture.request = TranscriptRowsFixture.question
+        try await waitForLayout(hosting, describing: "Expected the card to leave the layout before retrying") { card() == nil }
+        let gesture = TranscriptLiveScroll(in: scroll)
+        try scrollTranscript(scroll, .began)
+        try scrollTranscript(scroll, .changed, vertical: 44)
+        try await waitForLayout(hosting, describing: "Expected the user wheel to cancel the outstanding request") {
+            gesture.scrolled && fixture.cancelled == TranscriptRowsFixture.question
+        }
+        try scrollTranscript(scroll, .ended)
+        try await waitForLayout(hosting) { gesture.ended }
+        XCTAssertNil(fixture.request)
+        XCTAssertEqual(acknowledgements.count, 1)
+
+        fixture.showsQuestion = true
+        try await waitForLayout(hosting, describing: "Expected the card to mount again") { card() != nil }
+        XCTAssertEqual(acknowledgements.count, 1)
+        fixture.request = TranscriptRowsFixture.question
+        try await waitForLayout(hosting, describing: "Expected a fresh click on the same question to align") {
+            acknowledgements.count == 2
+        }
+        XCTAssertEqual(try XCTUnwrap(acknowledgements.last), 0, accuracy: 2)
     }
 
     @MainActor
@@ -881,7 +945,10 @@ private final class TranscriptRowsFixture: ObservableObject {
     static let questionProbe = NSUserInterfaceItemIdentifier("transcript-question-fixture")
     @Published var count = 100
     @Published var request: ChatRequestTarget?
+    @Published var showsQuestion = true
     var revealed: ChatRequestTarget?
+    var cancelled: ChatRequestTarget?
+    var onReveal: (() -> Void)?
 }
 
 private struct TranscriptFixtureView: View {
@@ -890,17 +957,37 @@ private struct TranscriptFixtureView: View {
     var body: some View {
         ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "scroll"),
                                revision: UInt64(fixture.count), request: fixture.request,
-                               didScrollToRequest: { fixture.revealed = $0 },
+                               didScrollToRequest: { target in
+                                   fixture.revealed = target
+                                   fixture.onReveal?()
+                                   if fixture.request == target { fixture.request = nil }
+                               },
+                               didCancelScrollToRequest: { target in
+                                   fixture.cancelled = target
+                                   if fixture.request == target { fixture.request = nil }
+                               },
                                entries: (0..<fixture.count).map(TranscriptFixtureRow.init(id:))) { entry, _ in
-            let index = entry.id
-            Text("Message \(index)")
+            Text("Message \(entry.id)")
                 .frame(maxWidth: .infinity, alignment: .leading).frame(height: 28)
-                .background {
-                    if index == 24 { TranscriptLayoutProbe(identifier: TranscriptRowsFixture.questionProbe) }
-                }
-                .id(index == 24 ? AnyHashable(TranscriptRowsFixture.question) : AnyHashable(index))
         } trailing: { _ in
-            EmptyView()
+            if fixture.showsQuestion {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Question", systemImage: "questionmark.bubble")
+                    Text("How should we continue?")
+                    Button("Use this option") {}
+                    Button("Answer") {}
+                }
+                .frame(maxWidth: .infinity, minHeight: 114, alignment: .topLeading)
+                .padding(12)
+                .background(TranscriptLayoutProbe(identifier: TranscriptRowsFixture.questionProbe))
+                .chatRequestScrollTarget(TranscriptRowsFixture.question)
+            }
+
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Responding").font(.caption)
+            }
+            .frame(height: 48)
         }
     }
 }
