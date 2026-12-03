@@ -76,6 +76,11 @@ pub struct Record {
     pub delegation: Option<SessionDelegation>,
 }
 impl Record {
+    pub fn is_delegated_child(&self) -> bool {
+        self.delegation
+            .as_ref()
+            .is_some_and(|delegation| delegation.parent.is_some())
+    }
     pub fn matches(&self, agent: &Agent) -> bool {
         self.reference
             .as_ref()
@@ -222,6 +227,25 @@ impl<'a> Repository<'a> {
         })
         .await
         .map(|(c, ())| c)
+    }
+    pub async fn archive_and_release(&self, id: &str, herdr: &str) -> Result<Catalog, Error> {
+        let output = self
+            .ssh
+            .exec(
+                &composer::helper_command(&format!(
+                    "session-archive-release --id {} --herdr {}",
+                    composer::quote(id),
+                    composer::quote(herdr),
+                )),
+                &[],
+            )
+            .await?;
+        if output.exit_status != Some(0) || output.stdout.len() > 1024 * 1024 {
+            return Err(Error::Remote(
+                "session archive release failed; refresh sessions before retrying".into(),
+            ));
+        }
+        Ok(serde_json::from_slice(&output.stdout)?)
     }
     pub async fn delete(&self, id: &str, herdr: &str) -> Result<Catalog, Error> {
         let output = self

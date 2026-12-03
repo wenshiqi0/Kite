@@ -710,6 +710,7 @@ impl Node {
                             action == "catalog-write"
                                 || action == "session-facts"
                                 || action == "session-delete"
+                                || action == "session-archive-release"
                         })
                     {
                         self.lifecycle_wake.notify_one();
@@ -1049,6 +1050,7 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     | "catalog-write"
                     | "session-open"
                     | "session-delete"
+                    | "session-archive-release"
                     | "session-facts"
                     | "image-read"
                     | "attachment-read"
@@ -1290,6 +1292,13 @@ mod tests {
         for args in [
             vec![
                 "session-delete".into(),
+                "--id".into(),
+                "a".repeat(32),
+                "--herdr".into(),
+                "/bin/sh".into(),
+            ],
+            vec![
+                "session-archive-release".into(),
                 "--id".into(),
                 "a".repeat(32),
                 "--herdr".into(),

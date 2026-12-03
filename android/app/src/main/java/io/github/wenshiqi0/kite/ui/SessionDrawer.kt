@@ -64,7 +64,7 @@ fun SessionDrawer(vm: HostCheckViewModel, state: CoreSnapshot?, close: () -> Uni
         val host = hosts[key.hostId] ?: return@mapNotNull null
         val session = sessionsByHost[key.hostId]?.get(key.sessionId) ?: return@mapNotNull null
         val selected = state?.selectedHost == host.id && state.selectedSession == session.id
-        val visible = session.archived == archived && (search.isNotEmpty() || archived || !session.delegatedChild || selected)
+        val visible = session.archived == archived && (search.isNotEmpty() || !session.delegatedChild || selected)
         val row = DrawerSession(host, session, workspaces[host.id]?.connection == ConnectionStatus.CONNECTED)
         row.takeIf { visible && it.matches(search) }
     }

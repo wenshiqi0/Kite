@@ -167,7 +167,7 @@ struct WorkspaceView: View {
             guard let host = hosts[key.hostId], let session = sessions[key.hostId]?[key.sessionId],
                   session.archived == model.showArchived else { return nil }
             let selected = snapshot.selectedHost == key.hostId && snapshot.selectedSession == key.sessionId
-            if session.delegatedChild && !model.showArchived && query.isEmpty && !selected { return nil }
+            if session.delegatedChild && query.isEmpty && !selected { return nil }
             guard matches(query, session: session, host: host, hosts: hosts) else { return nil }
             return SessionRow(host: host, session: session, connection: connections[key.hostId] ?? .disconnected)
         }

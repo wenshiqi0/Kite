@@ -469,7 +469,67 @@ impl ClientCore {
         id: String,
         archived: bool,
     ) -> Result<(), AppError> {
-        self.runtime(&host)?.archive_session(id, archived).await
+        self.runtime(&host)?
+            .archive_session(id.clone(), archived)
+            .await?;
+        if !archived {
+            return Ok(());
+        }
+        let snapshot = self.snapshot();
+        let children = super::subagent_history::descendants(
+            &snapshot.host_connections,
+            &snapshot.hosts,
+            &host,
+            &id,
+        );
+        let mut first_error = None;
+        for (child_host, child_id) in children {
+            let Some(workspace) = snapshot
+                .host_connections
+                .iter()
+                .find(|entry| entry.host_id == child_host)
+            else {
+                continue;
+            };
+            if workspace.connection != ConnectionPhase::Connected {
+                continue;
+            }
+            let Some(session) = workspace
+                .sessions
+                .iter()
+                .find(|record| record.id == child_id)
+            else {
+                continue;
+            };
+            if session.archived && session.agent_id.is_none() {
+                continue;
+            }
+            match self.runtime(&child_host) {
+                Ok(runtime) => {
+                    if let Err(error) = runtime.archive_and_release_session(child_id.clone()).await
+                    {
+                        log::warn!(
+                            "failed to archive and release child session {child_host}/{child_id}: {error}"
+                        );
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "failed to locate runtime for child session {child_host}/{child_id}: {error}"
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
     }
     pub async fn create_session(
         &self,

@@ -10,11 +10,107 @@ pub struct SubagentInspection {
     pub has_older: bool,
 }
 
+fn resolve_parent(
+    workspaces: &[HostConnection],
+    hosts: &[Host],
+    child_host: usize,
+    child_row: usize,
+) -> Option<(usize, usize)> {
+    let parent = workspaces[child_host].sessions[child_row]
+        .delegation
+        .as_ref()?
+        .parent
+        .as_ref()?;
+    let exact = workspaces
+        .iter()
+        .position(|entry| entry.host_id == parent.machine);
+    let mut candidates = workspaces.iter().enumerate().filter_map(|(index, entry)| {
+        let machine_matches = exact.map_or_else(
+            || {
+                entry.machine.as_deref() == Some(parent.machine.as_str())
+                    || hosts
+                        .iter()
+                        .any(|host| host.id == entry.host_id && host.host == parent.machine)
+            },
+            |exact| exact == index,
+        );
+        if !machine_matches {
+            return None;
+        }
+        let row = entry.sessions.iter().position(|record| {
+            record.id == parent.session_id
+                && parent
+                    .provider
+                    .as_ref()
+                    .is_none_or(|provider| &record.provider == provider)
+        })?;
+        Some((index, row))
+    });
+    let (host, row) = candidates.next()?;
+    if candidates.next().is_some() || (host, row) == (child_host, child_row) {
+        return None;
+    }
+    Some((host, row))
+}
+
+pub(super) fn descendants(
+    workspaces: &[HostConnection],
+    hosts: &[Host],
+    root_host: &str,
+    root_session: &str,
+) -> Vec<(String, String)> {
+    let Some(start) = workspaces.iter().enumerate().find_map(|(host_idx, entry)| {
+        (entry.host_id == root_host).then(|| {
+            entry
+                .sessions
+                .iter()
+                .position(|record| record.id == root_session)
+                .map(|row| (host_idx, row))
+        })?
+    }) else {
+        return Vec::new();
+    };
+    let mut visited = BTreeSet::from([start]);
+    let mut frontier = vec![start];
+    let mut found = Vec::new();
+    while !frontier.is_empty() && found.len() < 1024 {
+        let mut next = Vec::new();
+        for (parent_host, parent_row) in frontier {
+            for (child_host, workspace) in workspaces.iter().enumerate() {
+                for (child_row, child) in workspace.sessions.iter().enumerate() {
+                    if visited.contains(&(child_host, child_row)) {
+                        continue;
+                    }
+                    if resolve_parent(workspaces, hosts, child_host, child_row)
+                        == Some((parent_host, parent_row))
+                    {
+                        visited.insert((child_host, child_row));
+                        next.push((child_host, child_row));
+                        found.push((workspace.host_id.clone(), child.id.clone()));
+                        if found.len() >= 1024 {
+                            break;
+                        }
+                    }
+                }
+                if found.len() >= 1024 {
+                    break;
+                }
+            }
+        }
+        frontier = next;
+    }
+    found.reverse();
+    found
+}
+
 pub(super) fn associate(workspaces: &mut [HostConnection], hosts: &[Host]) {
     for workspace in workspaces.iter_mut() {
         for record in &mut workspace.sessions {
             record.associated_tasks = record.subagents.iter().cloned().map(Into::into).collect();
-            record.delegated_child = false;
+            record.delegated_child = record
+                .delegation
+                .as_ref()
+                .is_some_and(|group| group.parent.is_some());
         }
     }
     let mut links = Vec::new();
@@ -26,36 +122,26 @@ pub(super) fn associate(workspaces: &mut [HostConnection], hosts: &[Host]) {
             let Some(parent) = &delegation.parent else {
                 continue;
             };
-            let exact = workspaces
-                .iter()
-                .position(|entry| entry.host_id == parent.machine);
-            let mut candidates = workspaces.iter().enumerate().filter_map(|(index, entry)| {
-                let machine_matches = exact.map_or_else(
-                    || {
-                        entry.machine.as_deref() == Some(parent.machine.as_str())
-                            || hosts
-                                .iter()
-                                .any(|host| host.id == entry.host_id && host.host == parent.machine)
-                    },
-                    |exact| exact == index,
-                );
-                if !machine_matches {
-                    return None;
-                }
-                let row = entry.sessions.iter().position(|record| {
-                    record.id == parent.session_id
-                        && parent
-                            .provider
-                            .as_ref()
-                            .is_none_or(|provider| &record.provider == provider)
-                })?;
-                Some((index, row))
-            });
-            let Some((host, row)) = candidates.next() else {
+            let Some((host, row)) = resolve_parent(workspaces, hosts, child_host, child_row) else {
                 continue;
             };
-            if candidates.next().is_some() || (host, row) == (child_host, child_row) {
-                continue;
+            let mut root = None;
+            if workspaces[host].sessions[row].delegated_child {
+                let mut cur = (host, row);
+                let mut seen = BTreeSet::from([(child_host, child_row), cur]);
+                while seen.len() <= 32 {
+                    let Some(ancestor) = resolve_parent(workspaces, hosts, cur.0, cur.1) else {
+                        break;
+                    };
+                    if !seen.insert(ancestor) {
+                        break;
+                    }
+                    cur = ancestor;
+                    if !workspaces[cur.0].sessions[cur.1].delegated_child {
+                        root = Some(cur);
+                        break;
+                    }
+                }
             }
             let connected = workspace.connection == ConnectionPhase::Connected;
             let target = AssociatedSession {
@@ -88,18 +174,26 @@ pub(super) fn associate(workspaces: &mut [HostConnection], hosts: &[Host]) {
                 },
                 session: Some(target),
             };
-            links.push((host, row, child_host, child_row, task));
+            links.push((host, row, root, task));
         }
     }
-    for (host, row, child_host, child_row, task) in links {
-        let parent = &mut workspaces[host].sessions[row];
-        let visible = !parent.archived
-            && parent
-                .delegation
-                .as_ref()
-                .is_none_or(|group| group.parent.is_none());
-        parent.associated_tasks.push(task);
-        workspaces[child_host].sessions[child_row].delegated_child = visible;
+    for (host, row, root, task) in links {
+        let direct = &mut workspaces[host].sessions[row].associated_tasks;
+        if !direct
+            .iter()
+            .any(|existing| existing.activity.id == task.activity.id)
+        {
+            direct.push(task.clone());
+        }
+        if let Some((root_host, root_row)) = root {
+            let ancestor = &mut workspaces[root_host].sessions[root_row].associated_tasks;
+            if !ancestor
+                .iter()
+                .any(|existing| existing.activity.id == task.activity.id)
+            {
+                ancestor.push(task);
+            }
+        }
     }
 }
 
@@ -333,6 +427,96 @@ mod tests {
                 .activity
                 .status,
             "question"
+        );
+    }
+
+    #[test]
+    fn delegated_children_stay_hidden_across_archived_nested_and_missing_parents() {
+        use kite_agent::sessions::{DelegationPolicy, SessionDelegation, SessionParent};
+
+        let mut parent = record();
+        parent.archived = true;
+        let mut child = Record::draft("child".into(), "ply".into(), "Child".into(), None, 2);
+        child.delegation = Some(SessionDelegation {
+            parent: Some(SessionParent {
+                machine: "parent-host".into(),
+                session_id: parent.id.clone(),
+                provider: Some("codex".into()),
+            }),
+            label: Some("Child task".into()),
+            role: Some("builder".into()),
+            policy: DelegationPolicy::HumanInTheLoop,
+            worktree_isolated: None,
+            write_lock: None,
+        });
+        let mut grandchild = Record::draft(
+            "grandchild".into(),
+            "antigravity".into(),
+            "Grandchild".into(),
+            None,
+            3,
+        );
+        grandchild.delegation = Some(SessionDelegation {
+            parent: Some(SessionParent {
+                machine: "child-host".into(),
+                session_id: child.id.clone(),
+                provider: Some("ply".into()),
+            }),
+            label: Some("Grandchild task".into()),
+            role: Some("reviewer".into()),
+            policy: DelegationPolicy::Strict,
+            worktree_isolated: None,
+            write_lock: None,
+        });
+        let mut orphan = Record::draft("orphan".into(), "dsh".into(), "Orphan".into(), None, 4);
+        orphan.delegation = Some(SessionDelegation {
+            parent: Some(SessionParent {
+                machine: "deleted-host".into(),
+                session_id: "missing-parent".into(),
+                provider: None,
+            }),
+            label: Some("Orphan task".into()),
+            role: None,
+            policy: DelegationPolicy::Strict,
+            worktree_isolated: None,
+            write_lock: None,
+        });
+        let workspace = |host: &str, records: Vec<Record>| HostConnection {
+            host_id: host.into(),
+            machine: Some(host.into()),
+            connection: ConnectionPhase::Connected,
+            connection_step: ConnectionStep::Idle,
+            failure: None,
+            resources: None,
+            sessions: sessions::views(&records, &[], SessionSort::Newest),
+            selected_session: None,
+            providers: vec![],
+            session_sort: SessionSort::Newest,
+        };
+        let mut workspaces = [
+            workspace("parent-host", vec![parent.clone()]),
+            workspace("child-host", vec![child.clone(), orphan]),
+            workspace("grandchild-host", vec![grandchild.clone()]),
+        ];
+        associate(&mut workspaces, &[]);
+        // Every session with delegation.parent remains a delegated_child regardless of parent state.
+        assert!(!workspaces[0].sessions[0].delegated_child);
+        assert!(workspaces[1].sessions.iter().all(|s| s.delegated_child));
+        assert!(workspaces[2].sessions[0].delegated_child);
+        // Root parent receives both child and grandchild in its flat associated tasks list.
+        let root_ids: Vec<_> = workspaces[0].sessions[0]
+            .associated_tasks
+            .iter()
+            .filter_map(|t| t.session.as_ref().map(|s| s.session_id.as_str()))
+            .collect();
+        assert_eq!(root_ids, vec!["child", "grandchild"]);
+        // Descendants are returned leaves-first for cascading archive/stop.
+        assert_eq!(
+            descendants(&workspaces, &[], "parent-host", &parent.id),
+            vec![
+                ("grandchild-host".into(), "grandchild".into()),
+                ("child-host".into(), "child".into()),
+            ]
         );
     }
 }

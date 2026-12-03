@@ -13,6 +13,7 @@ import {
   type LifecycleFact,
   lifecycleReap,
   managedLifecycleFact,
+  sessionArchiveRelease,
 } from "../src/lifecycle";
 
 let root = "",
@@ -266,4 +267,96 @@ test("managed snapshots require the matching process identity and saved native c
   expect((await managedLifecycleFact(r)).idle).toBe(false);
   writeFileSync(join(path, "state.json"), JSON.stringify({ ...state, start_ticks: "invalid" }));
   await expect(managedLifecycleFact(r)).rejects.toThrow("identity changed");
+});
+
+test("sessionArchiveRelease interrupts active work, releases the owner and keeps the archived record", async () => {
+  const r = { ...record(), archived: false };
+  await catalogWrite({ version: 1, revision: 0, sessions: [r] });
+  let running = true;
+  let active = true;
+  let interrupted = "";
+  let released = 0;
+  let terminated = 0;
+  const catalog = await sessionArchiveRelease(r.id, "unused", {
+    present: async () => running,
+    inspect: async () =>
+      active ? { state: "working", activeTurnId: "turn-1" } : { state: "idle" },
+    interrupt: async (_row, turnId) => {
+      interrupted = turnId;
+      active = false;
+    },
+    lifecycle: {
+      dsh: adapter(owned(r), () => {
+        released++;
+        running = false;
+      }),
+    },
+    terminators: {
+      dsh: {
+        ownerLock: () => join(root, "owner.lock"),
+        sharesOwner: (a, b) => same(a.reference, b.reference),
+        terminate: async () => {
+          terminated++;
+          return undefined;
+        },
+      },
+    },
+    cancelTimeoutMs: 500,
+  });
+  expect(interrupted).toBe("turn-1");
+  expect(released).toBe(1);
+  expect(terminated).toBe(0);
+  expect(catalog.sessions).toHaveLength(1);
+  expect(catalog.sessions[0]?.archived).toBe(true);
+});
+
+test("sessionArchiveRelease force-terminates stuck owners without deleting records or killing shared owners", async () => {
+  const r = { ...record(), archived: false };
+  await catalogWrite({ version: 1, revision: 0, sessions: [r] });
+  let terminated = 0;
+  const result = await sessionArchiveRelease(r.id, "unused", {
+    present: async () => true,
+    inspect: async () => ({ state: "waiting_approval", activeTurnId: "stuck-turn" }),
+    interrupt: async () => {},
+    lifecycle: {
+      dsh: adapter({ ...owned(r), idle: false }),
+    },
+    terminators: {
+      dsh: {
+        ownerLock: () => join(root, "owner.lock"),
+        sharesOwner: (a, b) => same(a.reference, b.reference),
+        terminate: async () => {
+          terminated++;
+          return undefined;
+        },
+      },
+    },
+    cancelTimeoutMs: 120,
+  });
+  expect(terminated).toBe(1);
+  expect(result.sessions).toHaveLength(1);
+  expect(result.sessions[0]?.archived).toBe(true);
+
+  const shared = { ...r, id: "b".repeat(32), archived: false };
+  await catalogWrite({ ...result, sessions: [{ ...r, archived: false }, shared] });
+  const kept = await sessionArchiveRelease(r.id, "unused", {
+    present: async () => true,
+    inspect: async () => ({ state: "idle" }),
+    lifecycle: {
+      dsh: adapter(owned(r), () => {
+        throw new Error("shared owner released");
+      }),
+    },
+    terminators: {
+      dsh: {
+        ownerLock: () => join(root, "owner.lock"),
+        sharesOwner: (a, b) => same(a.reference, b.reference),
+        terminate: async () => {
+          throw new Error("shared owner terminated");
+        },
+      },
+    },
+  });
+  expect(kept.sessions.find((row) => row.id === r.id)?.archived).toBe(true);
+  expect(kept.sessions.find((row) => row.id === shared.id)?.archived).toBe(false);
 });
