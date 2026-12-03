@@ -74,13 +74,19 @@ final class ChatTranscriptViewportTests: XCTestCase {
 
         try await fixture.resizeReply(by: 250)
         try await fixture.waitForLatest()
-        let latestOffset = fixture.offset
-        let clip = fixture.scrollView.contentView
-        let readingOffset = latestOffset - 120
-        clip.scroll(to: NSPoint(x: 0, y: readingOffset))
-        fixture.scrollView.reflectScrolledClipView(clip)
+        let wheelDelta: Int32 = 120
+        let readingY = try XCTUnwrap(fixture.replyYInViewport) + CGFloat(wheelDelta)
+        try fixture.scroll(.began)
+        try fixture.scroll(.changed, vertical: wheelDelta)
+        try await waitForLayout(fixture.hosting, describing: "Expected the wheel to leave the latest reply. \(transcriptGeometry(in: fixture.scrollView))",
+                                every: .milliseconds(10)) {
+            guard let replyY = fixture.replyYInViewport else { return false }
+            return abs(replyY - readingY) <= 2 && !transcriptAtLatest(fixture.scrollView)
+        }
+        try fixture.scroll(.ended)
         try await fixture.settle()
-        XCTAssertEqual(fixture.offset, readingOffset, accuracy: 1)
+        XCTAssertEqual(try XCTUnwrap(fixture.replyYInViewport), readingY, accuracy: 2)
+        let readingOffset = fixture.offset
 
         try await fixture.resizeReply(by: -250)
         try await waitForLayout(fixture.hosting, describing: "Expected AppKit to clamp to the resized document", every: .milliseconds(10)) {
@@ -91,6 +97,7 @@ final class ChatTranscriptViewportTests: XCTestCase {
 
         try await fixture.resizeReply(by: 250)
         XCTAssertEqual(fixture.offset, clampedOffset, accuracy: 1)
+        XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
 
         try await fixture.scrollToLatest()
         try await fixture.growReply(by: 94)
@@ -108,6 +115,7 @@ private struct TranscriptScrollFixture {
 
     var offset: CGFloat { scrollView.documentVisibleRect.minY }
     var horizontalScroll: NSScrollView? { nativeView(NSScrollView.self, in: document) }
+    var replyYInViewport: CGFloat? { replyView.map { $0.convert($0.bounds, to: document).minY - offset } }
 
     private var replyView: NSView? {
         nativeView(NSView.self, in: document) { $0.identifier == TranscriptScrollModel.replyProbe }
