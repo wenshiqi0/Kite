@@ -457,20 +457,21 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertTrue(document.isFlipped)
         let initialHeight = document.bounds.height
         let departure = TranscriptLiveScroll(in: scroll)
+        let readingOffset: CGFloat = 220
+        // Set up the nearby clip position in the same turn. The wheel establishes reading intent at the final position.
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: readingOffset + 44))
+        scroll.reflectScrolledClipView(scroll.contentView)
         try scrollTranscript(scroll, .began)
         try scrollTranscript(scroll, .changed, vertical: 44)
-        try await waitForLayout(hosting, describing: "Expected the wheel to leave the latest reply. \(transcriptGeometry(in: scroll))") {
-            departure.scrolled && !transcriptAtLatest(scroll)
+        try await waitForLayout(hosting, describing: "Expected AppKit to scroll to the reading position. \(transcriptGeometry(in: scroll))") {
+            departure.isActive && departure.scrolled && abs(scroll.documentVisibleRect.minY - readingOffset) <= 2
         }
         try scrollTranscript(scroll, .ended)
         try await waitForLayout(hosting, describing: "Expected AppKit to finish the reading gesture") { departure.ended }
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: 220))
-        scroll.reflectScrolledClipView(scroll.contentView)
-        try await waitForLayout(hosting) { abs(scroll.documentVisibleRect.minY - 220) <= 2 }
 
         fixture.count += 6
         try await waitForLayout(hosting) { document.bounds.height >= initialHeight + 200 }
-        XCTAssertEqual(scroll.documentVisibleRect.minY, 220, accuracy: 2)
+        XCTAssertEqual(scroll.documentVisibleRect.minY, readingOffset, accuracy: 2)
 
         let priorHeight = document.bounds.height
         let nearLatest = priorHeight - scroll.contentView.bounds.height - 24
@@ -482,12 +483,14 @@ final class ChatTranscriptTests: XCTestCase {
         }
         let footer = try XCTUnwrap(transcriptFooterBottom(in: scroll))
         let distance = Int32((footer - scroll.documentVisibleRect.maxY).rounded())
+        let returning = TranscriptLiveScroll(in: scroll)
         try scrollTranscript(scroll, .began)
         try scrollTranscript(scroll, .changed, vertical: -distance)
         try await waitForLayout(hosting, describing: "Expected the wheel to return to the footer. \(transcriptGeometry(in: scroll))") {
-            transcriptAtLatest(scroll)
+            returning.scrolled && transcriptAtLatest(scroll)
         }
         try scrollTranscript(scroll, .ended)
+        try await waitForLayout(hosting, describing: "Expected AppKit to finish the return gesture") { returning.ended }
 
         fixture.count += 8
         try await waitForLayout(hosting) {
@@ -549,22 +552,36 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertEqual(acknowledgements.count, 1)
         XCTAssertEqual(try XCTUnwrap(acknowledgements.first), 0, accuracy: 2)
 
+        let heightWithQuestion = document.bounds.height
         fixture.showsQuestion = false
+        try await waitForLayout(hosting, describing: "Expected the cleared request and the layout without its card. \(transcriptGeometry(in: scroll))") {
+            fixture.requestUpdates >= 2 && fixture.displayedRequest == nil && card() == nil
+                && document.bounds.height < heightWithQuestion && scroll.documentVisibleRect.minY > 44
+        }
         fixture.request = TranscriptRowsFixture.question
-        try await waitForLayout(hosting, describing: "Expected the card to leave the layout before retrying") { card() == nil }
+        try await waitForLayout(hosting, describing: "Expected the outstanding request to reach the transcript before scrolling") {
+            fixture.displayedRequest == TranscriptRowsFixture.question
+        }
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        let offsetBeforeWheel = scroll.documentVisibleRect.minY
         let gesture = TranscriptLiveScroll(in: scroll)
         try scrollTranscript(scroll, .began)
         try scrollTranscript(scroll, .changed, vertical: 44)
-        try await waitForLayout(hosting, describing: "Expected the user wheel to cancel the outstanding request") {
-            gesture.scrolled && fixture.cancelled == TranscriptRowsFixture.question
+        try await waitForLayout(hosting, describing: "Expected the AppKit wheel to move 44 points. \(transcriptGeometry(in: scroll))") {
+            gesture.isActive && gesture.scrolled && abs(scroll.documentVisibleRect.minY - offsetBeforeWheel + 44) <= 2
+        }
+        try await waitForLayout(hosting, describing: "Expected the outstanding request to cancel after the AppKit user scroll") {
+            fixture.cancelled == TranscriptRowsFixture.question
         }
         try scrollTranscript(scroll, .ended)
-        try await waitForLayout(hosting) { gesture.ended }
+        try await waitForLayout(hosting, describing: "Expected AppKit to finish the cancelling gesture") { gesture.ended }
         XCTAssertNil(fixture.request)
         XCTAssertEqual(acknowledgements.count, 1)
 
         fixture.showsQuestion = true
-        try await waitForLayout(hosting, describing: "Expected the card to mount again") { card() != nil }
+        try await waitForLayout(hosting, describing: "Expected the card to mount again with the cancelled request cleared") {
+            card() != nil && fixture.displayedRequest == nil
+        }
         XCTAssertEqual(acknowledgements.count, 1)
         fixture.request = TranscriptRowsFixture.question
         try await waitForLayout(hosting, describing: "Expected a fresh click on the same question to align") {
@@ -948,6 +965,8 @@ private final class TranscriptRowsFixture: ObservableObject {
     @Published var showsQuestion = true
     var revealed: ChatRequestTarget?
     var cancelled: ChatRequestTarget?
+    var displayedRequest: ChatRequestTarget?
+    var requestUpdates = 0
     var onReveal: (() -> Void)?
 }
 
@@ -988,6 +1007,10 @@ private struct TranscriptFixtureView: View {
                 Text("Responding").font(.caption)
             }
             .frame(height: 48)
+        }
+        .onChange(of: fixture.request, initial: true) { _, request in
+            fixture.displayedRequest = request
+            fixture.requestUpdates += 1
         }
     }
 }
