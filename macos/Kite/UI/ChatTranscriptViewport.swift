@@ -45,34 +45,63 @@ final class ChatTailTracker {
     func jump() { following = true }
 }
 
-struct ChatTranscriptViewport<Content: View>: View {
+struct ChatTranscriptViewport<Entry: Identifiable, Row: View, Trailing: View>: View {
     let scope: ChatTranscriptScope
     let revision: UInt64
     var contentInset: CGFloat = 16
     var request: ChatRequestTarget?
     var didScrollToRequest: (ChatRequestTarget) -> Void = { _ in }
-    @ViewBuilder let content: (_ hold: @escaping () -> Void) -> Content
+    let entries: [Entry]
+    @ViewBuilder let row: (_ entry: Entry, _ hold: @escaping () -> Void) -> Row
+    @ViewBuilder let trailing: (_ hold: @escaping () -> Void) -> Trailing
     @State private var tail = ChatTailTracker()
     @State private var nativeScroll = ChatNativeScroll()
+    @State private var tailBoundary: TailBoundary?
+
+    private struct TailBoundary: Equatable {
+        let scope: ChatTranscriptScope
+        let firstEntry: Entry.ID
+    }
+
+    private var tailStart: Int {
+        // Keep the recent rows together on ordinary appends and limit eager layout in a long-running chat.
+        let boundedSuffix = entries.suffix(8)
+        if let tailBoundary, tailBoundary.scope == scope,
+           let previous = boundedSuffix.firstIndex(where: { $0.id == tailBoundary.firstEntry }) {
+            return previous
+        }
+        return entries.suffix(4).startIndex
+    }
 
     var body: some View {
+        let firstEager = tailStart
+        let boundary = entries.indices.contains(firstEager) ? TailBoundary(scope: scope, firstEntry: entries[firstEager].id) : nil
         ScrollViewReader { proxy in
+            let hold = {
+                tail.hold()
+                nativeScroll.refresh(tail)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        content {
-                            tail.hold()
-                            nativeScroll.refresh(tail)
+                    if firstEager > 0 {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            ForEach(entries[..<firstEager]) { row($0, hold) }
                         }
+                        .id(scope)
+                    }
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(entries[firstEager...]) { row($0, hold) }
+                        trailing(hold)
+
+                        ChatTranscriptFooter(scope: scope, nativeScroll: nativeScroll)
+                            .frame(height: 28 + contentInset)
+                            .accessibilityHidden(true)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView(axis: .vertical)) } action: { _ in
+                                nativeScroll.observer?.reportAfterLayout()
+                            }
                     }
                     .id(scope)
-
-                    ChatTranscriptFooter(scope: scope, nativeScroll: nativeScroll)
-                        .frame(height: 28 + contentInset)
-                        .accessibilityHidden(true)
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView(axis: .vertical)) } action: { _ in
-                            nativeScroll.observer?.reportAfterLayout()
-                        }
                 }
                 .padding(.horizontal, contentInset).padding(.top, contentInset)
                 .background(alignment: .topLeading) {
@@ -88,6 +117,7 @@ struct ChatTranscriptViewport<Content: View>: View {
                     .frame(width: 1, height: 1).allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
+            .onChange(of: boundary, initial: true) { _, next in tailBoundary = next }
             .onChange(of: request) { _, request in
                 if let request {
                     tail.hold()

@@ -19,28 +19,20 @@ private final class ProbeModel {
     var replyGrowth: CGFloat = 0
     var markdown: String?
     var revision: UInt64 = 1
+    var appeared: Set<ProbeRow.ID> = []
 }
 
 private struct ProbeTranscript: View {
     let rows: [ProbeRow]
     let model: ProbeModel
     let showsStatus: Bool
-    let usesRange: Bool
     private let heights: [CGFloat] = [577, 20, 20, 203, 395, 20, 20, 20, 20, 908, 20, 96, 20]
 
     var body: some View {
-        if usesRange {
-            viewport { ForEach(0...(rows.count - 1), id: \.self) { index in row(at: index) } }
-        } else {
-            viewport { ForEach(rows) { item in row(at: item.index) } }
-        }
-    }
-
-    private func viewport<Rows: View>(@ViewBuilder rows: () -> Rows) -> some View {
-        let history = rows()
-        return ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "gesture"), revision: model.revision,
-                               request: model.request, didScrollToRequest: { model.deliveredRequest = $0 }) { _ in
-            history
+        ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "gesture"), revision: model.revision,
+                               request: model.request, didScrollToRequest: { model.deliveredRequest = $0 }, entries: rows) { item, _ in
+            row(at: item.index).onAppear { model.appeared.insert(item.id) }
+        } trailing: { _ in
             if showsStatus { Text("Responding").frame(height: 21) }
         }
     }
@@ -88,7 +80,6 @@ private func nativeView<Native: NSView>(_ type: Native.Type, in view: NSView,
 @main
 struct LastRowProbe {
     private enum Mode: String { case native, row, lateRow = "late-row" }
-    private enum Identity: String { case range, identified }
     private enum Content: String { case plain, status, table }
     private static let table = """
         | Scenario and viewport measurement | Native window activity | Expected transcript behavior | Observed rendered result |
@@ -101,24 +92,24 @@ struct LastRowProbe {
         let arguments = Array(CommandLine.arguments.dropFirst())
         let mode = arguments.first.flatMap(Mode.init(rawValue:)) ?? .native
         let count = arguments.count >= 2 ? Int(arguments[1]) ?? 6 : 6
-        let identity = arguments.dropFirst(2).first.flatMap(Identity.init(rawValue:)) ?? .range
-        let content = arguments.dropFirst(3).first.flatMap(Content.init(rawValue:)) ?? .plain
+        let content = arguments.dropFirst(2).first.flatMap(Content.init(rawValue:)) ?? .plain
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         var passed = 0
         for attempt in 1...max(1, count) {
-            if try await run(mode: mode, attempt: attempt, identity: identity, content: content, app: app) { passed += 1 }
+            if try await run(mode: mode, attempt: attempt, content: content, app: app) { passed += 1 }
         }
-        print("mode=\(mode.rawValue) identity=\(identity.rawValue) content=\(content.rawValue) passed=\(passed)/\(max(1, count))")
+        print("mode=\(mode.rawValue) content=\(content.rawValue) passed=\(passed)/\(max(1, count))")
+        if passed != max(1, count) { exit(1) }
     }
 
     @MainActor
-    private static func run(mode: Mode, attempt: Int, identity: Identity, content: Content, app: NSApplication) async throws -> Bool {
+    private static func run(mode: Mode, attempt: Int, content: Content, app: NSApplication) async throws -> Bool {
         let model = ProbeModel()
         let rows = (0..<240).map(ProbeRow.init(index:))
-        let destination = identity == .range ? AnyHashable(239) : AnyHashable(rows.last!.id)
+        let destination = AnyHashable(rows.last!.id)
         model.markdown = content == .table ? table : nil
-        let root = ProbeTranscript(rows: rows, model: model, showsStatus: content == .status, usesRange: identity == .range)
+        let root = ProbeTranscript(rows: rows, model: model, showsStatus: content == .status)
         let hosting = NSHostingController(rootView: root.preferredColorScheme(.dark))
         hosting.sizingOptions = []
         let size = NSSize(width: 420, height: 340)
@@ -154,7 +145,7 @@ struct LastRowProbe {
         }
         func report(_ phase: String) {
             let visible = scroll.documentVisibleRect
-            print("attempt=\(attempt) phase=\(phase) doc=\(document.bounds) visible=\(visible) footer=\(String(describing: footerBottom())) replyVisible=\(replyVisible()) key=\(window.isKeyWindow) active=\(app.isActive) delivered=\(model.deliveredRequest == destination)")
+            print("attempt=\(attempt) phase=\(phase) doc=\(document.bounds) visible=\(visible) footer=\(String(describing: footerBottom())) replyVisible=\(replyVisible()) appeared=\(model.appeared.count)/\(rows.count) key=\(window.isKeyWindow) active=\(app.isActive) delivered=\(model.deliveredRequest == destination)")
         }
 
         if mode != .row {
@@ -173,7 +164,7 @@ struct LastRowProbe {
         }
         let hasTail = try await wait(hosting.view) { footerVisible() && replyVisible() }
         report("final")
-        return hasTail
+        return hasTail && model.appeared.count < rows.count / 4 && !model.appeared.contains(rows[120].id)
     }
 
     @MainActor
