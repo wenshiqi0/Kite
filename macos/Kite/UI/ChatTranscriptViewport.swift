@@ -30,26 +30,15 @@ final class ChatTailTracker {
 
     var offersJump: Bool { !following && previous?.atLatest == false }
 
-    func record(_ next: ChatTailMeasurement, userScrolled: Bool = false, positioning: Bool = false) -> Bool {
-        defer { previous = next }
-        guard let previous, previous.scope == next.scope else {
+    func record(_ next: ChatTailMeasurement, userScrolled: Bool = false) -> Bool {
+        if previous?.scope != next.scope {
             following = true
-            return !next.atLatest
+        } else if userScrolled {
+            // Only AppKit's user-scroll event changes intent. Lazy layout can move the clip in either direction.
+            following = next.atLatest
         }
-        let footerMoved = previous.footerBottom != nil && next.footerBottom != nil && previous.footerBottom != next.footerBottom
-        let layoutChanged = next.content.size != previous.content.size || next.viewportHeight != previous.viewportHeight || footerMoved
-        if next.atLatest {
-            // A changed clip origin can be a lazy layout correction or an AppKit clamp.
-            if userScrolled { following = true }
-            return false
-        }
-        let leftLatest = userScrolled || (!positioning && !layoutChanged && next.content.minY > previous.content.minY + 2)
-        if following && !leftLatest {
-            let tailChanged = previous.revision != next.revision || previous.footerBottom != next.footerBottom
-            if layoutChanged || tailChanged { return true }
-        }
-        if leftLatest { following = false }
-        return false
+        previous = next
+        return following && !next.alignedWithLatest
     }
 
     func hold() { following = false }
@@ -89,11 +78,10 @@ struct ChatTranscriptViewport<Content: View>: View {
                 .background(alignment: .topLeading) {
                     ChatClipViewObserver(scope: scope, revision: revision, nativeScroll: nativeScroll) { scroll, measurement, isLiveScrolling, userScrolled in
                         nativeScroll.observe(scroll, measurement: measurement, isLiveScrolling: isLiveScrolling)
-                        let needsFollow = tail.record(measurement, userScrolled: userScrolled, positioning: nativeScroll.isPositioning)
-                        if measurement.alignedWithLatest || !tail.following {
-                            nativeScroll.cancel(in: scope)
-                        } else if needsFollow || measurement.footerBottom != nil {
+                        if tail.record(measurement, userScrolled: userScrolled) {
                             nativeScroll.requestFollow(in: scope)
+                        } else {
+                            nativeScroll.cancel(in: scope)
                         }
                         nativeScroll.refresh(tail)
                     }
@@ -152,11 +140,8 @@ private final class ChatNativeScroll {
     @ObservationIgnored private var isLiveScrolling = false
     @ObservationIgnored private var pendingFollow: ChatTranscriptScope?
     @ObservationIgnored private var attemptedLayouts: Set<FollowLayout> = []
-    @ObservationIgnored private var lastAttempt: FollowLayout?
     @ObservationIgnored private var refreshScheduled = false
     private(set) var showJump = false
-
-    var isPositioning: Bool { pendingFollow != nil && lastAttempt != nil && !isLiveScrolling }
 
     func observe(_ scroll: NSScrollView, measurement: ChatTailMeasurement, isLiveScrolling: Bool) {
         if let scope = self.measurement?.scope, scope != measurement.scope {
@@ -180,7 +165,6 @@ private final class ChatNativeScroll {
             refreshScheduled = false
             if tail.following, let (measurement, layout) = nextFollow, let scroll, let footerBottom = measurement.footerBottom {
                 attemptedLayouts.insert(layout)
-                lastAttempt = layout
                 align(footerBottom, measurement: measurement, in: scroll)
             } else if !tail.following, let pendingFollow {
                 cancel(in: pendingFollow)
@@ -193,7 +177,6 @@ private final class ChatNativeScroll {
         guard pendingFollow == scope else { return }
         pendingFollow = nil
         attemptedLayouts.removeAll(keepingCapacity: true)
-        lastAttempt = nil
     }
 
     private var nextFollow: (ChatTailMeasurement, FollowLayout)? {
