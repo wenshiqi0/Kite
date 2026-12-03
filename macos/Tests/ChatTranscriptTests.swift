@@ -380,15 +380,32 @@ final class ChatTranscriptTests: XCTestCase {
         let estimatedEnd = measurement(offset: 59_043)
         XCTAssertFalse(estimatedEnd.atLatest)
         XCTAssertFalse(estimatedEnd.alignedWithLatest)
-        XCTAssertFalse(tracker.record(estimatedEnd, positioning: true))
-        XCTAssertFalse(tracker.record(measurement(offset: 58_770), positioning: true))
+        XCTAssertTrue(tracker.record(estimatedEnd))
+        XCTAssertTrue(tracker.record(measurement(offset: 58_770)))
         XCTAssertTrue(tracker.following)
 
         let actualEnd = measurement(offset: 58_770, footerBottom: 59_110)
         XCTAssertTrue(actualEnd.atLatest)
         XCTAssertTrue(actualEnd.alignedWithLatest)
-        XCTAssertFalse(tracker.record(actualEnd, positioning: true))
+        XCTAssertFalse(tracker.record(actualEnd))
         XCTAssertTrue(tracker.following)
+    }
+
+    func testSameSizeLazyCorrectionDoesNotStopFollowing() {
+        let scope = ChatTranscriptScope(host: "fixture", conversation: "growing-table")
+        let tracker = ChatTailTracker()
+        func measurement(offset: CGFloat) -> ChatTailMeasurement {
+            ChatTailMeasurement(scope: scope, revision: 15,
+                                content: CGRect(x: 0, y: -offset, width: 420, height: 115_061),
+                                viewportHeight: 340, footerBottom: 115_061)
+        }
+
+        XCTAssertFalse(tracker.record(measurement(offset: 114_721)))
+        // The table grew while SwiftUI reduced the height of estimated rows above it.
+        XCTAssertTrue(tracker.record(measurement(offset: 114_658)))
+        XCTAssertTrue(tracker.following)
+        XCTAssertFalse(tracker.record(measurement(offset: 114_658), userScrolled: true))
+        XCTAssertFalse(tracker.following)
     }
 
     func testLazyClipCorrectionDoesNotResumePausedFollow() {
@@ -436,11 +453,17 @@ final class ChatTranscriptTests: XCTestCase {
         let document = try XCTUnwrap(scroll.documentView)
         XCTAssertTrue(document.isFlipped)
         let initialHeight = document.bounds.height
+        let departure = TranscriptLiveScroll(in: scroll)
+        try scrollTranscript(scroll, .began)
+        try scrollTranscript(scroll, .changed, vertical: 44)
+        try await waitForLayout(hosting, describing: "Expected the wheel to leave the latest reply. \(transcriptGeometry(in: scroll))") {
+            departure.scrolled && !transcriptAtLatest(scroll)
+        }
+        try scrollTranscript(scroll, .ended)
+        try await waitForLayout(hosting, describing: "Expected AppKit to finish the reading gesture") { departure.ended }
         scroll.contentView.scroll(to: NSPoint(x: 0, y: 220))
         scroll.reflectScrolledClipView(scroll.contentView)
-        // Let any deferred viewport work settle before delivery of a revision.
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(scroll.documentVisibleRect.minY, 220, accuracy: 2)
+        try await waitForLayout(hosting) { abs(scroll.documentVisibleRect.minY - 220) <= 2 }
 
         fixture.count += 6
         try await waitForLayout(hosting) { document.bounds.height >= initialHeight + 200 }
