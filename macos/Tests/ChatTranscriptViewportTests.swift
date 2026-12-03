@@ -8,24 +8,35 @@ final class ChatTranscriptViewportTests: XCTestCase {
     func testStreamingGrowthWaitsForTheLiveTranscriptGesture() async throws {
         let fixture = try await TranscriptScrollFixture.open()
         defer { fixture.window.close() }
-        let originalOffset = fixture.offset
 
-        try fixture.scroll(.began)
+        let firstGesture = try await fixture.beginLiveScroll()
+        let originalReplyY = try XCTUnwrap(fixture.replyYInViewport)
         try await fixture.growReply(by: 94)
         try fixture.scroll(.changed)
         try await fixture.settle()
-        XCTAssertEqual(fixture.offset, originalOffset, accuracy: 1)
-        try fixture.scroll(.ended)
+        XCTAssertTrue(firstGesture.isActive)
+        XCTAssertEqual(try XCTUnwrap(fixture.replyYInViewport), originalReplyY, accuracy: 2)
+        try await fixture.endLiveScroll(firstGesture)
         try await fixture.waitForLatest()
 
-        let latestOffset = fixture.offset
-        try fixture.scroll(.began)
+        let secondGesture = try await fixture.beginLiveScroll()
+        let latestReplyY = try XCTUnwrap(fixture.replyYInViewport)
         try await fixture.growReply(by: 94)
-        try fixture.scroll(.changed, vertical: 64)
+        XCTAssertTrue(secondGesture.isActive)
+        XCTAssertEqual(try XCTUnwrap(fixture.replyYInViewport), latestReplyY, accuracy: 2)
+
+        let wheelDelta: Int32 = 64
+        let readingY = latestReplyY + CGFloat(wheelDelta)
+        try fixture.scroll(.changed, vertical: wheelDelta)
+        let readingLayout = "Expected the wheel to leave the visible reply at its new reading position"
+        try await waitForLayout(fixture.hosting, describing: "\(readingLayout). \(transcriptGeometry(in: fixture.scrollView))", every: .milliseconds(10)) {
+            guard let replyY = fixture.replyYInViewport else { return false }
+            return abs(replyY - readingY) <= 2 && !transcriptAtLatest(fixture.scrollView)
+        }
+        try await fixture.endLiveScroll(secondGesture)
         try await fixture.settle()
-        try fixture.scroll(.ended)
-        try await fixture.settle()
-        XCTAssertEqual(fixture.offset, latestOffset - 64, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(fixture.replyYInViewport), readingY, accuracy: 2)
+        XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
     }
 
     @MainActor
@@ -161,6 +172,26 @@ private struct TranscriptScrollFixture {
         try scrollTranscript(target ?? scrollView, phase, vertical: vertical, horizontal: horizontal)
     }
 
+    func beginLiveScroll() async throws -> TranscriptLiveScroll {
+        let gesture = TranscriptLiveScroll(in: scrollView)
+        try scroll(.began)
+        if !gesture.started {
+            try await settle()
+            if !gesture.started { try scroll(.changed, vertical: -1) }
+        }
+        try await waitForLayout(hosting, describing: "Expected AppKit to begin live scrolling. \(geometry)", every: .milliseconds(10)) {
+            gesture.isActive
+        }
+        return gesture
+    }
+
+    func endLiveScroll(_ gesture: TranscriptLiveScroll) async throws {
+        try scroll(.ended)
+        try await waitForLayout(hosting, describing: "Expected AppKit to end live scrolling. \(geometry)", every: .milliseconds(10)) {
+            gesture.ended
+        }
+    }
+
     func scrollToLatest() async throws {
         try scroll(.began)
         for _ in 0..<2 {
@@ -208,6 +239,23 @@ private struct TranscriptScrollFixture {
         try await Task.sleep(for: .milliseconds(32))
         hosting.layoutSubtreeIfNeeded()
     }
+}
+
+@MainActor
+private final class TranscriptLiveScroll: NSObject {
+    private(set) var started = false
+    private(set) var ended = false
+    var isActive: Bool { started && !ended }
+
+    init(in scroll: NSScrollView) {
+        super.init()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(didStart(_:)), name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+        center.addObserver(self, selector: #selector(didEnd(_:)), name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+    }
+
+    @objc private func didStart(_ notification: Notification) { started = true }
+    @objc private func didEnd(_ notification: Notification) { ended = true }
 }
 
 @MainActor @Observable
