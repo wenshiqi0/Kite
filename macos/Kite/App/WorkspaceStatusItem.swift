@@ -26,19 +26,24 @@ final class WorkspaceStatusItem: NSObject {
     @objc private func toggle(_ button: NSStatusBarButton) {
         let window = window ?? makeWindow()
         self.window = window
+        let screen = invokingScreen(for: button)
         let sheet = window.attachedSheet
-        if window.isVisible && window.isKeyWindow && NSApp.isActive && sheet == nil {
+        let sameDisplay = screen == nil || window.screen?.frame == screen?.frame
+        if sameDisplay && window.isVisible && window.isOnActiveSpace && window.isKeyWindow && NSApp.isActive && sheet == nil {
             window.orderOut(nil)
             return
         }
-        if !window.isVisible { place(window, under: button) }
-        NSApp.activate(ignoringOtherApps: true)
+        if let screen { place(window, on: screen) }
+        else if !window.isVisible { window.center() }
+        if NSApp.isActive && window.isOnActiveSpace && sheet?.isKeyWindow == true { return }
+        // Order the workspace into the current Space before activating Kite.
         if let sheet {
             window.orderFront(nil)
-            sheet.makeKeyAndOrderFront(nil)
+            if !sheet.isKeyWindow { sheet.makeKeyAndOrderFront(nil) }
         } else {
             window.makeKeyAndOrderFront(nil)
         }
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
     }
 
     private func makeWindow() -> NSWindow {
@@ -50,25 +55,37 @@ final class WorkspaceStatusItem: NSObject {
         window.identifier = Self.windowID
         window.title = "Kite"
         window.tabbingMode = .disallowed
+        window.collectionBehavior.insert(.moveToActiveSpace)
         window.hidesOnDeactivate = false
         window.isRestorable = false
         window.isReleasedWhenClosed = false
         return window
     }
 
-    private func place(_ window: NSWindow, under button: NSStatusBarButton) {
-        guard let buttonWindow = button.window, let screen = buttonWindow.screen ?? NSScreen.main else {
-            window.center()
-            return
+    private func invokingScreen(for button: NSStatusBarButton) -> NSScreen? {
+        let screens = NSScreen.screens
+        let pointer = NSEvent.mouseLocation
+        let pointerScreen = screens.first { $0.frame.contains(pointer) }
+        if let pointerScreen {
+            let menuBarBottom = min(pointerScreen.visibleFrame.maxY, pointerScreen.frame.maxY - NSStatusBar.system.thickness)
+            if pointer.y >= menuBarBottom { return pointerScreen }
         }
-        let anchor = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-        let bounds = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+        return button.window?.screen ?? pointerScreen ?? NSScreen.main ?? screens.first
+    }
+
+    private func place(_ window: NSWindow, on screen: NSScreen) {
         let size = window.frameRect(forContentRect: NSRect(origin: .zero, size: Self.contentSize)).size
+        let frame = Self.topRightFrame(of: size, in: screen.visibleFrame)
+        if window.frame != frame { window.setFrame(frame, display: false) }
+    }
+
+    static func topRightFrame(of size: NSSize, in visibleFrame: NSRect) -> NSRect {
+        let margin: CGFloat = 8
+        let bounds = visibleFrame.insetBy(dx: visibleFrame.width > 2 * margin ? margin : 0,
+                                         dy: visibleFrame.height > 2 * margin ? margin : 0)
         let width = min(size.width, bounds.width)
         let height = min(size.height, bounds.height)
-        let top = min(max(anchor.minY - 8, bounds.minY + height), bounds.maxY)
-        let x = min(max(anchor.midX - width / 2, bounds.minX), bounds.maxX - width)
-        window.setFrame(NSRect(x: x, y: top - height, width: width, height: height), display: false)
+        return NSRect(x: bounds.maxX - width, y: bounds.maxY - height, width: width, height: height)
     }
 }
 

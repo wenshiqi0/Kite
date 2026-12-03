@@ -39,16 +39,7 @@ struct HostEditor: View {
                 }
             }.textFieldStyle(.roundedBorder).disabled(saving)
             Text(tr("host_setup_hint")).font(.callout).foregroundStyle(.secondary)
-            if let key = model.snapshot?.deviceKey {
-                Text(key.publicKeyOpenssh).font(.caption.monospaced()).textSelection(.enabled).lineLimit(3)
-                Button(tr("copy_public_key")) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(key.publicKeyOpenssh, forType: .string) }
-            }
-            if let validation { Text(validation).foregroundStyle(.orange).font(.callout) }
-            HStack {
-                Spacer()
-                Button(tr("cancel")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
-                Button(tr("save")) { save() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(saving || model.snapshot?.initialized != true)
-            }
+            HostEditorActions(model: model, validation: validation, saving: saving, cancel: { dismiss() }, save: save)
         }.padding(24).frame(width: WorkspaceView.sheetWidth).interactiveDismissDisabled(saving)
     }
     private func save() {
@@ -66,6 +57,34 @@ struct HostEditor: View {
             saving = false
             if saved { dismiss() }
             else { validation = model.nativeError ?? tr("action_failed") }
+        }
+    }
+}
+
+private struct HostEditorActions: View {
+    let model: ClientModel
+    let validation: String?
+    let saving: Bool
+    let cancel: () -> Void
+    let save: () -> Void
+
+    var body: some View {
+        let snapshot = model.snapshot
+        Group {
+            if let key = snapshot?.deviceKey?.publicKeyOpenssh {
+                Text(key).font(.caption.monospaced()).lineLimit(3)
+                Button(tr("copy_public_key")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(key, forType: .string)
+                }
+            }
+            if let validation { Text(validation).foregroundStyle(.orange).font(.callout) }
+            HStack {
+                Spacer()
+                Button(tr("cancel"), action: cancel).keyboardShortcut(.cancelAction).disabled(saving)
+                Button(tr("save"), action: save).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .disabled(saving || snapshot?.initialized != true)
+            }
         }
     }
 }

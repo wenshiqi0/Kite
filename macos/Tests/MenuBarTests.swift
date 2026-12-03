@@ -15,6 +15,236 @@ private final class PresentationObserver: CoreObserver, @unchecked Sendable {
 
 final class MenuBarTests: XCTestCase {
     @MainActor
+    func testWorkspaceAnchorsToTopRightOfSecondaryDisplay() {
+        let visibleFrame = NSRect(x: -1800, y: -300, width: 1680, height: 1010)
+        let frame = WorkspaceStatusItem.topRightFrame(of: NSSize(width: 420, height: 728), in: visibleFrame)
+        XCTAssertEqual(frame, NSRect(x: -548, y: -26, width: 420, height: 728))
+    }
+
+    @MainActor
+    func testWorkspaceFitsSmallerVisibleDisplayBounds() {
+        let size = NSSize(width: 420, height: 728)
+        let smallDisplay = NSRect(x: 44, y: 1200, width: 312, height: 520)
+        XCTAssertEqual(WorkspaceStatusItem.topRightFrame(of: size, in: smallDisplay),
+                       NSRect(x: 52, y: 1208, width: 296, height: 504))
+        let narrowVisibleArea = NSRect(x: -140, y: 820, width: 12, height: 92)
+        XCTAssertEqual(WorkspaceStatusItem.topRightFrame(of: size, in: narrowVisibleArea),
+                       NSRect(x: -140, y: 828, width: 12, height: 76))
+    }
+
+    @MainActor
+    func testHostsMenuKeepsItsNativeItemsDuringTrackingAndRefreshesOnReopen() async throws {
+        let model = ClientModel()
+        let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())
+        var state = try core.snapshot()
+        state.initialized = true
+        let host = HostRecord(id: "fixture", host: "before.fixture", port: 22, username: "fixture",
+                              herdrPath: nil, streamHost: nil, sunshinePort: 47989)
+        let other = HostRecord(id: "second-fixture", host: "other.fixture", port: 22, username: "fixture",
+                               herdrPath: nil, streamHost: nil, sunshinePort: 47989)
+        state.hosts = [host, other]
+        model.accept(state)
+        let status = WorkspaceStatusItem(content: WorkspaceView(
+            model: model, openDesktop: {}, openLocalHost: {}, openSettings: {}
+        ))
+        defer { NSStatusBar.system.removeStatusItem(status.item) }
+        try XCTUnwrap(status.item.button).performClick(nil)
+        let window = try XCTUnwrap(NSApp.windows.first { $0.identifier == WorkspaceStatusItem.windowID && $0.isVisible })
+        defer {
+            for pending in window.sheets { window.endSheet(pending) }
+            window.identifier = nil
+            window.close()
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        window.contentView?.layoutSubtreeIfNeeded()
+        let popup = try XCTUnwrap(popUpButtons(in: window.contentView).first { $0.accessibilityLabel() == tr("hosts") })
+        let menu = try XCTUnwrap(popup.menu)
+        XCTAssertTrue(popup.pullsDown)
+        XCTAssertNotNil(popup.image)
+        let beforeTitle = "\(host.host) · \(connectionLabel(.disconnected))"
+        let afterTitle = "after.fixture · \(connectionLabel(.connected))"
+
+        state.revision += 1
+        state.hosts[0].host = "after.fixture"
+        state.hosts.swapAt(0, 1)
+        state.hostConnections = [HostConnectionInfo(hostId: host.id, connection: .connected, resources: nil, sessions: [],
+                                                   selectedSession: nil, providers: [], sessionSort: .recentActivity)]
+        let updated = state
+        let updatedWhileTracking = expectation(description: "Model revision accepted during native menu tracking")
+        let timer = Timer(timeInterval: 0.15, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                defer {
+                    menu.cancelTrackingWithoutAnimation()
+                    updatedWhileTracking.fulfill()
+                }
+                let add = menu.item(withTitle: tr("add_host"))
+                let row = menu.item(withTitle: beforeTitle)
+                let submenu = row?.submenu
+                let connect = submenu?.item(withTitle: tr("connect"))
+                XCTAssertNotNil(add)
+                XCTAssertNotNil(row)
+                XCTAssertNotNil(connect)
+
+                model.accept(updated)
+                window.contentView?.layoutSubtreeIfNeeded()
+                menu.update()
+                XCTAssertTrue(popup.menu === menu)
+                XCTAssertTrue(menu.item(withTitle: tr("add_host")) === add)
+                XCTAssertTrue(menu.item(withTitle: beforeTitle) === row)
+                XCTAssertTrue(row?.submenu === submenu)
+                XCTAssertTrue(submenu?.item(withTitle: tr("connect")) === connect)
+                XCTAssertNil(menu.item(withTitle: afterTitle))
+            }
+        }
+        RunLoop.main.add(timer, forMode: .eventTracking)
+        defer { timer.invalidate() }
+        popup.performClick(nil)
+        await fulfillment(of: [updatedWhileTracking], timeout: 3)
+
+        let previous = try XCTUnwrap(menu.item(withTitle: beforeTitle)?.submenu)
+        let edit = try XCTUnwrap(previous.item(withTitle: tr("machine_settings")))
+        let editorOpened = expectation(forNotification: NSWindow.willBeginSheetNotification, object: window)
+        previous.performActionForItem(at: previous.index(of: edit))
+        await fulfillment(of: [editorOpened], timeout: 3)
+        let editorSheet = try XCTUnwrap(window.attachedSheet)
+        editorSheet.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(textFields(in: editorSheet.contentView).contains { $0.stringValue == "after.fixture" })
+        let editorClosed = expectation(forNotification: NSWindow.didEndSheetNotification, object: window)
+        NSApp.sendEvent(try key("\u{1b}", code: 53, in: editorSheet))
+        await fulfillment(of: [editorClosed], timeout: 3)
+
+        let reopened = expectation(description: "Native popup opened again with refreshed rows")
+        let reopenTimer = Timer(timeInterval: 0.15, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                XCTAssertNil(menu.item(withTitle: beforeTitle))
+                XCTAssertNotNil(menu.item(withTitle: afterTitle)?.submenu?.item(withTitle: tr("disconnect")))
+                menu.cancelTrackingWithoutAnimation()
+                reopened.fulfill()
+            }
+        }
+        RunLoop.main.add(reopenTimer, forMode: .eventTracking)
+        defer { reopenTimer.invalidate() }
+        popup.performClick(nil)
+        await fulfillment(of: [reopened], timeout: 3)
+    }
+
+    @MainActor
+    private func popUpButtons(in view: NSView?) -> [NSPopUpButton] {
+        guard let view else { return [] }
+        return (view as? NSPopUpButton).map { [$0] } ?? view.subviews.flatMap { popUpButtons(in: $0) }
+    }
+
+    @MainActor
+    func testAddMachineKeepsKeyboardFocusThroughTrustAndStatusItemReactivation() async throws {
+        try await exerciseMachineEditor(HostDraft())
+    }
+
+    @MainActor
+    func testEditMachineKeepsKeyboardFocusThroughTrustAndStatusItemReactivation() async throws {
+        let host = HostRecord(id: "edit-fixture", host: "edit.local", port: 2222, username: "fixture",
+                              herdrPath: nil, streamHost: nil, sunshinePort: 47989)
+        try await exerciseMachineEditor(HostDraft(host, alias: "Editing fixture"))
+    }
+
+    @MainActor
+    private func exerciseMachineEditor(_ draft: HostDraft) async throws {
+        let delegate = AppDelegate()
+        let model = delegate.model
+        let status = WorkspaceStatusItem(content: WorkspaceView(
+            model: model, openDesktop: delegate.showDesktop, openLocalHost: delegate.showLocalHost,
+            openSettings: delegate.showSettings, editor: draft
+        ))
+        defer { NSStatusBar.system.removeStatusItem(status.item) }
+        let button = try XCTUnwrap(status.item.button)
+        let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())
+        var state = try core.snapshot()
+        state.initialized = true
+        state.deviceKey = DeviceKeyInfo(publicKeyOpenssh: "ssh-ed25519 fixture", fingerprint: "SHA256:fixture")
+        model.accept(state)
+        button.performClick(nil)
+        let window = try XCTUnwrap(NSApp.windows.first { $0.identifier == WorkspaceStatusItem.windowID && $0.isVisible })
+        defer {
+            for pending in window.sheets { window.endSheet(pending) }
+            window.identifier = nil
+            window.close()
+        }
+        try await Task.sleep(for: .milliseconds(350))
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        sheet.contentView?.layoutSubtreeIfNeeded()
+        let port = try XCTUnwrap(textFields(in: sheet.contentView).first { $0.isEditable && $0.stringValue == draft.port })
+        XCTAssertTrue(sheet.makeFirstResponder(port))
+        let editor = try XCTUnwrap(port.currentEditor() as? NSTextView)
+        editor.setSelectedRange(NSRange(location: draft.port.utf16.count, length: 0))
+        NSApp.sendEvent(try key("4", code: 21, in: sheet))
+        XCTAssertEqual(editor.string, draft.port + "4")
+
+        let caret = NSRange(location: 1, length: 0)
+        editor.setSelectedRange(caret)
+        for tick in 1...3 {
+            state.revision += 1
+            state.agentOutput = "Background update \(tick)"
+            model.accept(state)
+            try await Task.sleep(for: .milliseconds(30))
+            XCTAssertTrue(sheet.firstResponder === editor)
+            XCTAssertEqual(editor.selectedRange(), caret)
+        }
+
+        state.revision += 1
+        state.pendingHostKey = HostKeyConfirmation(hostId: "fixture", address: "studio.local:22", fingerprint: "SHA256:fixture")
+        model.accept(state)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertTrue(window.attachedSheet === sheet)
+        XCTAssertEqual(window.sheets.count, 1, "Trust presentation must wait until machine editing ends")
+        XCTAssertTrue(NSApp.keyWindow === sheet)
+        XCTAssertTrue(sheet.firstResponder === editor)
+        XCTAssertEqual(editor.selectedRange(), caret)
+
+        delegate.showSettings()
+        let settings = try XCTUnwrap(NSApp.windows.first { $0.identifier?.rawValue == "KiteSettings" && $0.isVisible })
+        defer {
+            settings.identifier = nil
+            settings.close()
+        }
+        XCTAssertTrue(NSApp.keyWindow === settings)
+        button.performClick(nil)
+        XCTAssertTrue(NSApp.keyWindow === sheet)
+        XCTAssertTrue(port.currentEditor() === editor)
+        XCTAssertEqual(editor.selectedRange(), caret)
+        button.performClick(nil)
+        XCTAssertTrue(NSApp.keyWindow === sheet)
+        XCTAssertTrue(sheet.firstResponder === editor)
+        XCTAssertEqual(editor.selectedRange(), caret)
+
+        NSApp.sendEvent(try key("5", code: 23, in: sheet))
+        XCTAssertEqual(editor.string, String(draft.port.prefix(1)) + "5" + draft.port.dropFirst() + "4")
+
+        let dismissing = expectation(forNotification: NSWindow.didEndSheetNotification, object: window)
+        NSApp.sendEvent(try key("\u{1b}", code: 53, in: sheet))
+        await fulfillment(of: [dismissing], timeout: 3)
+        try await Task.sleep(for: .milliseconds(350))
+        let trust = try XCTUnwrap(window.attachedSheet)
+        XCTAssertFalse(trust === sheet, "The trust prompt must be presented after canceling machine editing")
+        let trustDismissed = expectation(forNotification: NSWindow.didEndSheetNotification, object: window)
+        state.revision += 1
+        state.pendingHostKey = nil
+        model.accept(state)
+        await fulfillment(of: [trustDismissed], timeout: 3)
+    }
+
+    @MainActor
+    private func textFields(in view: NSView?) -> [NSTextField] {
+        guard let view else { return [] }
+        return (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap { textFields(in: $0) }
+    }
+
+    @MainActor
+    private func key(_ text: String, code: UInt16, in window: NSWindow) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                     windowNumber: window.windowNumber, context: nil, characters: text,
+                                     charactersIgnoringModifiers: text, isARepeat: false, keyCode: code))
+    }
+
+    @MainActor
     func testStatusItemKeepsOneWorkspaceThroughSettingsAndTrustSheet() async throws {
         let delegate = AppDelegate()
         let model = delegate.model
@@ -36,19 +266,29 @@ final class MenuBarTests: XCTestCase {
         XCTAssertTrue(window.isVisible)
         XCTAssertTrue(window.canBecomeKey)
         XCTAssertEqual(window.level, .normal)
+        XCTAssertTrue(window.collectionBehavior.contains(.moveToActiveSpace))
         XCTAssertEqual(window.frame.width, 420)
         let hostedView = try XCTUnwrap(window.contentView)
         hostedView.layoutSubtreeIfNeeded()
         XCTAssertEqual(hostedView.bounds.width, 420)
+        let screen = try XCTUnwrap(window.screen)
+        XCTAssertEqual(window.frame.maxX, screen.visibleFrame.maxX - 8, accuracy: 1)
+        XCTAssertEqual(window.frame.maxY, screen.visibleFrame.maxY - 8, accuracy: 1)
+        let anchoredFrame = window.frame
 
         delegate.showSettings()
-        let settings = try XCTUnwrap(NSApp.windows.first { $0.identifier?.rawValue == "KiteSettings" })
-        defer { settings.close() }
+        let settings = try XCTUnwrap(NSApp.windows.first { $0.identifier?.rawValue == "KiteSettings" && $0.isVisible })
+        defer {
+            settings.identifier = nil
+            if settings.isVisible { settings.close() }
+        }
         XCTAssertTrue(settings.isVisible)
         XCTAssertEqual(settings.frame.width, 420)
         XCTAssertTrue(window.isVisible, "Opening another Kite window must leave the workspace visible")
+        window.setFrameOrigin(NSPoint(x: anchoredFrame.minX - 24, y: anchoredFrame.minY - 24))
         button.performClick(nil)
         XCTAssertTrue(window.isVisible, "Clicking the status item should refocus an unfocused workspace")
+        XCTAssertEqual(window.frame, anchoredFrame, "Refocusing the workspace should return it to the top-right anchor")
         settings.close()
 
         let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())

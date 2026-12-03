@@ -7,7 +7,7 @@ struct WorkspaceView: View {
     let openDesktop: () -> Void
     let openLocalHost: () -> Void
     let openSettings: () -> Void
-    @State private var editor: HostDraft?
+    @State var editor: HostDraft?
     @State private var creatingSession = false
     @State private var showingWorkspaceUsage = false
     @State private var sessionSearch = ""
@@ -52,7 +52,7 @@ struct WorkspaceView: View {
             SessionEditor(model: model) { showingConversation = true }
         }
         .sheet(isPresented: $showingWorkspaceUsage) { WorkspaceAccountUsageSheet(model: model) }
-        .sheet(isPresented: Binding(get: { model.snapshot?.pendingHostKey != nil }, set: { _ in })) {
+        .sheet(isPresented: Binding(get: { editor == nil && model.snapshot?.pendingHostKey != nil }, set: { _ in })) {
             if let pending = model.snapshot?.pendingHostKey { TrustSheet(model: model, pending: pending) }
         }
         .sheet(item: $taskSelection) { value in
@@ -278,7 +278,8 @@ struct WorkspaceView: View {
 
     private var footer: some View {
         HStack(spacing: 16) {
-            hostMenu
+            WorkspaceHostMenu(model: model) { editor = $0 }
+                .frame(width: 19, height: 15)
             Button { showingWorkspaceUsage = true } label: { Image(systemName: "gauge.with.dots.needle.67percent") }
                 .buttonStyle(.plain).help(tr("usage_overview")).accessibilityLabel(tr("usage_overview"))
             Spacer(minLength: 0)
@@ -306,22 +307,102 @@ struct WorkspaceView: View {
         }
     }
 
-    private var hostMenu: some View {
-        Menu {
-            Button(tr("add_host")) { editor = HostDraft() }
-            ForEach(model.snapshot?.hosts ?? [], id: \.id) { host in
-                let status = model.snapshot?.hostConnections.first { $0.hostId == host.id }?.connection ?? .disconnected
-                Menu {
-                    Button(tr("machine_settings")) { editor = HostDraft(host, alias: model.hostAlias(for: host.id)) }
-                    if status == .connected {
-                        Button(tr("disconnect")) { model.command(scoped: false) { try await $0.disconnectHost(hostId: host.id) } }
-                    } else {
-                        Button(tr("connect")) { model.connect(host.id) }.disabled(model.busy)
-                    }
-                } label: { Text("\(model.displayName(for: host)) · \(connectionLabel(status))") }
+}
+
+private struct WorkspaceHostMenu: NSViewRepresentable {
+    let model: ClientModel
+    let edit: (HostDraft) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(model: model, edit: edit) }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let label = tr("hosts")
+        let button = NSPopUpButton(frame: .zero, pullsDown: true)
+        button.isBordered = false
+        button.bezelStyle = .smallSquare
+        button.imagePosition = .imageOnly
+        (button.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+
+        let heading = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+        heading.image = NSImage(systemSymbolName: "server.rack", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: NSFont.smallSystemFontSize, weight: .regular))
+        let menu = NSMenu(title: label)
+        menu.autoenablesItems = false
+        menu.addItem(heading)
+        menu.addItem(context.coordinator.item(tr("add_host"), .add))
+        menu.delegate = context.coordinator
+        button.menu = menu
+        return button
+    }
+
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        context.coordinator.model = model
+        context.coordinator.edit = edit
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSMenuDelegate {
+        enum Action {
+            case add, edit(String), connect(String), disconnect(String)
+        }
+
+        var model: ClientModel
+        var edit: (HostDraft) -> Void
+        private var tracking = false
+
+        init(model: ClientModel, edit: @escaping (HostDraft) -> Void) {
+            self.model = model
+            self.edit = edit
+        }
+
+        func menuNeedsUpdate(_ menu: NSMenu) {
+            // Keep the same native rows and submenus until the current tracking session ends.
+            guard !tracking else { return }
+            for item in menu.items.dropFirst(2) { menu.removeItem(item) }
+            guard let snapshot = model.snapshot else { return }
+            let connections = Dictionary(uniqueKeysWithValues: snapshot.hostConnections.map { ($0.hostId, $0.connection) })
+            for host in snapshot.hosts {
+                let status = connections[host.id] ?? .disconnected
+                let title = "\(model.displayName(for: host)) · \(connectionLabel(status))"
+                let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                let submenu = NSMenu(title: title)
+                submenu.autoenablesItems = false
+                submenu.addItem(item(tr("machine_settings"), .edit(host.id)))
+                if status == .connected {
+                    submenu.addItem(item(tr("disconnect"), .disconnect(host.id)))
+                } else {
+                    let connect = item(tr("connect"), .connect(host.id))
+                    connect.isEnabled = !model.busy
+                    submenu.addItem(connect)
+                }
+                row.submenu = submenu
+                menu.addItem(row)
             }
-        } label: { Image(systemName: "server.rack") }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .help(tr("hosts")).accessibilityLabel(tr("hosts"))
+        }
+
+        func menuWillOpen(_ menu: NSMenu) { tracking = true }
+        func menuDidClose(_ menu: NSMenu) { tracking = false }
+
+        func item(_ title: String, _ action: Action) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: #selector(invoke(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = action
+            return item
+        }
+
+        @objc private func invoke(_ item: NSMenuItem) {
+            switch item.representedObject as? Action {
+            case .add: edit(HostDraft())
+            case .edit(let id):
+                guard let host = model.snapshot?.hosts.first(where: { $0.id == id }) else { return }
+                edit(HostDraft(host, alias: model.hostAlias(for: id)))
+            case .connect(let id): model.connect(id)
+            case .disconnect(let id):
+                model.command(scoped: false) { try await $0.disconnectHost(hostId: id) }
+            case nil: break
+            }
+        }
     }
 }
