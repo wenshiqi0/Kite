@@ -5,6 +5,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct Pending {
@@ -24,6 +25,12 @@ pub struct Reply {
     pub answer: String,
 }
 
+fn parse_question_item_id(id: &str) -> Option<(String, String, u64)> {
+    let (kind, call, index): (String, String, u64) = serde_json::from_str(id).ok()?;
+    (matches!(kind.as_str(), "request_user_input_async" | "ask_question") && !call.is_empty())
+        .then_some((kind, call, index))
+}
+
 pub fn replies(text: &str) -> Option<Vec<Reply>> {
     let body = text
         .trim()
@@ -34,14 +41,7 @@ pub fn replies(text: &str) -> Option<Vec<Reply>> {
     if values.is_empty()
         || values.len() > 12
         || values.iter().any(|r| {
-            let id = serde_json::from_str::<Value>(&r.question_item_id).unwrap_or(Value::Null);
-            id.as_array().is_none_or(|a| a.len() != 3)
-                || !matches!(
-                    id[0].as_str(),
-                    Some("request_user_input_async" | "ask_question")
-                )
-                || id[1].as_str().is_none_or(str::is_empty)
-                || id[2].as_u64().is_none()
+            parse_question_item_id(&r.question_item_id).is_none()
                 || r.question.len() > 16384
                 || r.answer.len() > 16384
         })
@@ -131,7 +131,7 @@ fn from_questions(
 pub fn history(thread: &str, bytes: &[u8]) -> History {
     let mut pending = Vec::<(String, Pending)>::new();
     let mut accepted = Vec::new();
-    let mut ask_question_calls = Vec::new();
+    let mut ask_question_calls = HashMap::new();
     let mut answered = Vec::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
@@ -184,20 +184,20 @@ pub fn history(thread: &str, bytes: &[u8]) -> History {
                 if let Some(question) =
                     from_questions("ask_question", thread, turn, call, &args["questions"])
                 {
+                    ask_question_calls.insert(call.to_owned(), question.prompt.questions.len());
                     if let Some(existing) = pending.iter_mut().find(|(id, _)| id == call) {
                         existing.1 = question;
                     } else {
                         pending.push((call.into(), question));
                     }
                     accepted.push(call.to_owned());
-                    ask_question_calls.push(call.to_owned());
                 }
             }
             Some("function_call_output") => {
                 let Some(call) = p["call_id"].as_str() else {
                     continue;
                 };
-                if ask_question_calls.iter().any(|id| id == call) {
+                if ask_question_calls.contains_key(call) {
                     if let Some(pos) = pending.iter().position(|(id, _)| id == call) {
                         let (_, resolved) = pending.remove(pos);
                         answered.extend(resolved.prompt.questions.into_iter().map(|q| q.id));
@@ -217,7 +217,20 @@ pub fn history(thread: &str, bytes: &[u8]) -> History {
                     continue;
                 }
                 if let Some(replies) = replies(&text) {
-                    answered.extend(replies.into_iter().map(|r| r.question_item_id));
+                    for reply in replies {
+                        // A recorded ask_question reply can carry the Codex namespace.
+                        // Correlate only a field of that exact call in this thread's controls.
+                        if let Some((kind, call, index)) =
+                            parse_question_item_id(&reply.question_item_id)
+                            && kind == "request_user_input_async"
+                            && ask_question_calls
+                                .get(&call)
+                                .is_some_and(|&fields| index < fields as u64)
+                        {
+                            answered.push(json!(["ask_question", call, index]).to_string());
+                        }
+                        answered.push(reply.question_item_id);
+                    }
                 } else {
                     // A new ordinary user submission supersedes
                     // earlier queued follow-up questions. Correlated replies
@@ -430,14 +443,13 @@ mod tests {
         assert_eq!(h.pending[0].prompt.questions[0].header, "Q2");
     }
 
-    #[test]
-    fn antigravity_ask_question_recovers_multi_select_without_output_and_clears_on_reply() {
-        let ask = json!({
+    fn antigravity_question(call: &str) -> Value {
+        json!({
             "type": "response_item",
             "payload": {
                 "type": "function_call",
                 "name": "Run ask_question",
-                "call_id": "turn-1:call-ask",
+                "call_id": call,
                 "arguments": json!({
                     "questions": [
                         {
@@ -453,7 +465,12 @@ mod tests {
                     ]
                 }).to_string()
             }
-        });
+        })
+    }
+
+    #[test]
+    fn antigravity_ask_question_recovers_multi_select_without_output_and_clears_on_reply() {
+        let ask = antigravity_question("turn-1:call-ask");
         let h = history("thread", &bytes(std::slice::from_ref(&ask)));
         assert_eq!(h.pending.len(), 1);
         let prompt = &h.pending[0].prompt;
@@ -508,5 +525,74 @@ mod tests {
         let from_live = from_item("thread", "turn-1", &live_item).unwrap();
         assert!(from_live.prompt.questions[0].is_multi_select);
         assert_eq!(from_live.prompt.id, prompt.id);
+    }
+
+    #[test]
+    fn antigravity_recovers_an_answer_recorded_in_the_codex_namespace() {
+        let call = "turn-1:call-ask";
+        let rows = vec![
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[]}}),
+            antigravity_question(call),
+        ];
+        let before = history("thread", &bytes(&rows));
+        let fields = &before.pending[0].prompt.questions;
+        let reply = |fields: &[(&str, u64)]| {
+            let records: Vec<_> = fields
+                .iter()
+                .map(|(call, index)| {
+                    json!({
+                        "questionItemId": json!(["request_user_input_async", call, index]).to_string(),
+                        "question": "Choose an option",
+                        "answer": "One",
+                    })
+                })
+                .collect();
+            let text = format!(
+                "<send_user_message_question_reply>\n{}\n</send_user_message_question_reply>",
+                json!(records)
+            );
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}})
+        };
+
+        let mut complete = rows.clone();
+        complete.push(reply(&[(call, 0), (call, 1)]));
+        complete.push(json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2","failed":false}}));
+        let complete = history("thread", &bytes(&complete));
+        assert!(complete.pending.is_empty());
+        for field in fields {
+            assert!(complete.answered.contains(&field.id));
+        }
+        let mut state = RuntimeState::default();
+        state.reconcile_async(&before);
+        assert_eq!(state.question().unwrap().questions.len(), 2);
+
+        let mut partial = rows;
+        partial.push(reply(&[(call, 0), (call, 2), ("turn-2:call-ask", 1)]));
+        let partial = history("thread", &bytes(&partial));
+        assert_eq!(partial.pending.len(), 1);
+        assert_eq!(partial.pending[0].prompt.questions.len(), 1);
+        assert_eq!(partial.pending[0].prompt.questions[0].id, fields[1].id);
+        assert!(!partial.answered.contains(&fields[1].id));
+        assert!(
+            !partial
+                .answered
+                .contains(&json!(["ask_question", call, 2]).to_string())
+        );
+        assert!(
+            !partial
+                .answered
+                .contains(&json!(["ask_question", "turn-2:call-ask", 1]).to_string())
+        );
+
+        let mut partial_state = state.clone();
+        partial_state.reconcile_async(&partial);
+        let remaining = partial_state.question().unwrap();
+        assert_eq!(remaining.questions.len(), 1);
+        assert_eq!(remaining.questions[0].id, fields[1].id);
+
+        state.reconcile_async(&complete);
+        assert!(state.question().is_none());
+        state.reconcile_async(&before);
+        assert!(state.question().is_none());
     }
 }
