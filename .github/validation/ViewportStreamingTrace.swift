@@ -120,7 +120,7 @@ struct ChatTranscriptViewport<Entry: Identifiable, Row: View, Trailing: View>: V
                             nativeScroll.cancel(in: scope)
                         }
                         nativeScroll.preserveReadingPosition(after: observation, following: tail.following)
-                        nativeScroll.refresh(tail)
+                        nativeScroll.refresh(tail, afterLayout: observation.event == .layout)
                     }
                     .frame(width: 1, height: 1).allowsHitTesting(false).accessibilityHidden(true)
                 }
@@ -210,20 +210,28 @@ private final class ChatNativeScroll {
 
     func requestFollow(in scope: ChatTranscriptScope) { pendingFollow = scope }
 
-    func refresh(_ tail: ChatTailTracker) {
-        guard !refreshScheduled, nextFollow != nil || showJump != tail.offersJump else { return }
+    func refresh(_ tail: ChatTailTracker, afterLayout: Bool = false) {
+        guard nextFollow != nil || showJump != tail.offersJump else { return }
+        if afterLayout {
+            reconcile(tail)
+            return
+        }
+        guard !refreshScheduled else { return }
         refreshScheduled = true
-        // Clip and document notifications can arrive together while AppKit is laying out.
         Task { @MainActor in
             refreshScheduled = false
-            if tail.following, let (measurement, layout) = nextFollow, let scroll, let footerBottom = measurement.footerBottom {
-                attemptedLayouts.insert(layout)
-                align(footerBottom, measurement: measurement, in: scroll)
-            } else if !tail.following, let pendingFollow {
-                cancel(in: pendingFollow)
-            }
-            if showJump != tail.offersJump { showJump = tail.offersJump }
+            reconcile(tail)
         }
+    }
+
+    private func reconcile(_ tail: ChatTailTracker) {
+        if tail.following, let (measurement, layout) = nextFollow, let scroll, let footerBottom = measurement.footerBottom {
+            attemptedLayouts.insert(layout)
+            align(footerBottom, measurement: measurement, in: scroll)
+        } else if !tail.following, let pendingFollow {
+            cancel(in: pendingFollow)
+        }
+        if showJump != tail.offersJump { showJump = tail.offersJump }
     }
 
     func cancel(in scope: ChatTranscriptScope) {
