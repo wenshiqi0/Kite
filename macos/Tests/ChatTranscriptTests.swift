@@ -319,7 +319,8 @@ final class ChatTranscriptTests: XCTestCase {
         let scope = ChatTranscriptScope(host: "fixture", conversation: "chat-1")
         func measurement(_ revision: UInt64, height: CGFloat, y: CGFloat, scope override: ChatTranscriptScope? = nil) -> ChatTailMeasurement {
             ChatTailMeasurement(scope: override ?? scope, revision: revision,
-                                content: CGRect(x: 0, y: y, width: 420, height: height), viewportHeight: 400)
+                                content: CGRect(x: 0, y: y, width: 420, height: height), viewportHeight: 400,
+                                footerBottom: height)
         }
 
         let tracker = ChatTailTracker()
@@ -367,6 +368,29 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertTrue(tracker.offersJump)
     }
 
+    func testEstimatedDocumentEndDoesNotStandInForAnUnmountedFooter() {
+        let scope = ChatTranscriptScope(host: "fixture", conversation: "unmounted-tail")
+        let tracker = ChatTailTracker()
+        func measurement(offset: CGFloat, footerBottom: CGFloat? = nil) -> ChatTailMeasurement {
+            ChatTailMeasurement(scope: scope, revision: 1, content: CGRect(x: 0, y: -offset, width: 405, height: 59_383),
+                                viewportHeight: 340, footerBottom: footerBottom)
+        }
+
+        XCTAssertTrue(tracker.record(measurement(offset: 0)))
+        let estimatedEnd = measurement(offset: 59_043)
+        XCTAssertFalse(estimatedEnd.atLatest)
+        XCTAssertFalse(estimatedEnd.alignedWithLatest)
+        XCTAssertFalse(tracker.record(estimatedEnd, positioning: true))
+        XCTAssertFalse(tracker.record(measurement(offset: 58_770), positioning: true))
+        XCTAssertTrue(tracker.following)
+
+        let actualEnd = measurement(offset: 58_770, footerBottom: 59_110)
+        XCTAssertTrue(actualEnd.atLatest)
+        XCTAssertTrue(actualEnd.alignedWithLatest)
+        XCTAssertFalse(tracker.record(actualEnd, positioning: true))
+        XCTAssertTrue(tracker.following)
+    }
+
     @MainActor
     func testViewportTracksTheNativeClipViewDuringRevisions() async throws {
         let fixture = TranscriptRowsFixture()
@@ -402,9 +426,21 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertEqual(scroll.documentVisibleRect.minY, 220, accuracy: 2)
 
         let priorHeight = document.bounds.height
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: priorHeight - scroll.contentView.bounds.height))
+        let nearLatest = priorHeight - scroll.contentView.bounds.height - 24
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: nearLatest))
         scroll.reflectScrolledClipView(scroll.contentView)
-        try await Task.sleep(for: .milliseconds(100))
+        try await waitForLayout(hosting, describing: "Expected to approach the footer before the wheel return. \(transcriptGeometry(in: scroll))") {
+            guard let footer = transcriptFooterBottom(in: scroll) else { return false }
+            return footer > scroll.documentVisibleRect.maxY + 2
+        }
+        let footer = try XCTUnwrap(transcriptFooterBottom(in: scroll))
+        let distance = Int32((footer - scroll.documentVisibleRect.maxY).rounded())
+        try scrollTranscript(scroll, .began)
+        try scrollTranscript(scroll, .changed, vertical: -distance)
+        try await waitForLayout(hosting, describing: "Expected the wheel to return to the footer. \(transcriptGeometry(in: scroll))") {
+            transcriptAtLatest(scroll)
+        }
+        try scrollTranscript(scroll, .ended)
 
         fixture.count += 8
         try await waitForLayout(hosting) {
