@@ -51,6 +51,7 @@ struct ChatTranscriptViewport<Entry: Identifiable, Row: View, Trailing: View>: V
     var contentInset: CGFloat = 16
     var request: ChatRequestTarget?
     var didScrollToRequest: (ChatRequestTarget) -> Void = { _ in }
+    var didCancelScrollToRequest: (ChatRequestTarget) -> Void = { _ in }
     let entries: [Entry]
     @ViewBuilder let row: (_ entry: Entry, _ hold: @escaping () -> Void) -> Row
     @ViewBuilder let trailing: (_ hold: @escaping () -> Void) -> Trailing
@@ -76,77 +77,91 @@ struct ChatTranscriptViewport<Entry: Identifiable, Row: View, Trailing: View>: V
     var body: some View {
         let firstEager = tailStart
         let boundary = entries.indices.contains(firstEager) ? TailBoundary(scope: scope, firstEntry: entries[firstEager].id) : nil
-        ScrollViewReader { proxy in
-            let hold = {
-                tail.hold()
-                nativeScroll.captureReadingPosition()
-                nativeScroll.refresh(tail)
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if firstEager > 0 {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            ForEach(entries[..<firstEager]) { row($0, hold) }
-                        }
-                        .id(scope)
-                    }
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(entries[firstEager...]) { entry in
-                            row(entry, hold).background {
-                                ChatTranscriptReadingProbe(scope: scope, id: AnyHashable(entry.id), nativeScroll: nativeScroll)
-                                    .allowsHitTesting(false).accessibilityHidden(true)
-                            }
-                        }
-                        trailing(hold)
-
-                        ChatTranscriptFooter(scope: scope, nativeScroll: nativeScroll)
-                            .frame(height: 28 + contentInset)
-                            .accessibilityHidden(true)
-                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView(axis: .vertical)) } action: { _ in
-                                nativeScroll.observer?.reportAfterLayout()
-                            }
+        let cardRequest = request.map { ChatCardRequest(scope: scope, target: $0) }
+        let hold = {
+            tail.hold()
+            nativeScroll.captureReadingPosition()
+            nativeScroll.refresh(tail)
+        }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if firstEager > 0 {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(entries[..<firstEager]) { row($0, hold) }
                     }
                     .id(scope)
                 }
-                .padding(.horizontal, contentInset).padding(.top, contentInset)
-                .background(alignment: .topLeading) {
-                    ChatClipViewObserver(scope: scope, revision: revision, nativeScroll: nativeScroll) { scroll, observation in
-                        let measurement = observation.measurement
-                        nativeScroll.observe(scroll, measurement: measurement, isLiveScrolling: observation.isLiveScrolling)
-                        if tail.record(measurement, userScrolled: observation.userScrolled, movedTowardHistory: observation.movedTowardHistory) {
-                            nativeScroll.requestFollow(in: scope)
-                        } else {
-                            nativeScroll.cancel(in: scope)
+
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(entries[firstEager...]) { entry in
+                        row(entry, hold).background {
+                            ChatTranscriptReadingProbe(scope: scope, id: AnyHashable(entry.id), nativeScroll: nativeScroll)
+                                .allowsHitTesting(false).accessibilityHidden(true)
                         }
-                        nativeScroll.preserveReadingPosition(after: observation, following: tail.following)
-                        nativeScroll.refresh(tail, afterLayout: observation.event == .layout)
                     }
-                    .frame(width: 1, height: 1).allowsHitTesting(false).accessibilityHidden(true)
+                    trailing(hold)
+                        .environment(\.chatRequestScroll, ChatRequestScrollContext(scope: scope, scroll: nativeScroll))
+
+                    ChatTranscriptFooter(scope: scope, nativeScroll: nativeScroll)
+                        .frame(height: 28 + contentInset)
+                        .accessibilityHidden(true)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView(axis: .vertical)) } action: { _ in
+                            nativeScroll.observer?.reportAfterLayout()
+                        }
                 }
+                .id(scope)
             }
-            .onChange(of: boundary, initial: true) { _, next in tailBoundary = next }
-            .onChange(of: request) { _, request in
-                if let request {
-                    tail.hold()
-                    nativeScroll.clearReadingPosition()
-                    nativeScroll.cancel(in: scope)
-                    proxy.scrollTo(request, anchor: .bottom)
-                    didScrollToRequest(request)
-                    nativeScroll.refresh(tail)
+            .padding(.horizontal, contentInset).padding(.top, contentInset)
+            .background(alignment: .topLeading) {
+                ChatClipViewObserver(scope: scope, revision: revision, nativeScroll: nativeScroll) { scroll, observation in
+                    let measurement = observation.measurement
+                    nativeScroll.observe(scroll, measurement: measurement, isLiveScrolling: observation.isLiveScrolling)
+                    nativeScroll.updateCardRequest(cardRequest)
+                    let needsFollow = tail.record(measurement, userScrolled: observation.userScrolled,
+                                                  movedTowardHistory: observation.movedTowardHistory)
+                    if nativeScroll.hasCardRequest(in: scope) {
+                        tail.hold()
+                        nativeScroll.cancel(in: scope)
+                        if observation.event == .userMoved, let cancelled = nativeScroll.cancelCardRequest(in: scope) {
+                            nativeScroll.captureReadingPosition()
+                            didCancelScrollToRequest(cancelled)
+                        } else if let revealed = nativeScroll.revealCard(after: observation) {
+                            didScrollToRequest(revealed)
+                        }
+                    } else {
+                        if needsFollow { nativeScroll.requestFollow(in: scope) }
+                        else { nativeScroll.cancel(in: scope) }
+                        nativeScroll.preserveReadingPosition(after: observation, following: tail.following)
+                    }
+                    nativeScroll.refresh(tail, afterLayout: observation.event == .layout)
                 }
+                .frame(width: 1, height: 1).allowsHitTesting(false).accessibilityHidden(true)
             }
-            .overlay(alignment: .bottomTrailing) {
-                ChatLatestButton(scroll: nativeScroll) {
-                    tail.jump()
-                    nativeScroll.clearReadingPosition()
-                    nativeScroll.cancel(in: scope)
-                    nativeScroll.requestFollow(in: scope)
-                    nativeScroll.refresh(tail)
+        }
+        .onChange(of: boundary, initial: true) { _, next in tailBoundary = next }
+        .onChange(of: cardRequest, initial: true) { _, next in
+            nativeScroll.updateCardRequest(next)
+            if next != nil { tail.hold() }
+            nativeScroll.observer?.reportAfterLayout()
+        }
+        .overlay(alignment: .bottomTrailing) {
+            ChatLatestButton(scroll: nativeScroll) {
+                if let cancelled = nativeScroll.cancelCardRequest(in: scope) {
+                    didCancelScrollToRequest(cancelled)
                 }
+                tail.jump()
+                nativeScroll.clearReadingPosition()
+                nativeScroll.cancel(in: scope)
+                nativeScroll.requestFollow(in: scope)
+                nativeScroll.refresh(tail)
             }
         }
     }
+}
+
+private struct ChatCardRequest: Equatable {
+    let scope: ChatTranscriptScope
+    let target: ChatRequestTarget
 }
 
 private struct ChatScrollObservation {
@@ -192,6 +207,8 @@ private final class ChatNativeScroll {
     @ObservationIgnored private var attemptedLayouts: Set<FollowLayout> = []
     @ObservationIgnored private var readingProbes: [AnyHashable: WeakReadingProbe] = [:]
     @ObservationIgnored private var readingPosition: [ReadingRow] = []
+    @ObservationIgnored private var declaredCardRequest: ChatCardRequest?
+    @ObservationIgnored private var pendingCardRequest: ChatCardRequest?
     @ObservationIgnored private var refreshScheduled = false
     private(set) var showJump = false
 
@@ -209,6 +226,42 @@ private final class ChatNativeScroll {
     }
 
     func requestFollow(in scope: ChatTranscriptScope) { pendingFollow = scope }
+
+    func updateCardRequest(_ request: ChatCardRequest?) {
+        guard declaredCardRequest != request else { return }
+        declaredCardRequest = request
+        pendingCardRequest = request
+        if let request {
+            clearReadingPosition()
+            cancel(in: request.scope)
+        }
+    }
+
+    func hasCardRequest(in scope: ChatTranscriptScope) -> Bool { pendingCardRequest?.scope == scope }
+
+    func cancelCardRequest(in scope: ChatTranscriptScope) -> ChatRequestTarget? {
+        guard let request = pendingCardRequest, request.scope == scope else { return nil }
+        pendingCardRequest = nil
+        return request.target
+    }
+
+    func revealCard(after observation: ChatScrollObservation) -> ChatRequestTarget? {
+        let measurement = observation.measurement
+        guard observation.event == .layout, !observation.isLiveScrolling,
+              let request = pendingCardRequest, request.scope == measurement.scope,
+              let scroll, let document = scroll.documentView else { return nil }
+        let id = AnyHashable(request.target)
+        guard let card = measuredRows(in: document, measurement: measurement).first(where: { $0.id == id }) else { return nil }
+        let bottom = card.bottom - measurement.content.minY
+        let targetOffset = max(0, bottom - measurement.viewportHeight)
+        if abs(targetOffset + measurement.content.minY) > 2 {
+            align(bottom, measurement: measurement, in: scroll)
+            return nil
+        }
+        pendingCardRequest = nil
+        captureReadingPosition(preferring: id)
+        return request.target
+    }
 
     func refresh(_ tail: ChatTailTracker, afterLayout: Bool = false) {
         guard nextFollow != nil || showJump != tail.offersJump else { return }
@@ -254,12 +307,16 @@ private final class ChatNativeScroll {
 
     func clearReadingPosition() { readingPosition.removeAll(keepingCapacity: true) }
 
-    func captureReadingPosition() {
+    func captureReadingPosition(preferring id: AnyHashable? = nil) {
         guard let scroll, let document = scroll.documentView, let measurement else { return }
         let viewport = measurement.viewportHeight
         readingPosition = measuredRows(in: document, measurement: measurement)
             .filter { $0.bottom > 0 && $0.top < viewport }
             .sorted { $0.top < $1.top }
+        if let id, let preferred = readingPosition.firstIndex(where: { $0.id == id }), preferred != 0 {
+            let anchor = readingPosition.remove(at: preferred)
+            readingPosition.insert(anchor, at: 0)
+        }
     }
 
     func preserveReadingPosition(after observation: ChatScrollObservation, following: Bool) {
@@ -316,7 +373,7 @@ private final class ChatNativeScroll {
 
     private var nextFollow: (ChatTailMeasurement, FollowLayout)? {
         guard !isLiveScrolling, let measurement, measurement.footerBottom != nil,
-              pendingFollow == measurement.scope else { return nil }
+              pendingFollow == measurement.scope, !hasCardRequest(in: measurement.scope) else { return nil }
         let layout = FollowLayout(measurement)
         guard !attemptedLayouts.contains(layout) else { return nil }
         return (measurement, layout)
@@ -346,6 +403,42 @@ private final class ChatNativeScroll {
             height = measurement.content.height
             viewportHeight = measurement.viewportHeight
             footerBottom = measurement.footerBottom
+        }
+    }
+}
+
+private struct ChatRequestScrollContext {
+    let scope: ChatTranscriptScope
+    let scroll: ChatNativeScroll
+}
+
+private struct ChatRequestScrollKey: EnvironmentKey {
+    static let defaultValue: ChatRequestScrollContext? = nil
+}
+
+private extension EnvironmentValues {
+    var chatRequestScroll: ChatRequestScrollContext? {
+        get { self[ChatRequestScrollKey.self] }
+        set { self[ChatRequestScrollKey.self] = newValue }
+    }
+}
+
+extension View {
+    func chatRequestScrollTarget(_ target: ChatRequestTarget) -> some View {
+        modifier(ChatRequestScrollMarker(target: target))
+    }
+}
+
+private struct ChatRequestScrollMarker: ViewModifier {
+    let target: ChatRequestTarget
+    @Environment(\.chatRequestScroll) private var context
+
+    func body(content: Content) -> some View {
+        content.background {
+            if let context {
+                ChatTranscriptReadingProbe(scope: context.scope, id: AnyHashable(target), nativeScroll: context.scroll)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
         }
     }
 }

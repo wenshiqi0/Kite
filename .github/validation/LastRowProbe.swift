@@ -45,7 +45,7 @@ private struct TranscriptView: View {
             .frame(maxWidth: .infinity, minHeight: 114, alignment: .topLeading)
             .padding(12)
             .background(QuestionProbe())
-            .id(Transcript.target)
+            .chatRequestScrollTarget(Transcript.target)
 
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
