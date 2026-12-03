@@ -5,6 +5,54 @@ import XCTest
 
 final class ChatTranscriptViewportTests: XCTestCase {
     @MainActor
+    func testFollowingLatestTracksEverySmallStreamingIncrement() async throws {
+        let fixture = try await TranscriptScrollFixture.open(showsStatus: true)
+        defer { fixture.window.close() }
+
+        for update in 1...6 {
+            try await fixture.checkFollowingGrowth(describing: "Streaming increment \(update)") {
+                fixture.model.replyGrowth += 18
+            }
+        }
+    }
+
+    @MainActor
+    func testStreamingMarkdownKeepsTheVisibleTailAndTheReadingAnchor() async throws {
+        let source = """
+        | Scenario and viewport measurement | Native window activity | Expected transcript behavior | Observed rendered result |
+        | --- | --- | --- | --- |
+        | Initial long transcript | The native finished layout | The latest reply remains visible | Check the actual visible footer |
+        """
+        let fixture = try await TranscriptScrollFixture.open(markdown: source)
+        defer { fixture.window.close() }
+        let table = try XCTUnwrap(fixture.horizontalScroll)
+        let tableDocument = try XCTUnwrap(table.documentView)
+        XCTAssertGreaterThan(tableDocument.bounds.width, table.documentVisibleRect.width)
+
+        for index in 1...6 {
+            try await fixture.checkFollowingGrowth(describing: "Markdown table row \(index)") {
+                try fixture.appendTableRow(index)
+            }
+        }
+
+        let gesture = try await fixture.beginLiveScroll()
+        let readingY = try XCTUnwrap(fixture.replyYInViewport) + 64
+        try fixture.scroll(.changed, vertical: 64)
+        try await waitForLayout(fixture.hosting, describing: "Expected the wheel to enter the table's reading position") {
+            guard let replyY = fixture.replyYInViewport else { return false }
+            return gesture.scrolled && abs(replyY - readingY) <= 2 && !transcriptAtLatest(fixture.scrollView)
+        }
+        try await fixture.endLiveScroll(gesture)
+
+        for index in 7...10 {
+            try await fixture.sampleGrowth(updating: { try fixture.appendTableRow(index) }) { _ in
+                XCTAssertEqual(try XCTUnwrap(fixture.replyYInViewport), readingY, accuracy: 2)
+                XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
+            }
+        }
+    }
+
+    @MainActor
     func testStreamingGrowthWaitsForTheLiveTranscriptGesture() async throws {
         let fixture = try await TranscriptScrollFixture.open()
         defer { fixture.window.close() }
@@ -141,9 +189,10 @@ private struct TranscriptScrollFixture {
         return "\(transcriptGeometry(in: scrollView)), reply height \(String(describing: replyHeight))"
     }
 
-    static func open() async throws -> Self {
+    static func open(markdown: String? = nil, showsStatus: Bool = false) async throws -> Self {
         let model = TranscriptScrollModel()
-        let (hosting, window) = presentTranscriptFixture(UnevenTranscript(model: model))
+        model.markdown = markdown
+        let (hosting, window) = presentTranscriptFixture(UnevenTranscript(model: model, showsStatus: showsStatus))
         do {
             let clipLayout = "Expected the native transcript clip and document"
             try await waitForLayout(hosting, describing: "\(clipLayout). Hosted bounds \(hosting.bounds)", every: .milliseconds(10)) {
@@ -214,6 +263,46 @@ private struct TranscriptScrollFixture {
         try await resizeReply(by: height)
     }
 
+    func appendTableRow(_ index: Int) throws {
+        model.markdown = try XCTUnwrap(model.markdown) + "\n| Update \(index) | Deliver another part of the response | Observe the viewport during layout | The visible text grows in several wrapped lines |"
+    }
+
+    func checkFollowingGrowth(describing update: String, updating: () throws -> Void) async throws {
+        let originalY = try XCTUnwrap(replyYInViewport)
+        var previousY = originalY
+        try await sampleGrowth(updating: updating) { growth in
+            let replyY = try XCTUnwrap(replyYInViewport)
+            let alignedY = originalY - growth
+            XCTAssertLessThanOrEqual(replyY, previousY + 2, "\(update) jumped backward")
+            XCTAssertGreaterThanOrEqual(replyY, alignedY - 2, "\(update) jumped past the real tail")
+            if replyY < originalY - 2 {
+                XCTAssertEqual(replyY, alignedY, accuracy: 2, "\(update) moved to an intermediate position")
+                XCTAssertTrue(transcriptAtLatest(scrollView), "\(update) hid the footer while moving. \(geometry)")
+            }
+            previousY = replyY
+        }
+        XCTAssertTrue(transcriptAtLatest(scrollView), "\(update) never reached the real footer. \(geometry)")
+    }
+
+    func sampleGrowth(updating: () throws -> Void, check: (CGFloat) throws -> Void) async throws {
+        let previousHeight = try XCTUnwrap(replyView).bounds.height
+        model.revision += 1
+        try updating()
+        var observedFrames = 0
+        for _ in 0..<100 {
+            // Sample each display turn once the row starts growing, including frames before it settles.
+            try await Task.sleep(for: .milliseconds(8))
+            hosting.layoutSubtreeIfNeeded()
+            guard let replyView else { continue }
+            let growth = replyView.bounds.height - previousHeight
+            guard growth > 0 else { continue }
+            try check(growth)
+            observedFrames += 1
+            if observedFrames == 4 { return }
+        }
+        _ = try XCTUnwrap(observedFrames == 4 ? () : nil, "Expected the streamed table row to grow. \(geometry)")
+    }
+
     func resizeReply(by height: CGFloat) async throws {
         let previousDocumentHeight = document.bounds.height
         let expectedReplyHeight = try XCTUnwrap(replyView).bounds.height + height
@@ -241,41 +330,29 @@ private struct TranscriptScrollFixture {
     }
 }
 
-@MainActor
-private final class TranscriptLiveScroll: NSObject {
-    private(set) var started = false
-    private(set) var ended = false
-    var isActive: Bool { started && !ended }
-
-    init(in scroll: NSScrollView) {
-        super.init()
-        let center = NotificationCenter.default
-        center.addObserver(self, selector: #selector(didStart(_:)), name: NSScrollView.willStartLiveScrollNotification, object: scroll)
-        center.addObserver(self, selector: #selector(didEnd(_:)), name: NSScrollView.didEndLiveScrollNotification, object: scroll)
-    }
-
-    @objc private func didStart(_ notification: Notification) { started = true }
-    @objc private func didEnd(_ notification: Notification) { ended = true }
-}
-
 @MainActor @Observable
 private final class TranscriptScrollModel {
     static let replyProbe = NSUserInterfaceItemIdentifier("transcript-reply-fixture")
     var replyGrowth: CGFloat = 0
+    var markdown: String?
     var revision: UInt64 = 1
 }
 
 private struct UnevenTranscript: View {
     let model: TranscriptScrollModel
+    let showsStatus: Bool
     private let heights: [CGFloat] = [577, 20, 20, 203, 395, 20, 20, 20, 20, 908, 20, 96, 20]
     private let latest = 239
 
     var body: some View {
         ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "gesture"), revision: model.revision) { _ in
             ForEach(0...latest, id: \.self) { index in
-                let height = heights[index % heights.count] + (index == latest ? model.replyGrowth : 0)
+                let markdown = index == latest ? model.markdown : nil
+                let height: CGFloat? = markdown == nil ? heights[index % heights.count] + (index == latest ? model.replyGrowth : 0) : nil
                 Group {
-                    if index == latest {
+                    if let markdown {
+                        ChatMarkdown(source: markdown, streaming: true)
+                    } else if index == latest {
                         ScrollView(.horizontal) {
                             Text("Wide content in the latest reply").frame(width: 800, alignment: .leading)
                         }.frame(height: 20)
@@ -288,6 +365,7 @@ private struct UnevenTranscript: View {
                     if index == latest { TranscriptLayoutProbe(identifier: TranscriptScrollModel.replyProbe) }
                 }
             }
+            if showsStatus { Text("Responding").frame(height: 21) }
         }
     }
 }

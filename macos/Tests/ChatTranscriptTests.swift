@@ -391,6 +391,27 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertTrue(tracker.following)
     }
 
+    func testLazyClipCorrectionDoesNotResumePausedFollow() {
+        let scope = ChatTranscriptScope(host: "fixture", conversation: "reading")
+        let tracker = ChatTailTracker()
+        func measurement(revision: UInt64, offset: CGFloat, height: CGFloat) -> ChatTailMeasurement {
+            ChatTailMeasurement(scope: scope, revision: revision,
+                                content: CGRect(x: 0, y: -offset, width: 405, height: height),
+                                viewportHeight: 340, footerBottom: height)
+        }
+
+        XCTAssertFalse(tracker.record(measurement(revision: 1, offset: 9_660, height: 10_000)))
+        XCTAssertFalse(tracker.record(measurement(revision: 1, offset: 9_616, height: 10_000), userScrolled: true))
+        XCTAssertFalse(tracker.following)
+        XCTAssertFalse(tracker.record(measurement(revision: 2, offset: 9_616, height: 10_065)))
+        // SwiftUI can deliver the clip correction in a separate callback with the new geometry already stored.
+        XCTAssertFalse(tracker.record(measurement(revision: 2, offset: 9_725, height: 10_065)))
+        XCTAssertFalse(tracker.following)
+        XCTAssertFalse(tracker.record(measurement(revision: 3, offset: 9_725, height: 10_083)))
+        XCTAssertFalse(tracker.record(measurement(revision: 3, offset: 9_743, height: 10_083), userScrolled: true))
+        XCTAssertTrue(tracker.following)
+    }
+
     @MainActor
     func testViewportTracksTheNativeClipViewDuringRevisions() async throws {
         let fixture = TranscriptRowsFixture()
@@ -523,21 +544,26 @@ final class ChatTranscriptTests: XCTestCase {
             return probe.map { $0.convert($0.bounds, to: document).offsetBy(dx: -visible.minX, dy: -visible.minY) }
         }
         let originalRow = try XCTUnwrap(latestRowInViewport())
+        let gesture = TranscriptLiveScroll(in: scroll)
         try scrollTranscript(scroll, .began)
         try scrollTranscript(scroll, .changed, vertical: 44)
         let readingLayout = "Expected the wheel to move the visible row down in the viewport"
         try await waitForLayout(hosting, describing: "\(readingLayout). Row \(String(describing: latestRowInViewport())). \(transcriptGeometry(in: scroll))") {
             guard let row = latestRowInViewport() else { return false }
-            return row.minY > originalRow.minY + 2 && row.minY < scroll.documentVisibleRect.height && !transcriptAtLatest(scroll)
+            return gesture.isActive && gesture.scrolled && abs(row.minY - originalRow.minY - 44) <= 2
+                && row.minY < scroll.documentVisibleRect.height && !transcriptAtLatest(scroll)
         }
         try scrollTranscript(scroll, .ended)
+        try await waitForLayout(hosting, describing: "Expected AppKit to finish the reading gesture") { gesture.ended }
         let readingY = try XCTUnwrap(latestRowInViewport()).minY
         fixture.entries.append(.message(item("new", .assistant, [.text(text: "New response")])))
         try await waitForLayout(hosting, describing: "Expected the mixed transcript to receive the appended reply") {
-            fixture.displayedRevision == fixture.revision
+            fixture.latestLayouts.contains { $0.revision == fixture.revision }
         }
-        try await Task.sleep(for: .milliseconds(100))
         hosting.layoutSubtreeIfNeeded()
+        for layout in fixture.latestLayouts where layout.revision == fixture.revision {
+            XCTAssertEqual(layout.frame.minY, readingY, accuracy: 2)
+        }
         XCTAssertEqual(try XCTUnwrap(latestRowInViewport()).minY, readingY, accuracy: 2)
         XCTAssertFalse(transcriptAtLatest(scroll))
     }
@@ -701,6 +727,26 @@ func scrollTranscript(_ scroll: NSScrollView, _ phase: CGScrollPhase, vertical: 
 }
 
 @MainActor
+final class TranscriptLiveScroll: NSObject {
+    private(set) var started = false
+    private(set) var scrolled = false
+    private(set) var ended = false
+    var isActive: Bool { started && !ended }
+
+    init(in scroll: NSScrollView) {
+        super.init()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(didStart(_:)), name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+        center.addObserver(self, selector: #selector(didScroll(_:)), name: NSScrollView.didLiveScrollNotification, object: scroll)
+        center.addObserver(self, selector: #selector(didEnd(_:)), name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+    }
+
+    @objc private func didStart(_ notification: Notification) { started = true }
+    @objc private func didScroll(_ notification: Notification) { scrolled = true }
+    @objc private func didEnd(_ notification: Notification) { ended = true }
+}
+
+@MainActor
 func waitForLayout(
     _ view: NSView, describing failure: @autoclosure () -> String = "The hosted view did not reach the expected layout",
     every interval: Duration = .milliseconds(20), file: StaticString = #filePath, line: UInt = #line,
@@ -780,10 +826,15 @@ private final class MixedTranscriptFixture: ObservableObject {
     static let latestProbe = NSUserInterfaceItemIdentifier("mixed-transcript-latest-fixture")
     @Published var entries: [ChatEntry] { didSet { revision &+= 1 } }
     private(set) var revision: UInt64 = 0
-    var displayedRevision: UInt64 = 0
+    var latestLayouts: [TranscriptRowGeometry] = []
     var appeared: Set<ChatEntry.ID> = []
 
     init(entries: [ChatEntry]) { self.entries = entries }
+}
+
+struct TranscriptRowGeometry: Equatable, Sendable {
+    let revision: UInt64
+    let frame: CGRect
 }
 
 private struct MixedTranscriptFixtureView: View {
@@ -791,16 +842,21 @@ private struct MixedTranscriptFixtureView: View {
     @State private var model = ClientModel()
 
     var body: some View {
+        let revision = fixture.revision
         ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "mixed"),
-                               revision: fixture.revision) { hold in
+                               revision: revision) { hold in
             ForEach(fixture.entries) { entry in
                 ChatEntryRow(model: model, entry: entry, inspect: hold)
                     .background {
-                        if entry.id == .message("latest") { TranscriptLayoutProbe(identifier: MixedTranscriptFixture.latestProbe) }
+                        if entry.id == .message("latest") {
+                            TranscriptLayoutProbe(identifier: MixedTranscriptFixture.latestProbe)
+                                .onGeometryChange(for: TranscriptRowGeometry.self) {
+                                    TranscriptRowGeometry(revision: revision, frame: $0.frame(in: .scrollView(axis: .vertical)))
+                                } action: { fixture.latestLayouts.append($0) }
+                        }
                     }
                     .onAppear { fixture.appeared.insert(entry.id) }
             }
         }
-        .onChange(of: fixture.revision) { _, revision in fixture.displayedRevision = revision }
     }
 }
