@@ -46,12 +46,7 @@ final class ChatTranscriptViewportTests: XCTestCase {
         try await fixture.growReply(by: 94)
         XCTAssertEqual(fixture.offset, latestOffset - 8, accuracy: 1)
 
-        let distance = Int32((fixture.document.bounds.maxY - fixture.scrollView.documentVisibleRect.maxY).rounded())
-        try fixture.scroll(.began)
-        try fixture.scroll(.changed, vertical: -distance)
-        try await fixture.settle()
-        try fixture.scroll(.ended)
-        try await fixture.waitForLatest()
+        try await fixture.scrollToLatest()
         try await fixture.growReply(by: 94)
         try await fixture.waitForLatest()
     }
@@ -88,16 +83,16 @@ final class ChatTranscriptViewportTests: XCTestCase {
         XCTAssertEqual(fixture.offset, readingOffset, accuracy: 1)
 
         try await fixture.resizeReply(by: -250)
-        try await fixture.waitForLatest()
+        try await waitForLayout(fixture.hosting, describing: "Expected AppKit to clamp to the resized document", every: .milliseconds(10)) {
+            abs(fixture.document.bounds.maxY - fixture.scrollView.documentVisibleRect.maxY) <= 2
+        }
         let clampedOffset = fixture.offset
         XCTAssertLessThan(clampedOffset, readingOffset)
 
         try await fixture.resizeReply(by: 250)
         XCTAssertEqual(fixture.offset, clampedOffset, accuracy: 1)
 
-        clip.scroll(to: NSPoint(x: 0, y: latestOffset))
-        fixture.scrollView.reflectScrolledClipView(clip)
-        try await fixture.waitForLatest()
+        try await fixture.scrollToLatest()
         try await fixture.growReply(by: 94)
         try await fixture.waitForLatest()
     }
@@ -119,12 +114,13 @@ private struct TranscriptScrollFixture {
     }
 
     private var atLatest: Bool {
-        document.bounds.height > 4_000 && abs(document.bounds.maxY - scrollView.documentVisibleRect.maxY) <= 2
+        document.bounds.height > 4_000 && transcriptAtLatest(scrollView)
     }
 
     private var geometry: String {
         let replyHeight = replyView?.bounds.height
-        return "Document \(document.bounds), visible rect \(scrollView.documentVisibleRect), reply height \(String(describing: replyHeight))"
+        let footer = transcriptFooterBottom(in: scrollView)
+        return "Document \(document.bounds), visible rect \(scrollView.documentVisibleRect), footer bottom \(String(describing: footer)), reply height \(String(describing: replyHeight))"
     }
 
     static func open() async throws -> Self {
@@ -159,6 +155,23 @@ private struct TranscriptScrollFixture {
                                           wheel1: vertical, wheel2: horizontal, wheel3: 0))
         wheel.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
         (target ?? scrollView).scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
+    }
+
+    func scrollToLatest() async throws {
+        try scroll(.began)
+        for _ in 0..<2 {
+            if transcriptFooterBottom(in: scrollView) != nil { break }
+            // The fixture's reply grows by less than one viewport while detached.
+            let halfViewport = Int32((scrollView.documentVisibleRect.height / 2).rounded())
+            try scroll(.changed, vertical: -halfViewport)
+            try await settle()
+        }
+        let footer = try XCTUnwrap(transcriptFooterBottom(in: scrollView), "Expected the wheel to reveal the footer. \(geometry)")
+        let distance = Int32((footer - scrollView.documentVisibleRect.maxY).rounded())
+        try scroll(.changed, vertical: -distance)
+        try await settle()
+        try scroll(.ended)
+        try await waitForLatest()
     }
 
     func growReply(by height: CGFloat) async throws {

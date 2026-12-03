@@ -328,7 +328,7 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertTrue(tracker.following)
         XCTAssertFalse(tracker.offersJump)
 
-        XCTAssertFalse(tracker.record(measurement(2, height: 3_220, y: -2_600)))
+        XCTAssertFalse(tracker.record(measurement(2, height: 3_220, y: -2_600), userScrolled: true))
         XCTAssertFalse(tracker.following)
         XCTAssertTrue(tracker.offersJump)
         XCTAssertFalse(tracker.record(measurement(3, height: 3_300, y: -2_600)))
@@ -348,6 +348,25 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertTrue(tracker.following)
     }
 
+    func testLazyGeometryCorrectionPreservesFollowAtTheMeasuredFooter() {
+        let scope = ChatTranscriptScope(host: "fixture", conversation: "lazy-tail")
+        let tracker = ChatTailTracker()
+        func measurement(height: CGFloat, offset: CGFloat, footer: CGFloat) -> ChatTailMeasurement {
+            ChatTailMeasurement(scope: scope, revision: 1, content: CGRect(x: 0, y: -offset, width: 420, height: height),
+                                viewportHeight: 340, footerBottom: footer)
+        }
+
+        // The footer is already visible even though the native document still estimates more content below it.
+        XCTAssertFalse(tracker.record(measurement(height: 12_000, offset: 10_000, footer: 10_340)))
+        XCTAssertTrue(tracker.record(measurement(height: 12_200, offset: 9_900, footer: 10_350)))
+        XCTAssertTrue(tracker.following)
+        XCTAssertFalse(tracker.record(measurement(height: 12_200, offset: 10_010, footer: 10_350)))
+        XCTAssertTrue(tracker.following)
+        XCTAssertFalse(tracker.record(measurement(height: 12_225, offset: 10_007, footer: 10_350), userScrolled: true))
+        XCTAssertFalse(tracker.following)
+        XCTAssertTrue(tracker.offersJump)
+    }
+
     @MainActor
     func testViewportTracksTheNativeClipViewDuringRevisions() async throws {
         let fixture = TranscriptRowsFixture()
@@ -357,7 +376,7 @@ final class ChatTranscriptTests: XCTestCase {
 
         try await waitForLayout(hosting, describing: "Expected the initial transcript to show the latest rows") {
             guard let scroll = nativeView(NSScrollView.self, in: hosting), let document = scroll.documentView else { return false }
-            return document.bounds.height >= 4_000 && document.bounds.maxY - scroll.documentVisibleRect.maxY <= 2
+            return document.bounds.height >= 4_000 && transcriptAtLatest(scroll)
         }
         let scroll = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
         let document = try XCTUnwrap(scroll.documentView)
@@ -380,7 +399,7 @@ final class ChatTranscriptTests: XCTestCase {
 
         fixture.count += 8
         try await waitForLayout(hosting) {
-            document.bounds.height >= priorHeight + 280 && document.bounds.maxY - scroll.documentVisibleRect.maxY <= 2
+            document.bounds.height >= priorHeight + 280 && transcriptAtLatest(scroll)
         }
 
         func questionBottomInViewport() -> CGFloat? {
@@ -440,7 +459,7 @@ final class ChatTranscriptTests: XCTestCase {
             let latest = nativeView(NSView.self, in: document) { $0.identifier == MixedTranscriptFixture.latestProbe }
             guard let latest else { return false }
             let visible = scroll.documentVisibleRect
-            return abs(document.bounds.maxY - visible.maxY) <= 2 &&
+            return transcriptAtLatest(scroll) &&
                 fixture.appeared.contains(.message("latest")) && visible.intersects(latest.convert(latest.bounds, to: document))
         }
         XCTAssertNil(nativeView(NSTextField.self, in: hosting) { $0.isSelectable })
@@ -584,6 +603,19 @@ func nativeView<Native: NSView>(
 ) -> Native? {
     if let view = view as? Native, matching(view) { return view }
     return view.subviews.lazy.compactMap { nativeView(type, in: $0, matching: matching) }.first
+}
+
+@MainActor
+func transcriptFooterBottom(in scroll: NSScrollView) -> CGFloat? {
+    guard let document = scroll.documentView, let footer = nativeView(ChatTranscriptFooterView.self, in: document),
+          !footer.bounds.isEmpty else { return nil }
+    return footer.convert(footer.bounds, to: document).maxY
+}
+
+@MainActor
+func transcriptAtLatest(_ scroll: NSScrollView) -> Bool {
+    guard let footerBottom = transcriptFooterBottom(in: scroll) else { return false }
+    return abs(footerBottom - scroll.documentVisibleRect.maxY) <= 2
 }
 
 @MainActor
