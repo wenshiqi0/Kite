@@ -19,7 +19,6 @@ private final class ProbeModel {
     var replyGrowth: CGFloat = 0
     var markdown: String?
     var revision: UInt64 = 1
-    var appeared: Set<ProbeRow.ID> = []
 }
 
 private struct ProbeTranscript: View {
@@ -31,7 +30,7 @@ private struct ProbeTranscript: View {
     var body: some View {
         ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "gesture"), revision: model.revision,
                                request: model.request, didScrollToRequest: { model.deliveredRequest = $0 }, entries: rows) { item, _ in
-            row(at: item.index).onAppear { model.appeared.insert(item.id) }
+            row(at: item.index)
         } trailing: { _ in
             if showsStatus { Text("Responding").frame(height: 21) }
         }
@@ -77,10 +76,35 @@ private func nativeView<Native: NSView>(_ type: Native.Type, in view: NSView,
     return nil
 }
 
+@MainActor
+enum TableTrace {
+    static var records: [String] = []
+    static func record(_ text: String) {
+        records.append("\(String(format: "%.6f", ProcessInfo.processInfo.systemUptime)) \(text)")
+    }
+}
+
+@MainActor
+private final class Gesture: NSObject {
+    private(set) var started = false
+    private(set) var scrolled = false
+    private(set) var ended = false
+    var isActive: Bool { started && !ended }
+
+    init(scroll: NSScrollView) {
+        super.init()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(didStart(_:)), name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+        center.addObserver(self, selector: #selector(didScroll(_:)), name: NSScrollView.didLiveScrollNotification, object: scroll)
+        center.addObserver(self, selector: #selector(didEnd(_:)), name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+    }
+    @objc private func didStart(_ notification: Notification) { started = true; TableTrace.record("fixture willStart") }
+    @objc private func didScroll(_ notification: Notification) { scrolled = true; TableTrace.record("fixture didScroll") }
+    @objc private func didEnd(_ notification: Notification) { ended = true; TableTrace.record("fixture didEnd") }
+}
+
 @main
-struct LastRowProbe {
-    private enum Mode: String { case native, row, lateRow = "late-row" }
-    private enum Content: String { case plain, status, table }
+struct StreamingTableProbe {
     private static let table = """
         | Scenario and viewport measurement | Native window activity | Expected transcript behavior | Observed rendered result |
         | --- | --- | --- | --- |
@@ -89,27 +113,24 @@ struct LastRowProbe {
 
     @MainActor
     static func main() async throws {
-        let arguments = Array(CommandLine.arguments.dropFirst())
-        let mode = arguments.first.flatMap(Mode.init(rawValue:)) ?? .native
-        let count = arguments.count >= 2 ? Int(arguments[1]) ?? 6 : 6
-        let content = arguments.dropFirst(2).first.flatMap(Content.init(rawValue:)) ?? .plain
+        let args = Array(CommandLine.arguments.dropFirst())
+        let count = args.first.flatMap(Int.init) ?? 3
+        let compareCommitted = args.dropFirst().first == "committed"
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        var passed = 0
         for attempt in 1...max(1, count) {
-            if try await run(mode: mode, attempt: attempt, content: content, app: app) { passed += 1 }
+            TableTrace.records = []
+            let passed = try await run(app: app, compareCommitted: compareCommitted)
+            print("attempt=\(attempt) mode=\(compareCommitted ? "committed" : "exact") passed=\(passed)")
+            for record in TableTrace.records { print(record) }
         }
-        print("mode=\(mode.rawValue) content=\(content.rawValue) passed=\(passed)/\(max(1, count))")
-        if passed != max(1, count) { exit(1) }
     }
 
     @MainActor
-    private static func run(mode: Mode, attempt: Int, content: Content, app: NSApplication) async throws -> Bool {
+    private static func run(app: NSApplication, compareCommitted: Bool) async throws -> Bool {
         let model = ProbeModel()
-        let rows = (0..<240).map(ProbeRow.init(index:))
-        let destination = AnyHashable(rows.last!.id)
-        model.markdown = content == .table ? table : nil
-        let root = ProbeTranscript(rows: rows, model: model, showsStatus: content == .status)
+        model.markdown = table
+        let root = ProbeTranscript(rows: (0..<240).map(ProbeRow.init(index:)), model: model, showsStatus: false)
         let hosting = NSHostingController(rootView: root.preferredColorScheme(.dark))
         hosting.sizingOptions = []
         let size = NSSize(width: 420, height: 340)
@@ -125,55 +146,116 @@ struct LastRowProbe {
         window.makeKeyAndOrderFront(nil)
         if !app.isActive { app.activate(ignoringOtherApps: true) }
         defer { window.close() }
-
-        let ready = try await wait(hosting.view) { nativeView(NSScrollView.self, in: hosting.view)?.documentView != nil }
-        guard ready, let scroll = nativeView(NSScrollView.self, in: hosting.view), let document = scroll.documentView else {
-            print("attempt=\(attempt) no native scroll view")
+        let host = hosting.view
+        guard try await wait(host, every: .milliseconds(10), { nativeView(NSScrollView.self, in: host)?.documentView != nil }),
+              let scroll = nativeView(NSScrollView.self, in: host), let document = scroll.documentView else {
+            TableTrace.record("missing native scroll view")
             return false
         }
-        func footerBottom() -> CGFloat? {
-            nativeView(ChatTranscriptFooterView.self, in: document).map { $0.convert($0.bounds, to: document).maxY }
+        func reply() -> NSView? { nativeView(NSView.self, in: document, matching: { $0.identifier == ReplyProbe.identifier }) }
+        func replyY() -> CGFloat? { reply().map { $0.convert($0.bounds, to: document).minY - scroll.documentVisibleRect.minY } }
+        func footerGap() -> CGFloat? {
+            nativeView(ChatTranscriptFooterView.self, in: document).map { $0.convert($0.bounds, to: document).maxY - scroll.documentVisibleRect.maxY }
         }
-        func footerVisible() -> Bool {
-            guard let footer = footerBottom() else { return false }
-            return abs(footer - scroll.documentVisibleRect.maxY) <= 2
+        func checkpoint(_ name: String) {
+            TableTrace.record("sample \(name) clip=\(scroll.documentVisibleRect.minY)/\(document.bounds.height) replyY=\(String(describing: replyY())) replyHeight=\(String(describing: reply()?.bounds.height)) footerGap=\(String(describing: footerGap()))")
         }
-        func replyVisible() -> Bool {
-            guard let probe = nativeView(NSView.self, in: document, matching: { $0.identifier == ReplyProbe.identifier }) else { return false }
-            return scroll.documentVisibleRect.intersects(probe.convert(probe.bounds, to: document))
-                && nativeView(NSScrollView.self, in: document)?.documentView != nil
-        }
-        func report(_ phase: String) {
-            let visible = scroll.documentVisibleRect
-            print("attempt=\(attempt) phase=\(phase) doc=\(document.bounds) visible=\(visible) footer=\(String(describing: footerBottom())) replyVisible=\(replyVisible()) appeared=\(model.appeared.count)/\(rows.count) key=\(window.isKeyWindow) active=\(app.isActive) delivered=\(model.deliveredRequest == destination)")
+        func atLatest() -> Bool { footerGap().map { abs($0) <= 2 } ?? false }
+        guard try await wait(host, every: .milliseconds(10), {
+            guard let reply = reply(), nativeView(NSScrollView.self, in: document)?.documentView != nil else { return false }
+            return atLatest() && scroll.documentVisibleRect.intersects(reply.convert(reply.bounds, to: document))
+        }) else { checkpoint("no-cold-tail"); return false }
+        try await settle(host)
+        checkpoint("initial")
+
+        var passed = true
+        func streamRow(_ index: Int, check: (CGFloat) -> Bool) async throws {
+            guard let previousHeight = reply()?.bounds.height, let markdown = model.markdown else { passed = false; return }
+            model.revision += 1
+            model.markdown = markdown + "\n| Update \(index) | Deliver another part of the response | Observe the viewport during layout | The visible text grows in several wrapped lines |"
+            var observedFrames = 0
+            for _ in 0..<100 {
+                try await Task.sleep(for: .milliseconds(8))
+                host.layoutSubtreeIfNeeded()
+                guard let height = reply()?.bounds.height, height > previousHeight else { continue }
+                checkpoint("row\(index).\(observedFrames).immediate")
+                if compareCommitted {
+                    await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+                    checkpoint("row\(index).\(observedFrames).committed")
+                }
+                if !check(height - previousHeight) { passed = false; TableTrace.record("assertion failed row=\(index) sample=\(observedFrames)") }
+                observedFrames += 1
+                if observedFrames == 4 { return }
+            }
+            passed = false
         }
 
-        if mode != .row {
-            _ = try await wait(hosting.view) { footerVisible() }
-            report("native-end")
+        for index in 1...6 {
+            guard let originalY = replyY() else { return false }
+            var previousY = originalY
+            try await streamRow(index) { growth in
+                guard let actualY = replyY() else { return false }
+                defer { previousY = actualY }
+                let alignedY = originalY - growth
+                guard actualY <= previousY + 2, actualY >= alignedY - 2 else { return false }
+                return actualY >= originalY - 2 || (abs(actualY - alignedY) <= 2 && atLatest())
+            }
+            if !atLatest() { passed = false; checkpoint("row\(index).wrong-final-tail") }
         }
-        if mode != .native {
-            model.request = destination
-            _ = try await wait(hosting.view) { replyVisible() }
-            report("requested-row")
-            if replyVisible(), let footer = footerBottom() {
-                let clip = scroll.contentView
-                clip.scroll(to: NSPoint(x: clip.bounds.minX, y: footer - scroll.documentVisibleRect.height))
-                scroll.reflectScrolledClipView(clip)
+
+        let gesture = Gesture(scroll: scroll)
+        try wheel(.began, in: scroll)
+        if !gesture.started {
+            try await settle(host)
+            if !gesture.started { try wheel(.changed, vertical: -1, in: scroll) }
+        }
+        guard try await wait(host, every: .milliseconds(10), { gesture.isActive }), let latestY = replyY() else { return false }
+        let readingY = latestY + 64
+        try wheel(.changed, vertical: 64, in: scroll)
+        guard try await wait(host, every: .milliseconds(20), {
+            guard let y = replyY() else { return false }
+            return gesture.scrolled && abs(y - readingY) <= 2 && !atLatest()
+        }) else { checkpoint("no-reading-departure"); return false }
+        checkpoint("reading")
+        try wheel(.ended, in: scroll)
+        guard try await wait(host, every: .milliseconds(10), { gesture.ended }) else { return false }
+
+        for index in 7...10 {
+            try await streamRow(index) { _ in
+                guard let y = replyY() else { return false }
+                return abs(y - readingY) <= 2 && !atLatest()
             }
         }
-        let hasTail = try await wait(hosting.view) { footerVisible() && replyVisible() }
-        report("final")
-        return hasTail && model.appeared.count < rows.count / 4 && !model.appeared.contains(rows[120].id)
+        return passed
     }
 
     @MainActor
-    private static func wait(_ host: NSView, until ready: () -> Bool) async throws -> Bool {
+    private static func wait(_ host: NSView, every interval: Duration, _ ready: () -> Bool) async throws -> Bool {
         for _ in 0..<100 {
             host.layoutSubtreeIfNeeded()
             if ready() { return true }
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(for: interval)
         }
+        host.layoutSubtreeIfNeeded()
         return ready()
+    }
+
+    @MainActor
+    private static func settle(_ host: NSView) async throws {
+        try await Task.sleep(for: .milliseconds(32))
+        host.layoutSubtreeIfNeeded()
+    }
+
+    @MainActor
+    private static func wheel(_ phase: CGScrollPhase, vertical: Int32 = 0, in scroll: NSScrollView) throws {
+        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: vertical, wheel2: 0, wheel3: 0) else { return }
+        if let window = scroll.window, let primary = NSScreen.screens.first {
+            let center = NSPoint(x: scroll.bounds.midX, y: scroll.bounds.midY)
+            let location = window.convertPoint(toScreen: scroll.convert(center, to: nil))
+            event.location = CGPoint(x: location.x, y: primary.frame.maxY - location.y)
+        }
+        event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+        guard let nativeEvent = NSEvent(cgEvent: event) else { return }
+        scroll.scrollWheel(with: nativeEvent)
     }
 }
