@@ -126,20 +126,22 @@ internal fun HostResourcesCard(
                         )
                     }
                     profile.gpu?.let { gpu ->
+                        val vramUsed = gpu.vramUsedBytes
+                        val vramTotal = gpu.vramTotalBytes
                         val gpuValue = buildList {
                             gpu.utilizationPercent?.let { add(String.format(Locale.ROOT, "%.0f%%", it)) }
                             gpu.temperatureC?.let { add(String.format(Locale.ROOT, "%.1f°C", it)) }
                             gpu.clockMhz?.let { add("${it.toInt()} MHz") }
                         }.joinToString(" · ").ifEmpty { gpu.driver }
-                        val vramCaption = if (gpu.vramUsedBytes != null && gpu.vramTotalBytes != null && gpu.vramTotalBytes > 0uL) {
-                            "${gpu.name} · 显存 ${resourceBytes(gpu.vramUsedBytes)} / ${resourceBytes(gpu.vramTotalBytes)}"
+                        val vramCaption = if (vramUsed != null && vramTotal != null && vramTotal > 0uL) {
+                            "${gpu.name} · 显存 ${resourceBytes(vramUsed)} / ${resourceBytes(vramTotal)}"
                         } else gpu.name
                         ResourceMeter(
                             stringResource(R.string.resource_gpu),
                             gpuValue,
                             gpu.utilizationPercent?.div(100.0)?.toFloat()
-                                ?: if (gpu.vramUsedBytes != null && gpu.vramTotalBytes != null && gpu.vramTotalBytes > 0uL) {
-                                    (gpu.vramUsedBytes.toDouble() / gpu.vramTotalBytes.toDouble()).toFloat()
+                                ?: if (vramUsed != null && vramTotal != null && vramTotal > 0uL) {
+                                    (vramUsed.toDouble() / vramTotal.toDouble()).toFloat()
                                 } else null,
                             vramCaption,
                         )
