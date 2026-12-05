@@ -490,8 +490,21 @@ export class AcpControl {
       return;
     }
     if (approval) {
+      const toolInput =
+        params.toolInput && typeof params.toolInput === "object" && !Array.isArray(params.toolInput)
+          ? object(params.toolInput)
+          : undefined;
+      // Managed harnesses (Antigravity/Ply/DSH) attach `toolInput` plus a fallback
+      // session `cwd` on `params.cwd`. Respect an explicit `toolInput.cwd` when present,
+      // and fall back to `params.cwd` when the tool omits `cwd` (e.g. Antigravity run_command).
       const rawCwd =
-        params.toolInput === undefined ? params.cwd : optionalObject(params.toolInput).cwd;
+        params.toolInput === undefined
+          ? params.cwd
+          : toolInput && Object.hasOwn(toolInput, "cwd")
+            ? toolInput.cwd
+            : toolInput
+              ? params.cwd
+              : undefined;
       const accepted =
         turn.policy === "strict" &&
         message.method === "item/commandExecution/requestApproval" &&

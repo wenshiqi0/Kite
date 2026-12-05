@@ -88,12 +88,51 @@ pub(super) async fn scan(node: &Node) -> Result<crate::SessionCleanup> {
         .await
         .map_err(|_| Error::Protocol("session cleanup already in progress"))?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut result = crate::SessionCleanup::default();
+    if !node.draining() {
+        let mut maintain_cmd = backend_command(node, "lifecycle-maintain")?;
+        if let Ok(machine) = node.config.current().and_then(|c| c.machine_name())
+            && !machine.is_empty()
+        {
+            maintain_cmd.args(["--name", &machine]);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !remaining.is_zero() {
+            match bounded_output_with_timeout(maintain_cmd, remaining)
+                .await
+                .and_then(|bytes| Ok(serde_json::from_slice::<Value>(&bytes)?))
+            {
+                Ok(value) => {
+                    let cascaded = value["cascaded"].as_u64().unwrap_or(0) as u32;
+                    let reclaimed = value["reclaimed"].as_u64().unwrap_or(0) as u32;
+                    let pruned = value["pruned_registries"].as_u64().unwrap_or(0);
+                    let failed = value["failed"].as_u64().unwrap_or(0) as u32;
+                    let total = cascaded.saturating_add(reclaimed);
+                    if total > 0 {
+                        result.reclaimed = result.reclaimed.saturating_add(total);
+                        node.lifecycle_reclaimed
+                            .fetch_add(total as u64, Ordering::Relaxed);
+                        log::info!(
+                            "lifecycle maintenance: cascaded {cascaded} local child sessions, reclaimed {reclaimed} orphan Codex owners"
+                        );
+                    }
+                    if pruned > 0 {
+                        log::info!("pruned {pruned} stale Codex registries/sockets");
+                    }
+                    if failed > 0 {
+                        result.failed = result.failed.saturating_add(failed);
+                        log::warn!("lifecycle maintenance had {failed} failures; will retry");
+                    }
+                }
+                Err(error) => log::debug!("session lifecycle maintenance unavailable: {error}"),
+            }
+        }
+    }
     let bytes = bounded_output(backend_command(node, "lifecycle-facts")?).await?;
     let facts: Facts = serde_json::from_slice(&bytes)?;
     if facts.facts.len() > 1024 {
         return Err(Error::Protocol("lifecycle fact capacity exceeded"));
     }
-    let mut result = crate::SessionCleanup::default();
     for fact in facts.facts.into_iter().filter(|fact| fact.archived) {
         if node.draining() {
             return Err(Error::Protocol("session cleanup generation is draining"));
@@ -220,7 +259,7 @@ mod tests {
         let interpreter = root.path().join("interpreter");
         fs::write(
             &interpreter,
-            "#!/usr/bin/python3\nimport json,sys,os\nfrom pathlib import Path\nr=Path(__file__).parent\nassert os.environ['KITE_HOST_BACKEND_PATH']==sys.argv[1]\nif sys.argv[2]=='lifecycle-facts':print((r/'facts.json').read_text())\nelif sys.argv[2]=='lifecycle-reap':\n p=json.load(sys.stdin)\n with (r/'attempts').open('a') as f:f.write(json.dumps(p)+'\\n')\n print(json.dumps({'reclaimed':p['session_id']!='changed'}))\nelif sys.argv[2]=='lifecycle-archive':\n assert len((r/'attempts').read_text().splitlines())==2\n (r/'archive-synced').touch()\n print(json.dumps({'archived':1,'failed':0}))\nelse:raise AssertionError(sys.argv)\n",
+            "#!/usr/bin/python3\nimport json,sys,os\nfrom pathlib import Path\nr=Path(__file__).parent\nassert os.environ['KITE_HOST_BACKEND_PATH']==sys.argv[1]\nif sys.argv[2]=='lifecycle-maintain':print(json.dumps({'cascaded':0,'reclaimed':0,'pruned_registries':0,'failed':0}))\nelif sys.argv[2]=='lifecycle-facts':print((r/'facts.json').read_text())\nelif sys.argv[2]=='lifecycle-reap':\n p=json.load(sys.stdin)\n with (r/'attempts').open('a') as f:f.write(json.dumps(p)+'\\n')\n print(json.dumps({'reclaimed':p['session_id']!='changed'}))\nelif sys.argv[2]=='lifecycle-archive':\n assert len((r/'attempts').read_text().splitlines())==2\n (r/'archive-synced').touch()\n print(json.dumps({'archived':1,'failed':0}))\nelse:raise AssertionError(sys.argv)\n",
         )
         .unwrap();
         fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o700)).unwrap();

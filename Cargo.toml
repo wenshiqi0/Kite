@@ -16,6 +16,7 @@ kite-agent = { path = "crates/kite-agent" }
 kite-app = { path = "crates/kite-app" }
 kite-store = { path = "crates/kite-store" }
 kite-stream = { path = "crates/kite-stream" }
+kite-telemetry = { path = "crates/kite-telemetry" }
 
 # ring instead of the default aws-lc-rs: it cross-compiles for Android with only the NDK.
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }

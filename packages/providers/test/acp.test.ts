@@ -357,6 +357,7 @@ function controlFixture() {
   const root = directory();
   const records: SessionRecord[] = [];
   const runs = new Map<string, { turn: string; params: Json; send(message: RpcMessage): void }>();
+  const writes = new Map<string, RpcMessage[]>();
   const endings = new Map<string, string>();
   const fixture = kiteAcpConnector({
     machine: "owned-fixture",
@@ -395,6 +396,8 @@ function controlFixture() {
     },
     async backend(record, event) {
       const thread = `thread-${record.id}`;
+      const recordedWrites: RpcMessage[] = [];
+      writes.set(record.id, recordedWrites);
       return {
         thread,
         model: "fixture",
@@ -437,7 +440,9 @@ function controlFixture() {
           if (method === "turn/interrupt") finish(record.id, "interrupted");
           return {};
         },
-        write() {},
+        write(message) {
+          recordedWrites.push(message);
+        },
         close() {},
       };
     },
@@ -466,8 +471,90 @@ function controlFixture() {
     return { call, close: () => agent.close() };
   }
   const prompt = [{ type: "text", text: "owned turn" }];
-  return { root, records, runs, finish, client, prompt };
+  return { root, records, runs, writes, finish, client, prompt };
 }
+
+test("v2 strict allowCommands accepts managed harness approvals without toolInput.cwd while enforcing explicit cwd", async () => {
+  const f = controlFixture(),
+    client = await f.client();
+  const child = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: { kite: { provider: "antigravity", controlPlaneVersion: 2 } },
+  });
+  const id = string(child.sessionId);
+  await client.call("_kite/session/submit", {
+    sessionId: id,
+    prompt: f.prompt,
+    policy: "strict",
+    allowCommands: ["bun run check"],
+  });
+  const run = f.runs.get(id);
+  // Antigravity run_command omits toolInput.cwd and binds session cwd on params.cwd.
+  run?.send({
+    id: "ok-fallback",
+    method: "item/commandExecution/requestApproval",
+    params: {
+      toolName: "run_command",
+      toolInput: { command: "bun run check" },
+      command: "bun run check",
+      cwd: f.root,
+    },
+  });
+  // Explicit toolInput.cwd outside session cwd must still be declined even if params.cwd matches.
+  run?.send({
+    id: "bad-cwd",
+    method: "item/commandExecution/requestApproval",
+    params: {
+      toolName: "run_command",
+      toolInput: { command: "bun run check", cwd: "/etc" },
+      command: "bun run check",
+      cwd: f.root,
+    },
+  });
+  // Explicit null/non-string toolInput.cwd must be declined (fail-closed).
+  run?.send({
+    id: "null-cwd",
+    method: "item/commandExecution/requestApproval",
+    params: {
+      toolName: "run_command",
+      toolInput: { command: "bun run check", cwd: null },
+      command: "bun run check",
+      cwd: f.root,
+    },
+  });
+  // Non-whitelisted command must still be declined.
+  run?.send({
+    id: "bad-cmd",
+    method: "item/commandExecution/requestApproval",
+    params: {
+      toolName: "run_command",
+      toolInput: { command: "rm -rf /tmp/x" },
+      command: "rm -rf /tmp/x",
+      cwd: f.root,
+    },
+  });
+  // Non-object malformed toolInput must be declined (fail-closed).
+  run?.send({
+    id: "bad-input",
+    method: "item/commandExecution/requestApproval",
+    params: {
+      toolName: "run_command",
+      toolInput: "raw",
+      command: "bun run check",
+      cwd: f.root,
+    },
+  });
+  expect(f.writes.get(id)).toEqual([
+    { id: "ok-fallback", result: { decision: "accept" } },
+    { id: "bad-cwd", result: { decision: "decline" } },
+    { id: "null-cwd", result: { decision: "decline" } },
+    { id: "bad-cmd", result: { decision: "decline" } },
+    { id: "bad-input", result: { decision: "decline" } },
+  ]);
+  f.finish(id);
+  client.close();
+});
 
 test("v2 pins the manual approval path for strict and human policies on Antigravity", async () => {
   const f = controlFixture(),

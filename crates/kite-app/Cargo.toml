@@ -14,6 +14,7 @@ kite-herdr.workspace = true
 kite-agent.workspace = true
 kite-store.workspace = true
 kite-stream.workspace = true
+kite-telemetry.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 log.workspace = true

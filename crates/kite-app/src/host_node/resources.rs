@@ -4,8 +4,16 @@ use crate::resources::{
     GIB, HostResources, PLACEMENT_SAMPLE_MAX_AGE, RawResources, ResourceTracker,
     STARTUP_RESERVATION,
 };
+use kite_telemetry::{RecorderConfig, TelemetryPoint, TelemetryRecorder};
 use std::{fs::OpenOptions, io::Write, os::unix::fs::MetadataExt};
 use tokio::task::JoinHandle;
+
+/// Re-run Bun cgroup configure/orphan verification every 5 minutes once enforced.
+const CONFIGURE_RECHECK_MS: u64 = 300_000;
+/// Maximum number of compact history points included in regular `resources` snapshots.
+const INLINE_HISTORY_POINTS: usize = 60;
+/// Background sampling interval (pure-Rust zero-subprocess on Linux).
+const WATCH_INTERVAL_SECS: u64 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Reservation {
@@ -22,6 +30,7 @@ struct State {
     configured_ms: u64,
     tracker: ResourceTracker,
     profile: HostResources,
+    recorder: TelemetryRecorder,
     reservations: Vec<Reservation>,
     problem: Option<String>,
 }
@@ -29,6 +38,7 @@ struct State {
 pub(super) struct Resources {
     state: Mutex<State>,
     reservation_file: PathBuf,
+    native_sampling: bool,
 }
 
 fn now_ms() -> u64 {
@@ -118,7 +128,16 @@ async fn platform(node: &Node, action: &str, input: Option<Value>) -> Result<Vec
 
 impl Resources {
     pub fn open(directory: &Path, limit: u64) -> Result<Self> {
+        Self::open_with_sampler(directory, limit, cfg!(target_os = "linux"))
+    }
+
+    pub(crate) fn open_with_sampler(
+        directory: &Path,
+        limit: u64,
+        native_sampling: bool,
+    ) -> Result<Self> {
         let reservation_file = directory.join("resource-reservations.json");
+        let history_file = directory.join("telemetry-history.json");
         let reservations = match fs::read(&reservation_file) {
             Ok(bytes) if bytes.len() <= 65536 => {
                 serde_json::from_slice::<Vec<Reservation>>(&bytes)?
@@ -130,14 +149,17 @@ impl Resources {
         if reservations.len() > 128 {
             return Err(Error::Protocol("resource reservation capacity exceeded"));
         }
+        let recorder = TelemetryRecorder::open(history_file, RecorderConfig::default());
         Ok(Self {
             reservation_file,
+            native_sampling,
             state: Mutex::new(State {
                 limit,
                 configured: false,
                 configured_ms: 0,
                 tracker: ResourceTracker::default(),
                 profile: HostResources::default(),
+                recorder,
                 reservations,
                 problem: None,
             }),
@@ -165,7 +187,7 @@ impl Resources {
         if before != state.reservations.len() {
             self.save(state)?;
         }
-        if !state.configured || now.saturating_sub(state.configured_ms) >= 30_000 {
+        if !state.configured || now.saturating_sub(state.configured_ms) >= CONFIGURE_RECHECK_MS {
             let configure = async {
                 platform(node, "orphans", None).await?;
                 platform(
@@ -189,18 +211,78 @@ impl Resources {
                 }
             }
         }
-        let bytes = platform(node, "sample", None).await?;
-        let raw: RawResources = serde_json::from_slice(&bytes)?;
+        let raw: RawResources = if self.native_sampling {
+            #[cfg(target_os = "linux")]
+            {
+                tokio::task::spawn_blocking(kite_telemetry::sample_linux_host)
+                    .await
+                    .map_err(|_| Error::Protocol("native telemetry sampling task failed"))??
+                    .into()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let bytes = platform(node, "sample", None).await?;
+                serde_json::from_slice(&bytes)?
+            }
+        } else {
+            let bytes = platform(node, "sample", None).await?;
+            serde_json::from_slice(&bytes)?
+        };
         if raw.uncontained_owners > 0 {
             state.configured = false;
             state.problem = Some("managed agent processes remain outside the memory budget".into());
         }
         let reserved = state.reservations.iter().map(|item| item.bytes).sum();
-        state.profile = state
+        let mut profile = state
             .tracker
             .observe(raw, state.limit, reserved, state.configured);
-        state.profile.problem = state.problem.clone();
+        profile.problem = state.problem.clone();
+        if profile.available {
+            state.recorder.record(profile.to_telemetry_point());
+            profile.history = state.recorder.recent(INLINE_HISTORY_POINTS);
+        }
+        state.profile = profile;
         Ok(())
+    }
+
+    pub async fn history(&self) -> Value {
+        let state = self.state.lock().await;
+        let points: Vec<TelemetryPoint> = state
+            .recorder
+            .recent(kite_telemetry::DEFAULT_HISTORY_CAPACITY);
+        json!({
+            "available": state.profile.available,
+            "sampled_at_ms": state.profile.sampled_at_ms,
+            "power_profile": state.profile.power_profile,
+            "cpu_temp_c": state.profile.cpu_temp_c,
+            "gpu": state.profile.gpu,
+            "storage_temp_c": state.profile.storage_temp_c,
+            "package_power_watts": state.profile.package_power_watts,
+            "sensors": state.profile.sensors,
+            "points": points,
+        })
+    }
+
+    pub async fn telemetry_summary(&self) -> Value {
+        let state = self.state.lock().await;
+        json!({
+            "available": state.profile.available,
+            "sampledAtMs": state.profile.sampled_at_ms,
+            "cpuPercent": state.profile.cpu_percent,
+            "cpuFreqMhz": state.profile.cpu_freq_mhz,
+            "cpuTempC": state.profile.cpu_temp_c,
+            "gpuPercent": state.profile.gpu.as_ref().and_then(|g| g.utilization_percent),
+            "gpuTempC": state.profile.gpu.as_ref().and_then(|g| g.temperature_c),
+            "storageTempC": state.profile.storage_temp_c,
+            "powerWatts": state.profile.package_power_watts,
+            "powerProfile": state.profile.power_profile.as_ref().and_then(kite_telemetry::PowerProfile::compact_label),
+            "historyPoints": state.recorder.len(),
+        })
+    }
+
+    pub async fn flush_history(&self) {
+        let mut state = self.state.lock().await;
+        let _ = state.recorder.flush();
     }
 
     pub async fn profile(&self, node: &Node) -> HostResources {
@@ -361,6 +443,7 @@ pub(super) fn start(node: &Arc<Node>) -> Watch {
             let Some(node) = weak.upgrade() else { return };
             let gate = node.observation_gate.read().await;
             if node.draining() {
+                node.resources.flush_history().await;
                 return;
             }
             {
@@ -373,7 +456,7 @@ pub(super) fn start(node: &Arc<Node>) -> Watch {
             }
             drop(gate);
             drop(node);
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(WATCH_INTERVAL_SECS)).await;
         }
     }))
 }
@@ -410,7 +493,7 @@ mod tests {
             lifecycle_reclaimed: AtomicU64::new(0),
             lifecycle_scan: Mutex::new(()),
             lifecycle_wake: tokio::sync::Notify::new(),
-            resources: Resources::open(root, 10 * GIB).unwrap(),
+            resources: Resources::open_with_sampler(root, 10 * GIB, false).unwrap(),
             account_usage: Default::default(),
             permits: Arc::new(Semaphore::new(4)),
             notifications: None,
@@ -535,5 +618,53 @@ mod tests {
         fs::write(&path, b"not-json").unwrap();
         assert!(Resources::open(root.path(), 10 * GIB).is_err());
         assert_eq!(fs::read(path).unwrap(), b"not-json");
+    }
+
+    #[tokio::test]
+    async fn records_telemetry_history_and_exposes_resource_history_endpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.json");
+        let node = fixture(root.path());
+        let mut sample: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        sample["cpu_freq_mhz"] = 3200.into();
+        sample["power_profile"] = json!({
+            "driver": "amd-pstate-epp",
+            "governor": "powersave",
+            "epp": "balance_performance",
+            "platform_profile": "balanced",
+            "boost": true
+        });
+        sample["gpu"] = json!({
+            "name": "amdgpu (1002:1900)",
+            "driver": "amdgpu",
+            "utilization_percent": 15.0,
+            "temperature_c": 46.0,
+            "power_watts": 14.2,
+            "clock_mhz": 800
+        });
+        sample["thermal"] = json!({
+            "cpu_temp_c": 57.5,
+            "gpu_temp_c": 46.0,
+            "storage_temp_c": 38.0,
+            "package_power_watts": 14.2,
+            "sensors": []
+        });
+        fs::write(&path, serde_json::to_vec(&sample).unwrap()).unwrap();
+
+        let profile = node.resources.profile(&node).await;
+        assert!(profile.available);
+        assert_eq!(profile.cpu_temp_c, Some(57.5));
+        assert_eq!(profile.cpu_freq_mhz, Some(3200));
+        assert_eq!(profile.package_power_watts, Some(14.2));
+        assert_eq!(profile.history.len(), 1);
+        assert_eq!(profile.history[0].cpu_temp_c, Some(57.5));
+
+        let history = node
+            .control(&NodeRequest::new("resource-history"))
+            .await
+            .unwrap();
+        assert_eq!(history["points"].as_array().unwrap().len(), 1);
+        assert_eq!(history["cpu_temp_c"], 57.5);
+        assert!(root.path().join("telemetry-history.json").exists());
     }
 }

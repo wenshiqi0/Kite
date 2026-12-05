@@ -37,9 +37,10 @@
 
 ---
 
-## 4. 主机资源与共享 Agent 内存预算（RFC 0022）
+## 4. 主机资源、工况遥测与共享 Agent 内存预算（RFC 0022）
 
-- Linux 平台适配器（`@kite/platform`）负责采集有界资源事实并落实 cgroup v2 机制；Rust 管理 CPU 差分、内存预警、共享预算与启动预留；客户端主机详情仅负责展示和配置，资源同步独立于聊天通道。
+- 独立轻量工具 crate（`crates/kite-telemetry`）在 Linux 上以零子进程方式直接读取内核 `/proc`、`/sys` 与 cgroup v2，统一采集电源工况（`power_profile`）、CPU 频率/占用/负载、GPU 利用率/显存/温度/频率、温度与功耗传感器及内存/Agent 预算事实；`@kite/platform` 负责 cgroup v2 写入与范围收编；Rust 管理 CPU 差分、热态调度惩罚、内存预警、共享预算与启动预留。
+- `TelemetryRecorder` 以有界环形缓冲定点记录最近工况历史（默认 60s 采样、温度/CPU 突变 15s 补记、每 5 分钟惰性原子落盘至 `telemetry-history.json`，常驻内存 < 30 KiB），经 `resources` / `resources --history` 与 `status.telemetry` 暴露给前端与 CLI，资源同步独立于聊天通道。
 - **预算口径**：
   - 所有受管 provider 及本地工具子进程的实际常驻内存计入共享 agent 预算；
   - 可回收的未映射文件缓存和内核缓存独立展示，**不计入**面板用量、预警、启动准入或调低校验；

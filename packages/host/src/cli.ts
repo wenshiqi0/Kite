@@ -43,6 +43,7 @@ import { historyProjection, historyStamp } from "@kite/providers/history";
 import {
   archiveReleasedCodex,
   lifecycleFacts,
+  lifecycleMaintain,
   lifecycleReap,
   notificationFacts,
   sessionArchiveRelease,
@@ -290,6 +291,14 @@ export async function main(argv: string[]): Promise<void> {
       break;
     case "lifecycle-facts":
       output(await lifecycleFacts(arg("herdr")));
+      break;
+    case "lifecycle-maintain":
+      output(
+        await lifecycleMaintain(
+          arg("herdr"),
+          typeof values.name === "string" ? values.name : undefined,
+        ),
+      );
       break;
     case "lifecycle-archive":
       output(await archiveReleasedCodex(arg("herdr")));

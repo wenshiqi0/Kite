@@ -466,24 +466,17 @@ impl ClientCore {
     pub async fn resume_session(&self, host: String, id: String) -> Result<(), AppError> {
         self.runtime(&host)?.resume_session(id).await
     }
-    pub async fn archive_session(
+    async fn cascade_release_descendants(
         &self,
-        host: String,
-        id: String,
-        archived: bool,
+        snapshot: &Snapshot,
+        host: &str,
+        id: &str,
     ) -> Result<(), AppError> {
-        self.runtime(&host)?
-            .archive_session(id.clone(), archived)
-            .await?;
-        if !archived {
-            return Ok(());
-        }
-        let snapshot = self.snapshot();
         let children = super::subagent_history::descendants(
             &snapshot.host_connections,
             &snapshot.hosts,
-            &host,
-            &id,
+            host,
+            id,
         );
         let mut first_error = None;
         for (child_host, child_id) in children {
@@ -534,6 +527,22 @@ impl ClientCore {
         }
         Ok(())
     }
+    pub async fn archive_session(
+        &self,
+        host: String,
+        id: String,
+        archived: bool,
+    ) -> Result<(), AppError> {
+        self.runtime(&host)?
+            .archive_session(id.clone(), archived)
+            .await?;
+        if !archived {
+            return Ok(());
+        }
+        let snapshot = self.snapshot();
+        self.cascade_release_descendants(&snapshot, &host, &id)
+            .await
+    }
     pub async fn create_session(
         &self,
         host: String,
@@ -548,7 +557,11 @@ impl ClientCore {
             .await
     }
     pub async fn delete_session(&self, host: String, id: String) -> Result<(), AppError> {
-        self.runtime(&host)?.delete_session(host, id).await
+        let before = self.snapshot();
+        self.runtime(&host)?
+            .delete_session(host.clone(), id.clone())
+            .await?;
+        self.cascade_release_descendants(&before, &host, &id).await
     }
     pub async fn release_archived_sessions(
         &self,

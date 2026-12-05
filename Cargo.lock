@@ -1140,6 +1140,7 @@ dependencies = [
  "kite-ssh",
  "kite-store",
  "kite-stream",
+ "kite-telemetry",
  "log",
  "roxmltree",
  "russh",
@@ -1252,6 +1253,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-openssl",
+]
+
+[[package]]
+name = "kite-telemetry"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

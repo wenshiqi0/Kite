@@ -168,6 +168,69 @@ pub struct ResourceProcessInfo {
     feature = "windows-client",
     derive(serde::Serialize, serde::Deserialize)
 )]
+pub struct PowerProfileInfo {
+    pub driver: Option<String>,
+    pub governor: Option<String>,
+    pub epp: Option<String>,
+    pub platform_profile: Option<String>,
+    pub boost: Option<bool>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct GpuTelemetryInfo {
+    pub name: String,
+    pub driver: String,
+    pub utilization_percent: Option<f64>,
+    pub temperature_c: Option<f64>,
+    pub power_watts: Option<f64>,
+    pub vram_used_bytes: Option<u64>,
+    pub vram_total_bytes: Option<u64>,
+    pub clock_mhz: Option<u32>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ThermalSensorInfo {
+    pub source: String,
+    pub label: String,
+    pub temp_c: f64,
+    pub high_c: Option<f64>,
+    pub crit_c: Option<f64>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct TelemetryPointInfo {
+    pub sampled_at_ms: u64,
+    pub profile_label: Option<String>,
+    pub cpu_percent: Option<f64>,
+    pub cpu_freq_mhz: Option<u32>,
+    pub load_one: f64,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub agent_memory_used_bytes: u64,
+    pub gpu_percent: Option<f64>,
+    pub gpu_temp_c: Option<f64>,
+    pub cpu_temp_c: Option<f64>,
+    pub storage_temp_c: Option<f64>,
+    pub package_power_watts: Option<f64>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct HostResourcesInfo {
     pub available: bool,
     pub problem: Option<String>,
@@ -197,6 +260,15 @@ pub struct HostResourcesInfo {
     pub reason: MemoryWarningReason,
     pub can_start_agents: bool,
     pub processes: Vec<ResourceProcessInfo>,
+    pub power_profile: Option<PowerProfileInfo>,
+    pub cpu_freq_mhz: Option<u32>,
+    pub cpu_temp_c: Option<f64>,
+    pub gpu: Option<GpuTelemetryInfo>,
+    pub storage_temp_c: Option<f64>,
+    pub wifi_temp_c: Option<f64>,
+    pub package_power_watts: Option<f64>,
+    pub sensors: Vec<ThermalSensorInfo>,
+    pub history: Vec<TelemetryPointInfo>,
 }
 
 impl From<kite_app::resources::HostResources> for HostResourcesInfo {
@@ -252,6 +324,58 @@ impl From<kite_app::resources::HostResources> for HostResourcesInfo {
                     memory_bytes: p.memory_bytes,
                     cpu_percent: p.cpu_percent,
                     managed: p.managed,
+                })
+                .collect(),
+            power_profile: value.power_profile.map(|p| PowerProfileInfo {
+                driver: p.driver,
+                governor: p.governor,
+                epp: p.epp,
+                platform_profile: p.platform_profile,
+                boost: p.boost,
+            }),
+            cpu_freq_mhz: value.cpu_freq_mhz,
+            cpu_temp_c: value.cpu_temp_c,
+            gpu: value.gpu.map(|g| GpuTelemetryInfo {
+                name: g.name,
+                driver: g.driver,
+                utilization_percent: g.utilization_percent,
+                temperature_c: g.temperature_c,
+                power_watts: g.power_watts,
+                vram_used_bytes: g.vram_used_bytes,
+                vram_total_bytes: g.vram_total_bytes,
+                clock_mhz: g.clock_mhz,
+            }),
+            storage_temp_c: value.storage_temp_c,
+            wifi_temp_c: value.wifi_temp_c,
+            package_power_watts: value.package_power_watts,
+            sensors: value
+                .sensors
+                .into_iter()
+                .map(|s| ThermalSensorInfo {
+                    source: s.source,
+                    label: s.label,
+                    temp_c: s.temp_c,
+                    high_c: s.high_c,
+                    crit_c: s.crit_c,
+                })
+                .collect(),
+            history: value
+                .history
+                .into_iter()
+                .map(|h| TelemetryPointInfo {
+                    sampled_at_ms: h.sampled_at_ms,
+                    profile_label: h.profile_label,
+                    cpu_percent: h.cpu_percent,
+                    cpu_freq_mhz: h.cpu_freq_mhz,
+                    load_one: h.load_one,
+                    memory_used_bytes: h.memory_used_bytes,
+                    memory_total_bytes: h.memory_total_bytes,
+                    agent_memory_used_bytes: h.agent_memory_used_bytes,
+                    gpu_percent: h.gpu_percent,
+                    gpu_temp_c: h.gpu_temp_c,
+                    cpu_temp_c: h.cpu_temp_c,
+                    storage_temp_c: h.storage_temp_c,
+                    package_power_watts: h.package_power_watts,
                 })
                 .collect(),
         }

@@ -17,6 +17,7 @@ import {
   isManagedProvider,
   type ObjectValue,
   object,
+  optionalString,
   type Provider,
   type Reference,
   type SessionRecord,
@@ -74,6 +75,74 @@ async function detachedCodex(record: SessionRecord, peers: SessionRecord[]): Pro
   );
   check(same(readRegistry(pane), owner), "session backend identity changed");
   return current.id === thread && object(current.status).type === "notLoaded";
+}
+function cleanupStaleSocket(socket?: string): void {
+  if (!socket) return;
+  try {
+    unlinkSync(socket);
+  } catch {
+    /* best-effort cleanup (also removes broken symlinks) after verified owner stop */
+  }
+}
+
+function codexParentThreadId(thread: ObjectValue): string | undefined {
+  const direct = optionalString(thread.parentThreadId);
+  if (direct && UUID.test(direct)) return direct;
+  const source = thread.source && typeof thread.source === "object" ? object(thread.source) : {};
+  const sub = source.subAgent && typeof source.subAgent === "object" ? object(source.subAgent) : {};
+  const spawn =
+    sub.thread_spawn && typeof sub.thread_spawn === "object" ? object(sub.thread_spawn) : {};
+  const spawned = optionalString(spawn.parent_thread_id);
+  return spawned && UUID.test(spawned) ? spawned : undefined;
+}
+
+async function verifyOwnedCodexThreads(
+  pane: string,
+  rootThread: string | undefined,
+  loaded: string[],
+  peers: SessionRecord[],
+): Promise<boolean> {
+  if (!loaded.length) return true;
+  if (loaded.length === 1 && (!rootThread || loaded[0] === rootThread)) return true;
+  if (!rootThread || !loaded.includes(rootThread)) return false;
+  // Never treat a backend as exclusively owned if any loaded thread belongs to another session.
+  const peerThreads = new Set(peers.map(codexThread).filter((id): id is string => Boolean(id)));
+  if (loaded.some((id) => peerThreads.has(id))) return false;
+  // Inspect ancestry via read-only `thread/read` (avoids `thread/list` scans and works
+  // identically against minimal protocol peers).
+  const parents = new Map<string, string | undefined>();
+  const readParent = async (threadId: string): Promise<string | undefined> => {
+    if (parents.has(threadId)) return parents.get(threadId);
+    const info = object(
+      object(await backendRpc(pane, "thread/read", { threadId, includeTurns: false }, 2000)).thread,
+    );
+    const parent = info.id === threadId ? codexParentThreadId(info) : undefined;
+    parents.set(threadId, parent);
+    return parent;
+  };
+  try {
+    for (const threadId of loaded) {
+      if (threadId === rootThread) continue;
+      if (!UUID.test(threadId)) return false;
+      let cursor: string | undefined = threadId;
+      const seen = new Set<string>();
+      let matched = false;
+      while (cursor && seen.size < 32 && !seen.has(cursor)) {
+        seen.add(cursor);
+        const parent = await readParent(cursor);
+        if (!parent) break;
+        if (parent === rootThread) {
+          matched = true;
+          break;
+        }
+        cursor = parent;
+      }
+      if (!matched) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 function savedOwner(pane: string): OwnerIdentity | undefined {
   if (!existsSync(registryPath(pane))) return;
@@ -211,12 +280,16 @@ export function sessionTerminators(binary: string): Record<Provider, SessionTerm
       let reference: Reference | undefined;
       if (saved && live(saved.pid, saved.start_ticks)) {
         owner = readRegistry(pane);
-        const loaded = array(object(await backendRpc(pane, "thread/loaded/list", {}, 2000)).data);
-        check(
-          loaded.length <= 1 &&
-            (!loaded.length || !record.reference || loaded[0] === record.reference.value),
-          "session backend is shared or its thread changed",
+        const loaded = array(
+          object(await backendRpc(pane, "thread/loaded/list", {}, 2000)).data,
+        ).map(string);
+        const ownedByRecord = await verifyOwnedCodexThreads(
+          pane,
+          record.reference?.value,
+          loaded,
+          peers,
         );
+        check(ownedByRecord, "session backend is shared or its thread changed");
         if (!record.reference && loaded.length === 1)
           reference = {
             source: "herdr:codex",
@@ -260,8 +333,10 @@ export function sessionTerminators(binary: string): Record<Provider, SessionTerm
         await killScope(string(owner.budget_unit));
       }
       await waitStopped(owner);
-      if (record.provider === "codex" && same(readJson(registryPath(pane)), owner))
+      if (record.provider === "codex" && same(readJson(registryPath(pane)), owner)) {
         unlinkSync(registryPath(pane));
+        cleanupStaleSocket(owner.socket);
+      }
       return reference;
     },
   };

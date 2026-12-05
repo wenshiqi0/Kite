@@ -302,7 +302,8 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
                 let method = match &args[1..] {
                     [] => "resources",
                     [flag] if flag == "--placement" => "resource-placement",
-                    _ => return Err(Error::Config("resources accepts only --placement")),
+                    [flag] if flag == "--history" => "resource-history",
+                    _ => return Err(Error::Config("resources accepts only --placement or --history")),
                 };
                 println!("{}",rpc(&socket,NodeRequest::new(method)).await?);
                 Ok(0)
@@ -781,6 +782,7 @@ impl Node {
             }
             "sessions-release-archived" => Ok(serde_json::to_value(lifecycle::scan(self).await?)?),
             "resources" => Ok(serde_json::to_value(self.resources.profile(self).await)?),
+            "resource-history" => Ok(self.resources.history().await),
             "resource-placement" => Ok(json!({"score": self.resources.placement().await})),
             "account-usage" => Ok(serde_json::to_value(
                 self.account_usage.read(account_usage::fetch(self)).await?,
@@ -860,6 +862,7 @@ impl Node {
                 status["configuration"] = config.public_configuration()?;
                 status["desktop"] = integration["desktop"].clone();
                 status["sunshine"] = integration["sunshine"].clone();
+                status["telemetry"] = self.resources.telemetry_summary().await;
                 Ok(status)
             }
             "sessions" => {

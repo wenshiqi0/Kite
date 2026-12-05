@@ -39,6 +39,12 @@ class HostResourcesPresentationTest {
         agentCpuPercent=15.0,agentProcessCount=10u,agentOomKills=0uL,limitEnforced=true,
         memoryPressure=HostMemoryPressure.NORMAL,reason=MemoryWarningReason.NONE,canStartAgents=true,
         processes=listOf(ResourceProcessInfo(42u,"fixture-worker",gib,10.0,true)),
+        powerProfile=PowerProfileInfo("amd-pstate-epp","powersave","balance_performance","balanced",true),
+        cpuFreqMhz=3100u,cpuTempC=58.5,
+        gpu=GpuTelemetryInfo("amdgpu (1002:1900)","amdgpu",12.0,46.0,14.5,gib/4uL,2uL*gib,800u),
+        storageTempC=38.0,wifiTempC=48.0,packagePowerWatts=14.5,
+        sensors=listOf(ThermalSensorInfo("k10temp","Tctl",58.5,null,null)),
+        history=listOf(TelemetryPointInfo(1uL,"balanced/balance_performance",72.5,3100u,2.1,8uL*gib,20uL*gib,2uL*gib,12.0,46.0,58.5,38.0,14.5)),
     )
     private fun main(block:()->Unit) { test.runOnMainSync(block) }
     private fun find(text:String?=null,editable:Boolean=false):AccessibilityNodeInfo? {

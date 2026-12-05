@@ -94,9 +94,71 @@ internal fun HostResourcesCard(
                 !profile.available -> ResourceWarning(profile)
                 else -> {
                     ResourceWarning(profile)
-                    ResourceMeter("CPU", profile.cpuPercent?.let { String.format(Locale.ROOT, "%.1f%% · %d 核", it, profile.cpuCores.toInt()) } ?: stringResource(R.string.resource_sampling),
+                    val cpuHeader = buildList {
+                        profile.cpuPercent?.let { add(String.format(Locale.ROOT, "%.1f%%", it)) }
+                        add("${profile.cpuCores.toInt()} 核")
+                        profile.cpuFreqMhz?.let { add(String.format(Locale.ROOT, "%.2f GHz", it.toDouble() / 1000.0)) }
+                    }.joinToString(" · ")
+                    ResourceMeter("CPU", if (profile.cpuPercent != null) cpuHeader else stringResource(R.string.resource_sampling),
                         profile.cpuPercent?.div(100.0)?.toFloat(),
                         stringResource(R.string.resource_load, String.format(Locale.ROOT, "%.2f / %.2f / %.2f", profile.loadOne, profile.loadFive, profile.loadFifteen)))
+                    val profileSummary = profile.powerProfile?.let { p ->
+                        listOfNotNull(p.platformProfile, p.epp ?: p.governor, p.driver).distinct().joinToString(" / ")
+                    }?.takeIf { it.isNotEmpty() }
+                    if (profileSummary != null) {
+                        Text(stringResource(R.string.resource_profile, profileSummary), style = MaterialTheme.typography.bodySmall, color = KiteColors.Muted)
+                    }
+                    if (profile.cpuTempC != null || profile.storageTempC != null || profile.packagePowerWatts != null) {
+                        val tempHeadline = buildList {
+                            profile.cpuTempC?.let { add(String.format(Locale.ROOT, "CPU %.1f°C", it)) }
+                            profile.packagePowerWatts?.let { add(String.format(Locale.ROOT, "%.1f W", it)) }
+                        }.joinToString(" · ").ifEmpty { "—" }
+                        val tempCaption = buildList {
+                            profile.gpu?.temperatureC?.let { add(String.format(Locale.ROOT, "GPU %.1f°C", it)) }
+                            profile.storageTempC?.let { add(String.format(Locale.ROOT, "SSD %.1f°C", it)) }
+                            profile.wifiTempC?.let { add(String.format(Locale.ROOT, "Wi-Fi %.1f°C", it)) }
+                        }.joinToString(" · ").takeIf { it.isNotEmpty() }
+                        ResourceMeter(
+                            stringResource(R.string.resource_thermal),
+                            tempHeadline,
+                            profile.cpuTempC?.let { ((it - 25.0) / 70.0).toFloat() },
+                            tempCaption,
+                        )
+                    }
+                    profile.gpu?.let { gpu ->
+                        val vramUsed = gpu.vramUsedBytes
+                        val vramTotal = gpu.vramTotalBytes
+                        val gpuValue = buildList {
+                            gpu.utilizationPercent?.let { add(String.format(Locale.ROOT, "%.0f%%", it)) }
+                            gpu.temperatureC?.let { add(String.format(Locale.ROOT, "%.1f°C", it)) }
+                            gpu.clockMhz?.let { add("${it.toInt()} MHz") }
+                        }.joinToString(" · ").ifEmpty { gpu.driver }
+                        val vramCaption = if (vramUsed != null && vramTotal != null && vramTotal > 0uL) {
+                            "${gpu.name} · 显存 ${resourceBytes(vramUsed)} / ${resourceBytes(vramTotal)}"
+                        } else gpu.name
+                        ResourceMeter(
+                            stringResource(R.string.resource_gpu),
+                            gpuValue,
+                            gpu.utilizationPercent?.div(100.0)?.toFloat()
+                                ?: if (vramUsed != null && vramTotal != null && vramTotal > 0uL) {
+                                    (vramUsed.toDouble() / vramTotal.toDouble()).toFloat()
+                                } else null,
+                            vramCaption,
+                        )
+                    }
+                    if (profile.history.isNotEmpty()) {
+                        val temps = profile.history.mapNotNull { it.cpuTempC }
+                        val tempRange = if (temps.isNotEmpty()) {
+                            String.format(Locale.ROOT, "%.1f–%.1f°C", temps.min(), temps.max())
+                        } else "—"
+                        val cpuPeak = profile.history.mapNotNull { it.cpuPercent }.maxOrNull()
+                            ?.let { String.format(Locale.ROOT, "%.1f%%", it) } ?: "—"
+                        Text(
+                            stringResource(R.string.resource_history_summary, profile.history.size, tempRange, cpuPeak),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = KiteColors.Muted,
+                        )
+                    }
                     val total = profile.memoryTotalBytes
                     val used = total - profile.memoryAvailableBytes.coerceAtMost(total)
                     ResourceMeter(stringResource(R.string.resource_host_memory), "${resourceBytes(used)} / ${resourceBytes(total)}",
