@@ -1,18 +1,27 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { json, object, type SessionRecord } from "@kite/protocol";
 import { privateDir, same, startTicks } from "@kite/runtime";
-import { catalogRead, catalogWrite } from "../src/catalog";
-import { registryPath, sessionOpen } from "../src/codex";
+import {
+  catalogRead,
+  catalogWrite,
+  markSessionDeleted,
+  saveCatalogUnlocked,
+  stateDir,
+} from "../src/catalog";
+import { paneKey, registryPath, sessionOpen } from "../src/codex";
 import { harnessDirectory } from "../src/harness";
 import {
   archiveReleasedCodex,
+  cascadeArchivedLocalChildren,
+  codexLifecycleFact,
   type HarnessLifecycle,
   type LifecycleFact,
   lifecycleReap,
   managedLifecycleFact,
+  reapOrphanedCodexOwners,
   sessionArchiveRelease,
 } from "../src/lifecycle";
 
@@ -359,4 +368,269 @@ test("sessionArchiveRelease force-terminates stuck owners without deleting recor
   });
   expect(kept.sessions.find((row) => row.id === r.id)?.archived).toBe(true);
   expect(kept.sessions.find((row) => row.id === shared.id)?.archived).toBe(false);
+});
+
+test("cascadeArchivedLocalChildren stops local archived or deleted parents' descendants leaves-first", async () => {
+  const parent: SessionRecord = {
+    id: "1".repeat(32),
+    provider: "codex",
+    title: "Archived local parent",
+    archived: true,
+    reference: null,
+  };
+  const child: SessionRecord = {
+    id: "2".repeat(32),
+    provider: "codex",
+    title: "Local child",
+    archived: false,
+    reference: null,
+    delegation: {
+      parent: { machine: "test-host :10", sessionId: parent.id, provider: "codex" },
+      policy: "strict",
+    },
+  };
+  const grandchild: SessionRecord = {
+    id: "3".repeat(32),
+    provider: "antigravity",
+    title: "Local grandchild",
+    archived: false,
+    reference: null,
+    delegation: {
+      parent: { machine: "test-host", sessionId: child.id, provider: "codex" },
+      policy: "strict",
+    },
+  };
+  const deletedParentId = "4".repeat(32);
+  markSessionDeleted({
+    id: deletedParentId,
+    provider: "codex",
+    title: "Deleted parent",
+    archived: false,
+    reference: null,
+  });
+  const orphanOfDeleted: SessionRecord = {
+    id: "5".repeat(32),
+    provider: "codex",
+    title: "Child of deleted parent",
+    archived: false,
+    reference: null,
+    delegation: {
+      parent: { machine: "test-host", sessionId: deletedParentId },
+      policy: "strict",
+    },
+  };
+  const remoteChild: SessionRecord = {
+    id: "6".repeat(32),
+    provider: "codex",
+    title: "Child of remote host parent",
+    archived: false,
+    reference: null,
+    delegation: {
+      parent: { machine: "other-host", sessionId: parent.id, provider: "codex" },
+      policy: "strict",
+    },
+  };
+  const activeParent: SessionRecord = {
+    id: "7".repeat(32),
+    provider: "codex",
+    title: "Active parent",
+    archived: false,
+    reference: null,
+  };
+  const activeChild: SessionRecord = {
+    id: "8".repeat(32),
+    provider: "codex",
+    title: "Active parent child",
+    archived: false,
+    reference: null,
+    delegation: {
+      parent: { machine: "test-host", sessionId: activeParent.id, provider: "codex" },
+      policy: "strict",
+    },
+  };
+  saveCatalogUnlocked({
+    version: 1,
+    revision: 0,
+    now_ms: Date.now(),
+    sessions: [parent, child, grandchild, orphanOfDeleted, remoteChild, activeParent, activeChild],
+  });
+
+  const released: string[] = [];
+  const summary = await cascadeArchivedLocalChildren("unused", "test-host", async (id) => {
+    released.push(id);
+  });
+  expect(summary).toEqual({ cascaded: 3, failed: 0 });
+  expect(released.indexOf(grandchild.id)).toBeLessThan(released.indexOf(child.id));
+  expect(released).toContain(orphanOfDeleted.id);
+  expect(released).not.toContain(remoteChild.id);
+  expect(released).not.toContain(activeChild.id);
+});
+
+test("reapOrphanedCodexOwners prunes dead v1 registries and broken socket symlinks while preserving malformed files", async () => {
+  const dir = stateDir();
+  const runtimeDir = privateDir(join(root, "runtime-kite"));
+  const deadPane = "w99:p1";
+  const deadSock = join(runtimeDir, `codex-${paneKey(deadPane)}.sock`);
+  symlinkSync(join(root, "missing-target.sock"), deadSock);
+  writeFileSync(
+    registryPath(deadPane),
+    JSON.stringify({
+      protocol: 1,
+      pane: deadPane,
+      socket: deadSock,
+      pid: 999_999_999,
+      start_ticks: "1",
+    }),
+  );
+  const danglingSock = join(runtimeDir, `codex-${"a".repeat(20)}.sock`);
+  symlinkSync(join(root, "gone.sock"), danglingSock);
+  const unknownFile = join(dir, "keep-unknown.json");
+  writeFileSync(unknownFile, "{}");
+
+  const summary = await reapOrphanedCodexOwners("unused", runtimeDir);
+  expect(summary.failed).toBe(0);
+  expect(summary.pruned_registries).toBe(2);
+  expect(existsSync(registryPath(deadPane))).toBe(false);
+  expect(() => lstatSync(deadSock)).toThrow();
+  expect(() => lstatSync(danglingSock)).toThrow();
+  expect(existsSync(unknownFile)).toBe(true);
+});
+
+test("codexLifecycleFact handles pane_not_found, empty archived subtasks, and owned subagents", async () => {
+  const codexHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = join(root, "codex-home");
+  const sessionsDir = privateDir(join(process.env.CODEX_HOME, "sessions"));
+  const pane = "w5S:p1";
+  const socket = join(privateDir(join(root, "sock")), `codex-${paneKey(pane)}.sock`);
+  const parentThread = crypto.randomUUID();
+  const subagentThread = crypto.randomUUID();
+  writeFileSync(join(sessionsDir, `rollout-2026-12-02-${parentThread}.jsonl`), '{"ok":true}\n');
+  writeFileSync(join(sessionsDir, `rollout-2026-12-02-${subagentThread}.jsonl`), '{"ok":true}\n');
+
+  let loadedThreads: string[] = [];
+  let threadStatuses: Record<string, string> = {};
+  const fakeArgs = [
+    process.execPath,
+    "-e",
+    `
+const socket = ${JSON.stringify(socket)};
+const server = Bun.serve({
+  unix: socket,
+  fetch(req, srv) {
+    if (srv.upgrade(req)) return;
+    return new Response("ok");
+  },
+  websocket: {
+    message(ws, raw) {
+      const msg = JSON.parse(String(raw));
+      if (!msg.id) return;
+      const state = JSON.parse(require("node:fs").readFileSync(${JSON.stringify(join(root, "rpc-state.json"))}, "utf8"));
+      if (msg.method === "initialize") return ws.send(JSON.stringify({ id: msg.id, result: {} }));
+      if (msg.method === "thread/loaded/list") return ws.send(JSON.stringify({ id: msg.id, result: { data: state.loaded } }));
+      if (msg.method === "thread/read") {
+        const tid = msg.params.threadId;
+        const sub = (state.subagents || []).find((s) => s.id === tid);
+        return ws.send(JSON.stringify({ id: msg.id, result: { thread: { id: tid, ...(sub ? { parentThreadId: sub.parentThreadId, source: sub.source } : {}), status: { type: state.statuses[tid] || "idle" } } } }));
+      }
+      if (msg.method === "thread/list") {
+        return ws.send(JSON.stringify({ id: msg.id, result: { data: state.subagents, nextCursor: null } }));
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    },
+  },
+});
+setInterval(() => {}, 1000);
+`,
+    "app-server",
+    `unix://${socket}`,
+  ];
+  const statePath = join(root, "rpc-state.json");
+  const writeRpcState = () =>
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        loaded: loadedThreads,
+        statuses: threadStatuses,
+        subagents: [
+          {
+            id: subagentThread,
+            parentThreadId: parentThread,
+            status: { type: "idle" },
+            source: { subAgent: { thread_spawn: { parent_thread_id: parentThread } } },
+          },
+        ],
+      }),
+    );
+  writeRpcState();
+
+  const child = Bun.spawn(fakeArgs, { stdout: "ignore", stderr: "ignore" });
+  const herdr = join(root, "herdr-missing-pane");
+  writeFileSync(
+    herdr,
+    `#!/bin/sh
+read -r req
+case "$req" in
+  *pane.process_info*) printf '%s\\n' '{"id":"kite-backend","error":{"code":"pane_not_found","message":"pane not found"}}' ;;
+  *) printf '%s\\n' '{"id":"kite-backend","result":{"agents":[]}}' ;;
+esac
+`,
+    { mode: 0o700 },
+  );
+  try {
+    for (let i = 0; i < 40 && !existsSync(socket); i++) await Bun.sleep(50);
+    expect(existsSync(socket)).toBe(true);
+    const ticks = startTicks(child.pid);
+    expect(ticks).toBeTruthy();
+    writeFileSync(
+      registryPath(pane),
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        socket,
+        pid: child.pid,
+        start_ticks: ticks,
+        last_open_ms: 1000,
+      }),
+    );
+
+    // Case 1: Empty/failed archived subtask (reference=null, loaded=[]) with missing Herdr pane
+    const emptySubtask: SessionRecord = {
+      id: "9".repeat(32),
+      provider: "codex",
+      title: "Failed subtask",
+      pane_id: pane,
+      archived: true,
+      reference: null,
+    };
+    const emptyFact = await codexLifecycleFact(emptySubtask, herdr, []);
+    expect(emptyFact.idle).toBe(true);
+    expect(emptyFact.persisted).toBe(true);
+
+    // Case 2: Archived parent with owned native subagent loaded & idle
+    loadedThreads = [parentThread, subagentThread];
+    threadStatuses = { [parentThread]: "idle", [subagentThread]: "idle" };
+    writeRpcState();
+    const withSubagent: SessionRecord = {
+      id: "a".repeat(32),
+      provider: "codex",
+      title: "Parent with subagent",
+      pane_id: pane,
+      archived: true,
+      reference: { source: "herdr:codex", agent: "codex", kind: "id", value: parentThread },
+    };
+    const subFact = await codexLifecycleFact(withSubagent, herdr, []);
+    expect(subFact.idle).toBe(true);
+    expect(subFact.persisted).toBe(true);
+
+    // Case 3: Active subagent keeps owner retained (idle=false)
+    threadStatuses = { [parentThread]: "idle", [subagentThread]: "active" };
+    writeRpcState();
+    const activeSubFact = await codexLifecycleFact(withSubagent, herdr, []);
+    expect(activeSubFact.idle).toBe(false);
+  } finally {
+    child.kill();
+    await child.exited;
+    if (codexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = codexHome;
+  }
 });

@@ -1,6 +1,14 @@
-import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
-import { killScope, type OwnerIdentity, reclaimCache, scopeName, stopOwner } from "@kite/platform";
+import {
+  killScope,
+  type OwnerIdentity,
+  reclaimCache,
+  SLICE,
+  scopeName,
+  stopOwner,
+} from "@kite/platform";
 import {
   array,
   type Catalog,
@@ -11,6 +19,7 @@ import {
   json,
   type ObjectValue,
   object,
+  optionalString,
   type Provider,
   RPC_LIMIT,
   type SessionRecord,
@@ -29,7 +38,9 @@ import {
   sleep,
   startTicks,
   stopped,
+  tryLock,
 } from "@kite/runtime";
+import { listening } from "@kite/runtime/socket";
 import { inspectOwner, isActive, type OwnerStatus, ownerPresent } from "./acp-owner";
 import { delegatedInteraction } from "./acp-state";
 import {
@@ -38,12 +49,14 @@ import {
   catalogUnlocked,
   saveCatalogUnlocked,
   sessionLock,
+  stateDir,
 } from "./catalog";
 import { api, backendRpc, ownerLock, readRegistry, registryPath, sameReference } from "./codex";
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
 import { type SessionTerminator, sessionTerminators } from "./deletion";
 import { harnessAgents, harnessDirectory, harnessInfo } from "./harness";
 import { historyFiles, questionRecords } from "./history";
+import { codexSubagents } from "./subagents";
 
 export interface LifecycleFact {
   session_id: string;
@@ -57,7 +70,49 @@ export interface LifecycleFact {
   last_activity_ms: number;
   tui_pid: number | null;
 }
-async function codexLifecycleFact(
+function unlinkQuiet(path?: string): void {
+  if (!path) return;
+  try {
+    unlinkSync(path);
+  } catch {
+    /* already absent or non-removable */
+  }
+}
+
+function scopeHasStoppedProcess(budgetUnit?: string): boolean {
+  if (
+    process.platform !== "linux" ||
+    !budgetUnit ||
+    !/^kite-agent-\d+-\d+\.scope$/.test(budgetUnit)
+  )
+    return false;
+  try {
+    const selfCg = readFileSync("/proc/self/cgroup", "utf8").trim().replace(/^0::/, "");
+    const marker = selfCg.indexOf("/app.slice/");
+    const manager =
+      marker >= 0
+        ? selfCg.slice(0, marker)
+        : `/user.slice/user-${process.getuid?.() ?? 0}.slice/user@${process.getuid?.() ?? 0}.service`;
+    const procsFile = join(
+      "/sys/fs/cgroup",
+      manager,
+      "kite.slice",
+      SLICE,
+      budgetUnit,
+      "cgroup.procs",
+    );
+    if (!existsSync(procsFile)) return false;
+    for (const line of readFileSync(procsFile, "utf8").trim().split(/\s+/)) {
+      const pid = Number(line);
+      if (Number.isSafeInteger(pid) && pid > 1 && stopped(pid)) return true;
+    }
+  } catch {
+    /* ignore unreadable cgroup */
+  }
+  return false;
+}
+
+export async function codexLifecycleFact(
   record: SessionRecord,
   binary: string,
   knownAgents?: ObjectValue[],
@@ -66,12 +121,24 @@ async function codexLifecycleFact(
   check(pane, "missing pane");
   const owner = readRegistry(pane),
     agents = knownAgents ?? array((await api(binary, "agent.list", {})).agents).map(object),
-    agent = agents.find((a) => a.pane_id === pane),
-    p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info),
-    front = array(p.foreground_processes).map(object),
-    shell = p.foreground_process_group_id === p.shell_pid,
-    first = front[0],
+    agent = agents.find((a) => a.pane_id === pane);
+  let paneMissing = false;
+  let front: ObjectValue[] = [];
+  let shell = false;
+  try {
+    const p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
+    front = array(p.foreground_processes).map(object);
+    shell = p.foreground_process_group_id === p.shell_pid;
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("not_found")) {
+      paneMissing = true;
+    } else {
+      throw error;
+    }
+  }
+  const first = front[0],
     remote =
+      !paneMissing &&
       front.length === 1 &&
       first?.name === "codex" &&
       array(first.argv).includes("--remote") &&
@@ -82,8 +149,12 @@ async function codexLifecycleFact(
   check(loaded.length <= 64, "loaded thread capacity exceeded");
   // Input readiness is not an activity fact. Discovery also clears the thread
   // reference after unload; the verified owner can still be idle and restorable.
+  // When Herdr has closed/rebuilt the pane (`pane_not_found`), rely on the
+  // authoritative app-server thread state and scope pause check rather than
+  // letting the detached owner leak forever.
   const idle =
-    (!agent && shell) ||
+    (paneMissing && !agent && !scopeHasStoppedProcess(owner.budget_unit)) ||
+    (!paneMissing && !agent && shell) ||
     Boolean(
       agent &&
         agent.agent === "codex" &&
@@ -114,10 +185,31 @@ async function codexLifecycleFact(
     statuses.push(String(object(value.status).type));
     inspect(thread);
   }
-  if (!loaded.length && record.reference?.kind === "id" && UUID.test(record.reference.value))
+  const hasReference = record.reference?.kind === "id" && UUID.test(record.reference.value);
+  let missingRefFiles = false;
+  if (!loaded.length && hasReference && record.reference) {
+    const refFiles = [
+      ...codexHistoryFiles(record.reference.value),
+      ...codexHistoryFiles(record.reference.value, true),
+    ];
+    missingRefFiles = refFiles.length === 0;
     inspect(record.reference.value);
+  }
   const startedMs = processStartedMs(owner.start_ticks),
     lastOpen = owner.last_open_ms ?? startedMs;
+  // Persistence rules:
+  // - Loaded threads must each have a non-empty history file on disk.
+  // - Empty/failed archived sessions or subtasks with `reference=null` and `loaded=[]`
+  //   hold no unpersisted state and are safe to reclaim.
+  // - Unloaded sessions with a bound reference require a non-empty history file while the
+  //   pane still exists; only if the pane is gone (`pane_not_found`) and no rollout file
+  //   remains on disk (externally pruned) is the unloaded owner considered safely persisted.
+  const persisted =
+    loaded.length > 0
+      ? histories.length === loaded.length
+      : !hasReference
+        ? true
+        : histories.length === 1 || (paneMissing && !agent && missingRefFiles);
   return {
     session_id: record.id,
     pane,
@@ -128,7 +220,7 @@ async function codexLifecycleFact(
       idle &&
       statuses.every((s) => s === "idle") &&
       (!loaded.length || loaded.includes(record.reference?.value || "")),
-    persisted: histories.length === (loaded.length || 1),
+    persisted,
     activity: sha256(JSON.stringify([lastOpen, [...loaded].sort(), histories.sort()])),
     last_activity_ms: Math.max(lastOpen, ...mtimes),
     tui_pid: remote ? Number(first?.pid) : null,
@@ -246,7 +338,10 @@ async function releaseCodex(
   const deadline = Date.now() + 4000;
   while (live(owner.pid, owner.start_ticks) && Date.now() < deadline) await sleep(50);
   if (live(owner.pid, owner.start_ticks)) return no("owner_still_running");
-  if (same(readJson(registryPath(pane)), owner)) unlinkSync(registryPath(pane));
+  if (same(readJson(registryPath(pane)), owner)) {
+    unlinkSync(registryPath(pane));
+    unlinkQuiet(owner.socket);
+  }
   return { reclaimed: true, session_id: record.id };
 }
 export function lifecycleAdapters(binary: string): Partial<Record<Provider, HarnessLifecycle>> {
@@ -513,6 +608,9 @@ export async function sessionArchiveRelease(
           { threadId: row.reference.value, turnId },
           4000,
         );
+        if (row.provider === "codex" && UUID.test(row.reference.value)) {
+          await interruptCodexSubagents(row.pane_id, row.reference.value);
+        }
       });
     const cancelTimeoutMs = options.cancelTimeoutMs ?? 5000;
 
@@ -531,6 +629,14 @@ export async function sessionArchiveRelease(
               break;
             }
           }
+        } else if (
+          !options.interrupt &&
+          record.provider === "codex" &&
+          record.pane_id &&
+          record.reference &&
+          UUID.test(record.reference.value)
+        ) {
+          await interruptCodexSubagents(record.pane_id, record.reference.value);
         }
       } catch {
         // Unhealthy or unresponsive owners fall through to verified termination below.
@@ -710,3 +816,320 @@ export async function notificationFacts(binary: string, includeArchived = false)
   return result;
 }
 export const hasSavedOwner = (pane: string) => existsSync(registryPath(pane));
+
+async function interruptCodexSubagents(pane: string, rootThread: string): Promise<void> {
+  try {
+    const loaded = array(object(await backendRpc(pane, "thread/loaded/list", {}, 2000)).data).map(
+      string,
+    );
+    const others = loaded.filter((id) => id !== rootThread && UUID.test(id));
+    if (!others.length) return;
+    const descendants = await codexSubagents(rootThread, (method, params) =>
+      backendRpc(pane, method, params, 2000),
+    );
+    const owned = new Set(descendants.map((child) => child.id));
+    for (const threadId of others) {
+      if (!owned.has(threadId)) continue;
+      try {
+        const thread = object(
+          object(await backendRpc(pane, "thread/read", { threadId, includeTurns: false }, 2000))
+            .thread,
+        );
+        if (object(thread.status).type !== "active") continue;
+        const turns = array(
+          object(
+            await backendRpc(
+              pane,
+              "thread/turns/list",
+              { threadId, limit: 1, itemsView: "notLoaded", sortDirection: "desc" },
+              2000,
+            ),
+          ).data,
+        ).map(object);
+        const turnId = optionalString(turns[0]?.id);
+        if (turnId && turns[0]?.status === "inProgress") {
+          await backendRpc(pane, "turn/interrupt", { threadId, turnId }, 2000);
+        }
+      } catch {
+        /* best-effort subagent interrupt before scope termination */
+      }
+    }
+  } catch {
+    /* ignore unavailable backend during teardown */
+  }
+}
+
+function normalizeHostLabel(value: string): string {
+  const trimmed = value.trim().toLowerCase();
+  const displayAt = trimmed.indexOf(" :");
+  const host = displayAt > 0 ? trimmed.slice(0, displayAt).trim() : trimmed;
+  return host;
+}
+
+function isLocalParentMachine(parentMachine: string, localMachine?: string): boolean {
+  const target = normalizeHostLabel(parentMachine);
+  if (!target) return false;
+  const candidates = [hostname(), localMachine]
+    .filter((v): v is string => Boolean(v?.trim()))
+    .map(normalizeHostLabel);
+  return candidates.includes(target);
+}
+
+/**
+ * Host-side self-healing cascade: stop and archive local delegated child sessions whose
+ * parent session on this same host is already archived or deleted (leaves-first).
+ */
+export async function cascadeArchivedLocalChildren(
+  binary: string,
+  localMachine?: string,
+  release: (id: string) => Promise<unknown> = (id) => sessionArchiveRelease(id, binary),
+): Promise<{ cascaded: number; failed: number }> {
+  const result = { cascaded: 0, failed: 0 };
+  const sessions = (await catalogRead()).sessions;
+  const byId = new Map(sessions.map((row) => [row.id, row]));
+  const deletedDir = join(catalogRoot(), "deleted-sessions");
+
+  const localParentOf = (row: SessionRecord): string | undefined => {
+    const parent = row.delegation?.parent;
+    if (!parent || !isLocalParentMachine(parent.machine, localMachine)) return undefined;
+    if (parent.sessionId === row.id) return undefined;
+    const found = byId.get(parent.sessionId);
+    if (found) {
+      if (parent.provider && found.provider !== parent.provider) return undefined;
+      return found.id;
+    }
+    // Check explicit local deletion marker so deleting a local parent also stops children.
+    if (
+      /^[A-Za-z0-9_-]{1,128}$/.test(parent.sessionId) &&
+      existsSync(join(deletedDir, `id-${parent.sessionId}`))
+    ) {
+      return parent.sessionId;
+    }
+    return undefined;
+  };
+
+  // Mark every local session whose ancestor on this host is archived or explicitly deleted.
+  const doomed = new Map<string, number>(); // session_id -> depth from nearest dead/archived ancestor
+  const resolveDepth = (id: string, seen: Set<string>): number | undefined => {
+    if (doomed.has(id)) return doomed.get(id);
+    if (seen.has(id) || seen.size > 32) return undefined;
+    const row = byId.get(id);
+    if (!row) return undefined;
+    const parentId = localParentOf(row);
+    if (!parentId) return undefined;
+    const parentRow = byId.get(parentId);
+    if (!parentRow || parentRow.archived) {
+      doomed.set(id, 1);
+      return 1;
+    }
+    seen.add(id);
+    const parentDepth = resolveDepth(parentId, seen);
+    if (parentDepth !== undefined) {
+      const depth = parentDepth + 1;
+      doomed.set(id, depth);
+      return depth;
+    }
+    return undefined;
+  };
+
+  for (const row of sessions) {
+    if (!row.archived) resolveDepth(row.id, new Set());
+  }
+
+  // Stop deepest descendants (leaves) first.
+  const ordered = [...doomed.entries()]
+    .filter(([id]) => byId.get(id)?.archived !== true)
+    .sort((a, b) => b[1] - a[1]);
+
+  for (const [id] of ordered) {
+    try {
+      await release(id);
+      result.cascaded++;
+    } catch {
+      result.failed++;
+    }
+  }
+  return result;
+}
+
+/**
+ * Clean dead Codex registry/socket files and safely reclaim live orphaned Codex owners
+ * that are no longer referenced by any session in the catalog.
+ */
+export async function reapOrphanedCodexOwners(
+  binary: string,
+  runtimeDir?: string,
+): Promise<{ reclaimed: number; pruned_registries: number; failed: number }> {
+  const result = { reclaimed: 0, pruned_registries: 0, failed: 0 };
+  const dir = stateDir();
+  let files: string[];
+  try {
+    files = readdirSync(dir).filter((f) => f.endsWith(".json"));
+  } catch {
+    return result;
+  }
+
+  const sessions = (await catalogRead()).sessions;
+  const activeThreads = new Set(
+    sessions
+      .filter((r) => !r.archived)
+      .map(codexThread)
+      .filter((t): t is string => Boolean(t)),
+  );
+  const referencedSockets = new Set<string>();
+
+  for (const file of files) {
+    const full = join(dir, file);
+    let parsed: ObjectValue;
+    try {
+      parsed = object(readJson(full));
+    } catch {
+      continue;
+    }
+    // Fail-closed: only touch valid v1 Codex owner registries.
+    if (
+      parsed.protocol !== 1 ||
+      typeof parsed.pane !== "string" ||
+      typeof parsed.pid !== "number" ||
+      typeof parsed.start_ticks !== "string" ||
+      typeof parsed.socket !== "string" ||
+      !/^[A-Za-z0-9_-]+:p\d+$/.test(parsed.pane)
+    ) {
+      continue;
+    }
+    const pane = parsed.pane;
+    const pid = parsed.pid;
+    const ticks = parsed.start_ticks;
+    const socket = parsed.socket;
+    const unlock = tryLock(ownerLock(pane));
+    if (!unlock) {
+      referencedSockets.add(socket);
+      continue;
+    }
+    try {
+      // Case A: Process is already dead -> prune stale registry & dead socket symlink.
+      if (!live(pid, ticks)) {
+        if (await listening(socket)) {
+          referencedSockets.add(socket);
+          continue;
+        }
+        unlinkQuiet(full);
+        unlinkQuiet(socket);
+        result.pruned_registries++;
+        continue;
+      }
+
+      referencedSockets.add(socket);
+
+      // Case B: Live owner with ZERO catalog references -> safely reap only if idle & detached.
+      const freshSessions = (await catalogRead()).sessions;
+      const paneReferenced = freshSessions.some((r) => r.pane_id === pane);
+      if (paneReferenced) continue;
+
+      let owner: OwnerIdentity;
+      try {
+        owner = readRegistry(pane);
+      } catch {
+        continue;
+      }
+      if (owner.pid !== pid || owner.start_ticks !== ticks) continue;
+      if (scopeHasStoppedProcess(owner.budget_unit)) continue;
+
+      // Ensure Herdr pane is either gone (`not_found`) or sitting at an idle shell.
+      let paneIdleOrGone = false;
+      try {
+        const info = object(
+          (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
+        );
+        paneIdleOrGone = info.foreground_process_group_id === info.shell_pid;
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("not_found")) {
+          paneIdleOrGone = true;
+        } else {
+          continue;
+        }
+      }
+      if (!paneIdleOrGone) continue;
+
+      // Confirm app-server has no active turn and no thread owned by an unarchived session.
+      const loaded = array(object(await backendRpc(pane, "thread/loaded/list", {}, 2000)).data).map(
+        string,
+      );
+      if (loaded.length > 64 || loaded.some((t) => activeThreads.has(t))) continue;
+      let allIdle = true;
+      for (const threadId of loaded) {
+        if (!UUID.test(threadId)) {
+          allIdle = false;
+          break;
+        }
+        const thread = object(
+          object(await backendRpc(pane, "thread/read", { threadId, includeTurns: false }, 2000))
+            .thread,
+        );
+        if (object(thread.status).type !== "idle") {
+          allIdle = false;
+          break;
+        }
+      }
+      if (!allIdle) continue;
+
+      if (owner.budget_unit) await stopOwner(owner);
+      else if (pgid(owner.pid) === owner.pid) process.kill(-owner.pid, "SIGTERM");
+      else continue;
+
+      const deadline = Date.now() + 4000;
+      while (live(owner.pid, owner.start_ticks) && Date.now() < deadline) await sleep(50);
+      if (!live(owner.pid, owner.start_ticks)) {
+        unlinkQuiet(full);
+        unlinkQuiet(socket);
+        referencedSockets.delete(socket);
+        result.reclaimed++;
+      } else {
+        result.failed++;
+      }
+    } catch {
+      result.failed++;
+    } finally {
+      unlock();
+    }
+  }
+
+  // Sweep orphaned dead codex-*.sock symlinks under /run/user/<uid>/kite/.
+  // Skip the system runtime dir when HOME is isolated (e.g. unit tests) unless explicitly passed.
+  const runtimeKite =
+    runtimeDir ??
+    (home() === userInfo().homedir ? `/run/user/${process.getuid?.() ?? 0}/kite` : undefined);
+  if (runtimeKite) {
+    try {
+      for (const name of readdirSync(runtimeKite)) {
+        if (!/^codex-[0-9a-f]{20}\.sock$/.test(name)) continue;
+        const sockPath = join(runtimeKite, name);
+        if (referencedSockets.has(sockPath)) continue;
+        try {
+          const st = lstatSync(sockPath);
+          if (st.isSymbolicLink() && !existsSync(sockPath)) {
+            unlinkQuiet(sockPath);
+            result.pruned_registries++;
+          }
+        } catch {
+          /* ignore race */
+        }
+      }
+    } catch {
+      /* runtime directory absent (e.g. macOS or test temp HOME) */
+    }
+  }
+
+  return result;
+}
+
+export async function lifecycleMaintain(binary: string, localMachine?: string): Promise<Json> {
+  const cascade = await cascadeArchivedLocalChildren(binary, localMachine);
+  const orphans = await reapOrphanedCodexOwners(binary);
+  return {
+    cascaded: cascade.cascaded,
+    reclaimed: orphans.reclaimed,
+    pruned_registries: orphans.pruned_registries,
+    failed: cascade.failed + orphans.failed,
+  };
+}
