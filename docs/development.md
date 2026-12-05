@@ -19,6 +19,8 @@ Read the [agent harness integration contract](development/harness-integration.md
 | `crates/kite-stream` | Sunshine control and native Moonlight transport |
 | `crates/kite-app` | Persistent Core, snapshots and task lifecycle |
 | `crates/kite-ffi` | UniFFI, Android JNI and platform adapters |
+| `crates/kite-node` | Linux/macOS host node daemon, CLI (`kite`), and MCP entry |
+| `crates/kite-setup` | Standalone Linux host self-bootstrapper (Bun, Herdr, Sunshine, live Node handover, keyless ACP) and self-hosted Outline stack/MCP deployer |
 | `android` | Kotlin and Jetpack Compose app |
 | `ios` | SwiftUI app for iPhone and iPad |
 

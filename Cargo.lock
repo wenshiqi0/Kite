@@ -1200,6 +1200,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kite-setup"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "hex",
+ "openssl",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kite-ssh"
 version = "0.1.0"
 dependencies = [

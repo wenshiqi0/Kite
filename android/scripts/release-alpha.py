@@ -300,10 +300,12 @@ def main():
     apk = output / f"kite-{version}-arm64-v8a.apk"
     compatibility_apk = output / f"kite-{version}-arm64-v8a-compat-v2.apk"
     linux_host = output / f"kite-host-{version}-linux-x86_64.tar.gz"
+    has_linux_setup = (ROOT / "crates/kite-setup/Cargo.toml").is_file()
+    linux_setup = output / f"kite-setup-{version}-linux-x86_64"
     manifest_file = output / "release-manifest.json"
     sums = output / "SHA256SUMS"
-    assets = [apk, compatibility_apk, linux_host, manifest_file, sums]
-    checksummed = [apk, compatibility_apk, linux_host, manifest_file]
+    assets = [apk, compatibility_apk, linux_host] + ([linux_setup] if has_linux_setup else []) + [manifest_file, sums]
+    checksummed = [apk, compatibility_apk, linux_host] + ([linux_setup] if has_linux_setup else []) + [manifest_file]
     if args.build_only:
         require(sys.platform == "linux", "The synchronized Android/Linux Alpha build must run on Linux; launch trusted CI.")
         keystore = Path(os.environ.get("KITE_ALPHA_KEYSTORE", "~/.config/kite/signing/android-alpha.keystore")).expanduser()
@@ -333,10 +335,16 @@ def main():
         resign_apk(built, compatibility_apk, tools, keystore, signing, v3=False)
         require(apk_payload(apk) == apk_payload(compatibility_apk),
                 "Compatibility signing changed application contents.")
-        run("cargo", "build", "--release", "--locked", "-p", "kite-node", "-p", "kite-desktop", capture=False)
+        cargo_packages = ["-p", "kite-node", "-p", "kite-desktop"] + (["-p", "kite-setup"] if has_linux_setup else [])
+        run("cargo", "build", "--release", "--locked", *cargo_packages, capture=False)
         target = Path(os.environ.get("CARGO_TARGET_DIR", str(ROOT / "target")))
         host_binary = target / "release/kite-node"
         require(host_binary.is_file(), "Linux host binary was not produced.")
+        if has_linux_setup:
+            setup_binary = target / "release/kite-setup"
+            require(setup_binary.is_file(), "Linux setup binary was not produced.")
+            shutil.copyfile(setup_binary, linux_setup)
+            linux_setup.chmod(0o755)
         run("bun", "run", str(ROOT / "packages/linux-host/src/package.ts"), "--binary", str(host_binary),
             "--output", str(linux_host), "--version", version, "--commit", head)
         clean_tree()
@@ -357,6 +365,9 @@ def main():
             "applicationPayloadMatchesPrimary": True, "zipAlignmentKiB": 16}
         manifest["linuxHostNode"] = {"asset": linux_host.name, "bytes": linux_host.stat().st_size,
             "sha256": digest(linux_host), "target": "x86_64-unknown-linux-gnu", "nodeApi": 1, "backendProtocol": 5}
+        if has_linux_setup:
+            manifest["linuxSetup"] = {"asset": linux_setup.name, "bytes": linux_setup.stat().st_size,
+                "sha256": digest(linux_setup), "target": "x86_64-unknown-linux-gnu"}
         manifest_file.write_text(json.dumps(manifest, indent=2) + "\n")
         sums.write_text("".join(f"{digest(p)}  {p.name}\n" for p in checksummed))
         print(str(output), flush=True)
@@ -381,6 +392,10 @@ def main():
     require(manifest["linuxHostNode"]["sha256"] == digest(linux_host)
             and manifest["linuxHostNode"]["asset"] == linux_host.name,
             "Linux host artifact provenance does not match this source tag.")
+    if has_linux_setup:
+        require(manifest.get("linuxSetup", {}).get("sha256") == digest(linux_setup)
+                and manifest.get("linuxSetup", {}).get("asset") == linux_setup.name,
+                "Linux setup artifact provenance does not match this source tag.")
     require(sums.read_text() == "".join(f"{digest(p)}  {p.name}\n" for p in checksummed),
             "Artifact checksums do not match.")
     if args.windows_artifact_dir:

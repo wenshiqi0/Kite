@@ -141,6 +141,8 @@ Kite searches the SSH user's normal PATH and common install locations, including
 
 ## 3. Install and configure Sunshine
 
+> **Recommended (`kite-setup`)**: Running `kite-setup host --enable-tailscale-ssh --setup-sunshine-input` (or `kite-setup sunshine setup --with-input-rules`) automatically downloads and SHA-256-verifies **Sunshine v2026.914.233613**, provisions `app-dev.lizardbyte.app.Sunshine.service` and `/dev/uinput` + `/dev/uhid` udev rules, detects your active X11 `DISPLAY`/`XAUTHORITY` and VA-API render node, seeds `sunshine.conf` + `apps.json` (`Desktop`), and initializes `0600` `~/.config/sunshine/admin-credentials.json` so Kite clients pair automatically without opening a browser. Follow the manual steps below only if you prefer managing Sunshine by hand.
+
 Install the package for your distribution from [Sunshine's official releases](https://github.com/LizardByte/Sunshine/releases), following its [installation guide](https://docs.lizardbyte.dev/projects/sunshine/latest/md_docs_2getting__started.html). Kite's current pairing and input flow was verified against **Sunshine v2026.914.233613**.
 
 Open Sunshine's local web UI at `https://localhost:47990` and create its management account. Keep an application named **Desktop** in its application list; Kite selects that application when opening a desktop stream.
@@ -265,7 +267,7 @@ Manual pairing does not require credentials in Kite. For automatic confirmation,
 {"username": "your-sunshine-account", "password": "your-management-password"}
 ```
 
-Use mode `600`. This is a **Kite convenience file**, not Sunshine's hashed credential store, and its values must match the account created in the web UI. Kite reads it only over the verified SSH connection when you choose automatic confirmation; it is not copied into app snapshots or public host storage.
+Use mode `600`. `kite-setup host` (or `kite-setup sunshine setup`) initializes both Sunshine's web credentials (`sunshine --creds`) and this `0600` file automatically when no existing credentials are present. This is a **Kite convenience file**, not Sunshine's hashed credential store, and its values must match the account created in the web UI. Kite reads it only over the verified SSH connection when you choose automatic confirmation; it is not copied into app snapshots or public host storage.
 
 ## Networking
 

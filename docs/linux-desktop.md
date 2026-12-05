@@ -6,11 +6,16 @@ Kite's Linux desktop host includes a persistent Rust **Kite Node** and a native 
 
 For a server without an existing desktop, the [Docker deployment](docker-host.md) supplies a complete X11 desktop and the required host software as an additional installation method.
 
-Download the Linux x86_64 archive from the same [Alpha release](https://github.com/wenshiqi0/Kite/releases) as Android and check it against `SHA256SUMS`. The package targets GNU/Linux x86_64, built on Ubuntu 24.04. Bun 1.3.14+, GTK 3, a systemd user manager, Herdr and Sunshine must already be installed. Linux X11 is the current supported capture path.
+Download either the standalone `kite-setup-<version>-linux-x86_64` bootstrapper (zero Bun/Python prerequisite; automatically installs/verifies Bun 1.3.14+, Herdr 0.9.5+, and Sunshine v2026.914.233613, seeds `herdr.service` & `app-dev.lizardbyte.app.Sunshine.service` plus X11/VA-API config and zero-browser `admin-credentials.json` auto-PIN pairing, fetches & verifies `kite-host` against `SHA256SUMS`, performs live Node handover, and configures `kite-acp.service` + keyless `peers.json`) or the `kite-host-<version>-linux-x86_64.tar.gz` archive from [Releases](https://github.com/wenshiqi0/Kite/releases). Linux X11 is the current supported capture path.
 
 ```sh
-tar -xzf kite-host-0.2.0-alpha.61-linux-x86_64.tar.gz
-cd kite-host-0.2.0-alpha.61-linux-x86_64
+# Option A (Recommended): single-binary self-bootstrap & live upgrade (including Sunshine & uinput rules)
+chmod +x kite-setup-0.2.22-linux-x86_64
+./kite-setup-0.2.22-linux-x86_64 host --enable-tailscale-ssh --setup-sunshine-input
+
+# Option B: manual archive extraction when Bun & Herdr are already installed
+tar -xzf kite-host-0.2.22-linux-x86_64.tar.gz
+cd kite-host-0.2.22-linux-x86_64
 bun install.js --enable
 ~/.local/bin/kite-node status
 ~/.local/bin/kite-desktop
