@@ -514,6 +514,7 @@ test("codexLifecycleFact handles pane_not_found, empty archived subtasks, and ow
     "-e",
     `
 const socket = ${JSON.stringify(socket)};
+process.umask(0o077);
 const server = Bun.serve({
   unix: socket,
   fetch(req, srv) {
@@ -539,6 +540,7 @@ const server = Bun.serve({
     },
   },
 });
+require("node:fs").chmodSync(socket, 0o600);
 setInterval(() => {}, 1000);
 `,
     "app-server",
