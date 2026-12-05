@@ -191,7 +191,7 @@ try {
       container,
       "/bin/bash",
       "-euc",
-      "passwd -d kite >/dev/null && printf '\\nPermitEmptyPasswords yes\\n' >> /etc/ssh/sshd_config && systemctl reload ssh",
+      "passwd -d kite >/dev/null && printf 'PasswordAuthentication yes\\nPermitEmptyPasswords yes\\n' >> /run/kite/sshd.conf && sshd -t && systemctl reload ssh",
     ]);
     const stream = await command(
       [resolve(values["stream-probe"]), String(sshPort), String(sunshinePort)],
