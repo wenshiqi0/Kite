@@ -63,7 +63,7 @@ target/                  构建输出（不提交）
 | crate | 层级 | 职责 |
 | --- | --- | --- |
 | `kite-auth` | 基础 | 可插拔客户端网络/传输身份提供方契约（`SshIdentityProvider` / `AuthRegistry`），默认内置并启用 Tailscale WireGuard 身份（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`），另提供 `AuthRegistry::empty()` 与专供离线进程内测试的 `LoopbackTestProvider`（`AuthRegistry::loopback_for_test()`），将认证厂商规则与 `kite-ssh` 解耦 |
-| `kite-ssh` | 基础 | 纯 `kite-auth` 免密钥 SSH 传输层：不再生成或使用客户端 SSH Ed25519 密钥对，也不再做交互式 SSH 主机指纹固定；严格委托 `kite-auth::AuthRegistry` 在 SSH 握手前校验对端网络身份（默认启用 Tailscale WireGuard，未授权对端直接返回 `UnauthorizedPeer`），在预认证传输通道上仅通过 RFC 4252 `none` 认证，并提供命令执行、`direct-tcpip` 端口转发与保活 |
+| `kite-ssh` | 基础 | 纯 `kite-auth` 免密钥 SSH 传输层：不再生成或使用客户端 SSH Ed25519 密钥对，也不再做交互式 SSH 主机指纹固定；严格委托 `kite-auth::AuthRegistry` 在 SSH 握手前校验对端网络身份（默认启用 Tailscale WireGuard，未授权对端直接返回 `UnauthorizedPeer`），在预认证传输通道上仅通过 RFC 4252 `none` 认证，并提供命令执行、保活与本地端口隧道（`direct-tcpip` 被 Tailscale SSH 禁用时自动回退受控 `exec` 桥接） |
 | `kite-store` | 基础 | 本地持久化：主机配置、Sunshine 配对证书、会话与对话缓存、排序/权限设置、本机订阅状态及持久 `device_id`（加载既有 `state.json` 时无害忽略历史 `trusted_keys` 字段，不再写入新的 SSH 主机指纹；数据目录由原生层注入） |
 | `kite-herdr` | 领域 | 查找 herdr 并校验桥接、JSON API 客户端（agent 列表、事件、发消息、读屏、发按键）与 pane 模型 |
 | `kite-agent` | 领域 | 对话历史定位与解析、统一 Item/Block 与 Thread 模型、结构化聊天与有界附件传输、模型/额度/Skill/通知与状态行 `ActivityLine` 推导 |

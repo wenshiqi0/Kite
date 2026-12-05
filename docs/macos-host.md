@@ -6,7 +6,7 @@ Kite 的“本机服务”窗口让手机和其他电脑通过 SSH 连接此 Mac
 
 1. 打开 Kite 工具栏的 **本机服务**（也可从菜单栏纸飞机进入）。安装 Herdr 0.9.5+；聊天使用已安装、已登录的 Codex 0.166.0+，或已安装的 Claude。组件详情提供缺失依赖的官方安装入口。Bun 和 `kite-node` 随 Mac 应用交付。
 2. 点击 **安装并启用本机节点**。用户级 launchd 节点和 Herdr 登录后启动；已运行的外部 Herdr 被复用。无需管理员权限。状态查询和普通启动不读取 Kite Keychain 串流凭据，也不触发其授权流程。
-3. 将此 Mac 与另一台 Kite 客户端设备登录至同一已认证网络（默认 Tailscale），并在主机侧启用 Tailscale SSH（`sudo tailscale set --ssh`），同时确认 Tailnet ACL 的 `ssh` 策略允许对应用户的 TCP 端口转发（`direct-tcpip`，Kite 会话桥接与串流控制所需）。如需系统级运维 SSH，可在系统设置 → 通用 → 共享中单独管理 **远程登录**。
+3. 将此 Mac 与另一台 Kite 客户端设备登录至同一已认证网络（默认 Tailscale），确认 Tailnet ACL 的 `ssh` 规则使用 `"action": "accept"`（勿用需要浏览器交互重验的 `"check"`），并在主机侧启用 Tailscale SSH（`sudo tailscale set --ssh`）。无需配置任何端口转发开关（Tailscale SSH 禁用 `direct-tcpip` 时 `kite-ssh` 会自动经受控 `exec` 桥接本地控制端口）。如需系统级传统 SSH，可在系统设置 → 通用 → 共享中单独管理 **远程登录**，但 Kite 客户端并不依赖它。
 4. 在另一台设备的 Kite 客户端中直接填写此 Mac 的 Tailscale IP 或 MagicDNS 主机名、SSH 用户名与端口（默认 22）即可连接；客户端经 `kite-auth` 免密钥完成传输认证，无需复制设备公钥到 `~/.ssh/authorized_keys`，也无需在客户端手动核对 SSH 主机指纹。
 5. 需要桌面时安装官方 Sunshine Mac 应用，点击 **启动 Sunshine**。首次按 macOS 提示授予 Sunshine 屏幕录制、辅助功能及需要的音频权限；首次 Web 管理设置和 PIN 配对在 Sunshine 中完成。Kite 不重置系统授权，不覆盖已有 Sunshine 身份、配置或配对。
 

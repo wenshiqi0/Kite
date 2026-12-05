@@ -80,7 +80,7 @@ Kite 的跨机器连接最初存在三类耦合与运维瓶颈：
   - `kite-store` 从 `Data` 移除 `trusted_keys` 并简化 `import_legacy`；因不启用 `deny_unknown_fields`，既有磁盘上的 `state.json` 若仍含历史 `trusted_keys` 字段会被无害忽略，同时持久化稳定的 `device_id`。
   - Rust `kite-app::State`、UniFFI（`kite-ffi/src/core_bridge.rs`）、Windows JSON C ABI（`kite-ffi/src/windows.rs`）与全部四个原生客户端（`android/`、`ios/`、`macos/`、`windows/`）同步移除 `device_key`、`pending_host_key`、`AwaitingTrust`、`HostKeyChanged`、`trust_host` 与 `forget_host`，并在快照中新增非空持久字段 `device_id`。
   - 原生 `SecretStore` 回调（Android Keystore / Apple Keychain / Windows DPAPI）继续保留用于加密保存 Sunshine 串流凭据（`sunshine-identity`），不再在初始化阶段读写 `ssh-ed25519`。
-- **主机侧运维要求**：主机启用 `sudo tailscale set --ssh` 服务 Kite 客户端时，Tailnet ACL 的 `ssh` 策略需允许对应用户的 TCP 端口转发（因 Kite 会话桥接与 Sunshine 控制通道依赖 `direct-tcpip`）。
+- **主机侧运维要求与自动隧道回退**：主机只需在 Tailnet ACL 的 `ssh` 规则中配置 `"action": "accept"`（避免需要浏览器交互重验的 `"check"`）并执行 `sudo tailscale set --ssh`，无需安装 `openssh-server` 或维护 `~/.ssh/authorized_keys`；因 Tailscale SSH 默认禁用 `direct-tcpip` 转发，`kite-ssh::Session::open_tunnel` 在收到 `ChannelOpenFailure` 时自动回退为受控 `exec` 本地回环桥接（`python3` / `bun`），对上层 Herdr 与 Sunshine 控制调用完全透明。
 
 ## 备选方案
 

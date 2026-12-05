@@ -1,7 +1,7 @@
 Kite Windows 客户端 · Alpha
 
 1. 将整个 ZIP 解压到一个文件夹，运行 Kite.exe。请保留同目录的 DLL 和运行时文件。
-2. 确认当前 Windows 电脑与目标 Linux 主机已登录同一认证网络（默认 Tailscale），且主机已启用 Tailscale SSH。
+2. 确认当前 Windows 电脑与目标主机已登录同一 Tailscale 网络（ACL ssh 规则设为 "action": "accept"），且主机已执行 sudo tailscale set --ssh（无需配置公钥或 openssh-server）。
 3. 在“＋ 主机”中填写主机地址、SSH 用户名和端口，然后直接连接。
 4. 在侧栏选择会话或新建会话，聊天、上传附件并处理审批和提问。
 5. 点击“远程桌面”观看目标桌面；配对后选择“进入操作”发送键鼠。

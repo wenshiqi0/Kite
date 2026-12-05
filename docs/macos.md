@@ -30,7 +30,7 @@ For identities created by an earlier ad hoc build, the explicit `install-keychai
 
 ## Connect a machine
 
-Ensure both this Mac and the remote host are signed in to your shared authenticated network (**Tailscale** by default), with Tailscale SSH enabled on the host (`sudo tailscale set --ssh`) and TCP forwarding (`direct-tcpip`) permitted in your tailnet ACL `ssh` rules. Add the remote machine's Tailscale IP or MagicDNS name, SSH username and port (`22`). The editor's advanced settings accept an explicit Herdr path, separate stream address and Sunshine base port. Kite authenticates keylessly via `kite-auth` over the pre-authenticated transport—there is no device public key to copy to `~/.ssh/authorized_keys` and no manual SSH host-key fingerprint prompt.
+Ensure both this Mac and the remote host are signed in to your shared authenticated network (**Tailscale** by default), with Tailscale SSH enabled on the host (`sudo tailscale set --ssh`) and `"action": "accept"` configured in your tailnet ACL `ssh` rules. Add the remote machine's Tailscale IP or MagicDNS name, SSH username and port (`22`). The editor's advanced settings accept an explicit Herdr path, separate stream address and Sunshine base port. Kite authenticates keylessly via `kite-auth` over the pre-authenticated transport and automatically bridges loopback control tunnels—there is no device public key to copy to `~/.ssh/authorized_keys`, no manual SSH host-key fingerprint prompt, and no port-forwarding toggle to configure.
 
 The machine editor has an optional alias stored on this Mac. Clear the alias to display the SSH address. Conversation search matches both the alias and the address.
 
