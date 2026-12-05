@@ -15,7 +15,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -29,7 +28,6 @@ fun HostSetupScreen(vm: HostCheckViewModel, onBack: () -> Unit) {
     if (vm.hostEditorVisible) { HostEditorScreen(vm) { vm.hostEditorVisible = false }; return }
     val state by vm.engine.state.collectAsState()
     val platformError by vm.engine.platformError.collectAsState()
-    var keyVisible by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
     val backLabel = stringResource(R.string.host_back)
     val settingsLabel = stringResource(R.string.connection_settings)
@@ -77,24 +75,13 @@ fun HostSetupScreen(vm: HostCheckViewModel, onBack: () -> Unit) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(settingsLabel, style = MaterialTheme.typography.titleMedium)
             ClipboardSyncSetting(vm)
-            TextButton(onClick = { settings = false; keyVisible = true }) { Text(stringResource(R.string.device_key_title)) }
             state?.failure?.let { failure ->
-                FailureCard(failure, if (failure.kind == FailureKind.HOST_KEY_CHANGED) ({ state?.selectedHost?.let(vm::forget) }) else null)
+                FailureCard(failure)
             }
             vm.localError?.let { DiagnosticCard(it, vm::clearLocalError) }
             platformError?.let { DiagnosticCard(it, vm::clearLocalError) }
             state?.let { CopyDiagnosticsButton(it) }
         }
-    }
-    if (keyVisible) state?.deviceKey?.let { key ->
-        AlertDialog(onDismissRequest = { keyVisible = false }, title = { Text(stringResource(R.string.device_key_title)) },
-            text = { DeviceKeyCard(key) }, confirmButton = { TextButton(onClick = { keyVisible = false }) { Text(stringResource(R.string.dismiss)) } })
-    }
-    state?.pendingHostKey?.let { pending ->
-        AlertDialog(onDismissRequest = vm::disconnect, title = { Text(stringResource(R.string.host_key_title)) },
-            text = { Column { Text(pending.address); Text(pending.fingerprint, fontFamily = FontFamily.Monospace); Text(stringResource(R.string.host_key_hint)) } },
-            confirmButton = { TextButton(onClick = { vm.trust(pending.hostId, pending.fingerprint) }) { Text(stringResource(R.string.host_key_trust)) } },
-            dismissButton = { TextButton(onClick = vm::disconnect) { Text(stringResource(R.string.cancel)) } })
     }
 }
 
@@ -102,19 +89,18 @@ fun HostSetupScreen(vm: HostCheckViewModel, onBack: () -> Unit) {
 @Composable
 internal fun HostConnectionCard(host: HostRecord, status: ConnectionStatus, enabled: Boolean, activate: () -> Unit, edit: () -> Unit, selected: Boolean = false, disconnect: (() -> Unit)? = null) {
     val connected = status == ConnectionStatus.CONNECTED
-    val busy = status == ConnectionStatus.CONNECTING || status == ConnectionStatus.RECONNECTING || status == ConnectionStatus.AWAITING_TRUST
+    val busy = status == ConnectionStatus.CONNECTING || status == ConnectionStatus.RECONNECTING
     val statusLabel = stringResource(when (status) {
         ConnectionStatus.CONNECTED -> R.string.host_online
         ConnectionStatus.CONNECTING -> R.string.host_connecting
         ConnectionStatus.RECONNECTING -> R.string.connection_reconnecting
-        ConnectionStatus.AWAITING_TRUST -> R.string.host_confirm
         ConnectionStatus.FAILED -> R.string.host_failed
         ConnectionStatus.DISCONNECTED -> R.string.host_not_connected
     })
     val color = when (status) {
         ConnectionStatus.CONNECTED -> KiteColors.Success
         ConnectionStatus.FAILED -> MaterialTheme.colorScheme.error
-        ConnectionStatus.CONNECTING, ConnectionStatus.RECONNECTING, ConnectionStatus.AWAITING_TRUST -> KiteColors.Warning
+        ConnectionStatus.CONNECTING, ConnectionStatus.RECONNECTING -> KiteColors.Warning
         ConnectionStatus.DISCONNECTED -> KiteColors.Muted
     }
     val editLabel = stringResource(R.string.host_edit_named, host.host)

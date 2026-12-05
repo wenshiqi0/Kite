@@ -14,9 +14,9 @@ Live integration is explicit and uses a different bundle identifier from the ins
 macos/scripts/test.sh KITE_MAC_LIVE_CONFIG="$PWD/macos/build/live-qa.json"
 ```
 
-The configuration contains `host` (a resolvable `.local` hostname), `username`, `fingerprint` (verified independently over an already trusted connection), `project` (the remote disposable path ending in `/.cache/kite-macos-client-20261102/project`), `output` (a local private evidence directory) and `secrets` (a local private test-secret directory).
+The configuration contains `host` (a resolvable host on the shared authenticated network, e.g. Tailscale with Tailscale SSH enabled), `username`, `project` (the remote disposable path ending in `/.cache/kite-macos-client-20261102/project`), `output` (a local private evidence directory) and `secrets` (a local private test-secret directory).
 
-Generate a disposable OpenSSH ed25519 key at `<secrets>/ssh-ed25519`, keep the directory mode 700 and key mode 600, and temporarily authorize only its public key on the owned host. The test uses this identity rather than asking Keychain to grant a test runner access to the installed client's private key. Other pairing secrets and the test's stable host/device records remain under these ignored build directories. Reuse this state across repetitions; a new device ID combined with an already paired certificate is a different Sunshine identity.
+Keep `<secrets>` mode 700 so disposable desktop streaming pairing secrets (`sunshine-identity`) stay separate from the installed client's Keychain items. Other pairing secrets and the test's stable host/device records remain under these ignored build directories. Reuse this state across repetitions; a new device ID combined with an already paired certificate is a different Sunshine identity.
 
 The host must provide an isolated 1920×1080 X11 display and the input-counter fixture from `crates/kite-app/examples/desktop_fixture.py`, with its own Sunshine config/state on base port 48200. Keep the host's real display, services, credentials and pairing state independent. The QA Sunshine may use the host's existing management credentials, with a separate credentials/state file; do not print them. Disable its system tray for headless operation. Run only the owned processes and remove their authorization/resources afterward.
 

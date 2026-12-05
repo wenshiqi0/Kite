@@ -46,12 +46,12 @@ docker context create kite-server --docker host=ssh://ADMIN@SERVER
 bun run docker:deploy \
   --context kite-server \
   --image registry.example.com/team/kite-host:my-version \
-  --authorized-keys /path/to/kite-phone-authorized_keys
+  --authorized-keys /path/to/admin-authorized_keys
 ```
 
-The file contains your phone's **public** SSH key from Kite settings, one OpenSSH line per device. Deployment transfers it with `docker cp`, which also works when the daemon is remote. Keys are merged with existing authorization. No private SSH key is copied. On subsequent updates, omit `--authorized-keys` to reuse authorization. Optional `--project`, `--ssh-port`, `--sunshine-port` and `--pull` select the Compose project, listener ports and image refresh. The command waits for service health and prints the SSH fingerprint. A failed deployment retains its volumes and container for diagnosis.
+The `--authorized-keys` file supplies **administrator** OpenSSH public keys (for example, to open the SSH management tunnel below for initial Sunshine web pairing). Deployment transfers it with `docker cp`, which also works when the daemon is remote. Keys are merged with existing authorization. No private SSH key is copied. On subsequent updates, omit `--authorized-keys` to reuse authorization. Optional `--project`, `--ssh-port`, `--sunshine-port` and `--pull` select the Compose project, listener ports and image refresh. The command waits for service health and prints the container SSH host fingerprint for administrator verification. A failed deployment retains its volumes and container for diagnosis.
 
-Add the server to the phone with username **kite**, SSH port **2222**, and Sunshine base port **48089** in advanced settings. Compare the reported SSH fingerprint before trusting the new host. Allow these default ports from your private network/VPN:
+Kite clients authenticate keylessly via `kite-auth` over your authenticated network (**Tailscale** by default, with Tailscale SSH enabled on the host/tailnet and TCP forwarding allowed in tailnet ACLs)—no Kite client device public key is copied into `authorized_keys` and Kite clients do not show an interactive SSH host-fingerprint prompt. Add the server in Kite with its Tailscale IP or MagicDNS name, username **kite**, the configured SSH port, and Sunshine base port **48089** in advanced settings. Allow these default ports from your private network/VPN:
 
 | Purpose | Protocol | Default port |
 | --- | --- | --- |

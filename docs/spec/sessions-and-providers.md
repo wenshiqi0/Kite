@@ -1,6 +1,6 @@
 # 会话图谱、Provider 接入与交互规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-11-26
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-05
 > 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)
 
 ## 1. 会话图谱与核心模型（RFC 0027）
@@ -19,7 +19,7 @@
 
 ### 2.1 多主机并行工作区
 
-- 客户端允许同时连接多台主机。Rust `ClientCore` 按主机 ID 隔离工作区，各主机的连接、重试、聊天同步、资源和通知轮询独立运行；本地存储与设备私钥共享并串行写入。
+- 客户端允许同时连接多台主机。Rust `ClientCore` 按主机 ID 隔离工作区，各主机的连接、重试、聊天同步、资源和通知轮询独立运行；本地存储与串流安全存储（`SecretStore`）共享并串行写入。
 - 切换选中主机只改变当前工作区并关闭原桌面媒体串流，保留原主机的连接与会话选中状态。
 - 显式断开或修改主机配置仅取消目标主机的任务；“断开全部”清除全部连接意图。
 - 会话列表与操作命令必须显式携带 `host_id` 与 `session_id`，异步执行不得随界面当前选中项漂移目标。
@@ -28,7 +28,7 @@
 ### 2.2 自动重连与恢复边界
 
 - 显式连接意图持久化全部目标。遇到临时网络/SSH 故障时，进入可取消的指数退避自动重连（`1 / 2 / 4 / 8 / 16 / 30` 秒）；无网络时等待，网络切换或前台恢复触发有界只读探测。
-- 认证拒绝、未知或变化的主机指纹不得自动放行。
+- 认证拒绝或未被 `kite-auth` 授权的对端地址（`AuthRejected` / `UnauthorizedPeer`）不得自动重连放行。
 - 重连恢复**只重新连接并观察原会话**，绝不自动创建新会话、恢复 owner，或重放用户消息、回答、审批与桌面输入。
 - 断线立即退出桌面操作接管；视频恢复后强制回到只看模式。
 - 新建会话尚未落盘 provider 历史文件时处于初始化等待状态，不得误报同步失败或以空记录覆盖已有缓存。Chat 视图不自动退回终端原文，终端诊断仅由用户显式打开。

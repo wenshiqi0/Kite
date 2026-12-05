@@ -52,9 +52,6 @@ struct WorkspaceView: View {
             SessionEditor(model: model) { showingConversation = true }
         }
         .sheet(isPresented: $showingWorkspaceUsage) { WorkspaceAccountUsageSheet(model: model) }
-        .sheet(isPresented: Binding(get: { editor == nil && model.snapshot?.pendingHostKey != nil }, set: { _ in })) {
-            if let pending = model.snapshot?.pendingHostKey { TrustSheet(model: model, pending: pending) }
-        }
         .sheet(item: $taskSelection) { value in
             AssociatedTaskSheet(model: model, selection: value, takeOver: openSession)
         }

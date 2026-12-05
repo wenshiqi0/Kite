@@ -1,7 +1,7 @@
 //! Client conversation commands over local SSH, including managed owners absent from Herdr.
 use super::*;
-use russh::keys::PrivateKey;
-use russh::server::{self, Auth, Msg, Session as ServerSession, VerifiedPublicKey};
+use russh::keys::{PrivateKey, ssh_key::private::Ed25519Keypair};
+use russh::server::{self, Auth, Msg, Session as ServerSession};
 use russh::{Channel, ChannelId};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -92,11 +92,7 @@ impl Peer {
 }
 impl server::Handler for Peer {
     type Error = russh::Error;
-    async fn auth_publickey(
-        &mut self,
-        _: &str,
-        _: VerifiedPublicKey<'_>,
-    ) -> Result<Auth, Self::Error> {
+    async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
         Ok(Auth::Accept)
     }
     async fn channel_open_session(
@@ -318,15 +314,13 @@ struct Fixture {
     seen: Arc<Mutex<Vec<Value>>>,
     on_turn: OnTurn,
     ssh: Arc<Session>,
-    host_key: String,
     listener: JoinHandle<()>,
     _directory: tempfile::TempDir,
 }
 impl Fixture {
     async fn start(provider: &str) -> Self {
-        let key = kite_ssh::generate_ed25519("local-fixture").unwrap();
         let config = Arc::new(server::Config {
-            keys: vec![PrivateKey::from_openssh(&key.private_key_openssh).unwrap()],
+            keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[2u8; 32]))],
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
             ..Default::default()
@@ -366,14 +360,13 @@ impl Fixture {
             }
         });
         let ssh = Arc::new(
-            Session::connect(
+            Session::connect_with_auth(
                 &Target {
                     host: "127.0.0.1".into(),
                     port,
                     username: "fixture".into(),
                 },
-                &key.private_key_openssh,
-                Some(&key.public_key_openssh),
+                &AuthRegistry::loopback_for_test(),
             )
             .await
             .unwrap(),
@@ -384,7 +377,11 @@ impl Fixture {
                 .await
                 .unwrap(),
         );
-        let core = AppCore::new(Arc::new(Secrets::default()), Arc::new(ObserverSink));
+        let core = AppCore::with_auth(
+            Arc::new(Secrets::default()),
+            Arc::new(ObserverSink),
+            AuthRegistry::loopback_for_test(),
+        );
         let directory = tempfile::tempdir().unwrap();
         *lock(&core.store) = Some(Store::open(directory.path()).unwrap());
         let connection = Arc::new(Connected {
@@ -435,7 +432,6 @@ impl Fixture {
             seen,
             on_turn,
             ssh,
-            host_key: key.public_key_openssh,
             listener,
             _directory: directory,
         }
@@ -928,8 +924,16 @@ async fn shared_client_deletion_requires_confirmation_and_syncs_to_another_conne
 
     let directory = tempfile::tempdir().unwrap();
     let mirror_directory = tempfile::tempdir().unwrap();
-    let client = ClientCore::new(Arc::new(Secrets::default()), Arc::new(ObserverSink));
-    let mirror = ClientCore::new(Arc::new(Secrets::default()), Arc::new(ObserverSink));
+    let client = ClientCore::with_auth(
+        Arc::new(Secrets::default()),
+        Arc::new(ObserverSink),
+        AuthRegistry::loopback_for_test(),
+    );
+    let mirror = ClientCore::with_auth(
+        Arc::new(Secrets::default()),
+        Arc::new(ObserverSink),
+        AuthRegistry::loopback_for_test(),
+    );
     let doc = ConversationKey::new(&host.id, &target.id).cache_document();
     let store = Store::open(directory.path()).unwrap();
     let mirror_store = Store::open(mirror_directory.path()).unwrap();
@@ -946,10 +950,6 @@ async fn shared_client_deletion_requires_confirmation_and_syncs_to_another_conne
             LegacyImport {
                 source: "fixture".into(),
                 host: Some(host.clone()),
-                trusted_keys: vec![
-                    (host.address(), fixture.host_key.clone()),
-                    (other_host.address(), other.host_key.clone()),
-                ],
             },
         )
         .await

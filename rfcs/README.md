@@ -51,6 +51,7 @@
 | [0034](0034-resource-aware-session-placement.md) | 会话优先的客户端与资源感知选机 | 已采纳 | 用户可改选执行主机，ACP 派发使用同一评分 |
 | [0035](0035-provider-system-prompt-and-mcp.md) | 受管模型服务的全局系统提示词与会话级 Kite MCP 注入 | 已实现 | 全 provider 统一追加系统提示词并挂 `kite`/`kite_acp` MCP |
 | [0036](0036-unified-async-questions.md) | 跨 Provider 统一异步提问表单与多选支持 | 已实现 | 接入 Antigravity `ask_question` 与多端多选表单 |
+| [0037](0037-tailscale-identity-and-keyless-connectivity.md) | 可插拔认证层（`@kite/auth` 与 `kite-auth`）及默认 Tailscale 免密钥接入 | 已实现 | 独立 `@kite/auth` / `kite-auth` 认证模块，ACP 默认 `auto` 模式，全端客户端切换纯 `kite-auth` 免密钥 SSH 并移除公钥/指纹交互 |
 
 ---
 

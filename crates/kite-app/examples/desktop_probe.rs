@@ -6,7 +6,6 @@ use kite_stream::{
     native::NativeSession,
 };
 use std::{
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -45,29 +44,21 @@ impl MediaSink for Sink {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().collect::<Vec<_>>();
-    if args.len() != 5 {
-        return Err(
-            "usage: desktop_probe host username private-key-file host-public-key-file".into(),
-        );
+    if args.len() != 3 {
+        return Err("usage: desktop_probe host username".into());
     }
-    let private = std::fs::read_to_string(PathBuf::from(&args[3]))?;
-    let trusted = std::fs::read_to_string(PathBuf::from(&args[4]))?;
     let target = Target {
         host: args[1].clone(),
         port: 22,
         username: args[2].clone(),
     };
-    let check = check_host(
-        &HostSpec {
-            target: target.clone(),
-            herdr_path: None,
-        },
-        &private,
-        Some(&trusted),
-    )
+    let check = check_host(&HostSpec {
+        target: target.clone(),
+        herdr_path: None,
+    })
     .await?;
     println!("bridge={}", check.bridge.capability);
-    let ssh = Arc::new(kite_ssh::Session::connect(&target, &private, Some(&trusted)).await?);
+    let ssh = Arc::new(kite_ssh::Session::connect(&target).await?);
     let api = kite_herdr::api::Api::new(ssh.clone(), &check.bridge.herdr_path);
     println!("herdr_version={}", api.ping().await?);
     println!("agent_count={}", api.agents().await?.len());

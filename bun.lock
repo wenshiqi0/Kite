@@ -13,9 +13,17 @@
         "typescript": "5.9.3",
       },
     },
+    "packages/auth": {
+      "name": "@kite/auth",
+      "dependencies": {
+        "@kite/protocol": "workspace:*",
+        "@kite/runtime": "workspace:*",
+      },
+    },
     "packages/host": {
       "name": "@kite/host",
       "dependencies": {
+        "@kite/auth": "workspace:*",
         "@kite/platform": "workspace:*",
         "@kite/protocol": "workspace:*",
         "@kite/providers": "workspace:*",
@@ -75,6 +83,8 @@
     "@biomejs/cli-win32-arm64": ["@biomejs/cli-win32-arm64@2.3.2", "https://registry.npmmirror.com/@biomejs/cli-win32-arm64/-/cli-win32-arm64-2.3.2.tgz", { "os": "win32", "cpu": "arm64" }, "sha512-lCruqQlfWjhMlOdyf5pDHOxoNm4WoyY2vZ4YN33/nuZBRstVDuqPPjS0yBkbUlLEte11FbpW+wWSlfnZfSIZvg=="],
 
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@2.3.2", "https://registry.npmmirror.com/@biomejs/cli-win32-x64/-/cli-win32-x64-2.3.2.tgz", { "os": "win32", "cpu": "x64" }, "sha512-6Ee9P26DTb4D8sN9nXxgbi9Dw5vSOfH98M7UlmkjKB2vtUbrRqCbZiNfryGiwnPIpd6YUoTl7rLVD2/x1CyEHQ=="],
+
+    "@kite/auth": ["@kite/auth@workspace:packages/auth"],
 
     "@kite/host": ["@kite/host@workspace:packages/host"],
 

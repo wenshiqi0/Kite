@@ -5,9 +5,10 @@ import ts from "typescript";
 const allowed: Record<string, string[]> = {
   protocol: [],
   runtime: ["protocol"],
+  auth: ["protocol", "runtime"],
   platform: ["protocol", "runtime"],
   providers: ["protocol", "runtime", "platform"],
-  host: ["protocol", "runtime", "platform", "providers"],
+  host: ["protocol", "runtime", "auth", "platform", "providers"],
   "linux-host": ["protocol", "runtime"],
 };
 for (const [name, dependencies] of Object.entries(allowed)) {

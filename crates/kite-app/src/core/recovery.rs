@@ -186,14 +186,9 @@ mod tests {
         assert_eq!(retry_delay(u64::MAX), Duration::from_secs(30));
         for error in [
             SshError::AuthRejected("fixture".into()),
-            SshError::InvalidKey("fixture".into()),
-            SshError::HostKeyChanged {
-                trusted: "old".into(),
-                presented: "new".into(),
-            },
-            SshError::UnknownHostKey {
-                fingerprint: "new".into(),
-                public_key: "new".into(),
+            SshError::UnauthorizedPeer {
+                host: "127.0.0.1".into(),
+                peer_ip: std::net::IpAddr::from([127, 0, 0, 1]),
             },
         ] {
             assert!(!retryable(&AppError::Ssh(error)));

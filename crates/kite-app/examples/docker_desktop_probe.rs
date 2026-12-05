@@ -1,12 +1,11 @@
 //! Owned Docker integration only: localhost QA ports, encoded media and native input.
-use kite_app::{HostSpec, Target, check_host};
+use kite_app::{AuthRegistry, HostSpec, Target, check_host_with_auth};
 use kite_stream::{
     FRAME_CONFIG, FrameInfo, Input, InputSender, MediaSink, StreamConfig, VideoFormat,
     control::{Client, Identity, new_device_id, new_pin},
     native::NativeSession,
 };
 use std::{
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -54,34 +53,30 @@ impl MediaSink for Sink {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().collect::<Vec<_>>();
-    if args.len() != 5 {
-        return Err(
-            "usage: docker_desktop_probe ssh-port sunshine-port private-key-file host-public-key-file".into(),
-        );
+    if args.len() != 3 {
+        return Err("usage: docker_desktop_probe ssh-port sunshine-port".into());
     }
     let ssh_port: u16 = args[1].parse()?;
     let sunshine_port: u16 = args[2].parse()?;
     if !(23000..24000).contains(&ssh_port) || !(33000..34000).contains(&sunshine_port) {
         return Err("only owned Docker QA ports are allowed".into());
     }
-    let private = std::fs::read_to_string(PathBuf::from(&args[3]))?;
-    let trusted = std::fs::read_to_string(PathBuf::from(&args[4]))?;
     let target = Target {
         host: "127.0.0.1".into(),
         port: ssh_port,
         username: "kite".into(),
     };
-    let check = check_host(
+    let auth = AuthRegistry::loopback_for_test();
+    let check = check_host_with_auth(
         &HostSpec {
             target: target.clone(),
             herdr_path: None,
         },
-        &private,
-        Some(&trusted),
+        &auth,
     )
     .await?;
     println!("bridge={}", check.bridge.capability);
-    let ssh = Arc::new(kite_ssh::Session::connect(&target, &private, Some(&trusted)).await?);
+    let ssh = Arc::new(kite_ssh::Session::connect_with_auth(&target, &auth).await?);
     let api = kite_herdr::api::Api::new(ssh.clone(), &check.bridge.herdr_path);
     println!("herdr_version={}", api.ping().await?);
     println!("agent_count={}", api.agents().await?.len());

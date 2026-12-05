@@ -3,7 +3,6 @@ package io.github.wenshiqi0.kite.data
 import android.content.Context
 import io.github.wenshiqi0.kite.core.HostRecord
 import io.github.wenshiqi0.kite.core.LegacyData
-import io.github.wenshiqi0.kite.core.TrustedHostRecord
 
 /** Unsaved text belongs to the native form; saved hosts belong to Rust. */
 data class HostForm(
@@ -32,10 +31,6 @@ class HostStore(context: Context) {
             herdrPath = prefs.getString("herdr_path", "").orEmpty().ifBlank { null },
             streamHost = null, sunshinePort = 47989u,
         )
-        val keys = prefs.all.filterKeys { it.startsWith("host_key:") }.map { (key, value) ->
-            TrustedHostRecord(key.removePrefix("host_key:"), value as? String
-                ?: throw IllegalStateException("invalid legacy host key"))
-        }
-        return LegacyData("android-m1", saved, keys)
+        return LegacyData("android-m1", saved)
     }
 }

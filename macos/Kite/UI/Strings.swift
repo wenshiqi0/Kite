@@ -7,7 +7,6 @@ func connectionLabel(_ connection: ConnectionStatus) -> String {
     case .connected: tr("connected")
     case .connecting: tr("connecting")
     case .reconnecting: tr("reconnecting")
-    case .awaitingTrust: tr("awaiting_trust")
     case .failed: tr("connection_failed")
     case .disconnected: tr("disconnected")
     }

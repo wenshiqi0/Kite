@@ -1,8 +1,16 @@
-import { closeSync, existsSync, openSync, writeFileSync } from "node:fs";
-import { createConnection, createServer } from "node:net";
 import { hostname } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { parseArgs } from "node:util";
+import {
+  acpToken,
+  connectPeer,
+  createTokenServerAuthenticator,
+  defaultAuthRegistry,
+  formatUrlHost,
+  type Peer,
+  type PeerCatalog,
+  type ServerAuthResolveOptions,
+} from "@kite/auth";
 import { proc, userManagerCgroup } from "@kite/platform/resources";
 import {
   array,
@@ -41,15 +49,14 @@ import {
 import { kiteAcpConnector } from "@kite/providers/acp";
 import { catalogRead } from "@kite/providers/catalog";
 import { providers } from "@kite/providers/harness";
-import { home, input, lines, privateDir, requireOwnedFile, run, sleep } from "@kite/runtime";
-import { type AcpClient, connectAcp, serveAcp } from "@kite/runtime/acp";
+import { home, input, lines, run } from "@kite/runtime";
+import { type AcpClient, serveAcp } from "@kite/runtime/acp";
 import { optionalObject } from "@kite/runtime/socket";
 
-interface Peer {
-  url: string;
-  tokenFile: string;
-  sshTarget?: string;
-}
+export { acpToken, connectPeer, type Peer };
+
+const authRegistry = defaultAuthRegistry();
+
 function writeWire(stream: NodeJS.WriteStream, value: Json | RpcMessage): void {
   const line = `${JSON.stringify(value)}\n`;
   check(
@@ -58,140 +65,12 @@ function writeWire(stream: NodeJS.WriteStream, value: Json | RpcMessage): void {
   );
   stream.write(line);
 }
-function readPeers(file: string): ObjectValue {
-  return object(object(parse(requireOwnedFile(file, 65536).toString())).peers);
-}
-function peerDefinition(peers: ObjectValue, name: string): Peer {
-  check(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(name), "invalid ACP peer name");
-  check(Object.hasOwn(peers, name), "ACP peer is not configured");
-  const row = object(peers[name]),
-    tokenFile = string(row.tokenFile),
-    url = string(row.url),
-    sshTarget = optionalString(row.sshTarget);
-  check(isAbsolute(tokenFile), "ACP token file must be absolute");
-  if (sshTarget)
-    check(
-      /^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(sshTarget),
-      "invalid SSH peer target",
-    );
-  return { url, tokenFile, ...(sshTarget ? { sshTarget } : {}) };
-}
-function peer(file: string, name: string): Peer {
-  return peerDefinition(readPeers(file), name);
-}
-export function acpToken(file: string, create = false): string {
-  check(isAbsolute(file), "ACP token path must be absolute");
-  if (create && !existsSync(file)) {
-    privateDir(join(file, ".."));
-    const fd = openSync(file, "wx", 0o600);
-    try {
-      writeFileSync(
-        fd,
-        `${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}\n`,
-      );
-    } finally {
-      closeSync(fd);
-    }
-  }
-  const value = requireOwnedFile(file, 256).toString().trim();
-  check(/^[a-zA-Z0-9_-]{32,128}$/.test(value), "invalid ACP token file");
-  return value;
-}
-async function unusedPort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  const address = server.address();
-  check(address && typeof address !== "string", "local forward port unavailable");
-  await new Promise<void>((resolve, reject) =>
-    server.close((error) => (error ? reject(error) : resolve())),
-  );
-  return address.port;
-}
-async function listening(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = createConnection({ host: "127.0.0.1", port });
-    const timer = setTimeout(() => {
-      socket.destroy();
-      resolve(false);
-    }, 250);
-    socket.once("connect", () => {
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(true);
-    });
-    socket.once("error", () => {
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(false);
-    });
-  });
-}
-async function connectPeer(
-  target: Peer,
-  receive: (message: RpcMessage) => void,
+async function resolvePeer(
+  catalog: PeerCatalog,
+  name: string,
   signal?: AbortSignal,
-): Promise<AcpClient> {
-  let url = target.url,
-    tunnel: Bun.Subprocess<"ignore", "ignore", "ignore"> | undefined;
-  try {
-    signal?.throwIfAborted();
-    if (target.sshTarget) {
-      const endpoint = new URL(url);
-      check(
-        endpoint.protocol === "ws:" &&
-          ["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname) &&
-          endpoint.port,
-        "SSH ACP peer must name the remote loopback port",
-      );
-      const localPort = await unusedPort();
-      tunnel = Bun.spawn(
-        [
-          "ssh",
-          "-o",
-          "BatchMode=yes",
-          "-o",
-          "StrictHostKeyChecking=yes",
-          "-o",
-          "ExitOnForwardFailure=yes",
-          "-o",
-          "ConnectTimeout=8",
-          "-N",
-          "-L",
-          `127.0.0.1:${localPort}:127.0.0.1:${endpoint.port}`,
-          target.sshTarget,
-        ],
-        { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
-      );
-      const deadline = Date.now() + 10000;
-      while (!(await listening(localPort))) {
-        check(
-          tunnel.exitCode === null && Date.now() < deadline,
-          "SSH ACP forward unavailable; verify existing SSH trust and connectivity",
-        );
-        signal?.throwIfAborted();
-        await sleep(50);
-      }
-      endpoint.hostname = "127.0.0.1";
-      endpoint.port = String(localPort);
-      url = endpoint.toString();
-    }
-    const client = await connectAcp(url, acpToken(target.tokenFile), receive, signal),
-      forward = tunnel;
-    void client.closed.finally(() => forward?.kill());
-    return {
-      ...client,
-      close() {
-        client.close();
-        forward?.kill();
-      },
-    };
-  } catch (error) {
-    tunnel?.kill();
-    throw error;
-  }
+): Promise<Peer> {
+  return authRegistry.resolvePeer(catalog, name, signal);
 }
 
 export class AcpRpc {
@@ -542,20 +421,23 @@ async function controlPeer(
   }
 }
 
-async function defaultPeer(file: string, provider: string, cwd: string, signal: AbortSignal) {
+async function defaultPeer(
+  catalog: PeerCatalog,
+  provider: string,
+  cwd: string,
+  signal: AbortSignal,
+) {
   check(isAbsolute(cwd) && !cwd.split("/").includes(".."), "invalid absolute ACP path");
-  const peers = readPeers(file);
-  const names = Object.keys(peers).sort();
+  const candidates = await authRegistry.discoverPeers(catalog, ACP_MAX_PLACEMENT_PEERS, signal);
   check(
-    names.length > 0 && names.length <= ACP_MAX_PLACEMENT_PEERS,
+    candidates.length > 0 && candidates.length <= ACP_MAX_PLACEMENT_PEERS,
     "resource placement requires 1 to 16 configured peers; specify a peer directly",
   );
   const probe = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   const ranked = (
     await Promise.all(
-      names.map(async (name) => {
+      candidates.map(async ({ name, target }) => {
         try {
-          const target = peerDefinition(peers, name);
           const result = object(
             await controlPeer(target, probe, ACP_PLACEMENT_METHOD, { provider, cwd }, 3_000),
           );
@@ -575,7 +457,7 @@ async function defaultPeer(file: string, provider: string, cwd: string, signal: 
   return preferred;
 }
 
-async function waitAny(file: string, args: ObjectValue, signal: AbortSignal) {
+async function waitAny(catalog: PeerCatalog, args: ObjectValue, signal: AbortSignal) {
   const targets = array(args.targets).map(object);
   check(targets.length > 0 && targets.length <= ACP_MAX_WAIT_SESSIONS, "invalid wait target count");
   const groups = new Map<string, { sessionIds: string[]; since: ObjectValue }>();
@@ -592,9 +474,10 @@ async function waitAny(file: string, args: ObjectValue, signal: AbortSignal) {
   const stop = new AbortController(),
     combined = AbortSignal.any([signal, stop.signal]);
   const jobs = [...groups].map(async ([name, group]) => {
+    const target = await resolvePeer(catalog, name, combined);
     const result = object(
       await controlPeer(
-        peer(file, name),
+        target,
         combined,
         operations.wait.method,
         {
@@ -688,7 +571,7 @@ async function spawnParent(args: ObjectValue): Promise<ObjectValue | undefined> 
 }
 
 async function sessionControl(
-  file: string,
+  catalog: PeerCatalog,
   action: Operation,
   args: ObjectValue,
   signal: AbortSignal,
@@ -698,7 +581,7 @@ async function sessionControl(
     Object.keys(args).every((key) => Object.hasOwn(entry.schema.properties, key)),
     "unknown session control argument",
   );
-  if (action === "wait") return waitAny(file, args, signal);
+  if (action === "wait") return waitAny(catalog, args, signal);
   const { peer: name, ...params } = args;
   if (action === "spawn") {
     const {
@@ -720,8 +603,8 @@ async function sessionControl(
     const directory = string(cwd);
     const destination =
       name === undefined
-        ? await defaultPeer(file, resolvedProvider, boundedString(directory, 4096), signal)
-        : { name: string(name), target: peer(file, string(name)) };
+        ? await defaultPeer(catalog, resolvedProvider, boundedString(directory, 4096), signal)
+        : { name: string(name), target: await resolvePeer(catalog, string(name), signal) };
     try {
       const result = await controlPeer(
         destination.target,
@@ -757,7 +640,7 @@ async function sessionControl(
       throw new Error(`ACP spawn on ${destination.name}: ${message}`, { cause: error });
     }
   }
-  const target = peer(file, string(name));
+  const target = await resolvePeer(catalog, string(name), signal);
   if (action === "list") {
     const { cursor, ...filters } = params;
     return controlPeer(target, signal, entry.method, { cursor, _meta: { kite: filters } });
@@ -804,7 +687,7 @@ function mcpBucket(request: RpcMessage) {
   return request.method === "tools/call" ? "write" : "meta";
 }
 
-async function mcp(file: string): Promise<void> {
+async function mcp(catalog: PeerCatalog): Promise<void> {
   let initialized = false,
     closed = false;
   const detach = new AbortController(),
@@ -877,14 +760,15 @@ async function mcp(file: string): Promise<void> {
     const args = optionalObject(params.arguments);
     const action = mcpOperation(params.name);
     const value = action
-      ? await sessionControl(file, action, args, AbortSignal.any([signal, detach.signal]))
+      ? await sessionControl(catalog, action, args, AbortSignal.any([signal, detach.signal]))
       : await (async () => {
           check(params.name === "kite_remote_task", "unknown ACP tool");
           const commands =
             args.allowCommands === undefined ? [] : array(args.allowCommands).map(string);
           check(commands.length <= 16, "too many command authorizations");
+          const taskSignal = AbortSignal.any([signal, detach.signal]);
           return acpTask({
-            peer: peer(file, string(args.peer)),
+            peer: await resolvePeer(catalog, string(args.peer), taskSignal),
             cwd: string(args.cwd),
             prompt: string(args.prompt),
             sessionId: optionalString(args.sessionId) || undefined,
@@ -954,7 +838,11 @@ export async function acpMain(argv: string[]): Promise<void> {
       strict: true,
       allowPositionals: false,
       options: {
-        port: { type: "string", default: "0" },
+        port: { type: "string" },
+        auth: { type: "string" },
+        "allow-tailscale-login": { type: "string", multiple: true },
+        "allow-tailscale-tag": { type: "string", multiple: true },
+        "tailscale-socket": { type: "string" },
         workspace: { type: "string", multiple: true },
         "token-file": { type: "string" },
         herdr: { type: "string" },
@@ -993,7 +881,18 @@ export async function acpMain(argv: string[]): Promise<void> {
     });
   check(!positionals.length, "unexpected ACP arguments");
   const root = join(home(), ".config/kite/acp"),
-    file = values.peers || join(root, "peers.json");
+    file = values.peers || join(root, "peers.json"),
+    tailscaleSocket = values["tailscale-socket"] || process.env.KITE_TAILSCALE_SOCKET || undefined,
+    catalog: PeerCatalog = {
+      file,
+      explicitFile: values.peers !== undefined,
+      ...(tailscaleSocket ? { tailscaleSocket } : {}),
+      discover:
+        process.env.KITE_TAILSCALE_DISCOVER !== "0" &&
+        (values.peers === undefined ||
+          values["tailscale-socket"] !== undefined ||
+          process.env.KITE_TAILSCALE_DISCOVER === "1"),
+    };
   if (action === "serve") {
     if (process.platform === "linux" && process.env.KITE_AGENT_RESOURCE_CONTROL === "1") {
       try {
@@ -1009,8 +908,22 @@ export async function acpMain(argv: string[]): Promise<void> {
         );
       }
     }
-    const port = Number(values.port);
-    check(Number.isInteger(port) && port >= 0 && port <= 65535, "invalid ACP port");
+    const explicitAuth = values.auth || process.env.KITE_ACP_AUTH || undefined;
+    const authMode = explicitAuth ?? (values["token-file"] !== undefined ? "token" : "auto");
+    check(
+      authMode === "auto" || authMode === "token" || authRegistry.has(authMode),
+      "invalid ACP auth mode",
+    );
+    if (authMode !== "auto" && authMode !== "token") {
+      check(!values["token-file"], `--token-file cannot be combined with --auth ${authMode}`);
+    }
+    const explicitPort = values.port === undefined ? undefined : Number(values.port);
+    if (explicitPort !== undefined) {
+      check(
+        Number.isInteger(explicitPort) && explicitPort >= 0 && explicitPort <= 65535,
+        "invalid ACP port",
+      );
+    }
     const machine = process.env.KITE_ACP_MACHINE || hostname();
     check(
       values.workspace?.length &&
@@ -1032,34 +945,113 @@ export async function acpMain(argv: string[]): Promise<void> {
     );
     const node = process.env.KITE_ACP_NODE;
     const nodeSocket = process.env.KITE_ACP_NODE_SOCKET;
+    const connector = kiteAcpConnector({
+      machine,
+      workspaces: values.workspace,
+      herdr: values.herdr || process.env.KITE_ACP_HERDR || "herdr",
+      defaultProvider,
+      newSessionProviders,
+      ...(node && isAbsolute(node) && nodeSocket && isAbsolute(nodeSocket)
+        ? {
+            placement: async () => {
+              const output = await run([node, "--socket", nodeSocket, "resources", "--placement"], {
+                timeout: 2000,
+                limit: 64,
+              });
+              const { score } = object(parse(output.stdout.toString()));
+              return score === null ? null : acpLimit(score, -1, 10_000);
+            },
+          }
+        : {}),
+    });
+    const meshResolveBase: Omit<ServerAuthResolveOptions, "bestEffort"> = {
+      ...(tailscaleSocket ? { tailscaleSocket } : {}),
+      ...(values["allow-tailscale-login"] ? { allowLogins: values["allow-tailscale-login"] } : {}),
+      ...(values["allow-tailscale-tag"] ? { allowTags: values["allow-tailscale-tag"] } : {}),
+    };
+    if (authMode === "token") {
+      const tokenFile = values["token-file"] || join(root, "token");
+      const server = serveAcp({
+        auth: createTokenServerAuthenticator(acpToken(tokenFile, true)),
+        port: explicitPort ?? 0,
+        connect: connector,
+      });
+      process.stdout.write(
+        `${JSON.stringify({ machine, url: `ws://127.0.0.1:${server.port}/acp`, pid: process.pid, tokenFile })}\n`,
+      );
+      const stop = () => {
+        server.stop(true);
+        process.exit(0);
+      };
+      process.once("SIGTERM", stop);
+      process.once("SIGINT", stop);
+      return;
+    }
+    if (authMode === "auto") {
+      const tokenFile = values["token-file"] || join(root, "token");
+      const tokenServer = serveAcp({
+        auth: createTokenServerAuthenticator(acpToken(tokenFile, true)),
+        port: explicitPort ?? 0,
+        connect: connector,
+      });
+      const servers = [tokenServer];
+      const meshUrls: Record<string, string> = {};
+      for (const provider of authRegistry.list()) {
+        try {
+          const resolved = await provider.resolveServerAuthenticator({
+            ...meshResolveBase,
+            bestEffort: true,
+          });
+          if (!resolved) continue;
+          const meshServer = serveAcp({
+            hostname: resolved.hostname,
+            port: explicitPort ?? resolved.defaultPort,
+            auth: resolved.authenticator,
+            connect: connector,
+          });
+          servers.push(meshServer);
+          meshUrls[provider.id] = `ws://${formatUrlHost(resolved.hostname)}:${meshServer.port}/acp`;
+        } catch {
+          // Best-effort mesh listeners in auto mode must not prevent loopback token startup.
+        }
+      }
+      process.stdout.write(
+        `${JSON.stringify({
+          machine,
+          url: `ws://127.0.0.1:${tokenServer.port}/acp`,
+          pid: process.pid,
+          tokenFile,
+          ...(Object.keys(meshUrls).length > 0 ? { meshUrls } : {}),
+        })}\n`,
+      );
+      const stop = () => {
+        for (const server of servers) server.stop(true);
+        process.exit(0);
+      };
+      process.once("SIGTERM", stop);
+      process.once("SIGINT", stop);
+      return;
+    }
+    const provider = authRegistry.get(authMode);
+    check(provider, "invalid ACP auth mode");
+    const resolved = await provider.resolveServerAuthenticator({
+      ...meshResolveBase,
+      bestEffort: false,
+    });
+    check(resolved, `ACP auth provider ${authMode} is unavailable`);
     const server = serveAcp({
-      token: acpToken(values["token-file"] || join(root, "token"), true),
-      port,
-      connect: kiteAcpConnector({
-        machine,
-        workspaces: values.workspace,
-        herdr: values.herdr || process.env.KITE_ACP_HERDR || "herdr",
-        defaultProvider,
-        newSessionProviders,
-        ...(node && isAbsolute(node) && nodeSocket && isAbsolute(nodeSocket)
-          ? {
-              placement: async () => {
-                const output = await run(
-                  [node, "--socket", nodeSocket, "resources", "--placement"],
-                  {
-                    timeout: 2000,
-                    limit: 64,
-                  },
-                );
-                const { score } = object(parse(output.stdout.toString()));
-                return score === null ? null : acpLimit(score, -1, 10_000);
-              },
-            }
-          : {}),
-      }),
+      hostname: resolved.hostname,
+      port: explicitPort ?? resolved.defaultPort,
+      auth: resolved.authenticator,
+      connect: connector,
     });
     process.stdout.write(
-      `${JSON.stringify({ machine, url: `ws://127.0.0.1:${server.port}/acp`, pid: process.pid, tokenFile: values["token-file"] || join(root, "token") })}\n`,
+      `${JSON.stringify({
+        machine,
+        auth: authMode,
+        url: `ws://${formatUrlHost(resolved.hostname)}:${server.port}/acp`,
+        pid: process.pid,
+      })}\n`,
     );
     const stop = () => {
       server.stop(true);
@@ -1070,7 +1062,7 @@ export async function acpMain(argv: string[]): Promise<void> {
     return;
   }
   if (action === "mcp") {
-    await mcp(file);
+    await mcp(catalog);
     return;
   }
   const op = operation(action);
@@ -1157,11 +1149,11 @@ export async function acpMain(argv: string[]): Promise<void> {
     }
     writeWire(
       process.stdout,
-      await sessionControl(file, op, object(json(args)), new AbortController().signal),
+      await sessionControl(catalog, op, object(json(args)), new AbortController().signal),
     );
     return;
   }
-  const target = peer(file, string(values.peer));
+  const target = await resolvePeer(catalog, string(values.peer));
   if (action === "task") {
     const prompt = (await input(1024 * 1024)).toString();
     check(prompt.trim(), "ACP task prompt is empty");

@@ -1878,7 +1878,6 @@ mod tests {
                     stream_host: None,
                     sunshine_port: 47989,
                 }),
-                trusted_keys: Vec::new(),
             },
         )
         .await

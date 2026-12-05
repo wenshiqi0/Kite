@@ -10,21 +10,15 @@ use std::{path::Path, sync::Arc, time::Duration};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 7 {
-        return Err("usage: composer_probe host user private-key-file host-public-key-file disposable-pane fixture-directory".into());
+    if args.len() != 5 {
+        return Err("usage: composer_probe host user disposable-pane fixture-directory".into());
     }
-    let private = std::fs::read_to_string(&args[3])?;
-    let public = std::fs::read_to_string(&args[4])?;
     let ssh = Arc::new(
-        Session::connect(
-            &Target {
-                host: args[1].clone(),
-                username: args[2].clone(),
-                port: 22,
-            },
-            &private,
-            Some(&public),
-        )
+        Session::connect(&Target {
+            host: args[1].clone(),
+            username: args[2].clone(),
+            port: 22,
+        })
         .await?,
     );
     let checked = kite_herdr::check_api_bridge(&ssh, None).await?;
@@ -33,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .agents()
         .await?
         .into_iter()
-        .find(|a| a.pane_id == args[5])
+        .find(|a| a.pane_id == args[3])
         .ok_or("fixture agent missing")?;
     if !agent
         .name
@@ -60,7 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         let mut random = [0u8; 16];
         openssl::rand::rand_bytes(&mut random)?;
-        let path = Path::new(&args[6]).join(name);
+        let path = Path::new(&args[4]).join(name);
         files.push(
             composer::upload(
                 &ssh,

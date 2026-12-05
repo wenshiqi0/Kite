@@ -1,7 +1,7 @@
 # 网络 ACP 与跨供应商协作规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：第 1 节记录工作区、网络 ACP 与默认选机，第 2 节记录 RFC 0033 已通过代码与隔离夹具验证的规则 · 更新：2026-11-24
-> 相关提案：[RFC 0030](../../rfcs/0030-network-acp-and-shared-workspaces.md)、[RFC 0033](../../rfcs/0033-cross-provider-async-session-control.md)、[RFC 0034](../../rfcs/0034-resource-aware-session-placement.md)
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：第 1 节记录工作区、网络 ACP 与默认选机，第 2 节记录 RFC 0033 已通过代码与隔离夹具验证的规则 · 更新：2026-12-05
+> 相关提案：[RFC 0030](../../rfcs/0030-network-acp-and-shared-workspaces.md)、[RFC 0033](../../rfcs/0033-cross-provider-async-session-control.md)、[RFC 0034](../../rfcs/0034-resource-aware-session-placement.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)
 
 ## 1. 多主机会话工作区与网络 ACP
 
@@ -22,8 +22,11 @@
   - `loadSession = false`，不宣称 ACP 完整历史重放；正常历史读取仍走原主机连接。
   - `mcpServers` 必须为空，不允许调用方注入外部 MCP server。
 - **认证与传输安全**：
-  - 网关默认仅监听 loopback（`127.0.0.1` / `::1`）；跨机器经已信任 SSH 端口转发（`BatchMode=yes`、`StrictHostKeyChecking=yes`），provider API 密钥与登录态保留在执行主机。
-  - WebSocket upgrade 前校验 Bearer Token；Kite peer 客户端在发送 Bearer Token 前先验证 nonce/HMAC endpoint proof（`x-kite-acp-challenge` / `x-kite-acp-proof`）；拒绝带浏览器 `Origin` 头的请求。
+  - **可插拔认证边界（`@kite/runtime/acp` 与 `@kite/auth`）**：`@kite/runtime/acp` 保持与具体认证厂商解耦，仅通过通用 `AcpServerAuthenticator` / `AcpClientAuthenticator` 接口执行绑定校验、握手鉴权与探针核验；具体认证模式、对端解析与节点发现由 `@kite/auth` 的可插拔 `AuthRegistry`（`MeshAuthProvider` 注册表）提供，内置 `token` 与默认启用的 `tailscale` 实现，并支持后续注册其他网络/身份提供方（如 Headscale、NetBird、OIDC/mTLS）。
+  - **自动混合模式（`--auth auto`，未以 `--token-file` 强制纯 token 模式时的默认模式）**：同时启用 loopback + Bearer Token 监听，并自动尽力激活 `@kite/auth` 中已注册的可用 mesh 提供方（主机运行 `tailscaled` 时默认启用 Tailscale WireGuard 监听，默认端口 `49940`，可通过 `KITE_TAILSCALE_DISCOVER=0` 关闭自动启用）。
+  - **纯 Mesh 身份模式（`--auth tailscale` 或未来已注册的 `<provider>`）**：网关仅绑定提供方的已认证网络接口（Tailscale 为本机 WireGuard 地址 `100.64.0.0/10` 或 `fd7a:115c:a1e0::/48`，严禁绑定 `0.0.0.0` / `::` 或局域网地址，默认端口 `49940`），不生成静态 `tokenFile`；入站请求经本机 `tailscaled` Unix Socket LocalAPI（`/localapi/v0/whois`）核验真实源节点身份，默认仅放行与本机同一 Tailnet 登录用户的非 Tagged 节点（可通过 `--allow-tailscale-login` / `--allow-tailscale-tag` 显式放行），并拒绝本机节点自连绕过本地用户隔离。调用端先通过本机 `tailscaled` `/localapi/v0/status` 确认目标属于当前 Tailnet 且满足授权策略，再经 WireGuard 隧道直连并核验 `x-kite-acp-auth: tailscale` 探针，免除静态 `tokenFile` 与临时 SSH 转发。
+  - **纯 Loopback + Token 模式（`--auth token`）**：网关仅监听 loopback（`127.0.0.1` / `::1`）；跨机器经已信任 SSH 端口转发（`BatchMode=yes`、`StrictHostKeyChecking=yes`）；WebSocket upgrade 前校验 Bearer Token，且 Kite peer 客户端发送 Bearer Token 前先验证 nonce/HMAC endpoint proof（`x-kite-acp-challenge` / `x-kite-acp-proof`）。
+  - 所有认证模式均保留 provider API 密钥与登录态在执行主机，均拒绝带浏览器 `Origin` 头的请求。
   - 工作目录必须为绝对路径且经 `realpath` 校验落在 `--workspace` 白名单内；Linux 网关必须在用户级 `systemd` 资源层级下运行，以维持 cgroup v2 agent 预算。
 - **不重放与有界约束**：
   - 断线、超时或客户端关闭**不得终止远端 owner**，也不得自动重放用户输入、审批或构建；显式取消经 `session/cancel` 转发。
@@ -35,7 +38,7 @@
 - 客户端的候选范围是已保存、已连接且发现至少一个可用 provider 的主机。Rust Core 计算建议，原生界面打开每个新建会话窗口时读一次。用户可以改选，窗口内资源刷新与创建失败都不得自动改选主机。无可推荐主机时保留手动选择，所有创建仍受执行主机准入约束。
 - 参与评分的主机必须有新鲜资源样本、已落实 Agent 内存预算、且 `can_start_agents=true`。资源数据缺失、未知或严重内存压力、CPU 使用率不可用或达到 95% 时，主机退出默认候选。Node 核对本机样本年龄。客户端用单调时钟检查自观察到新样本以来的时间。新鲜期限均为 15 秒。
 - 使用同一个 Rust 评分，分数越低越优先。正常内存压力加 0 分，预警加 3000 分。再加 `round(CPU 使用百分数 × 10)`、`round(1000 × max(主机内存紧张比例, Agent 预算占用比例))` 和至多 100 分的 Agent 进程数。主机比例为 `1 - 可用内存 / 总内存`。Agent 比例为 `(已用预算 + 启动预留) / 预算上限`，已用预算已含迁移预留。分数相同时按主机 ID 或 peer 名字稳定排序。
-- `kite acp spawn` 与 `kite_session_spawn` 明确指定 peer 时直接使用该 peer。省略时，从调用机器的私有 peer 配置中并行探测至多 16 台，探测总期限 15 秒。经认证的 v2 网关在 `controlMethods` 广告 `_kite/host/placement`，按请求的 provider 和绝对 `cwd` 验证可用性与真实路径白名单，并通过本机 Node 的只读资源接口返回分数。资源分数不可用或能力缺失的 peer 不参与默认选机。
+- `kite acp spawn` 与 `kite_session_spawn` 的对端解析与自动发现统一通过 `@kite/auth` 的 `AuthRegistry` 执行（默认启用内置 Tailscale 发现，同时支持可选私有 `peers.json` 覆盖）。明确指定 peer 时优先匹配私有 `peers.json`（含免密钥 provider 别名条目），未命中时回退至已注册提供方（默认本机 `tailscaled` 在线的同账号主机）的隐式解析。省略时，合并私有 `peers.json`（若存在）与 `AuthRegistry` 自动发现的在线桌面/服务器节点（排除本机自身与 `android`/`ios` 移动设备，按端点去重），并行探测至多 16 台，探测总期限 15 秒。经认证的 v2 网关在 `controlMethods` 广告 `_kite/host/placement`，按请求的 provider 和绝对 `cwd` 验证可用性与真实路径白名单，并通过本机 Node 的只读资源接口返回分数。资源分数不可用或能力缺失的 peer 不参与默认选机。
 - 创建只发往选中的一台主机。成功结果包含实际 `peer`。提交、查询、读回及恢复继续使用这个 peer 和该会话 ID。创建失败、超时或断线时不得改选并重发。模型与权限校验、路径约束、写锁及启动预算仍由目标主机执行。
 - 子任务继续派发时执行同一默认算法。调用端使用自己的可信 peer 清单，血缘指向实际发起派发的直接父会话。根会话与直接父会话的位置不限定子任务的执行主机。
 

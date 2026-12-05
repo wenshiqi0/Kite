@@ -254,7 +254,7 @@ final class ClientModel {
             do {
                 let folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
                     .appendingPathComponent("io.github.wenshiqi0.kite.mac/core", isDirectory: true)
-                try await core.initialize(dataDirectory: folder.path, deviceName: "kite@macOS", legacy: LegacyData(source: "macos-v1", host: nil, trustedKeys: []))
+                try await core.initialize(dataDirectory: folder.path, deviceName: "kite@macOS", legacy: LegacyData(source: "macos-v1", host: nil))
                 accept(try core.snapshot())
                 clearNativeError(previousFailure)
                 try await core.restoreConnection()
@@ -268,7 +268,7 @@ final class ClientModel {
     #if DEBUG
     func writeIdentityProbe(to url: URL) {
         var report: [String: Any] = ["initialized": snapshot?.initialized == true,
-            "fingerprint": snapshot?.deviceKey?.fingerprint ?? "", "error": nativeError ?? ""]
+            "device_id": snapshot?.deviceId ?? "", "error": nativeError ?? ""]
         do {
             report["existing_stream_identity_readable"] = try DeviceKeyStore().read(name: "sunshine-identity") != nil
         } catch { report["error"] = String(describing: error) }

@@ -9,6 +9,7 @@ license = "GPL-3.0-only"
 repository = "https://github.com/wenshiqi0/kite"
 
 [workspace.dependencies]
+kite-auth = { path = "crates/kite-auth" }
 kite-ssh = { path = "crates/kite-ssh" }
 kite-herdr = { path = "crates/kite-herdr" }
 kite-agent = { path = "crates/kite-agent" }

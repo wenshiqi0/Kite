@@ -7,22 +7,15 @@ use std::{sync::Arc, time::Duration};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 6 {
-        return Err(
-            "usage: sessions_probe host user private-key-file host-public-key-file disposable-pane"
-                .into(),
-        );
+    if args.len() != 4 {
+        return Err("usage: sessions_probe host user disposable-pane".into());
     }
     let ssh = Arc::new(
-        Session::connect(
-            &Target {
-                host: args[1].clone(),
-                username: args[2].clone(),
-                port: 22,
-            },
-            &std::fs::read_to_string(&args[3])?,
-            Some(&std::fs::read_to_string(&args[4])?),
-        )
+        Session::connect(&Target {
+            host: args[1].clone(),
+            username: args[2].clone(),
+            port: 22,
+        })
         .await?,
     );
     let checked = kite_herdr::check_api_bridge(&ssh, None).await?;
@@ -30,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let before = api.agents().await?;
     let agent = before
         .iter()
-        .find(|a| a.pane_id == args[5])
+        .find(|a| a.pane_id == args[3])
         .ok_or("fixture missing")?
         .clone();
     if !agent

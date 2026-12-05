@@ -43,23 +43,17 @@ internal static class SelfTest
             Directory.CreateDirectory(directory);
             TestMirror(); TestViewport();
             var vault = new SecretVault(Path.Combine(directory, "secrets"));
-            Check(vault.Read("ssh-ed25519") is null, "missing secret");
-            byte[] secret = Encoding.UTF8.GetBytes("owned test identity 中文"); vault.Write("ssh-ed25519", secret);
-            Check(vault.Read("ssh-ed25519")!.SequenceEqual(secret), "DPAPI round trip");
-            var path = Path.Combine(directory, "secrets", "ssh-ed25519.dpapi");
+            Check(vault.Read("sunshine-identity") is null, "missing secret");
+            byte[] secret = Encoding.UTF8.GetBytes("owned test identity 中文"); vault.Write("sunshine-identity", secret);
+            Check(vault.Read("sunshine-identity")!.SequenceEqual(secret), "DPAPI round trip");
+            var path = Path.Combine(directory, "secrets", "sunshine-identity.dpapi");
             Check(!Encoding.UTF8.GetString(File.ReadAllBytes(path)).Contains("owned test identity", StringComparison.Ordinal), "plaintext secret on disk");
             File.WriteAllBytes(path, [1, 2, 3]);
-            try { vault.Read("ssh-ed25519"); throw new InvalidOperationException("corruption silently accepted"); } catch (CryptographicException) { }
+            try { vault.Read("sunshine-identity"); throw new InvalidOperationException("corruption silently accepted"); } catch (CryptographicException) { }
+            Check(File.ReadAllBytes(path).SequenceEqual(new byte[] { 1, 2, 3 }), "corrupt secret overwritten");
             Directory.Delete(Path.Combine(directory, "secrets"), true);
             TestCore(directory).GetAwaiter().GetResult();
-            File.WriteAllBytes(path, [1, 2, 3]);
-            using (var broken = new NativeClient(directory))
-            {
-                try { broken.Call(new { op = "initialize", data_directory = directory, device_name = "fixture" }).GetAwaiter().GetResult(); throw new InvalidOperationException("corrupt device identity regenerated"); }
-                catch (InvalidOperationException e) when (e.Message.Contains("secret read failed", StringComparison.Ordinal)) { }
-                Check(File.ReadAllBytes(path).SequenceEqual(new byte[] { 1, 2, 3 }), "corrupt identity overwritten");
-            }
-            File.WriteAllText(Path.Combine(directory, "passed.txt"), "DPAPI, identity persistence, host management, snapshots, deltas, viewport passed");
+            File.WriteAllText(Path.Combine(directory, "passed.txt"), "DPAPI, device id persistence, host management, snapshots, deltas, viewport passed");
             Console.WriteLine("PASS: Windows native client self-test"); return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }
@@ -67,11 +61,11 @@ internal static class SelfTest
     }
     private static async Task TestCore(string directory)
     {
-        string key;
+        string deviceId;
         using (var core = new NativeClient(directory))
         {
             await core.Call(new { op = "initialize", data_directory = directory, device_name = "isolated Windows fixture" });
-            var snapshot = await core.Call(new { op = "snapshot", after_revision = (long?)null }); key = snapshot.Field("device_key").Text("fingerprint"); Check(key.Length > 0, "identity missing");
+            var snapshot = await core.Call(new { op = "snapshot", after_revision = (long?)null }); deviceId = snapshot.Text("device_id"); Check(deviceId.Length > 0, "device_id missing");
             var unchanged = await core.Call(new { op = "snapshot", after_revision = snapshot.Number("revision") }); Check(unchanged.ValueKind == JsonValueKind.Null, "unchanged snapshot transmitted");
             var id = await core.Call(new { op = "save_host", host = new Host("", "fixture.invalid", 22, "fixture", null, null, 47990) });
             await core.Call(new { op = "save_host", host = new Host(id.Text(), "edited.invalid", 2222, "fixture", null, null, 47990) });
@@ -83,9 +77,9 @@ internal static class SelfTest
         using (var core = new NativeClient(directory))
         {
             await core.Call(new { op = "initialize", data_directory = directory, device_name = "fixture" });
-            var snapshot = await core.Call(new { op = "snapshot", after_revision = (long?)null }); Check(snapshot.Field("device_key").Text("fingerprint") == key, "device identity changed"); Check(snapshot.Array("hosts").Count() == 2, "host persistence after restart");
+            var snapshot = await core.Call(new { op = "snapshot", after_revision = (long?)null }); Check(snapshot.Text("device_id") == deviceId, "device_id changed"); Check(snapshot.Array("hosts").Count() == 2, "host persistence after restart");
             await core.Call(new { op = "remove_host", host_id = snapshot.Array("hosts").First().Text("id") });
-            snapshot = await core.Call(new { op = "snapshot", after_revision = (long?)null }); Check(snapshot.Array("hosts").Count() == 1, "forget host");
+            snapshot = await core.Call(new { op = "snapshot", after_revision = (long?)null }); Check(snapshot.Array("hosts").Count() == 1, "remove host");
         }
     }
     internal static void TestMirror()

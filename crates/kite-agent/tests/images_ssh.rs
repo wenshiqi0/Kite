@@ -2,31 +2,22 @@
 use kite_agent::composer::{
     Attachment, download_attachment, download_image, helper_command, quote,
 };
-use kite_ssh::{Session, Target};
-use russh::keys::{Algorithm, PrivateKey, PublicKey};
-use russh::server::{self, Auth, Msg, Session as ServerSession, VerifiedPublicKey};
+use kite_ssh::{AuthRegistry, Session, Target};
+use russh::keys::{Algorithm, PrivateKey};
+use russh::server::{self, Auth, Msg, Session as ServerSession};
 use russh::{Channel, ChannelId};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 
 struct ImageHost {
-    authorized: PublicKey,
     command: String,
     bytes: Arc<Vec<u8>>,
     pending: HashSet<ChannelId>,
 }
 impl server::Handler for ImageHost {
     type Error = russh::Error;
-    async fn auth_publickey(
-        &mut self,
-        _: &str,
-        key: VerifiedPublicKey<'_>,
-    ) -> Result<Auth, Self::Error> {
-        Ok(if key.public_key.key_data() == self.authorized.key_data() {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
+    async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
     }
     async fn channel_open_session(
         &mut self,
@@ -71,10 +62,7 @@ async fn fixture_command(
     command: String,
     bytes: Vec<u8>,
 ) -> (Session, tokio::task::JoinHandle<()>) {
-    let client = kite_ssh::generate_ed25519("image-download-fixture").unwrap();
-    let authorized = PublicKey::from_openssh(&client.public_key_openssh).unwrap();
     let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-    let trusted = host_key.public_key().to_openssh().unwrap();
     let config = Arc::new(server::Config {
         keys: vec![host_key],
         auth_rejection_time: Duration::ZERO,
@@ -91,7 +79,6 @@ async fn fixture_command(
     let task = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let handler = ImageHost {
-            authorized,
             command,
             bytes,
             pending: HashSet::new(),
@@ -100,7 +87,7 @@ async fn fixture_command(
             let _ = session.await;
         }
     });
-    let ssh = Session::connect(&target, &client.private_key_openssh, Some(&trusted))
+    let ssh = Session::connect_with_auth(&target, &AuthRegistry::loopback_for_test())
         .await
         .unwrap();
     (ssh, task)

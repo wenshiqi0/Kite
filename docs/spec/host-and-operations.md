@@ -1,6 +1,6 @@
 # 主机节点、资源预算与运维能力规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-11-23
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-05
 > 相关提案：[RFC 0014](../../rfcs/0014-linux-host-node.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0017](../../rfcs/0017-agent-notifications.md)、[RFC 0018](../../rfcs/0018-live-node-upgrade.md)、[RFC 0019](../../rfcs/0019-agent-docs-and-linux-desktop.md)、[RFC 0022](../../rfcs/0022-host-resources-and-agent-budget.md)、[RFC 0028-docker](../../rfcs/0028-docker-linux-host.md)、[RFC 0029](../../rfcs/0029-macos-host.md)
 
 ## 1. 主机节点架构（Linux & macOS）
@@ -14,7 +14,7 @@
 ### 1.2 macOS 本机主机角色（RFC 0029）
 
 - macOS 节点沿用 SSH、私有 IPC 与既有会话协议，进程机制使用 Darwin API，服务管理走 launchd 用户服务。
-- macOS 主机不声明 Linux cgroup 内存硬限额、进程暂停或 X11 桌面 MCP 能力；客户端独立持有机内 Keychain 身份与应用支持目录，不跨设备迁移私钥。
+- macOS 主机不声明 Linux cgroup 内存硬限额、进程暂停或 X11 桌面 MCP 能力；客户端独立持有机内 Keychain 串流身份（`sunshine-identity`）与应用支持目录，不跨设备迁移私钥材料。
 
 ---
 

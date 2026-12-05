@@ -4,24 +4,44 @@
 
 Use session control v2 for every new remote task, including short tasks. Use the `kite_session_*` MCP tools or the CLI below. If a peer lacks v2, report that its gateway needs updating. The deprecated `kite_remote_task` tool and `kite acp task` command are reserved for existing automation.
 
-On a Linux executing machine, run in its existing systemd user hierarchy so agent resource admission remains enforced:
+On a Linux executing machine, run in its existing systemd user hierarchy so agent resource admission remains enforced.
+
+With **automatic mode** (`--auth auto`, the default when `--token-file` is not forcing token-only):
 
 ```sh
 systemd-run --user --unit kite-acp --collect \
   kite acp serve --workspace /absolute/workspace --port 49940
 ```
 
-The endpoint binds loopback. It creates a private token at `~/.config/kite/acp/token`; keep tokens and provider credentials out of source, messages and logs. The server uses this host's existing provider configuration and resource budget.
+`--auth auto` starts the loopback Bearer-token listener (creating a private token at `~/.config/kite/acp/token`) **and** automatically activates registered mesh auth providers from `@kite/auth` when available—by default enabling Tailscale keyless listening on the host's Tailscale WireGuard IP when `tailscaled` is running. Both local loopback callers and same-tailnet peers work out of the box.
 
-On macOS, run `kite acp serve` directly. Stop only the owned gateway service; disconnecting a client does not stop its model owner.
+With **Tailscale keyless mode** (`--auth tailscale`, pure mesh without a loopback token file):
 
-On the calling machine, create a private `~/.config/kite/acp/peers.json`:
+```sh
+systemd-run --user --unit kite-acp --collect \
+  kite acp serve --auth tailscale --workspace /absolute/workspace --port 49940
+```
+
+`--auth tailscale` binds only this host's Tailscale WireGuard IP (default port `49940`) and verifies callers through the local `tailscaled` `WhoIs` socket (same tailnet user by default, or explicit `--allow-tailscale-login` / `--allow-tailscale-tag`), rejecting self-node loopback bypass. Calling machines on the same tailnet can target the Tailscale host name directly (for example `--peer wen-t10`) or omit `--peer` for automatic discovery via `@kite/auth` without `peers.json`, token files, or SSH port forwards. Optional short aliases in `~/.config/kite/acp/peers.json` need no secrets:
+
+```json
+{"peers":{"mini":{"auth":"tailscale","host":"wen-mini"},"t10":{"auth":"tailscale","host":"wen-t10"}}}
+```
+
+With **loopback + token mode** (`--auth token`, or when `--token-file` is passed without `--auth`):
+
+```sh
+systemd-run --user --unit kite-acp --collect \
+  kite acp serve --auth token --workspace /absolute/workspace --port 49940
+```
+
+The endpoint binds loopback only and uses a private token at `~/.config/kite/acp/token`; keep tokens and provider credentials out of source, messages and logs. On macOS, run `kite acp serve` directly. Stop only the owned gateway service; disconnecting a client does not stop its model owner.
+
+For loopback + token peers, create a private `~/.config/kite/acp/peers.json` and copy each endpoint token through an already trusted SSH connection:
 
 ```json
 {"peers":{"mini":{"sshTarget":"wenshiqi@wen-mini","url":"ws://127.0.0.1:49940/acp","tokenFile":"/absolute/private/mini.token"}}}
 ```
-
-Copy the endpoint token through an already trusted SSH connection and keep the peer file/token owner-only. SSH host-key checking stays strict. Provider keys remain on the executing host.
 
 Kite's peer client checks a nonce/HMAC endpoint proof before sending its Bearer token. Other ACP clients can use an authenticated WebSocket upgrade directly; ACP messages and IDs remain unchanged.
 
@@ -31,7 +51,7 @@ Use `kite acp proxy --peer mini` to attach another ACP client.
 
 A peer advertising `controlPlaneVersion: 2` supports independent submission and observation. Kite binds the parent automatically when the CLI or MCP runs within a verified session. Leave the parent unset in that workflow. External callers can supply a parent machine and a stable session ID. Use `--standalone` (MCP `standalone: true`) for an explicitly requested independent session.
 
-Use `--peer NAME` or MCP `peer` to pin an execution host. Omit it to choose among configured peers with fresh capacity for the requested provider and allowed working directory. Omit `--provider` / `provider` (and `model` / `effort`) to use Kite's bundled runtime subtask defaults (`antigravity` `gemini-4-neon` `xhigh`); `codex` sessions default to `gpt-6.2-sol` `max`. Use the returned `peer` and `sessionId` for follow-up commands. Each nested delegation binds its immediate parent and makes its own placement decision. If placement is unavailable, use a known eligible peer explicitly.
+Use `--peer NAME` or MCP `peer` to pin an execution host. Omit it to choose among peers discovered via `@kite/auth` (combining `peers.json` if present with built-in Tailscale online hosts by default) that have fresh capacity for the requested provider and allowed working directory. Omit `--provider` / `provider` (and `model` / `effort`) to use Kite's bundled runtime subtask defaults (`antigravity` `gemini-4-neon` `xhigh`); `codex` sessions default to `gpt-6.2-sol` `max`. Use the returned `peer` and `sessionId` for follow-up commands. Each nested delegation binds its immediate parent and makes its own placement decision. If placement is unavailable, use a known eligible peer explicitly.
 
 ```sh
 kite acp spawn --peer mini --cwd /absolute/workspace/project \

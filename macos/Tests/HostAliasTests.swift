@@ -23,7 +23,7 @@ final class HostAliasTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let core = try KiteCore(secretStore: AliasTestSecrets(), observer: AliasTestObserver())
         try await core.initialize(dataDirectory: directory.path, deviceName: "Kite alias test",
-                                  legacy: LegacyData(source: "alias-test", host: nil, trustedKeys: []))
+                                  legacy: LegacyData(source: "alias-test", host: nil))
         let model = ClientModel(defaults: defaults, core: core)
         let draft = HostRecord(id: "", host: "192.0.2.45", port: 2222, username: "fixture",
                                herdrPath: "/opt/fixture/herdr", streamHost: "198.51.100.4", sunshinePort: 48200)

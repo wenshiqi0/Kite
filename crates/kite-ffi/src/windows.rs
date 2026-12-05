@@ -197,13 +197,6 @@ enum Command {
     NetworkChanged {
         available: bool,
     },
-    TrustHost {
-        host_id: String,
-        fingerprint: String,
-    },
-    ForgetHost {
-        host_id: String,
-    },
     RemoveHost {
         host_id: String,
     },
@@ -359,7 +352,6 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
                 LegacyData {
                     source: "windows".into(),
                     host: None,
-                    trusted_keys: vec![],
                 },
             )
             .await?
@@ -383,11 +375,6 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
         DisconnectAll {} => core.disconnect_all().await?,
         RestoreConnection {} => core.restore_connection().await?,
         NetworkChanged { available } => core.network_changed(available)?,
-        TrustHost {
-            host_id,
-            fingerprint,
-        } => core.trust_host(host_id, fingerprint).await?,
-        ForgetHost { host_id } => core.forget_host(host_id).await?,
         RemoveHost { host_id } => core.remove_host(host_id).await?,
         RefreshHostResources { host_id } => core.refresh_host_resources(host_id).await?,
         SetAgentMemoryLimit { host_id, bytes } => {
@@ -559,11 +546,27 @@ mod tests {
     #[test]
     fn rejects_unknown_commands_and_wrong_field_types() {
         assert!(serde_json::from_str::<Command>(r#"{"op":"start_local_node"}"#).is_err());
+        assert!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"trust_host","host_id":"h1","fingerprint":"SHA256:abc"}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<Command>(r#"{"op":"forget_host","host_id":"h1"}"#).is_err());
         assert!(serde_json::from_str::<Command>(r#"{"op":"connect","host_id":17}"#).is_err());
         assert!(
             serde_json::from_str::<Command>(r#"{"op":"disconnect_all","shell":"echo test"}"#)
                 .is_err()
         );
+    }
+    #[test]
+    fn snapshot_json_includes_device_id_and_omits_legacy_ssh_key_fields() {
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.device_id = "device-abc".into();
+        let json = value(CoreSnapshot::from(snapshot)).unwrap();
+        assert_eq!(json["device_id"], "device-abc");
+        assert!(json.get("device_key").is_none());
+        assert!(json.get("pending_host_key").is_none());
     }
     #[test]
     fn closed_client_and_invalid_pointer_are_structured_errors() {

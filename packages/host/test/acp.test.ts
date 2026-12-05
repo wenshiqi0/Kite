@@ -584,3 +584,106 @@ test("MCP keeps status and cancel available during multi-peer waits and closes l
     await Promise.allSettled([child.exited, output]);
   }
 }, 10_000);
+
+test("ACP serve validates auth modes and defaults to auto loopback + best-effort mesh", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "kite-acp-serve-auth-"));
+  directories.push(dir);
+  const baseEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: dir,
+    KITE_AGENT_RESOURCE_CONTROL: "0",
+    KITE_ENABLE_DSH: "0",
+    KITE_ENABLE_ANTIGRAVITY: "0",
+    KITE_TAILSCALE_DISCOVER: "0",
+  };
+  const invalidAuth = Bun.spawn(
+    [
+      process.execPath,
+      resolve("packages/host/src/cli.ts"),
+      "acp",
+      "serve",
+      "--auth",
+      "unknown-mesh",
+      "--workspace",
+      dir,
+    ],
+    { env: baseEnv, stdin: "ignore", stdout: "ignore", stderr: "pipe" },
+  );
+  expect(await invalidAuth.exited).not.toBe(0);
+  expect(await new Response(invalidAuth.stderr).text()).toContain("invalid ACP auth mode");
+
+  const conflictingToken = Bun.spawn(
+    [
+      process.execPath,
+      resolve("packages/host/src/cli.ts"),
+      "acp",
+      "serve",
+      "--auth",
+      "tailscale",
+      "--token-file",
+      join(dir, "token"),
+      "--workspace",
+      dir,
+    ],
+    { env: baseEnv, stdin: "ignore", stdout: "ignore", stderr: "pipe" },
+  );
+  expect(await conflictingToken.exited).not.toBe(0);
+  expect(await new Response(conflictingToken.stderr).text()).toContain(
+    "--token-file cannot be combined with --auth tailscale",
+  );
+
+  const health = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: () => Response.json({ data: [{ id: "fixture-model" }] }),
+  });
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      resolve("packages/host/src/cli.ts"),
+      "acp",
+      "serve",
+      "--workspace",
+      dir,
+      "--provider",
+      "ply",
+      "--herdr",
+      join(dir, "no-herdr"),
+    ],
+    {
+      env: {
+        ...baseEnv,
+        DEEPSEEK_API_KEY: "owned-fixture",
+        KITE_ENABLE_PLY: "1",
+        KITE_PLY_MODEL: "fixture-model",
+        KITE_PLY_PROVIDER: "fixture",
+        KITE_PLY_HEALTH_URL: `http://127.0.0.1:${health.port}/models`,
+        KITE_PLY_COMMAND: JSON.stringify([
+          process.execPath,
+          resolve("packages/host/test/fixtures/native.ts"),
+          "ply",
+          "--record",
+          join(dir, "native.jsonl"),
+        ]),
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  try {
+    const output = lines(child.stdout, 4096)[Symbol.asyncIterator]();
+    const first = await output.next();
+    if (first.done) throw new Error(await new Response(child.stderr).text());
+    const startup = object(parse(String(first.value)));
+    expect(String(startup.url)).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/acp$/);
+    expect(startup.tokenFile).toBe(join(dir, ".config/kite/acp/token"));
+    expect(startup.meshUrls).toBeUndefined();
+    child.kill("SIGTERM");
+    expect(await child.exited).toBe(0);
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await child.exited;
+    health.stop(true);
+  }
+});

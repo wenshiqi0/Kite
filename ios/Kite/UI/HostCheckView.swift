@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 /// M1 screen. Layout follows the width size class, not the device: an iPad in
 /// Split View or Slide Over is compact and gets the iPhone layout.
@@ -18,24 +17,13 @@ struct HostCheckView: View {
             }
             .navigationTitle("app_name")
         }
-        .onAppear(perform: model.loadDeviceKey)
-        .alert("host_key_title", isPresented: hostKeyPrompt, presenting: model.pendingHostKey) { confirmation in
-            Button("host_key_trust") { model.trustHostKey(confirmation) }
-            Button("cancel", role: .cancel, action: model.dismissHostKey)
-        } message: { confirmation in
-            Text(String(
-                format: NSLocalizedString("host_key_body", comment: ""),
-                confirmation.address,
-                confirmation.fingerprint
-            ))
-        }
+        .task { await model.initialize() }
     }
 
     /// iPhone, and iPad in a narrow window: one column.
     private var compactLayout: some View {
         Form {
             machines
-            DeviceKeySection(model: model)
             HostFormSection(model: model)
             ResultSection(model: model)
         }
@@ -46,13 +34,12 @@ struct HostCheckView: View {
         HStack(spacing: 0) {
             Form {
                 machines
-                DeviceKeySection(model: model)
                 HostFormSection(model: model)
             }
             .frame(maxWidth: 480)
             Divider()
             Group {
-                if model.state == .idle || model.pendingHostKey != nil {
+                if model.state == .idle {
                     ContentUnavailableView(
                         "result_placeholder_title",
                         systemImage: "network",
@@ -66,12 +53,6 @@ struct HostCheckView: View {
         }
     }
 
-    private var hostKeyPrompt: Binding<Bool> {
-        Binding(
-            get: { model.pendingHostKey != nil },
-            set: { _ in }
-        )
-    }
     private var machines: some View {
         Section("主机") {
             ForEach(model.hosts, id: \.id) { host in
@@ -85,38 +66,6 @@ struct HostCheckView: View {
                 }
             }
             Button("添加主机", action: model.newHost)
-        }
-    }
-}
-
-private struct DeviceKeySection: View {
-    let model: HostCheckModel
-    @State private var copied = false
-
-    var body: some View {
-        Section {
-            if let error = model.deviceKeyError {
-                Text(String(format: NSLocalizedString("device_key_error", comment: ""), error))
-                    .foregroundStyle(.red)
-            } else if let key = model.deviceKey {
-                Text(key.fingerprint)
-                    .font(.caption.monospaced())
-                Text(key.publicKeyOpenssh)
-                    .font(.caption.monospaced())
-                    .textSelection(.enabled)
-                Button {
-                    UIPasteboard.general.string = key.publicKeyOpenssh
-                    copied = true
-                } label: {
-                    Label(copied ? "device_key_copied" : "device_key_copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                }
-            } else {
-                Text("device_key_generating")
-            }
-        } header: {
-            Text("device_key_title")
-        } footer: {
-            Text("device_key_hint")
         }
     }
 }
@@ -141,7 +90,7 @@ private struct HostFormSection: View {
             Button(action: model.check) {
                 Text(model.isConnected ? "disconnect" : (model.isRunning ? "check_running" : "check_herdr"))
             }
-            .disabled(model.deviceKey == nil || model.isRunning)
+            .disabled(model.isRunning)
             // ⌘↩ with a hardware keyboard, on iPad or iPhone.
             .keyboardShortcut(.return, modifiers: .command)
         }
@@ -153,7 +102,7 @@ private struct ResultSection: View {
 
     var body: some View {
         switch model.state {
-        case .idle, .confirmHostKey:
+        case .idle:
             EmptyView()
         case .running:
             Section {
@@ -169,17 +118,13 @@ private struct ResultSection: View {
                 if let version = check.version {
                     DetailRow(label: "check_version", value: version)
                 }
-                DetailRow(label: "check_host_key", value: check.hostKeyFingerprint)
             }
-        case let .failed(message, hostKeyChanged):
+        case let .failed(message):
             Section {
                 Text(message)
                     .foregroundStyle(.red)
                 if let details = model.failureDetails {
                     DisclosureGroup("details") { Text(details).font(.caption.monospaced()).textSelection(.enabled) }
-                }
-                if hostKeyChanged {
-                    Button("forget_host_key", role: .destructive, action: model.forgetHostKey)
                 }
             }
         }

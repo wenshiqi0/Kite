@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kite_herdr::{API_BRIDGE_CAPABILITY, CheckError, check_api_bridge};
-use kite_ssh::{Session, SshError, Target};
-use russh::keys::{Algorithm, PrivateKey, PublicKey};
-use russh::server::{self, Auth, Msg, Session as ServerSession, VerifiedPublicKey};
+use kite_ssh::{AuthRegistry, Session, SshError, Target};
+use russh::keys::{Algorithm, PrivateKey};
+use russh::server::{self, Auth, Msg, Session as ServerSession};
 use russh::{Channel, ChannelId};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -30,14 +30,12 @@ const OLD_HERDR: &str = "#!/bin/sh\nexit 2\n";
 
 struct TestHost {
     port: u16,
-    host_key: PublicKey,
     home: TempDir,
 }
 
 impl TestHost {
-    async fn start(authorized: PublicKey) -> Self {
+    async fn start(accept_none: bool) -> Self {
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let public_host_key = host_key.public_key().clone();
         let config = Arc::new(server::Config {
             keys: vec![host_key],
             auth_rejection_time: Duration::ZERO,
@@ -51,7 +49,7 @@ impl TestHost {
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let handler = ShellHost {
-                    authorized: authorized.clone(),
+                    accept_none,
                     home: home_path.clone(),
                     channels: HashMap::new(),
                 };
@@ -63,11 +61,7 @@ impl TestHost {
                 });
             }
         });
-        Self {
-            port,
-            host_key: public_host_key,
-            home,
-        }
+        Self { port, home }
     }
 
     fn install_herdr(&self, relative: &str, script: &str) -> PathBuf {
@@ -85,15 +79,11 @@ impl TestHost {
             username: "kite".into(),
         }
     }
-
-    fn host_key_openssh(&self) -> String {
-        self.host_key.to_openssh().unwrap()
-    }
 }
 
-/// Accepts one client key and runs `/bin/sh -s` with the channel's stdin.
+/// Accepts keyless `none` auth when configured and runs `/bin/sh -s` with the channel's stdin.
 struct ShellHost {
-    authorized: PublicKey,
+    accept_none: bool,
     home: PathBuf,
     channels: HashMap<ChannelId, (String, Vec<u8>)>,
 }
@@ -101,12 +91,8 @@ struct ShellHost {
 impl server::Handler for ShellHost {
     type Error = russh::Error;
 
-    async fn auth_publickey(
-        &mut self,
-        _user: &str,
-        key: VerifiedPublicKey<'_>,
-    ) -> Result<Auth, Self::Error> {
-        if key.public_key.key_data() == self.authorized.key_data() {
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        if self.accept_none {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())
@@ -214,19 +200,12 @@ async fn run_shell(home: &Path, script: &[u8]) -> std::process::Output {
     child.wait_with_output().await.unwrap()
 }
 
-fn client_key() -> (String, PublicKey) {
-    let pair = kite_ssh::generate_ed25519("kite-test").unwrap();
-    let public = PublicKey::from_openssh(&pair.public_key_openssh).unwrap();
-    (pair.private_key_openssh, public)
-}
-
 #[tokio::test]
 async fn finds_herdr_in_the_default_install_location() {
-    let (private_key, public_key) = client_key();
-    let host = TestHost::start(public_key).await;
+    let host = TestHost::start(true).await;
     let herdr = host.install_herdr(".local/bin/herdr", CURRENT_HERDR);
 
-    let session = Session::connect(&host.target(), &private_key, Some(&host.host_key_openssh()))
+    let session = Session::connect_with_auth(&host.target(), &AuthRegistry::loopback_for_test())
         .await
         .unwrap();
     let check = check_api_bridge(&session, None).await.unwrap();
@@ -239,11 +218,10 @@ async fn finds_herdr_in_the_default_install_location() {
 
 #[tokio::test]
 async fn reports_an_old_herdr_as_unsupported() {
-    let (private_key, public_key) = client_key();
-    let host = TestHost::start(public_key).await;
+    let host = TestHost::start(true).await;
     let herdr = host.install_herdr("opt/herdr", OLD_HERDR);
 
-    let session = Session::connect(&host.target(), &private_key, Some(&host.host_key_openssh()))
+    let session = Session::connect_with_auth(&host.target(), &AuthRegistry::loopback_for_test())
         .await
         .unwrap();
     let error = check_api_bridge(&session, herdr.to_str())
@@ -258,11 +236,10 @@ async fn reports_an_old_herdr_as_unsupported() {
 
 #[tokio::test]
 async fn reports_a_missing_herdr() {
-    let (private_key, public_key) = client_key();
-    let host = TestHost::start(public_key).await;
+    let host = TestHost::start(true).await;
     let missing = host.home.path().join("nowhere/herdr");
 
-    let session = Session::connect(&host.target(), &private_key, Some(&host.host_key_openssh()))
+    let session = Session::connect_with_auth(&host.target(), &AuthRegistry::loopback_for_test())
         .await
         .unwrap();
     let error = check_api_bridge(&session, missing.to_str())
@@ -273,66 +250,25 @@ async fn reports_a_missing_herdr() {
 }
 
 #[tokio::test]
-async fn refuses_an_untrusted_host_key_and_reports_its_fingerprint() {
-    let (private_key, public_key) = client_key();
-    let host = TestHost::start(public_key).await;
+async fn refuses_unauthorized_peer_under_default_registry() {
+    let host = TestHost::start(true).await;
 
-    let error = Session::connect(&host.target(), &private_key, None)
-        .await
-        .err()
-        .unwrap();
-
-    match error {
-        SshError::UnknownHostKey {
-            fingerprint,
-            public_key,
-        } => {
-            assert_eq!(
-                fingerprint,
-                kite_ssh::fingerprint_of(&host.host_key_openssh()).unwrap()
-            );
-            assert_eq!(
-                PublicKey::from_openssh(&public_key).unwrap().key_data(),
-                host.host_key.key_data()
-            );
-        }
-        other => panic!("expected UnknownHostKey, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn refuses_a_changed_host_key() {
-    let (private_key, public_key) = client_key();
-    let host = TestHost::start(public_key).await;
-    let stale = kite_ssh::generate_ed25519("old-host")
-        .unwrap()
-        .public_key_openssh;
-
-    let error = Session::connect(&host.target(), &private_key, Some(&stale))
-        .await
-        .err()
-        .unwrap();
+    let error = Session::connect(&host.target()).await.err().unwrap();
 
     assert!(
-        matches!(error, SshError::HostKeyChanged { .. }),
+        matches!(error, SshError::UnauthorizedPeer { ref host, peer_ip } if host == "127.0.0.1" && peer_ip.is_loopback()),
         "{error:?}"
     );
 }
 
 #[tokio::test]
-async fn reports_a_rejected_client_key() {
-    let (_, authorized) = client_key();
-    let (other_private_key, _) = client_key();
-    let host = TestHost::start(authorized).await;
+async fn reports_rejected_keyless_authentication() {
+    let host = TestHost::start(false).await;
 
-    let error = Session::connect(
-        &host.target(),
-        &other_private_key,
-        Some(&host.host_key_openssh()),
-    )
-    .await
-    .err()
-    .unwrap();
+    let error = Session::connect_with_auth(&host.target(), &AuthRegistry::loopback_for_test())
+        .await
+        .err()
+        .unwrap();
 
     assert!(
         matches!(error, SshError::AuthRejected(ref user) if user == "kite"),
@@ -342,11 +278,10 @@ async fn reports_a_rejected_client_key() {
 
 #[tokio::test]
 async fn creates_an_agent_in_the_public_pane_and_preserves_directory_text() {
-    let (private, public) = client_key();
-    let host = TestHost::start(public).await;
+    let host = TestHost::start(true).await;
     let binary = host.install_herdr(".local/bin/herdr", CURRENT_HERDR);
     let session = Arc::new(
-        Session::connect(&host.target(), &private, Some(&host.host_key_openssh()))
+        Session::connect_with_auth(&host.target(), &AuthRegistry::loopback_for_test())
             .await
             .unwrap(),
     );
@@ -391,10 +326,9 @@ async fn creates_an_agent_in_the_public_pane_and_preserves_directory_text() {
 
 #[tokio::test]
 async fn failed_workspace_creation_is_reported_once_without_agent_launch() {
-    let (private, public) = client_key();
-    let host = TestHost::start(public).await;
+    let host = TestHost::start(true).await;
     let session = Arc::new(
-        Session::connect(&host.target(), &private, Some(&host.host_key_openssh()))
+        Session::connect_with_auth(&host.target(), &AuthRegistry::loopback_for_test())
             .await
             .unwrap(),
     );

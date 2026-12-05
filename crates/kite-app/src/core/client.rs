@@ -55,13 +55,22 @@ pub struct ClientCore {
 
 impl ClientCore {
     pub fn new(secrets: Arc<dyn SecretStorage>, observer: Arc<dyn Observer>) -> Arc<Self> {
+        Self::with_auth(secrets, observer, AuthRegistry::default())
+    }
+
+    pub fn with_auth(
+        secrets: Arc<dyn SecretStorage>,
+        observer: Arc<dyn Observer>,
+        auth: AuthRegistry,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
-            base: AppCore::new(
+            base: AppCore::with_auth(
                 secrets,
                 Arc::new(WorkspaceObserver {
                     client: weak.clone(),
                     host: None,
                 }),
+                auth,
             ),
             observer,
             state: Mutex::new(ClientState::default()),
@@ -142,6 +151,7 @@ impl ClientCore {
         };
         if let Some(store) = lock(&self.base.store).as_ref() {
             snapshot.hosts = store.data().hosts.clone();
+            snapshot.device_id = store.data().device_id.clone();
         }
         super::subagent_history::associate(&mut snapshot.host_connections, &snapshot.hosts);
         snapshot.workspace_session_order =
@@ -342,18 +352,10 @@ impl ClientCore {
         Ok(())
     }
 
-    pub async fn trust_host(&self, host: String, fingerprint: String) -> Result<(), AppError> {
-        self.runtime(&host)?.trust_host(host, fingerprint).await
-    }
-
-    pub async fn forget_host(&self, host: String) -> Result<(), AppError> {
-        self.runtime(&host)?.forget_host(host).await
-    }
-
-    /// Remove a saved target. Forgetting only its trust/pairing remains a separate command.
+    /// Remove a saved target, disconnecting it and clearing any saved pairing.
     pub async fn remove_host(&self, host: String) -> Result<(), AppError> {
         let _guard = self.operations.lock().await;
-        self.runtime(&host)?.forget_host(host.clone()).await?;
+        self.runtime(&host)?.disconnect().await?;
         let selected = {
             let mut store = lock(&self.base.store);
             let store = store
@@ -361,6 +363,7 @@ impl ClientCore {
                 .ok_or_else(|| AppError::State("core is not initialized".into()))?;
             let mut next = store.data().clone();
             next.hosts.retain(|saved| saved.id != host);
+            next.paired_servers.remove(&host);
             if next.selected_host.as_deref() == Some(&host) {
                 next.selected_host = next.hosts.first().map(|saved| saved.id.clone());
             }
@@ -935,10 +938,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removing_saved_hosts_is_distinct_from_forgetting_trust_and_persists() {
+    async fn removing_saved_hosts_persists_and_clears_workspace_state() {
         let fixture = Fixture::new(false).await;
         let directory = tempfile::tempdir().unwrap();
-        let client = ClientCore::new(fixture.core.secrets.clone(), fixture.core.observer.clone());
+        let client = ClientCore::with_auth(
+            fixture.core.secrets.clone(),
+            fixture.core.observer.clone(),
+            AuthRegistry::loopback_for_test(),
+        );
         let host = fixture.core.host("host").unwrap();
         client
             .initialize(
@@ -947,7 +954,6 @@ mod tests {
                 LegacyImport {
                     source: "host-removal".into(),
                     host: Some(host.clone()),
-                    trusted_keys: vec![],
                 },
             )
             .await
@@ -961,12 +967,6 @@ mod tests {
             .await
             .unwrap();
         client.select_host("host".into()).await.unwrap();
-        client.forget_host("host".into()).await.unwrap();
-        assert_eq!(
-            client.snapshot().hosts.len(),
-            2,
-            "forgetting trust preserves the saved target"
-        );
         let original = client.runtime("host").unwrap();
         let other = client.runtime("other").unwrap();
         other.set_connection_intent(Some("other".into())).unwrap();
@@ -987,7 +987,11 @@ mod tests {
                 .all(|workspace| workspace.host_id != "host")
         );
         drop(client);
-        let reopened = ClientCore::new(fixture.core.secrets.clone(), fixture.core.observer.clone());
+        let reopened = ClientCore::with_auth(
+            fixture.core.secrets.clone(),
+            fixture.core.observer.clone(),
+            AuthRegistry::loopback_for_test(),
+        );
         reopened
             .initialize(
                 directory.path().into(),
@@ -995,7 +999,6 @@ mod tests {
                 LegacyImport {
                     source: "host-removal".into(),
                     host: None,
-                    trusted_keys: vec![],
                 },
             )
             .await
@@ -1054,7 +1057,6 @@ mod tests {
                 LegacyImport {
                     source: "startup-reader".into(),
                     host: Some(fixture.core.host("host").unwrap()),
-                    trusted_keys: vec![],
                 },
             )
             .await
@@ -1063,7 +1065,7 @@ mod tests {
         assert!(reader.read.load(Ordering::SeqCst));
         let snapshot = client.snapshot();
         assert!(snapshot.initialized);
-        assert!(snapshot.key.is_some());
+        assert!(!snapshot.device_id.is_empty());
         assert_eq!(snapshot.selected_host.as_deref(), Some("host"));
         assert!(client.runtime("host").unwrap().snapshot().initialized);
         fixture.stop().await;
@@ -1086,7 +1088,6 @@ mod tests {
                 LegacyImport {
                     source: "grouped".into(),
                     host: Some(host.clone()),
-                    trusted_keys: vec![],
                 },
             )
             .await
@@ -1212,7 +1213,6 @@ mod tests {
                 LegacyImport {
                     source: "grouped".into(),
                     host: None,
-                    trusted_keys: vec![],
                 },
             )
             .await
@@ -1245,20 +1245,13 @@ mod tests {
         let first = Fixture::new(false).await;
         let second = Fixture::new(false).await;
         let directory = tempfile::tempdir().unwrap();
-        let client = ClientCore::new(first.core.secrets.clone(), first.core.observer.clone());
+        let client = ClientCore::with_auth(
+            first.core.secrets.clone(),
+            first.core.observer.clone(),
+            AuthRegistry::loopback_for_test(),
+        );
         let mut other = second.core.host("host").unwrap();
         other.id = "other".into();
-        let keys = [&first, &second]
-            .into_iter()
-            .flat_map(|f| {
-                lock(&f.core.store)
-                    .as_ref()
-                    .unwrap()
-                    .data()
-                    .trusted_keys
-                    .clone()
-            })
-            .collect();
         client
             .initialize(
                 directory.path().into(),
@@ -1266,7 +1259,6 @@ mod tests {
                 LegacyImport {
                     source: "multi-host".into(),
                     host: Some(first.core.host("host").unwrap()),
-                    trusted_keys: keys,
                 },
             )
             .await
@@ -1385,7 +1377,11 @@ mod tests {
         // Reopening the client restores every requested connection without taking selection.
         client.select_host("host".into()).await.unwrap();
         drop(client);
-        let reopened = ClientCore::new(first.core.secrets.clone(), first.core.observer.clone());
+        let reopened = ClientCore::with_auth(
+            first.core.secrets.clone(),
+            first.core.observer.clone(),
+            AuthRegistry::loopback_for_test(),
+        );
         reopened
             .initialize(
                 directory.path().into(),
@@ -1393,7 +1389,6 @@ mod tests {
                 LegacyImport {
                     source: "multi-host".into(),
                     host: None,
-                    trusted_keys: vec![],
                 },
             )
             .await
@@ -1427,7 +1422,6 @@ mod tests {
                 LegacyImport {
                     source: "multi-host".into(),
                     host: Some(host.clone()),
-                    trusted_keys: vec![],
                 },
             )
             .await
@@ -1509,7 +1503,6 @@ mod tests {
                 LegacyImport {
                     source: "multi-host".into(),
                     host: None,
-                    trusted_keys: vec![],
                 },
             )
             .await

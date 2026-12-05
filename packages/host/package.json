@@ -9,6 +9,7 @@
   "dependencies": {
     "@kite/protocol": "workspace:*",
     "@kite/runtime": "workspace:*",
+    "@kite/auth": "workspace:*",
     "@kite/platform": "workspace:*",
     "@kite/providers": "workspace:*"
   },

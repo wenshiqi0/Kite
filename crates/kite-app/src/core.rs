@@ -10,7 +10,7 @@ use kite_herdr::{
     api::{Agent, Api},
     check_api_bridge,
 };
-use kite_ssh::{Session, SshError, Target};
+use kite_ssh::{AuthRegistry, Session, SshError, Target};
 use kite_store::{Host, PairedServer, Store};
 use kite_stream::{
     MediaSink, StreamConfig,
@@ -91,24 +91,11 @@ pub trait Observer: Send + Sync {
     fn changed(&self, snapshot: Snapshot);
 }
 
-#[derive(Clone, Debug)]
-pub struct DeviceKey {
-    pub public_key: String,
-    pub fingerprint: String,
-}
-#[derive(Clone, Debug)]
-pub struct HostKeyPrompt {
-    pub host_id: String,
-    pub address: String,
-    pub fingerprint: String,
-    pub public_key: String,
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionPhase {
     Disconnected,
     Connecting,
     Reconnecting,
-    AwaitingTrust,
     Connected,
     Failed,
 }
@@ -141,7 +128,6 @@ pub enum FailureCode {
     Connection,
     HostNode,
     Authentication,
-    HostKeyChanged,
     HerdrMissing,
     HerdrUnsupported,
     HerdrApi,
@@ -196,7 +182,7 @@ impl Default for Desktop {
 pub struct Snapshot {
     pub revision: u64,
     pub initialized: bool,
-    pub key: Option<DeviceKey>,
+    pub device_id: String,
     pub hosts: Vec<Host>,
     pub host_connections: Vec<HostConnection>,
     /// Order of the combined inventory. Session details remain in `host_connections`.
@@ -207,11 +193,9 @@ pub struct Snapshot {
     machine: Option<String>,
     pub connection: ConnectionPhase,
     pub connection_step: ConnectionStep,
-    pub pending_key: Option<HostKeyPrompt>,
     pub herdr_version: Option<String>,
     pub herdr_path: Option<String>,
     pub capability: Option<String>,
-    pub host_key_fingerprint: Option<String>,
     pub host_resources: Option<crate::resources::HostResources>,
     resources_observed_at: Option<Instant>,
     pub agents: Vec<Agent>,
@@ -243,7 +227,7 @@ impl Default for Snapshot {
         Self {
             revision: 0,
             initialized: false,
-            key: None,
+            device_id: String::new(),
             hosts: Vec::new(),
             host_connections: Vec::new(),
             workspace_session_order: Vec::new(),
@@ -253,11 +237,9 @@ impl Default for Snapshot {
             machine: None,
             connection: ConnectionPhase::Disconnected,
             connection_step: ConnectionStep::Idle,
-            pending_key: None,
             herdr_version: None,
             herdr_path: None,
             capability: None,
-            host_key_fingerprint: None,
             host_resources: None,
             resources_observed_at: None,
             agents: Vec::new(),
@@ -311,7 +293,6 @@ pub enum SessionSort {
 pub struct LegacyImport {
     pub source: String,
     pub host: Option<Host>,
-    pub trusted_keys: Vec<(String, String)>,
 }
 struct Connected {
     machine: Option<String>,
@@ -340,6 +321,7 @@ struct PendingAgentStart {
 }
 
 pub struct AppCore {
+    auth: AuthRegistry,
     secrets: Arc<dyn SecretStorage>,
     observer: Arc<dyn Observer>,
     state: Mutex<CoreState>,
@@ -419,16 +401,31 @@ impl AppCore {
     }
 
     pub fn new(secrets: Arc<dyn SecretStorage>, observer: Arc<dyn Observer>) -> Arc<Self> {
-        Self::build(secrets, observer, None, None)
+        Self::with_auth(secrets, observer, AuthRegistry::default())
+    }
+
+    pub fn with_auth(
+        secrets: Arc<dyn SecretStorage>,
+        observer: Arc<dyn Observer>,
+        auth: AuthRegistry,
+    ) -> Arc<Self> {
+        Self::build(auth, secrets, observer, None, None)
     }
 
     fn workspace(base: &Self, host: String, observer: Arc<dyn Observer>) -> Arc<Self> {
-        let core = Self::build(base.secrets.clone(), observer, Some(base), Some(host));
+        let core = Self::build(
+            base.auth.clone(),
+            base.secrets.clone(),
+            observer,
+            Some(base),
+            Some(host),
+        );
         core.restore_session_cache();
         core
     }
 
     fn build(
+        auth: AuthRegistry,
         secrets: Arc<dyn SecretStorage>,
         observer: Arc<dyn Observer>,
         base: Option<&Self>,
@@ -438,7 +435,7 @@ impl AppCore {
             let base = base.snapshot();
             Snapshot {
                 initialized: base.initialized,
-                key: base.key,
+                device_id: base.device_id,
                 hosts: base.hosts,
                 selected_host: host.clone(),
                 session_sort: base.session_sort,
@@ -450,6 +447,7 @@ impl AppCore {
         };
         Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
+            auth,
             secrets,
             observer,
             state: Mutex::new(CoreState {
@@ -511,6 +509,7 @@ impl AppCore {
         let data = lock(&self.store).as_ref().map(|s| s.data().clone());
         if let Some(d) = data {
             self.update(|s| {
+                s.device_id = d.device_id;
                 s.hosts = d.hosts;
                 s.selected_host = self.workspace_host.clone().or(d.selected_host);
             });
@@ -533,7 +532,7 @@ impl AppCore {
     pub async fn initialize(
         self: &Arc<Self>,
         directory: PathBuf,
-        device_name: String,
+        _device_name: String,
         legacy: LegacyImport,
     ) -> Result<(), AppError> {
         let core = self.clone();
@@ -562,26 +561,7 @@ impl AppCore {
                     store.write_document("sessions", &book)?;
                 }
                 *lock(&core.session_book) = book;
-                if !store.data().completed_imports.contains(&legacy.source) {
-                    for (_, key) in &legacy.trusted_keys {
-                        kite_ssh::fingerprint_of(key)?;
-                    }
-                }
-                store.import_legacy(&legacy.source, legacy.host, &legacy.trusted_keys)?;
-                let key = match core.secrets.read("ssh-ed25519").map_err(AppError::State)? {
-                    Some(bytes) => {
-                        kite_ssh::describe_private_key(std::str::from_utf8(&bytes).map_err(
-                            |_| AppError::State("invalid stored SSH key encoding".into()),
-                        )?)?
-                    }
-                    None => {
-                        let key = kite_ssh::generate_ed25519(&device_name)?;
-                        core.secrets
-                            .write("ssh-ed25519", key.private_key_openssh.as_bytes())
-                            .map_err(AppError::State)?;
-                        key
-                    }
-                };
+                let _ = store.import_legacy(&legacy.source, legacy.host)?;
                 if store.data().device_id.is_empty() {
                     let mut next = store.data().clone();
                     next.device_id = new_device_id()?;
@@ -603,10 +583,6 @@ impl AppCore {
                 core.restore_session_cache();
                 core.update(|s| {
                     s.initialized = true;
-                    s.key = Some(DeviceKey {
-                        public_key: key.public_key_openssh,
-                        fingerprint: key.fingerprint,
-                    });
                     s.failure = None;
                 });
                 Ok(())
@@ -715,7 +691,6 @@ impl AppCore {
             s.failure = None;
             s.host_resources = None;
             s.resources_observed_at = None;
-            s.pending_key = None;
         });
         core.disconnect_inner(false).await?;
         let generation = core.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -728,7 +703,6 @@ impl AppCore {
             s.connection_step = ConnectionStep::Ssh;
             s.selected_host = Some(host.id.clone());
             s.failure = None;
-            s.pending_key = None;
         });
         let task_core = core.clone();
         let task = tokio::spawn(async move {
@@ -754,12 +728,10 @@ impl AppCore {
                 self.remember_machine(&connection.host.id, connection.machine.as_deref());
                 self.update(|s| {
                     s.connection_step = ConnectionStep::Agent;
-                    s.pending_key = None;
                     s.failure = None;
                     s.herdr_version = Some(connection.version.clone());
                     s.herdr_path = Some(connection.path.clone());
                     s.capability = Some(connection.capability.clone());
-                    s.host_key_fingerprint = Some(connection.ssh.host_key_fingerprint());
                     s.machine = connection.machine.clone().or_else(|| s.machine.clone());
                 });
                 // Transport recovery only observes the existing owners. It never starts or resumes work.
@@ -812,18 +784,6 @@ impl AppCore {
                 });
                 *lock(&self.poll_job) = Some(task);
             }
-            Err(AppError::Ssh(SshError::UnknownHostKey {
-                fingerprint,
-                public_key,
-            })) => self.update(|s| {
-                s.connection = ConnectionPhase::AwaitingTrust;
-                s.pending_key = Some(HostKeyPrompt {
-                    host_id: host.id.clone(),
-                    address: host.address(),
-                    fingerprint,
-                    public_key,
-                });
-            }),
             Err(error) => {
                 self.report(&error);
                 if recovery::retryable(&error) {
@@ -838,25 +798,14 @@ impl AppCore {
         }
     }
     async fn open_connection(&self, host: &Host, generation: u64) -> Result<Connected, AppError> {
-        let bytes = self
-            .secrets
-            .read("ssh-ed25519")
-            .map_err(AppError::State)?
-            .ok_or_else(|| AppError::State("device key is unavailable".into()))?;
-        let private = std::str::from_utf8(&bytes)
-            .map_err(|_| AppError::State("invalid device key encoding".into()))?;
-        let trusted = lock(&self.store)
-            .as_ref()
-            .and_then(|s| s.data().trusted_keys.get(&host.address()).cloned());
         let ssh = Arc::new(
-            Session::connect(
+            Session::connect_with_auth(
                 &Target {
                     host: host.host.clone(),
                     port: host.port,
                     username: host.username.clone(),
                 },
-                private,
-                trusted.as_deref(),
+                &self.auth,
             )
             .await?,
         );
@@ -1657,55 +1606,6 @@ impl AppCore {
         .await
     }
 
-    pub async fn trust_host(
-        self: &Arc<Self>,
-        host_id: String,
-        fingerprint: String,
-    ) -> Result<(), AppError> {
-        let core = self.clone();
-        dispatch(async move {
-            let pending = core
-                .snapshot()
-                .pending_key
-                .ok_or_else(|| AppError::State("host confirmation expired".into()))?;
-            if pending.host_id != host_id || pending.fingerprint != fingerprint {
-                return Err(AppError::State("host confirmation changed".into()));
-            }
-            {
-                let mut store = lock(&core.store);
-                let store = store
-                    .as_mut()
-                    .ok_or_else(|| AppError::State("not initialized".into()))?;
-                let mut next = store.data().clone();
-                next.trusted_keys
-                    .insert(pending.address, pending.public_key);
-                store.commit(next)?;
-            }
-            core.connect(host_id).await
-        })
-        .await
-    }
-    pub async fn forget_host(self: &Arc<Self>, id: String) -> Result<(), AppError> {
-        let core = self.clone();
-        dispatch(async move {
-            let _guard = core.operations.lock().await;
-            let host = core.host(&id)?;
-            core.set_connection_intent(None)?;
-            core.disconnect_inner(true).await?;
-            {
-                let mut store = lock(&core.store);
-                let store = store
-                    .as_mut()
-                    .ok_or_else(|| AppError::State("not initialized".into()))?;
-                let mut next = store.data().clone();
-                next.trusted_keys.remove(&host.address());
-                next.paired_servers.remove(&id);
-                store.commit(next)?;
-            }
-            Ok(())
-        })
-        .await
-    }
     pub async fn disconnect(self: &Arc<Self>) -> Result<(), AppError> {
         let core = self.clone();
         dispatch(async move {
@@ -1749,12 +1649,10 @@ impl AppCore {
             if notify {
                 s.connection = ConnectionPhase::Disconnected;
             }
-            s.pending_key = None;
             s.connection_step = ConnectionStep::Idle;
             s.herdr_version = None;
             s.herdr_path = None;
             s.capability = None;
-            s.host_key_fingerprint = None;
             s.host_resources = None;
             s.resources_observed_at = None;
             s.agents.clear();
@@ -2650,16 +2548,14 @@ fn describe(error: &AppError) -> Failure {
     };
     match error {
         AppError::Composer(composer::Error::NodeUnavailable(_)) => f.code = FailureCode::HostNode,
-        AppError::Ssh(SshError::HostKeyChanged { trusted, presented }) => {
-            f.code = FailureCode::HostKeyChanged;
-            f.trusted = trusted.clone();
-            f.presented = presented.clone();
-        }
         AppError::Ssh(SshError::AuthRejected(user)) => {
             f.code = FailureCode::Authentication;
             f.username = user.clone();
         }
-        AppError::Ssh(SshError::InvalidKey(_)) => f.code = FailureCode::InvalidKey,
+        AppError::Ssh(SshError::UnauthorizedPeer { host, peer_ip }) => {
+            f.code = FailureCode::Authentication;
+            f.username = format!("{host} ({peer_ip})");
+        }
         AppError::Herdr(kite_herdr::CheckError::NotFound) => f.code = FailureCode::HerdrMissing,
         AppError::Herdr(kite_herdr::CheckError::Unsupported { .. }) => {
             f.code = FailureCode::HerdrUnsupported
@@ -2828,7 +2724,7 @@ mod tests {
             }
             fn stop(&self) {}
         }
-        let (secrets, _) = fixture();
+        let secrets = fixture();
         let core = AppCore::new(secrets, Arc::new(NoObserver));
         core.set_takeover(false).await.unwrap();
         let sink = Arc::new(Sink(AtomicBool::new(false)));
@@ -2841,52 +2737,45 @@ mod tests {
         core.set_takeover(false).await.unwrap();
         assert!(!sink.0.load(Ordering::SeqCst));
     }
-    fn fixture() -> (Arc<Secrets>, kite_ssh::KeyPair) {
-        let key = kite_ssh::generate_ed25519("fixture").unwrap();
-        let secrets = Arc::new(Secrets {
-            values: Mutex::new(BTreeMap::from([(
-                "ssh-ed25519".into(),
-                key.private_key_openssh.as_bytes().to_vec(),
-            )])),
+    fn fixture() -> Arc<Secrets> {
+        Arc::new(Secrets {
+            values: Mutex::new(BTreeMap::new()),
             writes: AtomicU64::new(0),
-        });
-        (secrets, key)
+        })
     }
     fn legacy() -> LegacyImport {
         LegacyImport {
             source: "android-m1".into(),
             host: None,
-            trusted_keys: Vec::new(),
         }
     }
 
     #[tokio::test]
-    async fn initialization_reuses_the_native_private_key_across_reopening() {
+    async fn initialization_persists_device_id_without_touching_ssh_secrets() {
         let dir = tempfile::tempdir().unwrap();
-        let (secrets, key) = fixture();
+        let secrets = fixture();
         let core = AppCore::new(secrets.clone(), Arc::new(NoObserver));
         core.initialize(dir.path().into(), "new-name".into(), legacy())
             .await
             .unwrap();
-        assert_eq!(core.snapshot().key.unwrap().fingerprint, key.fingerprint);
+        let device_id = core.snapshot().device_id;
+        assert!(!device_id.is_empty());
         let next = AppCore::new(secrets.clone(), Arc::new(NoObserver));
         next.initialize(dir.path().into(), "another-name".into(), legacy())
             .await
             .unwrap();
-        assert_eq!(
-            next.snapshot().key.unwrap().public_key,
-            key.public_key_openssh
-        );
+        assert_eq!(next.snapshot().device_id, device_id);
         assert_eq!(secrets.writes.load(Ordering::Relaxed), 0);
     }
     #[tokio::test]
     async fn push_hints_persist_deduplicate_and_cannot_navigate_unknown_hosts_or_start_a_model() {
         let dir = tempfile::tempdir().unwrap();
-        let (secrets, key) = fixture();
+        let secrets = fixture();
         let core = AppCore::new(secrets.clone(), Arc::new(NoObserver));
         core.initialize(dir.path().into(), "fixture".into(), legacy())
             .await
             .unwrap();
+        let device_id = core.snapshot().device_id;
         core.save_host(Host {
             id: "host".into(),
             host: "127.0.0.1".into(),
@@ -2930,14 +2819,14 @@ mod tests {
             .unwrap();
         assert!(next.notifications()[0].read);
         assert!(next.notifications()[0].alerted);
-        assert_eq!(next.snapshot().key.unwrap().fingerprint, key.fingerprint);
+        assert_eq!(next.snapshot().device_id, device_id);
         assert_eq!(secrets.writes.load(Ordering::Relaxed), 0);
     }
     #[tokio::test]
     async fn broken_notification_document_preserves_bytes_and_does_not_block_normal_initialization()
     {
         let dir = tempfile::tempdir().unwrap();
-        let (secrets, key) = fixture();
+        let secrets = fixture();
         std::fs::write(
             dir.path().join("notifications.json"),
             b"broken-notification-data",
@@ -2950,7 +2839,7 @@ mod tests {
         assert!(core.snapshot().initialized);
         assert!(core.snapshot().notification_problem.is_some());
         assert!(core.snapshot().failure.is_none());
-        assert_eq!(core.snapshot().key.unwrap().fingerprint, key.fingerprint);
+        assert!(!core.snapshot().device_id.is_empty());
         assert_eq!(
             std::fs::read(dir.path().join("notifications.json")).unwrap(),
             b"broken-notification-data"
@@ -2959,8 +2848,12 @@ mod tests {
     #[tokio::test]
     async fn saving_profiles_keeps_the_selected_host_until_explicit_connection() {
         let dir = tempfile::tempdir().unwrap();
-        let (secrets, _) = fixture();
-        let core = AppCore::new(secrets.clone(), Arc::new(NoObserver));
+        let secrets = fixture();
+        let core = AppCore::with_auth(
+            secrets.clone(),
+            Arc::new(NoObserver),
+            AuthRegistry::loopback_for_test(),
+        );
         core.initialize(dir.path().into(), "fixture".into(), legacy())
             .await
             .unwrap();
@@ -2996,24 +2889,69 @@ mod tests {
         assert_eq!(reopened.snapshot().hosts.len(), 2);
     }
     #[tokio::test]
-    async fn a_corrupt_native_secret_is_not_silently_replaced() {
+    async fn leftover_legacy_ssh_secret_is_ignored_and_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
-        let (secrets, _) = fixture();
+        let secrets = fixture();
         lock(&secrets.values).insert("ssh-ed25519".into(), b"corrupt".to_vec());
         let core = AppCore::new(secrets.clone(), Arc::new(NoObserver));
-        assert!(
-            core.initialize(dir.path().into(), "new-name".into(), legacy())
-                .await
-                .is_err()
-        );
-        assert!(!core.snapshot().initialized);
+        core.initialize(dir.path().into(), "new-name".into(), legacy())
+            .await
+            .unwrap();
+        assert!(core.snapshot().initialized);
+        assert!(!core.snapshot().device_id.is_empty());
         assert_eq!(secrets.writes.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            lock(&secrets.values).get("ssh-ed25519").map(Vec::as_slice),
+            Some(b"corrupt".as_slice())
+        );
+    }
+    #[tokio::test]
+    async fn default_auth_registry_rejects_unauthorized_loopback_peer_without_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = fixture();
+        let core = AppCore::new(secrets, Arc::new(NoObserver));
+        core.initialize(dir.path().into(), "fixture".into(), legacy())
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let id = core
+            .save_host(Host {
+                id: "loopback".into(),
+                host: "127.0.0.1".into(),
+                port,
+                username: "kite".into(),
+                herdr_path: None,
+                stream_host: None,
+                sunshine_port: 47989,
+            })
+            .await
+            .unwrap();
+        core.connect(id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while core.snapshot().connection != ConnectionPhase::Failed {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("unauthorized peer should transition to Failed");
+        assert_eq!(
+            core.snapshot().failure.unwrap().code,
+            FailureCode::Authentication
+        );
+        assert!(lock(&core.desired_connection).is_none());
     }
     #[tokio::test]
     async fn disconnect_cancels_a_pending_handshake_without_late_state_updates() {
         let dir = tempfile::tempdir().unwrap();
-        let (secrets, _) = fixture();
-        let core = AppCore::new(secrets, Arc::new(NoObserver));
+        let secrets = fixture();
+        let core = AppCore::with_auth(
+            secrets,
+            Arc::new(NoObserver),
+            AuthRegistry::loopback_for_test(),
+        );
         core.initialize(dir.path().into(), "fixture".into(), legacy())
             .await
             .unwrap();

@@ -115,7 +115,7 @@ The [Alpha 15 acceptance](product/2026-10-31/compact-mouse-and-hosts/acceptance.
 
 A host check, a listening Sunshine service or receipt of encoded packets is insufficient. Validate all of these on the same build and host:
 
-- The existing device SSH key, host records and trust records survive upgrade.
+- The existing host records, `device_id` and Sunshine pairing survive upgrade (legacy SSH trust fields in `state.json` are safely ignored).
 - SSH and the herdr API remain connected after the initial check.
 - Pairing succeeds, and the saved client identity is reused on reopen.
 - MediaCodec actually presents frames, with source and video dimensions recorded.

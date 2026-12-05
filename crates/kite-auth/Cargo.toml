@@ -1,0 +1,6 @@
+[package]
+name = "kite-auth"
+description = "Pluggable transport identity providers and SSH pre-authentication policy for kite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

@@ -1,17 +1,15 @@
 //! Local SSH recovery acceptance. The peer rejects every work-starting command.
 use super::*;
-use russh::keys::PrivateKey;
-use russh::server::{self, Auth, Msg, Session as ServerSession, VerifiedPublicKey};
+use russh::keys::{PrivateKey, ssh_key::private::Ed25519Keypair};
+use russh::server::{self, Auth, Msg, Session as ServerSession};
 use russh::{Channel, ChannelId};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-struct Secrets {
-    key: String,
-}
+struct Secrets;
 impl SecretStorage for Secrets {
     fn read(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
-        Ok(Some(self.key.as_bytes().to_vec()))
+        Ok(None)
     }
     fn write(&self, _: &str, _: &[u8]) -> Result<(), String> {
         Ok(())
@@ -51,11 +49,7 @@ struct Peer {
 }
 impl server::Handler for Peer {
     type Error = russh::Error;
-    async fn auth_publickey(
-        &mut self,
-        _: &str,
-        _: VerifiedPublicKey<'_>,
-    ) -> Result<Auth, Self::Error> {
+    async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
         Ok(if self.reject_auth {
             Auth::Reject {
                 proceed_with_methods: None,
@@ -168,12 +162,9 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) async fn new(reject_auth: bool) -> Self {
-        let key = kite_ssh::generate_ed25519("owned-recovery").unwrap();
-        let secrets = Arc::new(Secrets {
-            key: key.private_key_openssh.clone(),
-        });
+        let secrets = Arc::new(Secrets);
         let config = Arc::new(server::Config {
-            keys: vec![PrivateKey::from_openssh(&key.private_key_openssh).unwrap()],
+            keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[1u8; 32]))],
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
             ..Default::default()
@@ -215,7 +206,11 @@ impl Fixture {
             }
         });
         let directory = tempfile::tempdir().unwrap();
-        let core = AppCore::new(secrets.clone(), Arc::new(Silent));
+        let core = AppCore::with_auth(
+            secrets.clone(),
+            Arc::new(Silent),
+            AuthRegistry::loopback_for_test(),
+        );
         core.initialize(
             directory.path().into(),
             "fixture".into(),
@@ -230,7 +225,6 @@ impl Fixture {
                     stream_host: None,
                     sunshine_port: 47989,
                 }),
-                trusted_keys: vec![(format!("127.0.0.1:{port}"), key.public_key_openssh)],
             },
         )
         .await
@@ -328,14 +322,17 @@ async fn a_lost_transport_recovers_the_same_conversation_without_replaying_work(
     );
     // Process teardown preserves the requested host; a new Core restores its saved session cache.
     f.core.disconnect_inner(false).await.unwrap();
-    let next = AppCore::new(f.secrets.clone(), Arc::new(Silent));
+    let next = AppCore::with_auth(
+        f.secrets.clone(),
+        Arc::new(Silent),
+        AuthRegistry::loopback_for_test(),
+    );
     next.initialize(
         f.directory.path().into(),
         "recreated".into(),
         LegacyImport {
             source: "fixture".into(),
             host: None,
-            trusted_keys: vec![],
         },
     )
     .await
@@ -375,14 +372,17 @@ async fn an_invalid_connection_intent_cannot_block_chat_initialization_or_start_
     let f = Fixture::new(false).await;
     let file = f.directory.path().join("connection-intent.json");
     std::fs::write(&file, b"corrupt intent").unwrap();
-    let next = AppCore::new(f.secrets.clone(), Arc::new(Silent));
+    let next = AppCore::with_auth(
+        f.secrets.clone(),
+        Arc::new(Silent),
+        AuthRegistry::loopback_for_test(),
+    );
     next.initialize(
         f.directory.path().into(),
         "recreated".into(),
         LegacyImport {
             source: "fixture".into(),
             host: None,
-            trusted_keys: vec![],
         },
     )
     .await
@@ -414,14 +414,17 @@ async fn offline_retries_wait_and_manual_disconnect_cancels_pending_and_persiste
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(f.connections.load(Ordering::SeqCst), accepted);
     assert_eq!(f.core.snapshot().connection, ConnectionPhase::Disconnected);
-    let next = AppCore::new(f.secrets.clone(), Arc::new(Silent));
+    let next = AppCore::with_auth(
+        f.secrets.clone(),
+        Arc::new(Silent),
+        AuthRegistry::loopback_for_test(),
+    );
     next.initialize(
         f.directory.path().into(),
         "recreated".into(),
         LegacyImport {
             source: "fixture".into(),
             host: None,
-            trusted_keys: vec![],
         },
     )
     .await
@@ -435,14 +438,17 @@ async fn offline_retries_wait_and_manual_disconnect_cancels_pending_and_persiste
 async fn a_recreated_process_restores_only_the_requested_connection_and_auth_failure_stops_retrying()
  {
     let f = Fixture::new(true).await;
-    let next = AppCore::new(f.secrets.clone(), Arc::new(Silent));
+    let next = AppCore::with_auth(
+        f.secrets.clone(),
+        Arc::new(Silent),
+        AuthRegistry::loopback_for_test(),
+    );
     next.initialize(
         f.directory.path().into(),
         "recreated".into(),
         LegacyImport {
             source: "fixture".into(),
             host: None,
-            trusted_keys: vec![],
         },
     )
     .await

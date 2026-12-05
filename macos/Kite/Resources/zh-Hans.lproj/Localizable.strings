@@ -4,7 +4,6 @@
 "connected" = "已连接";
 "connecting" = "正在连接…";
 "disconnected" = "未连接";
-"awaiting_trust" = "等待验证指纹";
 "connection_failed" = "连接失败";
 "native_workspace" = "原生远程工作区";
 "remote_workspace" = "远程工作区";
@@ -238,12 +237,8 @@
 "herdr_path" = "Herdr 路径（可选）";
 "stream_address" = "串流地址（可选）";
 "sunshine_port" = "Sunshine 基础端口";
-"host_setup_hint" = "将这台 Mac 的公钥添加到远程机器的 SSH 授权列表。局域网或 Tailscale 地址可直接使用。";
-"copy_public_key" = "复制本机公钥";
+"host_setup_hint" = "确保这台 Mac 与远程机器已登录同一认证网络（默认 Tailscale），并在远程机器上启用 Tailscale SSH 后直接填写地址与用户名。";
 "invalid_host" = "请填写主机地址、用户名，以及 1–65535 范围内的有效端口。";
-"verify_host" = "验证远程机器";
-"trust_instruction" = "首次连接，请通过可信渠道核对远程机器的 SSH 指纹，确认一致后再继续。";
-"trust_connect" = "信任并连接";
 "harness" = "Harness";
 "session_title" = "会话名称";
 "working_directory" = "工作目录（可选）";
@@ -254,7 +249,7 @@
 "clipboard_sync" = "自动同步文字剪贴板";
 "clipboard_hint" = "仅在操作模式、窗口位于前台时，与当前连接的机器同步文字。";
 "device_identity" = "本机身份";
-"identity_hint" = "设备私钥保存在这台 Mac 的钥匙串中，不会同步到其他设备。";
+"identity_hint" = "远程连接通过已认证网络（默认 Tailscale）自动验证；桌面串流配对凭据仅保存在这台 Mac 的钥匙串中。";
 "initializing_identity" = "正在准备本机连接身份…";
 "retry" = "重试";
 
@@ -276,7 +271,7 @@
 "host_ssh_setup" = "在系统设置 → 通用 → 共享中启用远程登录，并选择允许访问的用户。";
 "host_address" = "机器名";
 "host_remote_access" = "从其他设备连接";
-"host_device_auth" = "在另一台设备中填写上述机器名和用户名，并将该设备的 Kite 公钥加入本机 ~/.ssh/authorized_keys。";
+"host_device_auth" = "确保两台设备已登录同一认证网络（默认 Tailscale）且本机已启用 Tailscale SSH，然后在另一台设备中直接填写上述机器名和用户名。";
 "host_open_sharing" = "打开共享设置";
 "host_stream_online" = "串流服务在线；画面、输入和声音需通过远端连接验证。";
 "host_stream_offline" = "串流服务尚未在线";

@@ -185,14 +185,16 @@ try {
     await exec(
       "systemd-run --user --quiet --collect --unit=kite-docker-input-fixture --setenv=DISPLAY=:0 --setenv=XAUTHORITY=/run/kite/Xauthority /usr/local/bin/bun /home/kite/.local/state/kite/docker-qa/input-fixture.js --state /home/kite/.local/state/kite/docker-qa/input-state.json",
     );
+    await command([
+      "docker",
+      "exec",
+      container,
+      "/bin/bash",
+      "-euc",
+      "passwd -d kite >/dev/null && printf '\\nPermitEmptyPasswords yes\\n' >> /etc/ssh/sshd_config && systemctl reload ssh",
+    ]);
     const stream = await command(
-      [
-        resolve(values["stream-probe"]),
-        String(sshPort),
-        String(sunshinePort),
-        key,
-        `${evidence}/host.pub`,
-      ],
+      [resolve(values["stream-probe"]), String(sshPort), String(sunshinePort)],
       { timeout: 90000 },
     );
     writeFileSync(`${evidence}/stream.txt`, stream.stdout + stream.stderr);

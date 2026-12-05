@@ -4,33 +4,24 @@
 use super::*;
 use kite_agent::{Role, composer, history};
 use kite_herdr::api::AgentSession;
-use kite_ssh::{Session as Ssh, Target};
+use kite_ssh::{AuthRegistry, Session as Ssh, Target};
 use russh::{
     Channel, ChannelId,
-    keys::{PrivateKey, PublicKey},
-    server::{self, Auth, Msg, Session as ServerSession, VerifiedPublicKey},
+    keys::{PrivateKey, ssh_key::private::Ed25519Keypair},
+    server::{self, Auth, Msg, Session as ServerSession},
 };
 use std::collections::HashMap;
 use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
 
 struct Remote {
-    authorized: PublicKey,
     root: PathBuf,
     legacy: bool,
     commands: HashMap<ChannelId, (String, Vec<u8>)>,
 }
 impl server::Handler for Remote {
     type Error = russh::Error;
-    async fn auth_publickey(
-        &mut self,
-        _: &str,
-        key: VerifiedPublicKey<'_>,
-    ) -> std::result::Result<Auth, Self::Error> {
-        Ok(if key.public_key.key_data() == self.authorized.key_data() {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
+    async fn auth_none(&mut self, _: &str) -> std::result::Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
     }
     async fn channel_open_session(
         &mut self,
@@ -210,12 +201,8 @@ while True:
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(socket.exists());
-        let client = kite_ssh::generate_ed25519("history-reinstall-test").unwrap();
-        let authorized = PublicKey::from_openssh(&client.public_key_openssh).unwrap();
-        let host = kite_ssh::generate_ed25519("owned-ssh-host").unwrap();
-        let trusted = host.public_key_openssh;
         let server_config = Arc::new(server::Config {
-            keys: vec![PrivateKey::from_openssh(host.private_key_openssh).unwrap()],
+            keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[3u8; 32]))],
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
             ..Default::default()
@@ -230,7 +217,6 @@ while True:
         let remote = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let handler = Remote {
-                authorized,
                 root: home,
                 legacy,
                 commands: HashMap::new(),
@@ -240,7 +226,7 @@ while True:
                 .unwrap();
             let _ = session.await;
         });
-        let ssh = Ssh::connect(&target, &client.private_key_openssh, Some(&trusted))
+        let ssh = Ssh::connect_with_auth(&target, &AuthRegistry::loopback_for_test())
             .await
             .unwrap();
         Self {

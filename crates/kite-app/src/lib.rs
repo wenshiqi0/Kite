@@ -41,12 +41,7 @@ pub use kite_stream::{
 
 pub use kite_agent::subagents::AssociatedTask;
 pub use kite_herdr::{BridgeCheck, CheckError};
-pub use kite_ssh::{KeyPair, SshError, Target};
-
-/// Device key operations the native apps need.
-pub mod keys {
-    pub use kite_ssh::{describe_private_key, generate_ed25519};
-}
+pub use kite_ssh::{AuthRegistry, LoopbackTestProvider, SshError, Target};
 
 /// A host as the user configured it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +55,6 @@ pub struct HostSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCheck {
     pub bridge: BridgeCheck,
-    pub host_key_fingerprint: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -83,24 +77,24 @@ pub enum AppError {
     State(String),
 }
 
-/// Connects to the host, verifies its key against `trusted_host_key` (an
-/// OpenSSH public key line), and runs `herdr remote-api-bridge --check` there.
-/// The connection is closed afterwards.
-pub async fn check_host(
+/// Connects to the host using [`AuthRegistry::default`] and runs
+/// `herdr remote-api-bridge --check` there. The connection is closed afterwards.
+pub async fn check_host(host: &HostSpec) -> Result<HostCheck, AppError> {
+    check_host_with_auth(host, &AuthRegistry::default()).await
+}
+
+/// Connects to the host using an explicit [`AuthRegistry`] and runs
+/// `herdr remote-api-bridge --check` there. The connection is closed afterwards.
+pub async fn check_host_with_auth(
     host: &HostSpec,
-    private_key_openssh: &str,
-    trusted_host_key: Option<&str>,
+    auth: &AuthRegistry,
 ) -> Result<HostCheck, AppError> {
-    let session = Session::connect(&host.target, private_key_openssh, trusted_host_key).await?;
-    let host_key_fingerprint = session.host_key_fingerprint();
+    let session = Session::connect_with_auth(&host.target, auth).await?;
     let result = kite_herdr::check_api_bridge(&session, host.herdr_path.as_deref()).await;
     if let Err(error) = session.close().await {
         log::warn!("closing SSH session failed: {error}");
     }
     let bridge = result?;
     log::info!("herdr {} answered {}", bridge.herdr_path, bridge.capability);
-    Ok(HostCheck {
-        bridge,
-        host_key_fingerprint,
-    })
+    Ok(HostCheck { bridge })
 }

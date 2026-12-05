@@ -1151,6 +1151,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kite-auth"
+version = "0.1.0"
+
+[[package]]
 name = "kite-desktop"
 version = "0.1.0"
 dependencies = [
@@ -1199,6 +1203,7 @@ dependencies = [
 name = "kite-ssh"
 version = "0.1.0"
 dependencies = [
+ "kite-auth",
  "log",
  "rand",
  "russh",
