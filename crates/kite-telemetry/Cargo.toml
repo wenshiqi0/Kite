@@ -1,0 +1,13 @@
+[package]
+name = "kite-telemetry"
+description = "Lightweight zero-subprocess host telemetry sampling and bounded ring-buffer history for Kite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

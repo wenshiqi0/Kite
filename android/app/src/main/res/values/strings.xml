@@ -430,6 +430,10 @@
     <string name="resource_existing_tasks_continue">现有任务继续运行。</string>
     <string name="resource_new_sessions_paused">已暂停新建和启动已释放的会话，现有任务继续。</string>
     <string name="resource_load">平均负载（1 / 5 / 15 分钟）：%1$s</string>
+    <string name="resource_thermal">温度与功耗</string>
+    <string name="resource_gpu">GPU</string>
+    <string name="resource_profile">电源工况：%1$s</string>
+    <string name="resource_history_summary">近期定点记录（%1$d 点）：CPU 温度 %2$s · CPU 峰值 %3$s</string>
     <string name="resource_host_memory">主机内存</string>
     <string name="resource_available_swap">可用 %1$s · Swap %2$s / %3$s</string>
     <string name="resource_agent_budget">Agent 内存预算</string>

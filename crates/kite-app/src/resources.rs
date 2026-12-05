@@ -1,4 +1,7 @@
-//! Shared host resource facts and memory admission policy.
+//! Shared host resource facts, thermal/GPU/power telemetry, and memory admission policy.
+pub use kite_telemetry::{
+    GpuTelemetry, PowerProfile, TelemetryPoint, ThermalSensor, ThermalTelemetry,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -74,9 +77,56 @@ pub struct HostResources {
     pub reason: ResourceReason,
     pub can_start_agents: bool,
     pub processes: Vec<ProcessResource>,
+    #[serde(default)]
+    pub power_profile: Option<PowerProfile>,
+    #[serde(default)]
+    pub cpu_freq_mhz: Option<u32>,
+    #[serde(default)]
+    pub cpu_temp_c: Option<f64>,
+    #[serde(default)]
+    pub gpu: Option<GpuTelemetry>,
+    #[serde(default)]
+    pub storage_temp_c: Option<f64>,
+    #[serde(default)]
+    pub wifi_temp_c: Option<f64>,
+    #[serde(default)]
+    pub package_power_watts: Option<f64>,
+    #[serde(default)]
+    pub sensors: Vec<ThermalSensor>,
+    #[serde(default)]
+    pub history: Vec<TelemetryPoint>,
 }
 
 impl HostResources {
+    pub fn to_telemetry_point(&self) -> TelemetryPoint {
+        let used = self
+            .memory_total_bytes
+            .saturating_sub(self.memory_available_bytes.min(self.memory_total_bytes));
+        TelemetryPoint {
+            sampled_at_ms: self.sampled_at_ms,
+            profile_label: self
+                .power_profile
+                .as_ref()
+                .and_then(PowerProfile::compact_label),
+            cpu_percent: self.cpu_percent,
+            cpu_freq_mhz: self.cpu_freq_mhz,
+            load_one: self.load_one,
+            memory_used_bytes: used,
+            memory_total_bytes: self.memory_total_bytes,
+            agent_memory_used_bytes: self.agent_memory_used_bytes,
+            gpu_percent: self.gpu.as_ref().and_then(|g| g.utilization_percent),
+            gpu_temp_c: self.gpu.as_ref().and_then(|g| g.temperature_c).or_else(|| {
+                self.sensors
+                    .iter()
+                    .find(|s| s.source.eq_ignore_ascii_case("amdgpu"))
+                    .map(|s| s.temp_c)
+            }),
+            cpu_temp_c: self.cpu_temp_c,
+            storage_temp_c: self.storage_temp_c,
+            package_power_watts: self.package_power_watts,
+        }
+    }
+
     /// Lower scores are preferred. Admission remains the responsibility of the host.
     pub(crate) fn placement_score(&self) -> Option<u32> {
         let pressure = match self.memory_pressure {
@@ -95,6 +145,9 @@ impl HostResources {
         {
             return None;
         }
+        if self.cpu_temp_c.is_some_and(|temp| temp >= 92.0) {
+            return None;
+        }
         let cpu = self.cpu_percent.filter(|cpu| (0.0..95.0).contains(cpu))?;
         let host_used = 1.0 - self.memory_available_bytes as f64 / self.memory_total_bytes as f64;
         let agent_used = self
@@ -105,8 +158,13 @@ impl HostResources {
             return None;
         }
         let memory = host_used.max(agent_used);
+        let thermal_penalty = self
+            .cpu_temp_c
+            .filter(|&temp| temp >= 82.0)
+            .map_or(0, |temp| ((temp - 80.0) * 150.0).round() as u32);
         Some(
             pressure
+                + thermal_penalty
                 + (cpu * 10.0).round() as u32
                 + (memory * 1_000.0).round() as u32
                 + self.agent_process_count.min(100),
@@ -147,6 +205,57 @@ pub struct RawResources {
     pub enforced: bool,
     pub uncontained_owners: u32,
     pub processes: Vec<RawProcessResource>,
+    #[serde(default)]
+    pub power_profile: Option<PowerProfile>,
+    #[serde(default)]
+    pub cpu_freq_mhz: Option<u32>,
+    #[serde(default)]
+    pub gpu: Option<GpuTelemetry>,
+    #[serde(default)]
+    pub thermal: ThermalTelemetry,
+}
+
+impl From<kite_telemetry::RawHostSample> for RawResources {
+    fn from(raw: kite_telemetry::RawHostSample) -> Self {
+        Self {
+            sampled_at_ms: raw.sampled_at_ms,
+            cpu_total_ticks: raw.cpu_total_ticks,
+            cpu_idle_ticks: raw.cpu_idle_ticks,
+            cpu_cores: raw.cpu_cores,
+            load_average: raw.load_average,
+            memory_total_bytes: raw.memory_total_bytes,
+            memory_available_bytes: raw.memory_available_bytes,
+            swap_total_bytes: raw.swap_total_bytes,
+            swap_used_bytes: raw.swap_used_bytes,
+            memory_pressure_some: raw.memory_pressure_some,
+            memory_pressure_full: raw.memory_pressure_full,
+            agent_current_bytes: raw.agent_current_bytes,
+            agent_reclaimable_bytes: raw.agent_reclaimable_bytes,
+            agent_reserved_bytes: raw.agent_reserved_bytes,
+            agent_effective_limit_bytes: raw.agent_effective_limit_bytes,
+            agent_cpu_usage_usec: raw.agent_cpu_usage_usec,
+            agent_process_count: raw.agent_process_count,
+            agent_oom_kills: raw.agent_oom_kills,
+            enforced: raw.enforced,
+            uncontained_owners: raw.uncontained_owners,
+            processes: raw
+                .processes
+                .into_iter()
+                .map(|p| RawProcessResource {
+                    pid: p.pid,
+                    name: p.name,
+                    started: p.started,
+                    cpu_ticks: p.cpu_ticks,
+                    memory_bytes: p.memory_bytes,
+                    managed: p.managed,
+                })
+                .collect(),
+            power_profile: raw.power_profile,
+            cpu_freq_mhz: raw.cpu_freq_mhz,
+            gpu: raw.gpu,
+            thermal: raw.thermal,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -319,6 +428,15 @@ impl ResourceTracker {
             reason,
             can_start_agents: can_start,
             processes,
+            power_profile: raw.power_profile.clone(),
+            cpu_freq_mhz: raw.cpu_freq_mhz,
+            cpu_temp_c: raw.thermal.cpu_temp_c,
+            gpu: raw.gpu.clone(),
+            storage_temp_c: raw.thermal.storage_temp_c,
+            wifi_temp_c: raw.thermal.wifi_temp_c,
+            package_power_watts: raw.thermal.package_power_watts,
+            sensors: raw.thermal.sensors.clone(),
+            history: Vec::new(),
         };
         self.previous = Some(raw);
         result
@@ -359,6 +477,10 @@ mod tests {
                 memory_bytes: GIB / 2,
                 managed: true,
             }],
+            power_profile: None,
+            cpu_freq_mhz: None,
+            gpu: None,
+            thermal: ThermalTelemetry::default(),
         }
     }
 
@@ -516,5 +638,44 @@ mod tests {
             tracker.observe(killed, 10 * GIB, 0, true).reason,
             ResourceReason::RecentOom
         );
+    }
+
+    #[test]
+    fn thermal_telemetry_propagates_and_steers_placement_away_from_hot_hosts() {
+        let mut tracker = ResourceTracker::default();
+        let mut sample = raw();
+        sample.power_profile = Some(PowerProfile {
+            driver: Some("amd-pstate-epp".into()),
+            governor: Some("powersave".into()),
+            epp: Some("balance_performance".into()),
+            platform_profile: Some("balanced".into()),
+            boost: Some(true),
+        });
+        sample.cpu_freq_mhz = Some(3100);
+        sample.thermal = ThermalTelemetry {
+            cpu_temp_c: Some(58.0),
+            gpu_temp_c: Some(46.0),
+            storage_temp_c: Some(39.0),
+            wifi_temp_c: Some(48.0),
+            package_power_watts: Some(14.5),
+            sensors: vec![],
+        };
+        let mut profile = tracker.observe(sample, 10 * GIB, 0, true);
+        profile.cpu_percent = Some(20.0);
+        let cool = profile.placement_score().unwrap();
+        let point = profile.to_telemetry_point();
+        assert_eq!(point.cpu_temp_c, Some(58.0));
+        assert_eq!(point.cpu_freq_mhz, Some(3100));
+        assert_eq!(
+            point.profile_label.as_deref(),
+            Some("balanced/balance_performance")
+        );
+
+        profile.cpu_temp_c = Some(86.0);
+        let warm = profile.placement_score().unwrap();
+        assert!(warm > cool + 500);
+
+        profile.cpu_temp_c = Some(93.0);
+        assert_eq!(profile.placement_score(), None);
     }
 }
