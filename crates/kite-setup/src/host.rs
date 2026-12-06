@@ -403,7 +403,7 @@ pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
         random_hex(6)?
     ));
     fs::create_dir_all(&staging)?;
-    let result = (|| -> Result<(String, String)> {
+    let install_res = (|| -> Result<String> {
         extract_tar_gz(&archive_bytes, &staging, true)?;
         let manifest_path = staging.join("host-manifest.json");
         let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
@@ -439,32 +439,22 @@ pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
             "/usr/local/bin:/usr/bin:/bin",
             env::var("PATH").unwrap_or_default()
         );
-        eprintln!("==> Running Kite Linux host installer (v{pkg_version})...");
-        let _ = run_cmd(
-            &bun_path.to_string_lossy(),
-            &args,
-            &[("PATH", &path_env)],
-            None,
-        )?;
-
-        let kite_bin = home.join(".local/bin/kite");
-        let status_out = run_cmd(&kite_bin.to_string_lossy(), &["status"], &[], None)?;
-        let status_json: Value = serde_json::from_slice(&status_out.stdout)?;
-        let health = status_json
-            .get("health")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string();
-        if health != "ready" {
-            return Err(SetupError::Config(format!(
-                "kite-node reported health `{health}` instead of `ready`"
-            )));
+        let mut env_pairs: Vec<(&str, &str)> = vec![("PATH", path_env.as_str())];
+        if let Some(ref prepared) = prepared_sunshine {
+            for (k, v) in &prepared.detected_env {
+                env_pairs.push((k.as_str(), v.as_str()));
+            }
         }
-        Ok((pkg_version, health))
+        eprintln!("==> Running Kite Linux host installer (v{pkg_version})...");
+        let _ = run_cmd(&bun_path.to_string_lossy(), &args, &env_pairs, None)?;
+        Ok(pkg_version)
     })();
     let _ = fs::remove_dir_all(&staging);
-    let (installed_version, node_health) = result?;
+    let installed_version = install_res?;
 
+    // Reconcile node.json (`DISPLAY`, `XAUTHORITY`, Sunshine settings) and restart Sunshine
+    // BEFORE asserting `kite status == ready`, so a brand-new host with no prior `node.json`
+    // passes on its very first run.
     let sunshine = if let Some(ref prepared) = prepared_sunshine {
         Some(finalize_sunshine_after_host_install(
             &home,
@@ -474,6 +464,50 @@ pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
     } else {
         None
     };
+
+    let kite_bin = home.join(".local/bin/kite");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let (node_health, last_status_json) = loop {
+        let status_out = run_cmd(
+            &kite_bin.to_string_lossy(),
+            &["status", "--refresh"],
+            &[],
+            None,
+        )?;
+        let status_json: Value = serde_json::from_slice(&status_out.stdout)?;
+        let health = status_json
+            .get("health")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        if health == "ready" || std::time::Instant::now() >= deadline {
+            break (health, status_json);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    if node_health != "ready" {
+        let no_x11_display = sunshine
+            .as_ref()
+            .is_some_and(|s| s.detected_display.is_none());
+        let only_sunshine_inactive = last_status_json
+            .get("services")
+            .and_then(Value::as_array)
+            .is_some_and(|svcs| {
+                !svcs.is_empty()
+                    && svcs.iter().all(|svc| {
+                        svc.get("active").and_then(Value::as_bool) == Some(true)
+                            || svc.get("name").and_then(Value::as_str) == Some("Sunshine")
+                    })
+            });
+        if no_x11_display && only_sunshine_inactive {
+            return Err(SetupError::Config(
+                "kite-node and Herdr are installed and active, but Sunshine could not start because no active X11 desktop session (`DISPLAY`) was detected; log in to your X11 desktop and re-run `kite-setup host`, or pass `--skip-sunshine` on a headless server".into(),
+            ));
+        }
+        return Err(SetupError::Config(format!(
+            "kite-node reported health `{node_health}` instead of `ready`"
+        )));
+    }
 
     let tailscale = if options.enable_tailscale_ssh {
         ensure_tailscale_ssh()?

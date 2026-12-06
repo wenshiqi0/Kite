@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Command } from "../src/command";
-import { digest, install, refreshGui, runningNodeMatches } from "../src/install";
+import { configuration, digest, install, refreshGui, runningNodeMatches } from "../src/install";
 
 const temporary: string[] = [];
 afterEach(() => {
@@ -167,4 +167,39 @@ test("a user-edited skill and mismatching package digest are preserved", async (
     install({ packageRoot: f.assets, home: f.home }, { run, which: () => process.execPath }),
   ).rejects.toThrow("checksum mismatch");
   expect(readFileSync(f.link, "utf8")).toBe("old binary");
+});
+test("first-time configuration adopts desktop environment and seeded Sunshine settings", () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-first-install-"));
+  temporary.push(root);
+  const home = join(root, "fresh-home");
+  mkdirSync(join(home, ".local/bin"), { recursive: true });
+  writeFileSync(join(home, ".local/bin/herdr"), "#!/bin/sh\n");
+  mkdirSync(join(home, ".config/sunshine"), { recursive: true });
+  writeFileSync(
+    join(home, ".config/sunshine/sunshine.conf"),
+    "capture = x11\nencoder = vaapi\nport = 47989\n",
+  );
+  const built = configuration(
+    home,
+    (name) =>
+      name === "bun" ? process.execPath : name === "herdr" ? join(home, ".local/bin/herdr") : null,
+    {
+      DISPLAY: ":0",
+      XAUTHORITY: join(home, ".Xauthority"),
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+      XDG_SESSION_TYPE: "x11",
+      XDG_CURRENT_DESKTOP: "XFCE",
+      XDG_RUNTIME_DIR: "/run/user/1000",
+    },
+  );
+  expect(built.environment).toMatchObject({
+    DISPLAY: ":0",
+    XAUTHORITY: join(home, ".Xauthority"),
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+    XDG_SESSION_TYPE: "x11",
+    XDG_CURRENT_DESKTOP: "XFCE",
+  });
+  expect(built.sunshine).toMatchObject({
+    settings: { capture: "x11", encoder: "vaapi", port: "47989" },
+  });
 });

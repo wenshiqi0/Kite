@@ -143,6 +143,16 @@ export function configuration(
     PATH: `${dirname(bun)}:${home}/.local/bin:${home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin`,
     XDG_RUNTIME_DIR: environment.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.()}`,
   };
+  for (const key of [
+    "DISPLAY",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+  ]) {
+    const value = environment[key];
+    if (typeof value === "string" && value.trim()) env[key] = value;
+  }
   return unifyConfiguration(
     {
       node_id: crypto.randomUUID(),

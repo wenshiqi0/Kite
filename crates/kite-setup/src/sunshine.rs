@@ -269,29 +269,40 @@ pub fn ensure_base_user_units(
     home: &Path,
     herdr_bin: &Path,
     sunshine_bin: &Path,
-) -> Result<(PathBuf, PathBuf)> {
-    let herdr_unit = if let Some(existing) = systemd_unit_exists(home, HERDR_UNIT_NAME) {
+) -> Result<(PathBuf, PathBuf, bool)> {
+    let mut created_any = false;
+    let user_herdr = home.join(".config/systemd/user").join(HERDR_UNIT_NAME);
+    let herdr_unit = if user_herdr.exists() {
+        user_herdr
+    } else if !herdr_bin.starts_with(home)
+        && let Some(existing) = systemd_unit_exists(home, HERDR_UNIT_NAME)
+    {
         existing
     } else {
-        let path = home.join(".config/systemd/user").join(HERDR_UNIT_NAME);
-        atomic_write(&path, render_herdr_unit(herdr_bin).as_bytes(), 0o644)?;
-        path
+        atomic_write(&user_herdr, render_herdr_unit(herdr_bin).as_bytes(), 0o644)?;
+        created_any = true;
+        user_herdr
     };
 
-    let sunshine_unit = if let Some(existing) = systemd_unit_exists(home, SUNSHINE_UNIT_NAME) {
+    let user_sunshine = home.join(".config/systemd/user").join(SUNSHINE_UNIT_NAME);
+    let sunshine_unit = if user_sunshine.exists() {
+        user_sunshine
+    } else if !sunshine_bin.starts_with(home)
+        && let Some(existing) = systemd_unit_exists(home, SUNSHINE_UNIT_NAME)
+    {
         existing
     } else {
-        let path = home.join(".config/systemd/user").join(SUNSHINE_UNIT_NAME);
         let workdir = appimage_root_for_binary(sunshine_bin);
         atomic_write(
-            &path,
+            &user_sunshine,
             render_sunshine_unit(sunshine_bin, workdir.as_deref()).as_bytes(),
             0o644,
         )?;
-        path
+        created_any = true;
+        user_sunshine
     };
 
-    Ok((herdr_unit, sunshine_unit))
+    Ok((herdr_unit, sunshine_unit, created_any))
 }
 
 pub fn detect_x11_environment(home: &Path) -> BTreeMap<String, String> {
@@ -714,6 +725,38 @@ pub fn reconcile_node_json(
     Ok(changed)
 }
 
+fn systemd_quote_arg(value: &str) -> String {
+    let escaped = value
+        .replace('%', "%%")
+        .replace('$', "$$")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// Ensures `50-kite-configuration.conf` exists for `app-dev.lizardbyte.app.Sunshine.service`
+/// when `~/.config/kite/node.json` defines `sunshine` and `~/.local/bin/kite-node` is installed.
+pub fn ensure_kite_sunshine_launcher_dropin(home: &Path) -> Result<bool> {
+    let node_bin = home.join(".local/bin/kite-node");
+    let config_path = home.join(".config/kite/node.json");
+    if !node_bin.exists() || !config_path.exists() {
+        return Ok(false);
+    }
+    let dropin_path = home
+        .join(".config/systemd/user")
+        .join(format!("{SUNSHINE_UNIT_NAME}.d/50-kite-configuration.conf"));
+    if dropin_path.exists() {
+        return Ok(false);
+    }
+    let content = format!(
+        "[Service]\nExecStart=\nExecStart={} service-exec Sunshine --config {}\nExecStartPre=\n",
+        systemd_quote_arg(&node_bin.to_string_lossy()),
+        systemd_quote_arg(&config_path.to_string_lossy()),
+    );
+    atomic_write(&dropin_path, content.as_bytes(), 0o644)?;
+    Ok(true)
+}
+
 /// Ensures AppImage-backed Sunshine has `WorkingDirectory=<appdir>` via a systemd user drop-in
 /// even when `50-kite-configuration.conf` overrides `ExecStart`.
 fn ensure_appimage_workdir_dropin(home: &Path, sunshine_bin: &Path) -> Result<bool> {
@@ -923,8 +966,12 @@ pub fn prepare_sunshine_before_host_install(
     }
 
     let (binary_path, binary_installed) = ensure_sunshine_binary(home, options.force_install)?;
-    let (_herdr_unit, unit_path) = ensure_base_user_units(home, herdr_bin, &binary_path)?;
-    let _ = ensure_appimage_workdir_dropin(home, &binary_path)?;
+    let (_herdr_unit, unit_path, units_created) =
+        ensure_base_user_units(home, herdr_bin, &binary_path)?;
+    let workdir_changed = ensure_appimage_workdir_dropin(home, &binary_path)?;
+    if units_created || workdir_changed {
+        let _ = run_cmd("systemctl", &["--user", "daemon-reload"], &[], None);
+    }
 
     let detected_env = detect_x11_environment(home);
     let (encoder, adapter) = detect_sunshine_encoder();
@@ -943,7 +990,7 @@ pub fn prepare_sunshine_before_host_install(
 }
 
 /// Finalizes `node.json` reconciliation, ensures Sunshine user unit is started when X11 is active,
-/// and probes `kite status --refresh`.
+/// and waits up to 6 seconds for first-boot Sunshine `/serverinfo` readiness.
 pub fn finalize_sunshine_after_host_install(
     home: &Path,
     prepared: &PreparedSunshine,
@@ -964,11 +1011,12 @@ pub fn finalize_sunshine_after_host_install(
         adapter,
     )?;
     let dropin_changed = ensure_appimage_workdir_dropin(home, &prepared.binary_path)?;
+    let launcher_changed = ensure_kite_sunshine_launcher_dropin(home)?;
 
-    if dropin_changed {
+    if dropin_changed || launcher_changed {
         let _ = run_cmd("systemctl", &["--user", "daemon-reload"], &[], None);
     }
-    if node_changed || prepared.credentials_seeded || dropin_changed {
+    if node_changed || prepared.credentials_seeded || dropin_changed || launcher_changed {
         if prepared.detected_env.contains_key("DISPLAY") {
             let _ = run_cmd(
                 "systemctl",
@@ -983,7 +1031,21 @@ pub fn finalize_sunshine_after_host_install(
         }
     }
 
-    let (available, effective_port, state) = probe_kite_sunshine_status(home, port);
+    let (mut available, mut effective_port, mut state) = probe_kite_sunshine_status(home, port);
+    if !available && prepared.detected_env.contains_key("DISPLAY") {
+        // First-time Sunshine startup generates RSA self-signed TLS certs before binding :47989.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let (a, p, s) = probe_kite_sunshine_status(home, port);
+            available = a;
+            effective_port = p;
+            state = s;
+            if available {
+                break;
+            }
+        }
+    }
 
     Ok(SunshineReport {
         binary_path: prepared.binary_path.to_string_lossy().into_owned(),
@@ -1085,5 +1147,65 @@ mod tests {
         )
         .unwrap();
         assert!(!changed_again);
+    }
+
+    #[test]
+    fn seeds_fresh_home_units_credentials_and_launcher_dropin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let appdir = home.join(".local/lib/sunshine/2026.914.233613");
+        fs::create_dir_all(appdir.join("usr/share/sunshine")).unwrap();
+        let real_bin = appdir.join("usr/bin/sunshine");
+        let creds_log = home.join("creds-invoked.txt");
+        let mock_script = format!(
+            "#!/bin/sh\nif [ \"$2\" = \"--creds\" ]; then printf '%s:%s' \"$3\" \"$4\" > '{}'; fi\nexit 0\n",
+            creds_log.display()
+        );
+        atomic_write(&real_bin, mock_script.as_bytes(), 0o755).unwrap();
+        let sun_link = home.join(".local/bin/sunshine");
+        atomic_symlink(&sun_link, &real_bin).unwrap();
+        let herdr_bin = home.join(".local/bin/herdr");
+        atomic_write(&herdr_bin, b"#!/bin/sh\nexit 0\n", 0o755).unwrap();
+        let node_bin = home.join(".local/bin/kite-node");
+        atomic_write(&node_bin, b"#!/bin/sh\nexit 0\n", 0o755).unwrap();
+
+        let (h_unit, s_unit, created) =
+            ensure_base_user_units(home, &herdr_bin, &sun_link).unwrap();
+        assert!(created);
+        assert!(h_unit.is_file());
+        assert!(s_unit.is_file());
+        assert!(
+            fs::read_to_string(&s_unit)
+                .unwrap()
+                .contains(&format!("WorkingDirectory={}", appdir.display()))
+        );
+
+        let (cfg_seeded, creds_seeded, auto_pin) =
+            ensure_sunshine_files(home, &sun_link, 47989, "software", None).unwrap();
+        assert!(cfg_seeded);
+        assert!(creds_seeded);
+        assert!(auto_pin);
+
+        let admin_path = home.join(".config/sunshine/admin-credentials.json");
+        assert_eq!(
+            fs::metadata(&admin_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let admin_json: Value = serde_json::from_slice(&fs::read(&admin_path).unwrap()).unwrap();
+        assert_eq!(admin_json["username"], "kite-admin");
+        let logged = fs::read_to_string(&creds_log).unwrap();
+        assert_eq!(
+            logged,
+            format!("kite-admin:{}", admin_json["password"].as_str().unwrap())
+        );
+
+        atomic_write(
+            &home.join(".config/kite/node.json"),
+            b"{\"configuration_version\":1}\n",
+            0o600,
+        )
+        .unwrap();
+        assert!(ensure_kite_sunshine_launcher_dropin(home).unwrap());
+        assert!(!ensure_kite_sunshine_launcher_dropin(home).unwrap());
     }
 }
