@@ -56,6 +56,7 @@
 1. **工作区与附件路径边界**：
    - `cwd` 与所有本地附件 `resource_link` 路径都必须经 `realpathSync` 校验位于 `--workspace` 配置根目录内，拒绝符号链接逃逸与 `..` 穿越。
 2. **三档权限策略校验**：
+   - CLI/MCP 默认路由：本机核实的普通父会话采用 `human_in_the_loop`，已受 `strict` 限制的父派发会话保持该限制；外部父引用和独立会话以及原始 ACP 未指定策略的请求保持 `strict`。不凭血缘推断或传递自动权限档位。
    - `strict`：严格沿用 `allowCommands` 精确字符串匹配且 `raw.cwd === session.cwd`。
    - `human_in_the_loop`：仅当主机启用通知链路或本地人类客户端可接管时生效；挂起请求保留原始 `nativeId` 与完整命令参数供客户端审批卡展示，不得自动降级为 `accept`。
    - `isolated_auto`：必须同时满足“显式声明 `worktreeIsolated: true` + 服务端校验无其他活跃会话共享该 `cwd` + 目标 provider 自身支持并允许该权限档位”，任一条件不满足必须拒绝 `spawn`/`send`，不得静默回退到无限制权限。

@@ -19,6 +19,7 @@ import {
   CHAT_PROVIDERS,
   check,
   DELEGATION_POLICIES,
+  type DelegationPolicy,
   isChatProvider,
   isManagedProvider,
   type Json,
@@ -290,7 +291,7 @@ const operations = {
   spawn: {
     method: "session/new",
     description:
-      "Create a session under the verified Kite parent or an explicitly supplied parent. Omit peer to choose by capacity; omit provider/model/effort to use Kite's runtime subtask defaults.",
+      "Create a session under the verified Kite parent or an explicitly supplied parent. Omit peer to choose by capacity; omit provider/model/effort to use Kite's runtime subtask defaults. Children of verified managed sessions default to routing new approvals to the user, retaining strict for a strict parent. Standalone and external callers default to strict.",
     schema: schema(["cwd"], {
       peer: {
         ...textField,
@@ -523,11 +524,16 @@ async function waitAny(catalog: PeerCatalog, args: ObjectValue, signal: AbortSig
   }
 }
 
-async function spawnParent(args: ObjectValue): Promise<ObjectValue | undefined> {
+interface SpawnContext {
+  parent?: ObjectValue;
+  defaultPolicy: DelegationPolicy;
+}
+
+async function spawnParent(args: ObjectValue): Promise<SpawnContext> {
   const standalone = args.standalone === undefined ? false : boolean(args.standalone);
   if (standalone) {
     check(args.parent === undefined, "standalone and parent are mutually exclusive");
-    return undefined;
+    return { defaultPolicy: "strict" };
   }
   const explicit = args.parent === undefined ? undefined : sessionParent(args.parent);
   const managed = process.env.KITE_SESSION_ID;
@@ -537,7 +543,8 @@ async function spawnParent(args: ObjectValue): Promise<ObjectValue | undefined> 
       explicit,
       "Kite caller context unavailable. Run from a Kite session, supply an external parent, or explicitly request a standalone session.",
     );
-    return { ...explicit };
+    // An external parent reference is not a verified local caller or authorization grant.
+    return { parent: { ...explicit }, defaultPolicy: "strict" };
   }
   const unresolved = "Could not verify the active Kite parent in the local session catalog.";
   check(managed === undefined ? UUID.test(codex ?? "") : SESSION_ID.test(managed), unresolved);
@@ -567,7 +574,13 @@ async function spawnParent(args: ObjectValue): Promise<ObjectValue | undefined> 
         (explicit.provider === undefined || explicit.provider === parent.provider)),
     "Explicit parent does not match the active Kite session",
   );
-  return { ...parent };
+  // Preserve an explicitly restricted delegation. Otherwise surface new approvals
+  // to the user rather than rejecting them before they can be reviewed. The catalog
+  // verifies lineage only; never infer or copy an automatic permission mode from it.
+  return {
+    parent: { ...parent },
+    defaultPolicy: caller.delegation?.policy === "strict" ? "strict" : "human_in_the_loop",
+  };
 }
 
 async function sessionControl(
@@ -599,7 +612,7 @@ async function sessionControl(
     } = params;
     const resolvedProvider = provider === undefined ? RUNTIME_DEFAULTS.subtask.provider : provider;
     check(isChatProvider(resolvedProvider), "invalid remote provider");
-    const parent = await spawnParent(params);
+    const { parent, defaultPolicy } = await spawnParent(params);
     const directory = string(cwd);
     const destination =
       name === undefined
@@ -622,7 +635,7 @@ async function sessionControl(
               effort,
               serviceTier,
               delegation: {
-                policy: policy ?? "strict",
+                policy: policy ?? defaultPolicy,
                 role,
                 parent,
                 label,

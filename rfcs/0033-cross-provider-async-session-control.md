@@ -95,9 +95,10 @@ export type RemoteSessionState =
 
 在 `KiteAcp` 收到后端 `requestApproval` 或提问交互时，按该会话/该轮生效的 `DelegationPolicy` 明确分流：
 
-1. **`strict`（保守默认，兼容 RFC 0030）**：
+1. **`strict`（显式严格模式；外部、独立及旧接口的保守默认）**：
    - 仅当命令精确命中 `allowCommands` 且 `cwd` 匹配时回 `accept`；其余审批直接 `decline`；非审批提问返回 `-32601`。适用于无人值守构建与确定性校验脚本。
-2. **`human_in_the_loop`（长会话推荐默认）**：
+2. **`human_in_the_loop`（本机核实的普通父会话的默认路由）**：
+   - 保留父派发会话的 `strict` 限制；血缘本身不授予自动权限，跨主机执行继续遵守目标主机与 provider 的权限边界。
    - 远端 owner 发出审批或提问请求时，**不自动拒绝**，而是保留在 owner 的待处理交互队列中，使会话状态进入 `waiting_approval` / `waiting_question`；
    - 通过主机通知日志（[RFC 0017](0017-agent-notifications.md)）触发事件推送，用户手机/桌面客户端收到带完整命令与工作目录的通知；
    - 人类在 Kite 客户端直接点“允许一次 / 拒绝”或提交问题回答后，远端 owner 继续执行；主 Agent 通过 `status` / `wait_any` 感知状态从 `waiting_*` 回到 `working` / `idle`。
