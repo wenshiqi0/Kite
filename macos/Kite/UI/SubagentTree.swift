@@ -259,6 +259,12 @@ private struct AssociatedTaskPreview: View {
         let refresh: UInt64
     }
 
+    private struct SubagentRow: Identifiable, Equatable {
+        let entry: ChatEntry
+        let working: Bool
+        var id: ChatEntry.ID { entry.id }
+    }
+
     var body: some View {
         let request = Request(available: available, refresh: refresh)
         let loading = available && completedRequest != request
@@ -287,13 +293,24 @@ private struct AssociatedTaskPreview: View {
                     .font(.caption).foregroundStyle(.orange)
             }
             if let entries = history.entries, !entries.isEmpty {
-                ChatTranscriptViewport(scope: ChatTranscriptScope(host: scope.parent.hostId, conversation: scope.childID),
-                                       revision: history.revision, contentInset: 0) { hold in
-                    ForEach(entries) { entry in
-                        // Binary attachments and desktop controls are scoped to the selected workspace chat.
-                        ChatEntryRow(model: model, entry: entry, context: nil,
-                                     working: available && !unreliable && task.status == "working", inspect: hold, openDesktop: nil)
+                let isWorking = available && !unreliable && task.status == "working"
+                let rows = entries.map { entry -> SubagentRow in
+                    let rowWorking: Bool
+                    if case .work(let group) = entry {
+                        rowWorking = isWorking && group.calls.contains { !$0.tool.complete }
+                    } else {
+                        rowWorking = false
                     }
+                    return SubagentRow(entry: entry, working: rowWorking)
+                }
+                ChatTranscriptViewport(
+                    scope: ChatTranscriptScope(host: scope.parent.hostId, conversation: scope.childID),
+                    rows: rows,
+                    contentInset: 0
+                ) { row, hold in
+                    // Binary attachments and desktop controls are scoped to the selected workspace chat.
+                    ChatEntryRow(model: model, entry: row.entry, context: nil,
+                                 working: row.working, inspect: hold, openDesktop: nil)
                 }
             } else if available && !loading && !history.failed {
                 Text(tr("associated_task_history_empty")).foregroundStyle(.secondary)

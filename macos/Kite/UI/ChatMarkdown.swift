@@ -7,26 +7,42 @@ struct ChatMarkdown: View, Equatable {
     var allowsAttachmentLinks = false
     var expandedSpacing = false
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks,
+              lhs.expandedSpacing == rhs.expandedSpacing else { return false }
+        if lhs.source == rhs.source && lhs.streaming == rhs.streaming { return true }
+        return effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming)
+            == effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming)
+    }
+
     var body: some View {
+        let rawDisplay = normalizeChatMarkdown(source)
         EquatableView(content: MarkdownDrawing(
-            source: source, streaming: streaming, allowsAttachmentLinks: allowsAttachmentLinks,
+            displaySource: effectiveChatMarkdownSource(source, streaming: streaming, normalized: rawDisplay),
+            rawDisplaySource: rawDisplay,
+            allowsAttachmentLinks: allowsAttachmentLinks,
             expandedSpacing: expandedSpacing
         ))
     }
 
     private struct MarkdownDrawing: View, Equatable {
-        let source: String
-        let streaming: Bool
+        let displaySource: String
+        let rawDisplaySource: String
         let allowsAttachmentLinks: Bool
         let expandedSpacing: Bool
 
         static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.source == rhs.source && lhs.streaming == rhs.streaming
-                && lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks && lhs.expandedSpacing == rhs.expandedSpacing
+            lhs.displaySource == rhs.displaySource
+                && lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks
+                && lhs.expandedSpacing == rhs.expandedSpacing
         }
 
         var body: some View {
-            let document = ChatMarkdownDocument(source: source, streaming: streaming, allowsAttachmentLinks: allowsAttachmentLinks)
+            let document = ChatMarkdownDocument.cached(
+                effectiveSource: displaySource,
+                rawDisplaySource: rawDisplaySource,
+                allowsAttachmentLinks: allowsAttachmentLinks
+            )
             VStack(alignment: .leading, spacing: expandedSpacing ? 21 : 9) {
                 ForEach(document.sections) { section in
                     MarkdownBlocks(blocks: section.blocks, spacing: expandedSpacing ? 13 : 9)
@@ -127,6 +143,7 @@ struct ChatMarkdownDocument {
         var text = AttributedString()
         var children: [Block] = []
         var taskChecked: Bool?
+        var tableColumnWidths: [CGFloat] = []
 
         fileprivate mutating func append(
             _ chunk: AttributedString, to path: ArraySlice<PresentationIntent.IntentType>, taskChecked: Bool?
@@ -141,6 +158,15 @@ struct ChatMarkdownDocument {
             }
             children[children.count - 1].append(chunk, to: path.dropFirst(), taskChecked: taskChecked)
         }
+
+        fileprivate mutating func precomputeTableWidths() {
+            if case .table(let columns) = kind {
+                tableColumnWidths = MarkdownTable.measureColumnWidths(count: columns.count, rows: children)
+            }
+            for index in children.indices {
+                children[index].precomputeTableWidths()
+            }
+        }
     }
 
     struct Section: Identifiable {
@@ -148,44 +174,62 @@ struct ChatMarkdownDocument {
         let blocks: ArraySlice<Block>
     }
 
-    let blocks: [Block]
-
-    var sections: [Section] {
-        guard let first = blocks.indices.first else { return [] }
-        var start = first
-        var sections: [Section] = []
-        for index in blocks.indices.dropFirst() {
-            if case .header = blocks[index].kind {
-                sections.append(Section(id: blocks[start].id, blocks: blocks[start..<index]))
-                start = index
-            }
-        }
-        sections.append(Section(id: blocks[start].id, blocks: blocks[start...]))
-        return sections
+    private final class CachedDocument: NSObject {
+        let document: ChatMarkdownDocument
+        init(_ document: ChatMarkdownDocument) { self.document = document }
     }
+
+    private static let documentCache: NSCache<NSString, CachedDocument> = {
+        let cache = NSCache<NSString, CachedDocument>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 8 * 1024 * 1024
+        return cache
+    }()
+
+    let blocks: [Block]
+    let sections: [Section]
 
     var selectionText: String {
         blocks.map(\.selectionText).joined(separator: "\n\n")
     }
 
+    static func cached(
+        effectiveSource: String,
+        rawDisplaySource: String,
+        allowsAttachmentLinks: Bool
+    ) -> ChatMarkdownDocument {
+        let prefix = allowsAttachmentLinks ? "1\u{0}" : "0\u{0}"
+        let key: NSString
+        if effectiveSource == rawDisplaySource {
+            key = (prefix + effectiveSource) as NSString
+        } else {
+            key = (prefix + effectiveSource + "\u{0}" + rawDisplaySource) as NSString
+        }
+        if let hit = documentCache.object(forKey: key) {
+            return hit.document
+        }
+        let document = ChatMarkdownDocument(
+            effectiveSource: effectiveSource,
+            rawDisplaySource: rawDisplaySource,
+            allowsAttachmentLinks: allowsAttachmentLinks
+        )
+        let cost = max(64, effectiveSource.utf8.count * 4)
+        documentCache.setObject(CachedDocument(document), forKey: key, cost: cost)
+        return document
+    }
+
     init(source: String, streaming: Bool = false, allowsAttachmentLinks: Bool = false) {
-        let display = normalizeChatMarkdown(source)
+        let rawDisplay = normalizeChatMarkdown(source)
+        let effective = effectiveChatMarkdownSource(source, streaming: streaming, normalized: rawDisplay)
+        self.init(effectiveSource: effective, rawDisplaySource: rawDisplay, allowsAttachmentLinks: allowsAttachmentLinks)
+    }
+
+    init(effectiveSource: String, rawDisplaySource: String, allowsAttachmentLinks: Bool = false) {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .full, appliesSourcePositionAttributes: true
         )
-        var parsed = (try? AttributedString(markdown: display, options: options)) ?? AttributedString(display)
-        if streaming, parsed.runs.last?.presentationIntent?.components.last?.kind == .paragraph {
-            let start = display.range(of: "\n\n", options: .backwards)?.upperBound ?? display.startIndex
-            let paragraph = display[start...]
-            if paragraph.hasPrefix("**"),
-               let first = paragraph.dropFirst(2).first, !first.isWhitespace,
-               !paragraph.dropFirst(2).contains("**"),
-               let completed = try? AttributedString(markdown: display + "**", options: options) {
-                parsed = completed
-            }
-        }
-
-        let sourceLines = display.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let parsed = (try? AttributedString(markdown: effectiveSource, options: options)) ?? AttributedString(rawDisplaySource)
+        let sourceLines = rawDisplaySource.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         var root = Block(id: 0, kind: .paragraph)
         var lastLeaf: Int?
         for run in parsed.runs {
@@ -211,7 +255,23 @@ struct ChatMarkdownDocument {
             root.append(chunk, to: Array(components.reversed())[...], taskChecked: taskChecked)
             lastLeaf = leaf.identity
         }
+        root.precomputeTableWidths()
         blocks = root.children
+        sections = Self.buildSections(from: blocks)
+    }
+
+    private static func buildSections(from blocks: [Block]) -> [Section] {
+        guard let first = blocks.indices.first else { return [] }
+        var start = first
+        var result: [Section] = []
+        for index in blocks.indices.dropFirst() {
+            if case .header = blocks[index].kind {
+                result.append(Section(id: blocks[start].id, blocks: blocks[start..<index]))
+                start = index
+            }
+        }
+        result.append(Section(id: blocks[start].id, blocks: blocks[start...]))
+        return result
     }
 
     static func label(_ source: String) -> AttributedString {
@@ -335,7 +395,7 @@ private struct MarkdownBlock: View {
         case .codeBlock(let language):
             code(language: language)
         case .table(let columns):
-            MarkdownTable(columns: columns, rows: block.children)
+            MarkdownTable(columns: columns, rows: block.children, precomputedWidths: block.tableColumnWidths)
         case .thematicBreak:
             Divider()
         default:
@@ -376,6 +436,7 @@ private struct MarkdownBlock: View {
                     .font(.callout.monospaced()).fixedSize()
                     .lineSpacing(3).padding(10)
             }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         }.background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
             .clipShape(RoundedRectangle(cornerRadius: 8))
     }
@@ -406,10 +467,16 @@ private struct MarkdownTable: View {
     let rows: [ChatMarkdownDocument.Block]
     private let columnWidths: [CGFloat]
 
-    init(columns: [PresentationIntent.TableColumn], rows: [ChatMarkdownDocument.Block]) {
+    init(
+        columns: [PresentationIntent.TableColumn],
+        rows: [ChatMarkdownDocument.Block],
+        precomputedWidths: [CGFloat] = []
+    ) {
         self.columns = columns
         self.rows = rows
-        columnWidths = Self.measureColumnWidths(count: columns.count, rows: rows)
+        columnWidths = precomputedWidths.count == columns.count
+            ? precomputedWidths
+            : Self.measureColumnWidths(count: columns.count, rows: rows)
     }
 
     var body: some View {
@@ -442,10 +509,12 @@ private struct MarkdownTable: View {
             .fixedSize(horizontal: false, vertical: true)
             .padding(1)
             .background(Color.primary.opacity(0.15))
-        }.clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
-    private static func measureColumnWidths(count: Int, rows: [ChatMarkdownDocument.Block]) -> [CGFloat] {
+    fileprivate static func measureColumnWidths(count: Int, rows: [ChatMarkdownDocument.Block]) -> [CGFloat] {
         let minimumWidth: CGFloat = 48
         let maximumWidth: CGFloat = 340
         let calloutSize = NSFont.systemFontSize - 1
@@ -493,6 +562,28 @@ extension String {
     fileprivate var trimmingOneTrailingNewline: String {
         last?.isNewline == true ? String(dropLast()) : self
     }
+}
+
+/// Compute the effective Markdown text rendered on screen so phase flips without visible text changes keep view identity.
+func effectiveChatMarkdownSource(_ source: String, streaming: Bool, normalized: String? = nil) -> String {
+    let display = normalized ?? normalizeChatMarkdown(source)
+    guard streaming else { return display }
+    let start = display.range(of: "\n\n", options: .backwards)?.upperBound ?? display.startIndex
+    let paragraph = display[start...]
+    guard paragraph.hasPrefix("**"),
+          let first = paragraph.dropFirst(2).first, !first.isWhitespace,
+          !paragraph.dropFirst(2).contains("**") else {
+        return display
+    }
+    let options = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .full, appliesSourcePositionAttributes: true
+    )
+    guard let parsed = try? AttributedString(markdown: display, options: options),
+          parsed.runs.last?.presentationIntent?.components.last?.kind == .paragraph,
+          (try? AttributedString(markdown: display + "**", options: options)) != nil else {
+        return display
+    }
+    return display + "**"
 }
 
 /// Match the Android display normalization for strong text ending in CJK punctuation.

@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Kite
 
@@ -304,5 +306,53 @@ final class ChatActionsTests: XCTestCase {
         XCTAssertEqual(model.draft, "unsent while archived")
         XCTAssertTrue(model.canSend)
         XCTAssertEqual(core.calls.last, .resume("first", session.id))
+    }
+
+    @MainActor
+    func testComposerEditorRetainsViewIdentityAcrossAgentRebindingAndUnrelatedPolls() async throws {
+        let core = try ChatCoreFixture()
+        let model = try model(for: core)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 150),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let hosting = NSHostingController(rootView: ChatPane(model: model).preferredColorScheme(.dark))
+        hosting.sizingOptions = []
+        window.contentViewController = hosting
+        window.setContentSize(NSSize(width: 420, height: 150))
+        defer { window.close() }
+
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(80))
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let initialPaneState = model.chatPaneState
+        let initialEditor = try XCTUnwrap(nativeView(ComposerTextView.self, in: try XCTUnwrap(window.contentView)))
+        XCTAssertTrue(window.makeFirstResponder(initialEditor))
+        initialEditor.insertText("保持输入焦点", replacementRange: NSRange(location: NSNotFound, length: 0))
+        initialEditor.setMarkedText("pinyin", selectedRange: NSRange(location: 6, length: 0),
+                                    replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(initialEditor.hasMarkedText())
+
+        // Background polls changing unrelated snapshot fields (output / host telemetry) must not touch chatPaneState.
+        model.accept(core.change {
+            $0.agentOutput = "unrelated background tick"
+            $0.hostResources?.sampledAtMs &+= 2_000
+        })
+        XCTAssertEqual(model.chatPaneState, initialPaneState)
+
+        // Agent detaching/rebinding in the same conversation must not recreate ComposerTextView.
+        model.accept(core.change { $0.selectedAgent = nil })
+        try await Task.sleep(for: .milliseconds(40))
+        window.contentView?.layoutSubtreeIfNeeded()
+        model.accept(core.change { $0.selectedAgent = "rebound-agent" })
+        try await Task.sleep(for: .milliseconds(40))
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let currentEditor = try XCTUnwrap(nativeView(ComposerTextView.self, in: try XCTUnwrap(window.contentView)))
+        XCTAssertTrue(currentEditor === initialEditor, "ComposerTextView must survive agent rebinding within the same conversation")
+        XCTAssertTrue(window.firstResponder === initialEditor)
+        XCTAssertTrue(initialEditor.hasMarkedText())
+        XCTAssertEqual(model.draft, "保持输入焦点")
     }
 }

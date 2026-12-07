@@ -114,6 +114,191 @@ final class ChatTranscriptViewportTests: XCTestCase {
         try await fixture.growReply(by: 94)
         try await fixture.waitForLatest()
     }
+
+    @MainActor
+    func testStreamingGrowthAlignsInSameLayoutPassWithoutClipBounce() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+
+        var previousOffset = fixture.offset
+        for growth in [CGFloat(20), 32, 96, 144] {
+            let previousDocumentHeight = fixture.document.bounds.height
+            let expectedDocumentHeight = previousDocumentHeight + growth
+            fixture.model.revision += 1
+            fixture.model.replyGrowth += growth
+
+            // Pump AppKit layout and RunLoop turns until SwiftUI delivers the @Observable update;
+            // on every intermediate tick the clip must already stay aligned with the latest row.
+            for _ in 0..<250 {
+                fixture.window.layoutIfNeeded()
+                fixture.hosting.layoutSubtreeIfNeeded()
+                XCTAssertTrue(
+                    transcriptAtLatest(fixture.scrollView),
+                    "Expected same-frame tail alignment without clip lag. \(transcriptGeometry(in: fixture.scrollView))"
+                )
+                if fixture.document.bounds.height >= expectedDocumentHeight - 1 { break }
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002))
+            }
+            XCTAssertGreaterThanOrEqual(
+                fixture.document.bounds.height,
+                expectedDocumentHeight - 1,
+                "Expected streaming growth to reach the table document. \(transcriptGeometry(in: fixture.scrollView))"
+            )
+            let sameFrameOffset = fixture.offset
+            XCTAssertTrue(
+                transcriptAtLatest(fixture.scrollView),
+                "Expected same-frame tail alignment without post-frame bounce. \(transcriptGeometry(in: fixture.scrollView))"
+            )
+            XCTAssertEqual(sameFrameOffset, previousOffset + growth, accuracy: 2)
+
+            // Subsequent runloop turns must not snap or drift the clip origin further.
+            try await fixture.settle()
+            XCTAssertEqual(fixture.offset, sameFrameOffset, accuracy: 0.5)
+            previousOffset = fixture.offset
+        }
+    }
+
+    @MainActor
+    func testScrollbarDragUpDetachesFollowEvenWhileRealizingUnevenRows() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+
+        let draggedOffset = max(0, fixture.offset - 420)
+        fixture.scrollView.contentView.scroll(to: NSPoint(x: 0, y: draggedOffset))
+        fixture.scrollView.reflectScrolledClipView(fixture.scrollView.contentView)
+        try await fixture.settle()
+
+        let settledOffset = fixture.offset
+        XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
+
+        fixture.model.revision += 1
+        fixture.model.replyGrowth += 160
+        try await fixture.settle()
+        XCTAssertEqual(fixture.offset, settledOffset, accuracy: 2)
+        XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
+    }
+
+    @MainActor
+    func testScrollingUpThroughUnevenUnmeasuredRowsPreservesVisibleRowAnchor() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+
+        let gesture = try await fixture.beginLiveScroll()
+        var previousReplyY = try XCTUnwrap(fixture.replyYInViewport)
+        for _ in 0..<6 {
+            try fixture.scroll(.changed, vertical: 36)
+            try await fixture.settle()
+            if let replyY = fixture.replyYInViewport {
+                XCTAssertEqual(replyY, previousReplyY + 36, accuracy: 4,
+                               "Visible row must move smoothly by the wheel delta even as uneven rows above materialize")
+                previousReplyY = replyY
+            }
+        }
+        try await fixture.endLiveScroll(gesture)
+        try await fixture.settle()
+        XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
+    }
+
+    @MainActor
+    func testRubberBandOverscrollAtBottomDoesNotDetachFollow() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+
+        let gesture = try await fixture.beginLiveScroll()
+        try fixture.scroll(.changed, vertical: -40)
+        try await fixture.settle()
+        try await fixture.endLiveScroll(gesture)
+        try await fixture.settle()
+
+        try await fixture.growReply(by: 94)
+        try await fixture.waitForLatest()
+    }
+
+    @MainActor
+    func testVerticalWheelOverHorizontalTableScrollsOuterTranscript() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+
+        try await fixture.resizeReply(by: 120)
+        try await fixture.waitForLatest()
+
+        let horizontal = try XCTUnwrap(fixture.horizontalScroll)
+        let startOffset = fixture.offset
+
+        // Pure vertical scroll delivered to the nested horizontal ScrollView must scroll the outer transcript.
+        try fixture.scroll(.began, in: horizontal)
+        try fixture.scroll(.changed, vertical: 64, horizontal: 0, in: horizontal)
+        try await fixture.settle()
+        try fixture.scroll(.ended, in: horizontal)
+        try await fixture.settle()
+        let afterPureVertical = fixture.offset
+        XCTAssertLessThan(afterPureVertical, startOffset - 40)
+        XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
+        XCTAssertEqual(horizontal.documentVisibleRect.minX, 0, accuracy: 1)
+
+        // Slightly diagonal vertical scroll (typical trackpad jitter) must continue scrolling vertically.
+        try fixture.scroll(.began, in: horizontal)
+        try fixture.scroll(.changed, vertical: 48, horizontal: -3, in: horizontal)
+        try await fixture.settle()
+        try fixture.scroll(.ended, in: horizontal)
+        try await fixture.settle()
+        XCTAssertLessThan(fixture.offset, afterPureVertical - 30)
+        XCTAssertEqual(horizontal.documentVisibleRect.minX, 0, accuracy: 1)
+
+        // Genuine horizontal scroll on the nested ScrollView must still pan horizontally.
+        try fixture.scroll(.began, horizontal: -16, in: horizontal)
+        try await fixture.settle()
+        try fixture.scroll(.changed, vertical: 0, horizontal: -64, in: horizontal)
+        try await fixture.settle()
+        try fixture.scroll(.ended, in: horizontal)
+        try await fixture.settle()
+        XCTAssertGreaterThan(horizontal.documentVisibleRect.minX, 0)
+    }
+
+    @MainActor
+    func testScrollingUpAndDownNeverLeavesBlankRowHoles() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+        let tableView = try XCTUnwrap(fixture.document as? NSTableView)
+
+        func assertVisibleRowsAttached(_ phase: String, step: Int) {
+            let visible = tableView.rows(in: tableView.visibleRect)
+            XCTAssertGreaterThan(visible.length, 0, "Expected visible rows during \(phase) step \(step)")
+            for row in visible.location..<(visible.location + visible.length) where row < 240 {
+                let rowView = tableView.rowView(atRow: row, makeIfNecessary: false)
+                let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false)
+                XCTAssertNotNil(rowView, "Missing NSTableRowView at \(phase) step \(step) row \(row)")
+                XCTAssertNotNil(cell, "Missing cell view at \(phase) step \(step) row \(row)")
+                XCTAssertTrue(cell?.superview === rowView, "Detached cell superview at \(phase) step \(step) row \(row)")
+                XCTAssertEqual(cell?.isHidden, false, "Hidden cell at \(phase) step \(step) row \(row)")
+                XCTAssertGreaterThanOrEqual(cell?.bounds.height ?? 0, 1, "Zero-height cell at \(phase) step \(step) row \(row)")
+                let hosted = cell?.subviews.first
+                XCTAssertNotNil(hosted, "Missing hosted content view at \(phase) step \(step) row \(row)")
+                XCTAssertTrue(hosted?.superview === cell, "Detached hosted view at \(phase) step \(step) row \(row)")
+                XCTAssertGreaterThanOrEqual(hosted?.bounds.height ?? 0, 1, "Zero-height hosted view at \(phase) step \(step) row \(row)")
+            }
+        }
+
+        let upGesture = try await fixture.beginLiveScroll()
+        for step in 0..<24 {
+            try fixture.scroll(.changed, vertical: 48)
+            try await fixture.settle()
+            assertVisibleRowsAttached("up", step: step)
+        }
+        try await fixture.endLiveScroll(upGesture)
+        try await fixture.settle()
+        assertVisibleRowsAttached("up-end", step: 24)
+
+        let downGesture = try await fixture.beginLiveScroll()
+        for step in 0..<24 {
+            try fixture.scroll(.changed, vertical: -48)
+            try await fixture.settle()
+            assertVisibleRowsAttached("down", step: step)
+        }
+        try await fixture.endLiveScroll(downGesture)
+        try await fixture.settle()
+        assertVisibleRowsAttached("down-end", step: 24)
+    }
 }
 
 @MainActor
@@ -270,23 +455,36 @@ private struct UnevenTranscript: View {
     private let heights: [CGFloat] = [577, 20, 20, 203, 395, 20, 20, 20, 20, 908, 20, 96, 20]
     private let latest = 239
 
+    private struct Row: Identifiable, Equatable {
+        let id: Int
+        let height: CGFloat
+        let isLatest: Bool
+    }
+
     var body: some View {
-        ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "gesture"), revision: model.revision) { _ in
-            ForEach(0...latest, id: \.self) { index in
-                let height = heights[index % heights.count] + (index == latest ? model.replyGrowth : 0)
-                Group {
-                    if index == latest {
-                        ScrollView(.horizontal) {
-                            Text("Wide content in the latest reply").frame(width: 800, alignment: .leading)
-                        }.frame(height: 20)
-                    } else {
-                        Text("Message \(index)")
-                    }
+        let rows = (0...latest).map { index in
+            Row(
+                id: index,
+                height: heights[index % heights.count] + (index == latest ? model.replyGrowth : 0),
+                isLatest: index == latest
+            )
+        }
+        ChatTranscriptViewport(
+            scope: ChatTranscriptScope(host: "fixture", conversation: "gesture"),
+            rows: rows
+        ) { row, _ in
+            Group {
+                if row.isLatest {
+                    ScrollView(.horizontal) {
+                        Text("Wide content in the latest reply").frame(width: 800, alignment: .leading)
+                    }.frame(height: 20)
+                } else {
+                    Text("Message \(row.id)")
                 }
-                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
-                .background {
-                    if index == latest { TranscriptLayoutProbe(identifier: TranscriptScrollModel.replyProbe) }
-                }
+            }
+            .frame(maxWidth: .infinity, minHeight: row.height, maxHeight: row.height, alignment: .topLeading)
+            .background {
+                if row.isLatest { TranscriptLayoutProbe(identifier: TranscriptScrollModel.replyProbe) }
             }
         }
     }

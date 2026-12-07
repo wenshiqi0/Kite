@@ -75,6 +75,20 @@ enum ClientDiagnostic: Hashable, Identifiable {
     }
 }
 
+struct ChatPaneState: Equatable {
+    var destination = Destination(host: nil, agent: nil, conversation: "")
+    var working = false
+    var streamingMessageID: String?
+    var canOpenDesktop = false
+    var historyWaiting = false
+    var historyLoading = false
+    var historyFailed = false
+    var approval: ApprovalInfo?
+    var question: QuestionInfo?
+    var responsePhase: ResponsePhase = .idle
+    var failureDetails = ""
+}
+
 @MainActor @Observable
 final class ClientModel {
     private static let hostAliasesKey = "hostAliases"
@@ -83,8 +97,9 @@ final class ClientModel {
     private(set) var snapshot: CoreSnapshot?
     private var transcript = ChatTimeline()
     private(set) var messageRevision: UInt64 = 0
+    private(set) var chatPaneState = ChatPaneState()
     var chatEntries: [ChatEntry] { transcript.entries }
-    var streamingMessageID: String? { snapshot?.responsePhase == .responding ? transcript.lastAssistantID : nil }
+    var streamingMessageID: String? { chatPaneState.streamingMessageID }
     private var nativeFailure: NativeFailure?
     private var dismissedNativeFailure: UUID?
     private var dismissedCoreFailure: ClientDiagnostic?
@@ -97,7 +112,7 @@ final class ClientModel {
         let diagnostic = ClientDiagnostic.core(host: snapshot?.selectedHost, failure: failure)
         return diagnostic == dismissedCoreFailure ? nil : diagnostic
     }
-    private(set) var busy = false
+    private(set) var busy = false { didSet { refreshChatPaneState() } }
     var draft = ""
     var showArchived = false
     var clipboardEnabled: Bool { didSet { defaults.set(clipboardEnabled, forKey: "clipboardEnabled") } }
@@ -307,8 +322,29 @@ final class ClientModel {
         if previous.host != nextDestination.host || next.desktop.status != .streaming { desktopOperationRequested = false }
         snapshot = next
         if changed { synchronizeConversation() }
+        refreshChatPaneState()
         let enableInput = desktopOperating && NSApp.isActive && windowFocused
         if media.input.enabled != enableInput { media.input.enabled = enableInput }
+    }
+
+    private func refreshChatPaneState() {
+        let state = snapshot
+        let target = destination
+        let phase = state?.responsePhase ?? .idle
+        let next = ChatPaneState(
+            destination: target,
+            working: state?.agents.first { $0.id == target.agent }?.status == "working",
+            streamingMessageID: responseInProgress ? transcript.lastAssistantID : nil,
+            canOpenDesktop: connected && !busy,
+            historyWaiting: state?.history.waiting == true,
+            historyLoading: state?.history.loading == true,
+            historyFailed: state?.history.failed == true,
+            approval: target.agent != nil ? state?.approval : nil,
+            question: target.agent != nil ? state?.question : nil,
+            responsePhase: phase,
+            failureDetails: phase == .failed ? (state?.composer.details ?? "") : ""
+        )
+        if chatPaneState != next { chatPaneState = next }
     }
 
     private func synchronizeConversation() {

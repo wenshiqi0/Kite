@@ -12,6 +12,7 @@ struct ChatComposer: View {
 
     var body: some View {
         let target = model.destination
+        let scope = ChatTranscriptScope(host: target.host, conversation: target.conversation)
         let provider = model.composerProvider
         VStack(alignment: .leading, spacing: 8) {
             if let session = model.sessionNeedingResume {
@@ -40,10 +41,13 @@ struct ChatComposer: View {
                 drafts(composer, for: target)
             }
             ComposerEditor(text: model.draft, onEdit: { text in
-                guard model.destination == target else { return }
+                guard model.destination.host == scope.host, model.destination.conversation == scope.conversation else { return }
                 model.draft = text
-            }, onSubmit: { send(for: target) })
-                .id(target)
+            }, onSubmit: {
+                guard model.destination.host == scope.host, model.destination.conversation == scope.conversation else { return }
+                send(for: model.destination)
+            })
+                .id(scope)
                 .frame(height: 54).padding(4)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
             HStack(spacing: 12) {

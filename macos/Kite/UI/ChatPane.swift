@@ -5,53 +5,156 @@ struct ChatPane: View {
     var openDesktop: (() -> Void)?
 
     var body: some View {
-        let destination = model.destination
-        let state = model.snapshot
-        let working = state?.agents.first { $0.id == destination.agent }?.status == "working"
-        let context = destination.conversation.isEmpty ? nil : destination.conversation
         VStack(spacing: 0) {
-            ChatTranscriptViewport(
-                scope: ChatTranscriptScope(host: destination.host, conversation: destination.conversation),
-                revision: model.messageRevision,
-                request: model.questionReopenTarget,
-                didScrollToRequest: { model.clearQuestionReopen(for: $0) }
-            ) { hold in
-                if model.chatEntries.isEmpty, state?.approval == nil, state?.question == nil {
-                    Text(tr(state?.history.waiting == true ? "history_waiting" : "chat_no_messages"))
-                        .font(.callout).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity).padding(.vertical, 24)
-                }
-                ForEach(model.chatEntries) { entry in
-                    ChatEntryRow(model: model, entry: entry, context: context, working: working,
-                                 streamingID: model.streamingMessageID, inspect: hold,
-                                 openDesktop: model.connected && !model.busy ? openDesktop : nil)
-                }
-                if state?.history.loading == true { ProgressView().controlSize(.small) }
-                if state?.history.failed == true {
-                    Button(tr("retry_history")) { model.command { try await $0.retryHistory() } }
-                }
-                if let approval = state?.approval, destination.agent != nil {
-                    ApprovalCard(model: model, approval: approval, target: destination)
-                        .id(ChatRequestTarget(destination: destination, request: approval.id))
-                }
-                if let question = state?.question, destination.agent != nil {
-                    QuestionCard(model: model, question: question, target: destination)
-                        .id(ChatRequestTarget(destination: destination, request: question.id))
-                }
-                if let phase = state?.responsePhase, phase != .idle {
-                    if phase == .failed {
-                        ChatTurnFailure(details: state?.composer.details ?? "")
-                    } else {
-                        HStack(spacing: 8) {
-                            if phase != .waiting { ProgressView().controlSize(.small) }
-                            Text(phaseLabel(phase)).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
+            ChatTranscriptSection(model: model, openDesktop: openDesktop)
             Divider()
             ChatComposer(model: model)
         }.background(Color(nsColor: .textBackgroundColor))
+    }
+}
+
+private struct ChatTranscriptSection: View {
+    let model: ClientModel
+    var openDesktop: (() -> Void)?
+
+    private enum Row: Identifiable, Equatable {
+        case empty(waiting: Bool, loading: Bool)
+        case entry(ChatEntry, context: String?, working: Bool, streaming: Bool, canOpenDesktop: Bool)
+        case retryHistory
+        case approval(ApprovalInfo, target: Destination)
+        case question(QuestionInfo, target: Destination)
+        case failure(String)
+        case phase(ResponsePhase)
+
+        enum ID: Hashable {
+            case empty
+            case entry(ChatEntry.ID)
+            case retryHistory
+            case request(ChatRequestTarget)
+            case failure
+            case phase
+        }
+
+        var id: ID {
+            switch self {
+            case .empty: .empty
+            case .entry(let entry, _, _, _, _): .entry(entry.id)
+            case .retryHistory: .retryHistory
+            case .approval(let approval, let target): .request(ChatRequestTarget(destination: target, request: approval.id))
+            case .question(let question, let target): .request(ChatRequestTarget(destination: target, request: question.id))
+            case .failure: .failure
+            case .phase: .phase
+            }
+        }
+    }
+
+    var body: some View {
+        let pane = model.chatPaneState
+        let destination = pane.destination
+        let context = destination.conversation.isEmpty ? nil : destination.conversation
+        let entries = model.chatEntries
+        let rows = buildRows(pane: pane, destination: destination, context: context, entries: entries)
+        ChatTranscriptViewport(
+            scope: ChatTranscriptScope(host: destination.host, conversation: destination.conversation),
+            rows: rows,
+            scrollToID: model.questionReopenTarget.map { Row.ID.request($0) },
+            didScrollToID: { id in
+                if case .request(let target) = id {
+                    model.clearQuestionReopen(for: target)
+                }
+            }
+        ) { row, hold in
+            switch row {
+            case .empty(let waiting, let loading):
+                VStack(spacing: 10) {
+                    if loading { ProgressView().controlSize(.small) }
+                    Text(tr(waiting ? "history_waiting" : "chat_no_messages"))
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 24)
+            case .entry(let entry, let entryContext, let working, let streaming, let canOpenDesktop):
+                let streamingID: String? = if streaming, case .message(let item) = entry { item.id } else { nil }
+                ChatEntryRow(
+                    model: model,
+                    entry: entry,
+                    context: entryContext,
+                    working: working,
+                    streamingID: streamingID,
+                    inspect: hold,
+                    openDesktop: canOpenDesktop ? openDesktop : nil
+                )
+            case .retryHistory:
+                Button(tr("retry_history")) { model.command { try await $0.retryHistory() } }
+            case .approval(let approval, let target):
+                ApprovalCard(model: model, approval: approval, target: target)
+            case .question(let question, let target):
+                QuestionCard(model: model, question: question, target: target)
+            case .failure(let details):
+                ChatTurnFailure(details: details)
+            case .phase(let phase):
+                HStack(spacing: 8) {
+                    if phase != .waiting { ProgressView().controlSize(.small) }
+                    Text(phaseLabel(phase)).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if pane.historyLoading, !entries.isEmpty {
+                ProgressView().controlSize(.small)
+                    .padding(10)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func buildRows(
+        pane: ChatPaneState,
+        destination: Destination,
+        context: String?,
+        entries: [ChatEntry]
+    ) -> [Row] {
+        var rows: [Row] = []
+        rows.reserveCapacity(entries.count + 4)
+        if entries.isEmpty, pane.approval == nil, pane.question == nil {
+            rows.append(.empty(waiting: pane.historyWaiting, loading: pane.historyLoading))
+        }
+        let allowDesktop = pane.canOpenDesktop && openDesktop != nil
+        for entry in entries {
+            let entryWorking: Bool
+            let entryStreaming: Bool
+            let entryDesktop: Bool
+            switch entry {
+            case .message(let item):
+                entryWorking = false
+                entryStreaming = item.id == pane.streamingMessageID
+                entryDesktop = allowDesktop && item.blocks.contains { block in
+                    if case .tool(let tool) = block { return tool.computer }
+                    return false
+                }
+            case .work(let group):
+                entryWorking = pane.working && group.calls.contains { !$0.tool.complete }
+                entryStreaming = false
+                entryDesktop = allowDesktop && group.calls.contains { $0.tool.computer }
+            }
+            rows.append(.entry(entry, context: context, working: entryWorking, streaming: entryStreaming, canOpenDesktop: entryDesktop))
+        }
+        if pane.historyFailed {
+            rows.append(.retryHistory)
+        }
+        if let approval = pane.approval {
+            rows.append(.approval(approval, target: destination))
+        }
+        if let question = pane.question {
+            rows.append(.question(question, target: destination))
+        }
+        if pane.responsePhase != .idle {
+            if pane.responsePhase == .failed {
+                rows.append(.failure(pane.failureDetails))
+            } else {
+                rows.append(.phase(pane.responsePhase))
+            }
+        }
+        return rows
     }
 
     private func phaseLabel(_ phase: ResponsePhase) -> String {
