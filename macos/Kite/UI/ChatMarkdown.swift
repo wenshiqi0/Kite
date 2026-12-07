@@ -7,26 +7,40 @@ struct ChatMarkdown: View, Equatable {
     var allowsAttachmentLinks = false
     var expandedSpacing = false
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming)
+            == effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming)
+            && lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks
+            && lhs.expandedSpacing == rhs.expandedSpacing
+    }
+
     var body: some View {
         EquatableView(content: MarkdownDrawing(
-            source: source, streaming: streaming, allowsAttachmentLinks: allowsAttachmentLinks,
+            displaySource: effectiveChatMarkdownSource(source, streaming: streaming),
+            rawDisplaySource: normalizeChatMarkdown(source),
+            allowsAttachmentLinks: allowsAttachmentLinks,
             expandedSpacing: expandedSpacing
         ))
     }
 
     private struct MarkdownDrawing: View, Equatable {
-        let source: String
-        let streaming: Bool
+        let displaySource: String
+        let rawDisplaySource: String
         let allowsAttachmentLinks: Bool
         let expandedSpacing: Bool
 
         static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.source == rhs.source && lhs.streaming == rhs.streaming
-                && lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks && lhs.expandedSpacing == rhs.expandedSpacing
+            lhs.displaySource == rhs.displaySource
+                && lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks
+                && lhs.expandedSpacing == rhs.expandedSpacing
         }
 
         var body: some View {
-            let document = ChatMarkdownDocument(source: source, streaming: streaming, allowsAttachmentLinks: allowsAttachmentLinks)
+            let document = ChatMarkdownDocument(
+                effectiveSource: displaySource,
+                rawDisplaySource: rawDisplaySource,
+                allowsAttachmentLinks: allowsAttachmentLinks
+            )
             VStack(alignment: .leading, spacing: expandedSpacing ? 21 : 9) {
                 ForEach(document.sections) { section in
                     MarkdownBlocks(blocks: section.blocks, spacing: expandedSpacing ? 13 : 9)
@@ -169,23 +183,17 @@ struct ChatMarkdownDocument {
     }
 
     init(source: String, streaming: Bool = false, allowsAttachmentLinks: Bool = false) {
-        let display = normalizeChatMarkdown(source)
+        let rawDisplay = normalizeChatMarkdown(source)
+        let effective = effectiveChatMarkdownSource(source, streaming: streaming, normalized: rawDisplay)
+        self.init(effectiveSource: effective, rawDisplaySource: rawDisplay, allowsAttachmentLinks: allowsAttachmentLinks)
+    }
+
+    init(effectiveSource: String, rawDisplaySource: String, allowsAttachmentLinks: Bool = false) {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .full, appliesSourcePositionAttributes: true
         )
-        var parsed = (try? AttributedString(markdown: display, options: options)) ?? AttributedString(display)
-        if streaming, parsed.runs.last?.presentationIntent?.components.last?.kind == .paragraph {
-            let start = display.range(of: "\n\n", options: .backwards)?.upperBound ?? display.startIndex
-            let paragraph = display[start...]
-            if paragraph.hasPrefix("**"),
-               let first = paragraph.dropFirst(2).first, !first.isWhitespace,
-               !paragraph.dropFirst(2).contains("**"),
-               let completed = try? AttributedString(markdown: display + "**", options: options) {
-                parsed = completed
-            }
-        }
-
-        let sourceLines = display.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let parsed = (try? AttributedString(markdown: effectiveSource, options: options)) ?? AttributedString(rawDisplaySource)
+        let sourceLines = rawDisplaySource.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         var root = Block(id: 0, kind: .paragraph)
         var lastLeaf: Int?
         for run in parsed.runs {
@@ -493,6 +501,28 @@ extension String {
     fileprivate var trimmingOneTrailingNewline: String {
         last?.isNewline == true ? String(dropLast()) : self
     }
+}
+
+/// Compute the effective Markdown text rendered on screen so phase flips without visible text changes keep view identity.
+func effectiveChatMarkdownSource(_ source: String, streaming: Bool, normalized: String? = nil) -> String {
+    let display = normalized ?? normalizeChatMarkdown(source)
+    guard streaming else { return display }
+    let start = display.range(of: "\n\n", options: .backwards)?.upperBound ?? display.startIndex
+    let paragraph = display[start...]
+    guard paragraph.hasPrefix("**"),
+          let first = paragraph.dropFirst(2).first, !first.isWhitespace,
+          !paragraph.dropFirst(2).contains("**") else {
+        return display
+    }
+    let options = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .full, appliesSourcePositionAttributes: true
+    )
+    guard let parsed = try? AttributedString(markdown: display, options: options),
+          parsed.runs.last?.presentationIntent?.components.last?.kind == .paragraph,
+          (try? AttributedString(markdown: display + "**", options: options)) != nil else {
+        return display
+    }
+    return display + "**"
 }
 
 /// Match the Android display normalization for strong text ending in CJK punctuation.

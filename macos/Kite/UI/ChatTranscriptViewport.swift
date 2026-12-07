@@ -1,3 +1,5 @@
+import AppKit
+import Observation
 import SwiftUI
 
 struct ChatTranscriptScope: Hashable {
@@ -5,135 +7,142 @@ struct ChatTranscriptScope: Hashable {
     let conversation: String
 }
 
-private struct ChatTranscriptEnd: Hashable {
-    let scope: ChatTranscriptScope
-}
-
-struct ChatTailMeasurement: Equatable {
-    let scope: ChatTranscriptScope
-    let revision: UInt64
-    let content: CGRect
-    let viewportHeight: CGFloat
-    var footerBottom: CGFloat? = nil
-
-    var atLatest: Bool {
-        guard let footerBottom else { return false }
-        let bottom = content.minY + footerBottom
-        return bottom >= 0 && bottom <= viewportHeight + 2
-    }
-
-    var alignedWithLatest: Bool {
-        guard let footerBottom, atLatest else { return false }
-        return content.height <= viewportHeight + 2 || abs(content.minY + footerBottom - viewportHeight) <= 2
-    }
-}
+final class ChatTranscriptFooterView: NSView {}
 
 final class ChatTailTracker {
     private(set) var following = true
-    private var previous: ChatTailMeasurement?
+    private(set) var scope: ChatTranscriptScope?
+    private(set) var lastOffset: CGFloat = 0
+    private(set) var lastContentHeight: CGFloat = 0
+    private(set) var lastViewportHeight: CGFloat = 0
+    private(set) var isLiveScrolling = false
+    private var liveLastOffset: CGFloat = 0
 
-    var offersJump: Bool { !following && previous?.atLatest == false }
+    var maxOffset: CGFloat { max(0, lastContentHeight - lastViewportHeight) }
+    var isAtLatest: Bool { maxOffset <= 2 || lastOffset >= maxOffset - 2 }
+    var offersJump: Bool { !following && !isAtLatest }
 
-    func record(_ next: ChatTailMeasurement, userScrolled: Bool = false, positioning: Bool = false) -> Bool {
-        defer { previous = next }
-        guard let previous, previous.scope == next.scope else {
-            following = true
-            return !next.atLatest
-        }
-        let footerMoved = previous.footerBottom != nil && next.footerBottom != nil && previous.footerBottom != next.footerBottom
-        let layoutChanged = next.content.size != previous.content.size || next.viewportHeight != previous.viewportHeight || footerMoved
-        if next.atLatest {
-            // AppKit can clamp the clip to the bottom when the document or viewport changes size.
-            let movedToLatest = !previous.atLatest && next.content.minY < previous.content.minY && !layoutChanged
-            if userScrolled || movedToLatest { following = true }
-            return false
-        }
-        let leftLatest = userScrolled || (!positioning && !layoutChanged && next.content.minY > previous.content.minY + 2)
-        if following && !leftLatest {
-            let tailChanged = previous.revision != next.revision || previous.footerBottom != next.footerBottom
-            if layoutChanged || tailChanged { return true }
-        }
-        if leftLatest { following = false }
-        return false
+    func reset(scope: ChatTranscriptScope) {
+        self.scope = scope
+        following = true
+        lastOffset = 0
+        lastContentHeight = 0
+        lastViewportHeight = 0
+        isLiveScrolling = false
+        liveLastOffset = 0
     }
 
     func hold() { following = false }
     func jump() { following = true }
+
+    func syncGeometry(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
+        lastOffset = offset
+        lastContentHeight = contentHeight
+        lastViewportHeight = viewportHeight
+        if isLiveScrolling {
+            liveLastOffset = offset
+        }
+    }
+
+    func beginLiveScroll(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
+        let previousOffset = lastOffset
+        let maxY = max(0, contentHeight - viewportHeight)
+        isLiveScrolling = true
+        liveLastOffset = offset
+        if offset < min(previousOffset, maxY) - 0.1 && offset < maxY - 0.5 {
+            following = false
+        } else if offset > previousOffset + 0.1 && offset >= maxY - 2 {
+            following = true
+        }
+        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+    }
+
+    func didLiveScroll(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
+        let maxY = max(0, contentHeight - viewportHeight)
+        if offset < min(liveLastOffset, maxY) - 0.1 && offset < maxY - 0.5 {
+            following = false
+        } else if offset > liveLastOffset + 0.1 && offset >= maxY - 2 {
+            following = true
+        }
+        liveLastOffset = offset
+        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+    }
+
+    @discardableResult
+    func endLiveScroll(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) -> Bool {
+        isLiveScrolling = false
+        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+        return following && !isAtLatest
+    }
+
+    func didNonLiveBoundsChange(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
+        let maxY = max(0, contentHeight - viewportHeight)
+        let shrunk = contentHeight < lastContentHeight - 0.5 || viewportHeight > lastViewportHeight + 0.5
+        if following && !shrunk && offset < maxY - 2 && offset < lastOffset - 0.5 {
+            following = false
+        } else if !following && !shrunk && maxY > 2 && offset >= maxY - 2 && offset > lastOffset + 0.5 {
+            following = true
+        }
+        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+    }
 }
 
-struct ChatTranscriptViewport<Content: View>: View {
+struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: View {
     let scope: ChatTranscriptScope
-    let revision: UInt64
+    let rows: [Row]
     var contentInset: CGFloat = 16
-    var request: ChatRequestTarget?
-    var didScrollToRequest: (ChatRequestTarget) -> Void = { _ in }
-    @ViewBuilder let content: (_ hold: @escaping () -> Void) -> Content
-    @State private var tail = ChatTailTracker()
-    @State private var nativeScroll = ChatNativeScroll()
+    var rowSpacing: CGFloat = 12
+    var scrollToID: Row.ID? = nil
+    var didScrollToID: (Row.ID) -> Void = { _ in }
+    @ViewBuilder let rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
+
+    @State private var controls = ChatTranscriptControls()
 
     var body: some View {
-        ScrollViewReader { proxy in
-            let scrollToLatest: (ChatTranscriptScope) -> Void = { scope in
-                proxy.scrollTo(ChatTranscriptEnd(scope: scope), anchor: .bottom)
-            }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    content {
-                        tail.hold()
-                        nativeScroll.refresh(tail, scrollToLatest: scrollToLatest)
-                    }
-                    ChatTranscriptFooter(scope: scope, nativeScroll: nativeScroll)
-                        .frame(height: 28 + contentInset)
-                        .accessibilityHidden(true)
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView(axis: .vertical)) } action: { _ in
-                            nativeScroll.observer?.report()
-                        }
-                        .id(ChatTranscriptEnd(scope: scope))
-                }
-                .id(scope)
-                .padding(.horizontal, contentInset).padding(.top, contentInset)
-                .background(alignment: .topLeading) {
-                    ChatClipViewObserver(scope: scope, revision: revision, nativeScroll: nativeScroll) { scroll, measurement, isLiveScrolling, userScrolled in
-                        nativeScroll.observe(scroll, measurement: measurement, isLiveScrolling: isLiveScrolling)
-                        let needsFollow = tail.record(measurement, userScrolled: userScrolled, positioning: nativeScroll.isPositioning)
-                        if measurement.alignedWithLatest || !tail.following {
-                            nativeScroll.cancel(in: scope)
-                        } else if needsFollow {
-                            nativeScroll.requestFollow(in: scope)
-                        }
-                        nativeScroll.refresh(tail, scrollToLatest: scrollToLatest)
-                    }
-                    .frame(width: 1, height: 1).allowsHitTesting(false).accessibilityHidden(true)
-                }
-            }
-            .onChange(of: request) { _, request in
-                if let request {
-                    tail.hold()
-                    nativeScroll.cancel(in: scope)
-                    proxy.scrollTo(request, anchor: .bottom)
-                    didScrollToRequest(request)
-                    nativeScroll.refresh(tail, scrollToLatest: scrollToLatest)
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                ChatLatestButton(scroll: nativeScroll) {
-                    tail.jump()
-                    nativeScroll.cancel(in: scope)
-                    nativeScroll.requestFollow(in: scope)
-                    nativeScroll.refresh(tail, scrollToLatest: scrollToLatest)
-                }
+        ChatTranscriptTableRepresentable(
+            scope: scope,
+            rows: rows,
+            contentInset: contentInset,
+            rowSpacing: rowSpacing,
+            scrollToID: scrollToID,
+            didScrollToID: didScrollToID,
+            controls: controls,
+            rowContent: rowContent
+        )
+        .overlay(alignment: .bottomTrailing) {
+            ChatLatestButton(controls: controls)
+        }
+    }
+}
+
+@MainActor @Observable
+private final class ChatTranscriptControls {
+    private(set) var showJump = false
+    @ObservationIgnored var jumpAction: (() -> Void)?
+    @ObservationIgnored private var scheduled = false
+    @ObservationIgnored private var pendingShowJump = false
+
+    func updateShowJump(_ next: Bool) {
+        pendingShowJump = next
+        guard showJump != next, !scheduled else { return }
+        scheduled = true
+        Task { @MainActor in
+            scheduled = false
+            if showJump != pendingShowJump {
+                showJump = pendingShowJump
             }
         }
     }
 }
 
 private struct ChatLatestButton: View {
-    let scroll: ChatNativeScroll
-    let jump: () -> Void
+    let controls: ChatTranscriptControls
 
     var body: some View {
-        if scroll.showJump {
-            Button(action: jump) {
+        if controls.showJump {
+            Button {
+                controls.jumpAction?()
+            } label: {
                 Image(systemName: "arrow.down")
                     .font(.callout.weight(.semibold)).foregroundStyle(Color.primary)
                     .frame(width: 34, height: 34)
@@ -149,343 +158,953 @@ private struct ChatLatestButton: View {
     }
 }
 
-@MainActor @Observable
-private final class ChatNativeScroll {
-    @ObservationIgnored private weak var scroll: NSScrollView?
-    @ObservationIgnored weak var observer: ChatClipViewObserver.ObserverView?
-    @ObservationIgnored weak var footer: ChatTranscriptFooterView?
-    @ObservationIgnored private var measurement: ChatTailMeasurement?
-    @ObservationIgnored private var isLiveScrolling = false
-    @ObservationIgnored private var pendingFollow: ChatTranscriptScope?
-    @ObservationIgnored private var attemptedLayouts: Set<FollowLayout> = []
-    @ObservationIgnored private var lastAttempt: FollowLayout?
-    @ObservationIgnored private var refreshScheduled = false
-    @ObservationIgnored private var retryTask: Task<Void, Never>?
-    @ObservationIgnored private var retryScope: ChatTranscriptScope?
-    private(set) var showJump = false
+private struct ChatTranscriptCellBody<Content: View>: View {
+    let rowID: AnyHashable
+    let width: CGFloat
+    let colorScheme: ColorScheme
+    let openURL: OpenURLAction
+    let content: Content
 
-    var isPositioning: Bool { pendingFollow != nil && lastAttempt != nil && !isLiveScrolling }
-
-    func observe(_ scroll: NSScrollView, measurement: ChatTailMeasurement, isLiveScrolling: Bool) {
-        if let scope = self.measurement?.scope, scope != measurement.scope {
-            cancel(in: scope)
-        }
-        if self.measurement?.revision != measurement.revision || (self.isLiveScrolling && !isLiveScrolling) {
-            attemptedLayouts.removeAll(keepingCapacity: true)
-        }
-        self.scroll = scroll
-        self.measurement = measurement
-        self.isLiveScrolling = isLiveScrolling
-    }
-
-    func requestFollow(in scope: ChatTranscriptScope) { pendingFollow = scope }
-
-    func refresh(_ tail: ChatTailTracker, scrollToLatest: @escaping (ChatTranscriptScope) -> Void) {
-        guard !refreshScheduled, nextFollow != nil || showJump != tail.offersJump else { return }
-        refreshScheduled = true
-        // Clip and document notifications can arrive together while AppKit is laying out.
-        Task { @MainActor in
-            refreshScheduled = false
-            if tail.following, let (measurement, layout) = nextFollow, let scroll, scroll.documentView != nil {
-                attemptedLayouts.insert(layout)
-                lastAttempt = layout
-                if let footerBottom = measurement.footerBottom {
-                    align(footerBottom, measurement: measurement, in: scroll)
-                } else {
-                    scrollToLatest(measurement.scope)
-                    scheduleFollowRetry(in: measurement.scope, tail: tail, scrollToLatest: scrollToLatest)
-                }
-            } else if !tail.following, let pendingFollow {
-                cancel(in: pendingFollow)
-            }
-            if showJump != tail.offersJump { showJump = tail.offersJump }
-        }
-    }
-
-    func cancel(in scope: ChatTranscriptScope) {
-        if retryScope == scope {
-            retryTask?.cancel()
-            retryTask = nil
-            retryScope = nil
-        }
-        guard pendingFollow == scope else { return }
-        pendingFollow = nil
-        attemptedLayouts.removeAll(keepingCapacity: true)
-        lastAttempt = nil
-    }
-
-    private var nextFollow: (ChatTailMeasurement, FollowLayout)? {
-        guard !isLiveScrolling, let measurement, pendingFollow == measurement.scope else { return nil }
-        let layout = FollowLayout(measurement)
-        guard !attemptedLayouts.contains(layout) else { return nil }
-        return (measurement, layout)
-    }
-
-    private func scheduleFollowRetry(
-        in scope: ChatTranscriptScope,
-        tail: ChatTailTracker,
-        scrollToLatest: @escaping (ChatTranscriptScope) -> Void
-    ) {
-        guard retryScope != scope || retryTask == nil else { return }
-        retryTask?.cancel()
-        retryScope = scope
-        retryTask = Task { @MainActor [weak self] in
-            var step = 0
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(25))
-                guard let self, !Task.isCancelled, tail.following, !self.isLiveScrolling,
-                      self.pendingFollow == scope, let measurement = self.measurement,
-                      measurement.scope == scope else { break }
-                self.observer?.report()
-                guard self.pendingFollow == scope, tail.following, !self.isLiveScrolling,
-                      let latest = self.measurement, latest.scope == scope,
-                      !latest.alignedWithLatest, let scroll = self.scroll,
-                      scroll.documentView != nil else { break }
-                step += 1
-                self.lastAttempt = FollowLayout(latest)
-                if let footerBottom = latest.footerBottom {
-                    self.align(footerBottom, measurement: latest, in: scroll)
-                } else {
-                    if step % 2 == 1 {
-                        scrollToLatest(scope)
-                    } else {
-                        let currentOffset = max(0, -latest.content.minY)
-                        let maxOffset = max(0, latest.content.height - latest.viewportHeight)
-                        if currentOffset >= maxOffset - 2 {
-                            // Overshot into overestimated LazyVStack space; probe mid-stack to refine height.
-                            self.align(latest.content.height * 0.35 + latest.viewportHeight, measurement: latest, in: scroll)
-                        } else {
-                            let stepDistance = max(latest.viewportHeight * 4, (maxOffset - currentOffset) * 0.5)
-                            let targetBottom = min(latest.content.height, currentOffset + stepDistance + latest.viewportHeight)
-                            self.align(targetBottom, measurement: latest, in: scroll)
-                        }
-                    }
-                    scroll.contentView.needsLayout = true
-                    scroll.documentView?.needsLayout = true
-                    scroll.layoutSubtreeIfNeeded()
-                    scroll.window?.displayIfNeeded()
-                }
-            }
-            if let self, self.retryScope == scope {
-                self.retryTask = nil
-                self.retryScope = nil
-            }
-        }
-    }
-
-    private func align(_ bottom: CGFloat, measurement: ChatTailMeasurement, in scroll: NSScrollView) {
-        guard let document = scroll.documentView else { return }
-        let offset = max(0, bottom - measurement.viewportHeight)
-        let distance = offset + measurement.content.minY
-        guard abs(distance) > 2 else { return }
-        let clip = scroll.contentView
-        let y = clip.bounds.minY + (document.isFlipped ? distance : -distance)
-        clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
-        scroll.reflectScrolledClipView(clip)
-    }
-
-    private struct FollowLayout: Hashable {
-        let revision: UInt64
-        let width: CGFloat
-        let height: CGFloat
-        let viewportHeight: CGFloat
-        let footerBottom: CGFloat?
-
-        init(_ measurement: ChatTailMeasurement) {
-            revision = measurement.revision
-            width = measurement.content.width
-            height = measurement.content.height
-            viewportHeight = measurement.viewportHeight
-            footerBottom = measurement.footerBottom
-        }
+    var body: some View {
+        content
+            .frame(width: width > 0 ? width : nil, alignment: .topLeading)
+            .frame(maxWidth: width > 0 ? nil : .infinity, alignment: .topLeading)
+            .id(rowID)
+            .tint(Color(red: 0.25, green: 0.78, blue: 0.77))
+            .environment(\.colorScheme, colorScheme)
+            .environment(\.openURL, openURL)
     }
 }
 
-final class ChatTranscriptFooterView: NSView {
-    var scope: ChatTranscriptScope?
-    var onLayout: (() -> Void)?
-    private var lastFrameInDocument: CGRect?
+private final class TranscriptTableView: NSTableView {
+    override var acceptsFirstResponder: Bool { false }
+}
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        notifyIfNeeded()
+private final class TranscriptScrollView: NSScrollView {
+    override class var isCompatibleWithResponsiveScrolling: Bool { false }
+    var onLayoutWillRun: (() -> Void)?
+    var onLayoutDidRun: (() -> Void)?
+
+    override func layout() {
+        if let table = documentView as? NSTableView,
+           let column = table.tableColumns.first,
+           contentSize.width > 0,
+           abs(column.width - contentSize.width) > 0.5 {
+            column.width = contentSize.width
+        }
+        onLayoutWillRun?()
+        super.layout()
+        onLayoutDidRun?()
     }
+}
+
+private final class TranscriptHostingController<Content: View>: NSHostingController<Content> {
+    var onViewDidLayout: (() -> Void)?
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        onViewDidLayout?()
+    }
+}
+
+private final class TranscriptCellView<Content: View>: NSTableCellView {
+    let hostingController: TranscriptHostingController<Content>
+    var topInset: CGFloat = 0
+    var bottomInset: CGFloat = 0
+    var horizontalInset: CGFloat = 16
+    var rowID: AnyHashable?
+
+    override var isFlipped: Bool { true }
+
+    init(rootView: Content) {
+        hostingController = TranscriptHostingController(rootView: rootView)
+        hostingController.sizingOptions = []
+        super.init(frame: .zero)
+        addSubview(hostingController.view)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
 
     override func layout() {
         super.layout()
-        notifyIfNeeded()
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        notifyIfNeeded()
-    }
-
-    override func setFrameOrigin(_ newOrigin: NSPoint) {
-        super.setFrameOrigin(newOrigin)
-        notifyIfNeeded()
-    }
-
-    private func notifyIfNeeded() {
-        guard !bounds.isEmpty, let document = enclosingScrollView?.documentView, isDescendant(of: document) else {
-            lastFrameInDocument = nil
-            return
+        let target = NSRect(
+            x: horizontalInset,
+            y: topInset,
+            width: max(1, bounds.width - 2 * horizontalInset),
+            height: max(1, bounds.height - topInset - bottomInset)
+        )
+        if hostingController.view.frame != target {
+            hostingController.view.frame = target
         }
-        let frame = convert(bounds, to: document)
-        guard frame != lastFrameInDocument else { return }
-        lastFrameInDocument = frame
-        onLayout?()
+    }
+
+    func measureContentHeight(forWidth width: CGFloat) -> CGFloat {
+        let measured = hostingController.sizeThatFits(
+            in: CGSize(width: max(1, width), height: .greatestFiniteMagnitude)
+        ).height
+        return max(1, measured.isFinite ? ceil(measured) : ChatTranscriptLayoutConstants.estimatedRowHeight)
     }
 }
 
-private struct ChatTranscriptFooter: NSViewRepresentable {
-    let scope: ChatTranscriptScope
-    let nativeScroll: ChatNativeScroll
-
-    func makeNSView(context: Context) -> ChatTranscriptFooterView {
-        let view = ChatTranscriptFooterView()
-        configure(view)
-        return view
-    }
-
-    func updateNSView(_ view: ChatTranscriptFooterView, context: Context) {
-        configure(view)
-    }
-
-    private func configure(_ view: ChatTranscriptFooterView) {
-        view.scope = scope
-        view.onLayout = { [weak nativeScroll] in nativeScroll?.observer?.report() }
-        nativeScroll.footer = view
-    }
+private enum ChatTranscriptLayoutConstants {
+    static let rowCellID = NSUserInterfaceItemIdentifier("ChatTranscriptRowCell")
+    static let footerCellID = NSUserInterfaceItemIdentifier("ChatTranscriptFooterCell")
+    static let estimatedRowHeight: CGFloat = 28
 }
 
-private struct ChatClipViewObserver: NSViewRepresentable {
+private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, RowContent: View>: NSViewRepresentable {
     let scope: ChatTranscriptScope
-    let revision: UInt64
-    let nativeScroll: ChatNativeScroll
-    let moved: (NSScrollView, ChatTailMeasurement, Bool, Bool) -> Void
+    let rows: [Row]
+    let contentInset: CGFloat
+    let rowSpacing: CGFloat
+    let scrollToID: Row.ID?
+    let didScrollToID: (Row.ID) -> Void
+    let controls: ChatTranscriptControls
+    let rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
 
-    func makeNSView(context: Context) -> ObserverView {
-        let view = ObserverView()
-        configure(view)
-        return view
+    func makeCoordinator() -> Coordinator {
+        Coordinator(controls: controls, rowContent: rowContent, didScrollToID: didScrollToID)
     }
 
-    func updateNSView(_ view: ObserverView, context: Context) {
-        configure(view)
-        view.connect()
+    func makeNSView(context: Context) -> TranscriptScrollView {
+        let scrollView = TranscriptScrollView()
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.verticalScrollElasticity = .allowed
+        scrollView.horizontalScrollElasticity = .none
+
+        let tableView = TranscriptTableView()
+        tableView.headerView = nil
+        tableView.style = .plain
+        tableView.backgroundColor = .clear
+        tableView.selectionHighlightStyle = .none
+        tableView.allowsEmptySelection = true
+        tableView.allowsMultipleSelection = false
+        tableView.focusRingType = .none
+        tableView.intercellSpacing = .zero
+        tableView.usesAutomaticRowHeights = false
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ChatTranscriptColumn"))
+        column.resizingMask = .autoresizingMask
+        tableView.addTableColumn(column)
+
+        let coordinator = context.coordinator
+        tableView.dataSource = coordinator
+        tableView.delegate = coordinator
+        scrollView.documentView = tableView
+
+        coordinator.attach(scrollView: scrollView, tableView: tableView)
+        coordinator.apply(
+            scope: scope,
+            rows: rows,
+            contentInset: contentInset,
+            rowSpacing: rowSpacing,
+            scrollToID: scrollToID,
+            didScrollToID: didScrollToID,
+            rowContent: rowContent,
+            colorScheme: context.environment.colorScheme,
+            openURL: context.environment.openURL
+        )
+        return scrollView
     }
 
-    private func configure(_ view: ObserverView) {
-        nativeScroll.observer = view
-        view.nativeScroll = nativeScroll
-        view.scope = scope
-        view.revision = revision
-        view.moved = moved
+    func updateNSView(_ scrollView: TranscriptScrollView, context: Context) {
+        context.coordinator.apply(
+            scope: scope,
+            rows: rows,
+            contentInset: contentInset,
+            rowSpacing: rowSpacing,
+            scrollToID: scrollToID,
+            didScrollToID: didScrollToID,
+            rowContent: rowContent,
+            colorScheme: context.environment.colorScheme,
+            openURL: context.environment.openURL
+        )
     }
 
-    final class ObserverView: NSView {
-        var moved: ((NSScrollView, ChatTailMeasurement, Bool, Bool) -> Void)?
-        weak var nativeScroll: ChatNativeScroll?
-        var scope: ChatTranscriptScope?
-        var revision: UInt64 = 0
-        private weak var scroll: NSScrollView?
-        private weak var clip: NSClipView?
-        private weak var document: NSView?
-        private var isLiveScrolling = false
-        private var liveOffset: CGFloat?
-        private var pendingUserArrival: ChatTailMeasurement?
+    @MainActor
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+        private let controls: ChatTranscriptControls
+        private var rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
+        private var didScrollToID: (Row.ID) -> Void
+        private var colorScheme: ColorScheme = .dark
+        private var openURL: OpenURLAction = OpenURLAction { _ in .systemAction }
 
-        override func viewDidMoveToSuperview() {
-            super.viewDidMoveToSuperview()
-            connect()
+        private weak var scrollView: TranscriptScrollView?
+        private weak var tableView: TranscriptTableView?
+
+        private let tracker = ChatTailTracker()
+        private var scope: ChatTranscriptScope?
+        private var rows: [Row] = []
+        private var contentInset: CGFloat = 16
+        private var rowSpacing: CGFloat = 12
+        private var heightCache: [Row.ID: CGFloat] = [:]
+        private var measuredWidth: CGFloat = 0
+        private var pendingHeightRows = IndexSet()
+        private var pendingHeightFromDataDiff = false
+        private var asyncFlushScheduled = false
+
+        private var adjustingClip = false
+        private var isUpdatingCell = false
+        private var isFlushingHeights = false
+        private var needsInitialBottomAlignment = true
+        private var lastHandledScrollToID: Row.ID?
+        private var pendingScrollToID: Row.ID?
+
+        init(
+            controls: ChatTranscriptControls,
+            rowContent: @escaping (_ row: Row, _ hold: @escaping () -> Void) -> RowContent,
+            didScrollToID: @escaping (Row.ID) -> Void
+        ) {
+            self.controls = controls
+            self.rowContent = rowContent
+            self.didScrollToID = didScrollToID
         }
 
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            connect()
+        deinit {
+            NotificationCenter.default.removeObserver(self)
         }
 
-        func connect() {
-            let nextScroll = enclosingScrollView
-            let nextClip = nextScroll?.contentView
-            let nextDocument = nextScroll?.documentView
-            if nextScroll !== scroll || nextClip !== clip || nextDocument !== document {
-                let center = NotificationCenter.default
-                center.removeObserver(self)
-                scroll = nextScroll
-                clip = nextClip
-                document = nextDocument
-                isLiveScrolling = false
-                liveOffset = nil
-                pendingUserArrival = nil
-                if let scroll, let clip, let document {
-                    clip.postsBoundsChangedNotifications = true
-                    document.postsFrameChangedNotifications = true
-                    center.addObserver(self, selector: #selector(scrollChanged(_:)), name: NSView.boundsDidChangeNotification, object: clip)
-                    center.addObserver(self, selector: #selector(scrollChanged(_:)), name: NSView.frameDidChangeNotification, object: document)
-                    center.addObserver(self, selector: #selector(liveScrollStarted(_:)), name: NSScrollView.willStartLiveScrollNotification, object: scroll)
-                    center.addObserver(self, selector: #selector(liveScrollMoved(_:)), name: NSScrollView.didLiveScrollNotification, object: scroll)
-                    center.addObserver(self, selector: #selector(liveScrollEnded(_:)), name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+        private var footerHeight: CGFloat { 28 + contentInset }
+
+        private var currentContentWidth: CGFloat {
+            guard let scrollView else { return 0 }
+            let width = scrollView.contentSize.width > 0 ? scrollView.contentSize.width : (tableView?.bounds.width ?? 0)
+            return max(0, width - 2 * contentInset)
+        }
+
+        private var contentTotalHeight: CGFloat {
+            guard let tableView, !rows.isEmpty else { return 0 }
+            let footerRow = rows.count
+            guard footerRow < tableView.numberOfRows else { return tableView.bounds.height }
+            return tableView.rect(ofRow: footerRow).maxY
+        }
+
+        private func topInset(forRow row: Int) -> CGFloat {
+            row == 0 ? contentInset : 0
+        }
+
+        private func bottomInset(forRow row: Int) -> CGFloat {
+            row < rows.count - 1 ? rowSpacing : 0
+        }
+
+        private func rowIndex(for id: Row.ID) -> Int? {
+            rows.firstIndex { $0.id == id }
+        }
+
+        private func makeCellBody(for row: Row, width: CGFloat) -> ChatTranscriptCellBody<RowContent> {
+            ChatTranscriptCellBody(
+                rowID: AnyHashable(row.id),
+                width: width,
+                colorScheme: colorScheme,
+                openURL: openURL,
+                content: rowContent(row) { [weak self] in self?.hold() }
+            )
+        }
+
+        func attach(scrollView: TranscriptScrollView, tableView: TranscriptTableView) {
+            self.scrollView = scrollView
+            self.tableView = tableView
+
+            scrollView.contentView.postsBoundsChangedNotifications = true
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(boundsDidChange(_:)), name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+            center.addObserver(self, selector: #selector(willStartLiveScroll(_:)), name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
+            center.addObserver(self, selector: #selector(didLiveScroll(_:)), name: NSScrollView.didLiveScrollNotification, object: scrollView)
+            center.addObserver(self, selector: #selector(didEndLiveScroll(_:)), name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
+
+            scrollView.onLayoutWillRun = { [weak self] in self?.handleLayoutWillRun() }
+            scrollView.onLayoutDidRun = { [weak self] in self?.handleLayoutDidRun() }
+            controls.jumpAction = { [weak self] in self?.jumpToLatest() }
+        }
+
+        func apply(
+            scope: ChatTranscriptScope,
+            rows: [Row],
+            contentInset: CGFloat,
+            rowSpacing: CGFloat,
+            scrollToID: Row.ID?,
+            didScrollToID: @escaping (Row.ID) -> Void,
+            rowContent: @escaping (_ row: Row, _ hold: @escaping () -> Void) -> RowContent,
+            colorScheme: ColorScheme,
+            openURL: OpenURLAction
+        ) {
+            let appearanceChanged = self.colorScheme != colorScheme
+            self.rowContent = rowContent
+            self.didScrollToID = didScrollToID
+            self.colorScheme = colorScheme
+            self.openURL = openURL
+
+            let scopeChanged = self.scope != scope
+            let metricsChanged = self.contentInset != contentInset || self.rowSpacing != rowSpacing
+            self.contentInset = contentInset
+            self.rowSpacing = rowSpacing
+
+            if scopeChanged || metricsChanged {
+                self.scope = scope
+                tracker.reset(scope: scope)
+                heightCache.removeAll(keepingCapacity: true)
+                pendingHeightRows.removeAll()
+                pendingHeightFromDataDiff = false
+                lastHandledScrollToID = nil
+                pendingScrollToID = nil
+                self.rows = rows
+                needsInitialBottomAlignment = true
+                reloadTableAndSettle()
+            } else if self.rows != rows || appearanceChanged {
+                applyRowUpdate(from: self.rows, to: rows, forceRefreshVisible: appearanceChanged)
+            }
+
+            if let scrollToID {
+                if scrollToID != lastHandledScrollToID {
+                    pendingScrollToID = scrollToID
+                    performPendingScrollToIDIfReady()
+                }
+            } else {
+                lastHandledScrollToID = nil
+                pendingScrollToID = nil
+            }
+        }
+
+        private func hold() {
+            tracker.hold()
+            refreshJumpControl()
+        }
+
+        private func jumpToLatest() {
+            tracker.jump()
+            settleToLatest()
+            refreshJumpControl()
+        }
+
+        private func refreshJumpControl() {
+            controls.updateShowJump(tracker.offersJump)
+        }
+
+        private func syncTrackerGeometry() {
+            guard let scrollView else { return }
+            tracker.syncGeometry(
+                offset: scrollView.contentView.bounds.minY,
+                contentHeight: contentTotalHeight,
+                viewportHeight: scrollView.contentView.bounds.height
+            )
+            refreshJumpControl()
+        }
+
+        private func reloadTableAndSettle() {
+            guard let scrollView, let tableView else { return }
+            withImmediateLayout {
+                tableView.reloadData()
+            }
+            if scrollView.contentView.bounds.height > 0 && currentContentWidth > 0 {
+                measuredWidth = currentContentWidth
+                if !rows.isEmpty {
+                    settleToLatest()
+                } else {
+                    needsInitialBottomAlignment = false
+                    syncTrackerGeometry()
+                }
+            } else {
+                syncTrackerGeometry()
+            }
+        }
+
+        private func applyRowUpdate(from oldRows: [Row], to newRows: [Row], forceRefreshVisible: Bool) {
+            guard let scrollView, let tableView else {
+                rows = newRows
+                return
+            }
+
+            if oldRows.isEmpty || newRows.isEmpty {
+                rows = newRows
+                heightCache.removeAll(keepingCapacity: true)
+                pendingHeightRows.removeAll()
+                pendingHeightFromDataDiff = false
+                withImmediateLayout {
+                    tableView.reloadData()
+                }
+                if !newRows.isEmpty && tracker.following && !tracker.isLiveScrolling {
+                    settleToLatest()
+                } else {
+                    syncTrackerGeometry()
+                }
+                return
+            }
+
+            let contentWidth = currentContentWidth
+            let sameIDs = oldRows.count == newRows.count && zip(oldRows, newRows).allSatisfy { $0.id == $1.id }
+            if sameIDs {
+                rows = newRows
+                var changedHeights = IndexSet()
+                for index in newRows.indices where forceRefreshVisible || oldRows[index] != newRows[index] {
+                    if let cell = tableView.view(atColumn: 0, row: index, makeIfNecessary: false) as? TranscriptCellView<ChatTranscriptCellBody<RowContent>> {
+                        if updateCell(cell, forRow: index, contentWidth: contentWidth) {
+                            changedHeights.insert(index)
+                        }
+                    } else {
+                        heightCache.removeValue(forKey: newRows[index].id)
+                    }
+                }
+                if !changedHeights.isEmpty {
+                    applyHeightChanges(changedHeights, preserveVisualAnchor: true)
+                } else {
+                    syncTrackerGeometry()
+                }
+                return
+            }
+
+            let pureTailAppend = oldRows.count < newRows.count && zip(oldRows, newRows).allSatisfy { $0.id == $1.id }
+            if pureTailAppend {
+                let oldCount = oldRows.count
+                rows = newRows
+                var changedHeights = IndexSet()
+                for index in 0..<oldCount {
+                    let isFormerLast = index == oldCount - 1
+                    let needsContentUpdate = forceRefreshVisible || oldRows[index] != newRows[index]
+                    if let cell = tableView.view(atColumn: 0, row: index, makeIfNecessary: false) as? TranscriptCellView<ChatTranscriptCellBody<RowContent>> {
+                        if needsContentUpdate || isFormerLast {
+                            let heightChanged = updateCell(cell, forRow: index, contentWidth: contentWidth)
+                            if heightChanged || isFormerLast {
+                                changedHeights.insert(index)
+                            }
+                        }
+                    } else {
+                        if needsContentUpdate { heightCache.removeValue(forKey: newRows[index].id) }
+                        if isFormerLast { changedHeights.insert(index) }
+                    }
+                }
+
+                let inserted = IndexSet(oldCount..<newRows.count)
+                let anchor = captureAnchorIfNeeded(excluding: changedHeights)
+                withImmediateLayout {
+                    tableView.beginUpdates()
+                    tableView.insertRows(at: inserted, withAnimation: [])
+                    tableView.endUpdates()
+                    if !changedHeights.isEmpty {
+                        tableView.noteHeightOfRows(withIndexesChanged: changedHeights)
+                    }
+                }
+
+                if tracker.following && !tracker.isLiveScrolling {
+                    settleToLatest()
+                } else {
+                    if let anchor, hasRowAboveViewport(in: changedHeights) {
+                        restoreAnchor(anchor)
+                    }
+                    syncTrackerGeometry()
+                }
+                return
+            }
+
+            // General structural diff preserving live cells and their SwiftUI @State.
+            let anchor = captureAnchorByIDIfNeeded(in: oldRows)
+            let diff = newRows.map(\.id).difference(from: oldRows.map(\.id))
+            var removals = IndexSet()
+            var insertions = IndexSet()
+            for change in diff {
+                switch change {
+                case .remove(let offset, _, _): removals.insert(offset)
+                case .insert(let offset, _, _): insertions.insert(offset)
                 }
             }
-            report()
-        }
+            let oldByID = Dictionary(uniqueKeysWithValues: oldRows.map { ($0.id, $0) })
+            rows = newRows
 
-        @objc private func scrollChanged(_ notification: Notification) { report() }
+            // Prune heights for removed rows.
+            let survivingIDs = Set(newRows.map(\.id))
+            heightCache = heightCache.filter { survivingIDs.contains($0.key) }
+            pendingHeightRows.removeAll()
 
-        @objc private func liveScrollStarted(_ notification: Notification) {
-            isLiveScrolling = true
-            liveOffset = nil
-            pendingUserArrival = nil
-            report()
-        }
-
-        @objc private func liveScrollMoved(_ notification: Notification) { report(userScrolled: true) }
-
-        @objc private func liveScrollEnded(_ notification: Notification) {
-            isLiveScrolling = false
-            report()
-        }
-
-        func report(userScrolled: Bool = false) {
-            guard let scope, let scroll, let clip, let document, clip.bounds.height > 0 else { return }
-            let visible = clip.documentVisibleRect
-            let bounds = document.bounds
-            let offset = document.isFlipped ? visible.minY - bounds.minY : bounds.maxY - visible.maxY
-            var footerBottom: CGFloat?
-            if let footer = nativeScroll?.footer, footer.scope == scope,
-               !footer.bounds.isEmpty, footer.isDescendant(of: document) {
-                let frame = footer.convert(footer.bounds, to: document)
-                footerBottom = document.isFlipped ? frame.maxY - bounds.minY : bounds.maxY - frame.minY
+            withImmediateLayout {
+                tableView.beginUpdates()
+                if !removals.isEmpty { tableView.removeRows(at: removals, withAnimation: []) }
+                if !insertions.isEmpty { tableView.insertRows(at: insertions, withAnimation: []) }
+                tableView.endUpdates()
             }
-            let measurement = ChatTailMeasurement(scope: scope, revision: revision,
-                                                  content: CGRect(x: 0, y: -offset, width: bounds.width, height: bounds.height),
-                                                  viewportHeight: clip.bounds.height, footerBottom: footerBottom)
-            let userInitiated = applyLiveScroll(to: measurement, offset: offset, userScrolled: userScrolled)
-            moved?(scroll, measurement, isLiveScrolling, userInitiated)
-        }
 
-        private func applyLiveScroll(to measurement: ChatTailMeasurement, offset: CGFloat, userScrolled: Bool) -> Bool {
-            defer {
-                if !isLiveScrolling {
-                    liveOffset = nil
-                    pendingUserArrival = nil
+            var changedHeights = IndexSet()
+            for index in newRows.indices {
+                let row = newRows[index]
+                let expectedTop = topInset(forRow: index)
+                let expectedBottom = bottomInset(forRow: index)
+                if let cell = tableView.view(atColumn: 0, row: index, makeIfNecessary: false) as? TranscriptCellView<ChatTranscriptCellBody<RowContent>> {
+                    let insetChanged = cell.topInset != expectedTop || cell.bottomInset != expectedBottom
+                    let contentChanged = forceRefreshVisible || oldByID[row.id] != row
+                    if contentChanged || insetChanged {
+                        let heightChanged = updateCell(cell, forRow: index, contentWidth: contentWidth)
+                        if heightChanged || insetChanged {
+                            changedHeights.insert(index)
+                        }
+                    }
+                } else if oldByID[row.id] != row {
+                    heightCache.removeValue(forKey: row.id)
+                } else if index == 0 || index == newRows.count - 1 {
+                    changedHeights.insert(index)
                 }
             }
-            if isLiveScrolling, liveOffset == nil { liveOffset = offset }
-            if userScrolled {
-                // The wheel can reveal the tail before SwiftUI mounts its footer.
-                let towardLatest = offset > (liveOffset ?? offset)
-                pendingUserArrival = towardLatest && measurement.footerBottom == nil ? measurement : nil
-                liveOffset = offset
-                return true
+
+            if !changedHeights.isEmpty {
+                withImmediateLayout {
+                    tableView.noteHeightOfRows(withIndexesChanged: changedHeights)
+                }
             }
-            guard measurement.atLatest, let footerBottom = measurement.footerBottom, let arrival = pendingUserArrival else { return false }
-            pendingUserArrival = nil
-            return arrival.scope == measurement.scope && arrival.revision == measurement.revision
-                && arrival.content.width == measurement.content.width && arrival.viewportHeight == measurement.viewportHeight
-                && footerBottom <= arrival.viewportHeight - arrival.content.minY + 2
+
+            if tracker.following && !tracker.isLiveScrolling {
+                settleToLatest()
+            } else {
+                if let anchor, let newIndex = rowIndex(for: anchor.id) {
+                    restoreAnchor((row: newIndex, viewportY: anchor.viewportY))
+                }
+                syncTrackerGeometry()
+            }
+        }
+
+        private func updateCell(
+            _ cell: TranscriptCellView<ChatTranscriptCellBody<RowContent>>,
+            forRow index: Int,
+            contentWidth: CGFloat
+        ) -> Bool {
+            let row = rows[index]
+            let newTop = topInset(forRow: index)
+            let newBottom = bottomInset(forRow: index)
+            let insetChanged = cell.topInset != newTop || cell.bottomInset != newBottom || cell.horizontalInset != contentInset
+            cell.topInset = newTop
+            cell.bottomInset = newBottom
+            cell.horizontalInset = contentInset
+            cell.rowID = AnyHashable(row.id)
+            if insetChanged { cell.needsLayout = true }
+
+            isUpdatingCell = true
+            cell.hostingController.rootView = makeCellBody(for: row, width: contentWidth)
+            isUpdatingCell = false
+
+            guard contentWidth > 0 else { return insetChanged }
+            let measured = cell.measureContentHeight(forWidth: contentWidth)
+            let previous = heightCache[row.id] ?? ChatTranscriptLayoutConstants.estimatedRowHeight
+            heightCache[row.id] = measured
+            return abs(measured - previous) > 0.5 || insetChanged
+        }
+
+        private func handleLayoutWillRun() {
+            guard needsInitialBottomAlignment,
+                  let scrollView, let tableView,
+                  !rows.isEmpty,
+                  scrollView.contentView.bounds.height > 0,
+                  currentContentWidth > 0 else { return }
+
+            // Pre-position the clip to the estimated bottom before AppKit materializes row 0.
+            let total = contentTotalHeight
+            let viewport = scrollView.contentView.bounds.height
+            let targetY = max(0, total - viewport)
+            let clip = scrollView.contentView
+            let requested = NSRect(origin: NSPoint(x: clip.bounds.minX, y: targetY), size: clip.bounds.size)
+            let constrained = clip.constrainBoundsRect(requested)
+            if abs(constrained.origin.y - clip.bounds.minY) > 0.5 {
+                withImmediateLayout {
+                    clip.scroll(to: constrained.origin)
+                    scrollView.reflectScrolledClipView(clip)
+                }
+            }
+            _ = tableView
+        }
+
+        private func handleLayoutDidRun() {
+            guard let scrollView, let tableView else { return }
+            let viewportHeight = scrollView.contentView.bounds.height
+            let contentWidth = currentContentWidth
+            guard viewportHeight > 0, contentWidth > 0 else { return }
+
+            if measuredWidth > 0 && abs(contentWidth - measuredWidth) > 0.5 {
+                measuredWidth = contentWidth
+                handleWidthChange(to: contentWidth)
+            } else if measuredWidth == 0 {
+                measuredWidth = contentWidth
+            }
+
+            if needsInitialBottomAlignment {
+                if !rows.isEmpty {
+                    settleToLatest()
+                } else {
+                    needsInitialBottomAlignment = false
+                    syncTrackerGeometry()
+                }
+            } else if !pendingHeightRows.isEmpty {
+                flushPendingHeights()
+            }
+
+            performPendingScrollToIDIfReady()
+            _ = tableView
+        }
+
+        private func handleWidthChange(to newWidth: CGFloat) {
+            guard let tableView, !rows.isEmpty else {
+                heightCache.removeAll(keepingCapacity: true)
+                return
+            }
+            let anchor = captureAnchorIfNeeded(excluding: IndexSet())
+            heightCache.removeAll(keepingCapacity: true)
+            pendingHeightRows.removeAll()
+            let visible = tableView.rows(in: tableView.visibleRect)
+            if visible.length > 0 {
+                for row in visible.location..<(visible.location + visible.length) where row < rows.count {
+                    if let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? TranscriptCellView<ChatTranscriptCellBody<RowContent>> {
+                        _ = updateCell(cell, forRow: row, contentWidth: newWidth)
+                    }
+                }
+            }
+            withImmediateLayout {
+                tableView.noteHeightOfRows(withIndexesChanged: IndexSet(0..<rows.count))
+            }
+            if tracker.following && !tracker.isLiveScrolling {
+                settleToLatest()
+            } else if let anchor {
+                restoreAnchor(anchor)
+                syncTrackerGeometry()
+            } else {
+                syncTrackerGeometry()
+            }
+        }
+
+        private func performPendingScrollToIDIfReady() {
+            guard let targetID = pendingScrollToID,
+                  let scrollView,
+                  scrollView.contentView.bounds.height > 0,
+                  currentContentWidth > 0 else { return }
+            guard let targetIndex = rowIndex(for: targetID) else { return }
+            pendingScrollToID = nil
+            lastHandledScrollToID = targetID
+            needsInitialBottomAlignment = false
+            tracker.hold()
+            scrollToRowBottom(targetIndex)
+            let callback = didScrollToID
+            Task { @MainActor in
+                callback(targetID)
+            }
+        }
+
+        private func scrollToRowBottom(_ targetRow: Int) {
+            guard let scrollView, let tableView, targetRow < rows.count else { return }
+            let clip = scrollView.contentView
+            withImmediateLayout {
+                for _ in 0..<4 {
+                    if !pendingHeightRows.isEmpty {
+                        let batch = pendingHeightRows
+                        pendingHeightRows.removeAll()
+                        pendingHeightFromDataDiff = false
+                        tableView.noteHeightOfRows(withIndexesChanged: batch)
+                    }
+                    let rowRect = tableView.rect(ofRow: targetRow)
+                    let contentMaxY = rowRect.maxY - bottomInset(forRow: targetRow)
+                    let viewportHeight = clip.bounds.height
+                    let maxY = max(0, contentTotalHeight - viewportHeight)
+                    let targetY = max(0, min(maxY, contentMaxY - viewportHeight))
+                    let constrained = clip.constrainBoundsRect(
+                        NSRect(origin: NSPoint(x: clip.bounds.minX, y: targetY), size: clip.bounds.size)
+                    )
+                    if abs(constrained.origin.y - clip.bounds.minY) > 0.5 {
+                        clip.scroll(to: constrained.origin)
+                        scrollView.reflectScrolledClipView(clip)
+                    }
+                    tableView.layoutSubtreeIfNeeded()
+                    let settledRect = tableView.rect(ofRow: targetRow)
+                    let settledContentMaxY = settledRect.maxY - bottomInset(forRow: targetRow)
+                    let settledMaxY = max(0, contentTotalHeight - clip.bounds.height)
+                    let settledTargetY = max(0, min(settledMaxY, settledContentMaxY - clip.bounds.height))
+                    if pendingHeightRows.isEmpty && abs(clip.bounds.minY - settledTargetY) <= 0.5 {
+                        break
+                    }
+                }
+            }
+            syncTrackerGeometry()
+        }
+
+        private func settleToLatest() {
+            guard let scrollView, let tableView, !rows.isEmpty else {
+                needsInitialBottomAlignment = false
+                syncTrackerGeometry()
+                return
+            }
+            let clip = scrollView.contentView
+            guard clip.bounds.height > 0, currentContentWidth > 0 else { return }
+
+            withImmediateLayout {
+                for _ in 0..<6 {
+                    if !pendingHeightRows.isEmpty {
+                        let batch = pendingHeightRows
+                        pendingHeightRows.removeAll()
+                        pendingHeightFromDataDiff = false
+                        tableView.noteHeightOfRows(withIndexesChanged: batch)
+                    }
+                    let viewportHeight = clip.bounds.height
+                    let targetY = max(0, contentTotalHeight - viewportHeight)
+                    let constrained = clip.constrainBoundsRect(
+                        NSRect(origin: NSPoint(x: clip.bounds.minX, y: targetY), size: clip.bounds.size)
+                    )
+                    if abs(constrained.origin.y - clip.bounds.minY) > 0.5 {
+                        clip.scroll(to: constrained.origin)
+                        scrollView.reflectScrolledClipView(clip)
+                    }
+                    tableView.layoutSubtreeIfNeeded()
+                    let settledTargetY = max(0, contentTotalHeight - clip.bounds.height)
+                    if pendingHeightRows.isEmpty && abs(clip.bounds.minY - settledTargetY) <= 0.5 {
+                        break
+                    }
+                }
+            }
+            needsInitialBottomAlignment = false
+            syncTrackerGeometry()
+        }
+
+        private func applyHeightChanges(
+            _ changedRows: IndexSet,
+            preserveVisualAnchor: Bool,
+            anchorToBottomVisible: Bool = false
+        ) {
+            guard let tableView, !changedRows.isEmpty else { return }
+            if tracker.following && !tracker.isLiveScrolling {
+                withImmediateLayout {
+                    tableView.noteHeightOfRows(withIndexesChanged: changedRows)
+                }
+                settleToLatest()
+                return
+            }
+
+            let anchor = (preserveVisualAnchor && (anchorToBottomVisible || hasRowAboveViewport(in: changedRows)))
+                ? captureAnchorIfNeeded(excluding: changedRows)
+                : nil
+            withImmediateLayout {
+                tableView.noteHeightOfRows(withIndexesChanged: changedRows)
+                if let anchor {
+                    restoreAnchor(anchor)
+                }
+            }
+            syncTrackerGeometry()
+        }
+
+        private func scheduleAsyncHeightFlush() {
+            guard !asyncFlushScheduled else { return }
+            asyncFlushScheduled = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.asyncFlushScheduled = false
+                self.flushPendingHeights()
+            }
+        }
+
+        private func flushPendingHeights() {
+            guard !isFlushingHeights, !pendingHeightRows.isEmpty, !rows.isEmpty else { return }
+            isFlushingHeights = true
+            defer { isFlushingHeights = false }
+
+            let batch = pendingHeightRows.filteredIndexSet { $0 < rows.count }
+            let fromDataDiff = pendingHeightFromDataDiff
+            pendingHeightRows.removeAll()
+            pendingHeightFromDataDiff = false
+            guard !batch.isEmpty else { return }
+
+            let shouldAnchor = tracker.isLiveScrolling || fromDataDiff
+            applyHeightChanges(
+                batch,
+                preserveVisualAnchor: shouldAnchor,
+                anchorToBottomVisible: tracker.isLiveScrolling && !fromDataDiff
+            )
+        }
+
+        private func hasRowAboveViewport(in indices: IndexSet) -> Bool {
+            guard let scrollView, let tableView else { return false }
+            let topY = scrollView.contentView.bounds.minY
+            for index in indices where index < rows.count {
+                if tableView.rect(ofRow: index).minY < topY - 0.5 {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private func captureAnchorIfNeeded(excluding changed: IndexSet) -> (row: Int, viewportY: CGFloat)? {
+            guard let scrollView, let tableView, !rows.isEmpty else { return nil }
+            let visibleRect = scrollView.contentView.bounds
+            let visible = tableView.rows(in: visibleRect)
+            guard visible.length > 0 else { return nil }
+            let lower = max(0, visible.location)
+            let upper = min(rows.count - 1, visible.location + visible.length - 1)
+            guard lower <= upper else { return nil }
+
+            // Prefer the lowest visible content row whose own height is not changing.
+            for row in stride(from: upper, through: lower, by: -1) where !changed.contains(row) {
+                let rect = tableView.rect(ofRow: row)
+                if rect.minY >= visibleRect.minY - 0.5 {
+                    return (row: row, viewportY: rect.minY - visibleRect.minY)
+                }
+            }
+            let fallback = lower
+            return (row: fallback, viewportY: tableView.rect(ofRow: fallback).minY - visibleRect.minY)
+        }
+
+        private func captureAnchorByIDIfNeeded(in oldRows: [Row]) -> (id: Row.ID, viewportY: CGFloat)? {
+            guard let scrollView, let tableView, !oldRows.isEmpty else { return nil }
+            let visibleRect = scrollView.contentView.bounds
+            let visible = tableView.rows(in: visibleRect)
+            guard visible.length > 0 else { return nil }
+            let lower = max(0, visible.location)
+            let upper = min(oldRows.count - 1, visible.location + visible.length - 1)
+            guard lower <= upper else { return nil }
+            let row = lower
+            return (id: oldRows[row].id, viewportY: tableView.rect(ofRow: row).minY - visibleRect.minY)
+        }
+
+        private func restoreAnchor(_ anchor: (row: Int, viewportY: CGFloat)) {
+            guard let scrollView, let tableView, anchor.row < rows.count else { return }
+            let clip = scrollView.contentView
+            let newMinY = tableView.rect(ofRow: anchor.row).minY
+            let targetY = newMinY - anchor.viewportY
+            let constrained = clip.constrainBoundsRect(
+                NSRect(origin: NSPoint(x: clip.bounds.minX, y: targetY), size: clip.bounds.size)
+            )
+            if abs(constrained.origin.y - clip.bounds.minY) > 0.5 {
+                clip.scroll(to: constrained.origin)
+                scrollView.reflectScrolledClipView(clip)
+            }
+        }
+
+        private func withImmediateLayout(_ body: () -> Void) {
+            let previous = adjustingClip
+            adjustingClip = true
+            defer { adjustingClip = previous }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                context.allowsImplicitAnimation = false
+                body()
+            }
+        }
+
+        // MARK: - NSTableViewDataSource & NSTableViewDelegate
+
+        func numberOfRows(in tableView: NSTableView) -> Int {
+            rows.isEmpty ? 0 : rows.count + 1
+        }
+
+        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+            false
+        }
+
+        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+            if row >= rows.count { return footerHeight }
+            let contentHeight = heightCache[rows[row].id] ?? ChatTranscriptLayoutConstants.estimatedRowHeight
+            return topInset(forRow: row) + contentHeight + bottomInset(forRow: row)
+        }
+
+        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+            if row >= rows.count {
+                if let reused = tableView.makeView(withIdentifier: ChatTranscriptLayoutConstants.footerCellID, owner: self) as? ChatTranscriptFooterView {
+                    return reused
+                }
+                let footer = ChatTranscriptFooterView()
+                footer.identifier = ChatTranscriptLayoutConstants.footerCellID
+                footer.setAccessibilityElement(false)
+                return footer
+            }
+
+            let contentWidth = currentContentWidth
+            let item = rows[row]
+            let cell: TranscriptCellView<ChatTranscriptCellBody<RowContent>>
+            if let reused = tableView.makeView(withIdentifier: ChatTranscriptLayoutConstants.rowCellID, owner: self) as? TranscriptCellView<ChatTranscriptCellBody<RowContent>> {
+                cell = reused
+            } else {
+                cell = TranscriptCellView(rootView: makeCellBody(for: item, width: contentWidth))
+                cell.identifier = ChatTranscriptLayoutConstants.rowCellID
+            }
+
+            cell.topInset = topInset(forRow: row)
+            cell.bottomInset = bottomInset(forRow: row)
+            cell.horizontalInset = contentInset
+            cell.rowID = AnyHashable(item.id)
+
+            isUpdatingCell = true
+            cell.hostingController.rootView = makeCellBody(for: item, width: contentWidth)
+            isUpdatingCell = false
+
+            if contentWidth > 0 {
+                let measured = cell.measureContentHeight(forWidth: contentWidth)
+                let previous = heightCache[item.id] ?? ChatTranscriptLayoutConstants.estimatedRowHeight
+                heightCache[item.id] = measured
+                if abs(measured - previous) > 0.5 {
+                    pendingHeightRows.insert(row)
+                    scheduleAsyncHeightFlush()
+                }
+            }
+
+            let rowID = item.id
+            cell.hostingController.onViewDidLayout = { [weak self, weak cell] in
+                guard let self, let cell, !self.isUpdatingCell, !self.isFlushingHeights else { return }
+                guard cell.rowID == AnyHashable(rowID),
+                      let currentIndex = self.rowIndex(for: rowID) else { return }
+                let width = self.currentContentWidth
+                guard width > 0 else { return }
+                let nextHeight = cell.measureContentHeight(forWidth: width)
+                let cached = self.heightCache[rowID] ?? ChatTranscriptLayoutConstants.estimatedRowHeight
+                guard abs(nextHeight - cached) > 0.5 else { return }
+                self.heightCache[rowID] = nextHeight
+                self.pendingHeightRows.insert(currentIndex)
+                self.pendingHeightFromDataDiff = true
+                self.scheduleAsyncHeightFlush()
+            }
+
+            return cell
+        }
+
+        // MARK: - Scroll Notifications
+
+        @objc private func willStartLiveScroll(_ notification: Notification) {
+            guard let scrollView else { return }
+            tracker.beginLiveScroll(
+                offset: scrollView.contentView.bounds.minY,
+                contentHeight: contentTotalHeight,
+                viewportHeight: scrollView.contentView.bounds.height
+            )
+            refreshJumpControl()
+        }
+
+        @objc private func didLiveScroll(_ notification: Notification) {
+            guard let scrollView else { return }
+            tracker.didLiveScroll(
+                offset: scrollView.contentView.bounds.minY,
+                contentHeight: contentTotalHeight,
+                viewportHeight: scrollView.contentView.bounds.height
+            )
+            refreshJumpControl()
+        }
+
+        @objc private func didEndLiveScroll(_ notification: Notification) {
+            guard let scrollView else { return }
+            if !pendingHeightRows.isEmpty {
+                flushPendingHeights()
+            }
+            let needsCatchUp = tracker.endLiveScroll(
+                offset: scrollView.contentView.bounds.minY,
+                contentHeight: contentTotalHeight,
+                viewportHeight: scrollView.contentView.bounds.height
+            )
+            if needsCatchUp {
+                settleToLatest()
+            } else {
+                refreshJumpControl()
+            }
+        }
+
+        @objc private func boundsDidChange(_ notification: Notification) {
+            guard !adjustingClip, !tracker.isLiveScrolling, let scrollView else { return }
+            tracker.didNonLiveBoundsChange(
+                offset: scrollView.contentView.bounds.minY,
+                contentHeight: contentTotalHeight,
+                viewportHeight: scrollView.contentView.bounds.height
+            )
+            refreshJumpControl()
         }
     }
 }

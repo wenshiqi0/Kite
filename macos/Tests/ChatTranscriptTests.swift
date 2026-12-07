@@ -227,6 +227,35 @@ final class ChatTranscriptTests: XCTestCase {
     }
 
     @MainActor
+    func testStreamingPhaseFlipsKeepMarkdownEqualAndAssistantWidthMonotonic() {
+        let completed = "## 诊断结论\n\n已经定位到 **滚动校准** 与状态轮询导致的布局抖动。"
+        XCTAssertEqual(
+            ChatMarkdown(source: completed, streaming: true),
+            ChatMarkdown(source: completed, streaming: false),
+            "Completed Markdown must remain equal when responsePhase leaves .responding"
+        )
+        XCTAssertNotEqual(
+            ChatMarkdown(source: "**正在输出未闭合加粗", streaming: true),
+            ChatMarkdown(source: "**正在输出未闭合加粗", streaming: false)
+        )
+
+        let model = ClientModel()
+        let shortText = String(repeating: "短句测试内容。", count: 8)
+        let longText = String(repeating: "短句测试内容。", count: 60)
+        let shortHeight = NSHostingView(rootView: MessageRow(
+            model: model,
+            message: item("short", .assistant, [.text(text: shortText)]),
+            streaming: true
+        ).frame(width: 480)).fittingSize.height
+        let longHeight = NSHostingView(rootView: MessageRow(
+            model: model,
+            message: item("long", .assistant, [.text(text: longText)]),
+            streaming: true
+        ).frame(width: 480)).fittingSize.height
+        XCTAssertGreaterThan(longHeight, shortHeight)
+    }
+
+    @MainActor
     func testLongChineseReplyAtChatWindowWidth() async throws {
         let reply = """
         可以把长回复按内容组织。先把判断放在开头，读者再按标题找依据和后续动作。
@@ -315,80 +344,69 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertFalse(editor.writablePasteboardTypes.isEmpty)
     }
 
-    func testScrollingAwayStopsFollowAndJumpRestoresIt() {
+    func testLiveScrollAndNonLiveScrollbarDragUpdateFollowState() {
         let scope = ChatTranscriptScope(host: "fixture", conversation: "chat-1")
-        func measurement(_ revision: UInt64, height: CGFloat, y: CGFloat, scope override: ChatTranscriptScope? = nil) -> ChatTailMeasurement {
-            ChatTailMeasurement(scope: override ?? scope, revision: revision,
-                                content: CGRect(x: 0, y: y, width: 420, height: height), viewportHeight: 400,
-                                footerBottom: height)
-        }
-
         let tracker = ChatTailTracker()
-        XCTAssertTrue(tracker.record(measurement(1, height: 3_200, y: 0)))
-        XCTAssertFalse(tracker.record(measurement(1, height: 3_200, y: -2_800)))
+        tracker.reset(scope: scope)
+        tracker.syncGeometry(offset: 2_800, contentHeight: 3_200, viewportHeight: 400)
         XCTAssertTrue(tracker.following)
         XCTAssertFalse(tracker.offersJump)
 
-        XCTAssertFalse(tracker.record(measurement(2, height: 3_220, y: -2_600), userScrolled: true))
+        // Live scroll upward detaches immediately, even on a 1pt delta.
+        tracker.beginLiveScroll(offset: 2_800, contentHeight: 3_200, viewportHeight: 400)
+        tracker.didLiveScroll(offset: 2_799, contentHeight: 3_200, viewportHeight: 400)
         XCTAssertFalse(tracker.following)
-        XCTAssertTrue(tracker.offersJump)
-        XCTAssertFalse(tracker.record(measurement(3, height: 3_300, y: -2_600)))
+        XCTAssertFalse(tracker.endLiveScroll(offset: 2_600, contentHeight: 3_200, viewportHeight: 400))
         XCTAssertTrue(tracker.offersJump)
 
+        // Streaming growth while detached keeps following disabled.
+        tracker.syncGeometry(offset: 2_600, contentHeight: 3_300, viewportHeight: 400)
+        XCTAssertFalse(tracker.following)
+        XCTAssertTrue(tracker.offersJump)
+
+        // Jump restores follow.
         tracker.jump()
-        XCTAssertFalse(tracker.record(measurement(3, height: 3_300, y: -2_900)))
+        tracker.syncGeometry(offset: 2_900, contentHeight: 3_300, viewportHeight: 400)
+        XCTAssertTrue(tracker.following)
         XCTAssertFalse(tracker.offersJump)
-        XCTAssertTrue(tracker.record(measurement(4, height: 3_440, y: -2_900)))
-        XCTAssertFalse(tracker.record(measurement(4, height: 3_440, y: -3_040)))
 
-        tracker.hold()
-        XCTAssertFalse(tracker.record(measurement(5, height: 3_500, y: -3_040)))
-        XCTAssertTrue(tracker.offersJump)
-        let next = ChatTranscriptScope(host: "fixture", conversation: "chat-2")
-        XCTAssertTrue(tracker.record(measurement(5, height: 4_500, y: 0, scope: next)))
-        XCTAssertTrue(tracker.following)
-    }
-
-    func testLazyGeometryCorrectionPreservesFollowAtTheMeasuredFooter() {
-        let scope = ChatTranscriptScope(host: "fixture", conversation: "lazy-tail")
-        let tracker = ChatTailTracker()
-        func measurement(height: CGFloat, offset: CGFloat, footer: CGFloat) -> ChatTailMeasurement {
-            ChatTailMeasurement(scope: scope, revision: 1, content: CGRect(x: 0, y: -offset, width: 420, height: height),
-                                viewportHeight: 340, footerBottom: footer)
-        }
-
-        // The footer is already visible even though the native document still estimates more content below it.
-        XCTAssertFalse(tracker.record(measurement(height: 12_000, offset: 10_000, footer: 10_340)))
-        XCTAssertTrue(tracker.record(measurement(height: 12_200, offset: 9_900, footer: 10_350)))
-        XCTAssertTrue(tracker.following)
-        XCTAssertFalse(tracker.record(measurement(height: 12_200, offset: 10_010, footer: 10_350)))
-        XCTAssertTrue(tracker.following)
-        XCTAssertFalse(tracker.record(measurement(height: 12_225, offset: 10_007, footer: 10_350), userScrolled: true))
+        // Non-live scrollbar drag up detaches even when contentHeight grows at the same time.
+        tracker.didNonLiveBoundsChange(offset: 2_200, contentHeight: 3_750, viewportHeight: 400)
         XCTAssertFalse(tracker.following)
         XCTAssertTrue(tracker.offersJump)
+
+        // Dragging scrollbar back to the bottom resumes follow.
+        tracker.didNonLiveBoundsChange(offset: 3_350, contentHeight: 3_750, viewportHeight: 400)
+        XCTAssertTrue(tracker.following)
+        XCTAssertFalse(tracker.offersJump)
+
+        // Explicit hold detaches; switching scopes resets to following.
+        tracker.hold()
+        tracker.syncGeometry(offset: 3_200, contentHeight: 3_750, viewportHeight: 400)
+        XCTAssertFalse(tracker.following)
+        XCTAssertTrue(tracker.offersJump)
+        tracker.reset(scope: ChatTranscriptScope(host: "fixture", conversation: "chat-2"))
+        XCTAssertTrue(tracker.following)
     }
 
-    func testEstimatedDocumentEndDoesNotStandInForAnUnmountedFooter() {
-        let scope = ChatTranscriptScope(host: "fixture", conversation: "unmounted-tail")
+    func testRubberBandOverscrollAndLayoutClampingPreserveFollowIntent() {
         let tracker = ChatTailTracker()
-        func measurement(offset: CGFloat, footerBottom: CGFloat? = nil) -> ChatTailMeasurement {
-            ChatTailMeasurement(scope: scope, revision: 1, content: CGRect(x: 0, y: -offset, width: 405, height: 59_383),
-                                viewportHeight: 340, footerBottom: footerBottom)
-        }
+        tracker.reset(scope: ChatTranscriptScope(host: "fixture", conversation: "rubber-band"))
+        tracker.syncGeometry(offset: 2_800, contentHeight: 3_200, viewportHeight: 400)
 
-        XCTAssertTrue(tracker.record(measurement(offset: 0)))
-        let estimatedEnd = measurement(offset: 59_043)
-        XCTAssertFalse(estimatedEnd.atLatest)
-        XCTAssertFalse(estimatedEnd.alignedWithLatest)
-        XCTAssertFalse(tracker.record(estimatedEnd, positioning: true))
-        XCTAssertFalse(tracker.record(measurement(offset: 58_770), positioning: true))
+        // Rubber-banding past the bottom and rebounding back to maxOffset must stay following.
+        tracker.beginLiveScroll(offset: 2_800, contentHeight: 3_200, viewportHeight: 400)
+        tracker.didLiveScroll(offset: 2_828, contentHeight: 3_200, viewportHeight: 400)
+        tracker.didLiveScroll(offset: 2_808, contentHeight: 3_200, viewportHeight: 400)
+        tracker.didLiveScroll(offset: 2_800, contentHeight: 3_200, viewportHeight: 400)
         XCTAssertTrue(tracker.following)
+        XCTAssertTrue(tracker.endLiveScroll(offset: 2_800, contentHeight: 3_280, viewportHeight: 400))
 
-        let actualEnd = measurement(offset: 58_770, footerBottom: 59_110)
-        XCTAssertTrue(actualEnd.atLatest)
-        XCTAssertTrue(actualEnd.alignedWithLatest)
-        XCTAssertFalse(tracker.record(actualEnd, positioning: true))
-        XCTAssertTrue(tracker.following)
+        // Shrinking content clamping a detached viewport to the new bottom must not resume follow.
+        tracker.hold()
+        tracker.syncGeometry(offset: 2_760, contentHeight: 3_280, viewportHeight: 400)
+        tracker.didNonLiveBoundsChange(offset: 2_630, contentHeight: 3_030, viewportHeight: 400)
+        XCTAssertFalse(tracker.following)
     }
 
     @MainActor
@@ -759,18 +777,31 @@ private final class TranscriptRowsFixture: ObservableObject {
 private struct TranscriptFixtureView: View {
     @ObservedObject var fixture: TranscriptRowsFixture
 
+    private struct Row: Identifiable, Equatable {
+        enum ID: Hashable {
+            case index(Int)
+            case request(ChatRequestTarget)
+        }
+
+        let index: Int
+        var id: ID { index == 24 ? .request(TranscriptRowsFixture.question) : .index(index) }
+    }
+
     var body: some View {
-        ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "scroll"),
-                               revision: UInt64(fixture.count), request: fixture.request,
-                               didScrollToRequest: { fixture.revealed = $0 }) { _ in
-            ForEach(0..<fixture.count, id: \.self) { index in
-                Text("Message \(index)")
-                    .frame(maxWidth: .infinity, alignment: .leading).frame(height: 28)
-                    .background {
-                        if index == 24 { TranscriptLayoutProbe(identifier: TranscriptRowsFixture.questionProbe) }
-                    }
-                    .id(index == 24 ? AnyHashable(TranscriptRowsFixture.question) : AnyHashable(index))
+        let rows = (0..<fixture.count).map(Row.init(index:))
+        ChatTranscriptViewport(
+            scope: ChatTranscriptScope(host: "fixture", conversation: "scroll"),
+            rows: rows,
+            scrollToID: fixture.request.map { .request($0) },
+            didScrollToID: { id in
+                if case .request(let request) = id { fixture.revealed = request }
             }
+        ) { row, _ in
+            Text("Message \(row.index)")
+                .frame(maxWidth: .infinity, alignment: .leading).frame(height: 28)
+                .background {
+                    if row.index == 24 { TranscriptLayoutProbe(identifier: TranscriptRowsFixture.questionProbe) }
+                }
         }
     }
 }
@@ -791,15 +822,15 @@ private struct MixedTranscriptFixtureView: View {
     @State private var model = ClientModel()
 
     var body: some View {
-        ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "mixed"),
-                               revision: fixture.revision) { hold in
-            ForEach(fixture.entries) { entry in
-                ChatEntryRow(model: model, entry: entry, inspect: hold)
-                    .background {
-                        if entry.id == .message("latest") { TranscriptLayoutProbe(identifier: MixedTranscriptFixture.latestProbe) }
-                    }
-                    .onAppear { fixture.appeared.insert(entry.id) }
-            }
+        ChatTranscriptViewport(
+            scope: ChatTranscriptScope(host: "fixture", conversation: "mixed"),
+            rows: fixture.entries
+        ) { entry, hold in
+            ChatEntryRow(model: model, entry: entry, inspect: hold)
+                .background {
+                    if entry.id == .message("latest") { TranscriptLayoutProbe(identifier: MixedTranscriptFixture.latestProbe) }
+                }
+                .onAppear { fixture.appeared.insert(entry.id) }
         }
         .onChange(of: fixture.revision) { _, revision in fixture.displayedRevision = revision }
     }

@@ -114,6 +114,92 @@ final class ChatTranscriptViewportTests: XCTestCase {
         try await fixture.growReply(by: 94)
         try await fixture.waitForLatest()
     }
+
+    @MainActor
+    func testStreamingGrowthAlignsInSameLayoutPassWithoutClipBounce() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+
+        var previousOffset = fixture.offset
+        for growth in [CGFloat(20), 32, 96, 144] {
+            fixture.model.revision += 1
+            fixture.model.replyGrowth += growth
+
+            // Flush AppKit's synchronous pre-commit layout cycle without sleeping across frames.
+            for _ in 0..<3 {
+                fixture.window.layoutIfNeeded()
+                fixture.hosting.layoutSubtreeIfNeeded()
+                if transcriptAtLatest(fixture.scrollView) { break }
+            }
+            let sameFrameOffset = fixture.offset
+            XCTAssertTrue(
+                transcriptAtLatest(fixture.scrollView),
+                "Expected same-frame tail alignment without post-frame bounce. \(transcriptGeometry(in: fixture.scrollView))"
+            )
+            XCTAssertEqual(sameFrameOffset, previousOffset + growth, accuracy: 2)
+
+            // Subsequent runloop turns must not snap or drift the clip origin further.
+            try await fixture.settle()
+            XCTAssertEqual(fixture.offset, sameFrameOffset, accuracy: 0.5)
+            previousOffset = fixture.offset
+        }
+    }
+
+    @MainActor
+    func testScrollbarDragUpDetachesFollowEvenWhileRealizingUnevenRows() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+
+        let draggedOffset = max(0, fixture.offset - 420)
+        fixture.scrollView.contentView.scroll(to: NSPoint(x: 0, y: draggedOffset))
+        fixture.scrollView.reflectScrolledClipView(fixture.scrollView.contentView)
+        try await fixture.settle()
+
+        let settledOffset = fixture.offset
+        XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
+
+        fixture.model.revision += 1
+        fixture.model.replyGrowth += 160
+        try await fixture.settle()
+        XCTAssertEqual(fixture.offset, settledOffset, accuracy: 2)
+        XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
+    }
+
+    @MainActor
+    func testScrollingUpThroughUnevenUnmeasuredRowsPreservesVisibleRowAnchor() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+
+        let gesture = try await fixture.beginLiveScroll()
+        var previousReplyY = try XCTUnwrap(fixture.replyYInViewport)
+        for _ in 0..<6 {
+            try fixture.scroll(.changed, vertical: 36)
+            try await fixture.settle()
+            if let replyY = fixture.replyYInViewport {
+                XCTAssertEqual(replyY, previousReplyY + 36, accuracy: 4,
+                               "Visible row must move smoothly by the wheel delta even as uneven rows above materialize")
+                previousReplyY = replyY
+            }
+        }
+        try await fixture.endLiveScroll(gesture)
+        try await fixture.settle()
+        XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
+    }
+
+    @MainActor
+    func testRubberBandOverscrollAtBottomDoesNotDetachFollow() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+
+        let gesture = try await fixture.beginLiveScroll()
+        try fixture.scroll(.changed, vertical: -40)
+        try await fixture.settle()
+        try await fixture.endLiveScroll(gesture)
+        try await fixture.settle()
+
+        try await fixture.growReply(by: 94)
+        try await fixture.waitForLatest()
+    }
 }
 
 @MainActor
@@ -270,23 +356,36 @@ private struct UnevenTranscript: View {
     private let heights: [CGFloat] = [577, 20, 20, 203, 395, 20, 20, 20, 20, 908, 20, 96, 20]
     private let latest = 239
 
+    private struct Row: Identifiable, Equatable {
+        let id: Int
+        let height: CGFloat
+        let isLatest: Bool
+    }
+
     var body: some View {
-        ChatTranscriptViewport(scope: ChatTranscriptScope(host: "fixture", conversation: "gesture"), revision: model.revision) { _ in
-            ForEach(0...latest, id: \.self) { index in
-                let height = heights[index % heights.count] + (index == latest ? model.replyGrowth : 0)
-                Group {
-                    if index == latest {
-                        ScrollView(.horizontal) {
-                            Text("Wide content in the latest reply").frame(width: 800, alignment: .leading)
-                        }.frame(height: 20)
-                    } else {
-                        Text("Message \(index)")
-                    }
+        let rows = (0...latest).map { index in
+            Row(
+                id: index,
+                height: heights[index % heights.count] + (index == latest ? model.replyGrowth : 0),
+                isLatest: index == latest
+            )
+        }
+        ChatTranscriptViewport(
+            scope: ChatTranscriptScope(host: "fixture", conversation: "gesture"),
+            rows: rows
+        ) { row, _ in
+            Group {
+                if row.isLatest {
+                    ScrollView(.horizontal) {
+                        Text("Wide content in the latest reply").frame(width: 800, alignment: .leading)
+                    }.frame(height: 20)
+                } else {
+                    Text("Message \(row.id)")
                 }
-                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
-                .background {
-                    if index == latest { TranscriptLayoutProbe(identifier: TranscriptScrollModel.replyProbe) }
-                }
+            }
+            .frame(maxWidth: .infinity, minHeight: row.height, maxHeight: row.height, alignment: .topLeading)
+            .background {
+                if row.isLatest { TranscriptLayoutProbe(identifier: TranscriptScrollModel.replyProbe) }
             }
         }
     }

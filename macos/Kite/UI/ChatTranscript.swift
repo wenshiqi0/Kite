@@ -41,29 +41,14 @@ struct MessageRow: View {
             let user = message.role == .user
             let alignment: Alignment = user ? .trailing : .leading
             let runs = chatItemRuns(message.blocks)
-            let longReply = message.role == .assistant && isLongReply(runs)
-            content(runs, expandedSpacing: longReply)
+            content(runs, expandedSpacing: !user)
                 .padding(.horizontal, user ? 12 : 15).padding(.vertical, user ? 10 : 11)
                 .background(user ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.07),
                             in: RoundedRectangle(cornerRadius: 19))
-                .frame(maxWidth: longReply ? 640 : 340, alignment: alignment)
+                .frame(maxWidth: user ? 340 : 640, alignment: alignment)
                 .frame(maxWidth: .infinity, alignment: alignment)
                 .accessibilityElement(children: .contain).accessibilityLabel(tr(user ? "you" : "agent"))
         }
-    }
-
-    private func isLongReply(_ runs: [ChatItemRun]) -> Bool {
-        // Bound the work here and let ChatMarkdown parse the prose once for rendering.
-        var remainingCodeUnits = 320
-        var remainingLines = 6
-        for run in runs {
-            guard case .prose(let markdown, _) = run.content, !markdown.isEmpty else { continue }
-            remainingCodeUnits -= markdown.utf16.prefix(remainingCodeUnits).count
-            if remainingCodeUnits == 0 { return true }
-            remainingLines -= 1 + markdown.lazy.filter(\.isNewline).prefix(remainingLines).count
-            if remainingLines <= 0 { return true }
-        }
-        return false
     }
 
     private func content(_ runs: [ChatItemRun], expandedSpacing: Bool = false) -> some View {
