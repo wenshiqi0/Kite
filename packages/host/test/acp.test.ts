@@ -128,6 +128,8 @@ function callerFixture(root: string) {
   const managedThread = "cced3f7b-e252-4bb4-b641-3f57f8a7ccd2";
   const codex = { machine: "caller-host", sessionId: "a".repeat(32), provider: "codex" };
   const managed = { machine: codex.machine, sessionId: "b".repeat(32), provider: "antigravity" };
+  const managedRoot = { ...managed, sessionId: "d".repeat(32) };
+  const isolated = { ...managed, sessionId: "e".repeat(32) };
   const catalog = join(root, ".local/share/kite");
   mkdirSync(catalog, { recursive: true });
   writeFileSync(
@@ -159,6 +161,29 @@ function callerFixture(root: string) {
             value: managedThread,
           },
         },
+        {
+          id: managedRoot.sessionId,
+          title: "Owned managed root fixture",
+          provider: managedRoot.provider,
+          reference: {
+            source: "kite:harness",
+            agent: managedRoot.provider,
+            kind: "id",
+            value: "2e8986cc-49b6-4e4b-8dc0-3de6211e6f12",
+          },
+        },
+        {
+          id: isolated.sessionId,
+          title: "Owned isolated fixture",
+          provider: isolated.provider,
+          delegation: { parent: codex, policy: "isolated_auto", worktreeIsolated: true },
+          reference: {
+            source: "kite:harness",
+            agent: isolated.provider,
+            kind: "id",
+            value: "a43595f8-b167-4af4-9343-f23da08705f0",
+          },
+        },
       ],
     }),
     { mode: 0o600 },
@@ -166,7 +191,7 @@ function callerFixture(root: string) {
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, KITE_ACP_MACHINE: codex.machine };
   delete env.CODEX_THREAD_ID;
   delete env.KITE_SESSION_ID;
-  return { env, codexThread, codex, managed };
+  return { env, codexThread, codex, managed, managedRoot, isolated };
 }
 
 test("ACP spawn binds the verified caller and requires explicit standalone intent", async () => {
@@ -198,10 +223,21 @@ test("ACP spawn binds the verified caller and requires explicit standalone inten
   const codex = { CODEX_THREAD_ID: caller.codexThread };
   expect(await spawn(codex)).toMatchObject({ code: 0 });
   expect(latest().parent).toEqual(caller.codex);
+  expect(latest().policy).toBe("human_in_the_loop");
   expect(await spawn({ ...codex, KITE_SESSION_ID: caller.managed.sessionId })).toMatchObject({
     code: 0,
   });
   expect(latest().parent).toEqual(caller.managed);
+  expect(latest().policy).toBe("strict");
+  expect(await spawn({ KITE_SESSION_ID: caller.managedRoot.sessionId })).toMatchObject({ code: 0 });
+  expect(latest().parent).toEqual(caller.managedRoot);
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(await spawn({ KITE_SESSION_ID: caller.isolated.sessionId })).toMatchObject({ code: 0 });
+  expect(latest().parent).toEqual(caller.isolated);
+  // An automatic mode is not authority to run automatically on another host or worktree.
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(await spawn(codex, "--policy", "strict")).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("strict");
   expect(
     (
       await spawn(
@@ -229,13 +265,15 @@ test("ACP spawn binds the verified caller and requires explicit standalone inten
       )
     ).error,
   ).toContain("standalone and parent are mutually exclusive");
-  expect(f.created).toHaveLength(2);
+  expect(f.created).toHaveLength(5);
   expect(await spawn({}, "--standalone")).toMatchObject({ code: 0 });
   expect(latest().parent).toBeUndefined();
+  expect(latest().policy).toBe("strict");
   expect(
     await spawn({}, "--parent-machine", "external-host", "--parent-session", "external-context"),
   ).toMatchObject({ code: 0 });
   expect(latest().parent).toEqual({ machine: "external-host", sessionId: "external-context" });
+  expect(latest().policy).toBe("strict");
 });
 
 test("ACP defaults to the least loaded eligible peer for a nested child and honors an explicit peer", async () => {

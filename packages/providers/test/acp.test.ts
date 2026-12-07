@@ -575,6 +575,43 @@ test("v2 pins the manual approval path for strict and human policies on Antigrav
   client.close();
 });
 
+test("v2 human approval mode surfaces requests without automatically approving them", async () => {
+  const f = controlFixture(),
+    client = await f.client();
+  const child = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "antigravity",
+        controlPlaneVersion: 2,
+        delegation: { policy: "human_in_the_loop" },
+      },
+    },
+  });
+  const sessionId = string(child.sessionId);
+  await client.call("_kite/session/submit", {
+    sessionId,
+    prompt: f.prompt,
+    allowCommands: ["bun run check"],
+  });
+  const run = f.runs.get(sessionId);
+  run?.send({
+    id: "native-approval",
+    method: "item/commandExecution/requestApproval",
+    params: { command: "bun run check", cwd: f.root },
+  });
+  expect(f.writes.get(sessionId) ?? []).toEqual([]);
+  expect(await client.call("_kite/session/status", { sessionId })).toMatchObject({
+    state: "waiting_approval",
+    pendingInteraction: { id: "native-approval", command: "bun run check" },
+  });
+  run?.send({ method: "serverRequest/resolved", params: { requestId: "native-approval" } });
+  expect((await client.call("_kite/session/status", { sessionId })).state).toBe("working");
+  f.finish(sessionId);
+  client.close();
+});
+
 test("v2 validates model and service tier, exposes question transitions and bounds encoded readback", async () => {
   const f = controlFixture(),
     author = await f.client(),
