@@ -7,7 +7,7 @@ namespace Kite;
 internal sealed class SecretVault(string directory)
 {
     private readonly object gate = new();
-    private string PathFor(string name) => name == "sunshine-identity"
+    private string PathFor(string name) => name is "ssh-ed25519" or "sunshine-identity"
         ? Path.Combine(directory, name + ".dpapi") : throw new ArgumentException("unknown device secret");
     public byte[]? Read(string name)
     {

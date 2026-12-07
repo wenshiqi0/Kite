@@ -135,7 +135,7 @@ class ControlsPresentationTest {
     @Test fun hostCardsExposeConnectionStateAndKeepConnectionAndEditingSeparate() {
         val activated = mutableListOf<String>(); val edited = mutableListOf<String>()
         val rows = listOf("studio" to ConnectionStatus.CONNECTED, "build-box" to ConnectionStatus.CONNECTING,
-            "laptop" to ConnectionStatus.RECONNECTING, "desk" to ConnectionStatus.FAILED, "new-host" to ConnectionStatus.DISCONNECTED)
+            "laptop" to ConnectionStatus.AWAITING_TRUST, "desk" to ConnectionStatus.FAILED, "new-host" to ConnectionStatus.DISCONNECTED)
         withContent({
             Column(Modifier.fillMaxSize().background(KiteColors.Background).windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("主机")
@@ -151,7 +151,7 @@ class ControlsPresentationTest {
             }
             bounds("打开主机 studio")
             val visible = text(test.uiAutomation.rootInActiveWindow)
-            for (label in listOf("已连接", "连接中…", "正在自动重连…", "连接失败", "未连接")) assertTrue(label, visible.contains(label))
+            for (label in listOf("已连接", "连接中…", "需要确认", "连接失败", "未连接")) assertTrue(label, visible.contains(label))
             for (detail in listOf("__hidden_account__", "2229", "/private/herdr", "secret.stream.lan", "48099", "SSH")) assertFalse(detail, visible.contains(detail))
             screenshot("host-cards-validation.png")
             tap(bounds("编辑主机 new-host"))

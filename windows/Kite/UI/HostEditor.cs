@@ -11,7 +11,7 @@ internal sealed class HostEditor : Window
         Width = 460; SizeToContent = SizeToContent.Height; ResizeMode = ResizeMode.NoResize; WindowStartupLocation = WindowStartupLocation.CenterOwner;
         var panel = new StackPanel { Margin = new Thickness(24) }; Content = panel;
         panel.Children.Add(Ui.Label(Title, 23));
-        panel.Children.Add(Ui.Label("连接已配置的 Kite 主机。请确认当前设备与主机已登录同一认证网络（默认 Tailscale），且主机已启用 Tailscale SSH。", 13, Ui.Muted));
+        panel.Children.Add(Ui.Label("Tailscale SSH 主机可免密钥直连；局域网/IP 或标准 sshd 主机请将设备 SSH 公钥加入远程主机的 ~/.ssh/authorized_keys，首次连接时核对主机指纹。", 13, Ui.Muted));
         var address = Ui.Field(panel, "主机地址 / Tailscale 地址", host?.host ?? "");
         var username = Ui.Field(panel, "SSH 用户名", host?.username ?? "");
         var port = Ui.Field(panel, "SSH 端口", (host?.port ?? 22).ToString());

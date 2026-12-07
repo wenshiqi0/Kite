@@ -52,6 +52,9 @@ struct WorkspaceView: View {
             SessionEditor(model: model) { showingConversation = true }
         }
         .sheet(isPresented: $showingWorkspaceUsage) { WorkspaceAccountUsageSheet(model: model) }
+        .sheet(isPresented: Binding(get: { editor == nil && model.pendingHostKey != nil }, set: { _ in })) {
+            if let pending = model.pendingHostKey { TrustSheet(model: model, pending: pending) }
+        }
         .sheet(item: $taskSelection) { value in
             AssociatedTaskSheet(model: model, selection: value, takeOver: openSession)
         }
@@ -247,10 +250,13 @@ struct WorkspaceView: View {
                     Text(tr("session_list_hint")).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     if canCreateSession {
                         Button(tr("new_session")) { creatingSession = true }.buttonStyle(.borderedProminent)
-                    } else if model.snapshot?.connection == .connecting || model.recovering {
-                        ProgressView(tr(model.recovering ? "reconnecting" : "connecting"))
+                    } else if model.snapshot?.connection == .connecting || model.recovering || model.snapshot?.connection == .awaitingTrust {
+                        ProgressView(tr(model.recovering ? "reconnecting" : model.snapshot?.connection == .awaitingTrust ? "awaiting_trust" : "connecting"))
                         Button(tr("disconnect")) { model.disconnect() }
                     } else if let host = model.selectedHost {
+                        if model.snapshot?.failure?.kind == .hostKeyChanged {
+                            Button(tr("forget_host_key"), role: .destructive) { model.forgetHost(host.id) }
+                        }
                         Button(tr("connect")) { model.connect(host.id) }.buttonStyle(.borderedProminent).disabled(model.busy)
                     } else {
                         Button(tr("add_host")) { editor = HostDraft() }.buttonStyle(.borderedProminent)
@@ -267,7 +273,12 @@ struct WorkspaceView: View {
             Spacer()
             if model.recovering {
                 Button(tr("cancel_reconnect")) { model.disconnect() }
+            } else if model.snapshot?.connection == .awaitingTrust {
+                Button(tr("disconnect")) { model.disconnect() }
             } else if let host = model.selectedHost {
+                if model.snapshot?.failure?.kind == .hostKeyChanged {
+                    Button(tr("forget_host_key"), role: .destructive) { model.forgetHost(host.id) }
+                }
                 Button(tr("connect")) { model.connect(host.id) }.disabled(model.busy || model.snapshot?.connection == .connecting)
             }
         }.padding(12).background(.orange.opacity(0.08))
@@ -367,7 +378,7 @@ private struct WorkspaceHostMenu: NSViewRepresentable {
                 let submenu = NSMenu(title: title)
                 submenu.autoenablesItems = false
                 submenu.addItem(item(tr("machine_settings"), .edit(host.id)))
-                if status == .connected {
+                if status == .connected || status == .awaitingTrust {
                     submenu.addItem(item(tr("disconnect"), .disconnect(host.id)))
                 } else {
                     let connect = item(tr("connect"), .connect(host.id))

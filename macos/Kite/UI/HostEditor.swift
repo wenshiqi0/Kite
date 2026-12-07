@@ -39,12 +39,7 @@ struct HostEditor: View {
                 }
             }.textFieldStyle(.roundedBorder).disabled(saving)
             Text(tr("host_setup_hint")).font(.callout).foregroundStyle(.secondary)
-            if let validation { Text(validation).foregroundStyle(.orange).font(.callout) }
-            HStack {
-                Spacer()
-                Button(tr("cancel")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
-                Button(tr("save")) { save() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(saving || model.snapshot?.initialized != true)
-            }
+            HostEditorActions(model: model, validation: validation, saving: saving, cancel: { dismiss() }, save: save)
         }.padding(24).frame(width: WorkspaceView.sheetWidth).interactiveDismissDisabled(saving)
     }
     private func save() {
@@ -63,6 +58,55 @@ struct HostEditor: View {
             if saved { dismiss() }
             else { validation = model.nativeError ?? tr("action_failed") }
         }
+    }
+}
+
+private struct HostEditorActions: View {
+    let model: ClientModel
+    let validation: String?
+    let saving: Bool
+    let cancel: () -> Void
+    let save: () -> Void
+
+    var body: some View {
+        let snapshot = model.snapshot
+        Group {
+            if let key = snapshot?.deviceKey?.publicKeyOpenssh {
+                Text(key).font(.caption.monospaced()).lineLimit(3).textSelection(.enabled)
+                Button(tr("copy_public_key")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(key, forType: .string)
+                }
+            }
+            if let validation { Text(validation).foregroundStyle(.orange).font(.callout) }
+            HStack {
+                Spacer()
+                Button(tr("cancel"), action: cancel).keyboardShortcut(.cancelAction).disabled(saving)
+                Button(tr("save"), action: save).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .disabled(saving || snapshot?.initialized != true)
+            }
+        }
+    }
+}
+
+struct TrustSheet: View {
+    let model: ClientModel
+    let pending: HostKeyConfirmation
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Label(tr("verify_host"), systemImage: "lock.shield").font(.title2.weight(.semibold))
+            Text(pending.address).font(.headline)
+            Text(tr("trust_instruction")).foregroundStyle(.secondary)
+            Text(pending.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button(tr("cancel")) { model.disconnect() }.keyboardShortcut(.cancelAction)
+                Button(tr("trust_connect")) {
+                    model.command(scoped: false) { try await $0.trustHost(hostId: pending.hostId, fingerprint: pending.fingerprint) }
+                }.buttonStyle(.borderedProminent)
+            }
+        }.padding(24).frame(width: WorkspaceView.sheetWidth).interactiveDismissDisabled()
     }
 }
 
@@ -132,7 +176,7 @@ struct SessionEditor: View {
 }
 
 struct SettingsView: View {
-    static let windowSize = NSSize(width: 420, height: 360)
+    static let windowSize = NSSize(width: 420, height: 420)
 
     @Bindable var model: ClientModel
     var body: some View {
@@ -144,8 +188,21 @@ struct SettingsView: View {
             }
             Section(tr("device_identity")) {
                 Text(tr("identity_hint")).foregroundStyle(.secondary)
+                if let key = model.snapshot?.deviceKey {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(tr("ssh_key_fingerprint")).font(.caption).foregroundStyle(.secondary)
+                        Text(key.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                    Button(tr("copy_public_key")) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(key.publicKeyOpenssh, forType: .string)
+                    }
+                }
                 if let deviceId = model.snapshot?.deviceId, !deviceId.isEmpty {
-                    Text(deviceId).font(.caption.monospaced()).textSelection(.enabled)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(tr("device_id")).font(.caption).foregroundStyle(.secondary)
+                        Text(deviceId).font(.caption.monospaced()).textSelection(.enabled)
+                    }
                 }
             }
         }.formStyle(.grouped).padding(12).frame(width: Self.windowSize.width, height: Self.windowSize.height)
