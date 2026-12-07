@@ -197,6 +197,13 @@ enum Command {
     NetworkChanged {
         available: bool,
     },
+    TrustHost {
+        host_id: String,
+        fingerprint: String,
+    },
+    ForgetHost {
+        host_id: String,
+    },
     RemoveHost {
         host_id: String,
     },
@@ -352,6 +359,7 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
                 LegacyData {
                     source: "windows".into(),
                     host: None,
+                    trusted_keys: vec![],
                 },
             )
             .await?
@@ -375,6 +383,11 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
         DisconnectAll {} => core.disconnect_all().await?,
         RestoreConnection {} => core.restore_connection().await?,
         NetworkChanged { available } => core.network_changed(available)?,
+        TrustHost {
+            host_id,
+            fingerprint,
+        } => core.trust_host(host_id, fingerprint).await?,
+        ForgetHost { host_id } => core.forget_host(host_id).await?,
         RemoveHost { host_id } => core.remove_host(host_id).await?,
         RefreshHostResources { host_id } => core.refresh_host_resources(host_id).await?,
         SetAgentMemoryLimit { host_id, bytes } => {
@@ -546,13 +559,18 @@ mod tests {
     #[test]
     fn rejects_unknown_commands_and_wrong_field_types() {
         assert!(serde_json::from_str::<Command>(r#"{"op":"start_local_node"}"#).is_err());
-        assert!(
+        assert!(matches!(
             serde_json::from_str::<Command>(
                 r#"{"op":"trust_host","host_id":"h1","fingerprint":"SHA256:abc"}"#
             )
-            .is_err()
-        );
-        assert!(serde_json::from_str::<Command>(r#"{"op":"forget_host","host_id":"h1"}"#).is_err());
+            .unwrap(),
+            Command::TrustHost { host_id, fingerprint }
+                if host_id == "h1" && fingerprint == "SHA256:abc"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"op":"forget_host","host_id":"h1"}"#).unwrap(),
+            Command::ForgetHost { host_id } if host_id == "h1"
+        ));
         assert!(serde_json::from_str::<Command>(r#"{"op":"connect","host_id":17}"#).is_err());
         assert!(
             serde_json::from_str::<Command>(r#"{"op":"disconnect_all","shell":"echo test"}"#)
@@ -560,13 +578,41 @@ mod tests {
         );
     }
     #[test]
-    fn snapshot_json_includes_device_id_and_omits_legacy_ssh_key_fields() {
+    fn snapshot_json_includes_device_id_and_ssh_key_fields() {
         let mut snapshot = kite_app::Snapshot::default();
         snapshot.device_id = "device-abc".into();
+        snapshot.key = Some(kite_app::DeviceKey {
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest kite".into(),
+            fingerprint: "SHA256:devicefp".into(),
+        });
+        snapshot.connection = kite_app::ConnectionPhase::AwaitingTrust;
+        snapshot.pending_key = Some(kite_app::HostKeyPrompt {
+            host_id: "h1".into(),
+            address: "192.168.1.10:22".into(),
+            fingerprint: "SHA256:hostfp".into(),
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIhost".into(),
+        });
+        snapshot.host_key_fingerprint = Some("SHA256:hostfp".into());
+        snapshot.failure = Some(kite_app::Failure {
+            code: kite_app::FailureCode::HostKeyChanged,
+            details: "host key changed".into(),
+            username: String::new(),
+            trusted: "SHA256:old".into(),
+            presented: "SHA256:new".into(),
+        });
         let json = value(CoreSnapshot::from(snapshot)).unwrap();
         assert_eq!(json["device_id"], "device-abc");
-        assert!(json.get("device_key").is_none());
-        assert!(json.get("pending_host_key").is_none());
+        assert_eq!(
+            json["device_key"]["public_key_openssh"],
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest kite"
+        );
+        assert_eq!(json["device_key"]["fingerprint"], "SHA256:devicefp");
+        assert_eq!(json["connection"], "AwaitingTrust");
+        assert_eq!(json["pending_host_key"]["host_id"], "h1");
+        assert_eq!(json["pending_host_key"]["address"], "192.168.1.10:22");
+        assert_eq!(json["pending_host_key"]["fingerprint"], "SHA256:hostfp");
+        assert_eq!(json["host_key_fingerprint"], "SHA256:hostfp");
+        assert_eq!(json["failure"]["kind"], "HostKeyChanged");
     }
     #[test]
     fn closed_client_and_invalid_pointer_are_structured_errors() {

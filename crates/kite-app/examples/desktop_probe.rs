@@ -44,21 +44,37 @@ impl MediaSink for Sink {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().collect::<Vec<_>>();
-    if args.len() != 3 {
-        return Err("usage: desktop_probe host username".into());
-    }
+    let (private, trusted) = match args.len() {
+        3 => (
+            kite_ssh::generate_ed25519("desktop-probe")?.private_key_openssh,
+            None,
+        ),
+        5 => (
+            std::fs::read_to_string(&args[3])?,
+            Some(std::fs::read_to_string(&args[4])?),
+        ),
+        _ => {
+            return Err(
+                "usage: desktop_probe host username [private-key-file host-public-key-file]".into(),
+            );
+        }
+    };
     let target = Target {
         host: args[1].clone(),
         port: 22,
         username: args[2].clone(),
     };
-    let check = check_host(&HostSpec {
-        target: target.clone(),
-        herdr_path: None,
-    })
+    let check = check_host(
+        &HostSpec {
+            target: target.clone(),
+            herdr_path: None,
+        },
+        &private,
+        trusted.as_deref(),
+    )
     .await?;
     println!("bridge={}", check.bridge.capability);
-    let ssh = Arc::new(kite_ssh::Session::connect(&target).await?);
+    let ssh = Arc::new(kite_ssh::Session::connect(&target, &private, trusted.as_deref()).await?);
     let api = kite_herdr::api::Api::new(ssh.clone(), &check.bridge.herdr_path);
     println!("herdr_version={}", api.ping().await?);
     println!("agent_count={}", api.agents().await?.len());
