@@ -131,6 +131,9 @@ impl ClientCore {
             snapshot.revision = state.revision;
             snapshot.notification_revision = state.notification_revision;
             snapshot.workspace_session_sort = state.base.session_sort;
+            if snapshot.key.is_none() {
+                snapshot.key = state.base.key.clone();
+            }
             snapshot.host_connections = state
                 .workspaces
                 .iter()
@@ -352,10 +355,18 @@ impl ClientCore {
         Ok(())
     }
 
-    /// Remove a saved target, disconnecting it and clearing any saved pairing.
+    pub async fn trust_host(&self, host: String, fingerprint: String) -> Result<(), AppError> {
+        self.runtime(&host)?.trust_host(host, fingerprint).await
+    }
+
+    pub async fn forget_host(&self, host: String) -> Result<(), AppError> {
+        self.runtime(&host)?.forget_host(host).await
+    }
+
+    /// Remove a saved target. Forgetting only its trust/pairing remains a separate command.
     pub async fn remove_host(&self, host: String) -> Result<(), AppError> {
         let _guard = self.operations.lock().await;
-        self.runtime(&host)?.disconnect().await?;
+        self.runtime(&host)?.forget_host(host.clone()).await?;
         let selected = {
             let mut store = lock(&self.base.store);
             let store = store
@@ -363,7 +374,6 @@ impl ClientCore {
                 .ok_or_else(|| AppError::State("core is not initialized".into()))?;
             let mut next = store.data().clone();
             next.hosts.retain(|saved| saved.id != host);
-            next.paired_servers.remove(&host);
             if next.selected_host.as_deref() == Some(&host) {
                 next.selected_host = next.hosts.first().map(|saved| saved.id.clone());
             }
@@ -951,7 +961,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removing_saved_hosts_persists_and_clears_workspace_state() {
+    async fn removing_saved_hosts_is_distinct_from_forgetting_trust_and_persists() {
         let fixture = Fixture::new(false).await;
         let directory = tempfile::tempdir().unwrap();
         let client = ClientCore::with_auth(
@@ -967,6 +977,7 @@ mod tests {
                 LegacyImport {
                     source: "host-removal".into(),
                     host: Some(host.clone()),
+                    trusted_keys: vec![],
                 },
             )
             .await
@@ -980,6 +991,12 @@ mod tests {
             .await
             .unwrap();
         client.select_host("host".into()).await.unwrap();
+        client.forget_host("host".into()).await.unwrap();
+        assert_eq!(
+            client.snapshot().hosts.len(),
+            2,
+            "forgetting trust preserves the saved target"
+        );
         let original = client.runtime("host").unwrap();
         let other = client.runtime("other").unwrap();
         other.set_connection_intent(Some("other".into())).unwrap();
@@ -1012,6 +1029,7 @@ mod tests {
                 LegacyImport {
                     source: "host-removal".into(),
                     host: None,
+                    trusted_keys: vec![],
                 },
             )
             .await
@@ -1070,6 +1088,7 @@ mod tests {
                 LegacyImport {
                     source: "startup-reader".into(),
                     host: Some(fixture.core.host("host").unwrap()),
+                    trusted_keys: vec![],
                 },
             )
             .await
@@ -1078,6 +1097,7 @@ mod tests {
         assert!(reader.read.load(Ordering::SeqCst));
         let snapshot = client.snapshot();
         assert!(snapshot.initialized);
+        assert!(snapshot.key.is_some());
         assert!(!snapshot.device_id.is_empty());
         assert_eq!(snapshot.selected_host.as_deref(), Some("host"));
         assert!(client.runtime("host").unwrap().snapshot().initialized);
@@ -1101,6 +1121,7 @@ mod tests {
                 LegacyImport {
                     source: "grouped".into(),
                     host: Some(host.clone()),
+                    trusted_keys: vec![],
                 },
             )
             .await
@@ -1226,6 +1247,7 @@ mod tests {
                 LegacyImport {
                     source: "grouped".into(),
                     host: None,
+                    trusted_keys: vec![],
                 },
             )
             .await
@@ -1265,6 +1287,17 @@ mod tests {
         );
         let mut other = second.core.host("host").unwrap();
         other.id = "other".into();
+        let keys = [&first, &second]
+            .into_iter()
+            .flat_map(|f| {
+                lock(&f.core.store)
+                    .as_ref()
+                    .unwrap()
+                    .data()
+                    .trusted_keys
+                    .clone()
+            })
+            .collect();
         client
             .initialize(
                 directory.path().into(),
@@ -1272,6 +1305,7 @@ mod tests {
                 LegacyImport {
                     source: "multi-host".into(),
                     host: Some(first.core.host("host").unwrap()),
+                    trusted_keys: keys,
                 },
             )
             .await
@@ -1402,6 +1436,7 @@ mod tests {
                 LegacyImport {
                     source: "multi-host".into(),
                     host: None,
+                    trusted_keys: vec![],
                 },
             )
             .await
@@ -1435,6 +1470,7 @@ mod tests {
                 LegacyImport {
                     source: "multi-host".into(),
                     host: Some(host.clone()),
+                    trusted_keys: vec![],
                 },
             )
             .await
@@ -1516,6 +1552,7 @@ mod tests {
                 LegacyImport {
                     source: "multi-host".into(),
                     host: None,
+                    trusted_keys: vec![],
                 },
             )
             .await

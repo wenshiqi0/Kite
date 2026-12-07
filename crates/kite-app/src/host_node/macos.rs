@@ -180,7 +180,7 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
     }
     let mut herdr = find("herdr");
     let bun = find("bun");
-    for pair in args.chunks_exact(2) {
+    for pair in args.as_chunks::<2>().0 {
         match pair[0].as_str() {
             "--herdr" => herdr = Some(pair[1].clone().into()),
             _ => return Err(Error::Config("host install accepts only --herdr PATH")),

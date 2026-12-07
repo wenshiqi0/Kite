@@ -2,8 +2,8 @@
 //! and the Herdr peer refuses work-starting methods.
 use russh::{
     Channel, ChannelId,
-    keys::{PrivateKey, ssh_key::private::Ed25519Keypair},
-    server::{self, Auth, Msg, Session as ServerSession},
+    keys::{PrivateKey, PublicKey},
+    server::{self, Auth, Msg, Session as ServerSession, VerifiedPublicKey},
 };
 use serde_json::json;
 use std::{
@@ -19,12 +19,34 @@ use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
 
 struct Peer {
     root: PathBuf,
+    authorized: Option<PublicKey>,
     commands: HashMap<ChannelId, (String, Vec<u8>)>,
 }
 impl server::Handler for Peer {
     type Error = russh::Error;
     async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
-        Ok(Auth::Accept)
+        Ok(if self.authorized.is_none() {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(
+            if self
+                .authorized
+                .as_ref()
+                .is_some_and(|authorized| key.public_key.key_data() == authorized.key_data())
+            {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            },
+        )
     }
     async fn channel_open_session(
         &mut self,
@@ -107,13 +129,21 @@ impl server::Handler for Peer {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-    assert_eq!(args.len(), 5, "ROOT NODE_BINARY PORT A_OR_B");
+    let (authorized, port_arg, label_arg) = match args.len() {
+        5 => (None, &args[3], &args[4]),
+        6 => (
+            Some(PublicKey::from_openssh(fs::read_to_string(&args[3]).unwrap().trim()).unwrap()),
+            &args[4],
+            &args[5],
+        ),
+        _ => panic!("ROOT NODE_BINARY [AUTHORIZED_PUBLIC_KEY] PORT A_OR_B"),
+    };
     let root = PathBuf::from(&args[1]);
     assert!(root.to_string_lossy().contains("kite-native-history-qa"));
     let node = fs::canonicalize(&args[2]).unwrap();
-    let port: u16 = args[3].parse().unwrap();
+    let port: u16 = port_arg.parse().unwrap();
     assert!((54000..55000).contains(&port));
-    let label = &args[4];
+    let label = label_arg;
     assert!(matches!(label.as_str(), "a" | "b"));
     fs::create_dir_all(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -188,9 +218,18 @@ const insert=db.query('INSERT INTO thread_items VALUES(?,?,?,?,?,?,?)');for(cons
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    fs::write(root.join("host.json"),json!({"host":"10.0.2.2","port":port,"username":"owned","herdr":herdr,"label":label,"sessions":sessions.iter().map(|s|s["id"].clone()).collect::<Vec<_>>()} ).to_string()).unwrap();
+    let key_file = root.join("owned-ssh-host-key");
+    let key = if key_file.exists() {
+        kite_ssh::describe_private_key(&fs::read_to_string(&key_file).unwrap()).unwrap()
+    } else {
+        let key = kite_ssh::generate_ed25519("owned-native-history-host").unwrap();
+        fs::write(&key_file, &key.private_key_openssh).unwrap();
+        fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
+        key
+    };
+    fs::write(root.join("host.json"),json!({"host":"10.0.2.2","port":port,"username":"owned","herdr":herdr,"fingerprint":key.fingerprint,"label":label,"sessions":sessions.iter().map(|s|s["id"].clone()).collect::<Vec<_>>()} ).to_string()).unwrap();
     let cfg = Arc::new(server::Config {
-        keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[4u8; 32]))],
+        keys: vec![PrivateKey::from_openssh(key.private_key_openssh).unwrap()],
         auth_rejection_time: Duration::ZERO,
         auth_rejection_time_initial: Some(Duration::ZERO),
         ..Default::default()
@@ -200,7 +239,7 @@ const insert=db.query('INSERT INTO thread_items VALUES(?,?,?,?,?,?,?)');for(cons
     loop {
         tokio::select! {
             _=process.wait()=>panic!("owned Node exited"),
-            connection=listener.accept()=>{let(socket,_)=connection.unwrap();let peer=Peer{root:root.clone(),commands:HashMap::new()};let cfg=cfg.clone();tokio::spawn(async move{if let Ok(session)=server::run_stream(cfg,socket,peer).await{let _=session.await;}});}
+            connection=listener.accept()=>{let(socket,_)=connection.unwrap();let peer=Peer{root:root.clone(),authorized:authorized.clone(),commands:HashMap::new()};let cfg=cfg.clone();tokio::spawn(async move{if let Ok(session)=server::run_stream(cfg,socket,peer).await{let _=session.await;}});}
         }
     }
 }

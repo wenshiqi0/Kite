@@ -306,6 +306,8 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     fun setSessionSort(order: io.github.wenshiqi0.kite.core.SessionSortOrder) {
         engine.command { engine.core.setWorkspaceSort(order) }
     }
+    fun trust(hostId: String, fingerprint: String) = engine.command { engine.core.trustHost(hostId, fingerprint) }
+    fun forget(hostId: String) = engine.command { engine.core.forgetHost(hostId) }
     fun prepareAgent() { val host=engine.state.value?.selectedHost?:return; engine.command { engine.core.ensureAgent(host) } }
     fun createSession(provider: String, cwd: String, title: String, hostId: String? = engine.state.value?.selectedHost) {
         val host=hostId?:return

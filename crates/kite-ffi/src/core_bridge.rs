@@ -85,6 +85,7 @@ impl From<kite_app::ConnectionPhase> for ConnectionStatus {
             kite_app::ConnectionPhase::Disconnected => Self::Disconnected,
             kite_app::ConnectionPhase::Connecting => Self::Connecting,
             kite_app::ConnectionPhase::Reconnecting => Self::Reconnecting,
+            kite_app::ConnectionPhase::AwaitingTrust => Self::AwaitingTrust,
             kite_app::ConnectionPhase::Connected => Self::Connected,
             kite_app::ConnectionPhase::Failed => Self::Failed,
         }
@@ -412,9 +413,38 @@ impl From<kite_app::SavedHost> for HostRecord {
     feature = "windows-client",
     derive(serde::Serialize, serde::Deserialize)
 )]
+pub struct TrustedHostRecord {
+    pub address: String,
+    pub public_key: String,
+}
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct LegacyData {
     pub source: String,
     pub host: Option<HostRecord>,
+    pub trusted_keys: Vec<TrustedHostRecord>,
+}
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct DeviceKeyInfo {
+    pub public_key_openssh: String,
+    pub fingerprint: String,
+}
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct HostKeyConfirmation {
+    pub host_id: String,
+    pub address: String,
+    pub fingerprint: String,
 }
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
 #[cfg_attr(
@@ -425,6 +455,7 @@ pub enum ConnectionStatus {
     Disconnected,
     Connecting,
     Reconnecting,
+    AwaitingTrust,
     Connected,
     Failed,
 }
@@ -463,6 +494,7 @@ pub enum FailureKind {
     Connection,
     HostNode,
     Authentication,
+    HostKeyChanged,
     HerdrMissing,
     HerdrUnsupported,
     HerdrApi,
@@ -1461,6 +1493,7 @@ pub struct CoreSnapshot {
     pub notification_problem: Option<String>,
     pub revision: u64,
     pub initialized: bool,
+    pub device_key: Option<DeviceKeyInfo>,
     pub device_id: String,
     pub hosts: Vec<HostRecord>,
     pub host_connections: Vec<HostConnectionInfo>,
@@ -1470,6 +1503,7 @@ pub struct CoreSnapshot {
     pub selected_host: Option<String>,
     pub connection: ConnectionStatus,
     pub connection_step: ConnectionStep,
+    pub pending_host_key: Option<HostKeyConfirmation>,
     pub herdr_version: Option<String>,
     pub herdr_path: Option<String>,
     pub capability: Option<String>,
@@ -1504,6 +1538,10 @@ impl From<kite_app::Snapshot> for CoreSnapshot {
             initialized: s.initialized,
             notification_revision: s.notification_revision,
             notification_problem: s.notification_problem,
+            device_key: s.key.map(|k| DeviceKeyInfo {
+                public_key_openssh: k.public_key,
+                fingerprint: k.fingerprint,
+            }),
             device_id: s.device_id,
             hosts: s.hosts.into_iter().map(Into::into).collect(),
             host_connections: s
@@ -1534,6 +1572,7 @@ impl From<kite_app::Snapshot> for CoreSnapshot {
                 C::Disconnected => ConnectionStatus::Disconnected,
                 C::Connecting => ConnectionStatus::Connecting,
                 C::Reconnecting => ConnectionStatus::Reconnecting,
+                C::AwaitingTrust => ConnectionStatus::AwaitingTrust,
                 C::Connected => ConnectionStatus::Connected,
                 C::Failed => ConnectionStatus::Failed,
             },
@@ -1545,10 +1584,15 @@ impl From<kite_app::Snapshot> for CoreSnapshot {
                 kite_app::ConnectionStep::Ready => ConnectionStep::Ready,
                 kite_app::ConnectionStep::Agent => ConnectionStep::Agent,
             },
+            pending_host_key: s.pending_key.map(|k| HostKeyConfirmation {
+                host_id: k.host_id,
+                address: k.address,
+                fingerprint: k.fingerprint,
+            }),
             herdr_version: s.herdr_version,
             herdr_path: s.herdr_path,
             capability: s.capability,
-            host_key_fingerprint: None,
+            host_key_fingerprint: s.host_key_fingerprint,
             host_resources: s.host_resources.map(Into::into),
             agents: s
                 .agents
@@ -1634,6 +1678,7 @@ impl From<kite_app::Snapshot> for CoreSnapshot {
                     F::Connection => FailureKind::Connection,
                     F::HostNode => FailureKind::HostNode,
                     F::Authentication => FailureKind::Authentication,
+                    F::HostKeyChanged => FailureKind::HostKeyChanged,
                     F::HerdrMissing => FailureKind::HerdrMissing,
                     F::HerdrUnsupported => FailureKind::HerdrUnsupported,
                     F::HerdrApi => FailureKind::HerdrApi,
@@ -1715,6 +1760,11 @@ impl KiteCore {
                 kite_app::LegacyImport {
                     source: legacy.source,
                     host: legacy.host.map(Into::into),
+                    trusted_keys: legacy
+                        .trusted_keys
+                        .into_iter()
+                        .map(|k| (k.address, k.public_key))
+                        .collect(),
                 },
             )
             .await
@@ -1834,6 +1884,15 @@ impl KiteCore {
             .set_agent_memory_limit(host_id, bytes)
             .await
             .map_err(Into::into)
+    }
+    pub async fn trust_host(&self, host_id: String, fingerprint: String) -> Result<(), KiteError> {
+        self.inner
+            .trust_host(host_id, fingerprint)
+            .await
+            .map_err(Into::into)
+    }
+    pub async fn forget_host(&self, host_id: String) -> Result<(), KiteError> {
+        self.inner.forget_host(host_id).await.map_err(Into::into)
     }
     pub async fn remove_host(&self, host_id: String) -> Result<(), KiteError> {
         self.inner.remove_host(host_id).await.map_err(Into::into)

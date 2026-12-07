@@ -1,15 +1,17 @@
 //! Local SSH recovery acceptance. The peer rejects every work-starting command.
 use super::*;
-use russh::keys::{PrivateKey, ssh_key::private::Ed25519Keypair};
+use russh::keys::PrivateKey;
 use russh::server::{self, Auth, Msg, Session as ServerSession};
 use russh::{Channel, ChannelId};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-struct Secrets;
+struct Secrets {
+    key: String,
+}
 impl SecretStorage for Secrets {
     fn read(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
-        Ok(None)
+        Ok(Some(self.key.as_bytes().to_vec()))
     }
     fn write(&self, _: &str, _: &[u8]) -> Result<(), String> {
         Ok(())
@@ -162,9 +164,12 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) async fn new(reject_auth: bool) -> Self {
-        let secrets = Arc::new(Secrets);
+        let key = kite_ssh::generate_ed25519("owned-recovery").unwrap();
+        let secrets = Arc::new(Secrets {
+            key: key.private_key_openssh.clone(),
+        });
         let config = Arc::new(server::Config {
-            keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[1u8; 32]))],
+            keys: vec![PrivateKey::from_openssh(&key.private_key_openssh).unwrap()],
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
             ..Default::default()
@@ -225,6 +230,7 @@ impl Fixture {
                     stream_host: None,
                     sunshine_port: 47989,
                 }),
+                trusted_keys: vec![(format!("127.0.0.1:{port}"), key.public_key_openssh)],
             },
         )
         .await
@@ -333,6 +339,7 @@ async fn a_lost_transport_recovers_the_same_conversation_without_replaying_work(
         LegacyImport {
             source: "fixture".into(),
             host: None,
+            trusted_keys: vec![],
         },
     )
     .await
@@ -383,6 +390,7 @@ async fn an_invalid_connection_intent_cannot_block_chat_initialization_or_start_
         LegacyImport {
             source: "fixture".into(),
             host: None,
+            trusted_keys: vec![],
         },
     )
     .await
@@ -425,6 +433,7 @@ async fn offline_retries_wait_and_manual_disconnect_cancels_pending_and_persiste
         LegacyImport {
             source: "fixture".into(),
             host: None,
+            trusted_keys: vec![],
         },
     )
     .await
@@ -449,6 +458,7 @@ async fn a_recreated_process_restores_only_the_requested_connection_and_auth_fai
         LegacyImport {
             source: "fixture".into(),
             host: None,
+            trusted_keys: vec![],
         },
     )
     .await

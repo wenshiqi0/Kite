@@ -17,8 +17,20 @@ mod windows;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum KiteError {
+    #[error("host key {fingerprint} is not trusted")]
+    UnknownHostKey {
+        fingerprint: String,
+        host_key: String,
+    },
+    #[error("host key changed")]
+    HostKeyChanged {
+        trusted_fingerprint: String,
+        presented_fingerprint: String,
+    },
     #[error("authentication rejected for {username}")]
     AuthRejected { username: String },
+    #[error("invalid key: {details}")]
+    InvalidKey { details: String },
     #[error("connection: {details}")]
     Connection { details: String },
     #[error("herdr not found")]
@@ -41,10 +53,22 @@ pub enum KiteError {
 impl From<SshError> for KiteError {
     fn from(e: SshError) -> Self {
         match e {
+            SshError::UnknownHostKey {
+                fingerprint,
+                public_key,
+            } => Self::UnknownHostKey {
+                fingerprint,
+                host_key: public_key,
+            },
+            SshError::HostKeyChanged { trusted, presented } => Self::HostKeyChanged {
+                trusted_fingerprint: trusted,
+                presented_fingerprint: presented,
+            },
             SshError::UnauthorizedPeer { host, peer_ip } => Self::AuthRejected {
                 username: format!("{host} ({peer_ip})"),
             },
             SshError::AuthRejected(username) => Self::AuthRejected { username },
+            SshError::InvalidKey(details) => Self::InvalidKey { details },
             other => Self::Connection {
                 details: other.to_string(),
             },

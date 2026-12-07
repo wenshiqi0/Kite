@@ -1174,10 +1174,11 @@ mod tests {
         assert!(created);
         assert!(h_unit.is_file());
         assert!(s_unit.is_file());
+        let canonical_appdir = fs::canonicalize(&appdir).unwrap();
         assert!(
             fs::read_to_string(&s_unit)
                 .unwrap()
-                .contains(&format!("WorkingDirectory={}", appdir.display()))
+                .contains(&format!("WorkingDirectory={}", canonical_appdir.display()))
         );
 
         let (cfg_seeded, creds_seeded, auto_pin) =

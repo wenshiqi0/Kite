@@ -53,9 +53,22 @@ impl MediaSink for Sink {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().collect::<Vec<_>>();
-    if args.len() != 3 {
-        return Err("usage: docker_desktop_probe ssh-port sunshine-port".into());
-    }
+    let (private, trusted) = match args.len() {
+        3 => (
+            kite_ssh::generate_ed25519("docker-desktop-probe")?.private_key_openssh,
+            None,
+        ),
+        5 => (
+            std::fs::read_to_string(&args[3])?,
+            Some(std::fs::read_to_string(&args[4])?),
+        ),
+        _ => {
+            return Err(
+                "usage: docker_desktop_probe ssh-port sunshine-port [private-key-file host-public-key-file]"
+                    .into(),
+            );
+        }
+    };
     let ssh_port: u16 = args[1].parse()?;
     let sunshine_port: u16 = args[2].parse()?;
     if !(23000..24000).contains(&ssh_port) || !(33000..34000).contains(&sunshine_port) {
@@ -73,10 +86,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             herdr_path: None,
         },
         &auth,
+        &private,
+        trusted.as_deref(),
     )
     .await?;
     println!("bridge={}", check.bridge.capability);
-    let ssh = Arc::new(kite_ssh::Session::connect_with_auth(&target, &auth).await?);
+    let ssh = Arc::new(
+        kite_ssh::Session::connect_with_auth(&target, &auth, &private, trusted.as_deref()).await?,
+    );
     let api = kite_herdr::api::Api::new(ssh.clone(), &check.bridge.herdr_path);
     println!("herdr_version={}", api.ping().await?);
     println!("agent_count={}", api.agents().await?.len());

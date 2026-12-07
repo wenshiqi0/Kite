@@ -43,17 +43,28 @@ internal static class SelfTest
             Directory.CreateDirectory(directory);
             TestMirror(); TestViewport();
             var vault = new SecretVault(Path.Combine(directory, "secrets"));
-            Check(vault.Read("sunshine-identity") is null, "missing secret");
-            byte[] secret = Encoding.UTF8.GetBytes("owned test identity 中文"); vault.Write("sunshine-identity", secret);
-            Check(vault.Read("sunshine-identity")!.SequenceEqual(secret), "DPAPI round trip");
-            var path = Path.Combine(directory, "secrets", "sunshine-identity.dpapi");
-            Check(!Encoding.UTF8.GetString(File.ReadAllBytes(path)).Contains("owned test identity", StringComparison.Ordinal), "plaintext secret on disk");
-            File.WriteAllBytes(path, [1, 2, 3]);
-            try { vault.Read("sunshine-identity"); throw new InvalidOperationException("corruption silently accepted"); } catch (CryptographicException) { }
-            Check(File.ReadAllBytes(path).SequenceEqual(new byte[] { 1, 2, 3 }), "corrupt secret overwritten");
+            foreach (string secretName in new[] { "ssh-ed25519", "sunshine-identity" })
+            {
+                Check(vault.Read(secretName) is null, $"missing secret {secretName}");
+                byte[] secret = Encoding.UTF8.GetBytes("owned test identity 中文"); vault.Write(secretName, secret);
+                Check(vault.Read(secretName)!.SequenceEqual(secret), $"DPAPI round trip {secretName}");
+                var secretPath = Path.Combine(directory, "secrets", secretName + ".dpapi");
+                Check(!Encoding.UTF8.GetString(File.ReadAllBytes(secretPath)).Contains("owned test identity", StringComparison.Ordinal), "plaintext secret on disk");
+                File.WriteAllBytes(secretPath, [1, 2, 3]);
+                try { vault.Read(secretName); throw new InvalidOperationException("corruption silently accepted"); } catch (CryptographicException) { }
+                Check(File.ReadAllBytes(secretPath).SequenceEqual(new byte[] { 1, 2, 3 }), "corrupt secret overwritten");
+            }
             Directory.Delete(Path.Combine(directory, "secrets"), true);
             TestCore(directory).GetAwaiter().GetResult();
-            File.WriteAllText(Path.Combine(directory, "passed.txt"), "DPAPI, device id persistence, host management, snapshots, deltas, viewport passed");
+            var sshPath = Path.Combine(directory, "secrets", "ssh-ed25519.dpapi");
+            File.WriteAllBytes(sshPath, [1, 2, 3]);
+            using (var broken = new NativeClient(directory))
+            {
+                try { broken.Call(new { op = "initialize", data_directory = directory, device_name = "fixture" }).GetAwaiter().GetResult(); throw new InvalidOperationException("corrupt device identity regenerated"); }
+                catch (InvalidOperationException e) when (e.Message.Contains("secret read failed", StringComparison.Ordinal)) { }
+                Check(File.ReadAllBytes(sshPath).SequenceEqual(new byte[] { 1, 2, 3 }), "corrupt identity overwritten");
+            }
+            File.WriteAllText(Path.Combine(directory, "passed.txt"), "DPAPI, identity persistence, host management, snapshots, deltas, viewport passed");
             Console.WriteLine("PASS: Windows native client self-test"); return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }
@@ -61,11 +72,14 @@ internal static class SelfTest
     }
     private static async Task TestCore(string directory)
     {
-        string deviceId;
+        string key, deviceId;
         using (var core = new NativeClient(directory))
         {
             await core.Call(new { op = "initialize", data_directory = directory, device_name = "isolated Windows fixture" });
-            var snapshot = await core.Call(new { op = "snapshot", after_revision = (long?)null }); deviceId = snapshot.Text("device_id"); Check(deviceId.Length > 0, "device_id missing");
+            var snapshot = await core.Call(new { op = "snapshot", after_revision = (long?)null });
+            key = snapshot.Field("device_key").Text("fingerprint"); Check(key.Length > 0, "identity missing");
+            Check(snapshot.Field("device_key").Text("public_key_openssh").StartsWith("ssh-ed25519 ", StringComparison.Ordinal), "public key missing");
+            deviceId = snapshot.Text("device_id"); Check(deviceId.Length > 0, "device_id missing");
             var unchanged = await core.Call(new { op = "snapshot", after_revision = snapshot.Number("revision") }); Check(unchanged.ValueKind == JsonValueKind.Null, "unchanged snapshot transmitted");
             var id = await core.Call(new { op = "save_host", host = new Host("", "fixture.invalid", 22, "fixture", null, null, 47990) });
             await core.Call(new { op = "save_host", host = new Host(id.Text(), "edited.invalid", 2222, "fixture", null, null, 47990) });
@@ -77,7 +91,10 @@ internal static class SelfTest
         using (var core = new NativeClient(directory))
         {
             await core.Call(new { op = "initialize", data_directory = directory, device_name = "fixture" });
-            var snapshot = await core.Call(new { op = "snapshot", after_revision = (long?)null }); Check(snapshot.Text("device_id") == deviceId, "device_id changed"); Check(snapshot.Array("hosts").Count() == 2, "host persistence after restart");
+            var snapshot = await core.Call(new { op = "snapshot", after_revision = (long?)null });
+            Check(snapshot.Field("device_key").Text("fingerprint") == key, "device identity changed");
+            Check(snapshot.Text("device_id") == deviceId, "device_id changed");
+            Check(snapshot.Array("hosts").Count() == 2, "host persistence after restart");
             await core.Call(new { op = "remove_host", host_id = snapshot.Array("hosts").First().Text("id") });
             snapshot = await core.Call(new { op = "snapshot", after_revision = (long?)null }); Check(snapshot.Array("hosts").Count() == 1, "remove host");
         }

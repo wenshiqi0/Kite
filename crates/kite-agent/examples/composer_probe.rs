@@ -10,15 +10,36 @@ use std::{path::Path, sync::Arc, time::Duration};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 5 {
-        return Err("usage: composer_probe host user disposable-pane fixture-directory".into());
-    }
+    let (private, public, pane_arg, fixture_dir) = match args.len() {
+        5 => (
+            kite_ssh::generate_ed25519("composer-probe")?.private_key_openssh,
+            None,
+            &args[3],
+            &args[4],
+        ),
+        7 => (
+            std::fs::read_to_string(&args[3])?,
+            Some(std::fs::read_to_string(&args[4])?),
+            &args[5],
+            &args[6],
+        ),
+        _ => {
+            return Err(
+                "usage: composer_probe host user [private-key-file host-public-key-file] disposable-pane fixture-directory"
+                    .into(),
+            );
+        }
+    };
     let ssh = Arc::new(
-        Session::connect(&Target {
-            host: args[1].clone(),
-            username: args[2].clone(),
-            port: 22,
-        })
+        Session::connect(
+            &Target {
+                host: args[1].clone(),
+                username: args[2].clone(),
+                port: 22,
+            },
+            &private,
+            public.as_deref(),
+        )
         .await?,
     );
     let checked = kite_herdr::check_api_bridge(&ssh, None).await?;
@@ -27,7 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .agents()
         .await?
         .into_iter()
-        .find(|a| a.pane_id == args[3])
+        .find(|a| a.pane_id == *pane_arg)
         .ok_or("fixture agent missing")?;
     if !agent
         .name
@@ -54,7 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         let mut random = [0u8; 16];
         openssl::rand::rand_bytes(&mut random)?;
-        let path = Path::new(&args[4]).join(name);
+        let path = Path::new(fixture_dir).join(name);
         files.push(
             composer::upload(
                 &ssh,

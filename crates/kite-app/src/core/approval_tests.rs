@@ -360,7 +360,7 @@ impl Fixture {
             }
         });
         let ssh = Arc::new(
-            Session::connect_with_auth(
+            Session::connect_keyless(
                 &Target {
                     host: "127.0.0.1".into(),
                     port,
@@ -950,6 +950,7 @@ async fn shared_client_deletion_requires_confirmation_and_syncs_to_another_conne
             LegacyImport {
                 source: "fixture".into(),
                 host: Some(host.clone()),
+                trusted_keys: vec![],
             },
         )
         .await

@@ -39,6 +39,11 @@ class NativeHistoryNavigationTest {
         }
         waitFor("Core initialized"){vm.engine.state.value?.initialized==true}
         val directory=requireNotNull(test.targetContext.getExternalFilesDir(null))
+        if(args.getString("qa_phase")=="public-key") {
+            require(vm.engine.state.value!!.hosts.isEmpty())
+            File(directory,"native-history-device.pub").writeText(vm.engine.state.value!!.deviceKey!!.publicKeyOpenssh)
+            activity.finish();return
+        }
         require(vm.engine.state.value!!.hosts.all {it.id.startsWith("owned-native-")})
         runBlocking(Dispatchers.Default){vm.engine.core.disconnectAll()}
         waitFor("Owned peers disconnected before setup") {vm.engine.state.value?.hostConnections?.none {it.connection in listOf(ConnectionStatus.CONNECTING,ConnectionStatus.RECONNECTING,ConnectionStatus.CONNECTED)}==true}
@@ -49,6 +54,12 @@ class NativeHistoryNavigationTest {
             require(m.getString("host")=="10.0.2.2" && m.getInt("port") in 54000..54999)
             val host=HostRecord(id,"10.0.2.2",m.getInt("port").toUShort(),"owned",m.getString("herdr"),null,47989u)
             runBlocking(Dispatchers.Default){vm.engine.core.saveHost(host);vm.engine.core.connect(id)}
+            waitFor("QA host reaches trust or connected") {vm.engine.state.value?.selectedHost==id&&vm.engine.state.value?.connection in listOf(ConnectionStatus.AWAITING_TRUST,ConnectionStatus.CONNECTED)}
+            if(vm.engine.state.value!!.connection==ConnectionStatus.AWAITING_TRUST) {
+                val key=requireNotNull(vm.engine.state.value!!.pendingHostKey)
+                assertEquals(m.getString("fingerprint"),key.fingerprint)
+                runBlocking(Dispatchers.Default){vm.engine.core.trustHost(id,key.fingerprint)}
+            }
             waitFor("QA host connected"){vm.engine.state.value?.selectedHost==id&&vm.engine.state.value?.connection==ConnectionStatus.CONNECTED}
             waitFor("Saved QA sessions indexed"){vm.engine.state.value?.sessions?.size==2}
             val sessions=m.getJSONArray("sessions")

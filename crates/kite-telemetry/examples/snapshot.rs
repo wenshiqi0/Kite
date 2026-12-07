@@ -1,4 +1,5 @@
 //! Lightweight one-shot host telemetry probe and timing benchmark.
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 
 fn main() {

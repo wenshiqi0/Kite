@@ -8,11 +8,16 @@ Windows x64 原生客户端使用 C# / .NET 10 WPF 与共享 Rust Core。支持�
 
 正式交付包从 [GitHub Releases](https://github.com/wenshiqi0/Kite/releases) 下载版本化的 `kite-X.Y.Z-windows-x64.zip`；本地测试包仍叫 `Kite-windows-x64.zip`。完整解压后运行 `Kite/Kite.exe`，保留旁边的 DLL 和运行时文件。包自带 .NET 运行时，无需安装开发工具或以管理员运行。建议 Windows 11 或仍受支持的 Windows 10 x64；Windows N 需要系统 Media Feature Pack 才能解码 H.264。
 
-确保 Windows 电脑与远程主机已登录同一已认证网络（默认 **Tailscale**），确认 Tailnet ACL 的 `ssh` 规则配置为 `"action": "accept"`，并在远程主机启用 Tailscale SSH（`sudo tailscale set --ssh`）。直接在客户端添加主机的 Tailscale IP 或 MagicDNS 名称、SSH 端口（默认 `22`）与用户名即可连接；客户端经 `kite-auth` 免密钥认证并自动处理控制通道桥接，无需安装 `openssh-server`、无需复制设备公钥到 `~/.ssh/authorized_keys`，也无需手动确认 SSH 主机指纹。各主机独立连接和恢复，切换主机保留连接，桌面媒体随目标切换关闭。
+客户端自动适配两种 SSH 连接方式：
+
+- **Tailscale SSH 免密钥直连（推荐）**：确保 Windows 电脑与远程主机已登录同一 Tailscale 网络，确认 Tailnet ACL 的 `ssh` 规则配置为 `"action": "accept"`，并在远程主机启用 Tailscale SSH（`sudo tailscale set --ssh`）。在客户端填写主机的 Tailscale IP 或 MagicDNS 名称、SSH 端口（默认 `22`）与用户名即可开箱免密钥直连，无需安装 `openssh-server`、无需复制设备公钥或确认主机指纹（`direct-tcpip` 被禁用时自动回退受控 `exec` 桥接）。
+- **非 Tailscale 或标准 `sshd` 主机兜底**：连接局域网 IP、`.local`、公网/映射端口、Docker 容器或未启用 Tailscale SSH 的标准 `sshd` 主机时，在客户端复制设备 SSH 公钥加入目标主机的 `~/.ssh/authorized_keys`，填写地址、SSH 端口和用户名后连接，并在首次连接时人工核对 SSH 主机指纹；主机指纹变化时自动阻断。
+
+各主机独立连接和恢复，切换主机保留连接，桌面媒体随目标切换关闭。
 
 桌面初始为只看，点击“进入操作”发送键鼠；失焦、目标切换与关闭释放输入。全屏时 `Ctrl+Escape` 返回普通窗口。声音默认开启，可以静音；文本剪贴板默认关闭，仅在当前操作目标内同步。聊天用 `Ctrl+Enter` 发送，普通 Enter 换行。
 
-数据位于 `%LOCALAPPDATA%\Kite\Windows`（含主机配置、会话缓存与持久 `device_id`）。Sunshine 串流身份（`sunshine-identity`）经当前 Windows 用户的 DPAPI 加密，独立于其他设备；损坏或解密失败报错，不自动重建串流身份。退出只清理客户端外连，不停止远程任务。
+数据位于 `%LOCALAPPDATA%\Kite\Windows`（含主机配置、SSH 主机信任指纹 `trusted_keys`、会话缓存与持久 `device_id`）。设备 SSH 私钥（`ssh-ed25519`）与 Sunshine 串流身份（`sunshine-identity`）经当前 Windows 用户的 DPAPI 加密，独立于其他设备；损坏或解密失败报错，不自动重建设备身份。退出只清理客户端外连，不停止远程任务。
 
 ## 在 Linux 交叉编译
 

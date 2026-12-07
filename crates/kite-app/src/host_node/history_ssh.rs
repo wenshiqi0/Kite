@@ -226,7 +226,7 @@ while True:
                 .unwrap();
             let _ = session.await;
         });
-        let ssh = Ssh::connect_with_auth(&target, &AuthRegistry::loopback_for_test())
+        let ssh = Ssh::connect_keyless(&target, &AuthRegistry::loopback_for_test())
             .await
             .unwrap();
         Self {

@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.github.wenshiqi0.kite.R
@@ -34,20 +35,21 @@ internal fun HostEditorScreen(viewModel: HostCheckViewModel, onBack: () -> Unit)
             if (state == null || !state.initialized) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text(stringResource(R.string.core_initializing))
-                if (state?.failure != null) FailureCard(state.failure!!)
+                if (state?.failure != null) FailureCard(state.failure!!, onForget = null)
             } else {
                 val hostConnection = state.hostConnections.find { it.hostId == viewModel.form.id }
                 val connected = hostConnection?.connection == ConnectionStatus.CONNECTED
                 val running = hostConnection?.connection in listOf(ConnectionStatus.CONNECTING, ConnectionStatus.RECONNECTING)
                 if(state.selectedHost==viewModel.form.id)Text(connectionStepLabel(state), color = if (state.connection == ConnectionStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-                state.failure?.takeIf{state.selectedHost==viewModel.form.id}?.let { failure -> FailureCard(failure) }
+                state.failure?.takeIf{state.selectedHost==viewModel.form.id}?.let { failure -> FailureCard(failure, if (failure.kind == FailureKind.HOST_KEY_CHANGED) ({ state.selectedHost?.let(viewModel::forget) }) else null) }
                 if (viewModel.form.id.isNotEmpty()) HostResourcesCard(
                     profile = hostConnection?.resources,
                     connected = connected, saving = viewModel.updatingMemoryLimit,
                     onRefresh = { val host = viewModel.form.id; viewModel.engine.command { viewModel.engine.core.refreshHostResources(host) } },
                     onSetLimit = viewModel::updateAgentMemoryLimit,
                 )
-                HostFormCard(viewModel, enabled = !running && !viewModel.savingHost, running = running, connected = connected)
+                HostFormCard(viewModel, enabled = !running && !viewModel.savingHost && state.pendingHostKey == null, running = running, connected = connected)
+                state.deviceKey?.let { DeviceKeyCard(it) }
                 if (running) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (connected) {
                     Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
@@ -62,6 +64,30 @@ internal fun HostEditorScreen(viewModel: HostCheckViewModel, onBack: () -> Unit)
             viewModel.localError?.let { Text(it, color = MaterialTheme.colorScheme.error); TextButton(onClick = viewModel::clearLocalError) { Text(stringResource(R.string.dismiss)) } }
             platformError?.let { DiagnosticCard(it) { viewModel.clearLocalError() } }
 
+        }
+    }
+    state?.pendingHostKey?.let { pending ->
+        AlertDialog(onDismissRequest = viewModel::disconnect,
+            title = { Text(stringResource(R.string.host_key_title)) },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { Text(stringResource(R.string.host_key_body, pending.address)); Text(pending.fingerprint, fontFamily = FontFamily.Monospace); Text(stringResource(R.string.host_key_hint)) } },
+            confirmButton = { TextButton(onClick = { viewModel.trust(pending.hostId, pending.fingerprint) }) { Text(stringResource(R.string.host_key_trust)) } },
+            dismissButton = { TextButton(onClick = viewModel::disconnect) { Text(stringResource(R.string.cancel)) } })
+    }
+}
+
+@Composable
+internal fun DeviceKeyCard(key: DeviceKeyInfo) {
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.device_key_title), style = MaterialTheme.typography.titleMedium)
+            Text(key.fingerprint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            if (expanded) SelectionContainer { Text(key.publicKeyOpenssh, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+            TextButton(onClick = { expanded = !expanded }) { Text(stringResource(R.string.device_key_details)) }
+            Text(stringResource(R.string.device_key_hint), style = MaterialTheme.typography.bodySmall)
+            OutlinedButton(onClick = { scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("ssh public key", key.publicKeyOpenssh))) } }) { Text(stringResource(R.string.device_key_copy)) }
         }
     }
 }
@@ -92,10 +118,11 @@ private fun HostFormCard(vm: HostCheckViewModel, enabled: Boolean, running: Bool
 }
 
 @Composable
-internal fun FailureCard(failure: FailureInfo) {
+internal fun FailureCard(failure: FailureInfo, onForget: (() -> Unit)?) {
     val title = when (failure.kind) {
         FailureKind.HOST_NODE -> stringResource(R.string.error_host_node)
         FailureKind.AUTHENTICATION -> stringResource(R.string.error_auth_rejected, failure.username)
+        FailureKind.HOST_KEY_CHANGED -> stringResource(R.string.error_host_key_changed, failure.trustedFingerprint, failure.presentedFingerprint)
         FailureKind.HERDR_MISSING -> stringResource(R.string.error_herdr_not_found)
         FailureKind.HERDR_UNSUPPORTED -> stringResource(R.string.error_herdr_capability)
         FailureKind.HERDR_API -> stringResource(R.string.error_herdr_api)
@@ -116,6 +143,7 @@ internal fun FailureCard(failure: FailureInfo) {
             Text(title)
             TextButton(onClick = { details = !details }) { Text(stringResource(R.string.details)) }
             if (details) SelectionContainer { Text(failure.details, style = MaterialTheme.typography.bodySmall) }
+            onForget?.let { TextButton(onClick = it) { Text(stringResource(R.string.forget_host_key)) } }
         }
     }
 }
@@ -134,6 +162,7 @@ internal fun DiagnosticCard(details: String, dismiss: () -> Unit) {
 @Composable internal fun connectionStepLabel(state: CoreSnapshot): String = stringResource(when (state.connection) {
     ConnectionStatus.CONNECTED -> if (state.connectionStep == ConnectionStep.AGENT) R.string.connection_agent else R.string.connection_ready
     ConnectionStatus.FAILED -> R.string.connection_failed_hint
+    ConnectionStatus.AWAITING_TRUST -> R.string.host_key_title
     ConnectionStatus.DISCONNECTED -> R.string.workspace_connect_host
     ConnectionStatus.RECONNECTING -> R.string.connection_reconnecting
     ConnectionStatus.CONNECTING -> when (state.connectionStep) {
@@ -148,7 +177,7 @@ internal fun connectionDiagnostics(state: CoreSnapshot): String = buildString {
     val host = state.hosts.find { it.id == state.selectedHost }
     append("host=${host?.username}@${host?.host}:${host?.port}\n")
     append("connection=${state.connection} step=${state.connectionStep}\n")
-    append("device=${state.deviceId}\nherdr=${state.herdrVersion} path=${state.herdrPath}\n")
+    append("device=${state.deviceId} key=${state.deviceKey?.fingerprint}\nherdr=${state.herdrVersion} path=${state.herdrPath}\n")
     append("agents=${state.agents.size} selected=${state.selectedAgent}\n")
     state.agents.find { it.id == state.selectedAgent }?.let { append("agent=${it.status} starting=${it.launchPending} managed_ready=${it.managedReady}\n") }
     state.failure?.let { append("error=${it.kind}: ${it.details}") }

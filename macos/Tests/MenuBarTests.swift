@@ -135,12 +135,12 @@ final class MenuBarTests: XCTestCase {
     }
 
     @MainActor
-    func testAddMachineKeepsKeyboardFocusThroughStatusItemReactivation() async throws {
+    func testAddMachineKeepsKeyboardFocusThroughTrustAndStatusItemReactivation() async throws {
         try await exerciseMachineEditor(HostDraft())
     }
 
     @MainActor
-    func testEditMachineKeepsKeyboardFocusThroughStatusItemReactivation() async throws {
+    func testEditMachineKeepsKeyboardFocusThroughTrustAndStatusItemReactivation() async throws {
         let host = HostRecord(id: "edit-fixture", host: "edit.local", port: 2222, username: "fixture",
                               herdrPath: nil, streamHost: nil, sunshinePort: 47989)
         try await exerciseMachineEditor(HostDraft(host, alias: "Editing fixture"))
@@ -159,7 +159,10 @@ final class MenuBarTests: XCTestCase {
         let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())
         var state = try core.snapshot()
         state.initialized = true
+        state.deviceId = "fixture-device-id"
+        state.deviceKey = DeviceKeyInfo(publicKeyOpenssh: "ssh-ed25519 fixture", fingerprint: "SHA256:fixture")
         model.accept(state)
+        NSApp.activate(ignoringOtherApps: true)
         button.performClick(nil)
         let window = try XCTUnwrap(NSApp.windows.first { $0.identifier == WorkspaceStatusItem.windowID && $0.isVisible })
         defer {
@@ -170,6 +173,9 @@ final class MenuBarTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(350))
         let sheet = try XCTUnwrap(window.attachedSheet)
         sheet.contentView?.layoutSubtreeIfNeeded()
+        let editorFields = textFields(in: sheet.contentView).map(\.stringValue)
+        XCTAssertTrue(editorFields.contains("ssh-ed25519 fixture"),
+                      "HostEditor must display the device SSH public key; got \(editorFields)")
         let port = try XCTUnwrap(textFields(in: sheet.contentView).first { $0.isEditable && $0.stringValue == draft.port })
         XCTAssertTrue(sheet.makeFirstResponder(port))
         let editor = try XCTUnwrap(port.currentEditor() as? NSTextView)
@@ -188,12 +194,28 @@ final class MenuBarTests: XCTestCase {
             XCTAssertEqual(editor.selectedRange(), caret)
         }
 
+        state.revision += 1
+        state.pendingHostKey = HostKeyConfirmation(hostId: "fixture", address: "studio.local:22", fingerprint: "SHA256:fixture")
+        model.accept(state)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertTrue(window.attachedSheet === sheet)
+        XCTAssertEqual(window.sheets.count, 1, "Trust presentation must wait until machine editing ends")
+        XCTAssertTrue(NSApp.keyWindow === sheet)
+        XCTAssertTrue(sheet.firstResponder === editor)
+        XCTAssertEqual(editor.selectedRange(), caret)
+
         delegate.showSettings()
         let settings = try XCTUnwrap(NSApp.windows.first { $0.identifier?.rawValue == "KiteSettings" && $0.isVisible })
         defer {
             settings.identifier = nil
             settings.close()
         }
+        settings.contentView?.layoutSubtreeIfNeeded()
+        let settingsFields = textFields(in: settings.contentView).map(\.stringValue)
+        XCTAssertTrue(settingsFields.contains("SHA256:fixture"),
+                      "SettingsView must display the SSH public key fingerprint; got \(settingsFields)")
+        XCTAssertTrue(settingsFields.contains("fixture-device-id"),
+                      "SettingsView must display deviceId alongside SSH fingerprint; got \(settingsFields)")
         XCTAssertTrue(NSApp.keyWindow === settings)
         button.performClick(nil)
         XCTAssertTrue(NSApp.keyWindow === sheet)
@@ -210,6 +232,14 @@ final class MenuBarTests: XCTestCase {
         let dismissing = expectation(forNotification: NSWindow.didEndSheetNotification, object: window)
         NSApp.sendEvent(try key("\u{1b}", code: 53, in: sheet))
         await fulfillment(of: [dismissing], timeout: 3)
+        try await Task.sleep(for: .milliseconds(350))
+        let trust = try XCTUnwrap(window.attachedSheet)
+        XCTAssertFalse(trust === sheet, "The trust prompt must be presented after canceling machine editing")
+        let trustDismissed = expectation(forNotification: NSWindow.didEndSheetNotification, object: window)
+        state.revision += 1
+        state.pendingHostKey = nil
+        model.accept(state)
+        await fulfillment(of: [trustDismissed], timeout: 3)
     }
 
     @MainActor
@@ -226,7 +256,7 @@ final class MenuBarTests: XCTestCase {
     }
 
     @MainActor
-    func testStatusItemKeepsOneWorkspaceThroughSettings() async throws {
+    func testStatusItemKeepsOneWorkspaceThroughSettingsAndTrustSheet() async throws {
         let delegate = AppDelegate()
         let model = delegate.model
         let status = WorkspaceStatusItem(content: WorkspaceView(
@@ -272,7 +302,53 @@ final class MenuBarTests: XCTestCase {
         XCTAssertEqual(window.frame, anchoredFrame, "Refocusing the workspace should return it to the top-right anchor")
         settings.close()
 
+        let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())
+        var state = try core.snapshot()
+        state.initialized = true
+        state.deviceId = "fixture-device-id"
+        state.deviceKey = DeviceKeyInfo(publicKeyOpenssh: "ssh-ed25519 fixture", fingerprint: "SHA256:fixture")
+        state.connection = .awaitingTrust
+        state.pendingHostKey = HostKeyConfirmation(hostId: "fixture", address: "studio.local:22",
+                                                  fingerprint: "SHA256:0123456789012345678901234567890123456789012")
+        XCTAssertEqual(connectionLabel(.awaitingTrust), tr("awaiting_trust"))
+        let presenting = expectation(forNotification: NSWindow.willBeginSheetNotification, object: window)
+        model.accept(state)
+        await fulfillment(of: [presenting], timeout: 3)
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        XCTAssertTrue(sheet.sheetParent === window)
+        XCTAssertLessThanOrEqual(sheet.frame.width, window.frame.width)
+        XCTAssertTrue(window.isVisible)
+        button.performClick(nil)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertTrue(window.attachedSheet === sheet, "The status item should keep the current sheet attached")
+        let trustView = try XCTUnwrap(sheet.contentView)
+        trustView.layoutSubtreeIfNeeded()
+        let trustFields = textFields(in: trustView).map(\.stringValue)
+        XCTAssertTrue(trustFields.contains("SHA256:0123456789012345678901234567890123456789012"),
+                      "TrustSheet must show the pending host fingerprint; got \(trustFields)")
+        try attachSnapshot(trustView, name: "workspace-trust")
+
+        let dismissing = expectation(forNotification: NSWindow.didEndSheetNotification, object: window)
+        let hostKeyChanged = FailureInfo(kind: .hostKeyChanged, details: "host key changed", username: "fixture",
+                                         trustedFingerprint: "SHA256:old", presentedFingerprint: "SHA256:new")
+        state.revision += 1
+        state.connection = .failed
+        state.pendingHostKey = nil
+        state.selectedHost = "fixture"
+        state.hosts = [HostRecord(id: "fixture", host: "studio.local", port: 22, username: "fixture",
+                                  herdrPath: nil, streamHost: nil, sunshinePort: 47989)]
+        state.failure = hostKeyChanged
+        model.accept(state)
+        await fulfillment(of: [dismissing], timeout: 3)
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(model.diagnostic, .core(host: "fixture", failure: hostKeyChanged))
+        XCTAssertEqual(model.diagnostic?.details, "host key changed")
+        try await Task.sleep(for: .milliseconds(100))
+        window.contentView?.layoutSubtreeIfNeeded()
+
         model.draft = "Workspace draft"
+        NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         button.performClick(nil)
         XCTAssertFalse(window.isVisible)
