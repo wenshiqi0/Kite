@@ -122,15 +122,28 @@ final class ChatTranscriptViewportTests: XCTestCase {
 
         var previousOffset = fixture.offset
         for growth in [CGFloat(20), 32, 96, 144] {
+            let previousDocumentHeight = fixture.document.bounds.height
+            let expectedDocumentHeight = previousDocumentHeight + growth
             fixture.model.revision += 1
             fixture.model.replyGrowth += growth
 
-            // Flush AppKit's synchronous pre-commit layout cycle without sleeping across frames.
-            for _ in 0..<3 {
+            // Pump AppKit layout and RunLoop turns until SwiftUI delivers the @Observable update;
+            // on every intermediate tick the clip must already stay aligned with the latest row.
+            for _ in 0..<250 {
                 fixture.window.layoutIfNeeded()
                 fixture.hosting.layoutSubtreeIfNeeded()
-                if transcriptAtLatest(fixture.scrollView) { break }
+                XCTAssertTrue(
+                    transcriptAtLatest(fixture.scrollView),
+                    "Expected same-frame tail alignment without clip lag. \(transcriptGeometry(in: fixture.scrollView))"
+                )
+                if fixture.document.bounds.height >= expectedDocumentHeight - 1 { break }
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002))
             }
+            XCTAssertGreaterThanOrEqual(
+                fixture.document.bounds.height,
+                expectedDocumentHeight - 1,
+                "Expected streaming growth to reach the table document. \(transcriptGeometry(in: fixture.scrollView))"
+            )
             let sameFrameOffset = fixture.offset
             XCTAssertTrue(
                 transcriptAtLatest(fixture.scrollView),
