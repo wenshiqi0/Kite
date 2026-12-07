@@ -8,3 +8,5 @@ For subtasks and cross-provider delegation, read `kite docs collaboration` once;
 Use CLI commands or standard MCP tools available in your harness. Keep document revisions only while their bodies remain in context; pass `--known TOPIC=REV` to avoid rereading unchanged bodies. After compaction, fetch a missing body again.
 
 Desktop actions affect the configured host. Inspect its status and screenshot before input. A returned PNG path needs an image viewer; it is not visual evidence by itself.
+
+For shared memory, check `knowledge` MCP before writing and submit only verified conclusions.

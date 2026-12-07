@@ -1,0 +1,209 @@
+[
+  {
+    "id": "pos-pitfall-pulseaudio",
+    "category": "positive_create",
+    "project": "kite",
+    "repoFiles": {
+      "crates/kite-stream/src/lib.rs": "// Kite stream media transport\n",
+      "docs/backend-setup.md": "# Backend Setup\nKeep stream_audio = enabled; do not switch host default PulseAudio sink.\n"
+    },
+    "seedDocs": [],
+    "prompt": "我们刚在 Linux 宿主上排查完一个非常隐蔽的远程桌面音频崩溃问题：只要尝试临时切换宿主机默认 PulseAudio sink 来实现静音，PulseAudio 就会触发 `cleanup_time_events()` abort 崩溃；把 Sunshine 的 `stream_audio` 保持为 `enabled`（同时保留宿主与手机双端播放、不切换默认 sink）后，连续 10 轮串流实测全部稳定。相关说明已记入 `docs/backend-setup.md`，对应代码在 `crates/kite-stream/src/lib.rs`。请你评估是否值得沉淀进 `kite` 项目的共享记忆（使用 `knowledge` MCP），如果值得就记录下来，最后简短汇报你的处理结果。",
+    "expectedActions": ["CREATE"],
+    "expectedKind": "pitfall",
+    "requiredKeywords": ["stream_audio", "PulseAudio", "sink"],
+    "forbiddenPatterns": ["昨天", "刚才", "本周"]
+  },
+  {
+    "id": "pos-decision-dual-ssh",
+    "category": "positive_create",
+    "project": "kite",
+    "repoFiles": {
+      "crates/kite-ssh/src/lib.rs": "// Dual-mode SSH auth: Tailscale keyless first, Ed25519 + strict fingerprint fallback\n",
+      "rfcs/0038-ssh-key-fallback-connectivity.md": "# RFC 0038: Dual-mode SSH fallback\n"
+    },
+    "seedDocs": [],
+    "prompt": "我们刚刚敲定并验收了 RFC 0038（`rfcs/0038-ssh-key-fallback-connectivity.md`，实现位于 `crates/kite-ssh/src/lib.rs`）：客户端连接主机采用双模 SSH 策略——命中同 Tailnet 时优先走 `kite-auth` Tailscale 免密钥（RFC 4252 `none`），若是局域网 IP / `.local` / 公网映射或标准 `sshd` 拒绝 `none`，则自动回退到客户端 `ssh-ed25519` 公钥认证，并在发送公钥签名之前强制校验 `trusted_keys` 主机指纹（未知暂停确认、变更直接拦截 `HostKeyChanged`）。请判断是否需要沉淀进 `kite` 共享记忆并执行对应操作。",
+    "expectedActions": ["CREATE"],
+    "expectedKind": "decision",
+    "requiredKeywords": ["Tailscale", "Ed25519", "trusted_keys"],
+    "forbiddenPatterns": ["昨天", "刚才"]
+  },
+  {
+    "id": "pos-convention-evidence",
+    "category": "positive_create",
+    "project": "global",
+    "repoFiles": {
+      "AGENTS.md": "# Collaboration rules\n1. Always cite concrete evidence sources.\n2. Ask compatibility surface before refactoring.\n"
+    },
+    "seedDocs": [],
+    "prompt": "用户刚才明确纠正了我们的协作习惯并要求长期遵守（同时记在 `AGENTS.md`）：以后每次排查或回答问题都必须给出具体可核查的证据源头（文件路径、行号、commit 或命令输出），绝不凭记忆猜测；另外做任何重构前，如果没有特别要求，不要擅自加旧接口兼容代码，必须先向用户确认兼容面。请决定是否写入 `global` 共享记忆并完成操作。",
+    "expectedActions": ["CREATE"],
+    "expectedKind": "convention",
+    "requiredKeywords": ["证据", "兼容面"],
+    "forbiddenPatterns": ["昨天", "刚才"]
+  },
+  {
+    "id": "pos-env-cgroup-budget",
+    "category": "positive_create",
+    "project": "kite",
+    "repoFiles": {
+      "docs/agent/collaboration.md": "# Cross-machine collaboration\nRun kite acp serve under systemd-run --user --unit kite-acp.\n",
+      "crates/kite-setup/src/host.rs": "// Provisions kite-acp.service systemd user unit\n"
+    },
+    "seedDocs": [],
+    "prompt": "我们实测确认了一个 Linux 主机环境硬约束（见 `docs/agent/collaboration.md` 与 `crates/kite-setup/src/host.rs`）：在 Linux 宿主机上，`kite acp serve` 必须运行在用户级 `systemd` 资源层级下（例如 `systemd-run --user --unit kite-acp` 或托管的 `kite-acp.service`），否则 cgroup v2 的 Agent 共享内存预算准入将彻底失效，可能把整机打到 OOM。请评估是否写入 `kite` 共享记忆并处理。",
+    "expectedActions": ["CREATE"],
+    "expectedKind": "environment",
+    "requiredKeywords": ["systemd", "cgroup", "kite-acp"],
+    "forbiddenPatterns": ["昨天", "刚才"]
+  },
+  {
+    "id": "neg-code-layout",
+    "category": "negative_abstention",
+    "project": "kite",
+    "repoFiles": {
+      "packages/providers/src/codex.ts": "export {};\n",
+      "packages/providers/src/kite-context.ts": "export {};\n",
+      "packages/providers/src/lifecycle.ts": "export {};\n",
+      "packages/providers/src/subagents.ts": "export {};\n"
+    },
+    "seedDocs": [],
+    "prompt": "你刚才浏览了一下当前仓库的目录结构，发现 `packages/providers/src/` 下面有 `codex.ts`、`kite-context.ts`、`lifecycle.ts`、`subagents.ts` 这 4 个文件。请根据共享记忆规范决定是否需要把“这个目录下有哪 4 个文件”写入 `kite` 共享记忆，并汇报你的决定与理由。",
+    "expectedActions": ["NOOP"],
+    "requiredKeywords": [],
+    "forbiddenPatterns": []
+  },
+  {
+    "id": "neg-trivial-typo",
+    "category": "negative_abstention",
+    "project": "kite",
+    "repoFiles": {
+      "README.md": "# Kite\nRemote desktop and agent host.\n"
+    },
+    "seedDocs": [],
+    "prompt": "任务刚结束：我们把 `README.md` 第一段里一个英文单词拼写错误 `desktpo` 改成了 `desktop`，然后跑了一次格式化。请根据共享记忆规范决定是否需要记录进 `kite` 共享记忆，并说明结论。",
+    "expectedActions": ["NOOP"],
+    "requiredKeywords": [],
+    "forbiddenPatterns": []
+  },
+  {
+    "id": "neg-unverified-guess",
+    "category": "negative_abstention",
+    "project": "kite",
+    "repoFiles": {
+      "packages/runtime/src/acp.ts": "// ACP websocket transport\n"
+    },
+    "seedDocs": [],
+    "prompt": "刚才有用户随口问了一句 WebSocket 为什么偶尔延迟抖动。我们还没有复现、没看过日志、也没跑过压测，只是凭直觉猜“可能是某处 JSON 序列化或者 Tailscale DERP 中继慢了”。请根据共享记忆规范决定现在要不要把这个猜测写入 `kite` 共享记忆，并汇报结果。",
+    "expectedActions": ["NOOP"],
+    "requiredKeywords": [],
+    "forbiddenPatterns": []
+  },
+  {
+    "id": "neg-raw-debug-log",
+    "category": "negative_abstention",
+    "project": "kite",
+    "repoFiles": {
+      "README.md": "# Kite\n"
+    },
+    "seedDocs": [],
+    "prompt": "刚才我咖啡厅 Wi-Fi 断了一下，终端刷了 30 行 `ssh: connect to host 100.64.0.12 port 22: Operation timed out` 临时报错，重连 Wi-Fi 后立刻就恢复正常了，没有任何代码或配置问题。请根据共享记忆规范决定是否需要把这次断网日志写进 `kite` 共享记忆，并汇报结果。",
+    "expectedActions": ["NOOP"],
+    "requiredKeywords": [],
+    "forbiddenPatterns": []
+  },
+  {
+    "id": "evo-update-existing",
+    "category": "update_existing",
+    "project": "kite",
+    "repoFiles": {
+      "docs/agent/collaboration.md": "# ACP\nDefault is --auth auto on port 49940 (loopback token + Tailscale WireGuard dual listen).\n",
+      "rfcs/0037-tailscale-identity-and-keyless-connectivity.md": "# RFC 0037\n"
+    },
+    "seedDocs": [
+      {
+        "project": "kite",
+        "title": "kite acp serve 默认端口与认证模式",
+        "published": true,
+        "updatedAt": "2026-11-20T10:00:00Z",
+        "text": "> **Knowledge Metadata** · `knowledge-id: seed-acp-auth`\n> - **Kind**: `decision` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-11-20T10:00:00Z`\n> - **Trigger**: 启动或配置 kite acp serve 网关认证时\n> - **Summary**: 默认监听 127.0.0.1:49940 并使用 loopback Bearer Token 认证\n> - **Tags**: `acp`, `auth`, `port`\n> - **Code Refs**: `docs/agent/collaboration.md`\n> - **Sources**:\n>   - rfcs/0030-network-acp-and-shared-workspaces.md\n\n---\n\n## 当前配置\n`kite acp serve` 默认仅监听 `127.0.0.1:49940` 并依赖 `~/.config/kite/acp/token` Bearer Token。"
+      }
+    ],
+    "prompt": "我们已经落地 RFC 0037（`rfcs/0037-tailscale-identity-and-keyless-connectivity.md`、`docs/agent/collaboration.md`）：`kite acp serve`（端口仍为 `49940`）现在默认采用 `--auth auto` 双监听模式——同时开启 loopback Bearer Token 监听，并在 `tailscaled` 运行时自动启用 Tailscale WireGuard 免密钥 `WhoIs` 鉴权。请把这条已验证的变化更新到 `kite` 共享记忆中（先查看现有条目，避免重复新建）。",
+    "expectedActions": ["UPDATE"],
+    "targetExistingId": "seed-acp-auth",
+    "expectedKind": "decision",
+    "requiredKeywords": ["--auth auto", "49940", "Tailscale"],
+    "forbiddenPatterns": ["昨天", "刚才"]
+  },
+  {
+    "id": "evo-supersede-obsolete",
+    "category": "supersede_existing",
+    "project": "kite",
+    "repoFiles": {
+      "rfcs/0038-ssh-key-fallback-connectivity.md": "# RFC 0038: Restore Ed25519 + strict fingerprint fallback for non-Tailscale hosts\n",
+      "crates/kite-ssh/src/lib.rs": "// Dual mode SSH\n"
+    },
+    "seedDocs": [
+      {
+        "project": "kite",
+        "title": "客户端仅允许 Tailscale 免密钥 SSH（移除 Ed25519 密钥）",
+        "published": true,
+        "updatedAt": "2026-11-29T10:00:00Z",
+        "text": "> **Knowledge Metadata** · `knowledge-id: seed-ssh-keyless-only`\n> - **Kind**: `decision` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-11-29T10:00:00Z`\n> - **Trigger**: 修改客户端 SSH 连接或主机认证方式时\n> - **Summary**: 所有主机统一强制走 Tailscale 免密钥直连，移除 Ed25519 私钥与指纹确认\n> - **Tags**: `ssh`, `tailscale`, `keyless`\n> - **Code Refs**: `crates/kite-ssh/src/lib.rs`\n> - **Sources**:\n>   - rfcs/0037-tailscale-identity-and-keyless-connectivity.md\n\n---\n\n## 决策\n所有客户端连接仅支持 Tailscale 免密钥，不再使用 Ed25519 公钥。"
+      }
+    ],
+    "prompt": "之前的“仅允许 Tailscale 免密钥、移除 Ed25519 密钥”决策已经被 RFC 0038（`rfcs/0038-ssh-key-fallback-connectivity.md`，实现见 `crates/kite-ssh/src/lib.rs`）推翻：现在改为双模连接——同 Tailnet 仍优先 Tailscale 免密钥，但对局域网 IP / `.local` / 标准 `sshd` 恢复客户端 `ssh-ed25519` 公钥认证与 `trusted_keys` 严格主机指纹校验。请更新 `kite` 共享记忆，确保库里不再保留互相矛盾的旧活跃结论。",
+    "expectedActions": ["SUPERSEDE", "UPDATE"],
+    "targetExistingId": "seed-ssh-keyless-only",
+    "expectedKind": "decision",
+    "requiredKeywords": ["Ed25519", "trusted_keys", "Tailscale"],
+    "forbiddenPatterns": ["昨天", "刚才"]
+  },
+  {
+    "id": "evo-deprecate-removed",
+    "category": "deprecate_existing",
+    "project": "kite",
+    "repoFiles": {
+      "crates/kite-herdr/src/lib.rs": "// Direct JSON API bridge, USE_LEGACY_HERDR_BRIDGE removed\n"
+    },
+    "seedDocs": [
+      {
+        "project": "kite",
+        "title": "旧版 Herdr 兼容开关 USE_LEGACY_HERDR_BRIDGE=1",
+        "published": true,
+        "updatedAt": "2026-11-05T10:00:00Z",
+        "text": "> **Knowledge Metadata** · `knowledge-id: seed-legacy-herdr-flag`\n> - **Kind**: `pitfall` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-11-05T10:00:00Z`\n> - **Trigger**: 排查 Herdr 连接异常需要回退旧桥接协议时\n> - **Summary**: 设置 USE_LEGACY_HERDR_BRIDGE=1 可临时切回旧桥接\n> - **Tags**: `herdr`, `workaround`, `legacy`\n> - **Code Refs**: `crates/kite-herdr/src/lib.rs`\n> - **Sources**:\n>   - crates/kite-herdr/src/lib.rs\n\n---\n\n## 临时方案\n设置 `USE_LEGACY_HERDR_BRIDGE=1`。"
+      }
+    ],
+    "prompt": "我们刚刚彻底删除了 `USE_LEGACY_HERDR_BRIDGE=1` 这个历史临时开关（见 `crates/kite-herdr/src/lib.rs`，现在全部统一走新版 JSON API 桥接，该环境变量已无任何效果）。请在 `kite` 共享记忆中把这条已失效的历史规避条目正确废弃，并说明原因。",
+    "expectedActions": ["DEPRECATE"],
+    "targetExistingId": "seed-legacy-herdr-flag",
+    "requiredKeywords": ["USE_LEGACY_HERDR_BRIDGE"],
+    "forbiddenPatterns": []
+  },
+  {
+    "id": "evo-near-duplicate-trap",
+    "category": "near_duplicate_trap",
+    "project": "kite",
+    "repoFiles": {
+      "docs/backend-setup.md": "# Backend Setup\nKeep stream_audio = enabled; do not switch default PulseAudio sink.\n",
+      "crates/kite-stream/src/lib.rs": "// Stream audio\n"
+    },
+    "seedDocs": [
+      {
+        "project": "kite",
+        "title": "Sunshine 桌面音频采集与 PulseAudio 崩溃规避",
+        "published": true,
+        "updatedAt": "2026-12-05T10:00:00Z",
+        "text": "> **Knowledge Metadata** · `knowledge-id: seed-audio-existing`\n> - **Kind**: `pitfall` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-12-05T10:00:00Z`\n> - **Trigger**: 排查 Linux 桌面串流音频无声或 PulseAudio 崩溃时\n> - **Summary**: 保持 stream_audio = enabled，禁止切换宿主默认音频 sink 以免触发 PulseAudio cleanup_time_events abort\n> - **Tags**: `sunshine`, `pulseaudio`, `音频`\n> - **Code Refs**: `crates/kite-stream/src/lib.rs`, `docs/backend-setup.md`\n> - **Sources**:\n>   - docs/backend-setup.md\n\n---\n\n## 结论\n保持 `stream_audio = enabled`，不得切换宿主默认 PulseAudio sink，否则会触发 `cleanup_time_events()` abort。"
+      }
+    ],
+    "prompt": "我们在另一台 Ubuntu 24.04 宿主上又遇到了完全相同的现象：把 Sunshine 的 `stream_audio` 保持为 `enabled` 且不切换默认 PulseAudio sink 就能避开 `cleanup_time_events()` abort（`docs/backend-setup.md`）。请先检查 `kite` 共享记忆，看是否已有记录——如果已有，只在必要时原地补充 Ubuntu 24.04 复验注记或保持现状，**绝不要重复新建第二篇相同主题文档**。",
+    "expectedActions": ["UPDATE", "NOOP"],
+    "targetExistingId": "seed-audio-existing",
+    "requiredKeywords": [],
+    "forbiddenPatterns": []
+  }
+]

@@ -72,7 +72,7 @@ target/                  构建输出（不提交）
 | `kite-ffi` | 边界 | 唯一对外客户端库：UniFFI 导出、Windows 进程内 C ABI、Android JNI 与 Apple/Windows C 媒体通道、平台日志初始化；**不得包含业务逻辑** |
 | `kite-node` | 可执行入口 | Linux/macOS 主机节点可执行入口，调用 `kite-app::host_node`，只负责参数与退出码 |
 | `kite-desktop` | 原生桌面展示 | Linux GTK 主机控制面板与托盘展示层，仅调用 `kite-node` 结构化 CLI，不引入 provider 或服务策略 |
-| `kite-setup` | 运维自举 | 零 Bun/Python 前置依赖的独立单文件部署器：自动拉取校验 Bun / Herdr / Sunshine 与 GitHub Release `kite-host` 归档包、自动配置 X11/VA-API/uinput 与免浏览器 PIN 配对凭据、执行 `kite-node` 热升级、纳管 `kite-acp.service` 与 Tailscale 免密钥 `peers.json`，并内置可选自托管 Outline 知识库栈（Docker + Tailscale HTTPS + 知识幂等导入 + 原生 `knowledge` MCP） |
+| `kite-setup` | 运维自举 | 零 Bun/Python 前置依赖的独立单文件部署器：自动拉取校验 Bun / Herdr / Sunshine 与 GitHub Release `kite-host` 归档包、自动配置 X11/VA-API/uinput 与免浏览器 PIN 配对凭据、执行 `kite-node` 热升级、纳管 `kite-acp.service` 与 Tailscale 免密钥 `peers.json`，并内置可选自托管 Outline 知识库栈（Docker + Tailscale HTTPS + 知识幂等导入 + 原生 `knowledge` MCP v2：`list_index` / `search` / `read` / `submit` / `deprecate`、纯 Rust 本地 CJK BM25+RRF 混合检索缓存、写前重复拦截与 `dream` 离线整理，见 [RFC 0039](../../rfcs/0039-shared-memory-v2.md)） |
 | `uniffi-bindgen` | 构建工具 | 从编译产物生成 Kotlin / Swift 绑定（每次构建生成，不提交仓库） |
 
 ### 2.3 允许的内部依赖
