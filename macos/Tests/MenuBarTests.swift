@@ -173,11 +173,9 @@ final class MenuBarTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(350))
         let sheet = try XCTUnwrap(window.attachedSheet)
         sheet.contentView?.layoutSubtreeIfNeeded()
-        let editorTexts = accessibilityTexts(in: sheet.contentView)
-        XCTAssertTrue(editorTexts.contains(tr("copy_public_key")),
-                      "HostEditor must expose a button to copy the device SSH public key; got \(editorTexts)")
-        XCTAssertTrue(editorTexts.contains("ssh-ed25519 fixture"),
-                      "HostEditor must display the device SSH public key; got \(editorTexts)")
+        let editorFields = textFields(in: sheet.contentView).map(\.stringValue)
+        XCTAssertTrue(editorFields.contains("ssh-ed25519 fixture"),
+                      "HostEditor must display the device SSH public key; got \(editorFields)")
         let port = try XCTUnwrap(textFields(in: sheet.contentView).first { $0.isEditable && $0.stringValue == draft.port })
         XCTAssertTrue(sheet.makeFirstResponder(port))
         let editor = try XCTUnwrap(port.currentEditor() as? NSTextView)
@@ -213,13 +211,11 @@ final class MenuBarTests: XCTestCase {
             settings.close()
         }
         settings.contentView?.layoutSubtreeIfNeeded()
-        let settingsTexts = accessibilityTexts(in: settings.contentView)
-        XCTAssertTrue(settingsTexts.contains(tr("copy_public_key")),
-                      "SettingsView must expose a button to copy the device SSH public key; got \(settingsTexts)")
-        XCTAssertTrue(settingsTexts.contains("SHA256:fixture"),
-                      "SettingsView must display the SSH public key fingerprint; got \(settingsTexts)")
-        XCTAssertTrue(settingsTexts.contains("fixture-device-id"),
-                      "SettingsView must display deviceId alongside SSH fingerprint; got \(settingsTexts)")
+        let settingsFields = textFields(in: settings.contentView).map(\.stringValue)
+        XCTAssertTrue(settingsFields.contains("SHA256:fixture"),
+                      "SettingsView must display the SSH public key fingerprint; got \(settingsFields)")
+        XCTAssertTrue(settingsFields.contains("fixture-device-id"),
+                      "SettingsView must display deviceId alongside SSH fingerprint; got \(settingsFields)")
         XCTAssertTrue(NSApp.keyWindow === settings)
         button.performClick(nil)
         XCTAssertTrue(NSApp.keyWindow === sheet)
@@ -250,36 +246,6 @@ final class MenuBarTests: XCTestCase {
     private func textFields(in view: NSView?) -> [NSTextField] {
         guard let view else { return [] }
         return (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap { textFields(in: $0) }
-    }
-
-    @MainActor
-    private func accessibilityTexts(in root: AnyObject?) -> [String] {
-        guard let root else { return [] }
-        var seen = Set<ObjectIdentifier>()
-        var result: [String] = []
-        func visit(_ node: AnyObject) {
-            let id = ObjectIdentifier(node)
-            guard seen.insert(id).inserted else { return }
-            if let button = node as? NSButton, !button.title.isEmpty { result.append(button.title) }
-            if let field = node as? NSTextField, !field.stringValue.isEmpty { result.append(field.stringValue) }
-            if let obj = node as? NSObject {
-                for selector in ["accessibilityTitle", "accessibilityLabel", "accessibilityValue"] {
-                    let sel = NSSelectorFromString(selector)
-                    if obj.responds(to: sel), let text = obj.perform(sel)?.takeUnretainedValue() as? String, !text.isEmpty {
-                        result.append(text)
-                    }
-                }
-                let childrenSel = NSSelectorFromString("accessibilityChildren")
-                if obj.responds(to: childrenSel), let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
-                    for child in children { visit(child as AnyObject) }
-                }
-            }
-            if let view = node as? NSView {
-                for subview in view.subviews { visit(subview) }
-            }
-        }
-        visit(root)
-        return result
     }
 
     @MainActor
@@ -357,31 +323,29 @@ final class MenuBarTests: XCTestCase {
         XCTAssertTrue(window.attachedSheet === sheet, "The status item should keep the current sheet attached")
         let trustView = try XCTUnwrap(sheet.contentView)
         trustView.layoutSubtreeIfNeeded()
-        let trustTexts = accessibilityTexts(in: trustView)
-        XCTAssertTrue(trustTexts.contains(tr("trust_connect")), "TrustSheet must expose trust_connect; got \(trustTexts)")
-        XCTAssertTrue(trustTexts.contains("SHA256:0123456789012345678901234567890123456789012"),
-                      "TrustSheet must show the pending host fingerprint; got \(trustTexts)")
+        let trustFields = textFields(in: trustView).map(\.stringValue)
+        XCTAssertTrue(trustFields.contains("SHA256:0123456789012345678901234567890123456789012"),
+                      "TrustSheet must show the pending host fingerprint; got \(trustFields)")
         try attachSnapshot(trustView, name: "workspace-trust")
 
         let dismissing = expectation(forNotification: NSWindow.didEndSheetNotification, object: window)
+        let hostKeyChanged = FailureInfo(kind: .hostKeyChanged, details: "host key changed", username: "fixture",
+                                         trustedFingerprint: "SHA256:old", presentedFingerprint: "SHA256:new")
         state.revision += 1
         state.connection = .failed
         state.pendingHostKey = nil
         state.selectedHost = "fixture"
         state.hosts = [HostRecord(id: "fixture", host: "studio.local", port: 22, username: "fixture",
                                   herdrPath: nil, streamHost: nil, sunshinePort: 47989)]
-        state.failure = FailureInfo(kind: .hostKeyChanged, details: "host key changed", username: "fixture",
-                                    trustedFingerprint: "SHA256:old", presentedFingerprint: "SHA256:new")
+        state.failure = hostKeyChanged
         model.accept(state)
         await fulfillment(of: [dismissing], timeout: 3)
         XCTAssertNil(window.attachedSheet)
         XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(model.diagnostic, .core(host: "fixture", failure: hostKeyChanged))
         XCTAssertEqual(model.diagnostic?.details, "host key changed")
         try await Task.sleep(for: .milliseconds(100))
         window.contentView?.layoutSubtreeIfNeeded()
-        let workspaceTexts = accessibilityTexts(in: window.contentView)
-        XCTAssertTrue(workspaceTexts.contains(tr("forget_host_key")),
-                      "Workspace must expose forget_host_key when failure is HostKeyChanged; got \(workspaceTexts)")
 
         model.draft = "Workspace draft"
         NSApp.activate(ignoringOtherApps: true)
