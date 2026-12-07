@@ -1,7 +1,9 @@
 # RFC 0037：可插拔认证层（`@kite/auth` 与 `kite-auth`）及默认 Tailscale 免密钥接入
 
 > 编号：0037 · 状态：已实现 · 创建：2026-12-05
-> 相关：[RFC 0001](0001-architecture.md)、[RFC 0014](0014-linux-host-node.md)、[RFC 0024](0024-bun-server-monorepo.md)、[RFC 0030](0030-network-acp-and-shared-workspaces.md)、[RFC 0033](0033-cross-provider-async-session-control.md)、[RFC 0034](0034-resource-aware-session-placement.md)
+> 相关：[RFC 0001](0001-architecture.md)、[RFC 0014](0014-linux-host-node.md)、[RFC 0024](0024-bun-server-monorepo.md)、[RFC 0030](0030-network-acp-and-shared-workspaces.md)、[RFC 0033](0033-cross-provider-async-session-control.md)、[RFC 0034](0034-resource-aware-session-placement.md)、[RFC 0038](0038-ssh-key-fallback-connectivity.md)
+
+> **修订注记（2026-12-07）**：本 RFC 建立的服务端 `@kite/auth`（`--auth auto|tailscale|token`、LocalAPI 身份校验与自动发现）与客户端 `kite-auth` 可插拔架构继续保持有效；其中客户端“仅允许纯免密钥 SSH、移除设备密钥与主机指纹”的排他限制已由 [RFC 0038](0038-ssh-key-fallback-connectivity.md) 修订为“**免密钥优先 + SSH Ed25519 设备密钥与严格主机指纹兜底**”。历史正文保留原样以记录演进脉络，当前生效规则以 [SPEC.md](../SPEC.md) 及 [docs/spec/](../docs/spec/architecture.md) 为准。
 
 ## 背景
 

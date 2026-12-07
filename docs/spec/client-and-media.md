@@ -1,7 +1,7 @@
 # 客户端分界、通道与多端原生规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-05
-> 相关提案：[RFC 0001](../../rfcs/0001-architecture.md)、[RFC 0002](../../rfcs/0002-ios.md)、[RFC 0003](../../rfcs/0003-persistent-desktop.md)、[RFC 0004](../../rfcs/0004-chat-desktop-workspace.md)、[RFC 0005](../../rfcs/0005-mobile-operation-and-session-entry.md)、[RFC 0010](../../rfcs/0010-hybrid-input-and-clipboard.md)、[RFC 0011](../../rfcs/0011-compact-desktop-controls.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0016](../../rfcs/0016-desktop-audio.md)、[RFC 0027-mac](../../rfcs/0027-macos-client.md)、[RFC 0028-keychain](../../rfcs/0028-macos-keychain-access.md)、[RFC 0031](../../rfcs/0031-windows-client.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-07
+> 相关提案：[RFC 0001](../../rfcs/0001-architecture.md)、[RFC 0002](../../rfcs/0002-ios.md)、[RFC 0003](../../rfcs/0003-persistent-desktop.md)、[RFC 0004](../../rfcs/0004-chat-desktop-workspace.md)、[RFC 0005](../../rfcs/0005-mobile-operation-and-session-entry.md)、[RFC 0010](../../rfcs/0010-hybrid-input-and-clipboard.md)、[RFC 0011](../../rfcs/0011-compact-desktop-controls.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0016](../../rfcs/0016-desktop-audio.md)、[RFC 0027-mac](../../rfcs/0027-macos-client.md)、[RFC 0028-keychain](../../rfcs/0028-macos-keychain-access.md)、[RFC 0031](../../rfcs/0031-windows-client.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)
 
 ## 1. Rust 与原生界面的职责边界
 
@@ -10,8 +10,8 @@
 | 网络与协议：SSH、Herdr JSON API、Moonlight 串流协议、主机 Node IPC | 平台生命周期：Activity / Scene、前台服务、画中画（PiP）、后台策略 |
 | 对话解析、统一 Item/Block 模型与完整消息缓存 | 渲染：Compose / SwiftUI / WPF / GTK、Markdown、富文本与 diff 展示 |
 | 领域状态：主机、连接、agent、聊天消息、状态行与通知游标 | 布局、导航、手势、动画与虚拟渲染窗口 |
-| 本地持久化：主机配置、Sunshine 配对证书、会话缓存、本机订阅状态与 `device_id` | 输入采集：触控、键盘、输入法、仿真鼠标与指针捕获 |
-| 基于 `kite-auth` 的免密钥 SSH 传输认证 | 面向用户的文案与本地化资源 |
+| 本地持久化：主机配置、SSH 主机信任指纹（`trusted_keys`）、Sunshine 配对证书、会话缓存、本机订阅状态与 `device_id` | 输入采集：触控、键盘、输入法、仿真鼠标与指针捕获 |
+| 双模 SSH 认证：`kite-auth` 免密钥优先，非 Tailscale 或标准 `sshd` 自动回退 `ssh-ed25519` 公钥与严格主机指纹校验 | 面向用户的文案与本地化资源 |
 | 串流配对、会话、组帧与视频/音频输出 | 硬件解码与显示/播放：MediaCodec / VideoToolbox / Media Foundation / AudioTrack |
 | 重连、超时、重试策略与会话图谱关系 | 敏感数据安全存储：Android Keystore / Apple Keychain / Windows DPAPI |
 | 主机侧剪贴板经 SSH 读写 | 本机剪贴板、系统通知展示、权限申请与系统分享 |
@@ -19,7 +19,7 @@
 易划错边界的明确约定：
 
 - **状态行 `ActivityLine`**：Rust 决定展示哪一条及刷新节流（优先级、每秒最多一次、每条至少停留 1.5 秒），输出结构化数据；原生层按本地化模板拼句并决定样式。
-- **安全存储（`SecretStore`）与免密钥 SSH 认证**：`SecretStore` 回调仅保留用于加密存储私密串流凭据（`sunshine-identity`），由原生层写入平台安全存储（Android Keystore / Apple Keychain / Windows DPAPI），凭据明文不得写入 `kite-store`。全端原生客户端（Android、iOS、macOS、Windows）与 Rust/FFI 契约已彻底移除客户端 SSH 密钥对（`ssh-ed25519`）、公钥复制界面及交互式 SSH 主机指纹确认流程（`device_key`、`pending_host_key`、`AwaitingTrust`、`HostKeyChanged`、`trust_host`、`forget_host`），统一改为由 `kite-auth` 校验预认证传输身份并经 RFC 4252 `none` 认证，客户端持久设备标识改由 `kite-store` 中的 `device_id` 提供。
+- **安全存储（`SecretStore`）与双模 SSH 认证（RFC 0037 / 0038）**：`SecretStore` 回调同时加密存储客户端设备 SSH 私钥（`ssh-ed25519`，初始化时复用既有私钥，缺失时生成新 Ed25519 密钥对）与 Sunshine 串流凭据（`sunshine-identity`），由原生层写入平台安全存储（Android Keystore / Apple Keychain / Windows DPAPI），私钥明文不得写入 `kite-store`（`hosts.json`）或日志。连接时，对命中 `kite-auth`（默认 Tailscale）且服务端接受 RFC 4252 `none` 的主机免密钥直连（免公钥分发与指纹确认）；对未命中 `kite-auth`（局域网 IP、`.local`、公网/映射端口等）或服务端拒绝 `none`（如标准 `sshd`）的主机，自动回退使用 `ssh-ed25519` 公钥并在发起公钥签名或放行前严格核对服务端主机公钥指纹（未知返回 `UnknownHostKey` 进入 `AwaitingTrust` 人工确认，变化返回 `HostKeyChanged` 阻断）。UniFFI、Windows 进程内 C ABI 与全部四个原生客户端（Android、iOS、macOS、Windows）同时保留持久 `device_id`，并提供 `device_key`（展示与复制 OpenSSH 公钥供非 Tailscale 或标准 `sshd` 主机加入 `~/.ssh/authorized_keys`）、`pending_host_key` / `AwaitingTrust` / `HostKeyChanged`、`host_key_fingerprint`、`trust_host` 与 `forget_host`。
 - **接管输入**：原生采集事件并映射为统一的源桌面坐标/输入事件，Rust 负责编码与发送。
 
 ---
@@ -87,7 +87,7 @@
 ### 4.3 iOS（iPhone & iPad，RFC 0002）
 
 - 使用 XcodeGen 维护 `ios/project.yml`（最低 iOS 17，单通用 App 覆盖 iPhone/iPad），编译前脚本 `ios/scripts/build-rust.sh` 构建静态库并输出绑定到 `ios/Generated/`。
-- 目录：`ios/Kite/{App, UI, Data, Resources}`；文案用 `Localizable.xcstrings`；串流凭据（`sunshine-identity`）存 Keychain（`ThisDeviceOnly`，不同步 iCloud）；UI 更新限 `@MainActor`。
+- 目录：`ios/Kite/{App, UI, Data, Resources}`；文案用 `Localizable.xcstrings`；设备 SSH 私钥（`ssh-ed25519`）与串流凭据（`sunshine-identity`）存 Keychain（`ThisDeviceOnly`，不同步 iCloud）；UI 更新限 `@MainActor`。
 - **布局原则**：必须由 `size class` 和可用宽度决定，不得按设备型号判断（iPad 窄分屏等同 iPhone 布局）；硬件键盘与指针按连接状态检测。
 
 ### 4.4 macOS（RFC 0015 / 0027-mac / 0028-keychain / 0029）
@@ -96,13 +96,13 @@
 - Apple 媒体通过 FFI 共享 `media` 模块 C ABI 回调与不透明整数 handle 传输，由 VideoToolbox 解码、Metal 展示、原生音频播放。
 - 客户端常驻 macOS 状态栏，不显示 Dock 图标或启动主窗口。状态栏面板默认展示跨主机会话列表，点击会话进入聊天并可返回列表；远程桌面按需在独立窗口打开，关闭桌面只停止串流，收起面板保留 SSH 与会话连接。
 - 客户端与本机主机双角色独立：本机服务窗口通过结构化 `kite-node` CLI 管理 launchd 用户服务；关闭应用不停止后台节点或 agent。初始化、连接恢复与剪贴板监控由应用生命周期承载，不依附状态栏面板；桌面失焦或关闭立即释放接管输入。
-- 本机开发版采用固定证书签名 + 只安装一次、按需启动的原生钥匙串组件（校验证书与 bundle ID，通过私有管道读写串流凭据 `sunshine-identity` 等既定条目，不再用于客户端 SSH 密钥认证），正常读写无弹窗，禁止静默降级或重建设备身份。
-- Mac 正式分发使用只读 DMG，由同一标签的 CI 构建、挂载验证并纳入 Release 清单与校验和；现阶段采用预构建应用加本机固定证书安装入口，必须能从只读卷完成首次配置和升级。升级复用既有证书与钥匙串组件，不分发串流凭据或签名私钥。未完成 Developer ID 签名、公证时必须在安装包与发布说明中明确标注。
+- 本机开发版采用固定证书签名 + 只安装一次、按需启动的原生钥匙串组件（校验证书与 bundle ID，通过私有管道读写设备 SSH 私钥 `ssh-ed25519` 与串流凭据 `sunshine-identity` 等既定条目），正常读写无弹窗，禁止静默降级或重建设备身份。
+- Mac 正式分发使用只读 DMG，由同一标签的 CI 构建、挂载验证并纳入 Release 清单与校验和；现阶段采用预构建应用加本机固定证书安装入口，必须能从只读卷完成首次配置和升级。升级复用既有证书、钥匙串组件与机内设备私钥/串流凭据，不分发私钥或签名私钥。未完成 Developer ID 签名、公证时必须在安装包与发布说明中明确标注。
 
 ### 4.5 Windows（RFC 0031）
 
 - Windows x64 使用 C# / WPF 实现**纯客户端**（支持远程主机管理、独立多主机连接、聊天、审批、问题、附件和远程桌面），**不包含**本机主机角色（不打包 Node、Herdr、Sunshine 或 Bun）。
-- 通过 `kite-ffi` 的进程内 C ABI（同次构建、显式生命周期、捕获 panic）与独立 C 媒体通道通信；原生工作线程执行命令，UI 线程仅呈现；串流凭据（`sunshine-identity`）使用当前用户 DPAPI 保存。
+- 通过 `kite-ffi` 的进程内 C ABI（同次构建、显式生命周期、捕获 panic）与独立 C 媒体通道通信；原生工作线程执行命令，UI 线程仅呈现；设备 SSH 私钥（`ssh-ed25519`）与串流凭据（`sunshine-identity`）使用当前用户 DPAPI 保存，损坏或解密失败显式报错而不静默重建身份。
 - Linux MinGW 交叉出包与 Windows 实机验收须分开记录。
 
 ### 4.6 Linux 原生主机面板
@@ -113,6 +113,6 @@
 
 ## 5. 历史升级与兼容基线（M1 / Herdr）
 
-- M1 的 `SharedPreferences` / `UserDefaults` 仅作只读迁移源，迁移幂等且不覆盖冲突；`SecretStore` 保留原有 `sunshine-identity` 串流凭据不重建，`kite-store` 读取既有 `state.json` 时无害忽略历史 `trusted_keys` 字段并持久化稳定 `device_id`。
+- M1 的 `SharedPreferences` / `UserDefaults` 仅作只读迁移源，迁移主机记录与 `trusted_keys` 幂等且不覆盖冲突（冲突返回 `ConflictingTrust`）；`SecretStore` 复用既有 `ssh-ed25519` 设备私钥与 `sunshine-identity` 串流凭据不重建；`kite-store` 读取与写回 `hosts.json` 时同时完整保留 `trusted_keys`（兼容 `0.2.20`–`0.2.24` 缺少该字段的文件）与 `device_id`。
 - 上游 `herdr 0.9.5` 协议必须保持兼容；跨版本升级时 FFI 库与绑定同次生成，不维护废弃 FFI 入口。
 - 串流与桌面验收必须分别核验真实 Herdr API、持续视频接收、实际解码呈现与输入到达，不能仅以编译通过或数据包计数代替端到端画面与操作证据。

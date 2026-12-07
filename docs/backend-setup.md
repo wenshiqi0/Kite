@@ -2,7 +2,7 @@
 
 Codex plan allowance uses the selected conversation’s existing app-server owner. With Codex 0.164.0 and a ChatGPT account, no additional credential or service is needed. API-key-only or unavailable allowance receives an explicit explanation. See [Plan allowance](account-usage.md) for the left-hand model-picker entry and refresh behavior.
 
-Kite connects to the [Linux desktop host node](linux-desktop.md). Keyless Tailscale SSH (`kite-auth`) authenticates the client and carries requests into Kite Node, which forwards Herdr API, Codex/Antigravity chat, sessions/history and attachments. Node installs its matching private adapter as `~/.local/lib/kite/host.js`. Sunshine sends video/input over the private network, with its control requests tunneled over SSH. Codex shares the session's existing private app-server owner. The desktop panel can close while Node and agents continue. No public API port, client SSH key pair, or global Codex daemon change is required.
+Kite connects to the [Linux desktop host node](linux-desktop.md). SSH authenticates the client—using keyless Tailscale SSH (`kite-auth`) by default when available, or falling back automatically to the client's `ssh-ed25519` key with strict host-fingerprint pinning for LAN/non-Tailscale or standard `sshd` hosts—and carries requests into Kite Node, which forwards Herdr API, Codex/Antigravity chat, sessions/history and attachments. Node installs its matching private adapter as `~/.local/lib/kite/host.js`. Sunshine sends video/input over the private network, with its control requests tunneled over SSH. Codex shares the session's existing private app-server owner. The desktop panel can close while Node and agents continue. No public API port or global Codex daemon change is required.
 
 This guide covers the current Android Alpha's supported host path: **Linux with an active X11 desktop**, with SSH, herdr and Sunshine running as the same user. Automatic capture-size discovery currently requires Linux `/proc`, `ss` and `xrandr`. Wayland, Windows and macOS host discovery are not implemented in this Alpha, even where upstream herdr or Sunshine support them.
 
@@ -10,11 +10,13 @@ Agent completion, attention and question notifications use the matching Node eve
 
 ## First connection from your phone
 
-For Alpha 17+, install and enable the matching [Linux host package](linux-desktop.md) first. Existing host profiles, Sunshine pairing and provider records are retained (legacy SSH host-key trust fields in existing `state.json` files are safely ignored on load). A missing Node is reported explicitly; the APK does not fall back to an earlier adapter.
+For Alpha 17+, install and enable the matching [Linux host package](linux-desktop.md) first. Existing host profiles, device SSH keys, pinned SSH host fingerprints (`trusted_keys`), `device_id`, Sunshine pairing and provider records are retained across upgrades. A missing Node is reported explicitly; the APK does not fall back to an earlier adapter.
 
-1. Sign both your phone and the Linux host in to your shared **Tailscale** tailnet, configure your tailnet ACL `ssh` rule with `"action": "accept"` (not `"check"`), and enable Tailscale SSH on the host (`sudo tailscale set --ssh`). You do not need `openssh-server`, `~/.ssh/authorized_keys`, or any port-forwarding ACL toggle.
-2. Open **Host settings** (主机设置), choose **Add host** (添加主机), and enter the host's Tailscale IP or MagicDNS name reachable **from the phone**, the SSH port (`22`) and your host username. A laptop SSH alias such as `wen.linux` is not automatically available on Android. No device SSH public key needs to be copied to `~/.ssh/authorized_keys`.
-3. Choose **Save** (保存) to return to the host cards, then tap the card or **Connect** (连接), or choose **Save and connect** (保存并连接) in the editor. A card shows the host name and actual connection status; **Enter** (进入) returns to a connected workspace and **Retry** (重试) starts another attempt. An unconnected profile is labelled **Unconnected** (未连接), rather than assumed offline. Use the card's separate menu to edit its account, ports and advanced settings. Saving another host does not switch the active connection; changing the active host's connection settings disconnects its old connection. Because `kite-auth` authenticates over the pre-authenticated Tailscale WireGuard transport, there is no manual SSH host-key fingerprint prompt. Connection reasons and protocol details are collapsed in editing or **Connection settings** (连接设置), opened with the gear above the host list. That panel also provides **Copy diagnostics**, without exposing Sunshine streaming credentials or passwords.
+1. Choose your SSH access mode (Kite handles both automatically):
+   - **Tailscale SSH keyless mode (recommended)**: Sign both your phone and the Linux host in to your shared **Tailscale** tailnet, configure your tailnet ACL `ssh` rule with `"action": "accept"` (not `"check"`), and enable Tailscale SSH on the host (`sudo tailscale set --ssh`). You do not need `openssh-server`, `~/.ssh/authorized_keys`, or any port-forwarding ACL toggle.
+   - **LAN / non-Tailscale or standard `sshd` fallback**: If the host is reached by LAN IP, `.local`, public/mapped port, or runs standard `openssh-server` without Tailscale SSH, copy the device's SSH public key from Kite's host settings and append it to `~/.ssh/authorized_keys` on the host.
+2. Open **Host settings** (主机设置), choose **Add host** (添加主机), and enter the host address reachable **from the phone** (Tailscale IP / MagicDNS name, or LAN IP / `.local` / mapped host), the SSH port (`22` by default) and your host username. A laptop SSH alias such as `wen.linux` is not automatically available on Android.
+3. Choose **Save** (保存) to return to the host cards, then tap the card or **Connect** (连接), or choose **Save and connect** (保存并连接) in the editor. A card shows the host name and actual connection status; **Enter** (进入) returns to a connected workspace and **Retry** (重试) starts another attempt. An unconnected profile is labelled **Unconnected** (未连接), rather than assumed offline. Use the card's separate menu to edit its account, ports and advanced settings. Saving another host does not switch the active connection; changing the active host's connection settings disconnects its old connection. Same-tailnet Tailscale SSH hosts connect directly without a fingerprint prompt; LAN/non-Tailscale or standard `sshd` hosts prompt you to verify the server's SSH host fingerprint on first connection and block automatically if the host key changes later. Connection reasons and protocol details are collapsed in editing or **Connection settings** (连接设置), opened with the gear above the host list. That panel also provides **Copy diagnostics**, without exposing device SSH private keys, Sunshine streaming credentials or passwords.
 4. Kite automatically reuses the host agent, preferring its persistent `kite` session. If no agent exists, it creates a `Kite` workspace in the host user's home directory and starts Codex. Codex must be installed and signed in on the host once; afterward, reconnecting the phone reuses the same background agent. Closing Kite or disconnecting SSH does not stop that process. No model task is submitted automatically. Kite starts a pane-owned Codex app-server and attaches the herdr TUI with `codex --remote unix://...`. The phone submits structured turns to that same server; it never starts a second owner for an existing thread. The server survives SSH disconnects, and herdr retains a resume command that can recreate its private listener. Interactive update prompts are disabled for this invocation; Codex updates are managed on the host. Other Codex sessions and global configuration are unchanged. **New session** is an optional action for another provider or project directory, not a prerequisite for messaging.
 5. For first-run choices, open **Terminal output** (终端输出) and use its arrow / Enter / Esc controls. A waiting agent may need login, workspace trust or another explicit choice before it can accept chat. Failed starts retain their workspace for inspection; an uncertain start is not replayed automatically.
 6. Open the remote desktop and pair with Sunshine. **Watch / Operate** (只看 / 操作) controls whether input reaches the desktop. The agent continues running independently.
@@ -92,7 +94,7 @@ Codex history synchronizes independently when a conversation opens. Once synchro
 
 ## 1. Prepare a desktop session
 
-Tailscale SSH is served directly by `tailscaled` on port `22`, so you do **not** need to install or configure `openssh-server` or `~/.ssh/authorized_keys` for Kite clients. On Debian / Ubuntu, install only the display-query utilities if missing:
+Tailscale SSH is served directly by `tailscaled` on port `22`, so you do **not** need `openssh-server` or `~/.ssh/authorized_keys` when connecting over Tailscale SSH. If you connect over LAN, `.local`, a mapped port, or standard SSH without Tailscale SSH, install `openssh-server` as well and authorize Kite's device public key in `~/.ssh/authorized_keys`. On Debian / Ubuntu, install the display-query utilities (and optionally `openssh-server`) if missing:
 
 ```bash
 sudo apt install iproute2 x11-xserver-utils
@@ -180,11 +182,11 @@ Environment=XAUTHORITY=/home/alice/.Xauthority
 
 Use your own display, user and authority path, then restart the user service. A successful service start alone does not prove capture: Sunshine's log must show the intended output, and Kite must actually present frames.
 
-## 4. Configure Tailscale keyless connectivity (`kite-auth` & `@kite/auth`)
+## 4. Configure SSH connectivity: Tailscale keyless priority & SSH key fallback (`kite-auth` & `@kite/auth`)
 
-Kite separates authentication into pluggable modules (`crates/kite-auth` for native clients and `@kite/auth` for server/ACP gateways) with **Tailscale enabled by default**. You do **not** need to generate SSH keys, copy public keys into `~/.ssh/authorized_keys`, confirm SSH host fingerprints, or distribute `.token` files across hosts.
+Kite separates authentication into pluggable modules (`crates/kite-auth` for native clients and `@kite/auth` for server/ACP gateways) with **Tailscale enabled by default**, while keeping full **SSH Ed25519 key + strict host-fingerprint fallback** for non-Tailscale networks and standard `sshd` hosts.
 
-### Tailscale ACL policy (once per tailnet)
+### Tailscale ACL policy (once per tailnet, for keyless Tailscale SSH)
 
 In the [Tailscale Admin Console → Access controls](https://login.tailscale.com/admin/acls/file), ensure the `"ssh"` section uses **`"action": "accept"`** (do **not** use Tailscale's commented `"check"` example, which triggers interactive browser re-authentication and blocks headless/native client reconnects):
 
@@ -199,9 +201,9 @@ In the [Tailscale Admin Console → Access controls](https://login.tailscale.com
 ]
 ```
 
-### Enable Tailscale SSH on each host
+### Enable Tailscale SSH on each host (recommended)
 
-On each Linux or macOS host that Kite clients will connect to, enable Tailscale SSH once:
+On each Linux or macOS host that Kite clients will connect to over Tailscale, enable Tailscale SSH once:
 
 ```bash
 sudo tailscale set --ssh
@@ -211,9 +213,16 @@ sudo tailscale set --ssh
 
 Enter the host's Tailscale IP (`100.x.y.z`) or MagicDNS name, SSH port (`22`), and username in any Kite client (Android, iOS, macOS, Windows) and connect directly:
 
-- **Pre-handshake peer boundary**: By default, `kite-auth::AuthRegistry` enables `TailscaleIdentityProvider` (`100.64.0.0/10` and `fd7a:115c:a1e0::/48`, including IPv4-mapped IPv6). Unauthenticated LAN or public IPs are rejected before the SSH handshake (`UnauthorizedPeer`).
-- **Single-roundtrip keyless login**: Over the mutually authenticated WireGuard tunnel, `kite-ssh` authenticates via RFC 4252 `none` userauth without reading OS keychains or exchanging public-key signatures.
+- **Keyless priority on `kite-auth` peers**: When the resolved peer IP matches `kite-auth::AuthRegistry` (`TailscaleIdentityProvider` by default: `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, including IPv4-mapped IPv6), `kite-ssh` attempts RFC 4252 `none` userauth first. If accepted (Tailscale SSH), the session opens immediately without copying public keys or prompting for host fingerprints.
 - **Automatic tunnel fallback**: Tailscale SSH disables `direct-tcpip` port forwarding by design; `kite-ssh` (`open_tunnel`) automatically falls back to an authenticated `exec` loopback bridge (`python3` / `bun`) for Herdr and Sunshine control requests—no extra Tailscale or `sshd` configuration is required.
+
+### Non-Tailscale or standard `sshd` fallback (LAN / `.local` / container / standard OpenSSH)
+
+If a host is outside Tailscale (LAN IP, `.local`, public/mapped port, or Docker container `sshd`), or runs standard `sshd` on a Tailscale IP (rejecting RFC 4252 `none`), Kite automatically falls back to its device `ssh-ed25519` key stored in platform secure storage (Android Keystore / Apple Keychain / Windows DPAPI):
+
+1. Copy the client's OpenSSH public key from Kite (Settings or Host editor) and append it to `~/.ssh/authorized_keys` (`chmod 600`) on the host.
+2. Add the host address, SSH port, and username in Kite and connect.
+3. Before sending any public-key signature or opening the session, `kite-ssh` strictly verifies the server's SSH host public key against `trusted_keys` in `hosts.json`: an unknown host key pauses in `AwaitingTrust` for manual fingerprint confirmation, and a changed host key blocks with `HostKeyChanged` until you explicitly reset trust.
 
 ### Cross-machine Agent Collaboration (`kite acp`)
 
@@ -271,7 +280,7 @@ Use mode `600`. `kite-setup host` (or `kite-setup sunshine setup`) initializes b
 
 ## Networking
 
-By default, `kite-auth` requires an authorized **Tailscale** address (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`) for SSH control and rejects unauthenticated raw LAN IPs (`UnauthorizedPeer`). Sunshine desktop media (`bind_address = 0.0.0.0`) can travel over the same Tailscale interface or an explicitly configured stream address. Both SSH control and the direct video path must be reachable from the client; a working SSH connection alone does not prove UDP video connectivity.
+Kite prefers keyless Tailscale SSH (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`) when available, and automatically falls back to `ssh-ed25519` public-key authentication with strict host-fingerprint pinning for LAN IPs, `.local` names, mapped ports, or standard `sshd` hosts. Sunshine desktop media (`bind_address = 0.0.0.0`) can travel over the same Tailscale interface or an explicitly configured stream address. Both SSH control and the direct video path must be reachable from the client; a working SSH connection alone does not prove UDP video connectivity.
 
 ### Tailscale and short hostnames
 

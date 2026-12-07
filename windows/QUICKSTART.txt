@@ -1,8 +1,10 @@
 Kite Windows 客户端 · Alpha
 
 1. 将整个 ZIP 解压到一个文件夹，运行 Kite.exe。请保留同目录的 DLL 和运行时文件。
-2. 确认当前 Windows 电脑与目标主机已登录同一 Tailscale 网络（ACL ssh 规则设为 "action": "accept"），且主机已执行 sudo tailscale set --ssh（无需配置公钥或 openssh-server）。
-3. 在“＋ 主机”中填写主机地址、SSH 用户名和端口，然后直接连接。
+2. 选择连接方式（客户端自动适配）：
+   - Tailscale SSH 免密钥直连（推荐）：确保本机与目标主机已登录同一 Tailscale 网络（ACL ssh 规则设为 "action": "accept"），且主机已执行 sudo tailscale set --ssh（无需配置公钥或 openssh-server）。
+   - 局域网 / 非 Tailscale / 标准 sshd 主机：在客户端复制设备 SSH 公钥加入目标主机的 ~/.ssh/authorized_keys。
+3. 在“＋ 主机”中填写主机地址、SSH 用户名和端口，然后连接；连接非 Tailscale 或标准 sshd 主机时请在首次连接核对 SSH 主机指纹。
 4. 在侧栏选择会话或新建会话，聊天、上传附件并处理审批和提问。
 5. 点击“远程桌面”观看目标桌面；配对后选择“进入操作”发送键鼠。
    全屏时 Ctrl+Escape 返回普通窗口。声音可以静音，文本剪贴板默认关闭。
@@ -10,7 +12,7 @@ Kite Windows 客户端 · Alpha
 Windows x64，建议 Windows 11 或仍受支持的 Windows 10。无需另外安装 .NET。
 Windows N 版本需要微软 Media Feature Pack 才能使用远程桌面视频。
 客户端保存远程主机配置，不安装或启动本机 Kite Node、Herdr、Sunshine、Bun。
-桌面配对凭据使用当前 Windows 用户的 DPAPI 加密；请勿将 secrets 目录复制给其他用户。
+设备 SSH 私钥与桌面配对凭据均使用当前 Windows 用户的 DPAPI 加密；请勿将 secrets 目录复制给其他用户。
 本机数据：%LOCALAPPDATA%\Kite\Windows
 
 本包为 Linux 交叉构建的开发 Alpha，未签名。验证范围以源码中的验收记录为准。

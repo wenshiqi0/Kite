@@ -1,6 +1,6 @@
 # 规范治理、RFC 流程与验收基线
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-05
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-07
 > 相关目录：[rfcs/README.md](../../rfcs/README.md) · [docs/releases.md](../releases.md) · [docs/testing.md](../testing.md)
 
 ## 1. 规范文档层级与裁决规则
@@ -45,10 +45,10 @@
 
 ## 3. 兼容面与分级验收基线
 
-- **重构兼容面**：不默认叠加旧接口兼容壳。FFI 绑定与库始终同次构建，不保留废弃 FFI 入口；上游 `herdr 0.9.5` 协议、已保存的主机配置（旧 `state.json` 中的历史 `trusted_keys` 字段在加载时无害忽略）、`SecretStore` 中的 Sunshine 串流凭据（`sunshine-identity`）、provider 原始历史文件与既有用户数据格式必须安全保留或幂等迁移。
+- **重构兼容面**：不默认叠加旧接口兼容壳。FFI 绑定与库始终同次构建，不保留废弃 FFI 入口；上游 `herdr 0.9.5` 协议、已保存的主机配置与主机信任指纹（`hosts.json` 中的 `trusted_keys` 与 `device_id`）、`SecretStore` 中的设备 SSH 私钥（`ssh-ed25519`）与 Sunshine 串流凭据（`sunshine-identity`）、provider 原始历史文件与既有用户数据格式必须安全保留或幂等迁移。
 - **分级证据纪律**：验收记录必须严格区分以下四类不同层级的证据，**不得互相替代**：
   1. **静态与离线检查**：类型检查、lint、依赖边界检查、Rust/Bun 单测。
   2. **协议与夹具验收**：进程内 SSH/模型/ACP 夹具回归。
   3. **真实模型与主机联调**：真实 provider owner、真实工具输出（不以模型自述代替真实工具返回）与真实断线恢复。
   4. **原生设备与正式包验证**：真实设备/受控 UI 帧稳定性、实际视频解码呈现、输入到达以及由 GitHub 标签 CI 产出的正式 Release 包。
-- **发布交付纪律**：正式版 `vX.Y.Z` 与预发布版 `vX.Y.Z-alpha.N` 必须由 GitHub `Publish Release` 标签 CI 构建并发布至 GitHub Release；签名材料、串流私密凭据与 token 严禁进入源码、附件或日志。详见 [docs/releases.md](../releases.md)。
+- **发布交付纪律**：正式版 `vX.Y.Z` 与预发布版 `vX.Y.Z-alpha.N` 必须由 GitHub `Publish Release` 标签 CI 构建并发布至 GitHub Release；签名材料、设备私钥、串流私密凭据与 token 严禁进入源码、附件或日志。详见 [docs/releases.md](../releases.md)。
