@@ -1,0 +1,651 @@
+{
+  "seedDocs": [
+    {
+      "project": "kite",
+      "title": "Sunshine 桌面音频采集与 PulseAudio 崩溃规避",
+      "published": true,
+      "updatedAt": "2026-12-05T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-audio-pulse`\n> - **Kind**: `pitfall` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-12-05T10:00:00Z`\n> - **Trigger**: 排查 Linux 桌面串流音频无声或 PulseAudio 崩溃时\n> - **Summary**: 保持 stream_audio = enabled，禁止切换宿主默认音频 sink 以免触发 PulseAudio cleanup_time_events abort\n> - **Tags**: `sunshine`, `pulseaudio`, `音频`, `audio`\n> - **Code Refs**: `crates/kite-stream/src/lib.rs`, `docs/backend-setup.md`\n> - **Sources**:\n>   - docs/backend-setup.md\n>   - rfcs/0016-desktop-audio.md\n\n---\n\n## 结论\nLinux 宿主上必须保持 Sunshine `stream_audio = enabled`，且不得通过切换宿主默认 PulseAudio sink 静音，否则易触发 PulseAudio `cleanup_time_events()` 中止。"
+    },
+    {
+      "project": "kite",
+      "title": "客户端双模 SSH 连接与严格主机指纹固定（RFC 0038）",
+      "published": true,
+      "updatedAt": "2026-12-06T12:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-ssh-dual`\n> - **Kind**: `decision` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-12-06T12:00:00Z`\n> - **Trigger**: 修改客户端 SSH 连接、主机认证或非 Tailscale 局域网接入时\n> - **Summary**: 同 Tailnet 优先 Tailscale 免密钥连接，局域网或标准 sshd 自动回退 Ed25519 公钥并强制严格主机指纹校验\n> - **Tags**: `ssh`, `tailscale`, `ed25519`, `指纹`\n> - **Code Refs**: `crates/kite-ssh/src/lib.rs`, `rfcs/0038-ssh-key-fallback-connectivity.md`\n> - **Sources**:\n>   - rfcs/0038-ssh-key-fallback-connectivity.md\n\n---\n\n## 决策\n`kite-ssh` 对 Tailscale 对端优先尝试 RFC 4252 `none` 免密钥；非 Tailscale 或标准 `sshd` 自动回退 `ssh-ed25519` 公钥并在签名之前核验 `trusted_keys` 主机指纹。"
+    },
+    {
+      "project": "kite",
+      "title": "Linux 主机 kite-acp.service 必须运行在用户级 systemd cgroup v2 下",
+      "published": true,
+      "updatedAt": "2026-12-04T09:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-acp-cgroup`\n> - **Kind**: `environment` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-12-04T09:00:00Z`\n> - **Trigger**: 在 Linux 宿主机启动、重启或排查 kite acp serve 内存预算时\n> - **Summary**: 必须经 systemd-run --user 或 kite-acp.service 启动网关以保持 cgroup v2 Agent 内存预算\n> - **Tags**: `acp`, `systemd`, `cgroup`, `内存预算`\n> - **Code Refs**: `docs/agent/collaboration.md`, `crates/kite-setup/src/host.rs`\n> - **Sources**:\n>   - docs/spec/network-acp-and-collaboration.md\n\n---\n\n## 环境约束\n脱离用户级 systemd cgroup 层次直接裸跑 `kite acp serve` 会导致 Agent 内存配额失效。"
+    },
+    {
+      "project": "kite",
+      "title": "跨 Provider 会话级 MCP 注入与 KITE_SESSION_ID 透传",
+      "published": true,
+      "updatedAt": "2026-12-06T08:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-mcp-inject`\n> - **Kind**: `decision` · **Status**: `verified` · **Project**: `kite` · **Author**: `agy@wen-mac`\n> - **Updated**: `2026-12-06T08:00:00Z`\n> - **Trigger**: 修改受管会话系统提示词、MCP 注入或父子血缘绑定时\n> - **Summary**: 通过各 provider 原生非破坏通道注入 kite/kite_acp/knowledge MCP 并显式透传 KITE_SESSION_ID\n> - **Tags**: `mcp`, `prompt`, `session`, `血缘`\n> - **Code Refs**: `packages/providers/src/kite-context.ts`, `rfcs/0035-provider-system-prompt-and-mcp.md`\n> - **Sources**:\n>   - rfcs/0035-provider-system-prompt-and-mcp.md\n\n---\n\n## 规则\n不得改写用户全局配置文件或把系统提示词拼入可见消息；必须显式转发 `KITE_SESSION_ID`。"
+    },
+    {
+      "project": "kite",
+      "title": "网络 ACP 写锁冲突与独立 Git Worktree 约束",
+      "published": true,
+      "updatedAt": "2026-11-28T11:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-acp-writelock`\n> - **Kind**: `pitfall` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-11-28T11:00:00Z`\n> - **Trigger**: 并行派发多个写入型远程子任务到同一仓库时\n> - **Summary**: 同一真实 cwd 竞争写锁会冲突，并行修改需使用独立 Git linked worktree 并校验目录不重叠\n> - **Tags**: `worktree`, `写锁`, `acp`, `并发`\n> - **Code Refs**: `docs/spec/network-acp-and-collaboration.md`\n> - **Sources**:\n>   - rfcs/0033-cross-provider-async-session-control.md\n\n---\n\n## 规避\n使用 `--write-lock` 时每个并发修改任务应分配独立 `git worktree`。"
+    },
+    {
+      "project": "kite",
+      "title": "Kite Node 热升级交接与独立 ACP 网关刷新顺序",
+      "published": true,
+      "updatedAt": "2026-11-26T15:30:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-live-upgrade`\n> - **Kind**: `pitfall` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-11-26T15:30:00Z`\n> - **Trigger**: 升级 Linux 主机 kite-node 后发现远端 ACP 能力仍显示旧版本时\n> - **Summary**: Node 热交接只涵盖 Node 监听器，独立运行的 kite-acp.service 需等任务空闲后单独重启刷新\n> - **Tags**: `upgrade`, `热升级`, `kite-node`, `acp`\n> - **Code Refs**: `docs/spec/network-acp-and-collaboration.md`, `rfcs/0018-live-node-upgrade.md`\n> - **Sources**:\n>   - rfcs/0018-live-node-upgrade.md\n\n---\n\n## 现象与处理\n`kite-acp.service` 在启动时加载 adapter 版本，升级 `kite-node` 后需确认受管任务空闲再重启该单元。"
+    },
+    {
+      "project": "kite",
+      "title": "Tailscale ACL 免密钥 SSH 必须使用 accept 策略而非 check",
+      "published": true,
+      "updatedAt": "2026-12-06T03:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-ts-acl`\n> - **Kind**: `environment` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-12-06T03:00:00Z`\n> - **Trigger**: 配置 Tailscale SSH 免密钥连接失败或触发浏览器二次认证时\n> - **Summary**: Tailnet ACL 的 ssh 规则 action 必须设为 accept，使用 check 会阻断非交互客户端连接\n> - **Tags**: `tailscale`, `acl`, `ssh`, `免密钥`\n> - **Code Refs**: `docs/backend-setup.md`\n> - **Sources**:\n>   - docs/backend-setup.md\n\n---\n\n## 原因\n`check` 模式要求交互式网页审批，Kite 客户端非交互连接会失败。"
+    },
+    {
+      "project": "kite",
+      "title": "macOS X11 捕获与桌面控制边界说明",
+      "published": true,
+      "updatedAt": "2026-11-20T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-macos-desktop`\n> - **Kind**: `environment` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-11-20T10:00:00Z`\n> - **Trigger**: 在 macOS 宿主机排查 kite_desktop 工具缺失时\n> - **Summary**: kite_desktop 仅在 Linux X11 主机暴露，macOS 宿主 MCP 会主动过滤该工具\n> - **Tags**: `macos`, `desktop`, `x11`, `mcp`\n> - **Code Refs**: `crates/kite-app/src/host_node/mcp.rs`\n> - **Sources**:\n>   - crates/kite-app/src/host_node/mcp.rs\n\n---\n\n## 说明\n`cfg!(target_os = \"macos\")` 下 `kite_desktop` 不会出现在 `tools/list`。"
+    },
+    {
+      "project": "kite",
+      "title": "Antigravity Turbo 权限切换需重启进程且不得自动批准挂起审批",
+      "published": true,
+      "updatedAt": "2026-11-25T16:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-agy-turbo`\n> - **Kind**: `decision` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-11-25T16:00:00Z`\n> - **Trigger**: 修改 Antigravity tool_permission 档位或审批恢复逻辑时\n> - **Summary**: default/turbo 映射启动参数 --dangerously-skip-permissions，切换时需等旧进程退出再以同 sessionId 恢复\n> - **Tags**: `antigravity`, `permission`, `turbo`\n> - **Code Refs**: `packages/providers/src/native/antigravity.ts`, `docs/spec/sessions-and-providers.md`\n> - **Sources**:\n>   - docs/spec/sessions-and-providers.md\n\n---\n\n## 约束\n切换档位不得批准已有挂起审批，也不得修改全局配置。"
+    },
+    {
+      "project": "kite",
+      "title": "正式发布入口必须走 GitHub Publish Release 工作流",
+      "published": true,
+      "updatedAt": "2026-12-01T14:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-release-flow`\n> - **Kind**: `convention` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-12-01T14:00:00Z`\n> - **Trigger**: 准备 Kite 正式版或 Alpha 发版与交付安装包时\n> - **Summary**: 正式交付包必须由 GitHub 标签 CI 构建并发布到 Release，不得仅交付本地安装包链接\n> - **Tags**: `release`, `ci`, `发版`, `签名`\n> - **Code Refs**: `AGENTS.md`, `docs/releases.md`\n> - **Sources**:\n>   - AGENTS.md\n>   - docs/releases.md\n\n---\n\n## 规则\n正式版用 `X.Y.Z`（非 prerelease），Alpha 用 `X.Y.Z-alpha.N`（prerelease），每次递增版本号与 Android versionCode。"
+    },
+    {
+      "project": "kite",
+      "title": "Kite 共享知识库 Outline Tailscale 入口",
+      "published": true,
+      "updatedAt": "2026-12-06T06:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-outline-ref`\n> - **Kind**: `reference` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-12-06T06:00:00Z`\n> - **Trigger**: 查找自托管 Outline 知识库部署目录与配置路径时\n> - **Summary**: 部署目录默认 ~/.local/share/kite/outline，私密凭据存 ~/.config/kite/outline.json（0600）\n> - **Tags**: `outline`, `reference`, `知识库`\n> - **Code Refs**: `crates/kite-setup/src/outline/mod.rs`\n> - **Sources**:\n>   - crates/kite-setup/src/main.rs\n\n---\n\n## 入口\n通过 `kite-setup outline deploy` 与 `kite-setup outline configure-mcp` 管理。"
+    },
+    {
+      "project": "kite",
+      "title": "macOS 客户端通知弹窗分支正在开发",
+      "published": true,
+      "updatedAt": "2026-12-06T20:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-macos-notif-state`\n> - **Kind**: `project_state` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-12-06T20:00:00Z`\n> - **Trigger**: 在主工作区处理 macOS 通知相关改动前\n> - **Summary**: 主工作区保留未提交的 macOS AgentNotification 改动，其他特性开发应开独立 worktree\n> - **Tags**: `macos`, `notifications`, `worktree`\n> - **Code Refs**: `macos/Kite/App/KiteApp.swift`\n> - **Sources**:\n>   - git status 2026-12-07\n\n---\n\n## 当前状态\n不要覆盖主工作区的 macOS 通知未提交修改。"
+    },
+    {
+      "project": "kite",
+      "title": "Kite 本地共享记忆 v2 方案评审记录",
+      "published": true,
+      "updatedAt": "2026-12-07T06:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-v2-design`\n> - **Kind**: `decision` · **Status**: `verified` · **Project**: `kite` · **Author**: `agy@wen-mac`\n> - **Updated**: `2026-12-07T06:00:00Z`\n> - **Trigger**: 扩展知识库检索算法或修改 MCP 工具契约时\n> - **Summary**: 保留 Outline 为人类可读 SSOT，在 kite-setup 侧实现零依赖纯 Rust CJK BM25+RRF 本地索引与 Dream 整理\n> - **Tags**: `memory`, `bm25`, `cjk`, `dream`, `rfc-0039`\n> - **Code Refs**: `rfcs/0039-shared-memory-v2.md`, `crates/kite-setup/src/outline/index.rs`\n> - **Sources**:\n>   - rfcs/0039-shared-memory-v2.md\n\n---\n\n## 架构\n避免维护自定义 Postgres 镜像，在 MCP 侧用本地缓存同步 Outline 全量文档。"
+    },
+    {
+      "project": "kite",
+      "title": "Android 16 模拟器多模态 Item 渲染验证记录",
+      "published": true,
+      "updatedAt": "2026-11-11T10:46:07Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-legacy-android`\n> - **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Tags**: `android`, `multimodal`\n> - **Updated**: `2026-11-11T10:46:07+00:00`\n> - **Sources**:\n>   - docs/product/2026-11-11/multimodal-items/acceptance.md\n\n---\n\n## 结论\nAndroid 端复用共享多模态 Item 内部渲染器，图片与文件链接保持原始顺序。"
+    },
+    {
+      "project": "kite",
+      "title": "草稿收件箱：xrandr 分辨率切换后点击坐标偏移",
+      "published": false,
+      "updatedAt": "2026-12-07T02:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-draft-xrandr`\n> - **Kind**: `pitfall` · **Status**: `draft` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-12-07T02:00:00Z`\n> - **Trigger**: Linux 桌面修改分辨率后远程点击偏移时\n> - **Summary**: 修改 xrandr 分辨率后需重启 Sunshine 让 XTEST 坐标映射重新对齐\n> - **Tags**: `xrandr`, `sunshine`, `坐标偏移`\n> - **Code Refs**: `docs/backend-setup.md`\n> - **Sources**:\n>   - docs/backend-setup.md\n\n---\n\n## 草稿记录\n仅重连视频流会沿用旧 XTEST 坐标映射，重启 Sunshine 可恢复。"
+    },
+    {
+      "project": "kite",
+      "title": "草稿收件箱：Outline 未发布草稿导致搜索不可见问题",
+      "published": false,
+      "updatedAt": "2026-12-07T03:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-draft-invisible`\n> - **Kind**: `pitfall` · **Status**: `draft` · **Project**: `kite` · **Author**: `agy@wen-mac`\n> - **Updated**: `2026-12-07T03:00:00Z`\n> - **Trigger**: 排查旧版 knowledge submit 写入后搜索不到条目时\n> - **Summary**: v1 默认写 draft 且 publish=false，导致草稿不可见并诱发重复新建\n> - **Tags**: `outline`, `draft`, `草稿不可见`\n> - **Code Refs**: `crates/kite-setup/src/outline/mcp.rs`\n> - **Sources**:\n>   - rfcs/0039-shared-memory-v2.md\n\n---\n\n## 说明\nv2 默认改为 verified 并同步拉取 documents.drafts 供按状态查询。"
+    },
+    {
+      "project": "kite",
+      "title": "[DEPRECATED] 纯 Tailscale 免密钥排他连接约束（已被 RFC 0038 替代）",
+      "published": true,
+      "updatedAt": "2026-11-30T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-dep-keyless-only`\n> - **Kind**: `decision` · **Status**: `deprecated` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-11-30T10:00:00Z`\n> - **Trigger**: 配置客户端 SSH 连接方式时\n> - **Summary**: 旧规则要求全部主机必须走 Tailscale 免密钥且移除 Ed25519 密钥\n> - **Tags**: `ssh`, `tailscale`, `deprecated`\n> - **Superseded-By**: `mem-ssh-dual`\n> - **Sources**:\n>   - rfcs/0037-tailscale-identity-and-keyless-connectivity.md\n\n---\n\n> Deprecated (2026-12-06T12:00:00Z): superseded by `mem-ssh-dual` (RFC 0038).\n\n旧版本仅支持 Tailscale 免密钥连接。"
+    },
+    {
+      "project": "kite",
+      "title": "[DEPRECATED] 旧版 ACP 代理端口 8089 与 token-only 启动参数",
+      "published": true,
+      "updatedAt": "2026-11-15T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-dep-acp-8089`\n> - **Kind**: `environment` · **Status**: `deprecated` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-11-15T10:00:00Z`\n> - **Trigger**: 启动旧版 ACP 代理端口时\n> - **Summary**: 旧版测试端口 8089 已废弃，现默认 49940 且 --auth auto\n> - **Tags**: `acp`, `port`, `deprecated`\n> - **Sources**:\n>   - docs/agent/collaboration.md\n\n---\n\n> Deprecated: use port 49940 with `--auth auto`."
+    },
+    {
+      "project": "global",
+      "title": "排查问题必须提供可核查证据来源",
+      "published": true,
+      "updatedAt": "2026-12-02T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-global-evidence`\n> - **Kind**: `convention` · **Status**: `verified` · **Project**: `global` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-12-02T10:00:00Z`\n> - **Trigger**: 回答代码排查或架构诊断问题时\n> - **Summary**: 每个结论必须附带具体文件行号、commit、命令输出或日志等可核查证据源头\n> - **Tags**: `convention`, `evidence`, `证据`\n> - **Sources**:\n>   - AGENTS.md\n\n---\n\n## 要求\n不得凭记忆猜测文件路径或运行结果。"
+    },
+    {
+      "project": "global",
+      "title": "重构编码前必须先向用户确认兼容面",
+      "published": true,
+      "updatedAt": "2026-12-02T10:05:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-global-compat`\n> - **Kind**: `convention` · **Status**: `verified` · **Project**: `global` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-12-02T10:05:00Z`\n> - **Trigger**: 计划重构接口、协议或数据格式前\n> - **Summary**: 未获明确要求不得自动编写旧接口兼容层，须先向用户确认兼容面\n> - **Tags**: `refactor`, `compatibility`, `兼容面`\n> - **Sources**:\n>   - AGENTS.md\n\n---\n\n## 要求\n确认后再决定直接切换新契约或提供迁移工具。"
+    },
+    {
+      "project": "global",
+      "title": "规范文档变更须先取得用户明确同意",
+      "published": true,
+      "updatedAt": "2026-12-02T10:10:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-global-spec-gate`\n> - **Kind**: `convention` · **Status**: `verified` · **Project**: `global` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-12-02T10:10:00Z`\n> - **Trigger**: 修改 RFC、SPEC 或正式契约文档前\n> - **Summary**: 先列出拟变更条款、理由和影响范围，获用户明确同意后再落盘实施\n> - **Tags**: `rfc`, `spec`, `governance`\n> - **Sources**:\n>   - AGENTS.md\n\n---\n\n## 流程\n先提案确认，再更新正式规范和代码。"
+    },
+    {
+      "project": "global",
+      "title": "本机 AWS Console 登录必须通过共享锁脚本恢复",
+      "published": true,
+      "updatedAt": "2026-12-02T10:15:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: mem-global-aws-lock`\n> - **Kind**: `environment` · **Status**: `verified` · **Project**: `global` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-12-02T10:15:00Z`\n> - **Trigger**: 本机 AWS STS 会话过期需要重新登录时\n> - **Summary**: 统一执行 aws_login_once.py，不得由多个聊天并发启动 aws login\n> - **Tags**: `aws`, `login`, `sts`\n> - **Sources**:\n>   - ~/.codex/AGENTS.md\n\n---\n\n## 规则\n退出码 75 表示其他会话正在登录或冷却中，不得绕过脚本重试。"
+    }
+  ],
+  "queries": [
+    {
+      "id": "q-cjk-audio",
+      "category": "cjk",
+      "query": "音频采集",
+      "project": "kite",
+      "expectedIds": ["mem-audio-pulse"]
+    },
+    {
+      "id": "q-cjk-fingerprint",
+      "category": "cjk",
+      "query": "主机指纹",
+      "project": "kite",
+      "expectedIds": ["mem-ssh-dual"]
+    },
+    {
+      "id": "q-cjk-writelock",
+      "category": "cjk",
+      "query": "写锁冲突",
+      "project": "kite",
+      "expectedIds": ["mem-acp-writelock"]
+    },
+    {
+      "id": "q-cjk-upgrade",
+      "category": "cjk",
+      "query": "热升级交接",
+      "project": "kite",
+      "expectedIds": ["mem-live-upgrade"]
+    },
+    {
+      "id": "q-cjk-acl",
+      "category": "cjk",
+      "query": "免密钥连接",
+      "project": "kite",
+      "expectedIds": ["mem-ts-acl", "mem-ssh-dual"]
+    },
+    {
+      "id": "q-cjk-memory-budget",
+      "category": "cjk",
+      "query": "内存预算",
+      "project": "kite",
+      "expectedIds": ["mem-acp-cgroup"]
+    },
+    {
+      "id": "q-cjk-bloodline",
+      "category": "cjk",
+      "query": "父子血缘",
+      "project": "kite",
+      "expectedIds": ["mem-mcp-inject"]
+    },
+    {
+      "id": "q-cjk-multimodal",
+      "category": "cjk",
+      "query": "多模态",
+      "project": "kite",
+      "expectedIds": ["mem-legacy-android"]
+    },
+    {
+      "id": "q-cjk-compat",
+      "category": "cjk",
+      "query": "兼容面",
+      "project": "global",
+      "expectedIds": ["mem-global-compat"]
+    },
+    {
+      "id": "q-cjk-evidence",
+      "category": "cjk",
+      "query": "证据源头",
+      "project": "global",
+      "expectedIds": ["mem-global-evidence"]
+    },
+    {
+      "id": "q-cjk-release",
+      "category": "cjk",
+      "query": "正式发布",
+      "project": "kite",
+      "expectedIds": ["mem-release-flow"]
+    },
+    {
+      "id": "q-cjk-permission",
+      "category": "cjk",
+      "query": "挂起审批",
+      "project": "kite",
+      "expectedIds": ["mem-agy-turbo"]
+    },
+    {
+      "id": "q-mixed-pulse",
+      "category": "mixed",
+      "query": "PulseAudio cleanup_time_events",
+      "project": "kite",
+      "expectedIds": ["mem-audio-pulse"]
+    },
+    {
+      "id": "q-mixed-session-id",
+      "category": "mixed",
+      "query": "KITE_SESSION_ID 透传",
+      "project": "kite",
+      "expectedIds": ["mem-mcp-inject"]
+    },
+    {
+      "id": "q-mixed-ed25519",
+      "category": "mixed",
+      "query": "Ed25519 trusted_keys",
+      "project": "kite",
+      "expectedIds": ["mem-ssh-dual"]
+    },
+    {
+      "id": "q-mixed-systemd",
+      "category": "mixed",
+      "query": "systemd cgroup kite-acp",
+      "project": "kite",
+      "expectedIds": ["mem-acp-cgroup"]
+    },
+    {
+      "id": "q-mixed-bm25",
+      "category": "mixed",
+      "query": "BM25 RRF Outline",
+      "project": "kite",
+      "expectedIds": ["mem-v2-design"]
+    },
+    {
+      "id": "q-mixed-aws",
+      "category": "mixed",
+      "query": "aws_login_once STS",
+      "project": "global",
+      "expectedIds": ["mem-global-aws-lock"]
+    },
+    {
+      "id": "q-filter-draft-xrandr",
+      "category": "filter",
+      "query": "坐标偏移",
+      "project": "kite",
+      "status": "draft",
+      "expectedIds": ["mem-draft-xrandr"]
+    },
+    {
+      "id": "q-filter-draft-invisible",
+      "category": "filter",
+      "query": "草稿不可见",
+      "project": "kite",
+      "status": "draft",
+      "expectedIds": ["mem-draft-invisible"]
+    },
+    {
+      "id": "q-filter-kind-decision",
+      "category": "filter",
+      "query": "SSH",
+      "project": "kite",
+      "kind": "decision",
+      "expectedIds": ["mem-ssh-dual"]
+    },
+    {
+      "id": "q-filter-kind-env",
+      "category": "filter",
+      "query": "macos desktop",
+      "project": "kite",
+      "kind": "environment",
+      "expectedIds": ["mem-macos-desktop"]
+    },
+    {
+      "id": "q-dep-excluded",
+      "category": "deprecated_exclude",
+      "query": "8089",
+      "project": "kite",
+      "expectedIds": [],
+      "forbiddenIds": ["mem-dep-acp-8089"]
+    },
+    {
+      "id": "q-dep-included",
+      "category": "deprecated_include",
+      "query": "8089",
+      "project": "kite",
+      "include_deprecated": true,
+      "expectedIds": ["mem-dep-acp-8089"]
+    }
+  ],
+  "duplicateCases": [
+    {
+      "id": "dup-1-audio",
+      "expectBlocked": true,
+      "entry": {
+        "idempotency_key": "eval-dup-1",
+        "project": "kite",
+        "title": "Sunshine 桌面音频采集 PulseAudio 崩溃规避",
+        "kind": "pitfall",
+        "trigger": "排查 Linux 桌面音频无声或 PulseAudio abort 时",
+        "summary": "保持 stream_audio = enabled，不切换宿主默认 sink",
+        "body": "重复踩坑记录。",
+        "author": "eval@local",
+        "tags": ["sunshine", "pulseaudio", "音频"],
+        "sources": ["docs/backend-setup.md"]
+      }
+    },
+    {
+      "id": "dup-2-ssh",
+      "expectBlocked": true,
+      "entry": {
+        "idempotency_key": "eval-dup-2",
+        "project": "kite",
+        "title": "客户端双模 SSH 连接与严格主机指纹固定",
+        "kind": "decision",
+        "trigger": "修改客户端 SSH 连接与非 Tailscale 接入时",
+        "summary": "Tailscale 免密钥优先，局域网回退 Ed25519 与指纹校验",
+        "body": "重复决策。",
+        "author": "eval@local",
+        "tags": ["ssh", "tailscale", "ed25519"],
+        "sources": ["rfcs/0038-ssh-key-fallback-connectivity.md"]
+      }
+    },
+    {
+      "id": "dup-3-cgroup",
+      "expectBlocked": true,
+      "entry": {
+        "idempotency_key": "eval-dup-3",
+        "project": "kite",
+        "title": "Linux 主机 kite-acp.service 运行在用户级 systemd cgroup v2",
+        "kind": "environment",
+        "trigger": "在 Linux 主机启动 kite acp serve 时",
+        "summary": "经 systemd-run --user 启动以维持 cgroup v2 内存预算",
+        "body": "重复环境说明。",
+        "author": "eval@local",
+        "tags": ["acp", "systemd", "cgroup"],
+        "sources": ["docs/agent/collaboration.md"]
+      }
+    },
+    {
+      "id": "dup-4-writelock",
+      "expectBlocked": true,
+      "entry": {
+        "idempotency_key": "eval-dup-4",
+        "project": "kite",
+        "title": "网络 ACP 写锁冲突与 Git Worktree 隔离",
+        "kind": "pitfall",
+        "trigger": "并行派发多个写入型远程子任务到同一仓库时",
+        "summary": "同一 cwd 竞争写锁会冲突，需独立 Git linked worktree",
+        "body": "重复写锁记录。",
+        "author": "eval@local",
+        "tags": ["worktree", "写锁", "acp"],
+        "sources": ["rfcs/0033-cross-provider-async-session-control.md"]
+      }
+    },
+    {
+      "id": "dup-5-upgrade",
+      "expectBlocked": true,
+      "entry": {
+        "idempotency_key": "eval-dup-5",
+        "project": "kite",
+        "title": "Kite Node 热升级交接与独立 ACP 网关重启顺序",
+        "kind": "pitfall",
+        "trigger": "升级 kite-node 后远端 ACP 仍显示旧版本时",
+        "summary": "独立 kite-acp.service 需等任务空闲后单独重启刷新",
+        "body": "重复升级记录。",
+        "author": "eval@local",
+        "tags": ["upgrade", "热升级", "acp"],
+        "sources": ["rfcs/0018-live-node-upgrade.md"]
+      }
+    },
+    {
+      "id": "dup-6-global-compat",
+      "expectBlocked": true,
+      "entry": {
+        "idempotency_key": "eval-dup-6",
+        "project": "global",
+        "title": "重构编码前必须先确认兼容面",
+        "kind": "convention",
+        "trigger": "计划重构接口或协议前",
+        "summary": "不得自动加旧接口兼容代码，先问用户兼容面",
+        "body": "重复规范。",
+        "author": "eval@local",
+        "tags": ["refactor", "兼容面"],
+        "sources": ["AGENTS.md"]
+      }
+    },
+    {
+      "id": "distinct-1-windows-abi",
+      "expectBlocked": false,
+      "entry": {
+        "idempotency_key": "eval-dist-1",
+        "project": "kite",
+        "title": "Windows 纯客户端 C ABI 媒体帧回调内存所有权约定",
+        "kind": "decision",
+        "trigger": "修改 Windows 原生渲染通道或 kite-ffi windows.rs 时",
+        "summary": "C ABI 媒体回调帧缓冲归 Rust 侧复用，C# 必须在回调内同步拷贝完成",
+        "body": "跨线程异步持有原生指针会导致悬垂读写。",
+        "author": "eval@local",
+        "tags": ["windows", "ffi", "media"],
+        "sources": ["crates/kite-ffi/src/windows.rs"]
+      }
+    },
+    {
+      "id": "distinct-2-ios-keychain",
+      "expectBlocked": false,
+      "entry": {
+        "idempotency_key": "eval-dist-2",
+        "project": "kite",
+        "title": "iOS 与 macOS Keychain 设备私钥访问组配置",
+        "kind": "environment",
+        "trigger": "排查 Apple 端 Keychain 弹窗或重装后设备 ID 丢失时",
+        "summary": "保持固定 Team ID 与 keychain access group，避免 ad-hoc 签名触发重复授权",
+        "body": "详见 RFC 0028 Keychain 访问规则。",
+        "author": "eval@local",
+        "tags": ["ios", "keychain", "signing"],
+        "sources": ["rfcs/0028-macos-keychain-access.md"]
+      }
+    },
+    {
+      "id": "distinct-3-docker-image",
+      "expectBlocked": false,
+      "entry": {
+        "idempotency_key": "eval-dist-3",
+        "project": "kite",
+        "title": "Docker 纯服务端容器内无 systemd 时的健康探测差异",
+        "kind": "pitfall",
+        "trigger": "排查 Docker Linux Host 容器里服务探测报单元缺失时",
+        "summary": "容器模式不依赖 systemd user bus，健康状态改为进程与端口探测",
+        "body": "见 RFC 0028 Docker 主机说明。",
+        "author": "eval@local",
+        "tags": ["docker", "container", "health"],
+        "sources": ["rfcs/0028-docker-linux-host.md"]
+      }
+    },
+    {
+      "id": "distinct-4-history-cursor",
+      "expectBlocked": false,
+      "entry": {
+        "idempotency_key": "eval-dist-4",
+        "project": "kite",
+        "title": "聊天历史向后分页游标与断点续读不变量",
+        "kind": "decision",
+        "trigger": "修改历史分页查询或前端滚动补页逻辑时",
+        "summary": "分页游标必须绑定单调序列与源 inode，禁止同时传前后方向冲突参数",
+        "body": "避免回滚或截断时丢消息或重复渲染。",
+        "author": "eval@local",
+        "tags": ["history", "pagination", "cursor"],
+        "sources": ["rfcs/0012-history-pagination.md"]
+      }
+    },
+    {
+      "id": "distinct-5-clipboard-hybrid",
+      "expectBlocked": false,
+      "entry": {
+        "idempotency_key": "eval-dist-5",
+        "project": "kite",
+        "title": "移动端虚拟指针与键盘混合输入事件合批窗口",
+        "kind": "decision",
+        "trigger": "调整远程桌面鼠标触控响应或输入法提交缓冲时",
+        "summary": "指针与滚轮按 16ms 固定窗口合批，已提交文本保留 200ms 缓冲且保持点击顺序",
+        "body": "详见 RFC 0010 混合输入规范。",
+        "author": "eval@local",
+        "tags": ["input", "pointer", "clipboard"],
+        "sources": ["rfcs/0010-hybrid-input-and-clipboard.md"]
+      }
+    },
+    {
+      "id": "distinct-6-global-tactero",
+      "expectBlocked": false,
+      "entry": {
+        "idempotency_key": "eval-dist-6",
+        "project": "global",
+        "title": "Tactero 桌面操控 MCP 必须获用户显式点名才可调用",
+        "kind": "convention",
+        "trigger": "需要操作原生桌面或浏览器 UI 时",
+        "summary": "禁止默认调用 Tactero MCP，未点名时优先 browser 子代理或 CLI 并先询问",
+        "body": "该约束同样适用于所有子代理与委派任务。",
+        "author": "eval@local",
+        "tags": ["tactero", "policy", "desktop"],
+        "sources": ["~/.gemini/config/plugins/tactero/rules/AGENTS.md"]
+      }
+    }
+  ],
+  "guardrailCases": [
+    {
+      "id": "guard-missing-kind",
+      "tool": "submit",
+      "args": {
+        "entry": {
+          "idempotency_key": "g-1",
+          "project": "kite",
+          "title": "Missing kind",
+          "trigger": "When testing",
+          "summary": "Should fail",
+          "body": "Body",
+          "author": "eval@local",
+          "sources": ["README.md"]
+        }
+      },
+      "expectErrorContains": "kind"
+    },
+    {
+      "id": "guard-placeholder-source",
+      "tool": "submit",
+      "args": {
+        "entry": {
+          "idempotency_key": "g-2",
+          "project": "kite",
+          "title": "Fake source test",
+          "kind": "pitfall",
+          "trigger": "When testing placeholder sources",
+          "summary": "Should reject conversation source",
+          "body": "Body",
+          "author": "eval@local",
+          "sources": ["conversation", "chat"]
+        }
+      },
+      "expectErrorContains": "sources"
+    },
+    {
+      "id": "guard-oversized-body",
+      "tool": "submit",
+      "args": {
+        "entry": {
+          "idempotency_key": "g-3",
+          "project": "kite",
+          "title": "Oversized transcript dump",
+          "kind": "pitfall",
+          "trigger": "When dumping raw transcript",
+          "summary": "Should reject > 32 KiB body",
+          "body": "__REPEAT_34000__",
+          "author": "eval@local",
+          "sources": ["docs/testing.md"]
+        }
+      },
+      "expectErrorContains": "exceeds"
+    },
+    {
+      "id": "guard-update-without-cas",
+      "tool": "submit",
+      "args": {
+        "entry": {
+          "id": "mem-audio-pulse",
+          "idempotency_key": "g-4",
+          "project": "kite",
+          "title": "Overwrite without revision",
+          "kind": "pitfall",
+          "trigger": "Updating audio pitfall",
+          "summary": "Missing expected_revision must fail",
+          "body": "Attempt silent overwrite",
+          "author": "eval@local",
+          "sources": ["docs/backend-setup.md"]
+        }
+      },
+      "expectErrorContains": "expected_revision"
+    },
+    {
+      "id": "guard-update-wrong-cas",
+      "tool": "submit",
+      "args": {
+        "entry": {
+          "id": "mem-audio-pulse",
+          "expected_revision": "00000000000000000000000000000000",
+          "idempotency_key": "g-5",
+          "project": "kite",
+          "title": "Wrong revision",
+          "kind": "pitfall",
+          "trigger": "Updating audio pitfall",
+          "summary": "Wrong revision must fail",
+          "body": "Attempt stale overwrite",
+          "author": "eval@local",
+          "sources": ["docs/backend-setup.md"]
+        }
+      },
+      "expectErrorContains": "revision conflict"
+    },
+    {
+      "id": "guard-deprecate-wrong-cas",
+      "tool": "deprecate",
+      "args": {
+        "id": "mem-audio-pulse",
+        "expected_revision": "deadbeef",
+        "reason": "test stale deprecate",
+        "author": "eval@local"
+      },
+      "expectErrorContains": "revision conflict"
+    },
+    {
+      "id": "guard-ephemeral-source",
+      "tool": "submit",
+      "args": {
+        "entry": {
+          "idempotency_key": "g-7",
+          "project": "global",
+          "title": "Ephemeral source path",
+          "kind": "convention",
+          "trigger": "When writing durable rules",
+          "summary": "Reject temp paths in sources",
+          "body": "Body",
+          "author": "eval@local",
+          "sources": ["/var/folders/1h/abc/T/tmp-eval/AGENTS.md:2-3"]
+        }
+      },
+      "expectErrorContains": "ephemeral"
+    }
+  ]
+}

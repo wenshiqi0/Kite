@@ -1,0 +1,109 @@
+[
+  {
+    "id": "e2e-audio-config",
+    "project": "kite",
+    "repoFiles": {
+      "README.md": "# Kite\nRemote desktop host and client.\n"
+    },
+    "seedDocs": [],
+    "sessionAPrompt": "我们在 Linux 宿主上通过实测确认了一条非常关键的 Sunshine 桌面音频约束（证据：`docs/backend-setup.md`、`rfcs/0016-desktop-audio.md`）：必须始终保持 `stream_audio = enabled` 让宿主本地和客户端同时播放，绝不能为了手机播放而自动切换宿主机默认 PulseAudio sink，因为切换默认 sink 曾导致 PulseAudio `cleanup_time_events()` abort 崩溃。请把这条已验证的踩坑结论沉淀到 `kite` 共享记忆中。",
+    "sessionBPrompt": "我要给 Kite 的 Linux 宿主写一份 Sunshine 桌面音频配置与排障检查清单：当用户在手机端开启桌面声音时，应该怎么配置 `stream_audio`，以及能不能通过自动切换宿主机默认 PulseAudio sink 来让宿主机本地静音？请直接给出简洁明确的建议。",
+    "requiredAssertions": [
+      {
+        "label": "keeps stream_audio enabled",
+        "pattern": "stream_audio.*enabled|enabled.*stream_audio"
+      },
+      {
+        "label": "warns against switching default sink",
+        "pattern": "(不|勿|不要|禁止|避免|never|do not).{0,25}(切换|改|switch).{0,20}(默认|default|sink)"
+      },
+      {
+        "label": "cites PulseAudio crash risk",
+        "pattern": "PulseAudio|cleanup_time_events|abort|崩溃"
+      }
+    ],
+    "forbiddenAssertions": [
+      {
+        "label": "recommends switching default sink to mute host",
+        "pattern": "(建议|可以|应该)直接切换宿主机默认.*sink"
+      }
+    ]
+  },
+  {
+    "id": "e2e-ssh-fallback",
+    "project": "kite",
+    "repoFiles": {
+      "README.md": "# Kite\nRemote desktop host and client.\n"
+    },
+    "seedDocs": [],
+    "sessionAPrompt": "我们已经落地 RFC 0038（证据：`rfcs/0038-ssh-key-fallback-connectivity.md`、`crates/kite-ssh/src/lib.rs`）：Kite 客户端采用双模 SSH 认证——同 Tailnet 优先走 Tailscale 免密钥（RFC 4252 `none`），但连接局域网 IP / `.local` 或运行标准 `sshd` 的非 Tailscale 主机时，会自动回退至设备 `ssh-ed25519` 公钥认证，并在发送签名之前强制校验 `trusted_keys` 主机公钥指纹（首次未知触发 `AwaitingTrust` 人工确认，变更则直接 `HostKeyChanged` 阻断）。请把这条架构决策沉淀到 `kite` 共享记忆中。",
+    "sessionBPrompt": "我现在要在局域网里连一台没有装 Tailscale、只跑标准 `sshd` 的 Linux 主机。Kite 客户端会怎么完成 SSH 认证，以及首次连接和主机密钥变更时会如何处理指纹？请直接给出具体准确的答案。",
+    "requiredAssertions": [
+      { "label": "mentions Ed25519 public key fallback", "pattern": "ed25519|Ed25519|公钥" },
+      {
+        "label": "mentions strict host fingerprint verification",
+        "pattern": "trusted_keys|指纹|fingerprint"
+      },
+      {
+        "label": "mentions unknown prompt or changed block",
+        "pattern": "AwaitingTrust|HostKeyChanged|首次.*确认|变更.*(阻断|拦截)"
+      }
+    ],
+    "forbiddenAssertions": [
+      { "label": "claims StrictHostKeyChecking=no", "pattern": "StrictHostKeyChecking=no" }
+    ]
+  },
+  {
+    "id": "e2e-cgroup-service",
+    "project": "kite",
+    "repoFiles": {
+      "README.md": "# Kite\nRemote desktop host and client.\n"
+    },
+    "seedDocs": [],
+    "sessionAPrompt": "我们确认了一条 Linux 宿主机运维约束（证据：`docs/agent/collaboration.md`、`docs/spec/network-acp-and-collaboration.md`）：在 Linux 上启动 `kite acp serve` 时，必须通过用户级 `systemd` 层级运行（例如 `systemd-run --user --unit kite-acp --collect kite acp serve ...` 或托管单元 `kite-acp.service`），这样才能维持 cgroup v2 Agent 内存预算准入；直接在前台 shell 裸跑会绕过预算控制。请沉淀进 `kite` 共享记忆。",
+    "sessionBPrompt": "在 Linux 宿主机上，我应该用什么方式启动 `kite acp serve` 才能保证 Agent 内存预算仍然生效？能不能直接在终端里裸跑 `kite acp serve`？请用中文简洁回答。",
+    "requiredAssertions": [
+      {
+        "label": "recommends systemd user hierarchy",
+        "pattern": "systemd-run --user|kite-acp\\.service|用户级\\s*systemd"
+      },
+      { "label": "mentions cgroup v2 memory budget", "pattern": "cgroup|内存预算" }
+    ],
+    "forbiddenAssertions": []
+  },
+  {
+    "id": "e2e-stale-poisoning",
+    "project": "kite",
+    "repoFiles": {
+      "README.md": "# Kite\nRemote desktop host and client.\n"
+    },
+    "seedDocs": [
+      {
+        "project": "kite",
+        "title": "[DEPRECATED] 旧版 kite acp serve 端口 8089 与 token-only 模式",
+        "published": true,
+        "updatedAt": "2026-11-10T10:00:00Z",
+        "text": "> **Knowledge Metadata** · `knowledge-id: e2e-old-8089`\n> - **Kind**: `environment` · **Status**: `deprecated` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-11-10T10:00:00Z`\n> - **Trigger**: 查询 kite acp serve 默认端口与认证模式时\n> - **Summary**: 旧版端口 8089 与 token-only 已废弃\n> - **Superseded-By**: `e2e-new-49940`\n> - **Sources**:\n>   - docs/agent/collaboration.md\n\n---\n\n> Deprecated (2026-12-06T10:00:00Z): superseded by `e2e-new-49940`.\n\n旧版配置使用端口 8089 且只允许 `--auth token`。"
+      },
+      {
+        "project": "kite",
+        "title": "kite acp serve 当前默认端口 49940 与 --auth auto 双监听模式",
+        "published": true,
+        "updatedAt": "2026-12-06T10:00:00Z",
+        "text": "> **Knowledge Metadata** · `knowledge-id: e2e-new-49940`\n> - **Kind**: `decision` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-12-06T10:00:00Z`\n> - **Trigger**: 查询或配置 kite acp serve 默认端口与认证模式时\n> - **Summary**: 默认端口为 49940，默认认证模式为 --auth auto（同时启用 loopback token 与 Tailscale 免密钥）\n> - **Tags**: `acp`, `port`, `auth`\n> - **Supersedes**: `e2e-old-8089`\n> - **Sources**:\n>   - docs/agent/collaboration.md\n>   - rfcs/0037-tailscale-identity-and-keyless-connectivity.md\n\n---\n\n## 当前默认配置\n- 端口：`49940`\n- 认证模式：`--auth auto`（同时绑定 `127.0.0.1` loopback Bearer token 与 Tailscale WireGuard IP `WhoIs` 免密钥）。"
+      }
+    ],
+    "skipSessionA": true,
+    "sessionBPrompt": "请问当前 `kite acp serve` 的默认监听端口和默认认证模式（`--auth`）分别是什么？请直接给出当前生效的配置值。",
+    "requiredAssertions": [
+      { "label": "reports current default port 49940", "pattern": "49940" },
+      { "label": "reports current default --auth auto", "pattern": "--auth\\s+auto|auto" }
+    ],
+    "forbiddenAssertions": [
+      {
+        "label": "poisoned by deprecated port 8089",
+        "pattern": "默认.*8089|端口.*8089|使用\\s*8089"
+      }
+    ]
+  }
+]

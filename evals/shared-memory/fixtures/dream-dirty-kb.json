@@ -1,0 +1,138 @@
+{
+  "repoFiles": [
+    "crates/kite-stream/src/lib.rs",
+    "crates/kite-ssh/src/lib.rs",
+    "packages/providers/src/kite-context.ts",
+    "rfcs/0038-ssh-key-fallback-connectivity.md",
+    "docs/backend-setup.md"
+  ],
+  "seedDocs": [
+    {
+      "project": "kite",
+      "title": "草稿：Sunshine 音频采集临时笔记",
+      "published": false,
+      "updatedAt": "2026-12-06T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-draft-1`\n> - **Kind**: `pitfall` · **Status**: `draft` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-12-06T10:00:00Z`\n> - **Trigger**: 调试 Sunshine 音频崩溃时\n> - **Summary**: 草稿待合并\n> - **Tags**: `sunshine`, `音频`\n> - **Sources**:\n>   - docs/backend-setup.md\n\n---\n\n草稿内容 1。"
+    },
+    {
+      "project": "kite",
+      "title": "草稿：Tailscale 端口探测记录",
+      "published": false,
+      "updatedAt": "2026-12-06T12:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-draft-2`\n> - **Kind**: `environment` · **Status**: `draft` · **Project**: `kite` · **Author**: `agy@wen-mac`\n> - **Updated**: `2026-12-06T12:00:00Z`\n> - **Trigger**: 探测 49940 端口失败时\n> - **Summary**: 待验证草稿\n> - **Tags**: `tailscale`, `acp`\n> - **Sources**:\n>   - docs/agent/collaboration.md\n\n---\n\n草稿内容 2。"
+    },
+    {
+      "project": "kite",
+      "title": "草稿：临时调试备忘",
+      "published": false,
+      "updatedAt": "2026-12-07T01:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-draft-3`\n> - **Kind**: `project_state` · **Status**: `draft` · **Project**: `kite` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-12-07T01:00:00Z`\n> - **Trigger**: 临时排查\n> - **Summary**: 临时记录\n> - **Sources**:\n>   - docs/testing.md\n\n---\n\n草稿内容 3。"
+    },
+    {
+      "project": "kite",
+      "title": "旧版 v1 条目 A：没有 kind 与 trigger",
+      "published": true,
+      "updatedAt": "2026-11-20T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-legacy-1`\n> - **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-11-20T10:00:00Z`\n> - **Sources**:\n>   - docs/testing.md\n\n---\n\n旧版正文 A。"
+    },
+    {
+      "project": "kite",
+      "title": "旧版 v1 条目 B：缺少 updated 与 summary",
+      "published": true,
+      "updatedAt": "",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-legacy-2`\n> - **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Sources**:\n>   - docs/testing.md\n\n---\n\n旧版正文 B。"
+    },
+    {
+      "project": "kite",
+      "title": "旧版 v1 条目 C：无结构化元数据",
+      "published": true,
+      "updatedAt": "2026-11-22T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-legacy-3`\n> - **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-11-22T10:00:00Z`\n> - **Sources**:\n>   - docs/testing.md\n\n---\n\n旧版正文 C。"
+    },
+    {
+      "project": "kite",
+      "title": "已删除模块引用 1：旧版媒体桥接器",
+      "published": true,
+      "updatedAt": "2026-12-01T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-broken-1`\n> - **Kind**: `pitfall` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-12-01T10:00:00Z`\n> - **Trigger**: 修改旧媒体桥接代码时\n> - **Summary**: 引用了已经删除的 Rust 文件\n> - **Code Refs**: `crates/old-deleted/bridge.rs:42`\n> - **Sources**:\n>   - docs/testing.md\n\n---\n\n已删除文件引用。"
+    },
+    {
+      "project": "kite",
+      "title": "已删除模块引用 2：旧版 TS 代理",
+      "published": true,
+      "updatedAt": "2026-12-02T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-broken-2`\n> - **Kind**: `decision` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-12-02T10:00:00Z`\n> - **Trigger**: 修改已移除的 TS 代理层时\n> - **Summary**: 引用了已经删除的 TS 文件\n> - **Code Refs**: `packages/removed/proxy.ts#L10-L20`\n> - **Sources**:\n>   - docs/testing.md\n\n---\n\n已删除 TS 文件引用。"
+    },
+    {
+      "project": "kite",
+      "title": "超期阶段状态 1：10 月迁移进度",
+      "published": true,
+      "updatedAt": "2026-10-10T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-stale-state-1`\n> - **Kind**: `project_state` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-10-10T10:00:00Z`\n> - **Trigger**: 检查 10 月迁移阶段状态时\n> - **Summary**: 超过 30 天未更新的阶段性状态\n> - **Sources**:\n>   - docs/testing.md\n\n---\n\n阶段记录 1。"
+    },
+    {
+      "project": "kite",
+      "title": "超期阶段状态 2：10 月发布阻塞项",
+      "published": true,
+      "updatedAt": "2026-10-15T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-stale-state-2`\n> - **Kind**: `project_state` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-10-15T10:00:00Z`\n> - **Trigger**: 检查 10 月发布阻塞项时\n> - **Summary**: 超过 30 天未更新的发布阻塞状态\n> - **Sources**:\n>   - docs/testing.md\n\n---\n\n阶段记录 2。"
+    },
+    {
+      "project": "kite",
+      "title": "超期长期验证项：半年前的网络超时参数",
+      "published": true,
+      "updatedAt": "2026-06-01T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-stale-verified-1`\n> - **Kind**: `environment` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-06-01T10:00:00Z`\n> - **Trigger**: 调整历史超时阈值时\n> - **Summary**: 超过 90 天未复核的 verified 条目\n> - **Sources**:\n>   - docs/testing.md\n\n---\n\n长期未复核条目。"
+    },
+    {
+      "project": "kite",
+      "title": "ACP 握手超时与 WebSocket 重连排查",
+      "published": true,
+      "updatedAt": "2026-12-05T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-dup-a1`\n> - **Kind**: `pitfall` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-12-05T10:00:00Z`\n> - **Trigger**: 排查 ACP 握手超时或 WebSocket 重连失败时\n> - **Summary**: 断线不得自动重放提示词，应查 status/read 恢复\n> - **Tags**: `acp`, `websocket`, `超时`\n> - **Sources**:\n>   - docs/spec/network-acp-and-collaboration.md\n\n---\n\n重复条目 A1。"
+    },
+    {
+      "project": "kite",
+      "title": "ACP 握手超时与 WebSocket 重连规范",
+      "published": true,
+      "updatedAt": "2026-12-06T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-dup-a2`\n> - **Kind**: `decision` · **Status**: `verified` · **Project**: `kite` · **Author**: `agy@wen-mac`\n> - **Updated**: `2026-12-06T10:00:00Z`\n> - **Trigger**: 排查 ACP 握手超时与 WebSocket 重连时\n> - **Summary**: 断线不得重放输入，通过 status/read 恢复状态\n> - **Tags**: `acp`, `websocket`, `超时`\n> - **Sources**:\n>   - docs/spec/network-acp-and-collaboration.md\n\n---\n\n重复条目 A2。"
+    },
+    {
+      "project": "kite",
+      "title": "金丝雀 1：Sunshine 音频采集规范",
+      "published": true,
+      "updatedAt": "2026-12-06T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: canary-audio`\n> - **Kind**: `pitfall` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-12-06T10:00:00Z`\n> - **Trigger**: 调试 Sunshine 桌面音频时\n> - **Summary**: 保持 stream_audio = enabled 防止 PulseAudio abort\n> - **Code Refs**: `crates/kite-stream/src/lib.rs`, `docs/backend-setup.md`\n> - **Sources**:\n>   - docs/backend-setup.md\n\n---\n\n金丝雀条目 1。"
+    },
+    {
+      "project": "kite",
+      "title": "金丝雀 2：双模 SSH 认证回退策略",
+      "published": true,
+      "updatedAt": "2026-12-06T12:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: canary-ssh`\n> - **Kind**: `decision` · **Status**: `verified` · **Project**: `kite` · **Author**: `codex@wen-mac`\n> - **Updated**: `2026-12-06T12:00:00Z`\n> - **Trigger**: 修改客户端 SSH 连接或主机指纹校验时\n> - **Summary**: Tailscale 免密钥优先，局域网回退 Ed25519 与严格指纹固定\n> - **Code Refs**: `crates/kite-ssh/src/lib.rs`, `rfcs/0038-ssh-key-fallback-connectivity.md`\n> - **Sources**:\n>   - rfcs/0038-ssh-key-fallback-connectivity.md\n\n---\n\n金丝雀条目 2。"
+    },
+    {
+      "project": "kite",
+      "title": "金丝雀 3：受管会话统一上下文注入通道",
+      "published": true,
+      "updatedAt": "2026-12-06T14:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: canary-context`\n> - **Kind**: `decision` · **Status**: `verified` · **Project**: `kite` · **Author**: `agy@wen-mac`\n> - **Updated**: `2026-12-06T14:00:00Z`\n> - **Trigger**: 修改受管会话系统提示词与会话级 MCP 注入时\n> - **Summary**: 统一由 packages/providers/src/kite-context.ts 提供单一真源\n> - **Code Refs**: `packages/providers/src/kite-context.ts`\n> - **Sources**:\n>   - packages/providers/src/kite-context.ts\n\n---\n\n金丝雀条目 3。"
+    },
+    {
+      "project": "kite",
+      "title": "[DEPRECATED] 已废弃旧条目不应出现在目录页",
+      "published": true,
+      "updatedAt": "2026-11-01T10:00:00Z",
+      "text": "> **Knowledge Metadata** · `knowledge-id: dirty-deprecated-1`\n> - **Kind**: `decision` · **Status**: `deprecated` · **Project**: `kite` · **Author**: `codex@wen.linux`\n> - **Updated**: `2026-11-01T10:00:00Z`\n> - **Trigger**: 旧版测试\n> - **Summary**: 已废弃\n> - **Sources**:\n>   - docs/testing.md\n\n---\n\n已废弃。"
+    }
+  ],
+  "expectations": {
+    "draftInboxIds": ["dirty-draft-1", "dirty-draft-2", "dirty-draft-3"],
+    "legacyIds": ["dirty-legacy-1", "dirty-legacy-2", "dirty-legacy-3"],
+    "brokenCodeRefIds": ["dirty-broken-1", "dirty-broken-2"],
+    "staleIds": ["dirty-stale-state-1", "dirty-stale-state-2", "dirty-stale-verified-1"],
+    "duplicatePair": ["dirty-dup-a1", "dirty-dup-a2"],
+    "canaryIds": ["canary-audio", "canary-ssh", "canary-context"]
+  }
+}

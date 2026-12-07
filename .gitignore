@@ -46,3 +46,4 @@ coverage/
 /windows/Tests/bin/
 /windows/Tests/obj/
 /deploy/docker/.env
+/evals/shared-memory/results/
