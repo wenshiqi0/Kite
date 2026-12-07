@@ -211,12 +211,13 @@ private final class TranscriptHostingController<Content: View>: NSHostingControl
     }
 }
 
-private final class TranscriptCellView<Content: View>: NSTableCellView {
+private final class TranscriptCellView<Row: Equatable, Content: View>: NSTableCellView {
     let hostingController: TranscriptHostingController<Content>
     var topInset: CGFloat = 0
     var bottomInset: CGFloat = 0
     var horizontalInset: CGFloat = 16
     var rowID: AnyHashable?
+    var renderedRow: Row?
     var renderedWidth: CGFloat = 0
     var renderedColorScheme: ColorScheme?
     private(set) var isLayingOutHostedView = false
@@ -257,10 +258,9 @@ private final class TranscriptCellView<Content: View>: NSTableCellView {
 }
 
 private enum ChatTranscriptLayoutConstants {
+    static let rowCellID = NSUserInterfaceItemIdentifier("ChatTranscriptRowCell")
     static let footerCellID = NSUserInterfaceItemIdentifier("ChatTranscriptFooterCell")
     static let estimatedRowHeight: CGFloat = 28
-    static let maxWarmCells = 24
-    static let maxSpareCells = 16
     static let maxAdaptiveRowHeight: CGFloat = 240
 }
 
@@ -340,7 +340,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
     @MainActor
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-        private typealias Cell = TranscriptCellView<ChatTranscriptCellBody<RowContent>>
+        private typealias Cell = TranscriptCellView<Row, ChatTranscriptCellBody<RowContent>>
 
         private let controls: ChatTranscriptControls
         private var rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
@@ -363,14 +363,9 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         private var pendingHeightFromDataDiff = false
         private var asyncFlushScheduled = false
 
-        private var warmCells: [Row.ID: (cell: Cell, row: Row)] = [:]
-        private var warmOrder: [Row.ID] = []
-        private var spareCells: [Cell] = []
-
         private var adjustingClip = false
         private var isUpdatingCell = false
         private var isFlushingHeights = false
-        private var isResettingTable = false
         private var needsInitialBottomAlignment = true
         private var lastHandledScrollToID: Row.ID?
         private var pendingScrollToID: Row.ID?
@@ -469,7 +464,6 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 tracker.reset(scope: scope)
                 heightCache.removeAll(keepingCapacity: true)
                 defaultRowHeight = ChatTranscriptLayoutConstants.estimatedRowHeight
-                drainWarmCellsToSpares()
                 pendingHeightRows.removeAll()
                 pendingHeightFromDataDiff = false
                 lastHandledScrollToID = nil
@@ -517,40 +511,9 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             refreshJumpControl()
         }
 
-        private func storeSpareCell(_ cell: Cell) {
-            cell.hostingController.onViewDidLayout = nil
-            if spareCells.count < ChatTranscriptLayoutConstants.maxSpareCells {
-                spareCells.append(cell)
-            }
-        }
-
-        private func drainWarmCellsToSpares() {
-            guard !warmCells.isEmpty else { return }
-            for id in warmOrder {
-                if let entry = warmCells.removeValue(forKey: id) {
-                    storeSpareCell(entry.cell)
-                }
-            }
-            for entry in warmCells.values {
-                storeSpareCell(entry.cell)
-            }
-            warmCells.removeAll(keepingCapacity: true)
-            warmOrder.removeAll(keepingCapacity: true)
-        }
-
-        private func evictWarmCell(for id: Row.ID) {
-            if let entry = warmCells.removeValue(forKey: id) {
-                warmOrder.removeAll { $0 == id }
-                storeSpareCell(entry.cell)
-            }
-        }
-
         private func reloadTableAndSettle() {
             guard let scrollView, let tableView else { return }
-            drainWarmCellsToSpares()
             withImmediateLayout {
-                isResettingTable = true
-                defer { isResettingTable = false }
                 tableView.reloadData()
             }
             if scrollView.contentView.bounds.height > 0 && currentContentWidth > 0 {
@@ -572,20 +535,13 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 return
             }
 
-            if forceRefreshVisible {
-                drainWarmCellsToSpares()
-            }
-
             if oldRows.isEmpty || newRows.isEmpty {
                 rows = newRows
                 heightCache.removeAll(keepingCapacity: true)
                 defaultRowHeight = ChatTranscriptLayoutConstants.estimatedRowHeight
-                drainWarmCellsToSpares()
                 pendingHeightRows.removeAll()
                 pendingHeightFromDataDiff = false
                 withImmediateLayout {
-                    isResettingTable = true
-                    defer { isResettingTable = false }
                     tableView.reloadData()
                 }
                 if !newRows.isEmpty && tracker.following && !tracker.isLiveScrolling {
@@ -607,9 +563,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                             changedHeights.insert(index)
                         }
                     } else {
-                        let id = newRows[index].id
-                        evictWarmCell(for: id)
-                        heightCache.removeValue(forKey: id)
+                        heightCache.removeValue(forKey: newRows[index].id)
                     }
                 }
                 if !changedHeights.isEmpty {
@@ -637,9 +591,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                         }
                     } else {
                         if needsContentUpdate {
-                            let id = newRows[index].id
-                            evictWarmCell(for: id)
-                            heightCache.removeValue(forKey: id)
+                            heightCache.removeValue(forKey: newRows[index].id)
                         }
                         if isFormerLast { changedHeights.insert(index) }
                     }
@@ -681,12 +633,9 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             let oldByID = Dictionary(uniqueKeysWithValues: oldRows.map { ($0.id, $0) })
             rows = newRows
 
-            // Prune heights and warm cells for removed rows.
+            // Prune heights for removed rows.
             let survivingIDs = Set(newRows.map(\.id))
             heightCache = heightCache.filter { survivingIDs.contains($0.key) }
-            for id in Array(warmCells.keys) where !survivingIDs.contains(id) {
-                evictWarmCell(for: id)
-            }
             pendingHeightRows.removeAll()
 
             withImmediateLayout {
@@ -711,7 +660,6 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                         }
                     }
                 } else if oldByID[row.id] != row {
-                    evictWarmCell(for: row.id)
                     heightCache.removeValue(forKey: row.id)
                 } else if index == 0 || index == newRows.count - 1 {
                     changedHeights.insert(index)
@@ -747,6 +695,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             cell.bottomInset = newBottom
             cell.horizontalInset = contentInset
             cell.rowID = AnyHashable(row.id)
+            cell.renderedRow = row
             cell.renderedWidth = contentWidth
             cell.renderedColorScheme = colorScheme
             if insetChanged { cell.needsLayout = true }
@@ -755,7 +704,10 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             cell.hostingController.rootView = makeCellBody(for: row, width: contentWidth)
             isUpdatingCell = false
 
-            guard contentWidth > 0 else { return insetChanged }
+            guard contentWidth > 0 else {
+                heightCache.removeValue(forKey: row.id)
+                return insetChanged
+            }
             let measured = cell.measureContentHeight(forWidth: contentWidth)
             let previous = heightCache[row.id] ?? defaultRowHeight
             heightCache[row.id] = measured
@@ -814,7 +766,6 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         }
 
         private func handleWidthChange(to newWidth: CGFloat) {
-            drainWarmCellsToSpares()
             guard let tableView, !rows.isEmpty else {
                 heightCache.removeAll(keepingCapacity: true)
                 return
@@ -1099,30 +1050,6 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             return topInset(forRow: row) + contentHeight + bottomInset(forRow: row)
         }
 
-        func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
-            guard rowView.numberOfColumns > 0, let cell = rowView.view(atColumn: 0) as? Cell else { return }
-            cell.hostingController.onViewDidLayout = nil
-            if cell.superview === rowView {
-                cell.removeFromSuperview()
-            }
-            if !isResettingTable,
-               row >= 0,
-               let id = cell.rowID as? Row.ID,
-               let index = rowIndex(for: id) {
-                warmCells[id] = (cell: cell, row: rows[index])
-                warmOrder.removeAll { $0 == id }
-                warmOrder.append(id)
-                if warmOrder.count > ChatTranscriptLayoutConstants.maxWarmCells {
-                    let evictedID = warmOrder.removeFirst()
-                    if let evicted = warmCells.removeValue(forKey: evictedID) {
-                        storeSpareCell(evicted.cell)
-                    }
-                }
-            } else {
-                storeSpareCell(cell)
-            }
-        }
-
         private func installLayoutObserver(on cell: Cell, rowID: Row.ID) {
             cell.hostingController.onViewDidLayout = { [weak self, weak cell] in
                 guard let self, let cell,
@@ -1159,65 +1086,39 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             let expectedTop = topInset(forRow: row)
             let expectedBottom = bottomInset(forRow: row)
 
-            if let cached = warmCells.removeValue(forKey: item.id) {
-                warmOrder.removeAll { $0 == item.id }
-                let cell = cached.cell
-                let sameContent = cached.row == item
-                    && abs(cell.renderedWidth - contentWidth) <= 0.5
-                    && cell.renderedColorScheme == colorScheme
-                let sameInsets = cell.topInset == expectedTop
-                    && cell.bottomInset == expectedBottom
-                    && cell.horizontalInset == contentInset
-                if sameContent && sameInsets {
-                    installLayoutObserver(on: cell, rowID: item.id)
-                    return cell
-                }
+            let cell: Cell
+            if let reused = tableView.makeView(withIdentifier: ChatTranscriptLayoutConstants.rowCellID, owner: self) as? Cell {
+                cell = reused
+                let insetChanged = cell.topInset != expectedTop
+                    || cell.bottomInset != expectedBottom
+                    || cell.horizontalInset != contentInset
                 cell.topInset = expectedTop
                 cell.bottomInset = expectedBottom
                 cell.horizontalInset = contentInset
+                if insetChanged { cell.needsLayout = true }
+
+                let needsBodyUpdate = cell.renderedRow != item
+                    || abs(cell.renderedWidth - contentWidth) > 0.5
+                    || cell.renderedColorScheme != colorScheme
                 cell.rowID = AnyHashable(item.id)
-                if !sameInsets { cell.needsLayout = true }
-                if !sameContent {
-                    cell.renderedWidth = contentWidth
-                    cell.renderedColorScheme = colorScheme
+                cell.renderedRow = item
+                cell.renderedWidth = contentWidth
+                cell.renderedColorScheme = colorScheme
+                if needsBodyUpdate {
                     isUpdatingCell = true
                     cell.hostingController.rootView = makeCellBody(for: item, width: contentWidth)
                     isUpdatingCell = false
                 }
-                if contentWidth > 0 && heightCache[item.id] == nil {
-                    let measured = cell.measureContentHeight(forWidth: contentWidth)
-                    heightCache[item.id] = measured
-                    if abs(measured - defaultRowHeight) > 0.5 {
-                        pendingHeightRows.insert(row)
-                        scheduleAsyncHeightFlush()
-                    }
-                }
-                installLayoutObserver(on: cell, rowID: item.id)
-                return cell
-            }
-
-            let cell: Cell
-            if let reused = spareCells.popLast() {
-                cell = reused
-                cell.topInset = expectedTop
-                cell.bottomInset = expectedBottom
-                cell.horizontalInset = contentInset
-                cell.rowID = AnyHashable(item.id)
-                cell.renderedWidth = contentWidth
-                cell.renderedColorScheme = colorScheme
-                cell.needsLayout = true
-                isUpdatingCell = true
-                cell.hostingController.rootView = makeCellBody(for: item, width: contentWidth)
-                isUpdatingCell = false
             } else {
                 isUpdatingCell = true
                 cell = Cell(rootView: makeCellBody(for: item, width: contentWidth))
                 isUpdatingCell = false
-                cell.identifier = nil
+                cell.identifier = ChatTranscriptLayoutConstants.rowCellID
                 cell.topInset = expectedTop
                 cell.bottomInset = expectedBottom
                 cell.horizontalInset = contentInset
                 cell.rowID = AnyHashable(item.id)
+                cell.renderedRow = item
                 cell.renderedWidth = contentWidth
                 cell.renderedColorScheme = colorScheme
             }

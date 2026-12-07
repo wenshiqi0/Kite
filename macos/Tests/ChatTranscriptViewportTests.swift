@@ -241,6 +241,51 @@ final class ChatTranscriptViewportTests: XCTestCase {
         try await fixture.settle()
         XCTAssertGreaterThan(horizontal.documentVisibleRect.minX, 0)
     }
+
+    @MainActor
+    func testScrollingUpAndDownNeverLeavesBlankRowHoles() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+        let tableView = try XCTUnwrap(fixture.document as? NSTableView)
+
+        func assertVisibleRowsAttached(_ phase: String, step: Int) {
+            let visible = tableView.rows(in: tableView.visibleRect)
+            XCTAssertGreaterThan(visible.length, 0, "Expected visible rows during \(phase) step \(step)")
+            for row in visible.location..<(visible.location + visible.length) where row < 240 {
+                let rowView = tableView.rowView(atRow: row, makeIfNecessary: false)
+                let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false)
+                XCTAssertNotNil(rowView, "Missing NSTableRowView at \(phase) step \(step) row \(row)")
+                XCTAssertNotNil(cell, "Missing cell view at \(phase) step \(step) row \(row)")
+                XCTAssertTrue(cell?.superview === rowView, "Detached cell superview at \(phase) step \(step) row \(row)")
+                XCTAssertEqual(cell?.isHidden, false, "Hidden cell at \(phase) step \(step) row \(row)")
+                XCTAssertGreaterThanOrEqual(cell?.bounds.height ?? 0, 1, "Zero-height cell at \(phase) step \(step) row \(row)")
+                let hosted = cell?.subviews.first
+                XCTAssertNotNil(hosted, "Missing hosted content view at \(phase) step \(step) row \(row)")
+                XCTAssertTrue(hosted?.superview === cell, "Detached hosted view at \(phase) step \(step) row \(row)")
+                XCTAssertGreaterThanOrEqual(hosted?.bounds.height ?? 0, 1, "Zero-height hosted view at \(phase) step \(step) row \(row)")
+            }
+        }
+
+        let upGesture = try await fixture.beginLiveScroll()
+        for step in 0..<24 {
+            try fixture.scroll(.changed, vertical: 48)
+            try await fixture.settle()
+            assertVisibleRowsAttached("up", step: step)
+        }
+        try await fixture.endLiveScroll(upGesture)
+        try await fixture.settle()
+        assertVisibleRowsAttached("up-end", step: 24)
+
+        let downGesture = try await fixture.beginLiveScroll()
+        for step in 0..<24 {
+            try fixture.scroll(.changed, vertical: -48)
+            try await fixture.settle()
+            assertVisibleRowsAttached("down", step: step)
+        }
+        try await fixture.endLiveScroll(downGesture)
+        try await fixture.settle()
+        assertVisibleRowsAttached("down-end", step: 24)
+    }
 }
 
 @MainActor
