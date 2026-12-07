@@ -23,6 +23,10 @@ struct HostStore {
             host = HostRecord(id: "legacy-m1", host: f.host, port: port, username: f.username,
                               herdrPath: f.herdrPath.isEmpty ? nil : f.herdrPath, streamHost: nil, sunshinePort: 47989)
         }
-        return LegacyData(source: "ios-m1", host: host)
+        let keys = try defaults.dictionaryRepresentation().filter { $0.key.hasPrefix("host_key:") }.map { key, value in
+            guard let publicKey = value as? String else { throw SecretStoreError.Failure(details: "invalid legacy host key") }
+            return TrustedHostRecord(address: String(key.dropFirst("host_key:".count)), publicKey: publicKey)
+        }
+        return LegacyData(source: "ios-m1", host: host, trustedKeys: keys)
     }
 }

@@ -46,6 +46,10 @@ class LiveQuotaAndDesktopTest {
             test.waitForIdleSync()
         }
         waitFor("Initialized"){vm.engine.state.value?.initialized==true}
+        if(args.getString("qa_phase")=="public-key"){
+            File(test.targetContext.getExternalFilesDir(null),"quota-device-public-key.txt").writeText(requireNotNull(vm.engine.state.value?.deviceKey).publicKeyOpenssh)
+            test.runOnMainSync{activity.finish()};return
+        }
         val cwd=requireNotNull(args.getString("qa_cwd"));require(cwd.startsWith("/home/wenshiqi/.cache/kite-alpha20-qa-20261101/"))
         val before=requireNotNull(vm.engine.state.value);val host=before.hosts.single{it.id==before.selectedHost}
         assertEquals("10.0.2.2",host.host);assertEquals(22223,host.port.toInt());assertEquals(48200,host.sunshinePort.toInt())

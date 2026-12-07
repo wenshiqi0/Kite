@@ -93,7 +93,7 @@ internal sealed class MainWindow : Window
 
         var workspace = new DockPanel { Margin = new Thickness(22, 16, 22, 16) }; Grid.SetColumn(workspace, 1); root.Children.Add(workspace);
         var header = new StackPanel(); header.Children.Add(title); header.Children.Add(status);
-        connect = Ui.Button("连接", async () => { string host = HostId; await Core.Call(new { op = state.Text("connection") is "Connected" or "Connecting" or "Reconnecting" ? "disconnect_host" : "connect", host_id = host }); });
+        connect = Ui.Button("连接", async () => { string host = HostId; await Core.Call(new { op = state.Text("connection") is "Connected" or "Connecting" or "Reconnecting" or "AwaitingTrust" ? "disconnect_host" : "connect", host_id = host }); });
         header.Children.Add(Ui.Row(connect, Ui.Button("主机详情", HostResources), Ui.Button("远程桌面", OpenDesktop), Ui.Button("断开全部", async () => { LoseInput(); await Core.Call(new { op = "disconnect_all" }); })));
         DockPanel.SetDock(header, Dock.Top); workspace.Children.Add(header);
         var composer = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
@@ -139,7 +139,7 @@ internal sealed class MainWindow : Window
         {
             new HostEditor(this, Core, null).ShowDialog();
             return Task.CompletedTask;
-        })));
+        }), Ui.Button("设备公钥", ShowKey)));
         return new Expander { Header = "主机", Foreground = Ui.Muted, Margin = new Thickness(10, 8, 10, 12), Content = panel };
     }
     private void BuildDesktop()
@@ -200,10 +200,10 @@ internal sealed class MainWindow : Window
             var host = state.Array("hosts").FirstOrDefault(h => h.Text("id") == HostId);
             title.Text = HostId.Length > 0 ? $"{host.Text("username")}@{host.Text("host")}" : "欢迎使用 Kite";
             string connection = state.Text("connection");
-            string phase = connection switch { "Connected" => "已连接", "Connecting" => "连接中", "Reconnecting" => "自动重连中", "Failed" => "连接失败", _ => "未连接" };
+            string phase = connection switch { "Connected" => "已连接", "Connecting" => "连接中", "Reconnecting" => "自动重连中", "AwaitingTrust" => "等待确认主机指纹", "Failed" => "连接失败", _ => "未连接" };
             var failure = state.Field("failure");
             status.Text = phase + (failure.ValueKind == JsonValueKind.Object ? " · " + FormatFailure(failure) : " · " + state.Text("response_phase"));
-            connect.Content = connection is "Connected" or "Connecting" or "Reconnecting" ? "断开" : "连接"; connect.IsEnabled = HostId.Length > 0;
+            connect.Content = connection is "Connected" or "Connecting" or "Reconnecting" or "AwaitingTrust" ? "断开" : "连接"; connect.IsEnabled = HostId.Length > 0;
             send.IsEnabled = connection == "Connected" && AgentId.Length > 0;
             RenderHosts(); RenderSessions(); RenderComposer(); RenderInteractions();
             var desktop = state.Field("desktop"); bool active = desktop.Text("status") == "Streaming";
@@ -215,11 +215,14 @@ internal sealed class MainWindow : Window
         }
         finally { rendering = false; }
     }
-    private static string FormatFailure(JsonElement failure) => (failure.Text("kind") is { Length: > 0 } kind ? kind : failure.Text("code")) is "Authentication" or "AuthRejected"
-        ? "无法通过已认证网络登录"
+    private static string FormatFailure(JsonElement failure) => (failure.Text("kind") is { Length: > 0 } kind ? kind : failure.Text("code")) switch
+    {
+        "Authentication" or "AuthRejected" => "无法登录"
             + (failure.Text("username") is { Length: > 0 } user ? $" {user}" : "")
-            + "。请确认当前设备与主机已接入同一认证网络（默认 Tailscale）且主机已启用 Tailscale SSH。"
-        : failure.Text("details");
+            + "。Tailscale SSH 主机请确认已接入同一认证网络并启用 Tailscale SSH；局域网/IP 或标准 sshd 主机请将设备公钥加入 ~/.ssh/authorized_keys 后重试。",
+        "HostKeyChanged" => $"主机 SSH 指纹已变化（之前 {failure.Text("trusted_fingerprint")}，现在 {failure.Text("presented_fingerprint")}）。确认主机安全后请重置信任记录并重试。",
+        _ => failure.Text("details"),
+    };
     private void RenderHosts()
     {
         string signature = state.Field("hosts").GetRawText() + string.Join(";", state.Array("host_connections").Select(h => h.Text("host_id") + h.Text("connection")));
@@ -389,9 +392,18 @@ internal sealed class MainWindow : Window
     private static ScrollViewer? FindScroll(DependencyObject parent) { for (int n = 0; n < VisualTreeHelper.GetChildrenCount(parent); n++) { var child = VisualTreeHelper.GetChild(parent, n); if (child is ScrollViewer scroll) return scroll; if (FindScroll(child) is { } found) return found; } return null; }
     private void RenderInteractions()
     {
-        var approval = state.Field("approval"); var question = state.Field("question");
-        string signature = context + approval.GetRawText() + question.GetRawText(); if (signature == interactionSignature) return; interactionSignature = signature; interactions.Children.Clear();
+        var approval = state.Field("approval"); var question = state.Field("question"); var trust = state.Field("pending_host_key"); var failure = state.Field("failure");
+        bool hostKeyChanged = failure.ValueKind == JsonValueKind.Object && failure.Text("kind") == "HostKeyChanged";
+        string signature = context + HostId + approval.GetRawText() + question.GetRawText() + (trust.ValueKind == JsonValueKind.Undefined ? "" : trust.GetRawText()) + (hostKeyChanged ? failure.GetRawText() : "");
+        if (signature == interactionSignature) return; interactionSignature = signature; interactions.Children.Clear();
         string host = HostId, agent = AgentId;
+        if (trust.ValueKind == JsonValueKind.Object) { string id = trust.Text("host_id"), fingerprint = trust.Text("fingerprint"); interactions.Children.Add(Ui.Label("确认 SSH 主机指纹 · " + trust.Text("address"), 16)); interactions.Children.Add(new TextBox { Text = fingerprint, IsReadOnly = true }); interactions.Children.Add(Ui.Row(Ui.Button("信任并连接", async () => await Core.Call(new { op = "trust_host", host_id = id, fingerprint })), Ui.Button("取消连接", async () => await Core.Call(new { op = "disconnect_host", host_id = id })))); }
+        if (hostKeyChanged && host.Length > 0)
+        {
+            interactions.Children.Add(Ui.Label("主机 SSH 指纹已变化", 16));
+            interactions.Children.Add(Ui.Label(FormatFailure(failure), 13, Ui.Muted));
+            interactions.Children.Add(Ui.Button("重置信任记录", async () => await Core.Call(new { op = "forget_host", host_id = host })));
+        }
         if (approval.ValueKind == JsonValueKind.Object)
         {
             string request = approval.Text("id"); interactions.Children.Add(Ui.Label(approval.Text("prompt"), 16));
@@ -427,8 +439,24 @@ internal sealed class MainWindow : Window
         }
         finally { sending.Remove(origin); }
     }
+    private Task ShowKey()
+    {
+        var panel = new StackPanel { Margin = new Thickness(20) };
+        panel.Children.Add(Ui.Label("设备 SSH 公钥", 22));
+        panel.Children.Add(Ui.Label("Tailscale SSH 主机可免密钥直连；局域网/IP 或标准 sshd 主机请将此公钥加入远程主机的 ~/.ssh/authorized_keys，首次连接时核对主机指纹。", 13, Ui.Muted));
+        var deviceKey = state.Field("device_key");
+        string fingerprint = deviceKey.Text("fingerprint");
+        string key = deviceKey.Text("public_key_openssh");
+        string deviceId = state.Text("device_id");
+        if (fingerprint.Length > 0) panel.Children.Add(Ui.Label("SSH 指纹：" + fingerprint, 12, Ui.Muted));
+        panel.Children.Add(new TextBox { Text = key, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, MinHeight = 110 });
+        if (deviceId.Length > 0) panel.Children.Add(Ui.Label("设备 ID：" + deviceId, 12, Ui.Muted));
+        panel.Children.Add(Ui.Button("复制公钥", () => { if (key.Length > 0) Clipboard.SetText(key); return Task.CompletedTask; }));
+        new Window { Title = "Kite · 设备身份", Owner = this, Content = panel, Width = 620, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();
+        return Task.CompletedTask;
+    }
     private Task EditHost() { if (ResourceHost is { } host) new HostEditor(this, Core, host).ShowDialog(); return Task.CompletedTask; }
-    private async Task RemoveHost() { if (ResourceHost is { } host && MessageBox.Show(this, $"移除 {host.Title} 及本机保存的配对记录？", "移除主机", MessageBoxButton.YesNo) == MessageBoxResult.Yes) await Core.Call(new { op = "remove_host", host_id = host.id }); }
+    private async Task RemoveHost() { if (ResourceHost is { } host && MessageBox.Show(this, $"移除 {host.Title} 及本机保存的信任、配对记录？", "移除主机", MessageBoxButton.YesNo) == MessageBoxResult.Yes) await Core.Call(new { op = "remove_host", host_id = host.id }); }
     private Task SessionMenu() { if (sessions.SelectedItem is ListBoxItem item && item.ContextMenu is { } menu) { menu.PlacementTarget = item; menu.IsOpen = true; } return Task.CompletedTask; }
     private static string ProviderLabel(string id) => id == "antigravity" ? "Antigravity" : id;
     private async Task CreateSession()
@@ -621,6 +649,7 @@ internal sealed class MainWindow : Window
             var limit = Ui.Field(panel, "Agent 共享内存预算（GiB）", (resources.Number("agent_memory_limit_bytes") / gb).ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
             panel.Children.Add(Ui.Button("保存远程预算", async () => { if (!double.TryParse(limit.Text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double n) || !double.IsFinite(n) || n <= 0 || n > 1048576) throw new InvalidOperationException("请输入有效预算。"); await Core.Call(new { op = "set_agent_memory_limit", host_id = host, bytes = checked((ulong)(n * gb)) }); }));
         }
+        panel.Children.Add(Ui.Label("SSH 指纹：" + (state.Text("host_key_fingerprint") is { Length: > 0 } fp ? fp : "—"), 12, Ui.Muted));
         new Window { Title = "主机详情", Owner = this, Width = 560, SizeToContent = SizeToContent.Height, Content = panel, WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();
     }
     private async Task OpenDesktop()

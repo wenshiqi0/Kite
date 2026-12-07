@@ -140,6 +140,7 @@ final class ClientModel {
 
     var destination: Destination { Destination(host: snapshot?.selectedHost, agent: snapshot?.selectedAgent, conversation: snapshot?.conversationContext ?? "") }
     var connected: Bool { snapshot?.connection == .connected }
+    var pendingHostKey: HostKeyConfirmation? { snapshot?.pendingHostKey }
     func recommendSessionHost() -> String? { core?.recommendSessionHost() }
     func workspaceAccountUsage() async throws -> [HostAccountUsageInfo] {
         guard let core else { return [] }
@@ -254,7 +255,7 @@ final class ClientModel {
             do {
                 let folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
                     .appendingPathComponent("io.github.wenshiqi0.kite.mac/core", isDirectory: true)
-                try await core.initialize(dataDirectory: folder.path, deviceName: "kite@macOS", legacy: LegacyData(source: "macos-v1", host: nil))
+                try await core.initialize(dataDirectory: folder.path, deviceName: "kite@macOS", legacy: LegacyData(source: "macos-v1", host: nil, trustedKeys: []))
                 accept(try core.snapshot())
                 clearNativeError(previousFailure)
                 try await core.restoreConnection()
@@ -268,8 +269,11 @@ final class ClientModel {
     #if DEBUG
     func writeIdentityProbe(to url: URL) {
         var report: [String: Any] = ["initialized": snapshot?.initialized == true,
-            "device_id": snapshot?.deviceId ?? "", "error": nativeError ?? ""]
+            "device_id": snapshot?.deviceId ?? "",
+            "fingerprint": snapshot?.deviceKey?.fingerprint ?? "",
+            "error": nativeError ?? ""]
         do {
+            report["existing_ssh_identity_readable"] = try DeviceKeyStore().read(name: "ssh-ed25519") != nil
             report["existing_stream_identity_readable"] = try DeviceKeyStore().read(name: "sunshine-identity") != nil
         } catch { report["error"] = String(describing: error) }
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
@@ -374,6 +378,11 @@ final class ClientModel {
         command(scoped: false) { [weak self] core in
             guard self?.snapshot?.selectedHost == host else { return }
             try await core.disconnect()
+        }
+    }
+    func forgetHost(_ id: String) {
+        command(scoped: false) { core in
+            try await core.forgetHost(hostId: id)
         }
     }
     func open(_ session: WorkspaceSessionKey) async -> Bool {
@@ -582,7 +591,7 @@ final class ClientModel {
         let message: String
         switch error {
         case KiteError.InvalidState(let details), KiteError.Connection(let details), KiteError.HerdrApi(let details),
-             KiteError.Storage(let details), KiteError.Probe(let details):
+             KiteError.Storage(let details), KiteError.Probe(let details), KiteError.InvalidKey(let details):
             message = details
         default:
             message = error.localizedDescription
