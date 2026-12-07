@@ -1718,6 +1718,14 @@ impl AppCore {
                     .ok_or_else(|| AppError::State("not initialized".into()))?;
                 store.forget_host(&host.address(), &id)?;
             }
+            core.update(|s| {
+                if s.failure
+                    .as_ref()
+                    .is_some_and(|f| f.code == FailureCode::HostKeyChanged)
+                {
+                    s.failure = None;
+                }
+            });
             Ok(())
         })
         .await
@@ -3206,9 +3214,11 @@ mod tests {
         assert_eq!(failure.presented, host_key_a.fingerprint);
         assert!(lock(&core.desired_connection).is_none());
 
-        // Forgetting clears trust while keeping the saved host.
+        // Forgetting clears trust and any stale HostKeyChanged failure while keeping the saved host.
         core.forget_host(id).await.unwrap();
         assert_eq!(core.snapshot().hosts.len(), 1);
+        assert!(core.snapshot().failure.is_none());
+        assert_eq!(core.snapshot().connection, ConnectionPhase::Disconnected);
         assert!(
             lock(&core.store)
                 .as_ref()
