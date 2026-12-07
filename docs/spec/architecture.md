@@ -1,7 +1,7 @@
 # 系统架构、仓库布局与依赖边界
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-05
-> 相关提案：[RFC 0001](../../rfcs/0001-architecture.md)、[RFC 0014](../../rfcs/0014-linux-host-node.md)、[RFC 0024](../../rfcs/0024-bun-server-monorepo.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-07
+> 相关提案：[RFC 0001](../../rfcs/0001-architecture.md)、[RFC 0014](../../rfcs/0014-linux-host-node.md)、[RFC 0024](../../rfcs/0024-bun-server-monorepo.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)
 
 ## 1. 仓库布局
 
@@ -63,8 +63,8 @@ target/                  构建输出（不提交）
 | crate | 层级 | 职责 |
 | --- | --- | --- |
 | `kite-auth` | 基础 | 可插拔客户端网络/传输身份提供方契约（`SshIdentityProvider` / `AuthRegistry`），默认内置并启用 Tailscale WireGuard 身份（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`），另提供 `AuthRegistry::empty()` 与专供离线进程内测试的 `LoopbackTestProvider`（`AuthRegistry::loopback_for_test()`），将认证厂商规则与 `kite-ssh` 解耦 |
-| `kite-ssh` | 基础 | 纯 `kite-auth` 免密钥 SSH 传输层：不再生成或使用客户端 SSH Ed25519 密钥对，也不再做交互式 SSH 主机指纹固定；严格委托 `kite-auth::AuthRegistry` 在 SSH 握手前校验对端网络身份（默认启用 Tailscale WireGuard，未授权对端直接返回 `UnauthorizedPeer`），在预认证传输通道上仅通过 RFC 4252 `none` 认证，并提供命令执行、保活与本地端口隧道（`direct-tcpip` 被 Tailscale SSH 禁用时自动回退受控 `exec` 桥接） |
-| `kite-store` | 基础 | 本地持久化：主机配置、Sunshine 配对证书、会话与对话缓存、排序/权限设置、本机订阅状态及持久 `device_id`（加载既有 `state.json` 时无害忽略历史 `trusted_keys` 字段，不再写入新的 SSH 主机指纹；数据目录由原生层注入） |
+| `kite-ssh` | 基础 | 双模 SSH 传输层（免密钥优先 + 密钥与严格主机指纹兜底）：委托 `kite-auth::AuthRegistry`（默认 `TailscaleIdentityProvider`）对命中预认证网络的对端优先尝试 RFC 4252 `none` 免密钥认证（成功时免公钥分发与指纹确认）；当对端未命中 `kite-auth`（局域网 IP、`.local`、公网/映射端口等）或服务端拒绝 `none` 认证（如 Tailscale IP 上运行标准 `sshd`）时，自动回退至客户端 `ssh-ed25519` 公钥认证并在发起公钥签名或放行连接前强制严格校验服务端主机公钥指纹（未知返回 `UnknownHostKey`、变更返回 `HostKeyChanged`）；保留纯免密钥入口 `connect_keyless`（未授权对端握手前返回 `UnauthorizedPeer`），并提供命令执行、保活与本地端口隧道（`direct-tcpip` 优先，被拒时自动回退受控 `exec` 桥接） |
+| `kite-store` | 基础 | 本地持久化（`hosts.json`）：主机配置（`hosts`）、SSH 主机公钥指纹固定（`trusted_keys`，含 `#[serde(default)]` 兼容与旧版幂等导入）、Sunshine 配对证书（`paired_servers`）、会话与对话缓存、排序/权限设置、本机订阅状态及持久 `device_id`；升级与写回时同时完整保留 `trusted_keys` 与 `device_id`（数据目录由原生层注入） |
 | `kite-herdr` | 领域 | 查找 herdr 并校验桥接、JSON API 客户端（agent 列表、事件、发消息、读屏、发按键）与 pane 模型 |
 | `kite-agent` | 领域 | 对话历史定位与解析、统一 Item/Block 与 Thread 模型、结构化聊天与有界附件传输、模型/额度/Skill/通知与状态行 `ActivityLine` 推导 |
 | `kite-stream` | 领域 | Sunshine 配对与会话管理、通过 `moonlight-common-c` 接收视频/音频帧并输出至 `MediaSink`、串流输入编码 |
@@ -103,7 +103,7 @@ target/                  构建输出（不提交）
 - **错误**：每个 crate 用 `thiserror` 定义独立错误枚举，公开 API 不得返回 `anyhow::Error`；上层通过 `#[from]` 或显式映射转换。
 - **异步运行时**：统一使用 `tokio`。只有 `kite-app` 可以创建运行时，且整个进程只有一个多线程运行时。其他 crate 只暴露 `async fn`；派生后台任务必须将 `JoinHandle` 或取消控制权交还调用方。
 - **超时**：所有网络、SSH 和 IPC 操作必须带明确超时。
-- **日志**：使用 `log` 宏；不得记录私钥、token、口令或对话内容（允许记录主机地址与 `device_id`）；`info` 级别只记录状态变化。
+- **日志**：使用 `log` 宏；不得记录私钥（`ssh-ed25519`、`sunshine-identity`）、token、口令或对话内容（允许记录主机地址、主机公钥指纹与 `device_id`）；`info` 级别只记录状态变化。
 - **文案**：Rust 中不得包含面向用户的 UI 文案；`Display` 仅用于英文诊断日志。
 - **测试**：基础层与领域层测试不得依赖外网或真实远端主机；SSH 测试使用进程内测试服务端（参照 [ssh_check.rs](../../crates/kite-herdr/tests/ssh_check.rs)）。
 

@@ -13,9 +13,9 @@ Read the [agent harness integration contract](development/harness-integration.md
 | Path | Responsibility |
 | --- | --- |
 | `crates/kite-auth` | Pluggable peer-identity providers (`AuthRegistry`, Tailscale default) |
-| `crates/kite-ssh` | Keyless SSH sessions via `kite-auth`, exec and tunnel forwarding (`direct-tcpip` with automatic `exec` bridge fallback) |
+| `crates/kite-ssh` | Dual-mode SSH sessions (`kite-auth` keyless priority with `ssh-ed25519` key and strict host-key verification fallback), exec and tunnel forwarding (`direct-tcpip` with automatic `exec` bridge fallback) |
 | `crates/kite-herdr` | herdr discovery, bridge checks and JSON API |
-| `crates/kite-store` | Host profiles, `device_id`, Sunshine pairing and conversation caches |
+| `crates/kite-store` | Host profiles, pinned SSH host keys (`trusted_keys`), `device_id`, Sunshine pairing and conversation caches |
 | `crates/kite-stream` | Sunshine control and native Moonlight transport |
 | `crates/kite-app` | Persistent Core, snapshots and task lifecycle |
 | `crates/kite-ffi` | UniFFI, Android JNI and platform adapters |
