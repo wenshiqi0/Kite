@@ -256,6 +256,35 @@ final class ChatTranscriptTests: XCTestCase {
     }
 
     @MainActor
+    func testMarkdownDocumentCacheReusesParsedBlocksAndTableColumnWidths() throws {
+        let source = """
+        ## Table Check
+
+        [Attachment](kite-attachment://sample-1)
+
+        | Column A | Column B |
+        | :--- | ---: |
+        | Alpha | Beta value |
+        """
+        let first = ChatMarkdownDocument.cached(effectiveSource: source, rawDisplaySource: source, allowsAttachmentLinks: false)
+        let second = ChatMarkdownDocument.cached(effectiveSource: source, rawDisplaySource: source, allowsAttachmentLinks: false)
+        XCTAssertEqual(first.blocks.count, second.blocks.count)
+        XCTAssertEqual(first.sections.count, second.sections.count)
+        let tableBlock = try XCTUnwrap(first.blocks.first {
+            if case .table = $0.kind { return true }
+            return false
+        })
+        XCTAssertEqual(tableBlock.tableColumnWidths.count, 2)
+        XCTAssertTrue(tableBlock.tableColumnWidths.allSatisfy { $0 >= 48 })
+
+        let withAttachments = ChatMarkdownDocument.cached(effectiveSource: source, rawDisplaySource: source, allowsAttachmentLinks: true)
+        let noAttachmentLinks = first.blocks.flatMap { block in block.text.runs.compactMap(\.link) }
+        let attachmentLinks = withAttachments.blocks.flatMap { block in block.text.runs.compactMap(\.link) }
+        XCTAssertTrue(noAttachmentLinks.isEmpty)
+        XCTAssertEqual(attachmentLinks.map(\.scheme), ["kite-attachment"])
+    }
+
+    @MainActor
     func testLongChineseReplyAtChatWindowWidth() async throws {
         let reply = """
         可以把长回复按内容组织。先把判断放在开头，读者再按标题找依据和后续动作。

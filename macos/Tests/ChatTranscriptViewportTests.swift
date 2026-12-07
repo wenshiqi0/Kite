@@ -200,6 +200,47 @@ final class ChatTranscriptViewportTests: XCTestCase {
         try await fixture.growReply(by: 94)
         try await fixture.waitForLatest()
     }
+
+    @MainActor
+    func testVerticalWheelOverHorizontalTableScrollsOuterTranscript() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+
+        try await fixture.resizeReply(by: 120)
+        try await fixture.waitForLatest()
+
+        let horizontal = try XCTUnwrap(fixture.horizontalScroll)
+        let startOffset = fixture.offset
+
+        // Pure vertical scroll delivered to the nested horizontal ScrollView must scroll the outer transcript.
+        try fixture.scroll(.began, in: horizontal)
+        try fixture.scroll(.changed, vertical: 64, horizontal: 0, in: horizontal)
+        try await fixture.settle()
+        try fixture.scroll(.ended, in: horizontal)
+        try await fixture.settle()
+        let afterPureVertical = fixture.offset
+        XCTAssertLessThan(afterPureVertical, startOffset - 40)
+        XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
+        XCTAssertEqual(horizontal.documentVisibleRect.minX, 0, accuracy: 1)
+
+        // Slightly diagonal vertical scroll (typical trackpad jitter) must continue scrolling vertically.
+        try fixture.scroll(.began, in: horizontal)
+        try fixture.scroll(.changed, vertical: 48, horizontal: -3, in: horizontal)
+        try await fixture.settle()
+        try fixture.scroll(.ended, in: horizontal)
+        try await fixture.settle()
+        XCTAssertLessThan(fixture.offset, afterPureVertical - 30)
+        XCTAssertEqual(horizontal.documentVisibleRect.minX, 0, accuracy: 1)
+
+        // Genuine horizontal scroll on the nested ScrollView must still pan horizontally.
+        try fixture.scroll(.began, horizontal: -16, in: horizontal)
+        try await fixture.settle()
+        try fixture.scroll(.changed, vertical: 0, horizontal: -64, in: horizontal)
+        try await fixture.settle()
+        try fixture.scroll(.ended, in: horizontal)
+        try await fixture.settle()
+        XCTAssertGreaterThan(horizontal.documentVisibleRect.minX, 0)
+    }
 }
 
 @MainActor
