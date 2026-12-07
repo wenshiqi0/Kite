@@ -428,7 +428,9 @@ export class Antigravity extends AcpAdapter {
         "saved Antigravity session is missing",
       );
       const method = useLoad ? "session/load" : sessionId ? "session/resume" : "session/new";
-      const meta = antigravitySessionMeta(this.supportsSystemPromptAppend);
+      const meta = antigravitySessionMeta(this.supportsSystemPromptAppend, {
+        cwd: this.options.cwd,
+      });
       const result = object(
         await this.rpc.call(
           method,

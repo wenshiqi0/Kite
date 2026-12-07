@@ -2,9 +2,10 @@ use kite_setup::{
     Result, SetupError, current_username, expand_tilde,
     host::{DEFAULT_ACP_PORT, DEFAULT_GITHUB_REPO, HostSetupOptions, setup_host},
     outline::{
-        DEFAULT_OUTLINE_PORT, ImportKnowledgeOptions, OutlineDeployOptions, configure_mcp,
-        create_api_key_from_container, deploy_outline, import_knowledge, root_bootstrap,
-        run_mcp_stdio,
+        DEFAULT_OUTLINE_PORT, DEFAULT_STALE_STATE_DAYS, DEFAULT_STALE_VERIFIED_DAYS, DreamOptions,
+        ImportKnowledgeOptions, OutlineDeployOptions, SyncIndexOptions, configure_mcp,
+        create_api_key_from_container, deploy_outline, import_knowledge, root_bootstrap, run_dream,
+        run_mcp_stdio_with_paths, sync_index,
     },
     sunshine::{
         DEFAULT_SUNSHINE_PORT, SunshineSetupOptions, root_bootstrap_sunshine,
@@ -71,8 +72,26 @@ USAGE:
   kite-setup outline configure-mcp [--url <HTTPS_URL>] [--api-key <KEY>] [--mcp-config <PATH>]
       Save private ~/.config/kite/outline.json (0600) and wire `knowledge` MCP server.
 
-  kite-setup outline mcp [--config <PATH>]
-      Run the stdio JSON-RPC `knowledge` MCP server (`search`, `read`, `submit`).
+  kite-setup outline mcp [--config <PATH>] [--cache <PATH>] [--idempotency <PATH>]
+      Run the stdio JSON-RPC `knowledge` MCP v2 server
+      (`list_index`, `search`, `read`, `submit`, `deprecate`) with local CJK hybrid index.
+
+  kite-setup outline sync-index [--config <PATH>] [--cache <PATH>]
+      Refresh the local CJK/Latin hybrid search index cache from Outline.
+
+  kite-setup outline dream [OPTIONS]
+      Audit shared memory for drafts, legacy metadata, broken code_refs, staleness,
+      and duplicate clusters; optionally sync Outline index docs or emit a Dream prompt:
+        --config <PATH>            Outline MCP config path (default: ~/.config/kite/outline.json)
+        --cache <PATH>             Local index cache path (default: ~/.cache/kite/knowledge-index.json)
+        --project <NAME>           Restrict audit/index sync to one project
+        --repo <PATH>              Repository root to verify `code_refs` paths (repeatable)
+        --stale-state-days <N>     Age threshold for `project_state` entries (default: 30)
+        --stale-verified-days <N>  Age threshold for `verified` entries (default: 90)
+        --apply                    Apply safe deterministic maintenance actions
+        --sync-index-doc           With --apply, publish/update per-project `[INDEX]` docs in Outline
+        --emit-prompt              Include a bounded Dream consolidation prompt in JSON output
+        --prompt-out <PATH>        Write the Dream consolidation prompt Markdown to a file
 ";
 
 fn take_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
@@ -401,12 +420,22 @@ fn run_cli(args: Vec<String>) -> Result<()> {
                 "mcp" => {
                     let home = user_home()?;
                     let mut cfg: Option<PathBuf> = None;
+                    let mut cache: Option<PathBuf> = None;
+                    let mut idempotency: Option<PathBuf> = None;
                     let mut i = 2usize;
                     while i < args.len() {
                         match args[i].as_str() {
                             "--config" => {
                                 let v = take_val(&args, &mut i, "--config")?;
                                 cfg = Some(expand_tilde(&v, &home));
+                            }
+                            "--cache" => {
+                                let v = take_val(&args, &mut i, "--cache")?;
+                                cache = Some(expand_tilde(&v, &home));
+                            }
+                            "--idempotency" => {
+                                let v = take_val(&args, &mut i, "--idempotency")?;
+                                idempotency = Some(expand_tilde(&v, &home));
                             }
                             other => {
                                 return Err(SetupError::Config(format!(
@@ -416,7 +445,110 @@ fn run_cli(args: Vec<String>) -> Result<()> {
                         }
                         i += 1;
                     }
-                    run_mcp_stdio(cfg.as_deref())
+                    run_mcp_stdio_with_paths(
+                        cfg.as_deref(),
+                        cache.as_deref(),
+                        idempotency.as_deref(),
+                    )
+                }
+                "sync-index" => {
+                    let home = user_home()?;
+                    let mut cfg: Option<PathBuf> = None;
+                    let mut cache: Option<PathBuf> = None;
+                    let mut i = 2usize;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--config" => {
+                                let v = take_val(&args, &mut i, "--config")?;
+                                cfg = Some(expand_tilde(&v, &home));
+                            }
+                            "--cache" => {
+                                let v = take_val(&args, &mut i, "--cache")?;
+                                cache = Some(expand_tilde(&v, &home));
+                            }
+                            other => {
+                                return Err(SetupError::Config(format!(
+                                    "unknown `outline sync-index` option: `{other}`"
+                                )));
+                            }
+                        }
+                        i += 1;
+                    }
+                    let out = sync_index(&SyncIndexOptions {
+                        config_override: cfg,
+                        cache_path: cache,
+                    })?;
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                    Ok(())
+                }
+                "dream" => {
+                    let home = user_home()?;
+                    let mut opts = DreamOptions {
+                        config_override: None,
+                        cache_path: None,
+                        project: None,
+                        repos: Vec::new(),
+                        stale_state_days: DEFAULT_STALE_STATE_DAYS,
+                        stale_verified_days: DEFAULT_STALE_VERIFIED_DAYS,
+                        apply: false,
+                        sync_index_doc: false,
+                        emit_prompt: false,
+                        prompt_out: None,
+                    };
+                    let mut i = 2usize;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--config" => {
+                                let v = take_val(&args, &mut i, "--config")?;
+                                opts.config_override = Some(expand_tilde(&v, &home));
+                            }
+                            "--cache" => {
+                                let v = take_val(&args, &mut i, "--cache")?;
+                                opts.cache_path = Some(expand_tilde(&v, &home));
+                            }
+                            "--project" => {
+                                opts.project = Some(take_val(&args, &mut i, "--project")?);
+                            }
+                            "--repo" => {
+                                let v = take_val(&args, &mut i, "--repo")?;
+                                opts.repos.push(expand_tilde(&v, &home));
+                            }
+                            "--stale-state-days" => {
+                                opts.stale_state_days =
+                                    take_val(&args, &mut i, "--stale-state-days")?
+                                        .parse()
+                                        .map_err(|_| {
+                                            SetupError::Config("invalid --stale-state-days".into())
+                                        })?;
+                            }
+                            "--stale-verified-days" => {
+                                opts.stale_verified_days =
+                                    take_val(&args, &mut i, "--stale-verified-days")?
+                                        .parse()
+                                        .map_err(|_| {
+                                            SetupError::Config(
+                                                "invalid --stale-verified-days".into(),
+                                            )
+                                        })?;
+                            }
+                            "--apply" => opts.apply = true,
+                            "--sync-index-doc" => opts.sync_index_doc = true,
+                            "--emit-prompt" => opts.emit_prompt = true,
+                            "--prompt-out" => {
+                                let v = take_val(&args, &mut i, "--prompt-out")?;
+                                opts.prompt_out = Some(expand_tilde(&v, &home));
+                            }
+                            other => {
+                                return Err(SetupError::Config(format!(
+                                    "unknown `outline dream` option: `{other}`"
+                                )));
+                            }
+                        }
+                        i += 1;
+                    }
+                    let out = run_dream(&opts)?;
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                    Ok(())
                 }
                 other => Err(SetupError::Config(format!(
                     "unknown `kite-setup outline` subcommand: `{other}`"

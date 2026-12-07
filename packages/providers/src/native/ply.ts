@@ -47,7 +47,7 @@ export class Ply extends AcpAdapter {
           !saved || typeof saved === "string",
           "Ply session predates ACP; start a new ACP session",
         );
-        const meta = acpSystemPromptMeta(caps);
+        const meta = acpSystemPromptMeta(caps, { cwd: this.options.cwd });
         const value = object(
           await this.rpc.call(
             saved ? "session/load" : "session/new",

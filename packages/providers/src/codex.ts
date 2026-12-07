@@ -45,7 +45,7 @@ import { bridgeSocket, listening, requirePrivateSocket } from "@kite/runtime/soc
 import { catalogRead, catalogRoot, patchSession, sessionLock, stateDir } from "./catalog";
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
 import { harnessDirectory, harnessInfo, openHarness } from "./harness";
-import { codexConfigOverrides, KITE_SYSTEM_PROMPT } from "./kite-context";
+import { codexConfigOverrides, kiteSystemPrompt } from "./kite-context";
 import { sanitizedProxyEnv } from "./native/acp";
 import { attachSubagents, codexSubagents } from "./subagents";
 import { websocketProxy, websocketRpc } from "./websocket";
@@ -302,7 +302,7 @@ export async function ensure(pane: string, binary: string): Promise<Registry> {
       "codex",
       "-c",
       "check_for_update_on_startup=false",
-      ...codexConfigOverrides(),
+      ...codexConfigOverrides(process.env, undefined, undefined, undefined, cwd),
       "app-server",
       "--listen",
       `unix://${socket}`,
@@ -413,7 +413,7 @@ async function createOwnedThread(pane: string, cwd: string, title: string): Prom
               cwd,
               historyMode: "legacy",
               serviceName: "kite",
-              developerInstructions: KITE_SYSTEM_PROMPT,
+              developerInstructions: kiteSystemPrompt({ cwd }),
             },
             20_000,
           ),

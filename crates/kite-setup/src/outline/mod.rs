@@ -1,12 +1,29 @@
-//! Self-hosted Outline knowledge stack lifecycle:
+//! Self-hosted Outline knowledge stack lifecycle (Shared Memory v2, RFC 0039):
 //! - `root-bootstrap`: Debian/Ubuntu Docker Engine + Compose + `tailscale serve` HTTPS reverse proxy
 //! - `deploy`: `.env` + `compose.yaml` generation, `docker compose pull && up -d`, health check
 //! - `import-knowledge`: pure-Rust idempotent Markdown/YAML-frontmatter importer to Outline API
-//! - `configure-mcp` & `mcp`: native stdio MCP server (`search` / `read` / `submit`) backed by Outline
+//! - `configure-mcp` & `mcp`: native stdio MCP server (`list_index` / `search` / `read` / `submit` / `deprecate`) with local CJK BM25 hybrid index
+//! - `sync-index` & `dream`: local index refresh and offline memory consolidation audit/prompt generator
+
+pub mod dream;
+pub mod index;
+pub mod mcp;
+pub mod schema;
+
+pub use dream::{
+    DEFAULT_STALE_STATE_DAYS, DEFAULT_STALE_VERIFIED_DAYS, DreamOptions, SyncIndexOptions,
+    run_dream, sync_index,
+};
+pub use mcp::{run_mcp_stdio, run_mcp_stdio_with_paths};
+pub use schema::{
+    KnowledgeKind, KnowledgeMetadata, KnowledgeStatus, ParsedKnowledgeEntry, ParsedOutlineDoc,
+    extract_knowledge_id_marker, format_knowledge_markdown, format_knowledge_markdown_v2,
+    parse_knowledge_file, parse_outline_markdown, parse_yaml_frontmatter, utc_now_iso8601,
+};
 
 use crate::{
     Result, SetupError, atomic_write, current_username, find_in_path, http_get_bytes,
-    http_post_json, is_root, random_hex, run_cmd, run_cmd_streaming, sha256_file, sha256_hex,
+    http_post_json, is_root, random_hex, run_cmd, run_cmd_streaming, sha256_file,
     tailscale::{inspect_tailscale, run_privileged, shell_single_quote},
     user_home,
 };
@@ -15,7 +32,6 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     env, fs,
-    io::{self, BufRead, Write},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -59,6 +75,100 @@ pub struct OutlineMcpConfig {
     pub url: String,
     #[serde(rename = "apiKey")]
     pub api_key: String,
+}
+
+pub(crate) trait OutlineBackend {
+    fn base_url(&self) -> &str;
+    fn rpc(&self, method: &str, payload: &Value) -> Result<Value>;
+    fn paginate(&self, method: &str, extra: Option<&Map<String, Value>>) -> Result<Vec<Value>>;
+
+    fn ensure_collection(&self, project: &str) -> Result<String> {
+        let cols = self.paginate("collections.list", None)?;
+        for col in &cols {
+            if col
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(project))
+                && let Some(id) = col.get("id").and_then(Value::as_str)
+            {
+                return Ok(id.to_string());
+            }
+        }
+        let created = self.rpc(
+            "collections.create",
+            &json!({
+                "name": project,
+                "description": format!("Shared knowledge collection for project `{project}`"),
+                "permission": "read_write",
+            }),
+        )?;
+        created
+            .get("data")
+            .and_then(|d| d.get("id"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .ok_or_else(|| SetupError::Http("collections.create missing data.id".into()))
+    }
+}
+
+pub(crate) struct OutlineApiClient {
+    pub(crate) base_url: String,
+    api_key: String,
+}
+
+impl OutlineApiClient {
+    pub(crate) fn new(base_url: &str, api_key: &str) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key: api_key.trim().to_string(),
+        }
+    }
+}
+
+impl OutlineBackend for OutlineApiClient {
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn rpc(&self, method: &str, payload: &Value) -> Result<Value> {
+        let url = format!("{}/api/{method}", self.base_url);
+        let resp = http_post_json(&url, &self.api_key, payload)?;
+        if resp.get("ok") == Some(&Value::Bool(false)) {
+            return Err(SetupError::Http(format!(
+                "Outline API `{method}` returned error: {resp}"
+            )));
+        }
+        Ok(resp)
+    }
+
+    fn paginate(&self, method: &str, extra: Option<&Map<String, Value>>) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        let mut offset = 0usize;
+        let limit = 100usize;
+        loop {
+            let mut body = extra.cloned().unwrap_or_default();
+            body.insert("offset".into(), json!(offset));
+            body.insert("limit".into(), json!(limit));
+            let resp = self.rpc(method, &Value::Object(body))?;
+            let batch = resp
+                .get("data")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let count = batch.len();
+            items.extend(batch);
+            let has_next = resp
+                .get("pagination")
+                .and_then(|p| p.get("nextPath"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if count == 0 || !has_next {
+                break;
+            }
+            offset += count;
+        }
+        Ok(items)
+    }
 }
 
 pub fn render_compose_yaml(host_port: u16) -> String {
@@ -270,8 +380,6 @@ Signed-By: /etc/apt/keyrings/docker.asc\n"
         .trim()
         .to_string();
 
-    // If this host also runs Sunshine/desktop and uinput rules aren't configured yet,
-    // provision uinput/uhid udev rules & input/render/video groups in the same root pass.
     let sunshine_input = if !Path::new("/etc/udev/rules.d/60-kite-sunshine.rules").exists()
         && !Path::new("/etc/udev/rules.d/85-kite-sunshine.rules").exists()
     {
@@ -401,8 +509,6 @@ fn run_docker_compose(dir: &Path, subargs: &[&str]) -> Result<()> {
         args.extend_from_slice(subargs);
         return run_cmd_streaming("docker", &args, &[], Some(dir));
     }
-    // Right after `usermod -aG docker`, the active login session may not carry the
-    // `docker` supplementary group yet; `sg docker -c` activates it without re-login.
     if find_in_path("sg", &[]).is_some() {
         let mut quoted = vec![String::from("docker"), String::from("compose")];
         for a in subargs {
@@ -478,9 +584,6 @@ fn extract_tagged_json(stdout: &[u8]) -> Result<Value> {
     )))
 }
 
-/// Seeds the initial Outline `Team` (`google` provider) and pre-invited Admin `User` so
-/// personal `@gmail.com` accounts (without a Google Workspace `hd` domain) can sign in directly
-/// without triggering Outline's `GmailAccountCreationError`, while keeping `inviteRequired = true`.
 pub fn seed_outline_admin_workspace(
     deploy_dir: &Path,
     admin_email: &str,
@@ -640,7 +743,6 @@ pub fn deploy_outline(options: &OutlineDeployOptions) -> Result<OutlineDeployRep
 
     let https_health_url = format!("{resolved_url}/_health");
     eprintln!("==> Verifying Tailscale HTTPS endpoint ({https_health_url})...");
-    // First HTTPS hit triggers `tailscaled` Let's Encrypt ACME certificate issuance (~3-15s).
     let https_healthy = wait_for_http_ok(&https_health_url, Duration::from_secs(45));
 
     let candidate_admin = options
@@ -671,387 +773,6 @@ pub fn deploy_outline(options: &OutlineDeployOptions) -> Result<OutlineDeployRep
         https_healthy,
         seeded_admin,
     })
-}
-
-// ============================================================================
-// Pure-Rust YAML Frontmatter + Markdown Knowledge Parser & Outline Sync
-// ============================================================================
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedKnowledgeEntry {
-    pub id: String,
-    pub title: String,
-    pub display_title: String,
-    pub project: String,
-    pub status: String,
-    pub author: String,
-    pub tags: Vec<String>,
-    pub sources: Vec<String>,
-    pub updated_or_created: String,
-    pub publish: bool,
-    pub formatted_markdown: String,
-}
-
-fn unquote_yaml_scalar(raw: &str) -> String {
-    let t = raw.trim();
-    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
-        t[1..t.len() - 1].replace("''", "'")
-    } else if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        t[1..t.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-            .replace("\\n", "\n")
-    } else {
-        t.to_string()
-    }
-}
-
-pub fn parse_yaml_frontmatter(
-    yaml_block: &str,
-) -> (BTreeMap<String, String>, BTreeMap<String, Vec<String>>) {
-    let mut scalars: BTreeMap<String, String> = BTreeMap::new();
-    let mut lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-    #[derive(Clone)]
-    enum ActiveField {
-        None,
-        Scalar(String),
-        ListItem(String),
-    }
-
-    fn has_unclosed_quote(s: &str) -> bool {
-        let t = s.trim();
-        if let Some(rest) = t.strip_prefix('\'') {
-            let single_quotes = rest
-                .replace("''", "")
-                .chars()
-                .filter(|&c| c == '\'')
-                .count();
-            return single_quotes.is_multiple_of(2);
-        }
-        if let Some(rest) = t.strip_prefix('"') {
-            let mut escaped = false;
-            let mut unescaped_quotes = 0usize;
-            for ch in rest.chars() {
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    unescaped_quotes += 1;
-                }
-            }
-            return unescaped_quotes.is_multiple_of(2);
-        }
-        false
-    }
-
-    let mut active = ActiveField::None;
-    for raw_line in yaml_block.lines() {
-        if raw_line.trim().is_empty() || raw_line.trim_start().starts_with('#') {
-            continue;
-        }
-        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
-        let trimmed = raw_line.trim();
-
-        let continues_quote = match &active {
-            ActiveField::Scalar(key) => scalars.get(key).is_some_and(|v| has_unclosed_quote(v)),
-            ActiveField::ListItem(key) => lists
-                .get(key)
-                .and_then(|v| v.last())
-                .is_some_and(|v| has_unclosed_quote(v)),
-            ActiveField::None => false,
-        };
-
-        if continues_quote || (indent > 0 && !trimmed.starts_with("- ") && trimmed != "-") {
-            // Indented continuation of previous scalar or list item
-            match &active {
-                ActiveField::Scalar(key) => {
-                    if let Some(prev) = scalars.get_mut(key) {
-                        prev.push(' ');
-                        prev.push_str(trimmed);
-                    }
-                    continue;
-                }
-                ActiveField::ListItem(key) => {
-                    if let Some(items) = lists.get_mut(key)
-                        && let Some(last) = items.last_mut()
-                    {
-                        last.push(' ');
-                        last.push_str(trimmed);
-                    }
-                    continue;
-                }
-                ActiveField::None => {}
-            }
-        }
-
-        if let Some(item_rest) = trimmed.strip_prefix("- ") {
-            if let ActiveField::Scalar(ref key) | ActiveField::ListItem(ref key) = active {
-                let k = key.clone();
-                lists
-                    .entry(k.clone())
-                    .or_default()
-                    .push(item_rest.trim().to_string());
-                active = ActiveField::ListItem(k);
-                continue;
-            }
-        } else if trimmed == "-"
-            && let ActiveField::Scalar(ref key) | ActiveField::ListItem(ref key) = active
-        {
-            let k = key.clone();
-            lists.entry(k.clone()).or_default().push(String::new());
-            active = ActiveField::ListItem(k);
-            continue;
-        }
-
-        if indent == 0
-            && let Some((k, v)) = trimmed.split_once(':')
-        {
-            let key = k.trim().to_string();
-            let val = v.trim();
-            if val.is_empty() || val == "[]" {
-                lists.entry(key.clone()).or_default();
-                active = ActiveField::Scalar(key);
-            } else if val.starts_with('[') && val.ends_with(']') {
-                let inner = &val[1..val.len() - 1];
-                let items = inner
-                    .split(',')
-                    .map(unquote_yaml_scalar)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                lists.insert(key, items);
-                active = ActiveField::None;
-            } else {
-                scalars.insert(key.clone(), val.to_string());
-                active = ActiveField::Scalar(key);
-            }
-        }
-    }
-
-    for v in scalars.values_mut() {
-        *v = unquote_yaml_scalar(v);
-    }
-    for vec in lists.values_mut() {
-        for item in vec.iter_mut() {
-            *item = unquote_yaml_scalar(item);
-        }
-        vec.retain(|s| !s.trim().is_empty());
-    }
-    (scalars, lists)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn format_knowledge_markdown(
-    id: &str,
-    status: &str,
-    project: &str,
-    author: &str,
-    tags: &[String],
-    updated: &str,
-    sources: &[String],
-    body: &str,
-) -> String {
-    let mut header = vec![
-        format!("> **Knowledge Metadata** · `knowledge-id: {id}`"),
-        format!("> - **Status**: `{status}` · **Project**: `{project}` · **Author**: `{author}`"),
-    ];
-    if !tags.is_empty() {
-        let joined = tags
-            .iter()
-            .map(|t| format!("`{t}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        header.push(format!("> - **Tags**: {joined}"));
-    }
-    if !updated.is_empty() {
-        header.push(format!("> - **Updated**: `{updated}`"));
-    }
-    if !sources.is_empty() {
-        header.push("> - **Sources**:".to_string());
-        for src in sources {
-            header.push(format!(">   - {src}"));
-        }
-    }
-    format!("{}\n\n---\n\n{}\n", header.join("\n"), body.trim())
-}
-
-pub fn parse_knowledge_file(path: &Path) -> Result<ParsedKnowledgeEntry> {
-    let raw = fs::read_to_string(path)?;
-    let normalized = raw.replace("\r\n", "\n");
-    let Some(after_open) = normalized.strip_prefix("---\n") else {
-        return Err(SetupError::Config(format!(
-            "{}: missing opening `---` YAML frontmatter",
-            path.display()
-        )));
-    };
-    let Some((yaml_part, body_part)) = after_open.split_once("\n---\n") else {
-        return Err(SetupError::Config(format!(
-            "{}: missing closing `---` YAML frontmatter",
-            path.display()
-        )));
-    };
-    let (scalars, lists) = parse_yaml_frontmatter(yaml_part);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("entry");
-    let id = scalars
-        .get("id")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| stem.to_string());
-    let title = scalars
-        .get("title")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| id.clone());
-    let project = scalars
-        .get("project")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "global".to_string());
-    let status = scalars
-        .get("status")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "draft".to_string());
-    let author = scalars
-        .get("author")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "unknown".to_string());
-    let tags = lists.get("tags").cloned().unwrap_or_default();
-    let sources = lists.get("sources").cloned().unwrap_or_default();
-    let updated_or_created = scalars
-        .get("updated_at")
-        .filter(|s| !s.is_empty())
-        .or_else(|| scalars.get("created_at").filter(|s| !s.is_empty()))
-        .cloned()
-        .unwrap_or_default();
-
-    let display_title = if status == "deprecated" {
-        format!("[DEPRECATED] {title}")
-    } else {
-        title.clone()
-    };
-    let publish = status != "draft";
-    let formatted_markdown = format_knowledge_markdown(
-        &id,
-        &status,
-        &project,
-        &author,
-        &tags,
-        &updated_or_created,
-        &sources,
-        body_part,
-    );
-
-    Ok(ParsedKnowledgeEntry {
-        id,
-        title,
-        display_title,
-        project,
-        status,
-        author,
-        tags,
-        sources,
-        updated_or_created,
-        publish,
-        formatted_markdown,
-    })
-}
-
-pub fn extract_knowledge_id_marker(text: &str) -> Option<String> {
-    let needle = "knowledge-id:";
-    let idx = text.find(needle)?;
-    let rest = text[idx + needle.len()..].trim_start();
-    let id: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    if id.is_empty() { None } else { Some(id) }
-}
-
-struct OutlineApiClient {
-    base_url: String,
-    api_key: String,
-}
-
-impl OutlineApiClient {
-    fn new(base_url: &str, api_key: &str) -> Self {
-        Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
-            api_key: api_key.trim().to_string(),
-        }
-    }
-
-    fn rpc(&self, method: &str, payload: &Value) -> Result<Value> {
-        let url = format!("{}/api/{method}", self.base_url);
-        let resp = http_post_json(&url, &self.api_key, payload)?;
-        if resp.get("ok") == Some(&Value::Bool(false)) {
-            return Err(SetupError::Http(format!(
-                "Outline API `{method}` returned error: {resp}"
-            )));
-        }
-        Ok(resp)
-    }
-
-    fn paginate(&self, method: &str, extra: Option<&Map<String, Value>>) -> Result<Vec<Value>> {
-        let mut items = Vec::new();
-        let mut offset = 0usize;
-        let limit = 100usize;
-        loop {
-            let mut body = extra.cloned().unwrap_or_default();
-            body.insert("offset".into(), json!(offset));
-            body.insert("limit".into(), json!(limit));
-            let resp = self.rpc(method, &Value::Object(body))?;
-            let batch = resp
-                .get("data")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let count = batch.len();
-            items.extend(batch);
-            let has_next = resp
-                .get("pagination")
-                .and_then(|p| p.get("nextPath"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            if count == 0 || !has_next {
-                break;
-            }
-            offset += count;
-        }
-        Ok(items)
-    }
-
-    fn ensure_collection(&self, project: &str) -> Result<String> {
-        let cols = self.paginate("collections.list", None)?;
-        for col in &cols {
-            if col
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| n.trim().eq_ignore_ascii_case(project))
-                && let Some(id) = col.get("id").and_then(Value::as_str)
-            {
-                return Ok(id.to_string());
-            }
-        }
-        let created = self.rpc(
-            "collections.create",
-            &json!({
-                "name": project,
-                "description": format!("Shared knowledge collection for project `{project}`"),
-                "permission": "read_write",
-            }),
-        )?;
-        created
-            .get("data")
-            .and_then(|d| d.get("id"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .ok_or_else(|| SetupError::Http("collections.create missing data.id".into()))
-    }
 }
 
 pub fn import_knowledge(options: &ImportKnowledgeOptions) -> Result<Value> {
@@ -1098,7 +819,6 @@ pub fn import_knowledge(options: &ImportKnowledgeOptions) -> Result<Value> {
     }
 
     if options.api_key.trim().is_empty() && !options.dry_run {
-        // Fallback to ~/.config/kite/outline.json if present
         if let Ok(saved) = load_outline_mcp_config(None) {
             let mut merged = options.clone();
             if merged.url.trim().is_empty() {
@@ -1172,13 +892,11 @@ pub fn import_knowledge(options: &ImportKnowledgeOptions) -> Result<Value> {
                 if let Some(kid) = extract_knowledge_id_marker(text) {
                     if let std::collections::hash_map::Entry::Vacant(e) = known_by_kid.entry(kid) {
                         e.insert(doc_id.to_string());
-                    } else {
-                        if client
-                            .rpc("documents.delete", &json!({ "id": doc_id }))
-                            .is_ok()
-                        {
-                            deduplicated += 1;
-                        }
+                    } else if client
+                        .rpc("documents.delete", &json!({ "id": doc_id }))
+                        .is_ok()
+                    {
+                        deduplicated += 1;
                     }
                 }
             }
@@ -1219,10 +937,6 @@ pub fn import_knowledge(options: &ImportKnowledgeOptions) -> Result<Value> {
         "deduplicated": deduplicated,
     }))
 }
-
-// ============================================================================
-// Native Outline MCP Configuration & Stdio JSON-RPC Server (`knowledge`)
-// ============================================================================
 
 pub fn upsert_codex_knowledge_mcp_toml(existing: &str, setup_cmd: &str) -> String {
     let escaped_cmd = setup_cmd.replace('\\', "\\\\").replace('"', "\\\"");
@@ -1308,14 +1022,7 @@ const { createContext } = require("./build/server/context");
     let stdout = run_docker_compose_capture(
         deploy_dir,
         &[
-            "exec",
-            "-T",
-            "-e",
-            &name_env,
-            "outline",
-            "node",
-            "-e",
-            js,
+            "exec", "-T", "-e", &name_env, "outline", "node", "-e", js,
         ],
     )
     .map_err(|e| {
@@ -1456,7 +1163,7 @@ pub fn configure_mcp(
     }))
 }
 
-fn load_outline_mcp_config(custom: Option<&Path>) -> Result<OutlineMcpConfig> {
+pub(crate) fn load_outline_mcp_config(custom: Option<&Path>) -> Result<OutlineMcpConfig> {
     if let (Ok(url), Ok(api_key)) = (env::var("OUTLINE_URL"), env::var("OUTLINE_API_KEY"))
         && !url.trim().is_empty()
         && !api_key.trim().is_empty()
@@ -1474,446 +1181,6 @@ fn load_outline_mcp_config(custom: Option<&Path>) -> Result<OutlineMcpConfig> {
         ))
     })?;
     Ok(serde_json::from_str(&raw)?)
-}
-
-fn mcp_tools_schema() -> Value {
-    json!([
-        {
-            "name": "search",
-            "description": "Find shared knowledge in Outline by keywords (Chinese supported). Returns matching documents, projects, statuses, and revisions.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "project": { "type": ["string", "null"], "default": null },
-                    "limit": { "type": "integer", "default": 10 },
-                    "include_deprecated": { "type": "boolean", "default": false }
-                },
-                "required": ["query"]
-            }
-        },
-        {
-            "name": "read",
-            "description": "Read a complete shared-knowledge document and its current SHA-256 revision from Outline by Outline document ID or knowledge-id.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string" }
-                },
-                "required": ["id"]
-            }
-        },
-        {
-            "name": "submit",
-            "description": "Create or update sourced shared knowledge in Outline. To update an existing entry, pass `id` and `expected_revision` from `read`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "entry": {
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": ["string", "null"], "default": null },
-                            "expected_revision": { "type": ["string", "null"], "default": null },
-                            "idempotency_key": { "type": "string" },
-                            "title": { "type": "string" },
-                            "body": { "type": "string" },
-                            "project": { "type": "string", "default": "global" },
-                            "status": { "type": "string", "enum": ["draft", "verified", "deprecated"], "default": "draft" },
-                            "author": { "type": "string" },
-                            "tags": { "type": "array", "items": { "type": "string" } },
-                            "sources": { "type": "array", "items": { "type": "string" } }
-                        },
-                        "required": ["title", "body", "author", "sources", "idempotency_key"]
-                    }
-                },
-                "required": ["entry"]
-            }
-        }
-    ])
-}
-
-fn find_doc_by_id_or_kid(client: &OutlineApiClient, id: &str) -> Result<Value> {
-    if let Ok(resp) = client.rpc("documents.info", &json!({ "id": id }))
-        && let Some(data) = resp.get("data")
-    {
-        return Ok(data.clone());
-    }
-    let hits = client.rpc("documents.search", &json!({ "query": id, "limit": 25 }))?;
-    if let Some(arr) = hits.get("data").and_then(Value::as_array) {
-        for item in arr {
-            let doc = item.get("document").unwrap_or(item);
-            let text = doc.get("text").and_then(Value::as_str).unwrap_or("");
-            if extract_knowledge_id_marker(text).as_deref() == Some(id) {
-                return Ok(doc.clone());
-            }
-        }
-    }
-    Err(SetupError::Config(format!(
-        "knowledge entry `{id}` not found"
-    )))
-}
-
-fn handle_mcp_tool_call(
-    client: &OutlineApiClient,
-    idempotency_cache: &mut HashMap<String, Value>,
-    tool_name: &str,
-    args: &Value,
-) -> Result<Value> {
-    let cols = client
-        .paginate("collections.list", None)
-        .unwrap_or_default();
-    let col_id_to_name: HashMap<String, String> = cols
-        .iter()
-        .filter_map(|c| {
-            Some((
-                c.get("id")?.as_str()?.to_string(),
-                c.get("name")?.as_str()?.to_string(),
-            ))
-        })
-        .collect();
-
-    match tool_name {
-        "search" => {
-            let query = args
-                .get("query")
-                .and_then(Value::as_str)
-                .ok_or_else(|| SetupError::Config("`query` is required".into()))?;
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(10)
-                .clamp(1, 25);
-            let include_deprecated = args
-                .get("include_deprecated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let project_filter = args
-                .get("project")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty());
-
-            let mut req = json!({ "query": query, "limit": limit });
-            if let Some(proj) = project_filter {
-                if let Some(col) = cols.iter().find(|c| {
-                    c.get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|n| n.trim().eq_ignore_ascii_case(proj))
-                }) && let Some(cid) = col.get("id").and_then(Value::as_str)
-                {
-                    req["collectionId"] = json!(cid);
-                } else {
-                    return Ok(json!({ "results": [] }));
-                }
-            }
-
-            let resp = client.rpc("documents.search", &req)?;
-            let mut results = Vec::new();
-            if let Some(arr) = resp.get("data").and_then(Value::as_array) {
-                for row in arr {
-                    let doc = row.get("document").unwrap_or(row);
-                    let title = doc.get("title").and_then(Value::as_str).unwrap_or("");
-                    if !include_deprecated && title.starts_with("[DEPRECATED]") {
-                        continue;
-                    }
-                    let text = doc.get("text").and_then(Value::as_str).unwrap_or("");
-                    let doc_id = doc.get("id").and_then(Value::as_str).unwrap_or("");
-                    let kid =
-                        extract_knowledge_id_marker(text).unwrap_or_else(|| doc_id.to_string());
-                    let cid = doc
-                        .get("collectionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let project = col_id_to_name
-                        .get(cid)
-                        .cloned()
-                        .unwrap_or_else(|| "global".into());
-                    let context = row.get("context").and_then(Value::as_str).unwrap_or("");
-                    results.push(json!({
-                        "id": kid,
-                        "outline_id": doc_id,
-                        "title": title,
-                        "project": project,
-                        "revision": sha256_hex(text.as_bytes()),
-                        "snippet": context,
-                        "url": format!("{}{}", client.base_url, doc.get("url").and_then(Value::as_str).unwrap_or("")),
-                    }));
-                }
-            }
-            Ok(json!({ "results": results }))
-        }
-        "read" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| SetupError::Config("`id` is required".into()))?;
-            let doc = find_doc_by_id_or_kid(client, id)?;
-            let text = doc.get("text").and_then(Value::as_str).unwrap_or("");
-            let doc_id = doc.get("id").and_then(Value::as_str).unwrap_or("");
-            let kid = extract_knowledge_id_marker(text).unwrap_or_else(|| doc_id.to_string());
-            let cid = doc
-                .get("collectionId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let project = col_id_to_name
-                .get(cid)
-                .cloned()
-                .unwrap_or_else(|| "global".into());
-            Ok(json!({
-                "id": kid,
-                "outline_id": doc_id,
-                "title": doc.get("title").and_then(Value::as_str).unwrap_or(""),
-                "project": project,
-                "revision": sha256_hex(text.as_bytes()),
-                "body": text,
-                "updated_at": doc.get("updatedAt"),
-                "url": format!("{}{}", client.base_url, doc.get("url").and_then(Value::as_str).unwrap_or("")),
-            }))
-        }
-        "submit" => {
-            let entry = args
-                .get("entry")
-                .and_then(Value::as_object)
-                .ok_or_else(|| SetupError::Config("`entry` object is required".into()))?;
-            let idem_key = entry
-                .get("idempotency_key")
-                .and_then(Value::as_str)
-                .ok_or_else(|| SetupError::Config("`idempotency_key` is required".into()))?
-                .to_string();
-            if let Some(cached) = idempotency_cache.get(&idem_key) {
-                return Ok(cached.clone());
-            }
-
-            let title = entry
-                .get("title")
-                .and_then(Value::as_str)
-                .ok_or_else(|| SetupError::Config("`title` is required".into()))?;
-            let body = entry
-                .get("body")
-                .and_then(Value::as_str)
-                .ok_or_else(|| SetupError::Config("`body` is required".into()))?;
-            let author = entry
-                .get("author")
-                .and_then(Value::as_str)
-                .ok_or_else(|| SetupError::Config("`author` is required".into()))?;
-            let project = entry
-                .get("project")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("global");
-            let status = entry
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("draft");
-            let tags: Vec<String> = entry
-                .get("tags")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let sources: Vec<String> = entry
-                .get("sources")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if sources.is_empty() {
-                return Err(SetupError::Config(
-                    "at least one `sources` item is required".into(),
-                ));
-            }
-
-            let requested_id = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            let expected_rev = entry
-                .get("expected_revision")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-
-            let display_title = if status == "deprecated" && !title.starts_with("[DEPRECATED]") {
-                format!("[DEPRECATED] {title}")
-            } else {
-                title.to_string()
-            };
-            let publish = status != "draft";
-            let col_id = client.ensure_collection(project)?;
-
-            let doc_data = if let Some(target_id) = requested_id {
-                if let Ok(existing) = find_doc_by_id_or_kid(client, target_id) {
-                    let cur_text = existing.get("text").and_then(Value::as_str).unwrap_or("");
-                    let cur_rev = sha256_hex(cur_text.as_bytes());
-                    if let Some(exp) = expected_rev
-                        && exp != cur_rev
-                    {
-                        return Err(SetupError::Config(format!(
-                            "revision conflict for `{target_id}`: expected {exp}, current {cur_rev}; call `read` and merge first"
-                        )));
-                    }
-                    let existing_doc_id = existing
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(target_id);
-                    let kid = extract_knowledge_id_marker(cur_text)
-                        .unwrap_or_else(|| target_id.to_string());
-                    let formatted = format_knowledge_markdown(
-                        &kid, status, project, author, &tags, "", &sources, body,
-                    );
-                    let updated = client.rpc(
-                        "documents.update",
-                        &json!({
-                            "id": existing_doc_id,
-                            "collectionId": col_id,
-                            "title": display_title,
-                            "text": formatted,
-                            "publish": publish,
-                        }),
-                    )?;
-                    updated["data"].clone()
-                } else {
-                    let formatted = format_knowledge_markdown(
-                        target_id, status, project, author, &tags, "", &sources, body,
-                    );
-                    let created = client.rpc(
-                        "documents.create",
-                        &json!({
-                            "collectionId": col_id,
-                            "title": display_title,
-                            "text": formatted,
-                            "publish": publish,
-                        }),
-                    )?;
-                    created["data"].clone()
-                }
-            } else {
-                let generated_id = random_hex(16)?;
-                let formatted = format_knowledge_markdown(
-                    &generated_id,
-                    status,
-                    project,
-                    author,
-                    &tags,
-                    "",
-                    &sources,
-                    body,
-                );
-                let created = client.rpc(
-                    "documents.create",
-                    &json!({
-                        "collectionId": col_id,
-                        "title": display_title,
-                        "text": formatted,
-                        "publish": publish,
-                    }),
-                )?;
-                created["data"].clone()
-            };
-
-            let saved_text = doc_data.get("text").and_then(Value::as_str).unwrap_or("");
-            let saved_doc_id = doc_data.get("id").and_then(Value::as_str).unwrap_or("");
-            let saved_kid =
-                extract_knowledge_id_marker(saved_text).unwrap_or_else(|| saved_doc_id.to_string());
-            let result = json!({
-                "entry": {
-                    "id": saved_kid,
-                    "outline_id": saved_doc_id,
-                    "project": project,
-                    "status": status,
-                    "url": format!("{}{}", client.base_url, doc_data.get("url").and_then(Value::as_str).unwrap_or("")),
-                },
-                "revision": sha256_hex(saved_text.as_bytes()),
-                "git": { "committed": true },
-            });
-            idempotency_cache.insert(idem_key, result.clone());
-            Ok(result)
-        }
-        other => Err(SetupError::Config(format!("unknown tool `{other}`"))),
-    }
-}
-
-pub fn run_mcp_stdio(config_override: Option<&Path>) -> Result<()> {
-    let cfg = load_outline_mcp_config(config_override)?;
-    let client = OutlineApiClient::new(&cfg.url, &cfg.api_key);
-    let mut idempotency_cache: HashMap<String, Value> = HashMap::new();
-
-    let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let msg: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let Some(id) = msg.get("id").cloned() else {
-            // Notification (e.g. notifications/initialized)
-            continue;
-        };
-        if id.is_null() {
-            continue;
-        }
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        let response = match method {
-            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "serverInfo": { "name": "kite-outline-knowledge", "version": "1.0.0" },
-                    "capabilities": { "tools": {} },
-                    "instructions": "Centralized shared knowledge base backed by self-hosted Outline over Tailscale. Use `search` with keywords/project first, `read` before relying on or updating an entry, and `submit` with `author` (`agent@host`) and `sources` to persist verified conclusions."
-                }
-            }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "tools": mcp_tools_schema() }
-            }),
-            "tools/call" => {
-                let params = msg.get("params").unwrap_or(&Value::Null);
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").unwrap_or(&Value::Null);
-                match handle_mcp_tool_call(&client, &mut idempotency_cache, name, args) {
-                    Ok(val) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val)? }],
-                            "structuredContent": val,
-                            "isError": false
-                        }
-                    }),
-                    Err(err) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": err.to_string() }],
-                            "isError": true
-                        }
-                    }),
-                }
-            }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }),
-        };
-        writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
-        stdout.flush()?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -126,7 +126,7 @@ export class Dsh implements NativeAdapter {
     check(object(hello.agentInfo).name === "deepseek-harness-acp", "DSH ACP identity mismatch");
     const caps = optionalObject(hello.agentCapabilities);
     this.image = optionalObject(caps.promptCapabilities).image === true;
-    this.systemPromptMeta = acpSystemPromptMeta(caps);
+    this.systemPromptMeta = acpSystemPromptMeta(caps, { cwd: this.options.cwd });
     this.models = models(object(readJson(output)).models);
   }
   private async select(model: string, effort: string): Promise<void> {
