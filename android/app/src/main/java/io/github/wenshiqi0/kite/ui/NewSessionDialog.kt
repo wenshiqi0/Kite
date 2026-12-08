@@ -43,6 +43,9 @@ internal fun NewSessionDialog(
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val currentHost by rememberUpdatedState(selectedHost)
+    val currentProject by rememberUpdatedState(project)
+    val currentOnProjectChange by rememberUpdatedState(onProjectChange)
     val workspace = state?.hostConnections?.find { it.hostId == selectedHost }
     val hostConnected = workspace?.connection == ConnectionStatus.CONNECTED
     val providers = if (hostConnected) workspace?.providers.orEmpty() else emptyList()
@@ -396,8 +399,8 @@ internal fun NewSessionDialog(
                                                                 createBranch = true,
                                                             ),
                                                         )
-                                                        if (selectedHost == targetHost) {
-                                                            onProjectChange(created.path)
+                                                        if (currentHost == targetHost) {
+                                                            currentOnProjectChange(created.path)
                                                             branchDraft = ""
                                                             baseRefDraft = ""
                                                             createExpanded = false
@@ -406,11 +409,11 @@ internal fun NewSessionDialog(
                                                     } catch (cancelled: CancellationException) {
                                                         throw cancelled
                                                     } catch (_: Exception) {
-                                                        if (selectedHost == targetHost) {
+                                                        if (currentHost == targetHost) {
                                                             worktreeError = R.string.worktree_create_failed
                                                         }
                                                     } finally {
-                                                        if (selectedHost == targetHost) {
+                                                        if (currentHost == targetHost) {
                                                             creatingWorktree = false
                                                         }
                                                     }
@@ -501,20 +504,20 @@ internal fun NewSessionDialog(
                             worktreeError = null
                             try {
                                 vm.removeWorktree(targetHost, targetPath, force = needsForce)
-                                if (selectedHost == targetHost) {
-                                    if (project.trim() == targetPath) onProjectChange("")
+                                if (currentHost == targetHost) {
+                                    if (currentProject.trim() == targetPath) currentOnProjectChange("")
                                     removeCandidate = null
                                     refreshNonce++
                                 }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (_: Exception) {
-                                if (selectedHost == targetHost) {
+                                if (currentHost == targetHost) {
                                     worktreeError = R.string.worktree_remove_failed
                                     removeCandidate = null
                                 }
                             } finally {
-                                if (selectedHost == targetHost) {
+                                if (currentHost == targetHost) {
                                     removingWorktree = false
                                 }
                             }
