@@ -86,6 +86,10 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val presentationPhase = responsePresentationPhase(state?.responsePhase ?: ResponsePhase.IDLE, vm.sending, state?.question != null, state?.approval != null)
     val responseInProgress = presentationPhase in listOf(ResponsePhase.SENDING, ResponsePhase.THINKING, ResponsePhase.TOOL, ResponsePhase.RESPONDING)
     val currentSession = state?.sessions?.find { it.id == state.selectedSession }
+    val inboxBadge = inboxBadge(
+        state?.pendingActionCount?.toInt() ?: 0,
+        state?.unreadCount?.toInt() ?: 0,
+    )
     val context = LocalContext.current
     val sendTextFailure = stringResource(R.string.error_send_text)
     val restoreDesktop = stringResource(R.string.restore_desktop)
@@ -205,7 +209,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         runCatching { attachments.launch(types) }.onFailure { vm.externalActivity = false; updatePip(); warning = it.message }
     }
     val hideChrome = vm.inPip || vm.pipTransition
-    val bridgeActive=state?.desktop?.takeover==true&&!hideChrome&&!vm.settingsVisible&&!drawerActive
+    val bridgeActive=desktopTakeoverActive(state?.connection,state?.desktop?.takeover==true,hideChrome,vm.settingsVisible)&&!drawerActive
     fun toggleRemoteKeyboard(){
         vm.hideTouchpad()
         val surface = videoReference.value
@@ -225,7 +229,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     LaunchedEffect(imeVisible){if(imeVisible)vm.hideTouchpad()}
     LaunchedEffect(bridgeActive){if(!bridgeActive){videoReference.value?.closeRemoteKeyboard();vm.releaseMouseButtons()}}
     ClipboardBridge(vm,blocked=hideChrome || vm.settingsVisible || drawerActive)
-    LaunchedEffect(hideChrome) { drawer.close(); if (hideChrome) { tools = false; terminal = false; diagnostics = false; arrows = false; newSession = false; gestureHelp = false; usageDialog = false; workspaceUsage = false } }
+    LaunchedEffect(hideChrome) { drawer.close(); if (hideChrome) { tools = false; terminal = false; diagnostics = false; arrows = false; newSession = false; gestureHelp = false; usageDialog = false; workspaceUsage = false; noticeCenter = false } }
     LaunchedEffect(landscape, vm.inPip) {
         if (vm.inPip) return@LaunchedEffect
         if (landscape && vm.layout == DesktopLayout.Split) { autoFullscreen = true; vm.changeLayout(DesktopLayout.Fullscreen, rotate = false) }
@@ -249,7 +253,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         ModalDrawerSheet(drawerState = drawer, modifier = Modifier.width(310.dp), drawerContainerColor = KiteColors.Surface) {
             SessionDrawer(vm, state, close = { scope.launch { drawer.close() } }, open = { host, id -> vm.openSession(id, host); scope.launch { drawer.close() } }, create = { showNewSession(); scope.launch { drawer.close() } }, manageHosts = { vm.openHostManager(); scope.launch { drawer.close() } },
                 openUsage = { workspaceUsage = true; scope.launch { drawer.close() } },
-                inspectSubagent = { host, parent, child -> inspectedTask = AssociatedTaskTarget(host, parent, child); scope.launch { drawer.close() } })
+                inspectSubagent = { host, parent, child -> inspectedTask = AssociatedTaskTarget(host, parent, child); scope.launch { drawer.close() } },
+                openInbox = { noticeCenter = true; vm.engine.refreshAgentNotifications(); scope.launch { drawer.close() } })
         }
     }) {
         BoxWithConstraints(Modifier.fillMaxSize().background(if (vm.layout == DesktopLayout.Fullscreen || vm.inPip) Paper else KiteColors.Surface).pointerInput(vm.target,bridgeActive){
@@ -275,7 +280,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             val fullscreen = vm.layout == DesktopLayout.Fullscreen || vm.inPip
             val railWidth=if(vm.layout==DesktopLayout.Fullscreen&&!hideChrome)64.dp else 0.dp
             val desktopWidth=(availableWidth-railWidth).coerceAtLeast(1.dp)
-            val takeover = state?.desktop?.takeover == true && !hideChrome && !vm.settingsVisible
+            val takeover = desktopTakeoverActive(state?.connection, state?.desktop?.takeover == true, hideChrome, vm.settingsVisible)
             val split = vm.layout == DesktopLayout.Split && !fullscreen
             val aspect=if(state!=null&&state.desktop.sourceWidth>0u&&state.desktop.sourceHeight>0u)(state.desktop.sourceWidth.toFloat()/state.desktop.sourceHeight.toFloat()).coerceIn(.1f,10f)else 16f/9f
             val safeTop=with(density){WindowInsets.safeDrawing.getTop(this).toDp()}
@@ -289,9 +294,32 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     IconButton(onClick = { scope.launch { drawer.open() } }, modifier = Modifier.semantics { contentDescription = menuDescription }) { ProductIcon(Mark.Menu) }
                     Text(if(vm.creatingAgent)stringResource(R.string.new_session) else currentSession?.let { sessionTitle(it) } ?: agent?.let { agentTitle(it) } ?: stringResource(R.string.app_name), modifier = Modifier.weight(1f), fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if(!initializingSession&&!showInitialization&&state?.history?.loading==true)CircularProgressIndicator(Modifier.padding(end=8.dp).size(14.dp),strokeWidth=1.5.dp,color=Muted)
-                    if(!initializingSession&&!showInitialization&&state?.history?.failed==true)TextButton(onClick={vm.engine.command{vm.engine.core.retryHistory()}}){Text("重试同步",fontSize=11.sp)}
+                    if(!initializingSession&&!showInitialization&&state?.history?.failed==true)TextButton(onClick={vm.engine.command{vm.engine.core.retryHistory()}}){Text(stringResource(R.string.retry_sync),fontSize=11.sp)}
                     if (!initializingSession && !showInitialization && agent != null) { StatusDot(if (state.question != null || state.approval != null || state.agentPause == AgentPauseStatus.PAUSED) "blocked" else if (responseInProgress) "working" else agent.status); Spacer(Modifier.width(6.dp)) }
                     if(split&&state!=null)DesktopModeSwitch(takeover,state.desktop.status==DesktopStatus.STREAMING,vm::takeOver)
+                    val desktopConnected = state?.connection == ConnectionStatus.CONNECTED
+                    val desktopToggleLabel = stringResource(if (split && takeover) R.string.stop_takeover else R.string.takeover_desktop)
+                    IconButton(
+                        onClick = {
+                            if (split && state?.desktop?.status == DesktopStatus.STREAMING) vm.takeOver(!takeover)
+                            else vm.takeOverDesktop()
+                        },
+                        enabled = desktopConnected,
+                        modifier = Modifier.semantics { contentDescription = desktopToggleLabel },
+                    ) {
+                        ProductIcon(
+                            mark = if (takeover) Mark.Pointer else Mark.Monitor,
+                            color = when {
+                                !desktopConnected -> Muted.copy(alpha = 0.4f)
+                                takeover || vm.showDesktop -> Blue
+                                else -> Ink
+                            },
+                        )
+                    }
+                    InboxBadgeButton(
+                        badge = inboxBadge,
+                        onClick = { noticeCenter = true; vm.engine.refreshAgentNotifications() },
+                    )
                     Box {
                         IconButton(onClick = { tools = true }, modifier = Modifier.semantics { contentDescription = moreDescription }) { ProductIcon(Mark.More) }
                         DropdownMenu(expanded = tools, onDismissRequest = { tools = false }) {
@@ -314,7 +342,6 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             }
                             if (agent?.canPause == true) DropdownMenuItem(text = { Text(stringResource(if (state.agentPause == AgentPauseStatus.RUNNING) R.string.pause_agent else R.string.resume_agent)) }, onClick = { tools = false; vm.pauseAgent(agent.id) })
                             if (providerInfo?.terminal == true) DropdownMenuItem(text = { Text(stringResource(R.string.terminal_output)) }, onClick = { tools = false; terminal = true }, enabled = providerInfo?.terminal == true)
-                            DropdownMenuItem(text={Text(stringResource(R.string.notice_center))},onClick={tools=false;noticeCenter=true;vm.engine.refreshAgentNotifications()})
                             DropdownMenuItem(text = { Text(stringResource(R.string.connection_diagnostics)) }, onClick = { tools = false; diagnostics = true })
                             DropdownMenuItem(text = { Text(stringResource(R.string.host_settings)) }, onClick = { tools = false; vm.openMachineSettings() })
                         }
@@ -340,8 +367,10 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         TextButton(onClick=::toggleTouchpad,enabled=takeover&&state?.desktop?.status==DesktopStatus.STREAMING,modifier=Modifier.height(48.dp)){
                             ProductIcon(Mark.Touchpad,if(padVisible)Blue else Muted,Modifier.size(18.dp));Spacer(Modifier.width(5.dp));Text(stringResource(R.string.trackpad),fontSize=12.sp)
                         }
-                        IconButton(onClick=::toggleRemoteKeyboard,enabled=takeover,modifier=Modifier.size(48.dp).semantics{contentDescription="键盘"}){ProductIcon(Mark.Keyboard,modifier=Modifier.size(20.dp))}
-                        IconButton(onClick={vm.changeLayout(DesktopLayout.Fullscreen)},modifier=Modifier.size(48.dp).semantics{contentDescription="全屏桌面"}){ProductIcon(Mark.Expand,modifier=Modifier.size(20.dp))}
+                        val keyboardLabel = stringResource(R.string.keyboard)
+                        val fullscreenLabel = stringResource(R.string.mode_fullscreen)
+                        IconButton(onClick=::toggleRemoteKeyboard,enabled=takeover,modifier=Modifier.size(48.dp).semantics{contentDescription=keyboardLabel}){ProductIcon(Mark.Keyboard,modifier=Modifier.size(20.dp))}
+                        IconButton(onClick={vm.changeLayout(DesktopLayout.Fullscreen)},modifier=Modifier.size(48.dp).semantics{contentDescription=fullscreenLabel}){ProductIcon(Mark.Expand,modifier=Modifier.size(20.dp))}
                     }
                     if(padVisible)TouchpadPanel(vm,padHeight,bridgeActive,vm::hideTouchpad)
                 }
@@ -358,7 +387,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     })
                 }
                 else {
-                LazyColumn(Modifier.fillMaxSize().nestedScroll(historyScroll).semantics { contentDescription="聊天记录" }.pointerInput(conversationContext) {
+                val chatHistoryLabel = stringResource(R.string.chat_history_label)
+                LazyColumn(Modifier.fillMaxSize().nestedScroll(historyScroll).semantics { contentDescription=chatHistoryLabel }.pointerInput(conversationContext) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed=false,pass=PointerEventPass.Initial)
                         followTail=false
@@ -387,12 +417,25 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             } else Button(onClick = { vm.openMachineSettings() }) { Text(stringResource(R.string.open_host_settings)) }
                         }
                     }
+                    val hasRecentComputerTool = timeline.messages.takeLast(12).any { it.tool?.computer == true }
+                    val latestAssistantId = timeline.messages.lastOrNull { it.role == ItemRole.ASSISTANT }?.id
+                    val waitingOnUser = state?.approval != null || state?.question != null || agent?.status == "blocked" || !responseInProgress
+                    val desktopReadyForAction = state?.connection == ConnectionStatus.CONNECTED
                     items(entries, key = { it.key },contentType={if(it is ChatEntry.Work)"work" else "item"}) { entry ->
-                        val rowStreaming = state?.responsePhase == ResponsePhase.RESPONDING && (entry as? ChatEntry.Message)?.message?.id == streamingId
+                        val messageId = (entry as? ChatEntry.Message)?.message?.id
+                        val rowStreaming = state?.responsePhase == ResponsePhase.RESPONDING && messageId == streamingId
+                        val showTakeoverChip = shouldShowAssistantDesktopChip(
+                            isLatestAssistant = messageId != null && messageId == latestAssistantId,
+                            hasRecentComputerTool = hasRecentComputerTool,
+                            waitingOnUser = waitingOnUser,
+                            desktopEnabled = desktopReadyForAction,
+                        )
                         ChatEntryContent(
                             entry, working = agent?.status == "working",
                             streaming = rowStreaming,
-                            inspect = ::pauseHistory, desktop = vm::openDesktop,
+                            inspect = ::pauseHistory, desktop = vm::takeOverDesktop,
+                            desktopEnabled = desktopReadyForAction,
+                            showTakeoverChip = showTakeoverChip,
                         ) { files, markdown ->
                             MessageAttachments(vm, files, updatePip, ::pauseHistory, inlineMarkdown = markdown, streaming = rowStreaming)
                         }
@@ -401,7 +444,14 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     state?.question?.let { question -> item(key = "question:${question.id}") { ModelQuestionCard(vm, question, state.connection == ConnectionStatus.CONNECTED && state.agentPause == AgentPauseStatus.RUNNING) } }
                     if (state?.connection == ConnectionStatus.CONNECTED && presentationPhase != ResponsePhase.IDLE) item(key = "response-feedback") { ResponseFeedback(presentationPhase, vm.sending, waitingForApproval = state.question == null && state.approval != null, details = state.composer.details) }
                     if (agent?.status == "blocked" && state?.approval == null && state?.question == null && !responseInProgress) item {
-                        TextButton(onClick = { terminal = true }, enabled = providerInfo?.terminal == true) { Text(stringResource(R.string.agent_waiting_open_terminal), color = KiteColors.Warning) }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (providerInfo?.terminal == true) {
+                                TextButton(onClick = { terminal = true }) { Text(stringResource(R.string.agent_waiting_open_terminal), color = KiteColors.Warning) }
+                            }
+                            if (shouldShowBlockedGuiTakeoverChip(agent.status, state?.approval != null, state?.question != null, responseInProgress, desktopReadyForAction)) {
+                                DesktopTakeoverChip(onClick = vm::takeOverDesktop)
+                            }
+                        }
                     }
                     item(key = "conversation-tail") { Spacer(Modifier.height(CHAT_TAIL_SPACER_DP.dp)) }
                 }
@@ -409,7 +459,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     Column(Modifier.align(Alignment.Center).padding(24.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)){
                         if(state.history.loading)CircularProgressIndicator(Modifier.size(20.dp),strokeWidth=2.dp,color=Muted)
                         Text(stringResource(when{state.history.failed->R.string.history_sync_failed;state.history.waiting->if(state.composer.ready)R.string.new_session_ready else R.string.composer_starting;else->R.string.history_syncing}),color=Muted,fontSize=13.sp)
-                        if(state.history.failed)TextButton(onClick={vm.engine.command{vm.engine.core.retryHistory()}}){Text("重试")}
+                        if(state.history.failed)TextButton(onClick={vm.engine.command{vm.engine.core.retryHistory()}}){Text(stringResource(R.string.retry))}
                     }
                 }
                 if(!followTail&&latestVisible&&entries.isNotEmpty())LatestMessageButton(::jumpToLatest,Modifier.align(Alignment.BottomEnd).padding(8.dp))
@@ -468,7 +518,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             }
                         }
                     }
-                    if (providerInfo?.models == true) IconButton(onClick={modelSettings=true;vm.refreshUsage()},enabled=!initializingSession&&providerInfo?.models==true,modifier=Modifier.size(48.dp).semantics{contentDescription="模型与思考强度"}){ProductIcon(Mark.Settings,modifier=Modifier.size(19.dp))}
+                    val modelSettingsLabel = stringResource(R.string.model_and_effort_settings)
+                    if (providerInfo?.models == true) IconButton(onClick={modelSettings=true;vm.refreshUsage()},enabled=!initializingSession&&providerInfo?.models==true,modifier=Modifier.size(48.dp).semantics{contentDescription=modelSettingsLabel}){ProductIcon(Mark.Settings,modifier=Modifier.size(19.dp))}
                     ChatDraftField(if(vm.creatingAgent)"" else vm.draft,{vm.draft=it},Modifier.weight(1f),onFocus={vm.hideTouchpad();videoReference.value?.closeRemoteKeyboard(false);vm.releaseModifiers()},enabled=!initializingSession)
                     ComposerActionButton(
                         working = vm.sessionStartup == SessionStartupPhase.READY && if (providerInfo?.managedChat == true) state?.responsePhase in listOf(ResponsePhase.SENDING, ResponsePhase.THINKING, ResponsePhase.TOOL, ResponsePhase.RESPONDING, ResponsePhase.WAITING) else agent?.status in listOf("working", "blocked"),
@@ -483,7 +534,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 }
                 }
             }
-            if (state != null && vm.showDesktop && state.connection == ConnectionStatus.CONNECTED) {
+            if (state != null && desktopSurfaceVisible(vm.showDesktop, state.connection)) {
                 val floatingWidth = (availableWidth * .59f).coerceIn(160.dp, 250.dp)
                 val floatingHeight = floatingWidth / aspect + 38.dp
                 val fx = (availableWidth - floatingWidth - 12.dp).coerceAtLeast(0.dp) * vm.floatingX
@@ -541,12 +592,30 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     }, modifier = Modifier.fillMaxSize().onGloballyPositioned { p ->
                         val b = p.boundsInWindow(); vm.videoBounds = Rect(b.left.roundToInt(), b.top.roundToInt(), b.right.roundToInt(), b.bottom.roundToInt())
                     })
-                    if (!docked && state.desktop.status != DesktopStatus.STREAMING && state.desktop.status != DesktopStatus.PAIRING) {
-                        Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(stringResource(desktopStatusLabel(state.desktop.status)),color=Muted,fontSize=13.sp)
-                            if (state.desktop.status in listOf(DesktopStatus.FAILED,DesktopStatus.IDLE)) {
-                                TextButton(onClick = { if(state.connection==ConnectionStatus.CONNECTED)vm.retryDesktop()else vm.openMachineSettings() }) { Text(stringResource(if(state.connection==ConnectionStatus.CONNECTED)R.string.retry else R.string.open_host_settings)) }
-                            } else CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Blue)
+                    val overlay = desktopRecoveryOverlay(state.connection, state.desktop.status, docked)
+                    if (overlay != DesktopRecoveryOverlay.NONE) {
+                        Column(
+                            Modifier.align(Alignment.Center).padding(horizontal = 20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            when (overlay) {
+                                DesktopRecoveryOverlay.RECONNECTING -> {
+                                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Blue)
+                                    Text(stringResource(R.string.desktop_reconnecting), color = Muted, fontSize = 13.sp)
+                                }
+                                DesktopRecoveryOverlay.CONNECTING, DesktopRecoveryOverlay.STOPPING -> {
+                                    Text(stringResource(desktopStatusLabel(state.desktop.status)), color = Muted, fontSize = 13.sp)
+                                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Blue)
+                                }
+                                DesktopRecoveryOverlay.FAILED, DesktopRecoveryOverlay.DISCONNECTED -> {
+                                    Text(stringResource(desktopStatusLabel(state.desktop.status)), color = Muted, fontSize = 13.sp)
+                                    TextButton(onClick = { if (state.connection == ConnectionStatus.CONNECTED) vm.retryDesktop() else vm.openMachineSettings() }) {
+                                        Text(stringResource(if (state.connection == ConnectionStatus.CONNECTED) R.string.retry else R.string.open_host_settings))
+                                    }
+                                }
+                                DesktopRecoveryOverlay.NONE -> Unit
+                            }
                         }
                     }
                 }
@@ -561,7 +630,18 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                                 vm.floatingY = (vm.floatingY + amount.y / rangeY).coerceIn(0f, 1f)
                             }
                         }, verticalAlignment = Alignment.CenterVertically) {
-                            Text(stringResource(if (state.desktop.status == DesktopStatus.STREAMING) R.string.desktop_live else R.string.desktop_connecting), color = KiteColors.Accent, fontSize = 11.sp, modifier = Modifier.padding(start = 10.dp).weight(1f))
+                            Text(
+                                stringResource(
+                                    when {
+                                        state.connection == ConnectionStatus.RECONNECTING -> R.string.connection_reconnecting
+                                        state.desktop.status == DesktopStatus.STREAMING -> R.string.desktop_live
+                                        else -> R.string.desktop_connecting
+                                    },
+                                ),
+                                color = KiteColors.Accent,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(start = 10.dp).weight(1f),
+                            )
                             ProductIcon(Mark.Eye, Color.White, Modifier.size(16.dp).padding(end = 2.dp))
                         }
                         Row(Modifier.absoluteOffset(fx, fy + floatingHeight - 26.dp).width(floatingWidth).height(26.dp), horizontalArrangement = Arrangement.End) {
@@ -574,12 +654,36 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     DesktopLayout.Docked -> Box(Modifier.align(Alignment.CenterEnd).size(48.dp).clickable { vm.changeLayout(DesktopLayout.Floating) }.semantics { contentDescription = restoreDesktop }, contentAlignment = Alignment.Center) { Box(Modifier.size(32.dp).background(Paper,RoundedCornerShape(16.dp)),contentAlignment=Alignment.Center){ProductIcon(Mark.Monitor,modifier=Modifier.size(18.dp))} }
                     DesktopLayout.Split -> Unit
                     DesktopLayout.Fullscreen -> {
-                        Row(Modifier.align(Alignment.TopStart).padding(10.dp).widthIn(max=(desktopWidth-24.dp).coerceAtLeast(90.dp)).onGloballyPositioned{chromeBounds["top"]=it.boundsInWindow()}.background(KiteColors.Background.copy(alpha=.88f),RoundedCornerShape(18.dp)).clickable{vm.returnToChat(landscape)}.padding(horizontal=12.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically){
-                            StatusDot(if(state.agentPause==AgentPauseStatus.PAUSED)"blocked" else agent?.status?:"idle")
-                            Spacer(Modifier.width(8.dp))
-                            val activity=timeline.messages.lastOrNull()?.tool?.takeIf{!it.complete&&agent?.status=="working"}
-                            Text(if(activity!=null)agent?.agent.orEmpty()+" · "+activity.summary else agent?.let { agentTitle(it) }?:stringResource(R.string.desktop_title),fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-                        }
+                        val activity = timeline.messages.lastOrNull()?.tool?.takeIf { !it.complete && agent?.status == "working" }
+                        val capsuleState = capsuleAgentState(
+                            agentStatus = agent?.status,
+                            responsePhase = presentationPhase,
+                            agentPause = state.agentPause,
+                            hasApproval = state.approval != null,
+                            hasQuestion = state.question != null,
+                        )
+                        AgentContextCapsule(
+                            agentTitle = currentSession?.let { sessionTitle(it) } ?: agent?.let { agentTitle(it) } ?: stringResource(R.string.desktop_title),
+                            activitySummary = activity?.summary?.takeIf { it.isNotBlank() },
+                            capsuleState = capsuleState,
+                            canPause = agent?.canPause == true,
+                            paused = state.agentPause == AgentPauseStatus.PAUSED,
+                            canHandoff = state.connection == ConnectionStatus.CONNECTED && (agent != null || currentSession != null),
+                            handoffBusy = vm.handoffInProgress,
+                            onReturnToChat = { vm.returnToChat(landscape) },
+                            onTogglePause = { agent?.id?.let(vm::pauseAgent) },
+                            onHandoffToAgent = {
+                                videoReference.value?.closeRemoteKeyboard()
+                                softwareKeyboard?.hide()
+                                focusManager.clearFocus()
+                                vm.handoffDesktopToAgent(landscape)
+                            },
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(start = 10.dp, top = safeTop + 8.dp, end = 10.dp)
+                                .widthIn(max = (desktopWidth - 20.dp).coerceAtLeast(160.dp))
+                                .onGloballyPositioned { chromeBounds["top"] = it.boundsInWindow() },
+                        )
                         FullscreenRail(vm,(availableHeight-safeTop-safeBottom).coerceAtLeast(48.dp),::toggleRemoteKeyboard,{vm.returnToChat(landscape)},{vm.rotateDesktop(landscape)},{gestureHelp=true},enterPip,Modifier.align(Alignment.TopEnd).padding(top=safeTop))
                     }
                     else -> Unit
@@ -631,7 +735,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             }
         }
     }
-    if(noticeCenter&&!hideChrome)AgentNotificationCenter(vm,onOpen={id->noticeCenter=false;vm.openAgentNotification(id)},onClose={noticeCenter=false})
+    if(noticeCenter&&!hideChrome)AgentNotificationCenter(vm,onOpen={id->noticeCenter=false;vm.openAgentNotification(id)},onClose={noticeCenter=false},onOpenTarget={hostId,sessionId->noticeCenter=false;vm.openInboxTarget(hostId,sessionId)})
     if(modelSettings&&providerInfo?.models==true&&!hideChrome)AlertDialog(onDismissRequest={modelSettings=false},title={Text(stringResource(R.string.chat_model_settings))},text={Column(Modifier.heightIn(max=440.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)){
         ComposerSettings(vm,state?.agents?.find{it.id==state.selectedAgent},state?.composer,providerInfo?.models == true)
         if(providerInfo?.usage == true) AccountUsageAccess(state?.composer?.usage, state?.composer?.model){modelSettings=false;usageDialog=true;vm.refreshUsage()}

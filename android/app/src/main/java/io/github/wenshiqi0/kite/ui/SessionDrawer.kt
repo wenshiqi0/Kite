@@ -51,8 +51,17 @@ private data class DrawerSession(val host: HostRecord, val session: SessionInfo,
 }
 
 @Composable
-fun SessionDrawer(vm: HostCheckViewModel, state: CoreSnapshot?, close: () -> Unit, open: (String, String) -> Unit, create: () -> Unit, manageHosts: () -> Unit, openUsage: () -> Unit,
-    inspectSubagent: ((String, String, SubagentInfo) -> Unit)? = null) {
+fun SessionDrawer(
+    vm: HostCheckViewModel,
+    state: CoreSnapshot?,
+    close: () -> Unit,
+    open: (String, String) -> Unit,
+    create: () -> Unit,
+    manageHosts: () -> Unit,
+    openUsage: () -> Unit,
+    inspectSubagent: ((String, String, SubagentInfo) -> Unit)? = null,
+    openInbox: (() -> Unit)? = null,
+) {
     var archived by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var sortMenu by remember { mutableStateOf(false) }
@@ -68,9 +77,14 @@ fun SessionDrawer(vm: HostCheckViewModel, state: CoreSnapshot?, close: () -> Uni
         val row = DrawerSession(host, session, workspaces[host.id]?.connection == ConnectionStatus.CONNECTED)
         row.takeIf { visible && it.matches(search) }
     }
+    val drawerInboxBadge = inboxBadge(
+        state?.pendingActionCount?.toInt() ?: 0,
+        state?.unreadCount?.toInt() ?: 0,
+    )
     Column(Modifier.fillMaxHeight().width(310.dp)) {
         Row(Modifier.fillMaxWidth().height(44.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.sessions_title), fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            if (openInbox != null) InboxBadgeButton(drawerInboxBadge, onClick = openInbox)
             val description = stringResource(R.string.close_navigation)
             IconButton(onClick = close, modifier = Modifier.semantics { contentDescription = description }) { ProductIcon(Mark.Close) }
         }
