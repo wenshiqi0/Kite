@@ -80,5 +80,51 @@ internal sealed class NativeClient : IDisposable
             finally { kite_windows_buffer_free(buffer); }
         });
     }
+
+    public async Task<IReadOnlyList<InboxNotice>> GetNotificationsAsync()
+    {
+        var result = await Call(new { op = "notifications" });
+        return result.Array().Select(InboxNotice.From).ToArray();
+    }
+
+    public Task<JsonElement> LoadNotificationAsync(string id) =>
+        Call(new { op = "load_notification", id });
+
+    public Task AcknowledgeNotificationAsync(string id, bool read, bool alerted) =>
+        Call(new { op = "acknowledge_notification", id, read, alerted });
+
+    public Task MarkAllNotificationsReadAsync() =>
+        Call(new { op = "mark_all_notifications_read" });
+
+    public Task MarkSessionNotificationsReadAsync(string hostId, string sessionId) =>
+        Call(new { op = "mark_session_notifications_read", host_id = hostId, session_id = sessionId });
+
+    public async Task<DesktopHandoffResult> CaptureDesktopHandoffAsync(string hostId)
+    {
+        var result = await Call(new { op = "capture_desktop_handoff", host_id = hostId });
+        return DesktopHandoffResult.From(result);
+    }
+
+    public Task<JsonElement> RegisterPushChannelAsync(
+        string deviceId,
+        string channel,
+        string? token,
+        string projectId,
+        string? endpoint,
+        string privacyMode) =>
+        Call(new
+        {
+            op = "register_push_channel",
+            request = new
+            {
+                device_id = deviceId,
+                channel,
+                token,
+                project_id = projectId,
+                endpoint,
+                privacy_mode = privacyMode,
+            }
+        });
+
     public void Dispose() { var id = Interlocked.Exchange(ref handle, 0); if (id != 0) kite_windows_destroy((ulong)id); }
 }

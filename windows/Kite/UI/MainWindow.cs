@@ -36,12 +36,21 @@ internal sealed class MainWindow : Window
     private readonly TextBox inputSurface = new() { Background = Brushes.Transparent, Foreground = Brushes.Transparent, CaretBrush = Brushes.Transparent, BorderThickness = new Thickness(0), Cursor = Cursors.Hand, IsReadOnly = false, AcceptsReturn = true, Padding = new Thickness(0), IsUndoEnabled = false };
     private readonly Border desktopPanel = new() { Background = Brushes.Black, Visibility = Visibility.Collapsed };
     private readonly Grid desktopRoot = new();
+    private static readonly Brush AmberBrush = Ui.Brush("#F59E0B"), InboxPendingBg = Ui.Brush("#92400E"), InboxUnreadBg = Ui.Brush("#155E75"), DefaultButtonBg = Ui.Brush("#293649"), DesktopContextBg = Ui.Brush("#141C29"), PendingCardBg = Ui.Brush("#3B2A14"), UnreadCardBg = Ui.Brush("#1B2A3D");
     private readonly TextBlock desktopStatus = Ui.Label("只看", 12, Ui.Muted);
+    private readonly TextBlock desktopAgentStatus = Ui.Label(Strings.DesktopStatusIdle, 12, Ui.Accent);
+    private readonly TextBlock desktopAgentTitle = Ui.Label(Strings.ActiveSessionNone, 12, Ui.Foreground);
     private readonly CheckBox clipboard = new() { Content = "共享文本剪贴板", Foreground = Ui.Muted, Margin = new Thickness(8, 8, 0, 4) }, mute = new() { Content = "静音", Foreground = Ui.Muted, Margin = new Thickness(8, 8, 0, 4) };
     private Window? fullscreen;
-    private Button send = null!, connect = null!, operate = null!, pair = null!;
+    private Button send = null!, connect = null!, operate = null!, pair = null!, inboxButton = null!, handoffButton = null!;
+    private long lastNotificationRevision = -1;
+    private IReadOnlyList<InboxNotice> cachedNotices = Array.Empty<InboxNotice>();
+    private readonly List<string> handoffTempFiles = [];
+    private Action? refreshInboxUi;
+    private bool handoffBusy;
     private string HostId => state.Text("selected_host");
     private string AgentId => state.Text("selected_agent");
+    private string SessionId => state.Text("selected_session");
     private Host? ResourceHost => (hosts.SelectedItem as ListBoxItem)?.Tag as Host;
     private NativeClient Core => client ?? throw new InvalidOperationException("客户端尚未就绪。");
     private readonly string dataDirectory;
@@ -62,7 +71,22 @@ internal sealed class MainWindow : Window
         clipboardTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, async (_, _) => await SynchronizeClipboard(), Dispatcher);
         Loaded += async (_, _) => await Initialize();
         Deactivated += (_, _) => LoseInput();
-        Activated += async (_, _) => { if (client is not null) await Safe(new { op = "network_changed", available = NetworkInterface.GetIsNetworkAvailable() }); };
+        Activated += async (_, _) =>
+        {
+            if (client is not null)
+            {
+                await Safe(new { op = "network_changed", available = NetworkInterface.GetIsNetworkAvailable() });
+                await MarkFocusedSessionReadIfNeededAsync();
+            }
+        };
+        PreviewKeyDown += async (_, e) =>
+        {
+            if (e.Key == Key.D && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+            {
+                e.Handled = true;
+                await ToggleDesktopShortcutAsync();
+            }
+        };
         Closing += OnClosing;
         NetworkChange.NetworkAvailabilityChanged += NetworkChanged;
     }
@@ -72,7 +96,10 @@ internal sealed class MainWindow : Window
         var sidebar = new DockPanel { Background = Ui.Panel, Margin = new Thickness(0, 0, 1, 0) };
         var brand = new StackPanel { Margin = new Thickness(18, 18, 12, 8) };
         brand.Children.Add(Ui.Label("会话", 22));
+        inboxButton = Ui.Button(Strings.InboxButton, OpenInbox);
+        inboxButton.ToolTip = Strings.InboxTooltip;
         brand.Children.Add(Ui.Row(Ui.Button("＋ 新建", CreateSession), Ui.Button("管理", SessionMenu)));
+        brand.Children.Add(Ui.Row(inboxButton));
         brand.Children.Add(Ui.Label("搜索会话", 11, Ui.Muted)); brand.Children.Add(sessionSearch);
         brand.Children.Add(archived); brand.Children.Add(sort);
         sessionSearch.TextChanged += (_, _) => RenderSessions(searchChanged: true);
@@ -94,7 +121,7 @@ internal sealed class MainWindow : Window
         var workspace = new DockPanel { Margin = new Thickness(22, 16, 22, 16) }; Grid.SetColumn(workspace, 1); root.Children.Add(workspace);
         var header = new StackPanel(); header.Children.Add(title); header.Children.Add(status);
         connect = Ui.Button("连接", async () => { string host = HostId; await Core.Call(new { op = state.Text("connection") is "Connected" or "Connecting" or "Reconnecting" or "AwaitingTrust" ? "disconnect_host" : "connect", host_id = host }); });
-        header.Children.Add(Ui.Row(connect, Ui.Button("主机详情", HostResources), Ui.Button("远程桌面", OpenDesktop), Ui.Button("断开全部", async () => { LoseInput(); await Core.Call(new { op = "disconnect_all" }); })));
+        header.Children.Add(Ui.Row(connect, Ui.Button("主机详情", HostResources), Ui.Button(Strings.DesktopToggleButton, OpenDesktop), Ui.Button("断开全部", async () => { LoseInput(); await Core.Call(new { op = "disconnect_all" }); })));
         DockPanel.SetDock(header, Dock.Top); workspace.Children.Add(header);
         var composer = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
         composer.Children.Add(interactions); composer.Children.Add(uploadPanel);
@@ -144,12 +171,22 @@ internal sealed class MainWindow : Window
     }
     private void BuildDesktop()
     {
-        desktopRoot.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); desktopRoot.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        desktopRoot.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        desktopRoot.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        desktopRoot.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         operate = Ui.Button("进入操作", async () => { string host = HostId; await Core.Call(new { op = "set_takeover", host_id = host, enabled = !state.Field("desktop").Flag("takeover") }); });
         pair = Ui.Button("确认配对", async () => await Core.Call(new { op = "approve_pairing", host_id = HostId, pin = state.Field("desktop").Text("pin") }));
         var toolbar = Ui.Row(desktopStatus, pair, operate, Ui.Button("全屏", () => { ToggleFullscreen(); return Task.CompletedTask; }), Ui.Button("关闭桌面", CloseDesktop), mute, clipboard);
         toolbar.Background = Ui.Panel; desktopRoot.Children.Add(toolbar);
-        var surface = new Grid { ClipToBounds = true }; surface.Children.Add(screen); surface.Children.Add(inputSurface); Grid.SetRow(surface, 1); desktopRoot.Children.Add(surface);
+        handoffButton = Ui.Button(Strings.DesktopHandoffButton, HandoffDesktopToAgentAsync);
+        desktopAgentStatus.Margin = new Thickness(8, 6, 8, 6);
+        desktopAgentTitle.Margin = new Thickness(0, 6, 12, 6);
+        desktopAgentTitle.TextTrimming = TextTrimming.CharacterEllipsis;
+        desktopAgentTitle.MaxWidth = 360;
+        var contextBar = Ui.Row(desktopAgentStatus, desktopAgentTitle, handoffButton);
+        contextBar.Background = DesktopContextBg;
+        Grid.SetRow(contextBar, 1); desktopRoot.Children.Add(contextBar);
+        var surface = new Grid { ClipToBounds = true }; surface.Children.Add(screen); surface.Children.Add(inputSurface); Grid.SetRow(surface, 2); desktopRoot.Children.Add(surface);
         mute.Checked += (_, _) => media?.Mute(true); mute.Unchecked += (_, _) => media?.Mute(false);
         inputSurface.LostKeyboardFocus += (_, _) => LoseInput();
     }
@@ -179,6 +216,17 @@ internal sealed class MainWindow : Window
             if (next.ValueKind != JsonValueKind.Object) return;
             state = next;
             RenderState();
+            if (state.Flag("initialized"))
+            {
+                long noticeRev = state.Number("notification_revision");
+                if (noticeRev != lastNotificationRevision)
+                {
+                    lastNotificationRevision = noticeRev;
+                    cachedNotices = await client.GetNotificationsAsync();
+                    refreshInboxUi?.Invoke();
+                    await MarkFocusedSessionReadIfNeededAsync();
+                }
+            }
             if (state.Text("conversation_context") != conversation.Context || state.Number("conversation_revision") != conversation.Revision)
             {
                 var delta = await client.Call(new { op = "conversation", context = conversation.Context, revision = conversation.Revision });
@@ -206,12 +254,36 @@ internal sealed class MainWindow : Window
             connect.Content = connection is "Connected" or "Connecting" or "Reconnecting" or "AwaitingTrust" ? "断开" : "连接"; connect.IsEnabled = HostId.Length > 0;
             send.IsEnabled = connection == "Connected" && AgentId.Length > 0;
             RenderHosts(); RenderSessions(); RenderComposer(); RenderInteractions();
-            var desktop = state.Field("desktop"); bool active = desktop.Text("status") == "Streaming";
+            var inboxSummary = InboxSnapshotSummary.FromSnapshot(state);
+            inboxButton.Content = Strings.InboxButtonLabel(inboxSummary.PendingActionCount, inboxSummary.UnreadCount);
+            inboxButton.Background = inboxSummary.PendingActionCount > 0
+                ? InboxPendingBg
+                : inboxSummary.UnreadCount > 0 ? InboxUnreadBg : DefaultButtonBg;
+            var activeSession = state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId);
+            string activeTitle = activeSession.ValueKind == JsonValueKind.Object ? activeSession.Text("title") : "";
+            string activeSessionStatus = activeSession.ValueKind == JsonValueKind.Object ? activeSession.Text("status") : "";
+            bool hasApproval = state.Field("approval").ValueKind == JsonValueKind.Object;
+            bool hasQuestion = state.Field("question").ValueKind == JsonValueKind.Object;
+            desktopAgentStatus.Text = Strings.DesktopAgentStatusLabel(activeSessionStatus, hasApproval, hasQuestion, state.Text("response_phase"));
+            desktopAgentStatus.Foreground = hasApproval || hasQuestion || activeSessionStatus is "blocked" or "question"
+                ? AmberBrush
+                : activeSessionStatus == "working" ? Ui.Accent : Ui.Muted;
+            desktopAgentTitle.Text = SessionId.Length > 0 ? (activeTitle.Length > 0 ? activeTitle : Strings.UntitledSession) : Strings.ActiveSessionNone;
+            handoffButton.IsEnabled = !handoffBusy && connection == "Connected" && HostId.Length > 0 && SessionId.Length > 0;
+            var desktop = state.Field("desktop");
+            string desktopState = desktop.Text("status");
+            bool active = desktopState == "Streaming";
+            if (!active) input?.Release();
+            if (media is not null && desktopState is "Starting" or "Streaming" && desktopPanel.Visibility != Visibility.Visible)
+                desktopPanel.Visibility = Visibility.Visible;
             if (input is not null) { input.Width = (int)desktop.Number("source_width"); input.Height = (int)desktop.Number("source_height"); input.SetEnabled(active && desktop.Flag("takeover")); }
-            desktopStatus.Text = desktop.Text("status") switch { "Pairing" => "配对 PIN：" + desktop.Text("pin"), "Starting" => "连接桌面中…", "Streaming" => $"{desktop.Number("width")}×{desktop.Number("height")} · " + (desktop.Flag("takeover") ? "操作" : "只看"), "Failed" => "桌面连接失败", _ => "桌面未连接" };
-            pair.Visibility = desktop.Text("status") == "Pairing" ? Visibility.Visible : Visibility.Collapsed;
+            desktopStatus.Text = connection == "Reconnecting" && desktopPanel.Visibility == Visibility.Visible && !active
+                ? Strings.DesktopReconnectingWatchOnly
+                : desktopState switch { "Pairing" => "配对 PIN：" + desktop.Text("pin"), "Starting" => "连接桌面中…", "Streaming" => $"{desktop.Number("width")}×{desktop.Number("height")} · " + (desktop.Flag("takeover") ? "操作" : "只看"), "Failed" => "桌面连接失败", _ => "桌面未连接" };
+            pair.Visibility = desktopState == "Pairing" ? Visibility.Visible : Visibility.Collapsed;
             operate.Content = desktop.Flag("takeover") ? "返回只看" : "进入操作"; operate.IsEnabled = active;
             var h = state.Field("history"); history.Text = h.Flag("loading") ? "正在同步聊天历史…" : h.Flag("waiting") ? "等待首条对话…" : h.Flag("failed") ? "历史同步失败：" + h.Text("details") : state.Field("composer").Text("details");
+            refreshInboxUi?.Invoke();
         }
         finally { rendering = false; }
     }
@@ -676,8 +748,248 @@ internal sealed class MainWindow : Window
         LoseInput(); desktopPanel.Child = null;
         fullscreen = new Window { Title = "Kite · 远程桌面", Content = desktopRoot, WindowState = WindowState.Maximized, WindowStyle = WindowStyle.None, Background = Brushes.Black };
         fullscreen.Deactivated += (_, _) => LoseInput(); fullscreen.Closed += (_, _) => { LoseInput(); if (fullscreen is { } window) window.Content = null; fullscreen = null; desktopPanel.Child = desktopRoot; };
-        fullscreen.PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape && Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) { e.Handled = true; fullscreen?.Close(); } };
+        fullscreen.PreviewKeyDown += async (_, e) =>
+        {
+            if (e.Key == Key.Escape && Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) { e.Handled = true; fullscreen?.Close(); }
+            else if (e.Key == Key.D && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift)) { e.Handled = true; await ToggleDesktopShortcutAsync(); }
+        };
         fullscreen.Show();
+    }
+    private async Task MarkFocusedSessionReadIfNeededAsync()
+    {
+        if (client is null || closing || !IsActive || HostId.Length == 0 || SessionId.Length == 0) return;
+        string host = HostId, session = SessionId;
+        if (!cachedNotices.Any(n => !n.Read && n.HostId == host && n.SessionId == session)) return;
+        try
+        {
+            await client.MarkSessionNotificationsReadAsync(host, session);
+            cachedNotices = await client.GetNotificationsAsync();
+            client.MarkDirty();
+            refreshInboxUi?.Invoke();
+        }
+        catch { /* Non-fatal; unread count refreshes on next snapshot. */ }
+    }
+    private async Task NavigateToSessionAsync(InboxNavigationTarget target, bool markRead, Window? closeWindow = null)
+    {
+        if (string.IsNullOrEmpty(target.HostId) || string.IsNullOrEmpty(target.SessionId)) return;
+        // Clicking an inbox item ONLY navigates to (host_id, session_id); never auto-approves, auto-answers, or auto-sends.
+        await Core.Call(new { op = "open_session", host_id = target.HostId, session_id = target.SessionId });
+        if (markRead)
+        {
+            await Core.MarkSessionNotificationsReadAsync(target.HostId, target.SessionId);
+            cachedNotices = await Core.GetNotificationsAsync();
+        }
+        await Refresh(true);
+        closeWindow?.Close();
+        Activate();
+    }
+    private async Task OpenInbox()
+    {
+        if (state.Flag("initialized")) cachedNotices = await Core.GetNotificationsAsync();
+        var initialSummary = InboxSnapshotSummary.FromSnapshot(state);
+        var filter = InboxProjection.DefaultFilter(initialSummary.PendingActionCount, initialSummary.UnreadCount);
+        var body = new DockPanel { Margin = new Thickness(18) };
+        var content = new StackPanel();
+        var topPanel = new StackPanel();
+        var window = new Window
+        {
+            Title = Strings.InboxTitle,
+            Owner = this,
+            Width = 560,
+            Height = 580,
+            Content = body,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+        };
+        string lastInboxSignature = "";
+        void Rebuild()
+        {
+            var summary = InboxSnapshotSummary.FromSnapshot(state);
+            var pendingEl = state.Field("pending_actions");
+            string pendingRaw = pendingEl.ValueKind == JsonValueKind.Undefined ? "" : pendingEl.GetRawText();
+            string signature = $"{filter}|{summary.PendingActionCount}|{summary.UnreadCount}|{summary.NotificationProblem}|{pendingRaw}|{lastNotificationRevision}|{cachedNotices.Count}|{cachedNotices.Count(n => !n.Read)}";
+            if (signature == lastInboxSignature) return;
+            lastInboxSignature = signature;
+            topPanel.Children.Clear();
+            var markAll = Ui.Button(Strings.InboxMarkAllRead, async () =>
+            {
+                await Core.MarkAllNotificationsReadAsync();
+                cachedNotices = await Core.GetNotificationsAsync();
+                await Refresh(true);
+                lastInboxSignature = "";
+                Rebuild();
+            });
+            markAll.IsEnabled = summary.UnreadCount > 0;
+            topPanel.Children.Add(Ui.Row(Ui.Label(Strings.InboxTitle, 20), markAll, Ui.Button(Strings.InboxClose, () => { window.Close(); return Task.CompletedTask; })));
+            if (!string.IsNullOrWhiteSpace(summary.NotificationProblem))
+            {
+                var problemBanner = Ui.Label(Strings.InboxProblemBanner, 12, AmberBrush);
+                problemBanner.ToolTip = summary.NotificationProblem;
+                topPanel.Children.Add(problemBanner);
+            }
+            var pendingTab = Ui.Button(Strings.InboxFilterPending, () => { filter = InboxFilter.Pending; Rebuild(); return Task.CompletedTask; });
+            var unreadTab = Ui.Button(Strings.InboxFilterUnread, () => { filter = InboxFilter.Unread; Rebuild(); return Task.CompletedTask; });
+            var allTab = Ui.Button(Strings.InboxFilterAll, () => { filter = InboxFilter.All; Rebuild(); return Task.CompletedTask; });
+            pendingTab.Background = filter == InboxFilter.Pending ? InboxUnreadBg : DefaultButtonBg;
+            unreadTab.Background = filter == InboxFilter.Unread ? InboxUnreadBg : DefaultButtonBg;
+            allTab.Background = filter == InboxFilter.All ? InboxUnreadBg : DefaultButtonBg;
+            topPanel.Children.Add(Ui.Row(pendingTab, unreadTab, allTab));
+
+            content.Children.Clear();
+            if (summary.PendingActions.Count > 0)
+            {
+                content.Children.Add(Ui.Label($"{Strings.InboxPendingActionsHeader} · {summary.PendingActions.Count}", 13, AmberBrush));
+                foreach (var action in summary.PendingActions)
+                {
+                    string actionTitle = string.IsNullOrWhiteSpace(action.SessionTitle) ? Strings.UntitledSession : action.SessionTitle;
+                    string hostLabel = string.IsNullOrWhiteSpace(action.HostLabel) ? action.HostId : action.HostLabel;
+                    string caption = $"[{Strings.PendingActionKindLabel(action.Kind)}] {actionTitle}\n{ProviderLabel(action.Provider)} · {hostLabel}"
+                        + (string.IsNullOrWhiteSpace(action.Summary) ? "" : "\n" + action.Summary);
+                    var button = Ui.Button(caption, () => NavigateToSessionAsync(action.Target, markRead: false, closeWindow: window));
+                    button.HorizontalAlignment = HorizontalAlignment.Stretch;
+                    button.HorizontalContentAlignment = HorizontalAlignment.Left;
+                    button.Background = PendingCardBg;
+                    button.Margin = new Thickness(0, 0, 0, 6);
+                    content.Children.Add(button);
+                }
+                content.Children.Add(new Separator { Margin = new Thickness(0, 6, 0, 8) });
+            }
+
+            content.Children.Add(Ui.Label(Strings.InboxNotificationsHeader, 13, Ui.Muted));
+            var filtered = InboxProjection.FilterNotices(cachedNotices, filter);
+            if (filtered.Count == 0)
+            {
+                if (filter != InboxFilter.Pending || summary.PendingActions.Count == 0)
+                {
+                    string emptyText = filter switch
+                    {
+                        InboxFilter.Pending => Strings.InboxEmptyPending,
+                        InboxFilter.Unread => Strings.InboxEmptyUnread,
+                        _ => Strings.InboxEmptyAll,
+                    };
+                    content.Children.Add(Ui.Label(emptyText, 13, Ui.Muted));
+                }
+            }
+            else
+            {
+                foreach (var notice in filtered)
+                {
+                    string noticeTitle = string.IsNullOrWhiteSpace(notice.Title) ? Strings.NoticeFallbackTitle : notice.Title;
+                    string hostLabel = string.IsNullOrWhiteSpace(notice.HostLabel) ? notice.HostId : notice.HostLabel;
+                    string stamp = notice.CreatedMs > 0 && notice.CreatedMs <= 253402300799999
+                        ? " · " + DateTimeOffset.FromUnixTimeMilliseconds(notice.CreatedMs).ToLocalTime().ToString("g")
+                        : "";
+                    string detail = string.Join(" · ", new[] { notice.Question, notice.Command, notice.Cwd }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                    string caption = (notice.Read ? "" : "● ") + $"{noticeTitle} · {Strings.NoticeKindLabel(notice.Kind)}\n{hostLabel}{stamp}"
+                        + (detail.Length > 0 ? "\n" + detail : "");
+                    var button = Ui.Button(caption, () => NavigateToSessionAsync(notice.Target, markRead: true, closeWindow: window));
+                    button.HorizontalAlignment = HorizontalAlignment.Stretch;
+                    button.HorizontalContentAlignment = HorizontalAlignment.Left;
+                    button.Background = notice.Read ? Ui.Panel : UnreadCardBg;
+                    button.Margin = new Thickness(0, 0, 0, 6);
+                    content.Children.Add(button);
+                }
+            }
+        }
+        DockPanel.SetDock(topPanel, Dock.Top); body.Children.Add(topPanel);
+        var hint = Ui.Label(Strings.InboxNavigateOnlyHint, 11, Ui.Muted);
+        DockPanel.SetDock(hint, Dock.Bottom); body.Children.Add(hint);
+        body.Children.Add(new ScrollViewer { Content = content });
+        Action rebuildAction = Rebuild;
+        rebuildAction();
+        refreshInboxUi = rebuildAction;
+        window.Closed += (_, _) => { if (ReferenceEquals(refreshInboxUi, rebuildAction)) refreshInboxUi = null; };
+        window.ShowDialog();
+    }
+    private async Task ToggleDesktopShortcutAsync()
+    {
+        if (client is null || closing || HostId.Length == 0 || state.Text("connection") != "Connected") return;
+        try
+        {
+            if (desktopPanel.Visibility != Visibility.Visible || state.Field("desktop").Text("status") != "Streaming")
+            {
+                await OpenDesktop();
+            }
+            else
+            {
+                bool nextTakeover = !state.Field("desktop").Flag("takeover");
+                if (!nextTakeover) LoseInput();
+                await Safe(new { op = "set_takeover", host_id = HostId, enabled = nextTakeover });
+            }
+        }
+        catch (Exception error)
+        {
+            if (!closing) status.Text = error.Message;
+        }
+    }
+    private async Task HandoffDesktopToAgentAsync()
+    {
+        if (handoffBusy || client is null || HostId.Length == 0 || SessionId.Length == 0 || state.Text("connection") != "Connected") return;
+        string host = HostId, agent = AgentId, origin = context;
+        bool wasTakeover = input?.Enabled == true || state.Field("desktop").Flag("takeover");
+        input?.Release();
+        handoffBusy = true;
+        handoffButton.IsEnabled = false;
+        status.Text = Strings.DesktopHandoffInProgress;
+        try
+        {
+            if (wasTakeover)
+            {
+                await Safe(new { op = "set_takeover", host_id = host, enabled = false });
+                if (context != origin) return;
+            }
+            var handoff = await Core.CaptureDesktopHandoffAsync(host);
+            if (context != origin) return;
+            bool screenshotAttached = false;
+            var png = handoff.Available ? handoff.TryDecodeScreenshotPng() : null;
+            if (png is { Length: > 0 } && agent.Length > 0 && state.Field("composer").Flag("ready"))
+            {
+                string activeProvider = state.Array("agents").FirstOrDefault(a => a.Text("id") == agent).Text("agent");
+                bool supportsAttachments = activeProvider.Length > 0
+                    && state.Array("providers").FirstOrDefault(p => p.Text("id") == activeProvider).Flag("attachments");
+                if (supportsAttachments)
+                {
+                    string folder = Path.Combine(Path.GetTempPath(), "kite-handoff");
+                    Directory.CreateDirectory(folder);
+                    long stamp = handoff.CapturedMs > 0 ? handoff.CapturedMs : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    string path = Path.Combine(folder, $"desktop-handoff-{stamp}-{Guid.NewGuid():N}.png");
+                    await File.WriteAllBytesAsync(path, png);
+                    handoffTempFiles.Add(path);
+                    while (handoffTempFiles.Count > 5)
+                    {
+                        string oldest = handoffTempFiles[0];
+                        handoffTempFiles.RemoveAt(0);
+                        try { if (File.Exists(oldest)) File.Delete(oldest); } catch (IOException) { }
+                    }
+                    await Core.Call(new { op = "upload_attachment", host_id = host, agent_id = agent, local_path = path, name = Path.GetFileName(path), mime = "image/png", retry_id = (string?)null });
+                    screenshotAttached = true;
+                }
+            }
+            if (context != origin) return;
+            if (handoff.Available || !string.IsNullOrWhiteSpace(handoff.ActiveWindowTitle))
+            {
+                // Draft-only handoff: populate composer draft and attachment without ever auto-sending.
+                draft.Text = InboxProjection.FormatDesktopHandoffDraft(draft.Text, handoff, screenshotAttached);
+                drafts[origin] = draft.Text;
+            }
+            else
+            {
+                status.Text = Strings.DesktopHandoffUnavailable;
+            }
+            fullscreen?.Close();
+            await Refresh(true);
+            Activate();
+            draft.Focus();
+            draft.CaretIndex = draft.Text.Length;
+        }
+        catch (Exception error)
+        {
+            status.Text = Strings.DesktopHandoffFailedPrefix + error.Message;
+        }
+        finally
+        {
+            handoffBusy = false;
+            handoffButton.IsEnabled = state.Text("connection") == "Connected" && HostId.Length > 0 && SessionId.Length > 0;
+        }
     }
     private async Task SynchronizeClipboard()
     {
@@ -696,6 +1008,11 @@ internal sealed class MainWindow : Window
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         closing = true; timer.Stop(); clipboardTimer.Stop(); NetworkChange.NetworkAvailabilityChanged -= NetworkChanged;
+        foreach (string tempFile in handoffTempFiles)
+        {
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch (IOException) { }
+        }
+        handoffTempFiles.Clear();
         input?.Dispose(); fullscreen?.Close(); media?.Dispose(); client?.Dispose();
     }
 }

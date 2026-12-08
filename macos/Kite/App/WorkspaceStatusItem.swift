@@ -8,6 +8,12 @@ final class WorkspaceStatusItem: NSObject {
     let item: NSStatusItem
     private let content: WorkspaceView
     private var window: NSWindow?
+    private(set) var badgePendingCount = 0
+    private(set) var badgeUnreadCount = 0
+
+    var isWorkspaceFocused: Bool {
+        NSApp.isActive && window?.isVisible == true && window?.isKeyWindow == true
+    }
 
     init(content: WorkspaceView) {
         self.content = content
@@ -21,6 +27,67 @@ final class WorkspaceStatusItem: NSObject {
             button.target = self
             button.action = #selector(toggle(_:))
         }
+    }
+
+    static func badgeText(count: Int) -> String {
+        guard count > 0 else { return "" }
+        return count > 99 ? "99+" : "\(count)"
+    }
+
+    func updateBadge(pendingCount: Int, unreadCount: Int) {
+        let pending = max(0, pendingCount)
+        let unread = max(0, unreadCount)
+        guard pending != badgePendingCount || unread != badgeUnreadCount else { return }
+        badgePendingCount = pending
+        badgeUnreadCount = unread
+        guard let button = item.button else { return }
+        let displayCount = pending > 0 ? pending : unread
+        if displayCount <= 0 {
+            item.length = NSStatusItem.squareLength
+            button.image = KiteMark.image
+            button.imagePosition = .imageOnly
+            button.attributedTitle = NSAttributedString(string: "")
+            button.title = ""
+            button.toolTip = "Kite"
+            button.setAccessibilityLabel("Kite")
+            return
+        }
+        let text = Self.badgeText(count: displayCount)
+        item.length = NSStatusItem.variableLength
+        button.image = KiteMark.image
+        button.imagePosition = .imageLeading
+        var attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: pending > 0 ? .semibold : .medium)
+        ]
+        if pending > 0 {
+            attributes[.foregroundColor] = NSColor.systemOrange
+        }
+        let prefix = pending > 0 ? " ● " : " "
+        button.attributedTitle = NSAttributedString(string: prefix + text, attributes: attributes)
+        let label = pending > 0
+            ? String(format: tr("inbox_badge_pending"), pending)
+            : String(format: tr("inbox_badge_unread"), unread)
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+    }
+
+    func showWorkspace() {
+        let window = window ?? makeWindow()
+        self.window = window
+        if !window.isVisible {
+            if let button = item.button, let screen = invokingScreen(for: button) {
+                place(window, on: screen)
+            } else {
+                window.center()
+            }
+        }
+        if let sheet = window.attachedSheet {
+            window.orderFront(nil)
+            if !sheet.isKeyWindow { sheet.makeKeyAndOrderFront(nil) }
+        } else {
+            window.makeKeyAndOrderFront(nil)
+        }
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
     }
 
     @objc private func toggle(_ button: NSStatusBarButton) {

@@ -2,8 +2,9 @@ import SwiftUI
 
 struct DesktopWindow: View {
     @Bindable var model: ClientModel
+    var returnToChat: () -> Void = {}
     var body: some View {
-        DesktopPane(model: model)
+        DesktopPane(model: model, returnToChat: returnToChat)
             .frame(minWidth: 720, minHeight: 480)
             .tint(Color(red: 0.25, green: 0.78, blue: 0.77))
     }
@@ -11,7 +12,40 @@ struct DesktopWindow: View {
 
 struct DesktopPane: View {
     @Bindable var model: ClientModel
+    var returnToChat: () -> Void = {}
     @State private var zoom: CGFloat = 1
+
+    private var activeSessionTitle: String {
+        guard let session = model.selectedSession else { return tr("desktop_handoff_active_session_none") }
+        return session.title.isEmpty ? tr("untitled_session") : session.title
+    }
+
+    private var activeStatusLabel: String {
+        let state = model.snapshot
+        return desktopAgentStatusLabel(
+            sessionStatus: model.selectedSession?.status,
+            connection: state?.connection ?? .disconnected,
+            hasApproval: state?.approval != nil,
+            hasQuestion: state?.question != nil,
+            responsePhase: state?.responsePhase ?? .idle
+        )
+    }
+
+    private var activeStatusColor: Color {
+        let state = model.snapshot
+        return desktopAgentStatusColor(
+            sessionStatus: model.selectedSession?.status,
+            connection: state?.connection ?? .disconnected,
+            hasApproval: state?.approval != nil,
+            hasQuestion: state?.question != nil,
+            responsePhase: state?.responsePhase ?? .idle
+        )
+    }
+
+    private var canHandoffToAgent: Bool {
+        model.connected && model.selectedHost != nil && model.selectedSession != nil && !model.handoffInProgress
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -31,6 +65,8 @@ struct DesktopPane: View {
                 }.buttonStyle(.plain).help(tr("expand_desktop")).accessibilityLabel(tr("expand_desktop"))
             }.padding(14)
             Divider()
+            agentContextBar
+            Divider()
             ZStack {
                 Color.black.opacity(0.7)
                 // Core advances Starting to Streaming only after a native frame.
@@ -41,7 +77,11 @@ struct DesktopPane: View {
                 if model.snapshot?.desktop.status != .streaming {
                     VStack(spacing: 16) {
                         Image(systemName: "display").font(.system(size: 46, weight: .ultraLight)).foregroundStyle(.secondary)
-                        if !model.connected {
+                        if model.recovering {
+                            ProgressView()
+                            Text(tr("desktop_reconnecting_watch_only"))
+                                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        } else if !model.connected {
                             Text(connectionLabel(model.snapshot?.connection ?? .disconnected)).foregroundStyle(.secondary)
                             if let host = model.selectedHost {
                                 Button(tr("connect")) { model.connect(host.id) }
@@ -84,5 +124,69 @@ struct DesktopPane: View {
         }
         .background(Color(nsColor: .underPageBackgroundColor))
         .onChange(of: model.snapshot?.selectedHost) { _, _ in zoom = 1 }
+    }
+
+    private var agentContextBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Circle().fill(activeStatusColor).frame(width: 7, height: 7)
+                Text(activeStatusLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(activeStatusColor)
+                    .accessibilityIdentifier("desktop-agent-status")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(activeStatusColor.opacity(0.14), in: Capsule())
+
+            Text(activeSessionTitle)
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .accessibilityIdentifier("desktop-agent-session-title")
+
+            if model.pendingActionCount > 0 {
+                Text(String(format: tr("inbox_pending_banner"), model.pendingActionCount))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            if model.handoffInProgress {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.small)
+                    Text(tr("desktop_handoff_in_progress"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            Button(tr("desktop_return_to_chat")) {
+                model.takeover(false)
+                model.requestShowActiveConversation()
+                returnToChat()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityIdentifier("desktop-return-to-chat")
+
+            Button {
+                Task {
+                    if await model.handoffDesktopToChat() {
+                        returnToChat()
+                    }
+                }
+            } label: {
+                Label(tr("desktop_handoff_to_agent"), systemImage: "arrow.uturn.left.circle.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(!canHandoffToAgent)
+            .accessibilityIdentifier("desktop-handoff-to-agent")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(0.04))
     }
 }
