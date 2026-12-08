@@ -64,3 +64,7 @@ internal fun filterInboxNotices(filter: InboxFilter, notices: List<AgentNoticeIn
 
 internal fun showPendingActionsSection(filter: InboxFilter, pendingCount: Int): Boolean =
     pendingCount > 0 && (filter == InboxFilter.PENDING || filter == InboxFilter.ALL)
+
+/** Maps Core InvalidState details strictly for endpoint-validation failures, not host/version errors. */
+internal fun isInvalidPushEndpointDetails(details: String): Boolean =
+    details.contains("endpoint", ignoreCase = true)

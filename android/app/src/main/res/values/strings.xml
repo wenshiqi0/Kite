@@ -545,7 +545,6 @@
     <string name="inbox_push_no_play_hint">无 Google Play 服务时可切换到自建 ntfy 或 UnifiedPush 通道。</string>
 
     <string name="takeover_desktop">接管桌面</string>
-    <string name="toggle_desktop_takeover">切换桌面接管</string>
     <string name="handoff_to_agent">交回 Agent</string>
     <string name="handoff_capturing">正在截取桌面…</string>
     <string name="handoff_draft_with_window">我已完成桌面操作（当前窗口：%1$s），请基于附带的桌面截图继续。</string>

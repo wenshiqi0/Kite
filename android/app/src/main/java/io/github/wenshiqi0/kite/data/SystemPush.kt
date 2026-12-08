@@ -15,6 +15,7 @@ import io.github.wenshiqi0.kite.core.PushChannelKind
 import io.github.wenshiqi0.kite.core.PushPrivacyMode
 import io.github.wenshiqi0.kite.core.PushRegistrationRequestInfo
 import io.github.wenshiqi0.kite.ui.PushChannelOption
+import io.github.wenshiqi0.kite.ui.isInvalidPushEndpointDetails
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -36,8 +37,6 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
     var channel by mutableStateOf(PushChannelOption.fromWireId(preferences.getString("channel", null)))
         private set
     var endpoint by mutableStateOf(preferences.getString("endpoint", "").orEmpty())
-        private set
-    var lastError by mutableStateOf<String?>(null)
         private set
 
     enum class Status {
@@ -76,7 +75,6 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
         channel = option
         preferences.edit().putString("channel", option.wireId).apply()
         registered = null
-        lastError = null
         retryAt = 0L
         if (previous.selfHosted && !option.selfHosted && connectedHosts().isNotEmpty()) {
             engine.scope.launch {
@@ -107,7 +105,6 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
             .putString("endpoint", trimmed)
             .apply()
         registered = null
-        lastError = null
         retryAt = 0L
         if (trimmed.isEmpty()) {
             revokeSelfHosted(option)
@@ -123,7 +120,6 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
         endpoint = ""
         preferences.edit().remove("endpoint").apply()
         registered = null
-        lastError = null
         retryAt = 0L
         if (current.selfHosted) revokeSelfHosted(current)
         refresh()
@@ -177,7 +173,6 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
         val url = endpoint.trim()
         if (url.isEmpty()) {
             status = Status.UNCONFIGURED
-            lastError = null
             return
         }
         if (System.currentTimeMillis() < retryAt) return
@@ -190,7 +185,6 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
         if (registered == key || busy) return
         busy = true
         status = Status.REGISTERING
-        lastError = null
         engine.scope.launch {
             try {
                 val result = engine.core.registerPushChannel(
@@ -214,12 +208,7 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
             } catch (e: KiteException.InvalidState) {
                 if (channel == activeChannel && endpoint.trim() == url) {
                     registered = null
-                    lastError = e.details
-                    status = if (e.details.contains("push", ignoreCase = true) ||
-                        e.details.contains("endpoint", ignoreCase = true) ||
-                        e.details.contains("https", ignoreCase = true) ||
-                        e.details.contains("ntfy", ignoreCase = true)
-                    ) {
+                    status = if (isInvalidPushEndpointDetails(e.details)) {
                         retryAt = System.currentTimeMillis() + 300_000
                         Status.INVALID_ENDPOINT
                     } else {
@@ -305,7 +294,6 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
 
     fun enabledChanged(enabled: Boolean) {
         registered = null
-        lastError = null
         if (!enabled) {
             status = Status.DISABLED
             val activeChannel = channel

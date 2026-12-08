@@ -569,15 +569,6 @@ private fun InboxPushSettingsCard(
                     color = KiteColors.Accent,
                 )
             }
-            systemPush.lastError?.takeIf { it.isNotBlank() }?.let { details ->
-                Text(
-                    text = details,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
     }
 }

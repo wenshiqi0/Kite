@@ -75,4 +75,16 @@ class InboxPresentationTest {
         assertTrue(PushChannelOption.NTFY.selfHosted)
         assertTrue(PushChannelOption.UNIFIED_PUSH.selfHosted)
     }
+
+    @Test
+    fun pushEndpointErrorClassificationExcludesHostVersionAndTransportErrors() {
+        assertTrue(isInvalidPushEndpointDetails("invalid push endpoint"))
+        assertTrue(isInvalidPushEndpointDetails("push endpoint must use https:// or local/Tailscale http://"))
+        assertTrue(isInvalidPushEndpointDetails("ntfy push endpoint requires a non-empty topic path"))
+        assertTrue(isInvalidPushEndpointDetails("http:// push endpoint is only allowed for loopback or Tailscale hosts"))
+
+        assertFalse(isInvalidPushEndpointDetails("host push registration unavailable; check matching host version"))
+        assertFalse(isInvalidPushEndpointDetails("invalid push registration response"))
+        assertFalse(isInvalidPushEndpointDetails("invalid push registration"))
+    }
 }

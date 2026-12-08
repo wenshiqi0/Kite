@@ -283,13 +283,23 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                         engine.core.connect(hostId)
                         val connected = engine.state.filterNotNull().first {
                             it.hostConnections.any { hc ->
-                                hc.hostId == hostId && (hc.connection == ConnectionStatus.CONNECTED || hc.connection == ConnectionStatus.FAILED)
+                                hc.hostId == hostId && hc.connection in listOf(
+                                    ConnectionStatus.CONNECTED,
+                                    ConnectionStatus.FAILED,
+                                    ConnectionStatus.AWAITING_TRUST,
+                                )
                             }
                         }
-                        val ok = connected.hostConnections.any {
-                            it.hostId == hostId && it.connection == ConnectionStatus.CONNECTED
+                        val hostState = connected.hostConnections.firstOrNull { it.hostId == hostId }?.connection
+                        if (hostState == ConnectionStatus.AWAITING_TRUST) {
+                            engine.core.selectHost(hostId)
+                            settingsVisible = false
+                            hostEditorVisible = false
+                            return@withTimeout
                         }
-                        check(ok) { getApplication<Application>().getString(R.string.notice_connect_failed) }
+                        check(hostState == ConnectionStatus.CONNECTED) {
+                            getApplication<Application>().getString(R.string.notice_connect_failed)
+                        }
                     }
                     engine.core.openWorkspaceSession(hostId, sessionId)
                     engine.markSessionNotificationsRead(hostId, sessionId)
@@ -597,11 +607,18 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         if (handoffInProgress) return
         val state = engine.state.value ?: return
         val host = state.selectedHost ?: return
+        val sessionId = state.selectedSession
         val agentId = state.selectedAgent
         val providerId = state.agents.find { it.id == agentId }?.agent
         val canAttachImage = agentId != null &&
             state.providers.any { it.id == providerId && it.attachments } &&
             state.composer.ready
+        fun sameTarget(): Boolean {
+            val current = engine.state.value ?: return false
+            return current.selectedHost == host &&
+                current.selectedSession == sessionId &&
+                current.selectedAgent == agentId
+        }
         pendingTakeoverOnStream = false
         exitTakeover()
         handoffInProgress = true
@@ -609,21 +626,22 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 val app = getApplication<Application>()
                 val handoff = if (state.connection == ConnectionStatus.CONNECTED) {
-                    runCatching { engine.core.captureDesktopHandoff(host) }.getOrNull()
+                    try {
+                        engine.core.captureDesktopHandoff(host)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
                 } else {
                     null
                 }
+                if (!sameTarget()) return@launch
                 var attachedScreenshot = false
                 val png = handoff?.takeIf { it.available }?.screenshotPng?.takeIf { it.isNotEmpty() }
-                if (
-                    png != null &&
-                    agentId != null &&
-                    canAttachImage &&
-                    engine.state.value?.selectedHost == host &&
-                    engine.state.value?.selectedAgent == agentId
-                ) {
+                if (png != null && agentId != null && canAttachImage) {
                     var cachedFile: java.io.File? = null
-                    runCatching {
+                    try {
                         val cached = cacheAttachmentBytes(
                             context = app,
                             bytes = png,
@@ -631,12 +649,20 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                             mime = "image/png",
                         )
                         cachedFile = java.io.File(cached.path)
+                        if (!sameTarget()) {
+                            cachedFile.delete()
+                            return@launch
+                        }
                         engine.core.uploadAttachment(host, agentId, cached.path, cached.name, cached.mime, null)
                         attachedScreenshot = true
-                    }.onFailure {
+                    } catch (e: CancellationException) {
+                        cachedFile?.delete()
+                        throw e
+                    } catch (_: Exception) {
                         cachedFile?.delete()
                     }
                 }
+                if (!sameTarget()) return@launch
                 if (handoff != null) {
                     val activeWindow = handoff.takeIf { it.available }?.activeWindowTitle
                     draft = buildHandoffDraft(
