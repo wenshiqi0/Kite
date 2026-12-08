@@ -318,6 +318,21 @@ enum Command {
     },
     RefreshAccountUsage {},
     WorkspaceAccountUsage {},
+    ControlRoom {},
+    RefreshControlRoom {},
+    ListWorktrees {
+        host_id: String,
+    },
+    CreateWorktree {
+        host_id: String,
+        request: CreateWorktreeRequestInfo,
+    },
+    RemoveWorktree {
+        host_id: String,
+        path: String,
+        #[serde(default)]
+        force: bool,
+    },
     ReloadComposer {},
     RetryHistory {},
     StartDesktop {
@@ -521,6 +536,17 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
         }
         RefreshAccountUsage {} => core.refresh_account_usage().await?,
         WorkspaceAccountUsage {} => return value(core.workspace_account_usage().await?),
+        ControlRoom {} => return value(core.snapshot()?.control_room),
+        RefreshControlRoom {} => return value(core.refresh_control_room().await?),
+        ListWorktrees { host_id } => return value(core.list_worktrees(host_id).await?),
+        CreateWorktree { host_id, request } => {
+            return value(core.create_worktree(host_id, request).await?);
+        }
+        RemoveWorktree {
+            host_id,
+            path,
+            force,
+        } => core.remove_worktree(host_id, path, force).await?,
         ReloadComposer {} => core.reload_composer().await?,
         RetryHistory {} => core.retry_history().await?,
         StartDesktop {
@@ -730,6 +756,59 @@ mod tests {
                     && request.channel == PushChannelKind::Ntfy
                     && request.endpoint.as_deref() == Some("https://ntfy.sh/kite")
                     && request.privacy_mode == PushPrivacyMode::Generic
+        ));
+    }
+
+    #[test]
+    fn snapshot_json_includes_wave2_control_room_and_accepts_wave2_commands() {
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.terminal_backend = kite_app::TerminalBackendKind::None;
+        snapshot.control_room.connected_hosts = 1;
+        snapshot.control_room.total_hosts = 2;
+        snapshot.control_room.recommended_host_id = Some("h1".into());
+        let json = value(CoreSnapshot::from(snapshot)).unwrap();
+        assert_eq!(json["terminal_backend"], "None");
+        assert_eq!(json["control_room"]["connected_hosts"], 1);
+        assert_eq!(json["control_room"]["total_hosts"], 2);
+        assert_eq!(json["control_room"]["recommended_host_id"], "h1");
+
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"op":"control_room"}"#).unwrap(),
+            Command::ControlRoom {}
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"op":"refresh_control_room"}"#).unwrap(),
+            Command::RefreshControlRoom {}
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"op":"list_worktrees","host_id":"h1"}"#).unwrap(),
+            Command::ListWorktrees { host_id } if host_id == "h1"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"create_worktree","host_id":"h1","request":{"repo_root":"/repo","branch":"feat/x","create_branch":true}}"#
+            )
+            .unwrap(),
+            Command::CreateWorktree { host_id, request }
+                if host_id == "h1"
+                    && request.repo_root == "/repo"
+                    && request.branch == "feat/x"
+                    && request.create_branch
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"remove_worktree","host_id":"h1","path":"/repo-wt","force":true}"#
+            )
+            .unwrap(),
+            Command::RemoveWorktree { host_id, path, force }
+                if host_id == "h1" && path == "/repo-wt" && force
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"remove_worktree","host_id":"h1","path":"/repo-wt"}"#
+            )
+            .unwrap(),
+            Command::RemoveWorktree { force: false, .. }
         ));
     }
 }

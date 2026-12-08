@@ -30,24 +30,44 @@ async fn until(mut check: impl FnMut() -> bool) {
     .await
     .expect("recovery condition timed out");
 }
-fn finish(
+fn finish_status(
     session: &mut ServerSession,
     channel: ChannelId,
+    status: u32,
     bytes: Vec<u8>,
 ) -> Result<(), russh::Error> {
     if !bytes.is_empty() {
         session.data(channel, bytes)?;
     }
-    session.exit_status_request(channel, 0)?;
+    session.exit_status_request(channel, status)?;
     session.eof(channel)?;
     session.close(channel)
 }
+fn finish(
+    session: &mut ServerSession,
+    channel: ChannelId,
+    bytes: Vec<u8>,
+) -> Result<(), russh::Error> {
+    finish_status(session, channel, 0, bytes)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeerMode {
+    HerdrTui,
+    HerdrCore,
+    HerdrFree,
+}
 struct Peer {
+    mode: PeerMode,
     catalog: Value,
     seen: Arc<Mutex<Vec<String>>>,
     push_registrations: Arc<Mutex<Vec<Value>>>,
+    worktree_requests: Arc<Mutex<Vec<Value>>>,
     pending: BTreeMap<ChannelId, Vec<u8>>,
     push_channels: BTreeSet<ChannelId>,
+    worktree_create_channels: BTreeSet<ChannelId>,
+    worktree_remove_channels: BTreeSet<ChannelId>,
+    catalog_write_channels: BTreeSet<ChannelId>,
+    probe_channels: BTreeSet<ChannelId>,
     reject_auth: bool,
     blocked_catalog: Arc<AtomicBool>,
 }
@@ -80,20 +100,33 @@ impl server::Handler for Peer {
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).to_string();
         lock(&self.seen).push(command.clone());
-        assert!(
-            ![
+        let forbidden: &[&str] = if self.mode == PeerMode::HerdrTui {
+            &[
                 "session-open",
                 "catalog-write",
                 "agent.start",
                 "workspace.create",
-                "turn/start"
+                "turn/start",
             ]
-            .iter()
-            .any(|s| command.contains(s)),
+        } else {
+            &[
+                "session-open",
+                "agent.start",
+                "workspace.create",
+                "turn/start",
+            ]
+        };
+        assert!(
+            !forbidden.iter().any(|s| command.contains(s)),
             "recovery replayed work: {command}"
         );
         session.channel_success(channel)?;
         if command.contains("catalog-read") && self.blocked_catalog.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if command.contains("catalog-write") && self.mode != PeerMode::HerdrTui {
+            self.pending.insert(channel, vec![]);
+            self.catalog_write_channels.insert(channel);
             return Ok(());
         }
         if command.contains("herdr-api") {
@@ -105,10 +138,89 @@ impl server::Handler for Peer {
             self.push_channels.insert(channel);
             return Ok(());
         }
+        if command.contains("worktrees create") {
+            self.pending.insert(channel, vec![]);
+            self.worktree_create_channels.insert(channel);
+            return Ok(());
+        }
+        if command.contains("worktrees remove") {
+            self.pending.insert(channel, vec![]);
+            self.worktree_remove_channels.insert(channel);
+            return Ok(());
+        }
+        if command == "/bin/sh -s" && self.mode != PeerMode::HerdrTui {
+            self.pending.insert(channel, vec![]);
+            self.probe_channels.insert(channel);
+            return Ok(());
+        }
         let output = if command.ends_with("api-version") {
-            json!({"api":1,"backendProtocol":5,"harnessApi":2}).to_string()
+            match self.mode {
+                PeerMode::HerdrTui => json!({
+                    "api": 1,
+                    "backendProtocol": 5,
+                    "harnessApi": 2,
+                    "worktreeApi": 1,
+                    "terminalBackend": "herdr_tui"
+                })
+                .to_string(),
+                PeerMode::HerdrCore => json!({
+                    "api": 1,
+                    "backendProtocol": 5,
+                    "harnessApi": 2,
+                    "worktreeApi": 1,
+                    "terminalBackend": "herdr_core"
+                })
+                .to_string(),
+                PeerMode::HerdrFree => json!({
+                    "api": 1,
+                    "backendProtocol": 5,
+                    "harnessApi": 2,
+                    "worktreeApi": 1,
+                    "terminalBackend": "none",
+                    "configurationApi": 1,
+                    "configuration": {
+                        "herdr": { "executable": null },
+                        "sunshine": null
+                    }
+                })
+                .to_string(),
+            }
         } else if command == "/bin/sh -s" {
             "path=/owned/herdr\ncapability=herdr-api-bridge-v1\nversion=fixture\n".into()
+        } else if command.contains("'/owned/hc' --version") {
+            "herdr-core 0.1.14\n".into()
+        } else if command.contains("'/owned/hc' list --json") {
+            json!({
+                "terminals": [{
+                    "id": "t1",
+                    "name": "hc-codex",
+                    "program": "codex",
+                    "program_status": "idle",
+                    "session": "default",
+                    "cwd": "/home/fixture/Kite",
+                    "thread_id": "hc-thread-1",
+                    "revision": 3
+                }]
+            })
+            .to_string()
+        } else if command.contains("worktrees list") {
+            json!({
+                "roots": ["/home/fixture/workspace"],
+                "repos": [{
+                    "repo_root": "/home/fixture/workspace/Kite",
+                    "repo_name": "Kite",
+                    "worktrees": [{
+                        "path": "/home/fixture/workspace/Kite",
+                        "branch": "main",
+                        "head_sha": "e494561",
+                        "linked": false,
+                        "dirty": false,
+                        "active_session_ids": ["a".repeat(32)],
+                        "write_locked_by": null
+                    }]
+                }]
+            })
+            .to_string()
         } else if command.contains("desktop-handoff") {
             json!({
                 "available": true,
@@ -132,19 +244,86 @@ impl server::Handler for Peer {
         } else if command.contains("catalog-read") {
             self.catalog.to_string()
         } else if command.ends_with("harness-scan") {
-            json!({"providers":[],"agents":[]}).to_string()
+            if self.mode == PeerMode::HerdrFree {
+                json!({
+                    "providers": [{
+                        "id": "antigravity",
+                        "managed_chat": true,
+                        "models": true,
+                        "attachments": true,
+                        "skills": false,
+                        "usage": true,
+                        "pause": false,
+                        "terminal": false,
+                        "release": true
+                    }],
+                    "agents": [{
+                        "terminal_id": "kite-harness-antigravity-1",
+                        "name": "Antigravity",
+                        "agent": "antigravity",
+                        "title": "Harness task",
+                        "agent_status": "idle",
+                        "workspace_id": "kite-harness",
+                        "tab_id": "kite-harness:1",
+                        "pane_id": "kite-harness-antigravity-1",
+                        "cwd": "/home/fixture/workspace/Kite",
+                        "revision": 1,
+                        "launch_pending": false,
+                        "interactive_ready": true,
+                        "state_change_seq": 1,
+                        "agent_session": {
+                            "source": "kite:harness",
+                            "agent": "antigravity",
+                            "kind": "id",
+                            "value": "00000000-0000-0000-0000-000000000001"
+                        }
+                    }]
+                })
+                .to_string()
+            } else {
+                json!({"providers":[],"agents":[]}).to_string()
+            }
         } else if command.ends_with("account-usage") {
-            json!([crate::ProviderAccountUsage {
-                provider: "codex".into(),
-                usage: crate::AccountUsage {
-                    status: crate::UsageStatus::Ready,
-                    plan: Some("fixture-plan".into()),
-                    ..Default::default()
+            json!([
+                AccountUsageRow {
+                    provider: "codex".into(),
+                    account_label: Some("Work Pro".into()),
+                    usage: crate::AccountUsage {
+                        status: crate::UsageStatus::Ready,
+                        plan: Some("fixture-plan".into()),
+                        ..Default::default()
+                    },
                 },
-            }])
+                AccountUsageRow {
+                    provider: "claude".into(),
+                    account_label: Some("Personal Max".into()),
+                    usage: crate::AccountUsage {
+                        status: crate::UsageStatus::Unavailable,
+                        unavailable: crate::UsageUnavailable::NoData,
+                        plan: Some("max".into()),
+                        ..Default::default()
+                    },
+                },
+            ])
             .to_string()
         } else if command.contains("session-facts") {
-            json!({"facts":[]}).to_string()
+            json!({
+                "facts": [{
+                    "session_id": "a".repeat(32),
+                    "thread": "",
+                    "controls": "",
+                    "controls_known": false,
+                    "interaction": null,
+                    "git_workspace": {
+                        "repo_name": "Kite",
+                        "repo_root": "/home/fixture/workspace/Kite",
+                        "branch": "feat/wave2",
+                        "linked": true,
+                        "write_locked": false
+                    }
+                }]
+            })
+            .to_string()
         } else if command.contains("notifications") {
             json!({"version":1,"node_id":"fixture","cursor":"","events":[]}).to_string()
         } else {
@@ -162,10 +341,72 @@ impl server::Handler for Peer {
             return Ok(());
         };
         buffer.extend_from_slice(bytes);
+        if self.probe_channels.contains(&channel) {
+            let script = String::from_utf8_lossy(buffer).to_string();
+            if !script.contains("exit 127") {
+                return Ok(());
+            }
+            self.probe_channels.remove(&channel);
+            if self.mode == PeerMode::HerdrCore && script.contains("herdr-core-cli-v1") {
+                return finish(
+                    session,
+                    channel,
+                    b"path=/owned/hc\ncapability=herdr-core-cli-v1\nversion=herdr-core 0.1.14\n"
+                        .to_vec(),
+                );
+            }
+            return finish_status(session, channel, 127, Vec::new());
+        }
+        if self.catalog_write_channels.contains(&channel) {
+            if let Ok(mut written) = serde_json::from_slice::<Value>(buffer) {
+                self.catalog_write_channels.remove(&channel);
+                let next_rev = written["revision"].as_u64().unwrap_or(1) + 1;
+                written["revision"] = next_rev.into();
+                self.catalog = written.clone();
+                return finish(session, channel, written.to_string().into_bytes());
+            }
+            return Ok(());
+        }
         if !buffer.contains(&b'\n') {
             return Ok(());
         }
         let request: Value = serde_json::from_slice(buffer).unwrap();
+        if self.worktree_create_channels.remove(&channel) {
+            lock(&self.worktree_requests).push(request.clone());
+            let branch = request["branch"].as_str().unwrap_or("feat/new");
+            let path = request["path"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("/home/fixture/workspace/Kite-{branch}"));
+            return finish(
+                session,
+                channel,
+                format!(
+                    "{}\n",
+                    json!({
+                        "worktree": {
+                            "path": path,
+                            "branch": branch,
+                            "head_sha": "abcdef1",
+                            "linked": true,
+                            "dirty": false,
+                            "active_session_ids": [],
+                            "write_locked_by": null
+                        }
+                    })
+                )
+                .into_bytes(),
+            );
+        }
+        if self.worktree_remove_channels.remove(&channel) {
+            lock(&self.worktree_requests).push(request.clone());
+            let path = request["path"].as_str().unwrap_or("");
+            return finish(
+                session,
+                channel,
+                format!("{}\n", json!({"removed": true, "path": path})).into_bytes(),
+            );
+        }
         if self.push_channels.remove(&channel) {
             lock(&self.push_registrations).push(request.clone());
             let channel_name = request["channel"].as_str().unwrap_or("fcm");
@@ -212,11 +453,15 @@ pub(super) struct Fixture {
     listener: JoinHandle<()>,
     seen: Arc<Mutex<Vec<String>>>,
     push_registrations: Arc<Mutex<Vec<Value>>>,
+    worktree_requests: Arc<Mutex<Vec<Value>>>,
     connections: Arc<AtomicU64>,
     blocked_catalog: Arc<AtomicBool>,
 }
 impl Fixture {
     pub(super) async fn new(reject_auth: bool) -> Self {
+        Self::with_mode(reject_auth, PeerMode::HerdrTui).await
+    }
+    async fn with_mode(reject_auth: bool, mode: PeerMode) -> Self {
         let key = kite_ssh::generate_ed25519("owned-recovery").unwrap();
         let secrets = Arc::new(Secrets {
             key: key.private_key_openssh.clone(),
@@ -239,9 +484,11 @@ impl Fixture {
         let catalog = json!({"revision":1,"now_ms":1,"sessions":[record]});
         let seen = Arc::new(Mutex::new(vec![]));
         let push_registrations = Arc::new(Mutex::new(vec![]));
+        let worktree_requests = Arc::new(Mutex::new(vec![]));
         let connections = Arc::new(AtomicU64::new(0));
         let seen_server = seen.clone();
         let push_server = push_registrations.clone();
+        let worktree_server = worktree_requests.clone();
         let accepts = connections.clone();
         let server_catalog = catalog.clone();
         let blocked_catalog = Arc::new(AtomicBool::new(false));
@@ -251,11 +498,17 @@ impl Fixture {
                 let (socket, _) = listener.accept().await.unwrap();
                 accepts.fetch_add(1, Ordering::SeqCst);
                 let peer = Peer {
+                    mode,
                     catalog: server_catalog.clone(),
                     seen: seen_server.clone(),
                     push_registrations: push_server.clone(),
+                    worktree_requests: worktree_server.clone(),
                     pending: BTreeMap::new(),
                     push_channels: BTreeSet::new(),
+                    worktree_create_channels: BTreeSet::new(),
+                    worktree_remove_channels: BTreeSet::new(),
+                    catalog_write_channels: BTreeSet::new(),
+                    probe_channels: BTreeSet::new(),
                     reject_auth,
                     blocked_catalog: server_block.clone(),
                 };
@@ -283,7 +536,10 @@ impl Fixture {
                     host: "127.0.0.1".into(),
                     port,
                     username: "fixture".into(),
-                    herdr_path: Some("/owned/herdr".into()),
+                    herdr_path: match mode {
+                        PeerMode::HerdrTui => Some("/owned/herdr".into()),
+                        PeerMode::HerdrCore | PeerMode::HerdrFree => None,
+                    },
                     stream_host: None,
                     sunshine_port: 47989,
                 }),
@@ -305,6 +561,7 @@ impl Fixture {
             listener,
             seen,
             push_registrations,
+            worktree_requests,
             connections,
             blocked_catalog,
         }
@@ -735,5 +992,141 @@ async fn capture_desktop_handoff_and_zero_gms_push_register_match_wire_contracts
     assert_eq!(recorded[1]["channel"], "unifiedpush");
     assert!(recorded[1]["endpoint"].is_null());
     assert_eq!(recorded[1]["privacy_mode"], "labels");
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn herdr_free_host_connects_cleanly_runs_harness_worktrees_and_persists_git_workspace() {
+    let f = Fixture::with_mode(false, PeerMode::HerdrFree).await;
+    f.core.restore_connection().await.unwrap();
+    until(|| {
+        let s = f.core.snapshot();
+        s.connection == ConnectionPhase::Connected
+            && s.sessions.iter().any(|row| row.git_workspace.is_some())
+    })
+    .await;
+
+    let snapshot = f.core.snapshot();
+    assert_eq!(snapshot.terminal_backend, TerminalBackendKind::None);
+    assert!(snapshot.herdr_path.is_none());
+    assert!(snapshot.herdr_version.is_none());
+    assert!(snapshot.failure.is_none());
+    assert_eq!(snapshot.providers.len(), 1);
+    assert_eq!(snapshot.providers[0].id, "antigravity");
+    assert_eq!(snapshot.agents.len(), 1);
+    assert_eq!(snapshot.agents[0].terminal_id, "kite-harness-antigravity-1");
+    assert!(
+        lock(&f.seen)
+            .iter()
+            .any(|cmd| cmd.contains("session-facts --herdr 'none'")),
+        "Herdr-free host should pass --herdr 'none' to session-facts"
+    );
+
+    let session = snapshot
+        .sessions
+        .iter()
+        .find(|row| row.id == "a".repeat(32))
+        .unwrap();
+    let gw = session.git_workspace.as_ref().unwrap();
+    assert_eq!(gw.repo_name, "Kite");
+    assert_eq!(gw.branch, "feat/wave2");
+    assert!(gw.linked);
+
+    // Worktrees list / create / remove over SSH on Herdr-free host.
+    let inventory = f.core.list_worktrees("host".into()).await.unwrap();
+    assert_eq!(inventory.host_id, "host");
+    assert_eq!(inventory.repos.len(), 1);
+    assert_eq!(inventory.repos[0].repo_name, "Kite");
+
+    let created = f
+        .core
+        .create_worktree(
+            "host".into(),
+            CreateWorktreeRequest {
+                repo_root: "/home/fixture/workspace/Kite".into(),
+                branch: "feat/new-wt".into(),
+                base_ref: Some("origin/main".into()),
+                path: Some("/home/fixture/workspace/Kite-new".into()),
+                create_branch: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.path, "/home/fixture/workspace/Kite-new");
+    assert_eq!(created.branch, "feat/new-wt");
+
+    f.core
+        .remove_worktree(
+            "host".into(),
+            "/home/fixture/workspace/Kite-new".into(),
+            false,
+        )
+        .await
+        .unwrap();
+    let reqs = lock(&f.worktree_requests).clone();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["create_branch"], true);
+    assert_eq!(reqs[1]["force"], false);
+
+    // Cached git_workspace survives disconnect & AppCore reopen.
+    f.core.disconnect_inner(false).await.unwrap();
+    let reopened = AppCore::with_auth(
+        f.secrets.clone(),
+        Arc::new(Silent),
+        AuthRegistry::loopback_for_test(),
+    );
+    reopened
+        .initialize(
+            f.directory.path().into(),
+            "reopened".into(),
+            LegacyImport {
+                source: "fixture".into(),
+                host: None,
+                trusted_keys: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let cached_session = reopened
+        .snapshot()
+        .sessions
+        .into_iter()
+        .find(|row| row.id == "a".repeat(32))
+        .unwrap();
+    assert_eq!(
+        cached_session
+            .git_workspace
+            .as_ref()
+            .map(|w| w.branch.as_str()),
+        Some("feat/wave2")
+    );
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn herdr_core_host_probes_hc_and_normalizes_t1_terminals() {
+    let f = Fixture::with_mode(false, PeerMode::HerdrCore).await;
+    f.core.restore_connection().await.unwrap();
+    until(|| {
+        let s = f.core.snapshot();
+        s.connection == ConnectionPhase::Connected && !s.agents.is_empty()
+    })
+    .await;
+
+    let snapshot = f.core.snapshot();
+    assert_eq!(snapshot.terminal_backend, TerminalBackendKind::HerdrCore);
+    assert_eq!(snapshot.herdr_path.as_deref(), Some("/owned/hc"));
+    assert_eq!(snapshot.herdr_version.as_deref(), Some("herdr-core 0.1.14"));
+    assert_eq!(snapshot.agents.len(), 1);
+    assert_eq!(snapshot.agents[0].terminal_id, "hc:t1");
+    assert_eq!(snapshot.agents[0].pane_id, "hc:t1");
+    assert_eq!(snapshot.agents[0].agent.as_deref(), Some("codex"));
+    assert_eq!(
+        snapshot.agents[0]
+            .agent_session
+            .as_ref()
+            .map(|r| (r.source.as_str(), r.value.as_str())),
+        Some(("hc:codex", "hc-thread-1"))
+    );
     f.stop().await;
 }
