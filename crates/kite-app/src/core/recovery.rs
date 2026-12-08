@@ -136,7 +136,10 @@ impl AppCore {
                 job.abort();
             }
         }
-        self.update_state(|state| state.live.suspend_sync());
+        self.update_state(|state| {
+            state.live.suspend_sync();
+            state.pending_details.clear();
+        });
         let core = self.clone();
         let host = host.to_owned();
         let job = tokio::spawn(async move {
