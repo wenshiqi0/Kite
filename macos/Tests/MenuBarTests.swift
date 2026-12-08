@@ -67,7 +67,7 @@ final class MenuBarTests: XCTestCase {
         state.revision += 1
         state.hosts[0].host = "after.fixture"
         state.hosts.swapAt(0, 1)
-        state.hostConnections = [HostConnectionInfo(hostId: host.id, connection: .connected, resources: nil, sessions: [],
+        state.hostConnections = [HostConnectionInfo(hostId: host.id, connection: .connected, terminalBackend: .herdrTui, resources: nil, sessions: [],
                                                    selectedSession: nil, providers: [], sessionSort: .recentActivity)]
         let updated = state
         let updatedWhileTracking = expectation(description: "Model revision accepted during native menu tracking")
@@ -566,8 +566,8 @@ final class MenuBarTests: XCTestCase {
         offline.status = "question"
         state.hosts = [host, other]
         state.hostConnections = [
-            HostConnectionInfo(hostId: host.id, connection: .connected, resources: nil, sessions: [active], selectedSession: active.id, providers: [], sessionSort: .recentActivity),
-            HostConnectionInfo(hostId: other.id, connection: .disconnected, resources: nil, sessions: [offline], selectedSession: nil, providers: [], sessionSort: .recentActivity)
+            HostConnectionInfo(hostId: host.id, connection: .connected, terminalBackend: .herdrTui, resources: nil, sessions: [active], selectedSession: active.id, providers: [], sessionSort: .recentActivity),
+            HostConnectionInfo(hostId: other.id, connection: .disconnected, terminalBackend: .none, resources: nil, sessions: [offline], selectedSession: nil, providers: [], sessionSort: .recentActivity)
         ]
         state.workspaceSessionOrder = [WorkspaceSessionKey(hostId: host.id, sessionId: active.id), WorkspaceSessionKey(hostId: other.id, sessionId: offline.id)]
         state.selectedHost = host.id

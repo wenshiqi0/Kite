@@ -8,6 +8,7 @@ struct WorkspaceView: View {
     let openLocalHost: () -> Void
     let openSettings: () -> Void
     var openDesktopOperate: (() -> Void)? = nil
+    var openControlRoom: (() -> Void)? = nil
     @State var editor: HostDraft?
     @State private var creatingSession = false
     @State private var showingWorkspaceUsage = false
@@ -220,6 +221,14 @@ struct WorkspaceView: View {
                     Text(tr("active_sessions")).tag(false)
                     Text(tr("archived_sessions")).tag(true)
                 }.pickerStyle(.segmented).labelsHidden()
+                Button { model.groupByProject.toggle() } label: {
+                    Image(systemName: model.groupByProject ? "folder.fill" : "folder")
+                        .foregroundStyle(model.groupByProject ? Color.accentColor : Color.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(tr("group_by_project"))
+                .accessibilityLabel(tr("group_by_project"))
+                .accessibilityIdentifier("workspace-group-by-project")
                 Menu {
                     sortOption("sort_newest", order: .newest)
                     sortOption("sort_oldest", order: .oldest)
@@ -250,6 +259,38 @@ struct WorkspaceView: View {
             }
             if rows.isEmpty {
                 emptyList(searching: !query.isEmpty)
+            } else if model.groupByProject {
+                let groups = SessionProjectGrouper.group(
+                    rows,
+                    otherTitle: tr("project_group_other"),
+                    workspaceOf: { $0.session.gitWorkspace }
+                )
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(groups) { group in
+                            HStack(spacing: 6) {
+                                Image(systemName: group.isGitRepo ? "folder.fill" : "tray")
+                                    .font(.caption2)
+                                    .foregroundStyle(group.isGitRepo ? Color.accentColor : Color.secondary)
+                                Text(group.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text("\(group.rows.count)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.top, 10)
+                            .padding(.bottom, 4)
+                            ForEach(group.rows) { row in
+                                sessionRow(row, searching: !query.isEmpty)
+                                Divider().padding(.leading, 70)
+                            }
+                        }
+                    }.padding(.horizontal, 10)
+                }
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -282,7 +323,8 @@ struct WorkspaceView: View {
 
     private func matches(_ query: String, session: SessionInfo, host: HostRecord, hosts: [String: HostRecord]) -> Bool {
         if query.isEmpty || model.hostMatches(host, query: query) { return true }
-        return [session.title, session.preview, session.provider].contains { $0.localizedCaseInsensitiveContains(query) }
+        let workspaceFields = [session.gitWorkspace?.repoName ?? "", session.gitWorkspace?.branch ?? ""]
+        return ([session.title, session.preview, session.provider] + workspaceFields).contains { $0.localizedCaseInsensitiveContains(query) }
             || session.subagents.contains { task in
                 if let id = task.hostId, let host = hosts[id], model.hostMatches(host, query: query) { return true }
                 return [task.name, task.task, task.machine ?? "", task.provider ?? ""].contains { $0.localizedCaseInsensitiveContains(query) }
@@ -315,6 +357,24 @@ struct WorkspaceView: View {
                             Text("·")
                             Text("\(providerLabel(session.provider)) · \(model.displayName(for: row.host))").lineLimit(1)
                         }.font(.caption2).foregroundStyle(.secondary)
+                        if let workspace = session.gitWorkspace {
+                            HStack(spacing: 5) {
+                                Image(systemName: workspace.linked ? "arrow.triangle.branch" : "folder")
+                                    .font(.caption2)
+                                    .foregroundStyle(workspace.linked ? Color.accentColor : Color.secondary)
+                                Text("\(workspace.repoName)@\(workspace.branch)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                if workspace.writeLocked {
+                                    Label(tr("worktree_write_locked_badge"), systemImage: "lock.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.orange)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
                     }
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).disabled(model.busy)
@@ -401,8 +461,12 @@ struct WorkspaceView: View {
         HStack(spacing: 16) {
             WorkspaceHostMenu(model: model) { editor = $0 }
                 .frame(width: 19, height: 15)
-            Button { showingWorkspaceUsage = true } label: { Image(systemName: "gauge.with.dots.needle.67percent") }
-                .buttonStyle(.plain).help(tr("usage_overview")).accessibilityLabel(tr("usage_overview"))
+            Button {
+                if let openControlRoom { openControlRoom() }
+                else { showingWorkspaceUsage = true }
+            } label: { Image(systemName: "gauge.with.dots.needle.67percent") }
+                .buttonStyle(.plain).help(tr("control_room_title")).accessibilityLabel(tr("control_room_title"))
+                .accessibilityIdentifier("workspace-control-room")
             Spacer(minLength: 0)
             ClientDiagnosticsButton(model: model)
             Button(action: openDesktop) { Image(systemName: "display") }
@@ -483,13 +547,20 @@ private struct WorkspaceHostMenu: NSViewRepresentable {
             guard !tracking else { return }
             for item in menu.items.dropFirst(2) { menu.removeItem(item) }
             guard let snapshot = model.snapshot else { return }
-            let connections = Dictionary(uniqueKeysWithValues: snapshot.hostConnections.map { ($0.hostId, $0.connection) })
+            let connections = Dictionary(uniqueKeysWithValues: snapshot.hostConnections.map { ($0.hostId, $0) })
             for host in snapshot.hosts {
-                let status = connections[host.id] ?? .disconnected
+                let info = connections[host.id]
+                let status = info?.connection ?? .disconnected
                 let title = "\(model.displayName(for: host)) · \(connectionLabel(status))"
                 let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 let submenu = NSMenu(title: title)
                 submenu.autoenablesItems = false
+                if status == .connected, let backend = info?.terminalBackend {
+                    let runtimeItem = NSMenuItem(title: terminalBackendLabel(backend), action: nil, keyEquivalent: "")
+                    runtimeItem.isEnabled = false
+                    submenu.addItem(runtimeItem)
+                    submenu.addItem(.separator())
+                }
                 submenu.addItem(item(tr("machine_settings"), .edit(host.id)))
                 if status == .connected || status == .awaitingTrust {
                     submenu.addItem(item(tr("disconnect"), .disconnect(host.id)))

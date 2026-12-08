@@ -497,6 +497,8 @@ struct AccountUsageDetails: View {
         switch usage.unavailable {
         case .noAccount: return "usage_no_account"
         case .unsupportedAuth: return "usage_auth_unavailable"
+        case .noData:
+            return provider == "claude" ? "usage_claude_plan_only" : "usage_not_provided"
         default: return "usage_not_provided"
         }
     }
@@ -504,68 +506,7 @@ struct AccountUsageDetails: View {
 
 struct WorkspaceAccountUsageSheet: View {
     let model: ClientModel
-    @State private var hosts: [HostAccountUsageInfo]?
-    @State private var loading = false
-    @State private var failed = false
-    @Environment(\.dismiss) private var dismiss
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(tr("usage_overview")).font(.headline)
-                Spacer()
-                if loading { ProgressView().controlSize(.small).accessibilityLabel(tr("usage_loading")) }
-                Button(tr("usage_refresh")) { Task { await refresh() } }.disabled(loading)
-                Button(tr("usage_close")) { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-            if failed { Text(tr("usage_failed")).foregroundStyle(.orange) }
-            if hosts?.isEmpty == true { Text(tr("usage_no_hosts")).foregroundStyle(.secondary) }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    ForEach(hosts ?? [], id: \.hostId) { host in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(model.hostAlias(for: host.hostId) ?? host.host).font(.headline)
-                            switch host.status {
-                            case .offline:
-                                Text(tr("usage_host_offline")).foregroundStyle(.secondary)
-                            case .unavailable:
-                                Text(tr("usage_host_unavailable")).foregroundStyle(.secondary)
-                            case .ready:
-                                if host.providers.isEmpty {
-                                    Text(tr("usage_host_no_providers")).foregroundStyle(.secondary)
-                                }
-                                ForEach(host.providers, id: \.provider) { profile in
-                                    HStack {
-                                        Text(profile.provider == "codex" ? "Codex" : providerLabel(profile.provider))
-                                            .fontWeight(.medium)
-                                        if let plan = profile.usage.plan, !plan.isEmpty {
-                                            Text(plan.capitalized).foregroundStyle(.secondary)
-                                        }
-                                    }.font(.subheadline)
-                                    AccountUsageDetails(usage: profile.usage, provider: profile.provider)
-                                }
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-            }
-        }
-        .padding(20).frame(width: WorkspaceView.sheetWidth, height: 480)
-        .task { await refresh() }
-    }
-
-    private func refresh() async {
-        guard !loading else { return }
-        loading = true
-        failed = false
-        defer { loading = false }
-        do {
-            hosts = try await model.workspaceAccountUsage()
-        } catch is CancellationError {
-            return
-        } catch {
-            hosts = nil
-            failed = true
-        }
+        ControlRoomView(model: model, showsCloseButton: true)
     }
 }

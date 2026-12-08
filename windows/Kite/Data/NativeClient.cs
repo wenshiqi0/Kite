@@ -105,6 +105,51 @@ internal sealed class NativeClient : IDisposable
         return DesktopHandoffResult.From(result);
     }
 
+    public async Task<ControlRoomSummary> GetControlRoomAsync()
+    {
+        var result = await Call(new { op = "control_room" });
+        return ControlRoomSummary.From(result);
+    }
+
+    public async Task<ControlRoomSummary> RefreshControlRoomAsync()
+    {
+        var result = await Call(new { op = "refresh_control_room" });
+        return ControlRoomSummary.From(result);
+    }
+
+    public async Task<WorktreeInventory> ListWorktreesAsync(string hostId)
+    {
+        var result = await Call(new { op = "list_worktrees", host_id = hostId });
+        return WorktreeInventory.From(result);
+    }
+
+    public async Task<WorktreeItem> CreateWorktreeAsync(
+        string hostId,
+        string repoRoot,
+        string branch,
+        string? baseRef,
+        string? path,
+        bool createBranch)
+    {
+        var result = await Call(new
+        {
+            op = "create_worktree",
+            host_id = hostId,
+            request = new
+            {
+                repo_root = repoRoot,
+                branch,
+                base_ref = baseRef,
+                path,
+                create_branch = createBranch,
+            }
+        });
+        return WorktreeItem.From(result);
+    }
+
+    public Task RemoveWorktreeAsync(string hostId, string path, bool force) =>
+        Call(new { op = "remove_worktree", host_id = hostId, path, force });
+
     public Task<JsonElement> RegisterPushChannelAsync(
         string deviceId,
         string channel,

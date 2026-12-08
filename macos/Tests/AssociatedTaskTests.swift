@@ -164,9 +164,9 @@ private final class AssociatedTaskCoreFixture: KiteCore, @unchecked Sendable {
                                 updatedMs: 0, agentId: nil, status: "idle", recorded: true, subagents: [], subagentsError: false,
                                 delegatedChild: true)
         state.hostConnections = [
-            HostConnectionInfo(hostId: Self.parent.hostId, connection: .connected, resources: nil, sessions: [parent],
+            HostConnectionInfo(hostId: Self.parent.hostId, connection: .connected, terminalBackend: .herdrTui, resources: nil, sessions: [parent],
                                selectedSession: parent.id, providers: [], sessionSort: .recentActivity),
-            HostConnectionInfo(hostId: Self.target.hostId, connection: .disconnected, resources: nil, sessions: [child],
+            HostConnectionInfo(hostId: Self.target.hostId, connection: .disconnected, terminalBackend: .none, resources: nil, sessions: [child],
                                selectedSession: nil, providers: [], sessionSort: .recentActivity)
         ]
         state.selectedHost = Self.parent.hostId
