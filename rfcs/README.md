@@ -54,6 +54,8 @@
 | [0037](0037-tailscale-identity-and-keyless-connectivity.md) | 可插拔认证层（`@kite/auth` 与 `kite-auth`）及默认 Tailscale 免密钥接入 | 已实现 | 独立 `@kite/auth` / `kite-auth` 认证模块，ACP 默认 `auto` 模式；客户端纯免密钥排他限制由 [0038](0038-ssh-key-fallback-connectivity.md) 修订 |
 | [0038](0038-ssh-key-fallback-connectivity.md) | 客户端双模 SSH 连接（`kite-auth` 免密钥优先与 SSH Ed25519 密钥/主机指纹兜底） | 已采纳 | 保留 Tailscale SSH 免密钥直连，对非 Tailscale 或标准 `sshd` 主机恢复 Ed25519 公钥与严格主机指纹校验 |
 | [0039](0039-shared-memory-v2.md) | 共享记忆 v2（结构化契约、跨 Provider 注入、本地 CJK 混合检索与 Dream 整理） | 已实现 | 升级 Outline `knowledge` MCP v2（`list_index`/`search`/`read`/`submit`/`deprecate`）、纯 Rust 本地 CJK BM25+RRF 混合检索、`dream` 离线整理及全 provider 条件注入与有界索引 |
+| [0040](0040-project-workspaces-and-display-slots.md) | 项目级 Git Worktree 工作区与命名多 Display Slot 架构 | 已采纳，实施中 | Layer A（`~/.config/kite/workspaces.json`、`kite-setup workspaces`、`kite-node worktrees`、`git_workspace` 与多端项目分组/选择器）已实现；Layer B（命名多 Display Slot）为规划草案 |
+| [0041](0041-runtime-identity-and-herdr-core.md) | 会话身份与终端运行时解耦及 `herdr-core` 双模兼容 | 已采纳，实施中 | Phase 1（`RuntimeAttachment`、跨来源 `codex`/`claude` 身份匹配、`herdr_tui`/`herdr_core`/`none` 双模及无 Herdr 主机优雅降级）已实现 |
 
 ---
 
