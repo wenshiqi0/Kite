@@ -83,6 +83,8 @@ struct WorktreePickerSection: View {
     @State private var actionError: String?
     @State private var dirtyRemovalTarget: WorktreeInfo?
     @State private var removingPath: String?
+    @State private var activeHostId = ""
+    @State private var loadGeneration: UInt64 = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -144,7 +146,19 @@ struct WorktreePickerSection: View {
         }
         .padding(10)
         .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
-        .task(id: hostId) { await load() }
+        .onChange(of: hostId, initial: true) { old, next in
+            activeHostId = next
+            if old != next {
+                loadGeneration &+= 1
+                creating = false
+                removingPath = nil
+                dirtyRemovalTarget = nil
+            }
+        }
+        .task(id: hostId) {
+            activeHostId = hostId
+            await load()
+        }
         .alert(
             tr("worktree_remove_dirty_title"),
             isPresented: Binding(
@@ -268,23 +282,33 @@ struct WorktreePickerSection: View {
 
     private func load() async {
         let targetHost = hostId
+        guard activeHostId == targetHost else { return }
+        loadGeneration &+= 1
+        let generation = loadGeneration
         inventory = nil
         loadFailed = false
         actionError = nil
         showCreateForm = false
         createRepoRoot = ""
-        guard !targetHost.isEmpty else { return }
+        guard !targetHost.isEmpty else {
+            loading = false
+            return
+        }
         loading = true
-        defer { if hostId == targetHost { loading = false } }
+        defer {
+            if activeHostId == targetHost && loadGeneration == generation {
+                loading = false
+            }
+        }
         do {
             let result = try await model.listWorktrees(hostId: targetHost)
-            guard !Task.isCancelled, hostId == targetHost else { return }
+            guard !Task.isCancelled, activeHostId == targetHost, loadGeneration == generation else { return }
             inventory = result
             createRepoRoot = result.repos.first?.repoRoot ?? ""
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled, hostId == targetHost else { return }
+            guard !Task.isCancelled, activeHostId == targetHost, loadGeneration == generation else { return }
             loadFailed = true
         }
     }
@@ -293,10 +317,12 @@ struct WorktreePickerSection: View {
         let targetHost = hostId
         let branch = newBranch.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseRef = newBaseRef.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !targetHost.isEmpty, !createRepoRoot.isEmpty, !branch.isEmpty else { return }
+        guard !targetHost.isEmpty, activeHostId == targetHost, !createRepoRoot.isEmpty, !branch.isEmpty else { return }
         creating = true
         actionError = nil
-        defer { creating = false }
+        defer {
+            if activeHostId == targetHost { creating = false }
+        }
         do {
             let request = CreateWorktreeRequestInfo(
                 repoRoot: createRepoRoot,
@@ -306,7 +332,7 @@ struct WorktreePickerSection: View {
                 createBranch: createNewBranch
             )
             let created = try await model.createWorktree(hostId: targetHost, request: request)
-            guard hostId == targetHost else { return }
+            guard activeHostId == targetHost else { return }
             selectedCwd = created.path
             newBranch = ""
             newBaseRef = ""
@@ -315,26 +341,30 @@ struct WorktreePickerSection: View {
         } catch is CancellationError {
             return
         } catch {
-            guard hostId == targetHost else { return }
+            guard activeHostId == targetHost else { return }
             actionError = tr("worktree_create_failed")
         }
     }
 
     private func remove(_ worktree: WorktreeInfo, force: Bool) async {
         let targetHost = hostId
-        guard !targetHost.isEmpty else { return }
+        guard !targetHost.isEmpty, activeHostId == targetHost else { return }
         removingPath = worktree.path
         actionError = nil
-        defer { removingPath = nil }
+        defer {
+            if activeHostId == targetHost && removingPath == worktree.path {
+                removingPath = nil
+            }
+        }
         do {
             try await model.removeWorktree(hostId: targetHost, path: worktree.path, force: force)
-            guard hostId == targetHost else { return }
+            guard activeHostId == targetHost else { return }
             if selectedCwd == worktree.path { selectedCwd = "" }
             await load()
         } catch is CancellationError {
             return
         } catch {
-            guard hostId == targetHost else { return }
+            guard activeHostId == targetHost else { return }
             actionError = tr("worktree_remove_failed")
         }
     }

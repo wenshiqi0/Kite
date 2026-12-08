@@ -453,7 +453,7 @@ struct AccountUsageDetails: View {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(Array(usage.buckets.enumerated()), id: \.offset) { _, bucket in
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(bucket.name?.isEmpty == false ? bucket.name! : (bucket.id.isEmpty ? (provider == "antigravity" ? "Antigravity" : "Codex") : bucket.id))
+                        Text(bucket.name?.isEmpty == false ? bucket.name! : (bucket.id.isEmpty ? accountUsageProviderName(provider ?? "codex") : bucket.id))
                             .font(.subheadline.weight(.medium))
                         ForEach(Array([bucket.primary, bucket.secondary].compactMap { $0 }.enumerated()), id: \.offset) { _, window in
                             let remaining = min(window.remainingPercent, 100)

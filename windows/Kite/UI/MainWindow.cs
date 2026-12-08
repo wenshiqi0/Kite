@@ -636,12 +636,12 @@ internal sealed class MainWindow : Window
             }
             catch
             {
-                if (gen != loadGeneration) return;
+                if (gen != loadGeneration || machine.SelectedValue as string != host) return;
                 worktreeStatus.Text = Strings.WorktreeLoadFailed;
             }
             finally
             {
-                if (gen == loadGeneration) UpdateWorktreeButtons();
+                if (gen == loadGeneration && machine.SelectedValue as string == host) UpdateWorktreeButtons();
             }
         }
 
@@ -683,7 +683,7 @@ internal sealed class MainWindow : Window
                 }
             }));
             wtWindow.ShowDialog();
-            if (createdPath is not null) await ReloadWorktreesAsync(host, createdPath);
+            if (createdPath is not null && machine.SelectedValue as string == host) await ReloadWorktreesAsync(host, createdPath);
         });
         removeWorktreeBtn = Ui.Button(Strings.WorktreeRemoveButton, async () =>
         {
@@ -699,12 +699,13 @@ internal sealed class MainWindow : Window
             try
             {
                 await Core.RemoveWorktreeAsync(host, opt.Path, force);
+                if (machine.SelectedValue as string != host) return;
                 if (cwd.Text == opt.Path) cwd.Clear();
                 await ReloadWorktreesAsync(host);
             }
             catch
             {
-                worktreeStatus.Text = Strings.WorktreeRemoveFailed;
+                if (machine.SelectedValue as string == host) worktreeStatus.Text = Strings.WorktreeRemoveFailed;
             }
         });
         UpdateWorktreeButtons();
@@ -728,6 +729,11 @@ internal sealed class MainWindow : Window
             }
             else
             {
+                ++loadGeneration;
+                currentInventory = null;
+                worktreeCombo.ItemsSource = Array.Empty<WorktreeOption>();
+                worktreeStatus.Text = Strings.WorktreeEmpty;
+                UpdateWorktreeButtons();
                 providers.ItemsSource = Array.Empty<Selection>();
                 providers.SelectedIndex = -1;
             }
