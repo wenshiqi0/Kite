@@ -212,6 +212,11 @@ impl Transcript {
         self.generation = self.generation.wrapping_add(1);
         self.syncing = false;
     }
+    pub(super) fn reset_retry(&mut self) {
+        self.failed = false;
+        self.problem.clear();
+        self.retry.reset();
+    }
     fn select(&mut self, scope: &str, cached: &[ItemRef]) {
         if self.scope != scope {
             *self = Self {
