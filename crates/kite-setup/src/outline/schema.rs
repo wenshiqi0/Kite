@@ -251,6 +251,14 @@ fn is_horizontal_rule(line: &str) -> bool {
     matches!(ch, '-' | '*' | '_') && t.chars().all(|c| c == ch || c.is_whitespace())
 }
 
+fn strip_markdown_bullet(line: &str) -> Option<&str> {
+    // Outline's Markdown roundtrip normalizes unordered lists to '*',
+    // even when the writer supplied '-'.
+    line.strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("+ "))
+}
+
 /// Strips a leading `> **Knowledge Metadata**` blockquote header (and following horizontal rule)
 /// if present, returning clean body markdown so re-submitting can never create nested headers.
 pub fn strip_metadata_header(raw: &str) -> String {
@@ -568,15 +576,16 @@ pub fn parse_outline_markdown(
 
             if in_sources
                 && indent >= 2
-                && let Some(src_item) = inner.strip_prefix("- ")
+                && let Some(src_item) = strip_markdown_bullet(inner)
             {
                 let clean = src_item.trim();
                 if !clean.is_empty() {
-                    sources.push(clean.to_string());
+                    // Outline escapes literal tildes in portable file paths.
+                    sources.push(clean.replace("\\~", "~"));
                 }
                 continue;
             }
-            if let Some(bullet) = inner.strip_prefix("- ") {
+            if let Some(bullet) = strip_markdown_bullet(inner) {
                 in_sources = false;
                 if bullet.starts_with("**Sources**") {
                     in_sources = true;
@@ -1265,6 +1274,52 @@ mod tests {
         assert_eq!(parsed.metadata.tags, vec!["android", "media"]);
         assert_eq!(parsed.metadata.sources, vec!["commit abc123"]);
         assert_eq!(parsed.body, "## 正文\n旧版内容。");
+    }
+
+    #[test]
+    fn parses_outline_normalized_markdown_bullets() {
+        // The actual documents.info Markdown includes a blank quote line,
+        // '*' list markers, and an escaped tilde in portable source paths.
+        let markdown = concat!(
+            "> **Knowledge Metadata** · `knowledge-id: mem-star`\n",
+            ">\n",
+            "> * **Kind**: `pitfall` · **Status**: `draft` · **Project**: `kite` · **Author**: `codex@wen-t10`\n",
+            "> * **Updated**: `2026-12-08T07:46:06Z`\n",
+            "> * **Trigger**: 读取 Outline 记忆时\n",
+            "> * **Summary**: 保留 Markdown 往返后的元数据\n",
+            "> * **Tags**: `outline`, `dream`\n",
+            "> * **Code Refs**: `crates/kite-setup/src/outline/schema.rs`\n",
+            "> * **Supersedes**: `mem-old`\n",
+            "> * **Superseded-By**: `mem-new`\n",
+            "> * **Sources**:\n",
+            ">   * https://example.com/evidence\n",
+            ">   * \\~/workspace/evidence.json\n",
+            "\n---\n\n",
+            "## 正文\n保留。\n"
+        );
+        let parsed = parse_outline_markdown(markdown, "doc-uuid", "global", "Title", "");
+        let meta = parsed.metadata;
+        assert!(!meta.legacy);
+        assert_eq!(meta.id, "mem-star");
+        assert_eq!(meta.kind.as_deref(), Some("pitfall"));
+        assert_eq!(meta.status, "draft");
+        assert_eq!(meta.project, "kite");
+        assert_eq!(meta.author, "codex@wen-t10");
+        assert_eq!(meta.updated_at, "2026-12-08T07:46:06Z");
+        assert_eq!(meta.trigger, "读取 Outline 记忆时");
+        assert_eq!(meta.summary, "保留 Markdown 往返后的元数据");
+        assert_eq!(meta.tags, vec!["outline", "dream"]);
+        assert_eq!(
+            meta.code_refs,
+            vec!["crates/kite-setup/src/outline/schema.rs"]
+        );
+        assert_eq!(meta.supersedes, vec!["mem-old"]);
+        assert_eq!(meta.superseded_by.as_deref(), Some("mem-new"));
+        assert_eq!(
+            meta.sources,
+            vec!["https://example.com/evidence", "~/workspace/evidence.json"]
+        );
+        assert_eq!(parsed.body, "## 正文\n保留。");
     }
 
     #[test]
