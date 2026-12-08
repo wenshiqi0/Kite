@@ -10,8 +10,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -23,7 +25,7 @@ import java.util.Date
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-@Composable private fun windowLabel(minutes: ULong?): String = when {
+@Composable internal fun windowLabel(minutes: ULong?): String = when {
     minutes == null -> stringResource(R.string.usage_window)
     minutes > 0uL && minutes % 1440uL == 0uL -> stringResource(R.string.usage_days, (minutes / 1440uL).toString())
     minutes > 0uL && minutes % 60uL == 0uL -> stringResource(R.string.usage_hours, (minutes / 60uL).toString())
@@ -47,7 +49,11 @@ private fun primaryUsageBucket(buckets: List<UsageBucketInfo>, model: String?): 
 @Composable fun accountUsageSummary(usage: AccountUsageInfo?, model: String? = null): String {
     if (usage == null || usage.status == UsageStatus.NOT_LOADED) return stringResource(if (usage?.loading == true) R.string.usage_loading else R.string.usage_open)
     if (usage.status == UsageStatus.FAILED || usage.stale) return stringResource(R.string.usage_stale_summary)
-    if (usage.status == UsageStatus.UNAVAILABLE) return stringResource(R.string.usage_not_provided)
+    if (usage.status == UsageStatus.UNAVAILABLE) {
+        return usage.plan?.takeIf { it.isNotBlank() && usage.unavailable == UsageUnavailable.NO_DATA }
+            ?.replaceFirstChar(Char::uppercaseChar)
+            ?: stringResource(R.string.usage_not_provided)
+    }
     val bucket = primaryUsageBucket(usage.buckets, model)
     val windows = listOfNotNull(bucket?.primary, bucket?.secondary)
     if (windows.isNotEmpty()) {
@@ -59,18 +65,78 @@ private fun primaryUsageBucket(buckets: List<UsageBucketInfo>, model: String?): 
     return usage.plan ?: stringResource(R.string.usage_groups, usage.buckets.size)
 }
 
+@Composable
+internal fun accountUsageUnavailableText(provider: String?, unavailable: UsageUnavailable): String {
+    val isAntigravity = provider == "antigravity"
+    val isClaude = provider == "claude"
+    return stringResource(
+        when (unavailable) {
+            UsageUnavailable.NO_ACCOUNT -> when {
+                isAntigravity -> R.string.usage_antigravity_no_account
+                isClaude -> R.string.usage_claude_no_account
+                else -> R.string.usage_no_account
+            }
+            UsageUnavailable.UNSUPPORTED_AUTH -> when {
+                isAntigravity -> R.string.usage_antigravity_auth_unavailable
+                isClaude -> R.string.usage_claude_auth_unavailable
+                else -> R.string.usage_auth_unavailable
+            }
+            else -> R.string.usage_not_provided
+        },
+    )
+}
+
+@Composable
+internal fun AccountLabelChip(label: String, modifier: Modifier = Modifier) {
+    Surface(
+        color = KiteColors.AccentSurface,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, KiteColors.Accent.copy(alpha = 0.35f)),
+        modifier = modifier,
+    ) {
+        Text(
+            text = stringResource(R.string.usage_account_label, label),
+            color = KiteColors.Accent,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}
+
 @Composable fun AccountUsageDialog(usage: AccountUsageInfo?, provider: String?, connected: Boolean, refresh: () -> Unit, close: () -> Unit) {
     val isAntigravity = provider == "antigravity"
-    val supportsUsage = provider == "codex" || isAntigravity
+    val isClaude = provider == "claude"
+    val supportsUsage = provider == "codex" || isAntigravity || isClaude
     AlertDialog(onDismissRequest = close, title = { Text(stringResource(R.string.usage_title)) },
         text = {
             Column(Modifier.fillMaxWidth().heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 when {
-                    provider == "claude" -> Text(stringResource(R.string.usage_claude_unavailable), color = KiteColors.Muted)
-                    !connected -> Text(stringResource(if (isAntigravity) R.string.usage_connect_antigravity else R.string.usage_connect_codex), color = KiteColors.Muted)
+                    !connected -> Text(
+                        stringResource(
+                            when {
+                                isAntigravity -> R.string.usage_connect_antigravity
+                                isClaude -> R.string.usage_connect_claude
+                                else -> R.string.usage_connect_codex
+                            },
+                        ),
+                        color = KiteColors.Muted,
+                    )
                     else -> {
                         AccountUsageDetails(usage, provider)
-                        Text(stringResource(if (isAntigravity) R.string.usage_scope_antigravity else R.string.usage_scope), color = KiteColors.Muted, fontSize = 11.sp)
+                        Text(
+                            stringResource(
+                                when {
+                                    isAntigravity -> R.string.usage_scope_antigravity
+                                    isClaude -> R.string.usage_scope_claude
+                                    else -> R.string.usage_scope
+                                },
+                            ),
+                            color = KiteColors.Muted,
+                            fontSize = 11.sp,
+                        )
                     }
                 }
             }
@@ -79,22 +145,49 @@ private fun primaryUsageBucket(buckets: List<UsageBucketInfo>, model: String?): 
 }
 
 @Composable
-private fun AccountUsageDetails(usage: AccountUsageInfo?, provider: String?, showProvider: Boolean = false, showHeading: Boolean = true) {
+internal fun AccountUsageDetails(
+    usage: AccountUsageInfo?,
+    provider: String?,
+    showProvider: Boolean = false,
+    showHeading: Boolean = true,
+    accountLabel: String? = null,
+) {
     val isAntigravity = provider == "antigravity"
+    val isClaude = provider == "claude"
     val providerName = providerLabel(provider ?: "codex")
-    val plan = usage?.plan
-    if (showHeading && plan != null) Text(stringResource(R.string.usage_plan_provider, providerName, plan.replaceFirstChar(Char::uppercaseChar)), fontSize = 16.sp)
-    else if (showHeading && (showProvider || isAntigravity)) Text(providerName, fontSize = 16.sp)
+    val plan = usage?.plan?.takeIf { it.isNotBlank() }
+    val cleanLabel = accountLabel?.trim()?.takeIf { it.isNotEmpty() }
+    if (showHeading && (plan != null || showProvider || isAntigravity || isClaude || cleanLabel != null)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (plan != null) {
+                Text(
+                    stringResource(R.string.usage_plan_provider, providerName, plan.replaceFirstChar(Char::uppercaseChar)),
+                    fontSize = 16.sp,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            } else if (showProvider || isAntigravity || isClaude) {
+                Text(providerName, fontSize = 16.sp, modifier = Modifier.weight(1f, fill = false))
+            }
+            cleanLabel?.let { AccountLabelChip(it) }
+        }
+    }
     if (usage?.loading == true) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
         Text(stringResource(R.string.usage_loading), fontSize = 12.sp)
     }
-    if (usage?.status == UsageStatus.FAILED || usage?.stale == true) Text(stringResource(if(usage.updatedMs==null)R.string.usage_failed else R.string.usage_stale), color = KiteColors.Warning, fontSize = 12.sp)
-    if (usage?.status == UsageStatus.UNAVAILABLE) Text(stringResource(when (usage.unavailable) {
-        UsageUnavailable.NO_ACCOUNT -> if (isAntigravity) R.string.usage_antigravity_no_account else R.string.usage_no_account
-        UsageUnavailable.UNSUPPORTED_AUTH -> if (isAntigravity) R.string.usage_antigravity_auth_unavailable else R.string.usage_auth_unavailable
-        else -> R.string.usage_not_provided
-    }), color = KiteColors.Muted)
+    if (usage?.status == UsageStatus.FAILED || usage?.stale == true) Text(stringResource(if (usage.updatedMs == null) R.string.usage_failed else R.string.usage_stale), color = KiteColors.Warning, fontSize = 12.sp)
+    if (isClaudePlanOnlyUsage(provider, usage)) {
+        Text(stringResource(R.string.usage_claude_plan_no_quota), color = KiteColors.Muted, fontSize = 12.sp)
+    } else if (usage?.status == UsageStatus.UNAVAILABLE) {
+        Text(
+            accountUsageUnavailableText(provider, usage.unavailable),
+            color = KiteColors.Muted,
+            fontSize = 12.sp,
+        )
+    }
     if (usage?.ordinaryUsageAllowed == false) Text(stringResource(R.string.usage_included_unavailable), color = KiteColors.Warning, fontSize = 12.sp)
     usage?.buckets?.forEach { bucket ->
         Surface(shape = RoundedCornerShape(12.dp), color = KiteColors.Surface, border = BorderStroke(1.dp, KiteColors.Line)) {
@@ -176,11 +269,24 @@ internal fun WorkspaceUsageDialog(load: suspend () -> List<HostAccountUsageInfo>
                         }
                         items(service.observations, key = { listOf(service.provider) + it.key }) { observation ->
                             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(stringResource(if (observation.sources.size > 1) R.string.usage_same_reading_sources else R.string.usage_sources,
-                                        observation.sources.joinToString("、") { it.host }),
-                                        modifier = Modifier.weight(1f), color = KiteColors.Muted, fontSize = 11.sp)
-                                    observation.usage.plan?.let { Text(it.replaceFirstChar(Char::uppercaseChar), color = KiteColors.Muted, fontSize = 12.sp) }
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        stringResource(
+                                            if (observation.sources.size > 1) R.string.usage_same_reading_sources else R.string.usage_sources,
+                                            observation.sources.joinToString("、") { it.host },
+                                        ),
+                                        modifier = Modifier.weight(1f),
+                                        color = KiteColors.Muted,
+                                        fontSize = 11.sp,
+                                    )
+                                    observation.accountLabel?.let { AccountLabelChip(it) }
+                                    observation.usage.plan?.takeIf { it.isNotBlank() }?.let {
+                                        Text(it.replaceFirstChar(Char::uppercaseChar), color = KiteColors.Muted, fontSize = 12.sp)
+                                    }
                                 }
                                 AccountUsageDetails(observation.usage, service.provider, showHeading = false)
                             }
@@ -215,16 +321,16 @@ internal fun WorkspaceUsageDialog(load: suspend () -> List<HostAccountUsageInfo>
 }
 
 @Composable fun AccountUsageAccess(usage: AccountUsageInfo?, model: String? = null, open: () -> Unit) {
-    Surface(color=KiteColors.Surface,shape=RoundedCornerShape(12.dp),border=BorderStroke(1.dp,KiteColors.Line),
-        modifier=Modifier.fillMaxWidth().clickable(onClick=open)) {
-        Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
-            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
-                Text(stringResource(R.string.usage_title),fontSize=13.sp)
-                usage?.plan?.let{Text(it.replaceFirstChar(Char::uppercaseChar),fontSize=12.sp,color=KiteColors.Muted)}
+    Surface(color = KiteColors.Surface, shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, KiteColors.Line),
+        modifier = Modifier.fillMaxWidth().clickable(onClick = open)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(stringResource(R.string.usage_title), fontSize = 13.sp)
+                usage?.plan?.takeIf { it.isNotBlank() }?.let { Text(it.replaceFirstChar(Char::uppercaseChar), fontSize = 12.sp, color = KiteColors.Muted) }
             }
-            Text(accountUsageSummary(usage, model),fontSize=12.sp,color=if(usage?.stale==true)KiteColors.Warning else KiteColors.Text)
+            Text(accountUsageSummary(usage, model), fontSize = 12.sp, color = if (usage?.stale == true) KiteColors.Warning else KiteColors.Text)
             usage?.resetCredits?.let { ResetCreditsSummary(it, usage.stale) }
-            Text(stringResource(R.string.usage_details),fontSize=11.sp,color=KiteColors.Muted)
+            Text(stringResource(R.string.usage_details), fontSize = 11.sp, color = KiteColors.Muted)
         }
     }
 }

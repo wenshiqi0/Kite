@@ -40,8 +40,11 @@ internal fun HostEditorScreen(viewModel: HostCheckViewModel, onBack: () -> Unit)
                 val hostConnection = state.hostConnections.find { it.hostId == viewModel.form.id }
                 val connected = hostConnection?.connection == ConnectionStatus.CONNECTED
                 val running = hostConnection?.connection in listOf(ConnectionStatus.CONNECTING, ConnectionStatus.RECONNECTING)
+                val hostBackend = hostConnection?.terminalBackend ?: state.terminalBackend
                 if(state.selectedHost==viewModel.form.id)Text(connectionStepLabel(state), color = if (state.connection == ConnectionStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-                state.failure?.takeIf{state.selectedHost==viewModel.form.id}?.let { failure -> FailureCard(failure, if (failure.kind == FailureKind.HOST_KEY_CHANGED) ({ state.selectedHost?.let(viewModel::forget) }) else null) }
+                state.failure?.takeIf {
+                    state.selectedHost == viewModel.form.id && !shouldSuppressHerdrFailure(connected, hostBackend, it.kind)
+                }?.let { failure -> FailureCard(failure, if (failure.kind == FailureKind.HOST_KEY_CHANGED) ({ state.selectedHost?.let(viewModel::forget) }) else null) }
                 if (viewModel.form.id.isNotEmpty()) HostResourcesCard(
                     profile = hostConnection?.resources,
                     connected = connected, saving = viewModel.updatingMemoryLimit,
@@ -54,8 +57,42 @@ internal fun HostEditorScreen(viewModel: HostCheckViewModel, onBack: () -> Unit)
                 if (connected) {
                     Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(stringResource(R.string.connection_active), style = MaterialTheme.typography.titleMedium)
-                            if(state.selectedHost == viewModel.form.id)Text(stringResource(R.string.herdr_connected_version, state.herdrVersion.orEmpty()))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    stringResource(R.string.connection_active_host),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TerminalBackendBadge(hostBackend)
+                            }
+                            Text(
+                                stringResource(R.string.host_backend_label, stringResource(terminalBackendLabel(hostBackend))),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            val detailText = if (
+                                hostBackend == TerminalBackendKind.HERDR_TUI &&
+                                state.selectedHost == viewModel.form.id &&
+                                !state.herdrVersion.isNullOrBlank()
+                            ) {
+                                stringResource(R.string.herdr_connected_version, state.herdrVersion.orEmpty())
+                            } else {
+                                stringResource(terminalBackendDetailLabel(hostBackend))
+                            }
+                            Text(detailText, style = MaterialTheme.typography.bodySmall)
+                            val providerNames = mutableListOf<String>()
+                            for (item in hostConnection?.providers.orEmpty()) {
+                                providerNames.add(providerLabel(item.id))
+                            }
+                            if (providerNames.isNotEmpty()) {
+                                Text(
+                                    stringResource(R.string.host_available_providers, providerNames.joinToString(" · ")),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
                             Button(onClick = { viewModel.openHostDesktop(viewModel.form.id) }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.open_desktop)) }
                         }
                     }
@@ -108,8 +145,8 @@ private fun HostFormCard(vm: HostCheckViewModel, enabled: Boolean, running: Bool
             OutlinedTextField(form.username, { vm.updateForm(form.copy(username = it)) }, enabled = enabled, singleLine = true,
                 label = { Text(stringResource(R.string.host_username)) }, modifier = Modifier.fillMaxWidth())
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                OutlinedButton(onClick=vm::saveHostProfile,enabled=enabled,modifier=Modifier.weight(1f)){Text("保存")}
-                Button(onClick=vm::connect,enabled=enabled,modifier=Modifier.weight(1f)){Text("保存并连接")}
+                OutlinedButton(onClick=vm::saveHostProfile,enabled=enabled,modifier=Modifier.weight(1f)){Text(stringResource(R.string.save))}
+                Button(onClick=vm::connect,enabled=enabled,modifier=Modifier.weight(1f)){Text(stringResource(R.string.save_and_connect))}
             }
             if(running||vm.savingHost)LinearProgressIndicator(Modifier.fillMaxWidth())
             if(connected)TextButton(onClick={ vm.disconnectHost(vm.form.id) }){Text(stringResource(R.string.disconnect))}
@@ -177,7 +214,7 @@ internal fun connectionDiagnostics(state: CoreSnapshot): String = buildString {
     val host = state.hosts.find { it.id == state.selectedHost }
     append("host=${host?.username}@${host?.host}:${host?.port}\n")
     append("connection=${state.connection} step=${state.connectionStep}\n")
-    append("device=${state.deviceId} key=${state.deviceKey?.fingerprint}\nherdr=${state.herdrVersion} path=${state.herdrPath}\n")
+    append("device=${state.deviceId} key=${state.deviceKey?.fingerprint}\nbackend=${state.terminalBackend} herdr=${state.herdrVersion} path=${state.herdrPath}\n")
     append("agents=${state.agents.size} selected=${state.selectedAgent}\n")
     state.agents.find { it.id == state.selectedAgent }?.let { append("agent=${it.status} starting=${it.launchPending} managed_ready=${it.managedReady}\n") }
     state.failure?.let { append("error=${it.kind}: ${it.details}") }

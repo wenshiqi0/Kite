@@ -464,8 +464,8 @@ class WorkspaceRefinementPresentationTest {
             val snapshot = state?.copy(
                 hosts = listOf(first, second),
                 hostConnections = listOf(
-                    HostConnectionInfo(first.id, ConnectionStatus.CONNECTED, null, listOf(worker, newest, oldest), null, emptyList(), ordering),
-                    HostConnectionInfo(second.id, ConnectionStatus.CONNECTED, null, listOf(parent), null, emptyList(), ordering),
+                    HostConnectionInfo(first.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_TUI, null, listOf(worker, newest, oldest), null, emptyList(), ordering),
+                    HostConnectionInfo(second.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_TUI, null, listOf(parent), null, emptyList(), ordering),
                 ),
                 workspaceSessionSort = ordering,
                 workspaceSessionOrder = listOf(
@@ -1125,9 +1125,9 @@ class WorkspaceRefinementPresentationTest {
         val reading = usage()
         val hosts = listOf(
             HostAccountUsageInfo("owned-mac", "QA-Mac", HostAccountUsageStatus.READY,
-                listOf(ProviderAccountUsageInfo("codex", reading))),
+                listOf(ProviderAccountUsageInfo("codex", null, reading))),
             HostAccountUsageInfo("owned-linux", "QA-Linux", HostAccountUsageStatus.READY,
-                listOf(ProviderAccountUsageInfo("codex", reading.copy(updatedMs = reading.updatedMs!! + 1000)))),
+                listOf(ProviderAccountUsageInfo("codex", null, reading.copy(updatedMs = reading.updatedMs!! + 1000)))),
         )
         val requests = java.util.concurrent.atomic.AtomicInteger()
         overlay({ WorkspaceUsageDialog(load = {
@@ -1154,7 +1154,7 @@ class WorkspaceRefinementPresentationTest {
             UsageWindowInfo(64u, 10080uL, null), null, false, false)
         val reading = usage().copy(plan = null, buckets = listOf(pool), ordinaryUsageAllowed = null)
         val hosts = listOf(HostAccountUsageInfo("owned-source", "QA-Source", HostAccountUsageStatus.READY,
-            listOf(ProviderAccountUsageInfo("antigravity", reading))))
+            listOf(ProviderAccountUsageInfo("antigravity", null, reading))))
         overlay({ WorkspaceUsageDialog(load = { hosts }, close = {}) }) {
             waitFor("A shared pool clearly belongs to Antigravity") { find(text = "Antigravity · Claude / GPT 共享池") != null }
             assertNotNull(find(text = "Antigravity 内的 Claude / GPT 模型共用此额度"))
