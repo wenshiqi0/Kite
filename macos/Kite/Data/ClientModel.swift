@@ -89,17 +89,33 @@ struct ChatPaneState: Equatable {
     var failureDetails = ""
 }
 
+struct InboxNavigationRequest: Identifiable, Equatable {
+    let id = UUID()
+    let session: WorkspaceSessionKey
+    let noticeId: String?
+}
+
 @MainActor @Observable
 final class ClientModel {
     private static let hostAliasesKey = "hostAliases"
+    private static let notificationsEnabledKey = "notificationsEnabled"
     @ObservationIgnored private let defaults: UserDefaults
     private var hostAliases: [String: String]
     private(set) var snapshot: CoreSnapshot?
+    private(set) var notifications: [AgentNoticeInfo] = []
+    private(set) var handoffInProgress = false
+    private(set) var handoffNotice: String?
+    private(set) var navigationRequest: InboxNavigationRequest?
+    private(set) var showActiveConversationTrigger: UInt64 = 0
     private var transcript = ChatTimeline()
     private(set) var messageRevision: UInt64 = 0
     private(set) var chatPaneState = ChatPaneState()
     var chatEntries: [ChatEntry] { transcript.entries }
     var streamingMessageID: String? { chatPaneState.streamingMessageID }
+    var pendingActions: [InboxPendingActionInfo] { snapshot?.pendingActions ?? [] }
+    var pendingActionCount: Int { Int(snapshot?.pendingActionCount ?? 0) }
+    var unreadCount: Int { Int(snapshot?.unreadCount ?? 0) }
+    var inboxBadgeCount: Int { pendingActionCount > 0 ? pendingActionCount : unreadCount }
     private var nativeFailure: NativeFailure?
     private var dismissedNativeFailure: UUID?
     private var dismissedCoreFailure: ClientDiagnostic?
@@ -117,8 +133,28 @@ final class ClientModel {
     var showArchived = false
     var clipboardEnabled: Bool { didSet { defaults.set(clipboardEnabled, forKey: "clipboardEnabled") } }
     var muted: Bool { didSet { media.audio.muted = muted; defaults.set(muted, forKey: "muted") } }
+    var notificationsEnabled: Bool {
+        didSet {
+            defaults.set(notificationsEnabled, forKey: Self.notificationsEnabledKey)
+            if notificationsEnabled {
+                systemNotifications.requestAuthorizationIfNeeded()
+                refreshNotifications()
+            } else {
+                systemNotifications.removeAllDelivered()
+            }
+        }
+    }
     let media = MediaReceiver()
     @ObservationIgnored private var core: KiteCore?
+    @ObservationIgnored private let systemNotifications: SystemNotificationDelivering
+    @ObservationIgnored var onBadgeChange: ((Int, Int) -> Void)?
+    @ObservationIgnored var onRequestFocusWorkspace: (() -> Void)?
+    @ObservationIgnored var isWorkspaceSessionVisible: ((String, String) -> Bool)?
+    @ObservationIgnored private(set) var isViewingConversation = false
+    @ObservationIgnored private var lastNotificationRevision: UInt64?
+    @ObservationIgnored private var refreshingNotifications = false
+    @ObservationIgnored private var refreshNotificationsAgain = false
+    @ObservationIgnored private var handoffTempDirectories: [URL] = []
     @ObservationIgnored private var initialization: Task<Void, Never>?
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var windowFocused = false
@@ -238,6 +274,12 @@ final class ClientModel {
 
     func hostAlias(for id: String) -> String? { hostAliases[id] }
     func displayName(for host: HostRecord) -> String { hostAlias(for: host.id) ?? host.host }
+    func displayHostLabel(for hostId: String, fallback: String) -> String {
+        if let alias = hostAlias(for: hostId), !alias.isEmpty { return alias }
+        if !fallback.isEmpty { return fallback }
+        if let record = snapshot?.hosts.first(where: { $0.id == hostId }) { return record.host }
+        return hostId
+    }
     func displayMachine(for task: SubagentInfo) -> String? {
         task.hostId.flatMap { hostAlias(for: $0) } ?? task.machine
     }
@@ -245,12 +287,24 @@ final class ClientModel {
         host.host.localizedCaseInsensitiveContains(query) || hostAlias(for: host.id)?.localizedCaseInsensitiveContains(query) == true
     }
 
-    init(defaults: UserDefaults = .standard, core: KiteCore? = nil) {
+    init(
+        defaults: UserDefaults = .standard,
+        core: KiteCore? = nil,
+        systemNotifications: SystemNotificationDelivering? = nil
+    ) {
         self.defaults = defaults
         self.core = core
+        self.systemNotifications = systemNotifications ?? MacSystemNotificationCenter()
         hostAliases = defaults.dictionary(forKey: Self.hostAliasesKey) as? [String: String] ?? [:]
         clipboardEnabled = defaults.bool(forKey: "clipboardEnabled")
         muted = defaults.bool(forKey: "muted")
+        notificationsEnabled = defaults.object(forKey: Self.notificationsEnabledKey) as? Bool ?? true
+        self.systemNotifications.shouldSuppressPresentation = { [weak self] hostId, sessionId in
+            self?.isFocusedOnSession(hostId: hostId, sessionId: sessionId) ?? false
+        }
+        self.systemNotifications.onOpenTarget = { [weak self] hostId, sessionId, noticeId in
+            self?.requestNavigation(hostId: hostId, sessionId: sessionId, noticeId: noticeId)
+        }
         guard core == nil, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         let observer = StateObserver()
         observer.receive = { [weak self] next in Task { @MainActor in self?.accept(next) } }
@@ -273,6 +327,7 @@ final class ClientModel {
                 try await core.initialize(dataDirectory: folder.path, deviceName: "kite@macOS", legacy: LegacyData(source: "macos-v1", host: nil, trustedKeys: []))
                 accept(try core.snapshot())
                 clearNativeError(previousFailure)
+                if notificationsEnabled { systemNotifications.requestAuthorizationIfNeeded() }
                 try await core.restoreConnection()
             } catch { reportNativeError(String(describing: error), source: .initialization) }
         }
@@ -304,6 +359,7 @@ final class ClientModel {
         if previous != nextDestination {
             destinationGeneration &+= 1
             if case .conversation = nativeFailure?.source { nativeFailure = nil }
+            handoffNotice = nil
             let oldKey = DestinationKey(previous)
             let newKey = DestinationKey(nextDestination)
             if oldKey != newKey {
@@ -317,14 +373,165 @@ final class ClientModel {
             dismissedCoreFailure = nil
         }
         if questionReopenTarget?.request != next.question?.id { questionReopenTarget = nil }
+        let previousHost = snapshot?.selectedHost
+        let previousSession = snapshot?.selectedSession
         let changed = next.selectedHost != snapshot?.selectedHost || next.conversationContext != snapshot?.conversationContext
             || next.conversationRevision != snapshot?.conversationRevision
-        if previous.host != nextDestination.host || next.desktop.status != .streaming { desktopOperationRequested = false }
+        if previous.host != nextDestination.host || next.desktop.status != .streaming || next.connection != .connected {
+            desktopOperationRequested = false
+            if next.desktop.status != .streaming || next.connection != .connected {
+                media.input.cancel()
+            }
+        }
         snapshot = next
         if changed { synchronizeConversation() }
         refreshChatPaneState()
         let enableInput = desktopOperating && NSApp.isActive && windowFocused
         if media.input.enabled != enableInput { media.input.enabled = enableInput }
+        onBadgeChange?(pendingActionCount, unreadCount)
+        if next.initialized && (lastNotificationRevision != next.notificationRevision
+                                || previousHost != next.selectedHost
+                                || previousSession != next.selectedSession) {
+            lastNotificationRevision = next.notificationRevision
+            refreshNotifications()
+        }
+    }
+
+    func setViewingConversation(_ viewing: Bool) {
+        guard isViewingConversation != viewing else { return }
+        isViewingConversation = viewing
+        if viewing { workspaceVisibilityChanged() }
+    }
+
+    func workspaceVisibilityChanged() {
+        guard snapshot?.initialized == true else { return }
+        if let host = snapshot?.selectedHost, let session = snapshot?.selectedSession,
+           isFocusedOnSession(hostId: host, sessionId: session) {
+            markSessionNotificationsRead(hostId: host, sessionId: session)
+        } else {
+            refreshNotifications()
+        }
+    }
+
+    func isFocusedOnSession(hostId: String, sessionId: String) -> Bool {
+        if let check = isWorkspaceSessionVisible {
+            return check(hostId, sessionId)
+        }
+        return false
+    }
+
+    func requestNavigation(hostId: String, sessionId: String, noticeId: String? = nil) {
+        guard !hostId.isEmpty, !sessionId.isEmpty else { return }
+        navigationRequest = InboxNavigationRequest(
+            session: WorkspaceSessionKey(hostId: hostId, sessionId: sessionId),
+            noticeId: noticeId
+        )
+        onRequestFocusWorkspace?()
+    }
+
+    func consumeNavigationRequest(_ id: UUID) {
+        if navigationRequest?.id == id { navigationRequest = nil }
+    }
+
+    func requestShowActiveConversation() {
+        showActiveConversationTrigger &+= 1
+        onRequestFocusWorkspace?()
+    }
+
+    func dismissHandoffNotice() { handoffNotice = nil }
+
+    func refreshNotifications(nowMs: Int64? = nil) {
+        guard let core, snapshot?.initialized == true else { return }
+        if refreshingNotifications {
+            refreshNotificationsAgain = true
+            return
+        }
+        refreshingNotifications = true
+        Task { @MainActor in
+            defer {
+                refreshingNotifications = false
+                if refreshNotificationsAgain {
+                    refreshNotificationsAgain = false
+                    refreshNotifications()
+                }
+            }
+            let notices = core.notifications()
+            notifications = notices
+            let items = notices.map {
+                NotificationDeliveryItem(
+                    id: $0.id,
+                    hostId: $0.hostId,
+                    sessionId: $0.sessionId,
+                    createdMs: $0.createdMs,
+                    read: $0.read,
+                    alerted: $0.alerted
+                )
+            }
+            let plan = NotificationDeliveryPlanner.plan(
+                items: items,
+                nowMs: nowMs ?? Int64(Date().timeIntervalSince1970 * 1000),
+                notificationsEnabled: notificationsEnabled,
+                isFocusedOnSession: { [weak self] hostId, sessionId in
+                    self?.isFocusedOnSession(hostId: hostId, sessionId: sessionId) ?? false
+                }
+            )
+            let byID = Dictionary(uniqueKeysWithValues: notices.map { ($0.id, $0) })
+            if !plan.markReadAndAlerted.isEmpty {
+                systemNotifications.removeDelivered(ids: plan.markReadAndAlerted)
+                for id in plan.markReadAndAlerted {
+                    try? await core.acknowledgeNotification(id: id, read: true, alerted: true)
+                }
+            }
+            for id in plan.markAlertedOnly {
+                let alreadyRead = byID[id]?.read ?? false
+                try? await core.acknowledgeNotification(id: id, read: alreadyRead, alerted: true)
+            }
+            for id in plan.deliverIDs {
+                guard let notice = byID[id] else { continue }
+                let hostLabel = displayHostLabel(for: notice.hostId, fallback: notice.hostLabel)
+                let content = SystemNotificationContent(
+                    id: notice.id,
+                    hostId: notice.hostId,
+                    sessionId: notice.sessionId,
+                    title: notice.title.isEmpty ? tr("notice_title") : notice.title,
+                    subtitle: hostLabel,
+                    body: noticeKindLabel(notice.kind),
+                    threadId: "kite-agent-\(notice.hostId)"
+                )
+                if await systemNotifications.deliver(content) {
+                    try? await core.acknowledgeNotification(id: notice.id, read: false, alerted: true)
+                }
+            }
+            if !plan.markReadAndAlerted.isEmpty || !plan.markAlertedOnly.isEmpty || !plan.deliverIDs.isEmpty {
+                notifications = core.notifications()
+                if let latest = try? core.snapshot() { accept(latest) }
+            }
+        }
+    }
+
+    func markAllNotificationsRead() {
+        guard let core else { return }
+        systemNotifications.removeAllDelivered()
+        command(scoped: false) { [weak self] core in
+            try await core.markAllNotificationsRead()
+            guard let self else { return }
+            self.notifications = core.notifications()
+            if let latest = try? core.snapshot() { self.accept(latest) }
+        }
+    }
+
+    func markSessionNotificationsRead(hostId: String, sessionId: String) {
+        guard let core, !hostId.isEmpty, !sessionId.isEmpty else { return }
+        let deliveredToClear = notifications
+            .filter { $0.hostId == hostId && $0.sessionId == sessionId }
+            .map(\.id)
+        systemNotifications.removeDelivered(ids: deliveredToClear)
+        command(scoped: false) { [weak self] core in
+            try await core.markSessionNotificationsRead(hostId: hostId, sessionId: sessionId)
+            guard let self else { return }
+            self.notifications = core.notifications()
+            if let latest = try? core.snapshot() { self.accept(latest) }
+        }
     }
 
     private func refreshChatPaneState() {
@@ -480,6 +687,7 @@ final class ClientModel {
         return performChatAction(.sending, for: target, validate: { self.promptReady && self.hasDraftContent(text) }) { core in
             try await core.promptAgent(hostId: host, agentId: agent, text: text)
             self.clearSentDraft(original, for: target)
+            self.handoffNotice = nil
             if let blocking { self.questionDrafts.removeValue(forKey: blocking) }
         }
     }
@@ -674,8 +882,102 @@ final class ClientModel {
               state.desktop.status != .idle else { return }
         command(scoped: false) { try await $0.stopDesktop(hostId: host) }
     }
+    @discardableResult
+    func handoffDesktopToChat() async -> Bool {
+        guard !handoffInProgress, connected, let core, let hostId = snapshot?.selectedHost,
+              snapshot?.selectedSession != nil else { return false }
+        let target = destination
+        let generation = destinationGeneration
+        let wasOperating = desktopOperationRequested || snapshot?.desktop.takeover == true
+        releaseDesktopInput()
+        media.input.cancel()
+        handoffInProgress = true
+        handoffNotice = nil
+        defer { handoffInProgress = false }
+        if wasOperating {
+            try? await core.setTakeover(hostId: hostId, enabled: false)
+            if let latest = try? core.snapshot() { accept(latest) }
+        }
+        do {
+            let handoff = try await core.captureDesktopHandoff(hostId: hostId)
+            guard destination == target, generation == destinationGeneration else { return false }
+            var screenshotAttached = false
+            if handoff.available, let png = handoff.screenshotPng, !png.isEmpty,
+               let agent = target.agent, composerProvider?.attachments == true, attachmentSlots > 0, composerDraftReady {
+                if let fileURL = writeHandoffScreenshot(png, capturedMs: handoff.capturedMs) {
+                    do {
+                        try await core.uploadAttachment(
+                            hostId: hostId,
+                            agentId: agent,
+                            localPath: fileURL.path,
+                            name: fileURL.lastPathComponent,
+                            mime: "image/png",
+                            retryId: nil
+                        )
+                        if let latest = try? core.snapshot() { accept(latest) }
+                        screenshotAttached = true
+                    } catch {
+                        reportChatFailure(error, title: "chat_attachment_failed", for: target)
+                    }
+                }
+            }
+            guard destination == target, generation == destinationGeneration else { return false }
+            if handoff.available || (handoff.activeWindowTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) {
+                // Draft-only handoff: attach context into composer without ever auto-sending.
+                draft = formatDesktopHandoffDraft(
+                    existingDraft: draft,
+                    activeWindowTitle: handoff.activeWindowTitle,
+                    display: handoff.display,
+                    width: handoff.width > 0 ? handoff.width : nil,
+                    height: handoff.height > 0 ? handoff.height : nil,
+                    screenshotAttached: screenshotAttached
+                )
+            } else {
+                handoffNotice = tr("desktop_handoff_unavailable")
+            }
+            requestShowActiveConversation()
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            if generation == destinationGeneration {
+                reportChatFailure(error, title: "desktop_handoff_failed", for: target)
+            }
+            return false
+        }
+    }
+
+    private func writeHandoffScreenshot(_ data: Data, capturedMs: Int64) -> URL? {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("kite-handoff-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let stamp = capturedMs > 0 ? capturedMs : Int64(Date().timeIntervalSince1970 * 1000)
+            let url = directory.appendingPathComponent("desktop-handoff-\(stamp).png", isDirectory: false)
+            try data.write(to: url, options: .atomic)
+            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            handoffTempDirectories.append(directory)
+            while handoffTempDirectories.count > 5 {
+                let oldest = handoffTempDirectories.removeFirst()
+                try? manager.removeItem(at: oldest)
+            }
+            return url
+        } catch {
+            try? manager.removeItem(at: directory)
+            return nil
+        }
+    }
+
+    private func cleanupHandoffFiles() {
+        for directory in handoffTempDirectories {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        handoffTempDirectories.removeAll()
+    }
+
     func shutdown() async {
         lostFocus()
+        cleanupHandoffFiles()
         try? await core?.disconnectAll()
         media.detach()
     }

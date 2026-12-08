@@ -176,7 +176,7 @@ struct SessionEditor: View {
 }
 
 struct SettingsView: View {
-    static let windowSize = NSSize(width: 420, height: 420)
+    static let windowSize = NSSize(width: 420, height: 500)
 
     @Bindable var model: ClientModel
     var body: some View {
@@ -185,6 +185,10 @@ struct SettingsView: View {
                 Toggle(tr("clipboard_sync"), isOn: $model.clipboardEnabled)
                 Text(tr("clipboard_hint")).font(.caption).foregroundStyle(.secondary)
                 Toggle(tr("mute"), isOn: $model.muted)
+            }
+            Section(tr("notifications_settings")) {
+                Toggle(tr("notifications_enabled"), isOn: $model.notificationsEnabled)
+                Text(tr("notifications_hint")).font(.caption).foregroundStyle(.secondary)
             }
             Section(tr("device_identity")) {
                 Text(tr("identity_hint")).foregroundStyle(.secondary)

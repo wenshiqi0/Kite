@@ -28,6 +28,16 @@ struct ChatComposer: View {
                     }
                 }
             }
+            if let notice = model.handoffNotice {
+                HStack(spacing: 6) {
+                    Image(systemName: "display").foregroundStyle(.secondary)
+                    Text(notice).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button { model.dismissHandoffNotice() } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).font(.caption2).foregroundStyle(.secondary)
+                        .accessibilityLabel(tr("dismiss_error"))
+                }
+            }
             if let question = model.snapshot?.question, !question.fields.isEmpty {
                 let request = ChatRequestTarget(destination: target, request: question.id)
                 HStack {

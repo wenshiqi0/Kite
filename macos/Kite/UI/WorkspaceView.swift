@@ -7,9 +7,11 @@ struct WorkspaceView: View {
     let openDesktop: () -> Void
     let openLocalHost: () -> Void
     let openSettings: () -> Void
+    var openDesktopOperate: (() -> Void)? = nil
     @State var editor: HostDraft?
     @State private var creatingSession = false
     @State private var showingWorkspaceUsage = false
+    @State private var showingInbox = false
     @State private var sessionSearch = ""
     @State private var showingConversation = false
     @State private var opening: WorkspaceSessionKey?
@@ -56,23 +58,77 @@ struct WorkspaceView: View {
             if let pending = model.pendingHostKey { TrustSheet(model: model, pending: pending) }
         }
         .sheet(item: $taskSelection) { value in
-            AssociatedTaskSheet(model: model, selection: value, takeOver: openSession)
+            AssociatedTaskSheet(model: model, selection: value, takeOver: { openSession($0) })
+        }
+        .onChange(of: showingConversation, initial: true) { _, value in
+            model.setViewingConversation(value)
+        }
+        .onChange(of: model.navigationRequest?.id, initial: true) { _, _ in
+            guard let request = model.navigationRequest else { return }
+            model.consumeNavigationRequest(request.id)
+            showingInbox = false
+            openSession(request.session, markSessionRead: true)
+        }
+        .onChange(of: model.showActiveConversationTrigger) { _, _ in
+            guard model.selectedSession != nil else { return }
+            showingInbox = false
+            opening = nil
+            showingConversation = true
         }
     }
 
     private var listHeader: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Image(nsImage: KiteMark.image).renderingMode(.template).foregroundStyle(.orange).accessibilityHidden(true)
             Text(tr("sessions")).font(.title3.weight(.semibold))
             Spacer()
+            inboxButton
             Button { creatingSession = true } label: { Image(systemName: "square.and.pencil").font(.title3) }
                 .buttonStyle(.borderless).help(tr("new_session")).accessibilityLabel(tr("new_session"))
                 .disabled(!canCreateSession)
         }.padding(16)
     }
 
+    private var inboxButton: some View {
+        let pending = model.pendingActionCount
+        let unread = model.unreadCount
+        let count = model.inboxBadgeCount
+        return Button {
+            showingInbox.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: count > 0 ? "tray.full.fill" : "tray")
+                    .font(.title3)
+                    .foregroundStyle(pending > 0 ? Color.orange : count > 0 ? Color.accentColor : Color.primary)
+                if count > 0 {
+                    Text(WorkspaceStatusItem.badgeText(count: count))
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(pending > 0 ? Color.black : Color.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(pending > 0 ? Color.orange : Color.accentColor, in: Capsule())
+                }
+            }
+        }
+        .buttonStyle(.borderless)
+        .help(pending > 0
+            ? String(format: tr("inbox_badge_pending"), pending)
+            : unread > 0 ? String(format: tr("inbox_badge_unread"), unread) : tr("inbox_open"))
+        .accessibilityLabel(tr("inbox_title"))
+        .accessibilityValue(count > 0 ? WorkspaceStatusItem.badgeText(count: count) : "")
+        .accessibilityIdentifier("workspace-inbox-button")
+        .popover(isPresented: $showingInbox, arrowEdge: .bottom) {
+            InboxView(model: model) { key, _ in
+                showingInbox = false
+                openSession(key, markSessionRead: true)
+            }
+        }
+    }
+
     private var conversationHeader: some View {
-        HStack(spacing: 12) {
+        let desktopStatus = model.snapshot?.desktop.status ?? .idle
+        let desktopStreaming = desktopStatus == .streaming
+        return HStack(spacing: 10) {
             Button {
                 showingConversation = false
                 opening = nil
@@ -87,6 +143,7 @@ struct WorkspaceView: View {
                 }
             }
             Spacer(minLength: 0)
+            inboxButton
             if opening == nil, let state = model.snapshot, let hostID = state.selectedHost, let sessionID = state.selectedSession {
                 let parent = WorkspaceSessionKey(hostId: hostID, sessionId: sessionID)
                 if AssociatedTasks(parent: parent, in: state)?.hasContent == true {
@@ -107,9 +164,40 @@ struct WorkspaceView: View {
                 } label: { Image(systemName: paused ? "play.circle" : "pause.circle").font(.title3) }
                     .buttonStyle(.borderless).help(action).accessibilityLabel(action)
             }
-            Button(action: openDesktop) { Image(systemName: "display").font(.title3) }
-                .buttonStyle(.borderless).help(tr("open_desktop")).accessibilityLabel(tr("open_desktop"))
+            Button(action: openDesktop) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "display").font(.title3)
+                    if desktopStreaming {
+                        Circle()
+                            .fill(model.desktopOperating ? Color.orange : Color.green)
+                            .frame(width: 7, height: 7)
+                            .offset(x: 3, y: -2)
+                    }
+                }
+            }
+            .buttonStyle(.borderless)
+            .help(tr(desktopStreaming ? "focus_desktop_shortcut" : "open_desktop_shortcut"))
+            .accessibilityLabel(tr("open_desktop"))
+            .accessibilityIdentifier("chat-open-desktop")
+            .disabled(!model.connected || opening != nil || model.busy)
+            .contextMenu {
+                if let openDesktopOperate {
+                    Button(tr(model.desktopOperating ? "desktop_watch_now" : "desktop_operate_now"), action: openDesktopOperate)
+                        .disabled(!model.connected || opening != nil || model.busy)
+                }
+            }
+            if desktopStreaming, let openDesktopOperate {
+                Button(action: openDesktopOperate) {
+                    Image(systemName: model.desktopOperating ? "hand.raised.fill" : "cursorarrow.click.2")
+                        .font(.callout)
+                        .foregroundStyle(model.desktopOperating ? Color.orange : Color.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(tr(model.desktopOperating ? "desktop_watch_now" : "desktop_operate_now"))
+                .accessibilityLabel(tr("toggle_desktop_operate"))
+                .accessibilityIdentifier("chat-toggle-desktop-operate")
                 .disabled(!model.connected || opening != nil || model.busy)
+            }
         }.padding(.horizontal, 16).padding(.vertical, 12)
     }
 
@@ -141,6 +229,25 @@ struct WorkspaceView: View {
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .help(tr("session_sort")).accessibilityLabel(tr("session_sort"))
             }.padding(.horizontal, 16).padding(.vertical, 12)
+            if model.pendingActionCount > 0 {
+                Button { showingInbox = true } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                        Text(String(format: tr("inbox_pending_banner"), model.pendingActionCount))
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+                .accessibilityIdentifier("workspace-pending-banner")
+            }
             if rows.isEmpty {
                 emptyList(searching: !query.isEmpty)
             } else {
@@ -222,7 +329,7 @@ struct WorkspaceView: View {
         }.background(selected ? Color.cyan.opacity(0.07) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private func openSession(_ key: WorkspaceSessionKey) {
+    private func openSession(_ key: WorkspaceSessionKey, markSessionRead: Bool = false) {
         guard opening == nil, !model.busy else { return }
         let previousConversation = showingConversation
         taskSelection = nil
@@ -232,7 +339,13 @@ struct WorkspaceView: View {
             let opened = await model.open(key)
             guard opening == key else { return }
             opening = nil
-            if !opened { showingConversation = previousConversation }
+            if opened {
+                if markSessionRead {
+                    model.markSessionNotificationsRead(hostId: key.hostId, sessionId: key.sessionId)
+                }
+            } else {
+                showingConversation = previousConversation
+            }
         }
     }
 
@@ -293,7 +406,7 @@ struct WorkspaceView: View {
             Spacer(minLength: 0)
             ClientDiagnosticsButton(model: model)
             Button(action: openDesktop) { Image(systemName: "display") }
-                .buttonStyle(.plain).help(tr("open_desktop")).accessibilityLabel(tr("open_desktop"))
+                .buttonStyle(.plain).help(tr("open_desktop_shortcut")).accessibilityLabel(tr("open_desktop"))
                 .disabled(!model.connected || model.busy)
             Button(action: openSettings) { Image(systemName: "gearshape") }
                 .buttonStyle(.plain).help(tr("settings")).accessibilityLabel(tr("settings"))

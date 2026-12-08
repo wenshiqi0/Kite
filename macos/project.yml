@@ -37,6 +37,7 @@ targets:
       - sdk: CoreImage.framework
       - sdk: AVFoundation.framework
       - sdk: SystemConfiguration.framework
+      - sdk: UserNotifications.framework
     info:
       path: Kite/Info.plist
       properties:
