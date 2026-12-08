@@ -1,6 +1,6 @@
 # 主机节点、资源预算与运维能力规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-07
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-08
 > 相关提案：[RFC 0014](../../rfcs/0014-linux-host-node.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0017](../../rfcs/0017-agent-notifications.md)、[RFC 0018](../../rfcs/0018-live-node-upgrade.md)、[RFC 0019](../../rfcs/0019-agent-docs-and-linux-desktop.md)、[RFC 0022](../../rfcs/0022-host-resources-and-agent-budget.md)、[RFC 0028-docker](../../rfcs/0028-docker-linux-host.md)、[RFC 0029](../../rfcs/0029-macos-host.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)
 
 ## 1. 主机节点架构（Linux & macOS）
@@ -57,11 +57,13 @@
 
 ---
 
-## 5. Agent 通知与移动端回访（RFC 0017）
+## 5. Agent 通知与多端回访（RFC 0017）
 
-- Rust 持有通知事件身份、主机持久日志、移动端接收游标、去重逻辑与目标主机/会话验证；原生层负责系统通知渠道、权限与点击导航。
+- Rust 持有通知事件身份、主机持久日志、移动端接收游标、去重逻辑、跨主机实时待处理动作聚合与目标主机/会话验证；原生层负责系统通知渠道、权限与点击导航。
+- 宿主机 `notificationFacts` 覆盖 `codex`、`antigravity`、`ply`、`dsh` 与 `claude`，准确识别完成、审批、提问与失败终态而不丢失挂起交互。
+- 主机推送同时支持 FCM HTTP v1（`channel: "fcm"`，保持向后兼容）与无 GMS 自建 HTTP 通道（`channel: "ntfy"` / `"unifiedpush"`，严格校验 `https://` 或环回/Tailscale `http://`，`ntfy` 必须包含非空 topic 路径，有界重试与 404/410 自动清理）；主机侧隐私策略与可选 Bearer 凭据存放于私有 `0600` 非符号链接 `~/.config/kite/push.json`（经 `kite-setup push` 配置与诊断），默认 `generic` 锁屏安全模式，严禁在任何推送载荷或状态日志中携带提示词、消息正文、终端输出、命令参数或密钥。
 - 点击通知**仅导航打开对应主机与会话**，绝不自动执行审批、跳过问题或发送消息。
-- 后台保活连接收到的通知与进程被系统回收后的系统推送（如 FCM）必须分别验收，不能混作同一完成状态。
+- 后台保活连接收到的通知与进程被系统回收后的系统推送（如 FCM / `ntfy` / `unifiedpush`）必须分别验收，不能混作同一完成状态。
 
 ---
 
@@ -71,3 +73,4 @@
 - 文档正文仅维护一份于 [docs/agent/](../agent/index.md)，薄发现文件位于 [skills/kite/SKILL.md](../../skills/kite/SKILL.md)；按主题及调用方显式传入的 revision 渐进返回，不得维护全局“已读”状态假定。
 - Linux X11 桌面动作由应用层校验与选择目标，Bun/TypeScript 平台适配器实现具体观测、输入与 `argv` 级进程启动（禁止经 shell 自动解释命令）。
 - 截图保存为私有制品并以标准 PNG 图像块返回，不得用 base64 文本消耗模型上下文；无视觉能力的消费者必须如实声明限制。
+- 客户端 Chat ↔ Desktop 交接通过独立只读主机命令 `kite-node desktop-handoff`（别名 `kite-node desktop handoff`）返回有界 JSON 上下文（活动窗口元数据、尺寸、可选 `<= 2 MiB` PNG base64 与 SHA-256 及 `captured_ms`，在 macOS 或缺少 `DISPLAY`/X11 时优雅返回 `available: false`）；该命令**不得**暴露到 MCP `kite_desktop` 工具中，以防止 base64 数据污染 agent 模型上下文。

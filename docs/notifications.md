@@ -1,6 +1,6 @@
 # Agent notifications
 
-Kite records task completion, attention, pending questions and task failure on the Linux host. Android keeps a durable inbox under **⋮ → Notifications** (通知); tapping an entry opens its saved host and conversation. Opening a notification does not answer a question, approve a tool, resume an archived conversation or submit a new model turn. Existing SSH trust still applies.
+Kite records task completion, attention, pending questions and task failure on the Linux host across `codex`, `antigravity`, `ply`, `dsh`, and `claude` sessions. Clients present a first-class multi-host **Inbox** (Android top bar / drawer, macOS Menu Bar + workspace popover with `UNUserNotificationCenter`, and Windows sidebar) combining live **Pending Actions** (approvals and questions currently blocking agents across all connected hosts, clearing immediately when resolved) with durable notification events enriched with `host_label`, live `pending_action_count` + `unread_count` badges, and `mark_all_notifications_read` / `mark_session_notifications_read`. Tapping any inbox item or system notification only navigates to its saved `(host_id, session_id)` — it never answers a question, approves a tool, resumes an archived conversation or submits a new model turn. Existing SSH trust still applies.
 
 Allow Android's notification permission after connecting. The Notifications panel has an on/off switch and a link to Android's channel settings. Completion and attention use separate channels. Lockscreen content is generic; message bodies, prompts, terminal output and attachments are not included. A conversation currently being read is marked read without another system alert. Old bursts coalesce to the newest event for each conversation; the complete bounded inbox remains available.
 
@@ -11,11 +11,12 @@ The matching host and APK implement two paths with one event identity:
 | Path | Requirement | Behavior |
 | --- | --- | --- |
 | Pinned SSH | A maintained connection | Core fetches durable events, saves its cursor and deduplicates reconnects. The Android connection service uses the connected-device foreground type. |
-| FCM HTTP v1 | Working Google Play services, an Android Firebase app configuration, and host sender credentials | A high-priority data message starts the native messaging service after ordinary OS process reclamation. It persists the hint and posts the same system notification. A tap verifies the event and session over pinned SSH. |
+| FCM HTTP v1 (`channel: "fcm"`) | Working Google Play services, an Android Firebase app configuration, and host sender credentials | A high-priority data message starts the native messaging service after ordinary OS process reclamation. It persists the hint and posts the same system notification. A tap verifies the event and session over pinned SSH. |
+| Self-hosted / Zero-GMS (`channel: "ntfy"` / `"unifiedpush"`) | An `https://` endpoint (or loopback / Tailscale `http://` endpoint); `ntfy` requires a non-empty topic path | Works on devices without Google Play services. Host posts a bounded JSON wake-up payload (`version: 1`, `kite_notice_id`, `kind`, `host_id`, `session_id`, `created_ms`, plus optional non-body `host_label`/`session_title` only when host privacy mode is `labels`; default `generic` is lockscreen-safe). Retries are bounded and HTTP 404/410 removes stale registrations. |
 
 FCM delivery requires real project/device configuration. A Release without that configuration explicitly shows **System push not configured** and must not be treated as supporting notifications after process reclamation. The implementation uses the supported HTTP v1 AndroidConfig path; the newer AndroidConfigV2 API is currently a preview and is not required. No Analytics dependency is added.
 
-A system notification cannot bypass Android notification/channel restrictions or Settings → Force stop. Reopen after force stop. Google Play services and network availability are prerequisites for this FCM path; an OEM/UnifiedPush integration for devices without Play services remains a separate implementation.
+A system notification cannot bypass Android notification/channel restrictions or Settings → Force stop. Reopen after force stop. For devices without Google Play services, register a self-hosted `ntfy` or `unifiedpush` endpoint through Core's `register_push_channel` (in the Inbox push settings panel) and optionally configure host privacy mode / bearer auth via `kite-setup push configure`.
 
 ## Configure Android
 
@@ -34,7 +35,9 @@ Create a Google service account allowed to send FCM messages to the same project
 }
 ```
 
-Add this field to the existing Node configuration, retaining its node ID, paths, services and environment; do not replace the configuration with this fragment. Restart only `kite-node.service` and reconnect the phone. `~/.local/bin/kite-node status` reports the notification API/last successful scan and push configuration/device/retry counts without returning tokens. A configured path alone is not evidence that credentials or actual FCM delivery work.
+Add this field to the existing Node configuration, retaining its node ID, paths, services and environment; do not replace the configuration with this fragment. Restart only `kite-node.service` and reconnect the phone. `~/.local/bin/kite-node status` and `kite-setup push status` report notification API / last successful scan and push configuration / per-channel device / retry diagnostics without returning tokens, endpoints, or bearer secrets. A configured path alone is not evidence that credentials or actual push delivery work.
+
+For self-hosted (`ntfy` / `unifiedpush`) push, optional host settings (self-hosted toggle, `privacy_mode`: `"generic"` default or `"labels"`, optional `host_label`, and optional `bearer_token`) live in a private `0600` non-symlink file `~/.config/kite/push.json` (managed via `kite-setup push configure`). Loose file permissions fail closed without mutating the file. Prompts, message bodies, approval commands, and terminal output are never included in any push payload.
 
 The device registers over the existing authenticated SSH connection. Each host stores its private token registry and delivery cursor in the Node state directory. Node installs its matching `push-v1.py` adapter beside `backend-v5.py`. OAuth tokens are cached privately on that host; credentials never go into the APK, GitHub variables, logs or downloads. Sender calls are bounded, unsuccessful sends back off, and unregistered device tokens are removed. A rotated device token keeps the event cursor. Turning notifications off suppresses local delivery, revokes the active host registration and deletes the SDK token; other hosts remove the old token when FCM reports it unregistered.
 
