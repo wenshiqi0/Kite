@@ -258,5 +258,51 @@ mod tests {
                 .unwrap()
                 .contains("leak@example.com")
         );
+
+        // Cross-boundary wire round-trip: host_node JSON -> core AccountUsageRow & ControlRoomSummary
+        let wire_bytes = serde_json::to_vec(&rows).unwrap();
+        let parsed = crate::core::parse_host_account_usage(&wire_bytes).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].provider, "claude");
+        assert_eq!(parsed[0].account_label.as_deref(), Some("Max-Work"));
+        assert_eq!(parsed[0].usage.plan.as_deref(), Some("max"));
+        assert_eq!(parsed[0].usage.status, Status::Unavailable);
+        assert_eq!(parsed[0].usage.unavailable, Unavailable::NoData);
+        assert_eq!(parsed[1].provider, "codex");
+        assert_eq!(parsed[1].account_label, None);
+        assert_eq!(parsed[1].usage.status, Status::Ready);
+        let control_room = crate::core::ControlRoomSummary {
+            connected_hosts: 1,
+            total_hosts: 1,
+            working_sessions: 0,
+            blocked_sessions: 0,
+            pending_action_count: 0,
+            unread_count: 0,
+            recommended_host_id: Some("host-1".into()),
+            hosts: vec![crate::core::ControlRoomHostSummary {
+                host_id: "host-1".into(),
+                host_label: "wen-h255".into(),
+                address: "100.68.139.34:22".into(),
+                connection: crate::core::ConnectionPhase::Connected,
+                terminal_backend: crate::core::TerminalBackendKind::None,
+                active_sessions: 0,
+                working_sessions: 0,
+                blocked_sessions: 0,
+                pending_action_count: 0,
+                unread_count: 0,
+                placement_score: None,
+                telemetry: None,
+                account_usage_status: crate::core::HostAccountUsageStatus::Ready,
+                providers_usage: parsed,
+                usage_updated_ms: Some(1_000),
+            }],
+        };
+        assert_eq!(control_room.hosts[0].providers_usage.len(), 2);
+        assert_eq!(
+            control_room.hosts[0].providers_usage[0]
+                .account_label
+                .as_deref(),
+            Some("Max-Work")
+        );
     }
 }

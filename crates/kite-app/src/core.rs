@@ -37,6 +37,8 @@ use tokio::{
     task::JoinHandle,
 };
 mod account_usage;
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use account_usage::parse_host_account_usage;
 pub use account_usage::{HostAccountUsage, HostAccountUsageStatus};
 mod client;
 pub mod clipboard;
@@ -52,6 +54,11 @@ pub(crate) use desktop_handoff::parse_handoff_response;
 pub use desktop_handoff::{DesktopHandoffContext, MAX_HANDOFF_SCREENSHOT_BYTES};
 mod worktrees;
 pub use worktrees::{CreateWorktreeRequest, Worktree, WorktreeInventory, WorktreeRepo};
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use worktrees::{
+    build_create_worktree_payload, build_remove_worktree_payload, parse_create_worktree_response,
+    parse_remove_worktree_response, parse_worktrees_list,
+};
 mod key;
 mod live;
 pub use conversation::{ConversationDelta, ConversationEdit, HistoryStatus, ItemRef, SharedItems};
@@ -956,9 +963,7 @@ impl AppCore {
         }
         let node = composer::require_node(&ssh).await?;
         let host = configured_host(host, &node)?;
-        let declared_herdr_free = node["terminalBackend"].as_str() == Some("none")
-            || (node["configurationApi"] == 1
-                && node["configuration"]["herdr"]["executable"].is_null());
+        let declared_herdr_free = is_declared_herdr_free(&node);
         let checked = if declared_herdr_free {
             kite_herdr::TerminalBackendCheck::none()
         } else {
@@ -2941,7 +2946,12 @@ impl AppCore {
     }
 }
 
-fn configured_host(host: &Host, node: &serde_json::Value) -> Result<Host, AppError> {
+pub(crate) fn is_declared_herdr_free(node: &serde_json::Value) -> bool {
+    node["terminalBackend"].as_str() == Some("none")
+        || (node["configurationApi"] == 1 && node["configuration"]["herdr"]["executable"].is_null())
+}
+
+pub(crate) fn configured_host(host: &Host, node: &serde_json::Value) -> Result<Host, AppError> {
     let mut host = host.clone();
     if node["configurationApi"] != 1 {
         return Ok(host);

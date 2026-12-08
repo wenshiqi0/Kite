@@ -415,5 +415,41 @@ elif sub == "remove":
             .await
             .unwrap();
         assert_eq!(removed["removed"], true);
+
+        // Cross-boundary wire round-trip: core builders -> host_node validators/exec -> core parsers
+        let listed_bytes = serde_json::to_vec(&listed).unwrap();
+        let inventory = crate::core::parse_worktrees_list("host-1".into(), &listed_bytes).unwrap();
+        assert_eq!(inventory.host_id, "host-1");
+        assert_eq!(inventory.roots, vec!["/ws"]);
+        assert_eq!(inventory.repos[0].repo_root, "/ws/demo");
+
+        let create_payload =
+            crate::core::build_create_worktree_payload(&crate::core::CreateWorktreeRequest {
+                repo_root: "/ws/demo".into(),
+                branch: "feat/cross-boundary".into(),
+                base_ref: Some("origin/main".into()),
+                path: Some("/ws/demo-wt".into()),
+                create_branch: true,
+            })
+            .unwrap();
+        let create_json: Value = serde_json::from_slice(&create_payload).unwrap();
+        let created_wire = create(&c, &create_json).await.unwrap();
+        let created_core = crate::core::parse_create_worktree_response(
+            &serde_json::to_vec(&created_wire).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created_core.path, "/ws/demo-wt");
+        assert_eq!(created_core.branch, "feat/cross-boundary");
+        assert!(created_core.linked);
+
+        let remove_payload =
+            crate::core::build_remove_worktree_payload("/ws/demo-wt", true).unwrap();
+        let remove_json: Value = serde_json::from_slice(&remove_payload).unwrap();
+        let removed_wire = remove(&c, &remove_json).await.unwrap();
+        let removed_path = crate::core::parse_remove_worktree_response(
+            &serde_json::to_vec(&removed_wire).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(removed_path, "/ws/demo-wt");
     }
 }

@@ -1827,6 +1827,19 @@ mod tests {
             json!(["herdr_tui", "herdr_core", "none"])
         );
         assert!(status["configuration"]["herdr"]["executable"].is_null());
+        // Cross-boundary check: Core parses live Herdr-free status cleanly.
+        let saved_host = kite_store::Host {
+            id: "host-1".into(),
+            host: "127.0.0.1".into(),
+            port: 22,
+            username: "user".into(),
+            herdr_path: Some("/old/herdr".into()),
+            stream_host: None,
+            sunshine_port: 47989,
+        };
+        let free_host = crate::core::configured_host(&saved_host, &status).unwrap();
+        assert!(free_host.herdr_path.is_none());
+        assert!(crate::core::is_declared_herdr_free(&status));
 
         task.abort();
         let _ = task.await;
@@ -1850,6 +1863,10 @@ mod tests {
             PathBuf::from(advertised),
             fs::canonicalize(&trusted_hc).unwrap()
         );
+        // Cross-boundary check: Core parses live herdr_core status cleanly.
+        let core_hc_host = crate::core::configured_host(&saved_host, &hc_status).unwrap();
+        assert_eq!(core_hc_host.herdr_path.as_deref(), Some(advertised));
+        assert!(!crate::core::is_declared_herdr_free(&hc_status));
         validate_args(
             &hc_cfg,
             &NodeRequest {
