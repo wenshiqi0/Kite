@@ -123,6 +123,16 @@ impl NotificationInbox {
             .count()
             .min(u32::MAX as usize) as u32
     }
+    pub(super) fn unread_counts_by_host(&self) -> BTreeMap<String, u32> {
+        let mut counts = BTreeMap::new();
+        for item in &self.items {
+            if !item.read {
+                let entry = counts.entry(item.host_id.clone()).or_insert(0u32);
+                *entry = entry.saturating_add(1);
+            }
+        }
+        counts
+    }
     pub(super) fn valid(&self) -> bool {
         self.version == 1
             && self.items.len() <= 200
@@ -401,6 +411,7 @@ impl AppCore {
                 machine: snapshot.machine,
                 connection: snapshot.connection,
                 connection_step: snapshot.connection_step,
+                terminal_backend: snapshot.terminal_backend,
                 failure: None,
                 resources: None,
                 sessions: Vec::new(),

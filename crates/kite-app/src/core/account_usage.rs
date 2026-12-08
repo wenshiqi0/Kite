@@ -1,5 +1,5 @@
 use super::*;
-use crate::ProviderAccountUsage;
+use kite_agent::usage::AccountUsageRow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostAccountUsageStatus {
@@ -13,13 +13,11 @@ pub struct HostAccountUsage {
     pub host_id: String,
     pub host: String,
     pub status: HostAccountUsageStatus,
-    pub providers: Vec<ProviderAccountUsage>,
+    pub providers: Vec<AccountUsageRow>,
 }
 
 impl AppCore {
-    pub(super) async fn read_host_account_usage(
-        &self,
-    ) -> Result<Vec<ProviderAccountUsage>, AppError> {
+    pub(super) async fn read_host_account_usage(&self) -> Result<Vec<AccountUsageRow>, AppError> {
         let generation = self.generation.load(Ordering::SeqCst);
         let connection = self.connection()?;
         let output = tokio::time::timeout(
@@ -36,7 +34,7 @@ impl AppCore {
         {
             return Err(AppError::State("host account usage unavailable".into()));
         }
-        let profiles: Vec<ProviderAccountUsage> = serde_json::from_slice(&output.stdout)
+        let mut profiles: Vec<AccountUsageRow> = serde_json::from_slice(&output.stdout)
             .map_err(|_| AppError::State("invalid host account usage".into()))?;
         if profiles.len() > 16
             || profiles.iter().any(|row| {
@@ -44,6 +42,12 @@ impl AppCore {
             })
         {
             return Err(AppError::State("host account usage exceeds limits".into()));
+        }
+        for row in &mut profiles {
+            if let Some(label) = row.account_label.as_deref() {
+                row.account_label = kite_agent::usage::sanitize_account_label(Some(label))
+                    .map_err(|_| AppError::State("invalid account usage label".into()))?;
+            }
         }
         Ok(profiles)
     }
