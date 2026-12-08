@@ -804,7 +804,9 @@ internal sealed class MainWindow : Window
         void Rebuild()
         {
             var summary = InboxSnapshotSummary.FromSnapshot(state);
-            string signature = $"{filter}|{summary.PendingActionCount}|{summary.UnreadCount}|{summary.NotificationProblem}|{state.Field("pending_actions").GetRawText()}|{lastNotificationRevision}|{cachedNotices.Count}|{cachedNotices.Count(n => !n.Read)}";
+            var pendingEl = state.Field("pending_actions");
+            string pendingRaw = pendingEl.ValueKind == JsonValueKind.Undefined ? "" : pendingEl.GetRawText();
+            string signature = $"{filter}|{summary.PendingActionCount}|{summary.UnreadCount}|{summary.NotificationProblem}|{pendingRaw}|{lastNotificationRevision}|{cachedNotices.Count}|{cachedNotices.Count(n => !n.Read)}";
             if (signature == lastInboxSignature) return;
             lastInboxSignature = signature;
             topPanel.Children.Clear();
@@ -923,12 +925,18 @@ internal sealed class MainWindow : Window
     {
         if (handoffBusy || client is null || HostId.Length == 0 || SessionId.Length == 0 || state.Text("connection") != "Connected") return;
         string host = HostId, agent = AgentId, origin = context;
-        LoseInput();
+        bool wasTakeover = input?.Enabled == true || state.Field("desktop").Flag("takeover");
+        input?.Release();
         handoffBusy = true;
         handoffButton.IsEnabled = false;
         status.Text = Strings.DesktopHandoffInProgress;
         try
         {
+            if (wasTakeover)
+            {
+                await Safe(new { op = "set_takeover", host_id = host, enabled = false });
+                if (context != origin) return;
+            }
             var handoff = await Core.CaptureDesktopHandoffAsync(host);
             if (context != origin) return;
             bool screenshotAttached = false;
