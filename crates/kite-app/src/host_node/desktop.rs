@@ -1,8 +1,12 @@
 //! Validated local desktop commands; Bun owns only X11/platform mechanics.
 use super::*;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_IMAGE: u64 = 8 * 1024 * 1024;
+pub const MAX_HANDOFF_IMAGE: usize = 2 * 1024 * 1024;
+const MAX_HANDOFF_BASE64: usize = MAX_HANDOFF_IMAGE.div_ceil(3) * 4;
+const MAX_HANDOFF_STDOUT: usize = 3 * 1024 * 1024 + 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -226,6 +230,160 @@ pub async fn execute(config: &Config, request: Request) -> Result<Value> {
     Ok(value["result"].clone())
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
+}
+
+fn unavailable_handoff(reason: &str, backend: &str) -> Value {
+    json!({
+        "available": false,
+        "reason": reason,
+        "backend": backend,
+        "captured_ms": now_ms(),
+    })
+}
+
+fn validate_handoff_result(mut result: Value) -> Result<Value> {
+    let Some(obj) = result.as_object_mut() else {
+        return Err(Error::Protocol("invalid desktop handoff response"));
+    };
+    let available = obj
+        .get("available")
+        .and_then(Value::as_bool)
+        .ok_or(Error::Protocol("desktop handoff missing availability"))?;
+    if !obj.get("backend").is_some_and(Value::is_string) {
+        obj.insert(
+            "backend".into(),
+            json!(if cfg!(target_os = "macos") {
+                "macos"
+            } else {
+                "x11"
+            }),
+        );
+    }
+    if !obj.get("captured_ms").is_some_and(Value::is_i64) {
+        obj.insert("captured_ms".into(), json!(now_ms()));
+    }
+    if let Some(encoded) = obj
+        .get("screenshot_png_base64")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        if !available || encoded.len() > MAX_HANDOFF_BASE64 {
+            return Err(Error::Protocol("desktop handoff screenshot exceeds limit"));
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded.as_bytes())
+            .map_err(|_| Error::Protocol("invalid desktop handoff base64"))?;
+        if decoded.len() > MAX_HANDOFF_IMAGE || !decoded.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(Error::Protocol("invalid desktop handoff PNG"));
+        }
+        let valid_sha = obj
+            .get("screenshot_sha256")
+            .and_then(Value::as_str)
+            .is_some_and(|sha| {
+                sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+        if !valid_sha {
+            return Err(Error::Protocol("invalid desktop handoff sha256"));
+        }
+    } else if obj
+        .get("screenshot_png_base64")
+        .is_some_and(|v| !v.is_null())
+    {
+        return Err(Error::Protocol("invalid desktop handoff screenshot field"));
+    }
+    Ok(result)
+}
+
+pub async fn handoff(config: &Config) -> Result<Value> {
+    if cfg!(target_os = "macos") {
+        return Ok(unavailable_handoff(
+            "agent_desktop_actions_unavailable_on_macos",
+            "macos",
+        ));
+    }
+    if config
+        .environment
+        .get("DISPLAY")
+        .is_none_or(String::is_empty)
+    {
+        return Ok(unavailable_handoff("display_not_configured", "x11"));
+    }
+    let directory = config
+        .socket
+        .parent()
+        .ok_or(Error::Config("missing node directory"))?
+        .join("desktop-artifacts");
+    let mut command = Command::new(&config.bun);
+    command
+        .arg(&config.backend)
+        .arg("desktop")
+        .env_remove("DISPLAY")
+        .env_remove("XAUTHORITY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .envs(&config.environment)
+        .env("KITE_DESKTOP_ARTIFACTS", directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let value: Value = tokio::time::timeout(Duration::from_secs(25), async {
+        let mut child = command.spawn()?;
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or(Error::Protocol("desktop input unavailable"))?;
+        input
+            .write_all(&serde_json::to_vec(&json!({"action": "handoff"}))?)
+            .await?;
+        input.shutdown().await?;
+        drop(input);
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()
+            .ok_or(Error::Protocol("desktop output unavailable"))?
+            .take((MAX_HANDOFF_STDOUT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > MAX_HANDOFF_STDOUT {
+            return Err(Error::Protocol("desktop handoff result too large"));
+        }
+        if !child.wait().await?.success() {
+            return Err(Error::Protocol("desktop adapter exited"));
+        }
+        Ok::<Value, Error>(serde_json::from_slice(&bytes)?)
+    })
+    .await
+    .map_err(|_| Error::Protocol("desktop handoff timed out"))??;
+    if value["ok"] != true {
+        let code = value["error"].as_str().unwrap_or("desktop_adapter_failed");
+        if matches!(
+            code,
+            "display_not_configured"
+                | "x11_unavailable"
+                | "wayland_session_unsupported"
+                | "libx11_missing"
+                | "unsupported_x11_architecture"
+        ) {
+            return Ok(unavailable_handoff(code, "x11"));
+        }
+        return Err(Error::Remote(format!(
+            "desktop: {}",
+            code.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take(80)
+                .collect::<String>()
+        )));
+    }
+    validate_handoff_result(value["result"].clone())
+}
+
 pub fn image(socket: &Path, value: &Value) -> Result<Option<Vec<u8>>> {
     if value["unchanged"] == true || value.get("path").is_none() {
         return Ok(None);
@@ -392,10 +550,74 @@ mod tests {
             execute(&config, Request::Status).await.unwrap()["available"],
             false
         );
+        let snap = handoff(&config).await.unwrap();
+        assert_eq!(snap["available"], false);
+        assert_eq!(snap["reason"], "display_not_configured");
+        assert_eq!(snap["backend"], "x11");
+        assert!(snap["captured_ms"].as_i64().is_some_and(|ms| ms > 0));
         assert!(
             execute(&config, Request::Move { x: 1, y: 1 })
                 .await
                 .is_err()
+        );
+    }
+    #[test]
+    fn desktop_handoff_validates_png_magic_sha256_and_size_bounds() {
+        let valid_png = b"\x89PNG\r\n\x1a\nfake-body";
+        let valid_b64 = base64::engine::general_purpose::STANDARD.encode(valid_png);
+        let ok = validate_handoff_result(json!({
+            "available": true,
+            "backend": "x11",
+            "display": ":10",
+            "width": 1280,
+            "height": 720,
+            "active_window": {"id": "0x1", "title": "Terminal", "x": 0, "y": 0, "width": 800, "height": 600},
+            "screenshot_png_base64": valid_b64,
+            "screenshot_sha256": "a".repeat(64),
+            "captured_ms": 12345
+        }))
+        .unwrap();
+        assert_eq!(ok["available"], true);
+        assert_eq!(ok["active_window"]["title"], "Terminal");
+
+        // Reject non-PNG bytes
+        let bad_png = base64::engine::general_purpose::STANDARD.encode(b"not-a-png");
+        assert!(
+            validate_handoff_result(json!({
+                "available": true,
+                "backend": "x11",
+                "screenshot_png_base64": bad_png,
+                "screenshot_sha256": "a".repeat(64),
+                "captured_ms": 12345
+            }))
+            .is_err()
+        );
+
+        // Reject oversized PNG (> 2 MiB)
+        let mut huge = b"\x89PNG\r\n\x1a\n".to_vec();
+        huge.resize(MAX_HANDOFF_IMAGE + 1, 0);
+        let huge_b64 = base64::engine::general_purpose::STANDARD.encode(&huge);
+        assert!(
+            validate_handoff_result(json!({
+                "available": true,
+                "backend": "x11",
+                "screenshot_png_base64": huge_b64,
+                "screenshot_sha256": "a".repeat(64),
+                "captured_ms": 12345
+            }))
+            .is_err()
+        );
+
+        // Reject invalid sha256
+        assert!(
+            validate_handoff_result(json!({
+                "available": true,
+                "backend": "x11",
+                "screenshot_png_base64": valid_b64,
+                "screenshot_sha256": "not-hex",
+                "captured_ms": 12345
+            }))
+            .is_err()
         );
     }
 }

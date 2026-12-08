@@ -105,16 +105,12 @@ export async function main(argv: string[]): Promise<void> {
   if (action === "push") {
     try {
       output(
-        await deliver(
-          string(argv[1]),
-          string(argv[2]),
-          object(parse((await input(65536)).toString())),
-        ),
+        await deliver(argv[1] ?? "", argv[2] ?? "", object(parse((await input(65536)).toString()))),
       );
     } catch {
       output({
         results: [],
-        problem: "push transport unavailable; check host credentials, project and network",
+        problem: "push transport unavailable; check host push configuration, endpoint and network",
       });
       process.exitCode = 1;
     }

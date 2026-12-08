@@ -4,6 +4,7 @@
 pub mod deps;
 pub mod host;
 pub mod outline;
+pub mod push;
 pub mod sunshine;
 pub mod tailscale;
 

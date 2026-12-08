@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { json, object, type SessionRecord } from "@kite/protocol";
+import { array, json, object, type SessionRecord, string } from "@kite/protocol";
 import { privateDir, same, startTicks } from "@kite/runtime";
+import { writeDelegatedInteraction } from "../src/acp-state";
 import {
   catalogRead,
   catalogWrite,
@@ -21,6 +23,7 @@ import {
   type LifecycleFact,
   lifecycleReap,
   managedLifecycleFact,
+  notificationFacts,
   reapOrphanedCodexOwners,
   sessionArchiveRelease,
 } from "../src/lifecycle";
@@ -634,5 +637,344 @@ esac
     await child.exited;
     if (codexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = codexHome;
+  }
+});
+
+test("notificationFacts covers codex, antigravity, ply, dsh, and claude with accurate terminal/approval/question facts", async () => {
+  const prevCodexHome = process.env.CODEX_HOME;
+  const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CODEX_HOME = join(root, "codex-home");
+  process.env.CLAUDE_CONFIG_DIR = join(root, "claude-home");
+
+  const servers: ReturnType<typeof createServer>[] = [];
+  const listenSocket = (sockPath: string) =>
+    new Promise<void>((resolve, reject) => {
+      const server = createServer();
+      server.once("error", reject);
+      server.listen(sockPath, () => {
+        servers.push(server);
+        resolve();
+      });
+    });
+
+  try {
+    // 1) Managed harness providers: antigravity (failed turn!), ply (ask_question!), dsh (blocked approval!)
+    const agyThread = crypto.randomUUID();
+    const plyThread = crypto.randomUUID();
+    const dshThread = crypto.randomUUID();
+
+    const setupManaged = async (
+      provider: "antigravity" | "ply" | "dsh",
+      id: string,
+      thread: string,
+      status: string,
+      turnId: string,
+      historyLines: unknown[],
+    ): Promise<SessionRecord> => {
+      const dir = privateDir(harnessDirectory(thread));
+      writeFileSync(
+        join(dir, "session.json"),
+        JSON.stringify({
+          id,
+          thread,
+          provider,
+          route: "fixture",
+          cwd: root,
+          title: `${provider} session`,
+          command: ["fixture"],
+          model: "fixture",
+        }),
+      );
+      writeFileSync(
+        join(dir, "state.json"),
+        JSON.stringify({
+          protocol: 2,
+          status,
+          revision: 3,
+          pid: process.pid,
+          start_ticks: startTicks(process.pid),
+          turn_id: turnId,
+        }),
+      );
+      writeFileSync(
+        join(dir, "history.jsonl"),
+        `${historyLines.map((line) => JSON.stringify(line)).join("\n")}\n`,
+      );
+      await listenSocket(join(dir, "owner.sock"));
+      return {
+        id,
+        provider,
+        title: `${provider} session`,
+        pane_id: `kite-harness-${thread}`,
+        terminal_id: `kite-harness-${thread}`,
+        archived: false,
+        reference: { source: "kite:harness", agent: provider, kind: "id", value: thread },
+      };
+    };
+
+    // antigravity failed turn: owner.ts writes failed:true with no error field; questionRecords must not mask it as completed!
+    const agyRecord = await setupManaged(
+      "antigravity",
+      "1".repeat(32),
+      agyThread,
+      "failed",
+      "turn-agy-fail",
+      [
+        {
+          id: "turn-agy-fail:task_complete",
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "turn-agy-fail", failed: true },
+        },
+      ],
+    );
+
+    // ply session with unanswered Run ask_question + completed turn
+    const plyRecord = await setupManaged(
+      "ply",
+      "2".repeat(32),
+      plyThread,
+      "done",
+      "turn-ply-done",
+      [
+        {
+          id: "turn-ply-done:q1",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "turn-ply-done:q1",
+            name: "Run ask_question",
+            arguments: JSON.stringify({
+              questions: [{ question: "Ship to staging?", options: ["Yes", "No"] }],
+            }),
+          },
+        },
+        {
+          id: "turn-ply-done:task_complete",
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "turn-ply-done", failed: false },
+        },
+      ],
+    );
+
+    // dsh session blocked on approval
+    const dshRecord = await setupManaged(
+      "dsh",
+      "3".repeat(32),
+      dshThread,
+      "blocked",
+      "turn-dsh-1",
+      [],
+    );
+    writeDelegatedInteraction(dshRecord, {
+      kind: "approval",
+      id: "dsh-req-1",
+      turnId: "turn-dsh-1",
+      command: "cargo test",
+      cwd: root,
+    });
+
+    // 2) Codex session with async question + rollout under CODEX_HOME/sessions
+    const codexThreadId = crypto.randomUUID();
+    const codexSessionsDir = privateDir(join(process.env.CODEX_HOME, "sessions"));
+    writeFileSync(
+      join(codexSessionsDir, `rollout-2026-12-08-${codexThreadId}.jsonl`),
+      `${[
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "codex-q1",
+            name: "request_user_input_async",
+            arguments: JSON.stringify({ questions: [{ title: "Pick branch?" }] }),
+          },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "codex-q1",
+            output: JSON.stringify({ accepted: true }),
+          },
+        }),
+      ].join("\n")}\n`,
+    );
+    const codexRecord: SessionRecord = {
+      id: "4".repeat(32),
+      provider: "codex",
+      title: "Codex session",
+      pane_id: "w1:p1",
+      terminal_id: "term-codex",
+      archived: false,
+      reference: { source: "herdr:codex", agent: "codex", kind: "id", value: codexThreadId },
+    };
+
+    // 3) Claude session with unanswered AskUserQuestion in Claude JSONL
+    const claudeThreadId = crypto.randomUUID();
+    const claudeProjectDir = privateDir(join(process.env.CLAUDE_CONFIG_DIR, "projects", "demo"));
+    const claudeFile = join(claudeProjectDir, `${claudeThreadId}.jsonl`);
+    writeFileSync(
+      claudeFile,
+      `${JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_ask_1",
+              name: "AskUserQuestion",
+              input: {
+                questions: [
+                  {
+                    question: "Which target environment?",
+                    options: [{ label: "STG" }, { label: "PRD" }],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      })}\n`,
+    );
+    const claudeRecord: SessionRecord = {
+      id: "5".repeat(32),
+      provider: "claude",
+      title: "Claude session",
+      pane_id: "w2:p1",
+      terminal_id: "term-claude",
+      archived: false,
+      reference: { source: "herdr:claude", agent: "claude", kind: "path", value: claudeFile },
+    };
+
+    // Draft session with empty terminal_id must not falsely match an agent
+    const emptyDraft: SessionRecord = {
+      id: "6".repeat(32),
+      provider: "claude",
+      title: "Unbound draft",
+      terminal_id: "",
+      archived: false,
+      reference: null,
+    };
+
+    await catalogWrite({
+      version: 1,
+      revision: 0,
+      sessions: [agyRecord, plyRecord, dshRecord, codexRecord, claudeRecord, emptyDraft],
+    });
+
+    const herdr = join(root, "herdr-parity");
+    const herdrAgents = [
+      {
+        agent: "codex",
+        terminal_id: "term-codex",
+        pane_id: "w1:p1",
+        agent_status: "working",
+        state_change_seq: 7,
+        agent_session: codexRecord.reference,
+      },
+      {
+        agent: "claude",
+        terminal_id: "term-claude",
+        pane_id: "w2:p1",
+        agent_status: "blocked",
+        state_change_seq: 9,
+        agent_session: claudeRecord.reference,
+      },
+      {
+        agent: "codex",
+        terminal_id: "",
+        pane_id: "w3:p1",
+        agent_status: "working",
+        state_change_seq: 1,
+        agent_session: null,
+      },
+    ];
+    writeFileSync(
+      herdr,
+      `#!/bin/sh\nread -r req\nprintf '%s\\n' '${JSON.stringify({ id: "kite-backend", result: { agents: herdrAgents } })}'\n`,
+      { mode: 0o700 },
+    );
+
+    const out = object(await notificationFacts(herdr));
+    const facts = array(out.facts).map(object);
+    const byId = new Map(facts.map((f) => [string(f.session_id), f]));
+
+    // antigravity: authoritative failed:true preserved in controls
+    const agyFact = byId.get(agyRecord.id);
+    expect(agyFact).toBeDefined();
+    expect(agyFact?.lifecycle).toBe(true);
+    expect(string(agyFact?.controls)).toContain('"turn_id":"turn-agy-fail"');
+    expect(string(agyFact?.controls)).toContain('"failed":true');
+
+    // ply: Run ask_question retained AND completed terminal preserved
+    const plyFact = byId.get(plyRecord.id);
+    expect(plyFact).toBeDefined();
+    expect(string(plyFact?.controls)).toContain("Run ask_question");
+    expect(string(plyFact?.controls)).toContain('"failed":false');
+
+    // dsh: blocked with approval interaction
+    const dshFact = byId.get(dshRecord.id);
+    expect(dshFact).toBeDefined();
+    expect(dshFact?.status).toBe("blocked");
+    expect(object(dshFact?.interaction)).toMatchObject({
+      kind: "approval",
+      id: "dsh-req-1",
+      command: "cargo test",
+    });
+
+    // codex: async question preserved in controls
+    const codexFact = byId.get(codexRecord.id);
+    expect(codexFact).toBeDefined();
+    expect(codexFact?.lifecycle).toBe(true);
+    expect(string(codexFact?.controls)).toContain("request_user_input_async");
+
+    // claude: unanswered AskUserQuestion surfaced as question + interaction
+    const claudeFact = byId.get(claudeRecord.id);
+    expect(claudeFact).toBeDefined();
+    expect(claudeFact?.lifecycle).toBe(false);
+    expect(claudeFact?.status).toBe("question");
+    expect(object(claudeFact?.interaction)).toMatchObject({
+      kind: "question",
+      id: "toolu_ask_1",
+      question: "Which target environment?",
+    });
+    expect(string(claudeFact?.controls)).toContain("ask_question");
+
+    // Draft with empty terminal_id was NOT falsely matched
+    expect(byId.has(emptyDraft.id)).toBe(false);
+
+    // Once Claude receives tool_result for AskUserQuestion, pending question clears cleanly
+    writeFileSync(
+      claudeFile,
+      `${JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_ask_1",
+              name: "AskUserQuestion",
+              input: { questions: [{ question: "Which target environment?" }] },
+            },
+          ],
+        },
+      })}\n${JSON.stringify({
+        type: "user",
+        message: {
+          content: [{ type: "tool_result", tool_use_id: "toolu_ask_1", content: "STG" }],
+        },
+      })}\n`,
+    );
+    const afterReply = array(object(await notificationFacts(herdr)).facts)
+      .map(object)
+      .find((f) => f.session_id === claudeRecord.id);
+    expect(afterReply?.interaction).toBeUndefined();
+    expect(afterReply?.controls).toBe("");
+    expect(afterReply?.status).toBe("blocked");
+  } finally {
+    for (const s of servers) s.close();
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
   }
 });

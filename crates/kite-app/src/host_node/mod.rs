@@ -259,7 +259,7 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
             "version" | "--version" => {
                 println!(
                     "{}",
-                    json!({"version":version(),"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"resourceApi":if cfg!(target_os = "linux") {1} else {0}})
+                    json!({"version":version(),"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"resourceApi":if cfg!(target_os = "linux") {1} else {0}})
                 );
                 Ok(0)
             }
@@ -394,7 +394,18 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
                 mcp::serve(&socket).await?;
                 Ok(0)
             }
+            "desktop-handoff" => {
+                if args.len() != 1 {
+                    return Err(Error::Config("desktop-handoff accepts no arguments"));
+                }
+                println!("{}", rpc(&socket, NodeRequest::new("desktop-handoff")).await?);
+                Ok(0)
+            }
             "desktop" => {
+                if args.len() == 2 && args[1] == "handoff" {
+                    println!("{}", rpc(&socket, NodeRequest::new("desktop-handoff")).await?);
+                    return Ok(0);
+                }
                 let cli=desktop::cli(&args[1..])?;
                 let mut request=NodeRequest::new("desktop");request.params=serde_json::to_value(&cli.request)?;
                 let mut value=rpc(&socket,request).await?;
@@ -815,6 +826,7 @@ impl Node {
                     )
                     .await
             }
+            "desktop-handoff" => desktop::handoff(&self.config.current()?).await,
             "desktop" => {
                 desktop::execute(
                     &self.config.current()?,
@@ -823,11 +835,16 @@ impl Node {
                 .await
             }
             "upgrade" => upgrade::handover(self, request).await,
-            "push-register" => self.push_registry()?.register(
-                &request.params,
-                self.notification_journal()?.page(None)?.cursor,
-                self.config.push_service_account.is_some(),
-            ),
+            "push-register" => {
+                let config = self.config.current()?;
+                let host_push = push::HostPushConfig::load(&config);
+                self.push_registry()?.register(
+                    &request.params,
+                    self.notification_journal()?.page(None)?.cursor,
+                    config.push_service_account.is_some(),
+                    &host_push,
+                )
+            }
             "notification-get" => Ok(serde_json::to_value(
                 self.notification_journal()?
                     .event(request.params["id"].as_str().unwrap_or_default())?,
@@ -856,7 +873,12 @@ impl Node {
                 } else {
                     "degraded"
                 };
-                let mut status = json!({"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(self.config.push_service_account.is_some())),"pushProblem":self.push_problem,"services":services});
+                let host_push = push::HostPushConfig::load(&config);
+                let push_problem = self
+                    .push_problem
+                    .clone()
+                    .or_else(|| host_push.problem.clone());
+                let mut status = json!({"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
                 status["machine"] = machine.into();
                 status["configurationApi"] = 1.into();
                 status["configuration"] = config.public_configuration()?;
@@ -1559,5 +1581,52 @@ mod tests {
         assert_eq!(recovered["api"], API);
         second.abort();
         let _ = second.await;
+    }
+
+    #[tokio::test]
+    async fn desktop_handoff_and_zero_gms_push_work_over_the_real_node_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(root.path());
+        let path = c.socket.clone();
+        let task = tokio::spawn(serve(c));
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Desktop handoff gracefully reports unavailable when DISPLAY is unset
+        let handoff = rpc(&path, NodeRequest::new("desktop-handoff")).await.unwrap();
+        assert_eq!(handoff["available"], false);
+        assert_eq!(handoff["reason"], "display_not_configured");
+        assert_eq!(handoff["backend"], "x11");
+        assert!(handoff["captured_ms"].as_i64().is_some_and(|v| v > 0));
+
+        // Register zero-GMS ntfy channel over Tailscale HTTP without FCM service account
+        let mut reg = NodeRequest::new("push-register");
+        reg.params = json!({
+            "device_id": "android-1",
+            "host_id": "host-1",
+            "channel": "ntfy",
+            "endpoint": "http://100.68.139.34:8080/private-kite-topic"
+        });
+        let registered = rpc(&path, reg).await.unwrap();
+        assert_eq!(registered["configured"], true);
+        assert_eq!(registered["registered"], true);
+        assert_eq!(registered["channel"], "ntfy");
+        assert_eq!(registered["privacy_mode"], "generic");
+
+        // Status reflects channel counts and never leaks endpoint/topic
+        let status = rpc(&path, NodeRequest::new("status")).await.unwrap();
+        assert_eq!(status["desktopHandoffApi"], 1);
+        assert_eq!(status["push"]["configured"], true);
+        assert_eq!(status["push"]["fcm_configured"], false);
+        assert_eq!(status["push"]["self_hosted_enabled"], true);
+        assert_eq!(status["push"]["channels"]["ntfy"], 1);
+        assert_eq!(status["push"]["devices"], 1);
+        assert!(!status.to_string().contains("private-kite-topic"));
+
+        task.abort();
+        let _ = task.await;
     }
 }

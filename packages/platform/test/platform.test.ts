@@ -3,8 +3,15 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inflateSync } from "node:zlib";
 import { readJson } from "@kite/runtime";
-import { sessionEnvironment, x11Bytes } from "../src/desktop";
+import {
+  desktop,
+  encodeBoundedBgraPng,
+  MAX_HANDOFF_IMAGE,
+  sessionEnvironment,
+  x11Bytes,
+} from "../src/desktop";
 import { payload } from "../src/push";
 import {
   descendants,
@@ -144,4 +151,99 @@ test("sampling uses the user manager outside the app slice", async () => {
   ).toBe(manager);
   expect(await userManagerCgroup(undefined, lookup)).toBe(manager);
   expect(queries).toBe(2);
+});
+
+test("desktop handoff encodes valid bounded PNG and downscales when exceeding budget", () => {
+  // Construct deterministic noisy BGRA image so full-resolution PNG exceeds a tight byte cap.
+  const width = 128,
+    height = 128,
+    stride = width * 4,
+    raw = Buffer.alloc(stride * height);
+  let seed = 0x12345678;
+  for (let i = 0; i < raw.length; i += 4) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    raw[i] = seed & 0xff;
+    raw[i + 1] = (seed >>> 8) & 0xff;
+    raw[i + 2] = (seed >>> 16) & 0xff;
+    raw[i + 3] = 255;
+  }
+  const full = encodeBoundedBgraPng(raw, width, height, stride, MAX_HANDOFF_IMAGE);
+  expect(full.width).toBe(width);
+  expect(full.height).toBe(height);
+  expect(full.png.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+
+  // Decode IHDR/IDAT and verify Sub-filtered PNG reconstructs exact RGB pixels from BGRA input.
+  const idatOffset = 8 + 4 + 4 + 13 + 4; // signature + IHDR chunk
+  const idatLen = full.png.readUInt32BE(idatOffset);
+  expect(full.png.subarray(idatOffset + 4, idatOffset + 8).toString()).toBe("IDAT");
+  const inflated = inflateSync(full.png.subarray(idatOffset + 8, idatOffset + 8 + idatLen));
+  const rowBytes = 1 + width * 3;
+  expect(inflated.length).toBe(height * rowBytes);
+  const samplePoints: readonly [number, number][] = [
+    [0, 0],
+    [0, 1],
+    [17, 42],
+    [height - 1, width - 1],
+  ];
+  for (const [r, c] of samplePoints) {
+    const rowStart = r * rowBytes;
+    expect(inflated[rowStart]).toBe(1);
+    let pr = 0,
+      pg = 0,
+      pb = 0;
+    for (let x = 0; x <= c; x++) {
+      pr = (pr + (inflated[rowStart + 1 + x * 3] ?? 0)) & 0xff;
+      pg = (pg + (inflated[rowStart + 1 + x * 3 + 1] ?? 0)) & 0xff;
+      pb = (pb + (inflated[rowStart + 1 + x * 3 + 2] ?? 0)) & 0xff;
+    }
+    const src = r * stride + c * 4;
+    expect([pr, pg, pb]).toEqual([raw[src + 2] ?? 0, raw[src + 1] ?? 0, raw[src] ?? 0]);
+  }
+
+  // Force downscaling with a tight budget smaller than full-res PNG.
+  const budget = Math.max(1024, Math.floor(full.png.length / 2));
+  const scaled = encodeBoundedBgraPng(raw, width, height, stride, budget);
+  expect(scaled.png.length).toBeLessThanOrEqual(budget);
+  expect(scaled.width).toBeLessThan(width);
+  expect(scaled.height).toBeLessThan(height);
+  expect(scaled.png.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+
+  // Reject impossible byte cap cleanly.
+  expect(() => encodeBoundedBgraPng(raw, width, height, stride, 32)).toThrow(
+    "screenshot_too_large",
+  );
+});
+
+test("desktop handoff gracefully reports available:false when DISPLAY is unset or Wayland", async () => {
+  const prevDisplay = process.env.DISPLAY,
+    prevSession = process.env.XDG_SESSION_TYPE;
+  try {
+    delete process.env.DISPLAY;
+    delete process.env.XDG_SESSION_TYPE;
+    const missing = (await desktop({ action: "handoff" })) as Record<string, unknown>;
+    expect(missing.ok).toBe(true);
+    const missingResult = missing.result as Record<string, unknown>;
+    expect(missingResult.available).toBe(false);
+    expect(missingResult.reason).toBe(
+      process.platform === "darwin"
+        ? "agent_desktop_actions_unavailable_on_macos"
+        : "display_not_configured",
+    );
+    expect(typeof missingResult.captured_ms).toBe("number");
+
+    if (process.platform === "linux") {
+      process.env.DISPLAY = ":98765";
+      process.env.XDG_SESSION_TYPE = "wayland";
+      const wayland = (await desktop({ action: "handoff" })) as Record<string, unknown>;
+      expect(wayland.ok).toBe(true);
+      const waylandResult = wayland.result as Record<string, unknown>;
+      expect(waylandResult.available).toBe(false);
+      expect(waylandResult.reason).toBe("wayland_session_unsupported");
+    }
+  } finally {
+    if (prevDisplay === undefined) delete process.env.DISPLAY;
+    else process.env.DISPLAY = prevDisplay;
+    if (prevSession === undefined) delete process.env.XDG_SESSION_TYPE;
+    else process.env.XDG_SESSION_TYPE = prevSession;
+  }
 });
