@@ -14,14 +14,19 @@ import {
 } from "@kite/protocol";
 import { atomic, home, locked, privateDir, readJson, sha256 } from "@kite/runtime";
 import { codexThread, setCodexArchived } from "./codex-storage";
+import { normalizeRuntimeAttachment } from "./terminal-backend";
 export const catalogRoot = () => privateDir(join(home(), ".local/share/kite"));
 export const stateDir = () => privateDir(join(home(), ".local/state/kite/codex"));
 function deletionMarkers(record: SessionRecord): string[] {
   check(SESSION_ID.test(record.id), "invalid session ID");
   const names = [`id-${record.id}`];
   const ref = record.reference;
-  if (ref)
+  if (ref) {
     names.push(`ref-${sha256(JSON.stringify([ref.source, ref.agent, ref.kind, ref.value]))}`);
+    if ((ref.agent === "codex" || ref.agent === "claude") && ref.kind === "id") {
+      names.push(`cref-${sha256(JSON.stringify([ref.agent, ref.kind, ref.value]))}`);
+    }
+  }
   return names.map((name) => join(catalogRoot(), "deleted-sessions", name));
 }
 /** Markers contain no conversation content and fence stale discovery from every client. */
@@ -107,6 +112,13 @@ export async function catalogWrite(value: unknown): Promise<Catalog | { conflict
       else delete record.delegation;
       if (previous?.acp_selection) record.acp_selection = previous.acp_selection;
       else delete record.acp_selection;
+      if (record.runtime !== undefined && record.runtime !== null) {
+        record.runtime = normalizeRuntimeAttachment(record.runtime);
+      } else if (previous?.runtime !== undefined && previous.runtime !== null) {
+        record.runtime = previous.runtime;
+      } else {
+        delete record.runtime;
+      }
     }
     const archived = new Map(current.sessions.filter((r) => r.archived).map((r) => [r.id, r]));
     for (const record of incoming.sessions) {

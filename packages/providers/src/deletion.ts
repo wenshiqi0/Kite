@@ -35,24 +35,24 @@ import {
   saveCatalogUnlocked,
   sessionLock,
 } from "./catalog";
-import { api, backendRpc, ownerLock, readRegistry, registryPath, sameReference } from "./codex";
+import {
+  api,
+  backendRpc,
+  ownerLock,
+  readRegistry,
+  registryPath,
+  sameCanonicalReference,
+  sameReference,
+} from "./codex";
+import { codexThread } from "./codex-storage";
 import { harnessDirectory, harnessInfo, newHarnessThread } from "./harness";
+import { detectTerminalBackend, isDirectCodexHandle, isHerdrCoreHandle } from "./terminal-backend";
 
 export interface SessionTerminator {
   ownerLock(record: SessionRecord): string;
   sharesOwner(record: SessionRecord, other: SessionRecord): boolean;
   isDetached?(record: SessionRecord, peers: SessionRecord[]): Promise<boolean>;
   terminate(record: SessionRecord, peers: SessionRecord[]): Promise<Reference | undefined>;
-}
-function codexThread(record: SessionRecord): string | undefined {
-  const ref = record.reference;
-  return record.provider === "codex" &&
-    ref?.source === "herdr:codex" &&
-    ref.agent === "codex" &&
-    ref.kind === "id" &&
-    UUID.test(ref.value)
-    ? ref.value
-    : undefined;
 }
 async function detachedCodex(record: SessionRecord, peers: SessionRecord[]): Promise<boolean> {
   const thread = codexThread(record);
@@ -204,7 +204,7 @@ async function terminateTerminal(
   owner?: OwnerIdentity,
 ): Promise<void> {
   const pane = record.pane_id;
-  if (!pane) return;
+  if (!pane || detectTerminalBackend(binary) === "none" || isDirectCodexHandle(pane)) return;
   let info: ObjectValue;
   try {
     info = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
@@ -292,13 +292,17 @@ export function sessionTerminators(binary: string): Record<Provider, SessionTerm
         check(ownedByRecord, "session backend is shared or its thread changed");
         if (!record.reference && loaded.length === 1)
           reference = {
-            source: "herdr:codex",
+            source: isHerdrCoreHandle(pane)
+              ? "hc:codex"
+              : isDirectCodexHandle(pane)
+                ? "kite:codex"
+                : "herdr:codex",
             agent: "codex",
             kind: "id",
             value: string(loaded[0]),
           };
         check(
-          !reference || !peers.some((r) => same(r.reference, reference)),
+          !reference || !peers.some((r) => sameCanonicalReference(r.reference, reference)),
           "session thread is shared",
         );
       } else if (saved?.socket)
@@ -409,7 +413,9 @@ export async function sessionDelete(
           peers = catalog.sessions.filter((r) => r.id !== id);
         check(same(saved, current), "session changed during deletion");
         check(
-          !peers.some((r) => record.reference && same(record.reference, r.reference)),
+          !peers.some(
+            (r) => record.reference && sameCanonicalReference(record.reference, r.reference),
+          ),
           "session owner is shared",
         );
         const shared = peers.filter(

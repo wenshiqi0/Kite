@@ -16,10 +16,12 @@ import {
   integer,
   isManagedProvider,
   type Json,
+  json,
   type ObjectValue,
   object,
   optionalString,
   reference as parseReference,
+  type Reference,
   type SessionRecord,
   string,
   UUID,
@@ -48,6 +50,14 @@ import { harnessDirectory, harnessInfo, openHarness } from "./harness";
 import { codexConfigOverrides, kiteSystemPrompt } from "./kite-context";
 import { sanitizedProxyEnv } from "./native/acp";
 import { attachSubagents, codexSubagents } from "./subagents";
+import {
+  detectTerminalBackend,
+  isDirectCodexHandle,
+  isHerdrCoreHandle,
+  isValidOwnerHandle,
+  rawTerminalRequest,
+  runtimeAttachmentFromAgent,
+} from "./terminal-backend";
 import { websocketProxy, websocketRpc } from "./websocket";
 export interface Registry extends OwnerIdentity {
   protocol: 1;
@@ -55,7 +65,7 @@ export interface Registry extends OwnerIdentity {
   last_open_ms?: number;
 }
 export function paneKey(pane: string): string {
-  check(/^[A-Za-z0-9_-]+:p\d+$/.test(pane), "invalid pane ID");
+  check(isValidOwnerHandle(pane), "invalid pane ID");
   return sha256(pane).slice(0, 20);
 }
 export const registryPath = (pane: string) => join(stateDir(), `${paneKey(pane)}.json`);
@@ -85,17 +95,7 @@ export function readRegistry(pane: string): Registry {
   };
 }
 async function rawHerdrRequest(binary: string, request: ObjectValue): Promise<ObjectValue> {
-  const result = object(
-    JSON.parse(
-      (
-        await run([binary, "remote-api-bridge"], {
-          input: `${JSON.stringify(request)}\n`,
-          timeout: 15000,
-        })
-      ).stdout.toString(),
-    ) as unknown,
-  );
-  return result;
+  return rawTerminalRequest(binary, request);
 }
 
 export function codexAgentStatus(status: ObjectValue, current: unknown): string | undefined {
@@ -194,10 +194,17 @@ export async function reconcileAgentSessions(
         };
       }
       const reconciled = status ? codexAgentStatus(status, agent.agent_status) : undefined;
+      const source =
+        optionalString(reference?.source) ||
+        (isHerdrCoreHandle(pane)
+          ? "hc:codex"
+          : isDirectCodexHandle(pane)
+            ? "kite:codex"
+            : "herdr:codex");
       return {
         ...agent,
         ...(reconciled ? { agent_status: reconciled } : {}),
-        agent_session: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+        agent_session: { source, agent: "codex", kind: "id", value: thread },
       };
     }),
   );
@@ -233,7 +240,11 @@ export async function api(binary: string, method: string, params: Json): Promise
   if (result.error) throw new Error(`herdr ${JSON.stringify(result.error)}`);
   return object(result.result);
 }
-export async function ensure(pane: string, binary: string): Promise<Registry> {
+export async function ensure(
+  pane: string,
+  binary: string,
+  explicitCwd?: string,
+): Promise<Registry> {
   try {
     return readRegistry(pane);
   } catch {
@@ -252,43 +263,80 @@ export async function ensure(pane: string, binary: string): Promise<Registry> {
       match && (Number(match[1]) > 0 || Number(match[2]) >= minimum),
       `Codex 0.${minimum}.0 or newer is required`,
     );
-    const processInfo = object(
-        (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
-      ),
-      shell = Number(processInfo.shell_pid),
-      context = processContext(shell),
-      cwd = context.cwd;
+    const backendKind = detectTerminalBackend(binary);
+    const needsHerdrEnv =
+      backendKind === "herdr_tui" && !isHerdrCoreHandle(pane) && !isDirectCodexHandle(pane);
     const env: NodeJS.ProcessEnv = {
       ...sanitizedProxyEnv(process.env),
       KITE_HOST_BACKEND_PATH: entry(),
     };
     delete env.CODEX_THREAD_ID;
     delete env.KITE_SESSION_ID;
-    if (process.platform === "darwin") {
-      // SIP-protected shells can omit their environment from KERN_PROCARGS2.
-      // Derive hook context from the verified pane API and configured server.
-      const server = object(
-        JSON.parse(
-          (await run([binary, "status", "server", "--json"], { timeout: 5000 })).stdout.toString(),
-        ) as unknown,
-      );
-      const socket = string(server.socket);
-      check(
-        server.running === true &&
-          server.compatible === true &&
-          isAbsolute(socket) &&
-          lstatSync(socket).isSocket() &&
-          lstatSync(socket).uid === process.getuid?.(),
-        "Herdr server identity unavailable",
-      );
-      env.HERDR_PANE_ID = pane;
-      env.HERDR_SOCKET_PATH = socket;
-    } else {
-      for (const [name, value] of Object.entries(context.environment)) {
-        if (name.startsWith("HERDR_")) env[name] = value;
+    let cwd: string;
+    if (needsHerdrEnv) {
+      const processInfo = object(
+          (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
+        ),
+        shell = Number(processInfo.shell_pid),
+        context = processContext(shell);
+      cwd = context.cwd;
+      if (process.platform === "darwin") {
+        // SIP-protected shells can omit their environment from KERN_PROCARGS2.
+        // Derive hook context from the verified pane API and configured server.
+        const server = object(
+          JSON.parse(
+            (
+              await run([binary, "status", "server", "--json"], { timeout: 5000 })
+            ).stdout.toString(),
+          ) as unknown,
+        );
+        const socket = string(server.socket);
+        check(
+          server.running === true &&
+            server.compatible === true &&
+            isAbsolute(socket) &&
+            lstatSync(socket).isSocket() &&
+            lstatSync(socket).uid === process.getuid?.(),
+          "Herdr server identity unavailable",
+        );
+        env.HERDR_PANE_ID = pane;
+        env.HERDR_SOCKET_PATH = socket;
+      } else {
+        for (const [name, value] of Object.entries(context.environment)) {
+          if (name.startsWith("HERDR_")) env[name] = value;
+        }
       }
+      check(env.HERDR_PANE_ID === pane && env.HERDR_SOCKET_PATH, "pane environment unavailable");
+    } else {
+      let resolvedCwd =
+        explicitCwd && isAbsolute(explicitCwd) && existsSync(explicitCwd) ? explicitCwd : undefined;
+      if (!resolvedCwd && backendKind === "herdr_core" && isHerdrCoreHandle(pane)) {
+        try {
+          const info = object(
+            (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
+          );
+          const reportedCwd = optionalString(info.cwd);
+          if (reportedCwd && isAbsolute(reportedCwd) && existsSync(reportedCwd)) {
+            resolvedCwd = reportedCwd;
+          } else if (Number(info.shell_pid) > 1) {
+            resolvedCwd = processContext(Number(info.shell_pid)).cwd;
+          }
+        } catch {
+          /* fallback to catalog cwd or home */
+        }
+      }
+      if (!resolvedCwd) {
+        try {
+          const found = (await catalogRead()).sessions.find((r) => r.pane_id === pane);
+          if (found?.cwd && isAbsolute(found.cwd) && existsSync(found.cwd)) {
+            resolvedCwd = found.cwd;
+          }
+        } catch {
+          /* fallback to home */
+        }
+      }
+      cwd = resolvedCwd ?? home();
     }
-    check(env.HERDR_PANE_ID === pane && env.HERDR_SOCKET_PATH, "pane environment unavailable");
     const runtime = `/run/user/${process.getuid?.()}`,
       root = privateDir(join(existsSync(runtime) ? runtime : stateDir(), "kite")),
       socket = join(root, `codex-${paneKey(pane)}.sock`);
@@ -310,16 +358,18 @@ export async function ensure(pane: string, binary: string): Promise<Registry> {
     const command =
       process.platform === "darwin"
         ? launch
-        : selfCommand(
-            "resources",
-            "exec-agent",
-            "--pane",
-            pane,
-            "--herdr",
-            binary,
-            "--",
-            ...launch,
-          );
+        : needsHerdrEnv
+          ? selfCommand(
+              "resources",
+              "exec-agent",
+              "--pane",
+              pane,
+              "--herdr",
+              binary,
+              "--",
+              ...launch,
+            )
+          : selfCommand("resources", "exec-harness", "--pane", pane, "--", ...launch);
     let child: Bun.Subprocess;
     try {
       child = Bun.spawn(command, {
@@ -440,6 +490,7 @@ export async function reportSessionBinding(
   binary: string,
   thread: string,
 ): Promise<void> {
+  if (detectTerminalBackend(binary) !== "herdr_tui") return;
   await api(binary, "pane.report_agent_session", {
     pane_id: pane,
     source: "herdr:codex",
@@ -497,12 +548,38 @@ export async function bind(pane: string, binary: string, expected?: string): Pro
   await ready(readRegistry(pane));
   return { thread };
 }
+const CROSS_SOURCE_PREFIX = /^(?:herdr|hc|kite):/;
+
+export function sameCanonicalReference(
+  a: Reference | null | undefined,
+  b: Reference | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  if (same(a, b)) return true;
+  if (
+    (a.agent === "codex" || a.agent === "claude") &&
+    a.agent === b.agent &&
+    a.kind === "id" &&
+    b.kind === "id" &&
+    a.value === b.value &&
+    CROSS_SOURCE_PREFIX.test(a.source) &&
+    CROSS_SOURCE_PREFIX.test(b.source)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function sameReference(agent: ObjectValue, record: SessionRecord): boolean {
-  return Boolean(
-    record.reference &&
-      record.reference.agent === record.provider &&
-      same(agent.agent_session, record.reference),
-  );
+  if (!record.reference || record.reference.agent !== record.provider) return false;
+  const raw = agent.agent_session;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  try {
+    const agentRef = parseReference(raw);
+    return sameCanonicalReference(agentRef, record.reference);
+  } catch {
+    return false;
+  }
 }
 export async function noteSessionOpen(pane: string): Promise<void> {
   if (!existsSync(registryPath(pane))) return;
@@ -535,12 +612,20 @@ export async function sessionOpen(id: string, binary: string, allowArchived = tr
     };
     if (isManagedProvider(provider)) {
       const managed = await openHarness(record);
+      const managedRef = parseReference(managed.agent_session);
+      const runtime = runtimeAttachmentFromAgent(
+        binary,
+        managed,
+        string(managed.pane_id),
+        managedRef?.value,
+      );
       await patchSession(id, {
-        reference: parseReference(managed.agent_session),
+        reference: managedRef,
         terminal_id: string(managed.terminal_id),
         pane_id: string(managed.pane_id),
         workspace_id: string(managed.workspace_id),
         agent_name: optionalString(managed.name),
+        ...(runtime ? { runtime } : {}),
       });
       return { agent: managed };
     }
@@ -548,10 +633,89 @@ export async function sessionOpen(id: string, binary: string, allowArchived = tr
       Bun.which(provider, { PATH: process.env.PATH ?? "" }),
       "backend is not installed or connected",
     );
+    const backendKind = detectTerminalBackend(binary);
+    if (backendKind === "none") {
+      check(
+        provider === "codex",
+        "terminal backend unavailable; only managed harnesses or direct Codex sessions can open without Herdr",
+      );
+      const digest = sha256(id);
+      const fallbackUuid = [
+        digest.slice(0, 8),
+        digest.slice(8, 12),
+        digest.slice(12, 16),
+        digest.slice(16, 20),
+        digest.slice(20, 32),
+      ].join("-");
+      const directHandle =
+        record.pane_id && isDirectCodexHandle(record.pane_id)
+          ? record.pane_id
+          : `codex:${record.reference?.kind === "id" && UUID.test(record.reference.value) ? record.reference.value : fallbackUuid}`;
+      const info = await ensure(directHandle, "none", record.cwd ?? undefined);
+      await noteSessionOpen(directHandle);
+      await reserveExisting(info);
+      let ref = record.reference;
+      if (ref) {
+        check(ref.kind === "id" && UUID.test(ref.value), "invalid Codex session reference");
+        if (!codexHistoryFiles(ref.value).length) {
+          const loaded = array(
+            object(await backendRpc(directHandle, "thread/loaded/list", {})).data,
+          );
+          check(!loaded.includes(ref.value), "unpersisted session is still loaded");
+          ref = null;
+        }
+      }
+      if (!ref) {
+        const createdThread = await createOwnedThread(
+          directHandle,
+          record.cwd ?? home(),
+          record.title,
+        );
+        ref = { source: "kite:codex", agent: "codex", kind: "id", value: createdThread };
+      }
+      const name = `kite-codex-${id.slice(0, 8)}`;
+      const runtime = {
+        backend: "direct" as const,
+        handle: directHandle,
+        owner_id: ref.value,
+      };
+      await patchSession(id, {
+        reference: ref,
+        pane_id: directHandle,
+        terminal_id: directHandle,
+        workspace_id: "direct",
+        agent_name: name,
+        runtime,
+      });
+      return opened({
+        terminal_id: directHandle,
+        pane_id: directHandle,
+        tab_id: directHandle,
+        workspace_id: "direct",
+        name,
+        title: record.title,
+        agent: "codex",
+        cwd: record.cwd ?? home(),
+        agent_status: "idle",
+        revision: 1,
+        state_change_seq: 1,
+        launch_pending: false,
+        interactive_ready: true,
+        agent_session: json(ref),
+        runtime: json(runtime),
+      });
+    }
     let agents = array((await api(binary, "agent.list", {})).agents).map(object);
     const existing = agents.find((a) => sameReference(a, record));
     if (existing) {
       if (provider === "codex") await noteSessionOpen(string(existing.pane_id));
+      const runtime = runtimeAttachmentFromAgent(
+        binary,
+        existing,
+        optionalString(existing.pane_id) || undefined,
+        record.reference?.value,
+      );
+      if (runtime) await patchSession(id, { runtime });
       return opened(existing);
     }
     const pending = agents.find(
@@ -649,20 +813,26 @@ export async function sessionOpen(id: string, binary: string, allowArchived = tr
       if (owner && owner.pane !== pane) {
         atomic(registryPath(pane), { ...owner, pane });
         info = readRegistry(pane);
-      } else info = await ensure(pane, binary);
+      } else info = await ensure(pane, binary, record.cwd ?? undefined);
       await noteSessionOpen(pane);
       await reserveExisting(info);
       const version = !reference ? await codexMinorVersion() : null;
       const precreate =
         !reference &&
         (process.platform === "darwin" ||
+          backendKind === "herdr_core" ||
           (version !== null && (version[0] > 0 || version[1] >= 166)));
       if (precreate) {
         // Codex 0.166+ TUI can open on its home screen without a loaded thread
         // or fail bootstrap if workspace routing discovery is still warming up.
         // Pre-warm and persist the Kite-owned thread before attaching the TUI.
         const thread = await createOwnedThread(pane, record.cwd ?? home(), record.title);
-        reference = { source: "herdr:codex", agent: "codex", kind: "id", value: thread };
+        reference = {
+          source: backendKind === "herdr_core" ? "hc:codex" : "herdr:codex",
+          agent: "codex",
+          kind: "id",
+          value: thread,
+        };
         record = await patchSession(id, { reference });
       } else {
         try {
@@ -696,11 +866,13 @@ export async function sessionOpen(id: string, binary: string, allowArchived = tr
     let started = object(
       (await api(binary, "agent.start", { pane_id: pane, name, kind: provider, args })).agent,
     );
+    const startedRuntime = runtimeAttachmentFromAgent(binary, started, pane, reference?.value);
     await patchSession(id, {
       terminal_id: string(started.terminal_id),
       pane_id: pane,
       workspace_id: string(started.workspace_id),
       agent_name: name,
+      ...(startedRuntime ? { runtime: startedRuntime } : {}),
     });
     for (let i = 0; i < 40; i++) {
       if (provider === "codex")
@@ -715,8 +887,16 @@ export async function sessionOpen(id: string, binary: string, allowArchived = tr
       if (current) {
         started = current;
         if (current.agent_session) {
+          const parsedRef = parseReference(current.agent_session);
+          const currentRuntime = runtimeAttachmentFromAgent(
+            binary,
+            current,
+            pane,
+            parsedRef?.value,
+          );
           await patchSession(id, {
-            reference: parseReference(current.agent_session),
+            reference: parsedRef,
+            ...(currentRuntime ? { runtime: currentRuntime } : {}),
           });
           if (prepared) await ready(prepared);
           return opened(current);

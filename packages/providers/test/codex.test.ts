@@ -2,12 +2,15 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ObjectValue } from "@kite/protocol";
+import type { ObjectValue, SessionRecord } from "@kite/protocol";
 import {
   codexAgentStatus,
   herdrRequest,
+  paneKey,
   reconcileAgentSessions,
   reportSessionBinding,
+  sameCanonicalReference,
+  sameReference,
 } from "../src/codex";
 
 const root = mkdtempSync(join(tmpdir(), "kite-codex-binding-"));
@@ -210,4 +213,64 @@ test("reconcileAgentSessions overrides stale Herdr working status with owner thr
     async () => [],
   );
   expect(launching?.agent_status).toBe("working");
+});
+
+test("Track 2C generalizes paneKey and matches Codex/Claude id sessions across herdr/hc/kite sources", async () => {
+  const thread = "11111111-2222-3333-4444-555555555555";
+  expect(paneKey("w1:p1")).toHaveLength(20);
+  expect(paneKey("hc:t1")).toHaveLength(20);
+  expect(paneKey(`codex:${thread}`)).toHaveLength(20);
+  expect(() => paneKey("../bad")).toThrow("invalid pane ID");
+
+  const codexRecord: SessionRecord = {
+    id: "a".repeat(32),
+    provider: "codex",
+    title: "Cross runtime",
+    cwd: "/ws/demo",
+    archived: false,
+    reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+  };
+  expect(
+    sameReference(
+      {
+        pane_id: "hc:t1",
+        agent_session: { source: "hc:codex", agent: "codex", kind: "id", value: thread },
+      },
+      codexRecord,
+    ),
+  ).toBe(true);
+  expect(
+    sameReference(
+      {
+        pane_id: `codex:${thread}`,
+        agent_session: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
+      },
+      codexRecord,
+    ),
+  ).toBe(true);
+
+  // Managed harnesses remain strictly bound to kite:harness
+  expect(
+    sameCanonicalReference(
+      { source: "kite:harness", agent: "antigravity", kind: "id", value: thread },
+      { source: "hc:antigravity", agent: "antigravity", kind: "id", value: thread },
+    ),
+  ).toBe(false);
+
+  // Reconciling an hc: pane preserves hc:codex source prefix
+  const hcAgent: ObjectValue = {
+    terminal_id: "hc:t1",
+    pane_id: "hc:t1",
+    agent: "codex",
+    agent_status: "working",
+    interactive_ready: true,
+    agent_session: { source: "hc:codex", agent: "codex", kind: "id", value: "stale-thread" },
+  };
+  const [reconciled] = await reconcileAgentSessions([hcAgent], async () => [thread]);
+  expect(reconciled?.agent_session).toEqual({
+    source: "hc:codex",
+    agent: "codex",
+    kind: "id",
+    value: thread,
+  });
 });

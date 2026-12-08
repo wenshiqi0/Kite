@@ -51,6 +51,7 @@ import {
 import { nativeHistoryFile } from "@kite/providers/native-history";
 import { serveOwner } from "@kite/providers/owner";
 import { attachmentRead, readGeneratedImage, upload } from "@kite/providers/uploads";
+import { worktreesAction } from "@kite/providers/worktrees";
 import { exec, input, lines } from "@kite/runtime";
 import { RpcTimeoutError } from "@kite/runtime/rpc";
 import { acpMain } from "./acp";
@@ -69,6 +70,13 @@ export async function main(argv: string[]): Promise<void> {
   if (action === "account-usage") {
     check(argv.length === 1, "account-usage accepts no arguments");
     output(await readHostAccountUsage());
+    return;
+  }
+  if (action === "worktrees") {
+    const sub = argv[1];
+    check(sub === "list" || sub === "create" || sub === "remove", "invalid worktrees action");
+    const body = sub === "list" ? undefined : object(parse((await input(16384)).toString()));
+    output(await worktreesAction(argv.slice(1), body));
     return;
   }
   if (action === "captured-display") {
