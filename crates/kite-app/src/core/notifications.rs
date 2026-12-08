@@ -322,7 +322,7 @@ pub(super) fn validate_push_endpoint(channel: PushChannel, endpoint: &str) -> Re
     Ok(())
 }
 
-pub(super) fn build_push_register_payload(
+pub(crate) fn build_push_register_payload(
     host_id: &str,
     request: &PushRegistrationRequest,
 ) -> Result<Vec<u8>, AppError> {

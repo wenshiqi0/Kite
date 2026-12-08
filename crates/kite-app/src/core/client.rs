@@ -24,6 +24,18 @@ struct ClientState {
     workspaces: BTreeMap<String, Snapshot>,
 }
 
+fn fold_privacy_mode(
+    current: Option<PushPrivacyMode>,
+    incoming: PushPrivacyMode,
+) -> PushPrivacyMode {
+    match (current, incoming) {
+        (Some(PushPrivacyMode::Generic), _) | (_, PushPrivacyMode::Generic) => {
+            PushPrivacyMode::Generic
+        }
+        (_, PushPrivacyMode::Labels) => PushPrivacyMode::Labels,
+    }
+}
+
 fn recommended_session_host(
     workspaces: &BTreeMap<String, Snapshot>,
     now: Instant,
@@ -544,7 +556,7 @@ impl ClientCore {
         let mut configured = !runtimes.is_empty();
         let mut registered = !runtimes.is_empty();
         let mut channel = request.channel;
-        let mut privacy_mode = request.privacy_mode;
+        let mut privacy_mode: Option<PushPrivacyMode> = None;
         let mut failure = None;
         for core in runtimes {
             match core.register_push_channel(request.clone()).await {
@@ -552,7 +564,7 @@ impl ClientCore {
                     configured &= status.configured;
                     registered &= status.registered;
                     channel = status.channel;
-                    privacy_mode = status.privacy_mode;
+                    privacy_mode = Some(fold_privacy_mode(privacy_mode, status.privacy_mode));
                 }
                 Err(error) => {
                     configured = false;
@@ -568,7 +580,7 @@ impl ClientCore {
                 configured,
                 registered,
                 channel,
-                privacy_mode,
+                privacy_mode: privacy_mode.unwrap_or(request.privacy_mode),
             })
         }
     }
@@ -1873,5 +1885,25 @@ mod tests {
         assert!(client.notifications().iter().all(|n| n.read && n.alerted));
 
         first.stop().await;
+    }
+
+    #[test]
+    fn mixed_multi_host_privacy_mode_folds_conservatively_to_generic() {
+        assert_eq!(
+            fold_privacy_mode(Some(PushPrivacyMode::Labels), PushPrivacyMode::Generic),
+            PushPrivacyMode::Generic
+        );
+        assert_eq!(
+            fold_privacy_mode(Some(PushPrivacyMode::Generic), PushPrivacyMode::Labels),
+            PushPrivacyMode::Generic
+        );
+        assert_eq!(
+            fold_privacy_mode(Some(PushPrivacyMode::Labels), PushPrivacyMode::Labels),
+            PushPrivacyMode::Labels
+        );
+        assert_eq!(
+            fold_privacy_mode(None, PushPrivacyMode::Labels),
+            PushPrivacyMode::Labels
+        );
     }
 }

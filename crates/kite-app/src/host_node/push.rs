@@ -1028,4 +1028,151 @@ mod tests {
         assert!(!insecure.bearer_token_configured);
         assert!(insecure.problem.as_deref().unwrap().contains("0600"));
     }
+
+    #[tokio::test]
+    async fn host_node_push_register_and_outbound_payload_round_trip_through_core() {
+        let root = tempfile::tempdir().unwrap();
+        let push = Push::open(root.path()).unwrap();
+        let host_push = HostPushConfig {
+            path: root.path().join("push.json"),
+            file_present: true,
+            allow_self_hosted: true,
+            privacy_mode: PrivacyMode::Labels,
+            host_label: Some("wen-h255".into()),
+            bearer_token_configured: false,
+            problem: None,
+        };
+
+        // 1. Core -> Host push-register round-trip for ntfy, unifiedpush, and fcm (register + revoke).
+        for req in [
+            crate::PushRegistrationRequest {
+                device_id: "phone-1".into(),
+                channel: crate::PushChannel::Ntfy,
+                token: None,
+                project_id: String::new(),
+                endpoint: Some("https://ntfy.sh/kite-wave1".into()),
+                privacy_mode: crate::PushPrivacyMode::Labels,
+            },
+            crate::PushRegistrationRequest {
+                device_id: "phone-2".into(),
+                channel: crate::PushChannel::UnifiedPush,
+                token: None,
+                project_id: String::new(),
+                endpoint: Some("http://100.68.139.34:8080/up".into()),
+                privacy_mode: crate::PushPrivacyMode::Generic,
+            },
+            crate::PushRegistrationRequest {
+                device_id: "phone-3".into(),
+                channel: crate::PushChannel::Fcm,
+                token: Some("fcm-token-12345678".into()),
+                project_id: "kite-proj".into(),
+                endpoint: None,
+                privacy_mode: crate::PushPrivacyMode::Generic,
+            },
+        ] {
+            let wire_bytes = crate::core::build_push_register_payload("host-1", &req).unwrap();
+            let params: Value = serde_json::from_slice(&wire_bytes).unwrap();
+            let response = push
+                .register(&params, "node:10".into(), true, &host_push)
+                .unwrap();
+            assert_eq!(response["configured"], true);
+            assert_eq!(response["registered"], true);
+            let parsed_channel: crate::PushChannel =
+                serde_json::from_value(response["channel"].clone()).unwrap();
+            let parsed_privacy: crate::PushPrivacyMode =
+                serde_json::from_value(response["privacy_mode"].clone()).unwrap();
+            assert_eq!(parsed_channel, req.channel);
+            assert_eq!(parsed_privacy, req.privacy_mode);
+        }
+
+        // 2. Host delivery job -> outbound webhook JSON -> Core receive_push_payload round-trip.
+        let device = push.state.lock().unwrap().devices["phone-1/host-1"].clone();
+        let event_id = "d".repeat(64);
+        let event = kite_agent::notifications::Event {
+            id: event_id.clone(),
+            sequence: 11,
+            created_ms: 1733640000999,
+            session_id: "sess-wave1".into(),
+            title: "Wave 1 Review".into(),
+            kind: kite_agent::notifications::Kind::Question,
+            source: "turn-1".into(),
+            interaction: Some(kite_agent::notifications::Interaction {
+                kind: kite_agent::notifications::InteractionKind::Question,
+                id: "q-1".into(),
+                turn_id: Some("turn-1".into()),
+                command: Some("secret-cmd".into()),
+                cwd: Some("/secret/dir".into()),
+                question: Some("secret prompt?".into()),
+            }),
+        };
+        let job = build_delivery_job(&device, &[event], PrivacyMode::Labels, Some("wen-h255"));
+        // Verify host stripped interaction body from job before outbound formatting.
+        let job_str = job.to_string();
+        assert!(!job_str.contains("secret-cmd"));
+        assert!(!job_str.contains("secret prompt"));
+
+        let row = &job["events"][0];
+        let sub = &job["subscription"];
+        let outbound_webhook = json!({
+            "version": 1,
+            "kite_notice_id": format!("{}/{}", sub["host_id"].as_str().unwrap(), row["id"].as_str().unwrap()),
+            "kind": row["kind"],
+            "host_id": sub["host_id"],
+            "session_id": row["session_id"],
+            "created_ms": row["created_ms"],
+            "host_label": sub["host_label"],
+            "session_title": row["title"],
+        });
+
+        struct NoSecrets;
+        impl crate::SecretStorage for NoSecrets {
+            fn read(&self, _: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+                Ok(None)
+            }
+            fn write(&self, _: &str, _: &[u8]) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+        struct NoObserver;
+        impl crate::Observer for NoObserver {
+            fn changed(&self, _: crate::Snapshot) {}
+        }
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let client = crate::ClientCore::new(Arc::new(NoSecrets), Arc::new(NoObserver));
+        client
+            .initialize(
+                store_dir.path().into(),
+                "wire-test".into(),
+                crate::LegacyImport {
+                    source: "wire-test".into(),
+                    host: Some(crate::SavedHost {
+                        id: "host-1".into(),
+                        host: "wen-h255.ts.net".into(),
+                        port: 22,
+                        username: "kite".into(),
+                        herdr_path: None,
+                        stream_host: None,
+                        sunshine_port: 47989,
+                    }),
+                    trusted_keys: vec![],
+                },
+            )
+            .await
+            .unwrap();
+
+        let notice = client
+            .receive_push_payload(outbound_webhook.to_string())
+            .await
+            .unwrap();
+        assert_eq!(notice.id, format!("host-1/{event_id}"));
+        assert_eq!(notice.host_id, "host-1");
+        assert_eq!(notice.host_label, "wen-h255.ts.net");
+        assert_eq!(notice.session_id, "sess-wave1");
+        assert_eq!(notice.title, "Wave 1 Review");
+        assert_eq!(notice.kind, crate::AgentNoticeKind::Question);
+        assert_eq!(notice.created_ms, 1733640000999);
+        assert!(notice.interaction.is_none());
+        assert_eq!(client.snapshot().unread_count, 1);
+    }
 }

@@ -620,4 +620,53 @@ mod tests {
             .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn host_node_handoff_wire_round_trips_through_core_parser() {
+        let root = tempfile::tempdir().unwrap();
+        let config = super::super::tests::config(root.path());
+
+        // Unavailable handoff produced by host_node::desktop::handoff parses cleanly in Core.
+        let unavailable_value = handoff(&config).await.unwrap();
+        let unavailable_bytes = serde_json::to_vec(&unavailable_value).unwrap();
+        let unavailable_ctx =
+            crate::core::parse_handoff_response("host-1".into(), &unavailable_bytes).unwrap();
+        assert_eq!(unavailable_ctx.host_id, "host-1");
+        assert!(!unavailable_ctx.available);
+        assert!(unavailable_ctx.screenshot_png.is_none());
+        assert!(unavailable_ctx.reason.is_some());
+
+        // Validated available handoff wire payload round-trips byte-for-byte into Core.
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        let validated = validate_handoff_result(json!({
+            "available": true,
+            "backend": "x11",
+            "display": ":10",
+            "active_window": {
+                "id": "0x100",
+                "title": "Code — Kite",
+                "x": 10,
+                "y": 20,
+                "width": 1920,
+                "height": 1080
+            },
+            "width": 1920,
+            "height": 1080,
+            "screenshot_png_base64": encoded,
+            "screenshot_sha256": "c".repeat(64),
+            "captured_ms": 1733640000123i64
+        }))
+        .unwrap();
+        let wire_bytes = serde_json::to_vec(&validated).unwrap();
+        let ctx = crate::core::parse_handoff_response("host-1".into(), &wire_bytes).unwrap();
+        assert!(ctx.available);
+        assert_eq!(ctx.backend, "x11");
+        assert_eq!(ctx.display.as_deref(), Some(":10"));
+        assert_eq!(ctx.active_window_title.as_deref(), Some("Code — Kite"));
+        assert_eq!((ctx.width, ctx.height), (1920, 1080));
+        assert_eq!(ctx.screenshot_png.as_deref(), Some(png.as_slice()));
+        assert_eq!(ctx.screenshot_sha256, Some("c".repeat(64)));
+        assert_eq!(ctx.captured_ms, 1733640000123);
+    }
 }

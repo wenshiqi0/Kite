@@ -41,6 +41,8 @@ mod desktop_handoff;
 mod images;
 mod recovery;
 pub use client::ClientCore;
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use desktop_handoff::parse_handoff_response;
 pub use desktop_handoff::{DesktopHandoffContext, MAX_HANDOFF_SCREENSHOT_BYTES};
 mod key;
 mod live;
@@ -61,6 +63,8 @@ use crate::{QuestionAnswer, QuestionPrompt, ResponseActivity};
 pub use key::ConversationKey;
 use key::{AgentKey, agent_source, approval_token, pane_key};
 use live::{CoreState, LiveSession, PendingItem};
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use notifications::build_push_register_payload;
 pub use notifications::{
     AgentNotice, InboxPendingAction, InboxPendingActionKind, PushChannel, PushPrivacyMode,
     PushRegistrationRequest, PushRegistrationStatus,

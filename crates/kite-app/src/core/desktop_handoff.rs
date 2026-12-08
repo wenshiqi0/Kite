@@ -142,7 +142,7 @@ fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, AppEr
     Ok(out)
 }
 
-pub(super) fn parse_handoff_response(
+pub(crate) fn parse_handoff_response(
     host_id: String,
     bytes: &[u8],
 ) -> Result<DesktopHandoffContext, AppError> {
