@@ -99,9 +99,7 @@ impl HcClient {
 
     pub async fn prompt_agent(&self, target: &str, text: &str) -> Result<(), ApiError> {
         let handle = normalize_handle(target)?;
-        if text.len() > MAX_PROMPT_BYTES {
-            return Err(ApiError::Protocol("hc prompt too large"));
-        }
+        validate_prompt(text)?;
         let output = self
             .exec_hc(
                 &format!("send {} {}", shell_quote(handle), shell_quote(text)),
@@ -119,21 +117,8 @@ impl HcClient {
 
     pub async fn send_keys(&self, target: &str, keys: &[String]) -> Result<(), ApiError> {
         let handle = normalize_handle(target)?;
-        if keys.is_empty() || keys.len() > 16 {
-            return Err(ApiError::Protocol("invalid hc key sequence"));
-        }
-        let mut quoted = Vec::with_capacity(keys.len());
-        for key in keys {
-            if key.is_empty()
-                || key.len() > 32
-                || !key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
-            {
-                return Err(ApiError::Protocol("invalid hc key name"));
-            }
-            quoted.push(shell_quote(key));
-        }
+        validate_keys(keys)?;
+        let quoted: Vec<String> = keys.iter().map(|key| shell_quote(key)).collect();
         let output = self
             .exec_hc(
                 &format!("keys {} {}", shell_quote(handle), quoted.join(" ")),
@@ -163,6 +148,7 @@ pub fn normalize_handle(target: &str) -> Result<&str, ApiError> {
     let raw = target.strip_prefix("hc:").unwrap_or(target);
     if raw.is_empty()
         || raw.len() > 64
+        || raw.starts_with('-')
         || !raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
@@ -170,6 +156,34 @@ pub fn normalize_handle(target: &str) -> Result<&str, ApiError> {
         return Err(ApiError::Protocol("invalid hc terminal handle"));
     }
     Ok(raw)
+}
+
+fn validate_prompt(text: &str) -> Result<(), ApiError> {
+    if text.len() > MAX_PROMPT_BYTES {
+        return Err(ApiError::Protocol("hc prompt too large"));
+    }
+    if text.contains('\0') {
+        return Err(ApiError::Protocol("hc prompt contains NUL byte"));
+    }
+    Ok(())
+}
+
+fn validate_keys(keys: &[String]) -> Result<(), ApiError> {
+    if keys.is_empty() || keys.len() > 16 {
+        return Err(ApiError::Protocol("invalid hc key sequence"));
+    }
+    for key in keys {
+        if key.is_empty()
+            || key.len() > 32
+            || key.starts_with('-')
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
+        {
+            return Err(ApiError::Protocol("invalid hc key name"));
+        }
+    }
+    Ok(())
 }
 
 fn normalize_status(raw: Option<&str>) -> String {
@@ -477,6 +491,19 @@ mod tests {
         assert!(parse_hc_list(&bad).is_err());
         assert_eq!(normalize_handle("hc:t1").unwrap(), "t1");
         assert!(normalize_handle("t1\nfoo").is_err());
+        assert!(normalize_handle("--help").is_err());
+        assert!(normalize_handle("-f").is_err());
+        assert!(normalize_handle("hc:--version").is_err());
+        assert!(normalize_handle("hc:-x").is_err());
+
+        assert!(validate_keys(&["Enter".into(), "Ctrl+C".into()]).is_ok());
+        assert!(validate_keys(&["-f".into()]).is_err());
+        assert!(validate_keys(&["--all".into()]).is_err());
+        assert!(validate_keys(&[]).is_err());
+
+        assert!(validate_prompt("hello world\n").is_ok());
+        assert!(validate_prompt("hello\0world").is_err());
+        assert!(validate_prompt(&"a".repeat(MAX_PROMPT_BYTES + 1)).is_err());
     }
 
     #[test]

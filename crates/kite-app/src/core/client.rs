@@ -92,6 +92,52 @@ struct CachedHostAccountUsage {
     updated_ms: i64,
 }
 
+fn merge_cached_account_usage(
+    cache: &mut BTreeMap<String, CachedHostAccountUsage>,
+    saved_hosts: &BTreeSet<String>,
+    rows: &[HostAccountUsage],
+    now_ms: i64,
+) {
+    use HostAccountUsageStatus::{Offline, Ready, Unavailable};
+
+    cache.retain(|host_id, _| saved_hosts.contains(host_id));
+    for row in rows {
+        if !saved_hosts.contains(&row.host_id) {
+            continue;
+        }
+        match row.status {
+            Ready => {
+                cache.insert(
+                    row.host_id.clone(),
+                    CachedHostAccountUsage {
+                        usage: row.clone(),
+                        updated_ms: now_ms,
+                    },
+                );
+            }
+            Unavailable => {
+                if let Some(existing) = cache.get_mut(&row.host_id)
+                    && !existing.usage.providers.is_empty()
+                {
+                    existing.usage.status = Unavailable;
+                    for provider in &mut existing.usage.providers {
+                        provider.usage.stale = true;
+                    }
+                } else {
+                    cache.insert(
+                        row.host_id.clone(),
+                        CachedHostAccountUsage {
+                            usage: row.clone(),
+                            updated_ms: now_ms,
+                        },
+                    );
+                }
+            }
+            Offline => {}
+        }
+    }
+}
+
 #[derive(Default)]
 struct ClientState {
     revision: u64,
@@ -1013,19 +1059,20 @@ impl ClientCore {
         })
         .await?;
         let now = kite_agent::usage::now_ms();
+        let saved_hosts: BTreeSet<String> = lock(&self.base.store)
+            .as_ref()
+            .map(|store| {
+                store
+                    .data()
+                    .hosts
+                    .iter()
+                    .map(|host| host.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         {
             let mut state = lock(&self.state);
-            for row in &rows {
-                if row.status != Offline {
-                    state.account_usage.insert(
-                        row.host_id.clone(),
-                        CachedHostAccountUsage {
-                            usage: row.clone(),
-                            updated_ms: now,
-                        },
-                    );
-                }
-            }
+            merge_cached_account_usage(&mut state.account_usage, &saved_hosts, &rows, now);
         }
         self.publish();
         Ok(rows)
@@ -2454,5 +2501,69 @@ mod tests {
         assert!(card_b.placement_score.is_none());
 
         first.stop().await;
+    }
+
+    #[test]
+    fn transient_account_usage_failure_preserves_cached_providers_as_stale_and_skips_removed_hosts()
+    {
+        let mut cache = BTreeMap::new();
+        let saved = BTreeSet::from(["h1".to_owned(), "h2".to_owned()]);
+        let ready = HostAccountUsage {
+            host_id: "h1".into(),
+            host: "h1.ts.net".into(),
+            status: HostAccountUsageStatus::Ready,
+            providers: vec![AccountUsageRow {
+                provider: "codex".into(),
+                account_label: Some("Work Pro".into()),
+                usage: crate::AccountUsage {
+                    status: crate::UsageStatus::Ready,
+                    plan: Some("pro".into()),
+                    stale: false,
+                    ..Default::default()
+                },
+            }],
+        };
+        merge_cached_account_usage(&mut cache, &saved, &[ready.clone()], 1_000);
+        assert_eq!(cache["h1"].usage.status, HostAccountUsageStatus::Ready);
+        assert_eq!(cache["h1"].updated_ms, 1_000);
+        assert!(!cache["h1"].usage.providers[0].usage.stale);
+
+        // Transient refresh failure on a connected host preserves last-known providers marked stale.
+        let transient_fail = HostAccountUsage {
+            host_id: "h1".into(),
+            host: "h1.ts.net".into(),
+            status: HostAccountUsageStatus::Unavailable,
+            providers: Vec::new(),
+        };
+        let removed_in_flight = HostAccountUsage {
+            host_id: "deleted-host".into(),
+            host: "deleted.ts.net".into(),
+            status: HostAccountUsageStatus::Ready,
+            providers: ready.providers.clone(),
+        };
+        merge_cached_account_usage(
+            &mut cache,
+            &saved,
+            &[transient_fail, removed_in_flight],
+            2_000,
+        );
+        assert!(!cache.contains_key("deleted-host"));
+        assert_eq!(
+            cache["h1"].usage.status,
+            HostAccountUsageStatus::Unavailable
+        );
+        assert_eq!(cache["h1"].updated_ms, 1_000);
+        assert_eq!(cache["h1"].usage.providers.len(), 1);
+        assert!(cache["h1"].usage.providers[0].usage.stale);
+        assert_eq!(
+            cache["h1"].usage.providers[0].account_label.as_deref(),
+            Some("Work Pro")
+        );
+
+        // Subsequent Ready refresh clears staleness and updates timestamp.
+        merge_cached_account_usage(&mut cache, &saved, &[ready], 3_000);
+        assert_eq!(cache["h1"].usage.status, HostAccountUsageStatus::Ready);
+        assert_eq!(cache["h1"].updated_ms, 3_000);
+        assert!(!cache["h1"].usage.providers[0].usage.stale);
     }
 }
