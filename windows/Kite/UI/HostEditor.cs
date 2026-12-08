@@ -16,6 +16,7 @@ internal sealed class HostEditor : Window
         var username = Ui.Field(panel, "SSH 用户名", host?.username ?? "");
         var port = Ui.Field(panel, "SSH 端口", (host?.port ?? 22).ToString());
         var herdr = Ui.Field(panel, "Herdr 路径（可留空）", host?.herdr_path ?? "");
+        panel.Children.Add(Ui.Label(Strings.HerdrOptionalHint, 11, Ui.Muted));
         var stream = Ui.Field(panel, "桌面串流地址（可留空）", host?.stream_host ?? "");
         var sunshine = Ui.Field(panel, "Sunshine HTTPS 端口", (host?.sunshine_port ?? 47990).ToString());
         panel.Children.Add(Ui.Row(Ui.Button("保存", async () =>

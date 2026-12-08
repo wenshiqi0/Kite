@@ -85,6 +85,8 @@ internal static class SelfTest
             Check(inbox.PendingActionCount == 0 && inbox.UnreadCount == 0 && inbox.PendingActions.Count == 0, "initial inbox empty");
             Check((await core.GetNotificationsAsync()).Count == 0, "initial notifications empty");
             await core.MarkAllNotificationsReadAsync();
+            var controlRoom = await core.GetControlRoomAsync();
+            Check(controlRoom.TotalHosts == 0 && controlRoom.ConnectedHosts == 0, "initial control room empty");
             var id = await core.Call(new { op = "save_host", host = new Host("", "fixture.invalid", 22, "fixture", null, null, 47990) });
             await core.Call(new { op = "save_host", host = new Host(id.Text(), "edited.invalid", 2222, "fixture", null, null, 47990) });
             var second = await core.Call(new { op = "save_host", host = new Host("", "other.invalid", 22, "fixture", null, null, 47990) });
