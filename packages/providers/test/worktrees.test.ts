@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { privateDir, run } from "@kite/runtime";
@@ -10,6 +18,7 @@ import {
   listWorktrees,
   removeWorktree,
   sessionGitWorkspace,
+  worktreeDirtyState,
 } from "../src/worktrees";
 
 let root = "";
@@ -148,4 +157,50 @@ test("worktrees list/create/remove enforce workspace roots, active-session prote
   // Loose permissions on workspaces.json fail closed
   chmodSync(cfgPath, 0o644);
   expect(() => allowedWorkspaceRoots()).toThrow();
+});
+
+test("worktrees reject dangling symlink targets and outside main-repo removal", async () => {
+  const workspaceRoot = privateDir(join(root, "ws2"));
+  const outsideRoot = privateDir(join(root, "outside2"));
+  const repoDir = join(workspaceRoot, "inner-repo");
+  const outsideRepo = join(outsideRoot, "outer-repo");
+  await initRepo(repoDir);
+  await initRepo(outsideRepo);
+
+  const cfgDir = privateDir(join(root, ".config/kite"));
+  const cfgPath = join(cfgDir, "workspaces.json");
+  writeFileSync(cfgPath, JSON.stringify({ version: 1, roots: [workspaceRoot] }), { mode: 0o600 });
+
+  // Dangling symlink at target path must be rejected
+  const danglingTarget = join(workspaceRoot, "dangling-wt");
+  symlinkSync(join(outsideRoot, "nonexistent-target"), danglingTarget);
+  await expect(
+    createWorktree({
+      repo_root: repoDir,
+      branch: "feat/dangling-target",
+      path: danglingTarget,
+    }),
+  ).rejects.toThrow("already exists");
+
+  // Dangling symlink at intermediate parent component must be rejected
+  const danglingParent = join(workspaceRoot, "dangling-dir");
+  symlinkSync(join(outsideRoot, "nonexistent-parent"), danglingParent);
+  await expect(
+    createWorktree({
+      repo_root: repoDir,
+      branch: "feat/dangling-parent",
+      path: join(danglingParent, "child-wt"),
+    }),
+  ).rejects.toThrow("target parent path unavailable");
+
+  // Linked worktree placed inside workspaceRoot whose main repo is OUTSIDE workspaceRoot must be refused on remove
+  const linkedInside = join(workspaceRoot, "outer-linked-wt");
+  await run(["git", "-C", outsideRepo, "worktree", "add", "-b", "feat/outer", linkedInside]);
+  await expect(removeWorktree({ path: linkedInside })).rejects.toThrow(
+    "main repository root is outside configured workspace roots",
+  );
+  expect(existsSync(linkedInside)).toBe(true);
+
+  // Non-git directory fails closed as "unknown" (never falsely reported clean)
+  expect(await worktreeDirtyState(outsideRoot)).toBe("unknown");
 });

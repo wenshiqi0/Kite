@@ -1039,13 +1039,15 @@ export function installResourceHooks(): void {
           } else if (pane && record.provider === "codex") {
             const owner = readRegistry(pane);
             let shellPid: number | undefined;
-            try {
-              const p = object(
-                (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
-              );
-              shellPid = Number(p.shell_pid);
-            } catch (error) {
-              if (!(error instanceof Error && error.message.includes("not_found"))) throw error;
+            if (!isDirectCodexHandle(pane) && detectTerminalBackend(binary) !== "none") {
+              try {
+                const p = object(
+                  (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
+                );
+                shellPid = Number(p.shell_pid);
+              } catch (error) {
+                if (!(error instanceof Error && error.message.includes("not_found"))) throw error;
+              }
             }
             const roots = shellPid ? [owner.pid, shellPid] : [owner.pid];
             result.push([

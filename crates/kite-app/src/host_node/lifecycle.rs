@@ -41,7 +41,7 @@ fn backend_command(node: &Node, action: &str) -> Result<Command> {
     command
         .arg(&node.config.backend)
         .args([action, "--herdr"])
-        .arg(&config.herdr)
+        .arg(effective_herdr_arg(&config))
         .envs(&config.environment)
         .env("KITE_HOST_BACKEND_PATH", &node.config.backend);
     Ok(command)

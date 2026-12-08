@@ -897,6 +897,8 @@ impl Node {
                 let mut public_cfg = config.public_configuration()?;
                 if terminal_backend == "none" {
                     public_cfg["herdr"]["executable"] = Value::Null;
+                } else if terminal_backend == "herdr_core" {
+                    public_cfg["herdr"]["executable"] = Value::String(effective_herdr_arg(&config));
                 }
                 status["configuration"] = public_cfg;
                 status["desktop"] = integration["desktop"].clone();
@@ -1828,5 +1830,40 @@ mod tests {
 
         task.abort();
         let _ = task.await;
+
+        // Live node socket with PATH-detected herdr_core advertises resolved hc path
+        let hc_sock = root.path().join("hc-node/host.sock");
+        hc_cfg.socket = hc_sock.clone();
+        let hc_task = tokio::spawn(serve(hc_cfg.clone()));
+        for _ in 0..100 {
+            if hc_sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let hc_status = rpc(&hc_sock, NodeRequest::new("status")).await.unwrap();
+        assert_eq!(hc_status["terminalBackend"], "herdr_core");
+        let advertised = hc_status["configuration"]["herdr"]["executable"]
+            .as_str()
+            .expect("herdr_core should advertise resolved hc path");
+        assert_eq!(
+            PathBuf::from(advertised),
+            fs::canonicalize(&trusted_hc).unwrap()
+        );
+        validate_args(
+            &hc_cfg,
+            &NodeRequest {
+                method: "backend".into(),
+                args: vec![
+                    "session-facts".into(),
+                    "--herdr".into(),
+                    advertised.to_string(),
+                ],
+                params: json!({}),
+            },
+        )
+        .unwrap();
+        hc_task.abort();
+        let _ = hc_task.await;
     }
 }

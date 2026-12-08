@@ -148,15 +148,19 @@ export async function codexLifecycleFact(
   let paneMissing = false;
   let front: ObjectValue[] = [];
   let shell = false;
-  try {
-    const p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
-    front = array(p.foreground_processes).map(object);
-    shell = p.foreground_process_group_id === p.shell_pid;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes("not_found")) {
-      paneMissing = true;
-    } else {
-      throw error;
+  if (isDirectCodexHandle(pane)) {
+    paneMissing = true;
+  } else {
+    try {
+      const p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
+      front = array(p.foreground_processes).map(object);
+      shell = p.foreground_process_group_id === p.shell_pid;
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("not_found")) {
+        paneMissing = true;
+      } else {
+        throw error;
+      }
     }
   }
   const first = front[0],
@@ -1356,18 +1360,20 @@ export async function reapOrphanedCodexOwners(
       if (owner.pid !== pid || owner.start_ticks !== ticks) continue;
       if (scopeHasStoppedProcess(owner.budget_unit)) continue;
 
-      // Ensure Herdr pane is either gone (`not_found`) or sitting at an idle shell.
-      let paneIdleOrGone = false;
-      try {
-        const info = object(
-          (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
-        );
-        paneIdleOrGone = info.foreground_process_group_id === info.shell_pid;
-      } catch (error) {
-        if (error instanceof Error && error.message.includes("not_found")) {
-          paneIdleOrGone = true;
-        } else {
-          continue;
+      // Ensure Herdr pane is either gone (`not_found`), direct Codex, or sitting at an idle shell.
+      let paneIdleOrGone = isDirectCodexHandle(pane);
+      if (!paneIdleOrGone) {
+        try {
+          const info = object(
+            (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
+          );
+          paneIdleOrGone = info.foreground_process_group_id === info.shell_pid;
+        } catch (error) {
+          if (error instanceof Error && error.message.includes("not_found")) {
+            paneIdleOrGone = true;
+          } else {
+            continue;
+          }
         }
       }
       if (!paneIdleOrGone) continue;

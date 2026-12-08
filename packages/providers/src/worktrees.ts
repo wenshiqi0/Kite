@@ -152,6 +152,15 @@ function assertExistingWithinRoots(targetPath: string, roots: string[]): string 
   return actual;
 }
 
+function pathEntryExists(targetPath: string): boolean {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function assertNewTargetWithinRoots(targetPath: string, roots: string[]): string {
   check(roots.length > 0, "no workspace roots configured");
   check(
@@ -159,16 +168,21 @@ function assertNewTargetWithinRoots(targetPath: string, roots: string[]): string
     "invalid worktree target path",
   );
   const normalized = resolve(targetPath);
-  check(!existsSync(normalized), "target worktree path already exists");
+  check(!pathEntryExists(normalized), "target worktree path already exists");
   let cursor = normalized;
   const trailing: string[] = [];
-  while (!existsSync(cursor)) {
+  while (!pathEntryExists(cursor)) {
     const parent = dirname(cursor);
     check(parent !== cursor, "target parent path unavailable");
     trailing.unshift(basename(cursor));
     cursor = parent;
   }
-  const realParent = realpathSync(cursor);
+  let realParent: string;
+  try {
+    realParent = realpathSync(cursor);
+  } catch {
+    throw new Error("target parent path unavailable");
+  }
   check(statSync(realParent).isDirectory(), "target parent must be a directory");
   const candidate = join(realParent, ...trailing);
   check(
@@ -203,7 +217,7 @@ async function resolveMainRepoRoot(dir: string): Promise<string | undefined> {
   }
 }
 
-async function isWorktreeDirty(dir: string): Promise<boolean> {
+export async function worktreeDirtyState(dir: string): Promise<"clean" | "dirty" | "unknown"> {
   const { code, stdout } = await run(
     [
       "git",
@@ -217,7 +231,12 @@ async function isWorktreeDirty(dir: string): Promise<boolean> {
     ],
     { timeout: 3000, allowFailure: true },
   );
-  return code === 0 && stdout.length > 0;
+  if (code !== 0) return "unknown";
+  return stdout.length > 0 ? "dirty" : "clean";
+}
+
+async function isWorktreeDirty(dir: string): Promise<boolean> {
+  return (await worktreeDirtyState(dir)) !== "clean";
 }
 
 interface ParsedPorcelainEntry {
@@ -516,6 +535,10 @@ export async function removeWorktree(
 
   const repoRoot = await resolveMainRepoRoot(actualPath);
   check(repoRoot && repoRoot !== actualPath, "cannot remove main repository worktree");
+  check(
+    roots.some((root) => within(root, repoRoot)),
+    "main repository root is outside configured workspace roots",
+  );
 
   const sessions = (await catalogRead()).sessions.filter((s) => !s.archived && Boolean(s.cwd));
   for (const s of sessions) {
@@ -529,8 +552,13 @@ export async function removeWorktree(
     }
   }
 
-  const dirty = await isWorktreeDirty(actualPath);
-  check(!dirty || force, "worktree has uncommitted changes; pass force to remove");
+  const dirtyState = await worktreeDirtyState(actualPath);
+  check(
+    dirtyState === "clean" || force,
+    dirtyState === "unknown"
+      ? "unable to verify worktree cleanliness; pass force to remove"
+      : "worktree has uncommitted changes; pass force to remove",
+  );
 
   return locked(worktreeLockFile(repoRoot), async () => {
     const argv = [

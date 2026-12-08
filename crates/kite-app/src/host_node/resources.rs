@@ -49,6 +49,41 @@ fn now_ms() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
+fn is_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn valid_resource_pane(pane: &str) -> bool {
+    if pane.len() > 96 {
+        return false;
+    }
+    let herdr_tui = pane.split_once(":p").is_some_and(|(prefix, suffix)| {
+        !prefix.is_empty()
+            && !suffix.is_empty()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+    });
+    let harness = pane.strip_prefix("kite-harness-").is_some_and(is_uuid);
+    let herdr_core = pane.strip_prefix("hc:").is_some_and(|id| {
+        !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    });
+    let direct_codex = pane.strip_prefix("codex:").is_some_and(is_uuid);
+    herdr_tui || harness || herdr_core || direct_codex
+}
+
 fn identity(pid: u32) -> Option<String> {
     let directory = PathBuf::from(format!("/proc/{pid}"));
     if fs::metadata(&directory).ok()?.uid() != fs::metadata("/proc/self").ok()?.uid() {
@@ -88,7 +123,7 @@ async fn platform(node: &Node, action: &str, input: Option<Value>) -> Result<Vec
         .arg("resources")
         .arg(action)
         .args(["--herdr"])
-        .arg(&config.herdr)
+        .arg(effective_herdr_arg(&config))
         .envs(&config.environment)
         .env("KITE_HOST_BACKEND_PATH", &node.config.backend);
     if let Some(input) = input {
@@ -318,25 +353,7 @@ impl Resources {
                 "agent memory budgets are not supported on macOS",
             ));
         }
-        let herdr = pane.split_once(":p").is_some_and(|(prefix, suffix)| {
-            !prefix.is_empty()
-                && !suffix.is_empty()
-                && prefix
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                && suffix.bytes().all(|b| b.is_ascii_digit())
-        });
-        let harness = pane.strip_prefix("kite-harness-").is_some_and(|value| {
-            value.len() == 36
-                && value.bytes().enumerate().all(|(i, b)| {
-                    if [8, 13, 18, 23].contains(&i) {
-                        b == b'-'
-                    } else {
-                        b.is_ascii_hexdigit()
-                    }
-                })
-        });
-        if (!herdr && !harness) || pane.len() > 96 {
+        if !valid_resource_pane(pane) {
             return Err(Error::Protocol("invalid resource pane"));
         }
         let started = identity(pid).ok_or(Error::Protocol("invalid resource process identity"))?;
@@ -666,5 +683,28 @@ mod tests {
         assert_eq!(history["points"].as_array().unwrap().len(), 1);
         assert_eq!(history["cpu_temp_c"], 57.5);
         assert!(root.path().join("telemetry-history.json").exists());
+    }
+
+    #[tokio::test]
+    async fn admits_herdr_core_and_direct_codex_panes_and_rejects_invalid_handles() {
+        let root = tempfile::tempdir().unwrap();
+        let node = fixture(root.path());
+        let pid = std::process::id();
+
+        let hc = node.resources.admit(&node, "hc:t1", pid).await.unwrap();
+        assert_eq!(hc["allowed"], true);
+        let direct = node
+            .resources
+            .admit(&node, "codex:11111111-2222-3333-4444-555555555555", pid)
+            .await
+            .unwrap();
+        assert_eq!(direct["allowed"], true);
+
+        for invalid in ["hc:", "hc:../bad", "codex:not-a-uuid", "bad-pane"] {
+            assert!(
+                node.resources.admit(&node, invalid, pid).await.is_err(),
+                "expected invalid pane `{invalid}` to be rejected"
+            );
+        }
     }
 }
