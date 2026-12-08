@@ -50,7 +50,8 @@ fun HostSetupScreen(vm: HostCheckViewModel, onBack: () -> Unit) {
                 Column {
                     HostConnectionCard(host, status, !vm.savingHost, selected = state?.selectedHost == host.id,
                         activate = { vm.connectSaved(host); if (status == ConnectionStatus.CONNECTED) onBack() },
-                        disconnect = { vm.disconnectHost(host.id) }, edit = { vm.chooseHost(host) })
+                        disconnect = { vm.disconnectHost(host.id) }, edit = { vm.chooseHost(host) },
+                        terminalBackend = workspace?.terminalBackend)
                     if (status == ConnectionStatus.CONNECTED && workspace?.providers?.any { it.release } == true) {
                         val releaseTarget = vm.archiveReleaseHost == host.id
                         ArchivedReleaseControls(
@@ -78,7 +79,11 @@ fun HostSetupScreen(vm: HostCheckViewModel, onBack: () -> Unit) {
             Text(settingsLabel, style = MaterialTheme.typography.titleMedium)
             ClipboardSyncSetting(vm)
             TextButton(onClick = { settings = false; keyVisible = true }) { Text(stringResource(R.string.device_key_title)) }
-            state?.failure?.let { failure ->
+            val selectedConnected = state?.connection == ConnectionStatus.CONNECTED
+            val selectedBackend = state?.terminalBackend ?: TerminalBackendKind.HERDR_TUI
+            state?.failure?.takeIf {
+                !shouldSuppressHerdrFailure(selectedConnected, selectedBackend, it.kind)
+            }?.let { failure ->
                 FailureCard(failure, if (failure.kind == FailureKind.HOST_KEY_CHANGED) ({ state?.selectedHost?.let(vm::forget) }) else null)
             }
             vm.localError?.let { DiagnosticCard(it, vm::clearLocalError) }
@@ -100,7 +105,7 @@ fun HostSetupScreen(vm: HostCheckViewModel, onBack: () -> Unit) {
 
 /** Connection facts come from Core. An unconnected profile is never labelled unreachable. */
 @Composable
-internal fun HostConnectionCard(host: HostRecord, status: ConnectionStatus, enabled: Boolean, activate: () -> Unit, edit: () -> Unit, selected: Boolean = false, disconnect: (() -> Unit)? = null) {
+internal fun HostConnectionCard(host: HostRecord, status: ConnectionStatus, enabled: Boolean, activate: () -> Unit, edit: () -> Unit, selected: Boolean = false, disconnect: (() -> Unit)? = null, terminalBackend: TerminalBackendKind? = null) {
     val connected = status == ConnectionStatus.CONNECTED
     val busy = status == ConnectionStatus.CONNECTING || status == ConnectionStatus.RECONNECTING || status == ConnectionStatus.AWAITING_TRUST
     val statusLabel = stringResource(when (status) {
@@ -130,6 +135,9 @@ internal fun HostConnectionCard(host: HostRecord, status: ConnectionStatus, enab
                     if (status == ConnectionStatus.CONNECTING) CircularProgressIndicator(Modifier.size(9.dp), strokeWidth = 1.5.dp, color = color)
                     else Box(Modifier.size(6.dp).background(color, CircleShape))
                     Text(statusLabel, fontSize = 12.sp, color = color)
+                    if (connected && terminalBackend != null) {
+                        TerminalBackendBadge(terminalBackend)
+                    }
                 }
             }
             if (disconnect != null && (connected || busy)) IconButton(onClick = disconnect, enabled = enabled, modifier = Modifier.size(40.dp)) { ProductIcon(Mark.Close) }
