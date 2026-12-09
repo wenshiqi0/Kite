@@ -86,16 +86,17 @@ Kite 早期假设所有非受管终端代理（Codex、Claude）都运行在 Her
   - 受管 harness（`antigravity` / `ply` / `dsh`）完全无需任何终端后端直接打开；
   - `codex` 会话自动以 `codex:<uuid>` 句柄直连 `codex app-server`，并通过 `notificationFacts` 的直连 Codex 探针继续提供通知与状态更新。
 
-### 4. `herdr-core`（`hc`）适配器契约
+### 4. `herdr-core`（`herdr-core` / `hc`）适配器契约
 
-Host 侧 `packages/providers/src/terminal-backend.ts` 与 Core 侧 `crates/kite-herdr` 对齐统一 CLI 契约：
+Host 侧 `packages/providers/src/terminal-backend.ts` 与 Core 侧 `crates/kite-herdr` 对齐经实机 `herdr-core 0.1.23` 核验的统一 CLI 契约（优先探测官方安装路径 `herdr-core`，其次 `hc`）：
 
-- 能力探测：`hc --version`（4 秒超时）
-- 列举终端：`hc list --json` -> 归一化为带 `terminal_id: "hc:<id>"`、`agent_session.source: "hc:<agent>"` 及 `runtime: { backend: "herdr_core", handle: "<id>" }` 的标准 `Agent` DTO
-- 读取状态：`hc read <id> --json` -> 映射至 `pane.process_info`（缺失时返回 `not_found`）
-- 创建终端：`hc create --json [--cwd DIR] [--name LABEL]` -> 映射至 `workspace.create`
-- 启动代理：`hc send <id> <quoted-cmd>` + `hc keys <id> Enter` -> 映射至 `agent.start`（所有参数严格 POSIX 单引号转义，禁止 NUL 字节）
-- 绑定确认：`pane.report_agent_session` 在 `herdr_core` / `none` 模式下安全跳过，以 `codex app-server` 注册表与 `sessions.json` 作为真源。
+- 能力探测：`herdr-core --version` / `hc --version`（4 秒超时，匹配 `hc <semver>`）
+- 列举终端：`hc ls --json` -> 解析 `{"terminals":[{"address":"t1","agent":"...","cwd":"...","name":"...","state":"live"|"finished","status?":"...","turn":0}]}` 并归一化为带 `terminal_id: "hc:<address>"` 及 `runtime: { backend: "herdr_core", handle: "<address>" }` 的标准 `Agent` DTO（普通 shell 如 `bash`/`sh` 映射为 `agent: null`、`status: "idle"`）
+- 读取屏幕：`hc read <address> --json` -> 解析 `{"complete":true,"how":"screen"|"history","text":"..."}`
+- 读取进程状态：`hc get <address> --json` -> 映射 `pid` / `foreground` / `cwd` / `labels` 至 `pane.process_info`（退出码 `3` 或 `kind == "not_found"` 映射为 `not_found`）
+- 创建终端：`hc run --bg --json [--cwd DIR] [--name NAME]`（`--name` 归一为 1..=32 小写 `[a-z0-9_-]`）-> 映射至 `workspace.create`
+- 启动与发送输入：`hc send --json <address> -- <text>`（`hc send` 本身已自带粘贴并回车，无需额外 `hc keys enter`，`--` 防止 `-` 开头文本被参数解析误判）与 `hc keys --json <address> -- <keys...>`
+- 会话标签：`pane.report_agent_session` 在 `herdr_core` 下以尽力写入 `hc label <address> kite_agent=<agent> kite_session_id=<id> --json` 辅助标记，仍以 `codex app-server` 注册表与 `sessions.json` 作为真源。
 
 ### 5. `host_node` 能力发现与安全校验
 
