@@ -33,6 +33,9 @@ internal fun resourceBudgetBytes(value: String): ULong? = value.trim().toDoubleO
 internal fun canStartResourceAgent(profile: HostResourcesInfo?): Boolean =
     profile?.let { it.available && it.limitEnforced && it.canStartAgents } == true
 
+internal fun cpuTopologyCounts(cores: UInt, threads: UInt): Pair<Int, Int?> =
+    cores.toInt() to threads.toInt().takeIf { threads > cores }
+
 @Composable
 internal fun ResourceWarning(profile: HostResourcesInfo?, modifier: Modifier = Modifier, onDetails: (() -> Unit)? = null) {
     if (profile == null || profile.available && profile.memoryPressure == HostMemoryPressure.NORMAL && profile.canStartAgents) return
@@ -94,9 +97,15 @@ internal fun HostResourcesCard(
                 !profile.available -> ResourceWarning(profile)
                 else -> {
                     ResourceWarning(profile)
+                    val (physicalCores, logicalThreads) = cpuTopologyCounts(profile.cpuCores, profile.cpuThreads)
+                    val cpuTopology = if (logicalThreads != null) {
+                        stringResource(R.string.resource_cpu_cores_threads, physicalCores, logicalThreads)
+                    } else {
+                        stringResource(R.string.resource_cpu_cores, physicalCores)
+                    }
                     val cpuHeader = buildList {
                         profile.cpuPercent?.let { add(String.format(Locale.ROOT, "%.1f%%", it)) }
-                        add("${profile.cpuCores.toInt()} 核")
+                        add(cpuTopology)
                         profile.cpuFreqMhz?.let { add(String.format(Locale.ROOT, "%.2f GHz", it.toDouble() / 1000.0)) }
                     }.joinToString(" · ")
                     ResourceMeter("CPU", if (profile.cpuPercent != null) cpuHeader else stringResource(R.string.resource_sampling),

@@ -12,6 +12,7 @@ fn main() {
             "elapsed_us": elapsed_us,
             "sampled_at_ms": sample.sampled_at_ms,
             "cpu_cores": sample.cpu_cores,
+            "cpu_threads": sample.cpu_threads,
             "cpu_freq_mhz": sample.cpu_freq_mhz,
             "load_average": sample.load_average,
             "memory_total_bytes": sample.memory_total_bytes,

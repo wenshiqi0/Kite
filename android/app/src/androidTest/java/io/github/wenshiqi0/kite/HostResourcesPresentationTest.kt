@@ -31,7 +31,7 @@ class HostResourcesPresentationTest {
     private val test get() = InstrumentationRegistry.getInstrumentation()
     private val gib = 1073741824uL
     private fun profile() = HostResourcesInfo(
-        available=true,problem=null,sampledAtMs=1u,cpuPercent=72.5,cpuCores=16u,
+        available=true,problem=null,sampledAtMs=1u,cpuPercent=72.5,cpuCores=8u,cpuThreads=16u,
         loadOne=2.1,loadFive=1.4,loadFifteen=0.8,memoryTotalBytes=20uL*gib,memoryAvailableBytes=12uL*gib,
         swapTotalBytes=4uL*gib,swapUsedBytes=gib/2uL,memoryPressureSome=0.0,memoryPressureFull=0.0,
         agentMemoryUsedBytes=2uL*gib,agentReclaimableBytes=gib/4uL,agentMemoryLimitBytes=10uL*gib,
@@ -73,7 +73,7 @@ class HostResourcesPresentationTest {
         val saved=AtomicReference<ULong?>(null)
         overlay({HostResourcesCard(profile(),true,false,{}, {saved.set(it)})}){
             waitFor("Resource overview"){find("Agent 内存预算")!=null}
-            assertNotNull(find("72.5%"));assertNotNull(find("2.0 GiB / 10.0 GiB"));assertNotNull(find("系统内存上限已生效"))
+            assertNotNull(find("72.5%"));assertNotNull(find("8 核 16 线程"));assertNotNull(find("2.0 GiB / 10.0 GiB"));assertNotNull(find("系统内存上限已生效"))
             capture("host-resources-normal.png")
             click(requireNotNull(find("调整 Agent 内存上限")))
             waitFor("Budget input"){find(editable=true)!=null}

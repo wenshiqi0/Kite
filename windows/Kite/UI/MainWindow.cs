@@ -645,7 +645,10 @@ internal sealed class MainWindow : Window
             string profileText = profileParts.Length > 0 ? string.Join(" / ", profileParts) : "—";
             string thermalLine = $"温度 / 功耗：CPU {OptNum(resources.Field("cpu_temp_c"), "°C")} · GPU {OptNum(gpu.Field("temperature_c"), "°C")} · SSD {OptNum(resources.Field("storage_temp_c"), "°C")} · {OptNum(resources.Field("package_power_watts"), " W")}";
             string profileLine = $"工况：{profileText} · GPU {OptNum(gpu.Field("utilization_percent"), "%")} · 历史 {resources.Array("history").Count()} 点";
-            panel.Children.Add(Ui.Label($"CPU：{OptNum(resources.Field("cpu_percent"), "%")} · {resources.Number("cpu_cores")} 核\n{thermalLine}\n{profileLine}\n可用内存：{resources.Number("memory_available_bytes") / gb:F1} / {resources.Number("memory_total_bytes") / gb:F1} GiB\nAgent 用量：{resources.Number("agent_memory_used_bytes") / gb:F1} GiB\n运行进程：{resources.Number("agent_process_count")}"));
+            long cpuCores = resources.Number("cpu_cores");
+            long cpuThreads = resources.Number("cpu_threads");
+            string cpuTopology = cpuThreads > cpuCores ? $"{cpuCores} 核 {cpuThreads} 线程" : $"{cpuCores} 核";
+            panel.Children.Add(Ui.Label($"CPU：{OptNum(resources.Field("cpu_percent"), "%")} · {cpuTopology}\n{thermalLine}\n{profileLine}\n可用内存：{resources.Number("memory_available_bytes") / gb:F1} / {resources.Number("memory_total_bytes") / gb:F1} GiB\nAgent 用量：{resources.Number("agent_memory_used_bytes") / gb:F1} GiB\n运行进程：{resources.Number("agent_process_count")}"));
             var limit = Ui.Field(panel, "Agent 共享内存预算（GiB）", (resources.Number("agent_memory_limit_bytes") / gb).ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
             panel.Children.Add(Ui.Button("保存远程预算", async () => { if (!double.TryParse(limit.Text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double n) || !double.IsFinite(n) || n <= 0 || n > 1048576) throw new InvalidOperationException("请输入有效预算。"); await Core.Call(new { op = "set_agent_memory_limit", host_id = host, bytes = checked((ulong)(n * gb)) }); }));
         }
