@@ -1082,12 +1082,78 @@ fn is_herdr_core_name(path: &Path) -> bool {
     )
 }
 
+fn matches_herdr_core_version(first_line: &str) -> bool {
+    let trimmed = first_line.trim();
+    for prefix in ["hc ", "herdr-core ", "herdr_core "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verify that a candidate `hc` / `herdr-core` binary is genuinely herdr-core (and not
+/// an unrelated `hc` such as `herbstluftwm`), caching by `(canonical_path, len, mtime)`.
+fn is_verified_herdr_core(canon: &Path) -> bool {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex as StdMutex, OnceLock},
+        time::UNIX_EPOCH,
+    };
+    type CacheKey = (PathBuf, u64, u128);
+    static CACHE: OnceLock<StdMutex<HashMap<CacheKey, bool>>> = OnceLock::new();
+
+    let Ok(meta) = fs::metadata(canon) else {
+        return false;
+    };
+    if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
+        return false;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (canon.to_path_buf(), meta.len(), mtime);
+    let cache = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(&key)
+    {
+        return cached;
+    }
+    let verified = std::process::Command::new(canon)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(matches_herdr_core_version)
+        })
+        .unwrap_or(false);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(key, verified);
+    }
+    verified
+}
+
 fn trusted_hc_candidates(config: &Config) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut push_unique = |path: &Path| {
         if is_executable_file(path)
             && let Ok(canon) = fs::canonicalize(path)
             && !found.contains(&canon)
+            && is_verified_herdr_core(&canon)
         {
             found.push(canon);
         }
@@ -1126,7 +1192,10 @@ pub(super) fn detect_terminal_backend(config: &Config) -> &'static str {
         return "none";
     }
     if is_herdr_core_name(&config.herdr) {
-        return if is_executable_file(&config.herdr) {
+        return if fs::canonicalize(&config.herdr)
+            .ok()
+            .is_some_and(|canon| is_verified_herdr_core(&canon))
+        {
             "herdr_core"
         } else {
             "none"
@@ -1785,10 +1854,38 @@ mod tests {
         fs::create_dir_all(&untrusted_bin).unwrap();
         let trusted_hc = trusted_bin.join("hc");
         let untrusted_hc = untrusted_bin.join("hc");
-        fs::write(&trusted_hc, "#!/bin/sh\necho hc\n").unwrap();
-        fs::write(&untrusted_hc, "#!/bin/sh\necho evil\n").unwrap();
+        fs::write(&trusted_hc, "#!/bin/sh\necho 'hc 0.1.23'\n").unwrap();
+        fs::write(&untrusted_hc, "#!/bin/sh\necho 'hc 0.1.23'\n").unwrap();
         fs::set_permissions(&trusted_hc, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&untrusted_hc, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Non-herdr-core `hc` (e.g. herbstluftwm) must NOT be misclassified as herdr_core!
+        let foreign_bin = root.path().join("foreign-bin");
+        fs::create_dir_all(&foreign_bin).unwrap();
+        let foreign_hc = foreign_bin.join("hc");
+        fs::write(&foreign_hc, "#!/bin/sh\necho 'herbstclient 0.9.5'\n").unwrap();
+        fs::set_permissions(&foreign_hc, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut foreign_cfg = config(root.path());
+        foreign_cfg.herdr = root.path().join("missing-herdr");
+        foreign_cfg
+            .environment
+            .insert("PATH".into(), foreign_bin.to_string_lossy().into_owned());
+        assert_eq!(detect_terminal_backend(&foreign_cfg), "none");
+        assert!(
+            validate_args(
+                &foreign_cfg,
+                &NodeRequest {
+                    method: "backend".into(),
+                    args: vec![
+                        "session-facts".into(),
+                        "--herdr".into(),
+                        foreign_hc.to_string_lossy().into_owned(),
+                    ],
+                    params: json!({}),
+                },
+            )
+            .is_err()
+        );
 
         let mut hc_cfg = config(root.path());
         hc_cfg.herdr = root.path().join("missing-herdr");

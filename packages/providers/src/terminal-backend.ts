@@ -306,6 +306,13 @@ function normalizeHcTerminal(entry: ObjectValue): ObjectValue | undefined {
     }
   }
 
+  const launchPending = Boolean(entry.launch_pending);
+  const finished = optionalString(entry.state).trim().toLowerCase() === "finished";
+  const interactiveReady =
+    typeof entry.interactive_ready === "boolean"
+      ? entry.interactive_ready
+      : !launchPending && !finished;
+
   return {
     terminal_id: handle,
     pane_id: handle,
@@ -321,8 +328,8 @@ function normalizeHcTerminal(entry: ObjectValue): ObjectValue | undefined {
     ),
     revision,
     state_change_seq: revision,
-    launch_pending: Boolean(entry.launch_pending),
-    interactive_ready: entry.interactive_ready !== false,
+    launch_pending: launchPending,
+    interactive_ready: interactiveReady,
     agent_session: agentSession,
     runtime: {
       backend: "herdr_core",
@@ -388,7 +395,33 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
       };
     }
     const entries = parseHcListPayload(JSON.parse(stdout.toString("utf8") || "{}"));
-    const agents = entries
+    // Real `hc ls --json` omits `labels`, `foreground`, and object `status`; enrich live
+    // terminals with `hc get <addr> --json` (bounded to 64 live entries) so Kite-launched
+    // agents retain provider/session identity and foreground process facts.
+    const enriched = await Promise.all(
+      entries.slice(0, 64).map(async (entry) => {
+        const state = optionalString(entry.state).trim().toLowerCase();
+        const rawId = optionalString(
+          entry.address || entry.id || entry.terminal_id || entry.session_id,
+        ).trim();
+        const cleanId = rawId.startsWith("hc:") ? rawId.slice("hc:".length) : rawId;
+        const alreadyDetailed =
+          entry.labels !== undefined && (entry.foreground !== undefined || state === "finished");
+        if (state === "finished" || alreadyDetailed || !HC_ID.test(cleanId)) return entry;
+        const got = await run([binary, "get", cleanId, "--json"], {
+          timeout: 3000,
+          allowFailure: true,
+        });
+        if (got.code !== 0) return entry;
+        try {
+          const detail = object(JSON.parse(got.stdout.toString("utf8") || "{}") as unknown);
+          return { ...entry, ...detail };
+        } catch {
+          return entry;
+        }
+      }),
+    );
+    const agents = enriched
       .map(normalizeHcTerminal)
       .filter((item): item is ObjectValue => item !== undefined);
     return { id, result: { agents } };
@@ -460,29 +493,37 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
   }
 
   if (method === "workspace.create") {
-    const argv = [binary, "run", "--bg", "--json"];
+    const baseArgv = [binary, "run", "--bg", "--no-parent", "--json"];
     const cwd = optionalString(params.cwd).trim();
     const label = optionalString(params.label).trim();
     if (cwd) {
       check(!hasControlChar(cwd), "invalid workspace cwd");
-      argv.push("--cwd", cwd);
+      baseArgv.push("--cwd", cwd);
     }
+    const namedArgv = [...baseArgv];
     if (label) {
       check(!hasControlChar(label), "invalid workspace label");
-      argv.push("--name", normalizeHcName(label));
+      namedArgv.push("--name", normalizeHcName(label));
     }
-    const { code, stdout, stderr } = await run(argv, { timeout: 8000, allowFailure: true });
-    if (code !== 0) {
-      const detail = parseHcErrorDetail(stdout, stderr);
+    let result = await run(namedArgv, { timeout: 8000, allowFailure: true });
+    if (result.code !== 0 && label) {
+      const detail = parseHcErrorDetail(result.stdout, result.stderr);
+      if (detail.kind === "name_taken") {
+        // Real `hc run --name` rejects collisions among live terminals; retry unnamed cleanly.
+        result = await run(baseArgv, { timeout: 8000, allowFailure: true });
+      }
+    }
+    if (result.code !== 0) {
+      const detail = parseHcErrorDetail(result.stdout, result.stderr);
       return {
         id,
         error: {
           code: detail.kind || "hc_error",
-          message: detail.message || `hc run exited ${code}`,
+          message: detail.message || `hc run exited ${result.code}`,
         },
       };
     }
-    const created = object(JSON.parse(stdout.toString("utf8") || "{}"));
+    const created = object(JSON.parse(result.stdout.toString("utf8") || "{}"));
     const rawId = string(
       created.address || created.id || created.terminal_id || created.session_id,
     ).trim();
