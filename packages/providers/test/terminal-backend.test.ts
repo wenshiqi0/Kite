@@ -36,9 +36,8 @@ if (args[0] === "ls" && args[1] === "--json") {
         address: "t1",
         name: "codex-work",
         cwd: "/ws/demo",
-        agent: "codex",
+        agent: "bash",
         state: "live",
-        status: "blocked",
         turn: 7
       },
       {
@@ -48,6 +47,14 @@ if (args[0] === "ls" && args[1] === "--json") {
         agent: "bash",
         state: "live",
         turn: 0
+      },
+      {
+        address: "t9",
+        name: "done-shell",
+        cwd: "/ws/demo",
+        agent: "bash",
+        state: "finished",
+        turn: 2
       }
     ]
   }));
@@ -57,6 +64,20 @@ if (args[0] === "get" && args[2] === "--json") {
   if (args[1] === "missing") {
     console.error(JSON.stringify({ error: { kind: "not_found", message: 'no terminal "missing"' } }));
     process.exit(3);
+  }
+  if (args[1] === "t1") {
+    console.log(JSON.stringify({
+      address: "t1",
+      pid: 4242,
+      argv: ["/bin/bash"],
+      cwd: "/ws/demo",
+      state: "live",
+      status: { app: "codex", state: "blocked" },
+      labels: { kite_agent: "codex", kite_session_id: "11111111-2222-3333-4444-555555555555" },
+      foreground: { pid: 4243, name: "codex", argv: ["codex", "--remote", "unix:///tmp/c.sock"], cwd: "/ws/demo" },
+      turn: 7
+    }));
+    process.exit(0);
   }
   console.log(JSON.stringify({
     address: args[1],
@@ -71,12 +92,17 @@ if (args[0] === "get" && args[2] === "--json") {
   }));
   process.exit(0);
 }
-if (args[0] === "run" && args[1] === "--bg" && args[2] === "--json") {
+if (args[0] === "run" && args.includes("--bg") && args.includes("--no-parent") && args.includes("--json")) {
+  const nameIdx = args.indexOf("--name");
+  if (nameIdx >= 0 && args[nameIdx + 1] === "taken-name") {
+    console.error(JSON.stringify({ error: { kind: "name_taken", message: 'name "taken-name" already in use' } }));
+    process.exit(1);
+  }
   console.log(JSON.stringify({
-    address: "t3",
+    address: nameIdx >= 0 ? "t3" : "t4",
     agent: "bash",
     cwd: "/ws/demo",
-    name: "kite-codex",
+    name: nameIdx >= 0 ? args[nameIdx + 1] : null,
     state: "live",
     turn: 0
   }));
@@ -147,14 +173,22 @@ test("herdr-core 0.1.23 adapter uses ls/get/run/send(--)/label and normalizes ad
 
   const list = await rawTerminalRequest(binary, { id: "1", method: "agent.list", params: {} });
   const agents = (list.result as Record<string, unknown>).agents as Record<string, unknown>[];
-  expect(agents).toHaveLength(2);
+  expect(agents).toHaveLength(3);
+  // Real `hc ls` omits labels/foreground/object status; agent.list enriches via `hc get <addr> --json`
   expect(agents[0]).toMatchObject({
     terminal_id: "hc:t1",
     pane_id: "hc:t1",
     agent: "codex",
     agent_status: "blocked",
+    interactive_ready: true,
     revision: 7,
     cwd: "/ws/demo",
+    agent_session: {
+      source: "hc:codex",
+      agent: "codex",
+      kind: "id",
+      value: "11111111-2222-3333-4444-555555555555",
+    },
     runtime: {
       backend: "herdr_core",
       handle: "t1",
@@ -166,12 +200,20 @@ test("herdr-core 0.1.23 adapter uses ls/get/run/send(--)/label and normalizes ad
     terminal_id: "hc:t2",
     agent: null,
     agent_status: "idle",
+    interactive_ready: true,
+  });
+  // Finished terminal must have status="done" and interactive_ready=false
+  expect(agents[2]).toMatchObject({
+    terminal_id: "hc:t9",
+    agent: null,
+    agent_status: "done",
+    interactive_ready: false,
   });
 
   const proc = await rawTerminalRequest(binary, {
     id: "2",
     method: "pane.process_info",
-    params: { pane_id: "hc:t1" },
+    params: { pane_id: "hc:t2" },
   });
   expect((proc.result as Record<string, unknown>).process_info).toMatchObject({
     shell_pid: 4242,
@@ -194,6 +236,17 @@ test("herdr-core 0.1.23 adapter uses ls/get/run/send(--)/label and normalizes ad
   expect((created.result as Record<string, unknown>).root_pane).toEqual({
     pane_id: "hc:t3",
     terminal_id: "hc:t3",
+  });
+
+  // Duplicate `--name` (`name_taken`) retries cleanly without `--name`
+  const retryUnnamed = await rawTerminalRequest(binary, {
+    id: "4b",
+    method: "workspace.create",
+    params: { cwd: "/ws/demo", label: "taken-name" },
+  });
+  expect((retryUnnamed.result as Record<string, unknown>).root_pane).toEqual({
+    pane_id: "hc:t4",
+    terminal_id: "hc:t4",
   });
 
   const started = await rawTerminalRequest(binary, {
@@ -221,7 +274,11 @@ test("herdr-core 0.1.23 adapter uses ls/get/run/send(--)/label and normalizes ad
   expect(
     calls.some(
       (c) =>
-        c[0] === "run" && c[1] === "--bg" && c[2] === "--json" && c.includes("kite-codex-session"),
+        c[0] === "run" &&
+        c.includes("--bg") &&
+        c.includes("--no-parent") &&
+        c.includes("--json") &&
+        c.includes("kite-codex-session"),
     ),
   ).toBe(true);
   // Real `hc send` presses Enter itself and uses `--` separator; never send an extra `hc keys Enter`
