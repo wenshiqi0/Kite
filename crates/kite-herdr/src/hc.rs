@@ -18,8 +18,17 @@ pub const HERDR_CORE_CAPABILITY: &str = "herdr-core-cli-v1";
 const DEADLINE: Duration = Duration::from_secs(15);
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_PROMPT_BYTES: usize = 65536;
+const MAX_ENRICH_LIVE: usize = 64;
+const MAX_GET_CONCURRENCY: usize = 4;
+
+enum TerminalDetail {
+    Found(Value),
+    NotFound,
+    Unavailable,
+}
 
 /// Client speaking the `hc` (`herdr-core`) CLI over SSH exec channels.
+#[derive(Clone)]
 pub struct HcClient {
     session: Arc<Session>,
     hc_path: String,
@@ -76,7 +85,87 @@ impl HcClient {
                 details: bounded_error_output(&output),
             });
         }
-        parse_hc_list(&output.stdout)
+        let mut rows = extract_hc_rows(&output.stdout)?;
+        // Real `herdr-core` `ls --json` omits `labels`, `foreground`, and
+        // object `status`; enrich live terminals via bounded concurrent
+        // `get <addr> --json` calls while validating all handles upfront.
+        let mut to_enrich = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let Some(raw_id) = raw_terminal_id(row) else {
+                continue;
+            };
+            let handle = normalize_handle(raw_id)?;
+            let finished = row["state"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("finished"));
+            let already_enriched = row.get("labels").is_some() && row.get("foreground").is_some();
+            if !finished && !already_enriched && to_enrich.len() < MAX_ENRICH_LIVE {
+                to_enrich.push((index, handle.to_owned()));
+            }
+        }
+
+        let mut omitted = vec![false; rows.len()];
+        if !to_enrich.is_empty() {
+            let permits = Arc::new(tokio::sync::Semaphore::new(MAX_GET_CONCURRENCY));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (index, handle) in to_enrich {
+                let client = self.clone();
+                let permits = Arc::clone(&permits);
+                join_set.spawn(async move {
+                    let _permit = permits.acquire_owned().await.ok();
+                    let detail = client.fetch_terminal_detail(&handle).await;
+                    (index, detail)
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                let Ok((index, outcome)) = joined else {
+                    continue;
+                };
+                match outcome {
+                    Ok(TerminalDetail::Found(detail)) => {
+                        rows[index] = merge_terminal_detail(&rows[index], &detail);
+                    }
+                    Ok(TerminalDetail::NotFound) => {
+                        omitted[index] = true;
+                    }
+                    Ok(TerminalDetail::Unavailable) => {}
+                    Err(ApiError::Ssh(error)) => {
+                        join_set.abort_all();
+                        return Err(ApiError::Ssh(error));
+                    }
+                    Err(ApiError::Io(error)) => {
+                        join_set.abort_all();
+                        return Err(ApiError::Io(error));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        let mut agents = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            if omitted[index] {
+                continue;
+            }
+            if let Some(agent) = parse_hc_row(row)? {
+                agents.push(agent);
+            }
+        }
+        Ok(agents)
+    }
+
+    async fn fetch_terminal_detail(&self, handle: &str) -> Result<TerminalDetail, ApiError> {
+        let output = self.exec_hc(&format_get_args(handle), &[]).await?;
+        if output.exit_status == Some(0) {
+            return match serde_json::from_slice::<Value>(&output.stdout) {
+                Ok(value) => Ok(TerminalDetail::Found(value)),
+                Err(_) => Ok(TerminalDetail::Unavailable),
+            };
+        }
+        if is_not_found_response(&output) {
+            return Ok(TerminalDetail::NotFound);
+        }
+        Ok(TerminalDetail::Unavailable)
     }
 
     pub async fn read_agent(&self, target: &str) -> Result<String, ApiError> {
@@ -124,6 +213,10 @@ impl HcClient {
     }
 }
 
+fn format_get_args(handle: &str) -> String {
+    format!("get {} --json", shell_quote(handle))
+}
+
 fn format_read_args(handle: &str) -> String {
     format!("read --json -- {}", shell_quote(handle))
 }
@@ -139,6 +232,40 @@ fn format_keys_args(handle: &str, keys: &[String]) -> String {
         shell_quote(handle),
         quoted.join(" ")
     )
+}
+
+fn is_not_found_response(output: &kite_ssh::ExecOutput) -> bool {
+    if output.exit_status == Some(3) {
+        return true;
+    }
+    for stream in [&output.stderr, &output.stdout] {
+        if let Ok(value) = serde_json::from_slice::<Value>(stream) {
+            if value["error"]["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("not_found"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn merge_terminal_detail(base: &Value, detail: &Value) -> Value {
+    let detail_obj = detail
+        .get("terminal")
+        .and_then(Value::as_object)
+        .or_else(|| detail.as_object());
+    let Some(detail_obj) = detail_obj else {
+        return base.clone();
+    };
+    let mut merged = base.as_object().cloned().unwrap_or_default();
+    for (key, value) in detail_obj {
+        if !value.is_null() {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(merged)
 }
 
 fn bounded_error_output(output: &kite_ssh::ExecOutput) -> String {
@@ -259,6 +386,27 @@ fn detect_provider(item: &Value) -> Option<String> {
             return Some(known.into());
         }
     }
+    if let Some(fg) = item["foreground"].as_object() {
+        if let Some(name) = fg
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(known) = known_provider(&name.to_ascii_lowercase()) {
+                return Some(known.into());
+            }
+        }
+        if let Some(argv) = fg.get("argv").and_then(Value::as_array) {
+            for part in argv.iter().take(4) {
+                if let Some(token) = part.as_str() {
+                    if let Some(known) = known_provider(&token.to_ascii_lowercase()) {
+                        return Some(known.into());
+                    }
+                }
+            }
+        }
+    }
     for key in ["agent", "provider", "program", "kind"] {
         if let Some(value) = item[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(known) = known_provider(&value.to_ascii_lowercase()) {
@@ -276,7 +424,7 @@ fn detect_provider(item: &Value) -> Option<String> {
         .as_array()
         .or_else(|| item["argv"].as_array())
     {
-        for part in parts.iter().take(2) {
+        for part in parts.iter().take(4) {
             if let Some(token) = part.as_str() {
                 let lower = token.to_ascii_lowercase();
                 if let Some(known) = known_provider(&lower) {
@@ -363,11 +511,15 @@ fn parse_agent_session(item: &Value, provider: Option<&str>) -> Option<AgentSess
     None
 }
 
-/// Parses `hc ls --json` output into Kite's normalized [`Agent`] list.
-///
-/// Accepts either the canonical `herdr-core` envelope (`{"terminals":[...]}`) or
-/// a flat array so minor `herdr-core` CLI revisions remain compatible.
-pub fn parse_hc_list(bytes: &[u8]) -> Result<Vec<Agent>, ApiError> {
+fn raw_terminal_id(row: &Value) -> Option<&str> {
+    row["address"]
+        .as_str()
+        .or_else(|| row["id"].as_str())
+        .or_else(|| row["terminal_id"].as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_hc_rows(bytes: &[u8]) -> Result<Vec<Value>, ApiError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
@@ -388,66 +540,83 @@ pub fn parse_hc_list(bytes: &[u8]) -> Result<Vec<Agent>, ApiError> {
     if rows.len() > 1024 {
         return Err(ApiError::Protocol("hc terminal list exceeds limit"));
     }
+    Ok(rows.to_vec())
+}
+
+fn parse_hc_row(row: &Value) -> Result<Option<Agent>, ApiError> {
+    let Some(raw_id) = raw_terminal_id(row) else {
+        return Ok(None);
+    };
+    let handle = normalize_handle(raw_id)?;
+    let provider = detect_provider(row);
+    let agent_session = parse_agent_session(row, provider.as_deref());
+    let effective_provider = agent_session.as_ref().map(|s| s.agent.clone()).or(provider);
+    let workspace_id = row["workspace_id"]
+        .as_str()
+        .or_else(|| row["session"].as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("hc")
+        .to_owned();
+    let tab_id = row["tab_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{workspace_id}:{handle}"));
+    let status = extract_status(row);
+    let launch_pending = row["launch_pending"].as_bool().unwrap_or(false);
+    let finished = row["state"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("finished"));
+    let interactive_ready = row["interactive_ready"]
+        .as_bool()
+        .unwrap_or(!launch_pending && !finished);
+    let revision = row["revision"]
+        .as_u64()
+        .or_else(|| row["turn"].as_u64())
+        .unwrap_or(0);
+    let state_change_seq = row["state_change_seq"]
+        .as_u64()
+        .or_else(|| row["turn"].as_u64())
+        .unwrap_or(revision);
+    let cwd = row["foreground"]
+        .as_object()
+        .and_then(|fg| fg.get("cwd"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| row["cwd"].as_str().filter(|s| !s.is_empty()))
+        .map(str::to_owned);
+    let prefixed = format!("hc:{handle}");
+    Ok(Some(Agent {
+        terminal_id: prefixed.clone(),
+        name: row["name"].as_str().map(str::to_owned),
+        agent: effective_provider,
+        title: row["title"].as_str().map(str::to_owned),
+        agent_status: status,
+        workspace_id,
+        tab_id,
+        pane_id: prefixed,
+        cwd,
+        revision,
+        launch_pending,
+        interactive_ready,
+        state_change_seq,
+        agent_session,
+        subagents: None,
+        subagents_error: false,
+    }))
+}
+
+/// Parses `hc ls --json` output into Kite's normalized [`Agent`] list.
+///
+/// Accepts either the canonical `herdr-core` envelope (`{"terminals":[...]}`) or
+/// a flat array so minor `herdr-core` CLI revisions remain compatible.
+pub fn parse_hc_list(bytes: &[u8]) -> Result<Vec<Agent>, ApiError> {
+    let rows = extract_hc_rows(bytes)?;
     let mut agents = Vec::with_capacity(rows.len());
-    for row in rows {
-        let Some(raw_id) = row["address"]
-            .as_str()
-            .or_else(|| row["id"].as_str())
-            .or_else(|| row["terminal_id"].as_str())
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let handle = normalize_handle(raw_id)?;
-        let provider = detect_provider(row);
-        let agent_session = parse_agent_session(row, provider.as_deref());
-        let effective_provider = agent_session.as_ref().map(|s| s.agent.clone()).or(provider);
-        let workspace_id = row["workspace_id"]
-            .as_str()
-            .or_else(|| row["session"].as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("hc")
-            .to_owned();
-        let tab_id = row["tab_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{workspace_id}:{handle}"));
-        let status = extract_status(row);
-        let launch_pending = row["launch_pending"].as_bool().unwrap_or(false);
-        let finished = row["state"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("finished"));
-        let interactive_ready = row["interactive_ready"]
-            .as_bool()
-            .unwrap_or(!launch_pending && !finished);
-        let revision = row["revision"]
-            .as_u64()
-            .or_else(|| row["turn"].as_u64())
-            .unwrap_or(0);
-        let state_change_seq = row["state_change_seq"]
-            .as_u64()
-            .or_else(|| row["turn"].as_u64())
-            .unwrap_or(revision);
-        let prefixed = format!("hc:{handle}");
-        agents.push(Agent {
-            terminal_id: prefixed.clone(),
-            name: row["name"].as_str().map(str::to_owned),
-            agent: effective_provider,
-            title: row["title"].as_str().map(str::to_owned),
-            agent_status: status,
-            workspace_id,
-            tab_id,
-            pane_id: prefixed,
-            cwd: row["cwd"].as_str().map(str::to_owned),
-            revision,
-            launch_pending,
-            interactive_ready,
-            state_change_seq,
-            agent_session,
-            subagents: None,
-            subagents_error: false,
-        });
+    for row in &rows {
+        if let Some(agent) = parse_hc_row(row)? {
+            agents.push(agent);
+        }
     }
     Ok(agents)
 }
@@ -577,7 +746,75 @@ mod tests {
     }
 
     #[test]
+    fn enriches_ls_shell_row_with_hc_get_foreground_labels_and_status() {
+        let ls_row = json!({
+            "address": "t1",
+            "agent": "bash",
+            "cwd": "/tmp",
+            "name": "kite_codex_1",
+            "state": "live",
+            "turn": 4
+        });
+        let get_detail = json!({
+            "address": "t1",
+            "name": "kite_codex_1",
+            "title": "Codex",
+            "cwd": "/tmp",
+            "pid": 1001,
+            "argv": ["/bin/bash"],
+            "foreground": {
+                "pid": 1002,
+                "name": "node",
+                "argv": ["node", "/usr/local/bin/claude", "--resume", "sess_42"],
+                "cwd": "/home/user/repo"
+            },
+            "labels": {},
+            "state": "live",
+            "status": {
+                "app": "claude",
+                "state": "working"
+            },
+            "turn": 5
+        });
+        let merged = merge_terminal_detail(&ls_row, &get_detail);
+        let agent = parse_hc_row(&merged).unwrap().unwrap();
+        assert_eq!(agent.terminal_id, "hc:t1");
+        assert_eq!(agent.agent.as_deref(), Some("claude"));
+        assert_eq!(agent.agent_status, "working");
+        assert_eq!(agent.cwd.as_deref(), Some("/home/user/repo"));
+        assert_eq!(agent.revision, 5);
+        assert!(agent.interactive_ready);
+
+        // Foreground-only detection when OSC status and labels are absent.
+        let fg_only = merge_terminal_detail(
+            &ls_row,
+            &json!({
+                "address": "t1",
+                "foreground": {
+                    "pid": 2002,
+                    "name": "codex",
+                    "argv": ["codex"],
+                    "cwd": "/workspace/app"
+                },
+                "labels": {},
+                "status": null
+            }),
+        );
+        let fg_agent = parse_hc_row(&fg_only).unwrap().unwrap();
+        assert_eq!(fg_agent.agent.as_deref(), Some("codex"));
+        assert_eq!(fg_agent.agent_status, "idle");
+        assert_eq!(fg_agent.cwd.as_deref(), Some("/workspace/app"));
+
+        assert!(is_not_found_response(&kite_ssh::ExecOutput {
+            stdout: br#"{"error":{"kind":"not_found"}}"#.to_vec(),
+            stderr: Vec::new(),
+            exit_status: Some(3),
+        }));
+    }
+
+    #[test]
     fn formats_hc_cli_args_with_clap_end_of_options_separator() {
+        assert_eq!(format_get_args("t1"), "get 't1' --json");
         assert_eq!(format_read_args("t1"), "read --json -- 't1'");
         assert_eq!(
             format_send_args("t1", "- leading dash"),

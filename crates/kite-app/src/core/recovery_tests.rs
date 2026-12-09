@@ -190,21 +190,69 @@ impl server::Handler for Peer {
         } else if command.contains("'/owned/herdr-core' --version") {
             "hc 0.1.23\n".into()
         } else if command.contains("'/owned/herdr-core' ls --json") {
+            // Exact real `herdr-core 0.1.23` `ls --json` output: omits `labels`,
+            // `foreground`, and object `status`, and reports shell `agent: "bash"`.
             json!({
                 "hidden_finished": 0,
-                "terminals": [{
-                    "address": "t1",
-                    "name": "hc_codex",
-                    "agent": "codex",
-                    "state": "live",
-                    "status": "idle",
-                    "cwd": "/home/fixture/Kite",
-                    "turn": 3,
-                    "labels": {
-                        "kite_agent": "codex",
-                        "kite_session_id": "hc-thread-1"
+                "terminals": [
+                    {
+                        "address": "t1",
+                        "name": "hc_codex",
+                        "agent": "bash",
+                        "state": "live",
+                        "cwd": "/tmp",
+                        "turn": 3
+                    },
+                    {
+                        "address": "t2",
+                        "name": "plain_shell",
+                        "agent": "bash",
+                        "state": "live",
+                        "cwd": "/tmp",
+                        "turn": 0
                     }
-                }]
+                ]
+            })
+            .to_string()
+        } else if command.contains("'/owned/herdr-core' get 't1' --json") {
+            json!({
+                "address": "t1",
+                "name": "hc_codex",
+                "title": "Codex",
+                "cwd": "/tmp",
+                "pid": 1001,
+                "argv": ["/bin/bash"],
+                "foreground": {
+                    "pid": 1002,
+                    "name": "codex",
+                    "argv": ["codex", "resume", "hc-thread-1"],
+                    "cwd": "/home/fixture/Kite"
+                },
+                "labels": {
+                    "kite_agent": "codex",
+                    "kite_session_id": "hc-thread-1"
+                },
+                "state": "live",
+                "status": {
+                    "app": "codex",
+                    "state": "blocked"
+                },
+                "turn": 3
+            })
+            .to_string()
+        } else if command.contains("'/owned/herdr-core' get 't2' --json") {
+            json!({
+                "address": "t2",
+                "name": "plain_shell",
+                "title": "bash",
+                "cwd": "/tmp",
+                "pid": 1003,
+                "argv": ["/bin/bash"],
+                "foreground": null,
+                "labels": {},
+                "state": "live",
+                "status": null,
+                "turn": 0
             })
             .to_string()
         } else if command.contains("worktrees list") {
@@ -1121,11 +1169,12 @@ async fn herdr_core_host_probes_hc_and_normalizes_t1_terminals() {
     assert_eq!(snapshot.terminal_backend, TerminalBackendKind::HerdrCore);
     assert_eq!(snapshot.herdr_path.as_deref(), Some("/owned/herdr-core"));
     assert_eq!(snapshot.herdr_version.as_deref(), Some("hc 0.1.23"));
-    assert_eq!(snapshot.agents.len(), 1);
+    assert_eq!(snapshot.agents.len(), 2);
     assert_eq!(snapshot.agents[0].terminal_id, "hc:t1");
     assert_eq!(snapshot.agents[0].pane_id, "hc:t1");
     assert_eq!(snapshot.agents[0].agent.as_deref(), Some("codex"));
-    assert_eq!(snapshot.agents[0].agent_status, "idle");
+    assert_eq!(snapshot.agents[0].agent_status, "blocked");
+    assert_eq!(snapshot.agents[0].cwd.as_deref(), Some("/home/fixture/Kite"));
     assert_eq!(
         snapshot.agents[0]
             .agent_session
@@ -1133,5 +1182,10 @@ async fn herdr_core_host_probes_hc_and_normalizes_t1_terminals() {
             .map(|r| (r.source.as_str(), r.value.as_str())),
         Some(("hc:codex", "hc-thread-1"))
     );
+    // Plain bash shell stays untagged (`agent = None`, `agent_status = "idle"`).
+    assert_eq!(snapshot.agents[1].terminal_id, "hc:t2");
+    assert_eq!(snapshot.agents[1].agent, None);
+    assert_eq!(snapshot.agents[1].agent_status, "idle");
+    assert_eq!(snapshot.agents[1].agent_session, None);
     f.stop().await;
 }
