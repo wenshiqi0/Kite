@@ -657,7 +657,7 @@ fn parse_cpu_stat(path: &Path) -> (u64, u64, u32) {
     };
     let mut total_ticks = 0u64;
     let mut idle_ticks = 0u64;
-    let mut cores = 0u32;
+    let mut logical_cpus = 0u32;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("cpu ") {
             let nums: Vec<u64> = rest
@@ -670,11 +670,160 @@ fn parse_cpu_stat(path: &Path) -> (u64, u64, u32) {
         } else if let Some(rest) = line.strip_prefix("cpu") {
             let prefix = rest.split_whitespace().next().unwrap_or("");
             if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) {
-                cores = cores.saturating_add(1);
+                logical_cpus = logical_cpus.saturating_add(1);
             }
         }
     }
-    (total_ticks, idle_ticks, cores.max(1))
+    (total_ticks, idle_ticks, logical_cpus.max(1))
+}
+
+fn parse_cpulist(text: &str) -> Option<Vec<u32>> {
+    let mut ids = Vec::new();
+    for part in text.trim().split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((start, end)) = token.split_once('-') {
+            let s = start.trim().parse::<u32>().ok()?;
+            let e = end.trim().parse::<u32>().ok()?;
+            if e < s || e.saturating_sub(s) > 4096 {
+                return None;
+            }
+            ids.extend(s..=e);
+        } else {
+            ids.push(token.parse::<u32>().ok()?);
+        }
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
+}
+
+fn read_physical_cores_sysfs(sys_root: &Path) -> Option<u32> {
+    let cpu_root = sys_root.join("devices/system/cpu");
+    let entries = fs::read_dir(&cpu_root).ok()?;
+    let mut sibling_groups: HashSet<Vec<u32>> = HashSet::new();
+    let mut core_tuples: HashSet<(String, String, String, String)> = HashSet::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(rest) = s.strip_prefix("cpu") else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let dir = entry.path();
+        if read_trimmed(&dir.join("online")).as_deref() == Some("0") {
+            continue;
+        }
+        let topo = dir.join("topology");
+        if let Some(list) = read_trimmed(&topo.join("core_cpus_list"))
+            .or_else(|| read_trimmed(&topo.join("thread_siblings_list")))
+            .and_then(|value| parse_cpulist(&value))
+        {
+            sibling_groups.insert(list);
+        }
+        if let Some(core_id) = read_trimmed(&topo.join("core_id")) {
+            let pkg =
+                read_trimmed(&topo.join("physical_package_id")).unwrap_or_else(|| "0".to_owned());
+            let die = read_trimmed(&topo.join("die_id")).unwrap_or_else(|| "0".to_owned());
+            let cluster = read_trimmed(&topo.join("cluster_id")).unwrap_or_else(|| "0".to_owned());
+            core_tuples.insert((pkg, die, cluster, core_id));
+        }
+    }
+
+    if !sibling_groups.is_empty() {
+        Some(sibling_groups.len() as u32)
+    } else if !core_tuples.is_empty() {
+        Some(core_tuples.len() as u32)
+    } else {
+        None
+    }
+}
+
+fn read_physical_cores_cpuinfo(proc_root: &Path) -> Option<u32> {
+    let text = fs::read_to_string(proc_root.join("cpuinfo")).ok()?;
+    let mut core_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut socket_cores: HashMap<String, u32> = HashMap::new();
+
+    let flush = |phys: &mut Option<String>,
+                 core: &mut Option<String>,
+                 cpu_cores: &mut Option<u32>,
+                 core_pairs: &mut HashSet<(String, String)>,
+                 socket_cores: &mut HashMap<String, u32>| {
+        let pkg = phys.take().unwrap_or_else(|| "0".to_owned());
+        if let Some(core_id) = core.take() {
+            core_pairs.insert((pkg.clone(), core_id));
+        }
+        if let Some(count) = cpu_cores.take()
+            && count > 0
+        {
+            socket_cores.entry(pkg).or_insert(count);
+        }
+    };
+
+    let mut phys: Option<String> = None;
+    let mut core: Option<String> = None;
+    let mut cpu_cores: Option<u32> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(
+                &mut phys,
+                &mut core,
+                &mut cpu_cores,
+                &mut core_pairs,
+                &mut socket_cores,
+            );
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "physical id" if !val.is_empty() => phys = Some(val.to_owned()),
+            "core id" if !val.is_empty() => core = Some(val.to_owned()),
+            "cpu cores" => {
+                if let Ok(n) = val.parse::<u32>() {
+                    cpu_cores = Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(
+        &mut phys,
+        &mut core,
+        &mut cpu_cores,
+        &mut core_pairs,
+        &mut socket_cores,
+    );
+
+    if !core_pairs.is_empty() {
+        Some(core_pairs.len() as u32)
+    } else if !socket_cores.is_empty() {
+        let sum: u32 = socket_cores.values().copied().sum();
+        (sum > 0).then_some(sum)
+    } else {
+        None
+    }
+}
+
+fn read_physical_cpu_cores(paths: &LinuxPaths, logical_cpus: u32) -> u32 {
+    let max_threads = logical_cpus.max(1);
+    read_physical_cores_sysfs(&paths.sys_root)
+        .or_else(|| read_physical_cores_cpuinfo(&paths.proc_root))
+        .unwrap_or(max_threads)
+        .clamp(1, max_threads)
 }
 
 fn parse_loadavg(path: &Path) -> [f64; 3] {
@@ -731,8 +880,9 @@ pub fn sample_host(paths: &LinuxPaths) -> std::io::Result<RawHostSample> {
             "host /proc/meminfo unavailable",
         ));
     }
-    let (cpu_total_ticks, cpu_idle_ticks, cpu_cores) =
+    let (cpu_total_ticks, cpu_idle_ticks, cpu_threads) =
         parse_cpu_stat(&paths.proc_root.join("stat"));
+    let cpu_cores = read_physical_cpu_cores(paths, cpu_threads);
     let load_average = parse_loadavg(&paths.proc_root.join("loadavg"));
     let (memory_pressure_some, memory_pressure_full) =
         parse_memory_pressure(&paths.proc_root.join("pressure/memory"));
@@ -880,6 +1030,7 @@ pub fn sample_host(paths: &LinuxPaths) -> std::io::Result<RawHostSample> {
         cpu_total_ticks,
         cpu_idle_ticks,
         cpu_cores,
+        cpu_threads,
         load_average,
         memory_total_bytes,
         memory_available_bytes,
@@ -1045,6 +1196,7 @@ mod tests {
 
         let sample = sample_host(&paths).unwrap();
         assert_eq!(sample.cpu_cores, 4);
+        assert_eq!(sample.cpu_threads, 4);
         assert_eq!(sample.cpu_total_ticks, 590);
         assert_eq!(sample.cpu_idle_ticks, 420);
         assert_eq!(sample.cpu_freq_mhz, Some(3000));
@@ -1103,11 +1255,147 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(sample.memory_total_bytes > 0);
         assert!(sample.cpu_cores >= 1);
+        assert!(sample.cpu_threads >= sample.cpu_cores);
         assert!(sample.sampled_at_ms > 0);
         // Zero-subprocess sampling should be fast (< 250ms even on heavily loaded machines).
         assert!(
             elapsed < std::time::Duration::from_millis(250),
             "sample took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn distinguishes_physical_cores_from_logical_threads_via_sysfs_and_cpuinfo() {
+        // 1. SMT via sysfs core_cpus_list (e.g. 8 cores / 16 threads like Ryzen 7 255)
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = LinuxPaths {
+            proc_root: root.join("proc"),
+            sys_root: root.join("sys"),
+            cgroup_root: root.join("cgroup"),
+            kite_state_dir: root.join("state"),
+            kite_data_dir: root.join("share"),
+            uid: 1000,
+        };
+        write_file(
+            &paths.proc_root.join("meminfo"),
+            "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+        );
+        let mut stat = String::from("cpu  1600 0 0 1600 0 0 0 0 0 0\n");
+        for cpu in 0..16u32 {
+            stat.push_str(&format!("cpu{cpu} 100 0 0 100 0 0 0 0 0 0\n"));
+            let core = cpu % 8;
+            let sibling_list = format!("{core},{}", core + 8);
+            let topo = paths
+                .sys_root
+                .join(format!("devices/system/cpu/cpu{cpu}/topology"));
+            write_file(&topo.join("core_cpus_list"), &format!("{sibling_list}\n"));
+            write_file(&topo.join("physical_package_id"), "0\n");
+            write_file(&topo.join("core_id"), &format!("{core}\n"));
+        }
+        write_file(&paths.proc_root.join("stat"), &stat);
+        let sample = sample_host(&paths).unwrap();
+        assert_eq!(sample.cpu_cores, 8);
+        assert_eq!(sample.cpu_threads, 16);
+
+        // 2. Hybrid P+E topology with offline CPU skipped (2 P-cores x 2 threads + 2 E-cores x 1 thread = 4 cores / 6 threads)
+        let hybrid_dir = tempfile::tempdir().unwrap();
+        let hybrid = LinuxPaths {
+            proc_root: hybrid_dir.path().join("proc"),
+            sys_root: hybrid_dir.path().join("sys"),
+            cgroup_root: hybrid_dir.path().join("cgroup"),
+            kite_state_dir: hybrid_dir.path().join("state"),
+            kite_data_dir: hybrid_dir.path().join("share"),
+            uid: 1000,
+        };
+        for (cpu, siblings) in [
+            (0, "0-1"),
+            (1, "0-1"),
+            (2, "2,3"),
+            (3, "3,2"),
+            (4, "4"),
+            (5, "5"),
+        ] {
+            write_file(
+                &hybrid.sys_root.join(format!(
+                    "devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+                )),
+                &format!("{siblings}\n"),
+            );
+        }
+        write_file(
+            &hybrid.sys_root.join("devices/system/cpu/cpu6/online"),
+            "0\n",
+        );
+        write_file(
+            &hybrid
+                .sys_root
+                .join("devices/system/cpu/cpu6/topology/thread_siblings_list"),
+            "6\n",
+        );
+        assert_eq!(read_physical_cpu_cores(&hybrid, 6), 4);
+
+        // 3. Multi-socket / multi-die via core_id when sibling lists are absent
+        let multi_dir = tempfile::tempdir().unwrap();
+        let multi = LinuxPaths {
+            proc_root: multi_dir.path().join("proc"),
+            sys_root: multi_dir.path().join("sys"),
+            cgroup_root: multi_dir.path().join("cgroup"),
+            kite_state_dir: multi_dir.path().join("state"),
+            kite_data_dir: multi_dir.path().join("share"),
+            uid: 1000,
+        };
+        for (cpu, pkg, die, core) in [
+            (0, 0, 0, 0),
+            (1, 0, 0, 0),
+            (2, 0, 1, 0),
+            (3, 0, 1, 0),
+            (4, 1, 0, 0),
+            (5, 1, 0, 0),
+        ] {
+            let topo = multi
+                .sys_root
+                .join(format!("devices/system/cpu/cpu{cpu}/topology"));
+            write_file(&topo.join("physical_package_id"), &format!("{pkg}\n"));
+            write_file(&topo.join("die_id"), &format!("{die}\n"));
+            write_file(&topo.join("core_id"), &format!("{core}\n"));
+        }
+        assert_eq!(read_physical_cpu_cores(&multi, 6), 3);
+
+        // 4. /proc/cpuinfo fallback when sysfs topology is unavailable (6 cores / 12 threads like Ryzen 5 PRO 5650GE)
+        let cpuinfo_dir = tempfile::tempdir().unwrap();
+        let cpuinfo_paths = LinuxPaths {
+            proc_root: cpuinfo_dir.path().join("proc"),
+            sys_root: cpuinfo_dir.path().join("sys"),
+            cgroup_root: cpuinfo_dir.path().join("cgroup"),
+            kite_state_dir: cpuinfo_dir.path().join("state"),
+            kite_data_dir: cpuinfo_dir.path().join("share"),
+            uid: 1000,
+        };
+        let mut cpuinfo = String::new();
+        for cpu in 0..12u32 {
+            let core = cpu % 6;
+            cpuinfo.push_str(&format!(
+                "processor\t: {cpu}\nphysical id\t: 0\nsiblings\t: 12\ncore id\t\t: {core}\ncpu cores\t: 6\n\n"
+            ));
+        }
+        write_file(&cpuinfo_paths.proc_root.join("cpuinfo"), &cpuinfo);
+        assert_eq!(read_physical_cpu_cores(&cpuinfo_paths, 12), 6);
+
+        // 5. /proc/cpuinfo fallback when only `cpu cores` is present
+        let cores_only_dir = tempfile::tempdir().unwrap();
+        let cores_only = LinuxPaths {
+            proc_root: cores_only_dir.path().join("proc"),
+            sys_root: cores_only_dir.path().join("sys"),
+            cgroup_root: cores_only_dir.path().join("cgroup"),
+            kite_state_dir: cores_only_dir.path().join("state"),
+            kite_data_dir: cores_only_dir.path().join("share"),
+            uid: 1000,
+        };
+        write_file(
+            &cores_only.proc_root.join("cpuinfo"),
+            "processor\t: 0\nphysical id\t: 0\ncpu cores\t: 6\n\nprocessor\t: 1\nphysical id\t: 1\ncpu cores\t: 6\n",
+        );
+        assert_eq!(read_physical_cpu_cores(&cores_only, 24), 12);
     }
 }

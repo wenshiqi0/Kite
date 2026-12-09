@@ -269,6 +269,8 @@ impl Resources {
             "available": state.profile.available,
             "sampledAtMs": state.profile.sampled_at_ms,
             "cpuPercent": state.profile.cpu_percent,
+            "cpuCores": state.profile.cpu_cores,
+            "cpuThreads": state.profile.cpu_threads,
             "cpuFreqMhz": state.profile.cpu_freq_mhz,
             "cpuTempC": state.profile.cpu_temp_c,
             "gpuPercent": state.profile.gpu.as_ref().and_then(|g| g.utilization_percent),
