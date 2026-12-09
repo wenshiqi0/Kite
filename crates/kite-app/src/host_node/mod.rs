@@ -1075,12 +1075,25 @@ fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
 }
 
-fn resolve_trusted_hc(config: &Config) -> Option<PathBuf> {
-    if config.herdr.is_absolute()
-        && config.herdr.file_name().and_then(|n| n.to_str()) == Some("hc")
-        && is_executable_file(&config.herdr)
-    {
-        return fs::canonicalize(&config.herdr).ok();
+fn is_herdr_core_name(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("herdr-core" | "hc")
+    )
+}
+
+fn trusted_hc_candidates(config: &Config) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut push_unique = |path: &Path| {
+        if is_executable_file(path)
+            && let Ok(canon) = fs::canonicalize(path)
+            && !found.contains(&canon)
+        {
+            found.push(canon);
+        }
+    };
+    if config.herdr.is_absolute() && is_herdr_core_name(&config.herdr) {
+        push_unique(&config.herdr);
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(path_var) = config.environment.get("PATH") {
@@ -1095,22 +1108,24 @@ fn resolve_trusted_hc(config: &Config) -> Option<PathBuf> {
     }
     dirs.push(PathBuf::from("/usr/local/bin"));
     dirs.push(PathBuf::from("/usr/bin"));
-    for dir in dirs {
-        let candidate = dir.join("hc");
-        if is_executable_file(&candidate)
-            && let Ok(canon) = fs::canonicalize(&candidate)
-        {
-            return Some(canon);
+    // Official herdr-core installer places `herdr-core` first, symlinking `hc` only if free.
+    for binary_name in ["herdr-core", "hc"] {
+        for dir in &dirs {
+            push_unique(&dir.join(binary_name));
         }
     }
-    None
+    found
+}
+
+fn resolve_trusted_hc(config: &Config) -> Option<PathBuf> {
+    trusted_hc_candidates(config).into_iter().next()
 }
 
 pub(super) fn detect_terminal_backend(config: &Config) -> &'static str {
     if config.herdr.as_os_str().is_empty() || config.herdr.as_os_str() == "none" {
         return "none";
     }
-    if config.herdr.file_name().and_then(|n| n.to_str()) == Some("hc") {
+    if is_herdr_core_name(&config.herdr) {
         return if is_executable_file(&config.herdr) {
             "herdr_core"
         } else {
@@ -1149,7 +1164,7 @@ fn is_allowed_herdr_arg(config: &Config, arg: &str) -> bool {
     {
         return true;
     }
-    resolve_trusted_hc(config).is_some_and(|hc| requested == hc)
+    trusted_hc_candidates(config).contains(&requested)
 }
 
 fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
@@ -1882,5 +1897,28 @@ mod tests {
         .unwrap();
         hc_task.abort();
         let _ = hc_task.await;
+
+        // Official `herdr-core` binary name is also recognized and preferred over `hc`
+        let herdr_core_bin = trusted_bin.join("herdr-core");
+        fs::write(&herdr_core_bin, "#!/bin/sh\necho 'hc 0.1.23'\n").unwrap();
+        fs::set_permissions(&herdr_core_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(detect_terminal_backend(&hc_cfg), "herdr_core");
+        assert_eq!(
+            PathBuf::from(effective_herdr_arg(&hc_cfg)),
+            fs::canonicalize(&herdr_core_bin).unwrap()
+        );
+        validate_args(
+            &hc_cfg,
+            &NodeRequest {
+                method: "backend".into(),
+                args: vec![
+                    "session-facts".into(),
+                    "--herdr".into(),
+                    herdr_core_bin.to_string_lossy().into_owned(),
+                ],
+                params: json!({}),
+            },
+        )
+        .unwrap();
     }
 }
