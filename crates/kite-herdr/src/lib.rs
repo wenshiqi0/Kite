@@ -237,7 +237,18 @@ fi
 exit 127
 "#;
 
-const HC_DEFAULT_CANDIDATES: &str = r#"command -v hc 2>/dev/null
+const HC_DEFAULT_CANDIDATES: &str = r#"command -v herdr-core 2>/dev/null
+"${SHELL:-/bin/sh}" -lc 'command -v herdr-core' </dev/null 2>/dev/null
+emit "${HOME:-}/.local/bin/herdr-core"
+emit "${HOME:-}/.cargo/bin/herdr-core"
+emit /opt/homebrew/bin/herdr-core
+emit /usr/local/bin/herdr-core
+emit /home/linuxbrew/.linuxbrew/bin/herdr-core
+emit "${HOME:-}/.nix-profile/bin/herdr-core"
+emit "/etc/profiles/per-user/${USER:-}/bin/herdr-core"
+emit /nix/var/nix/profiles/default/bin/herdr-core
+emit /run/current-system/sw/bin/herdr-core
+command -v hc 2>/dev/null
 "${SHELL:-/bin/sh}" -lc 'command -v hc' </dev/null 2>/dev/null
 emit "${HOME:-}/.local/bin/hc"
 emit "${HOME:-}/.cargo/bin/hc"
@@ -260,14 +271,14 @@ IFS='
 '
 for candidate in $candidates; do
     case "$candidate" in
-        */mise/shims/hc) continue ;;
+        */mise/shims/hc|*/mise/shims/herdr-core) continue ;;
         /*) ;;
         *) continue ;;
     esac
     [ -x "$candidate" ] || continue
     version=$("$candidate" --version </dev/null 2>/dev/null | head -n 1)
     case "$version" in
-        hc\ *|hc|herdr-core\ *|herdr-core|herdr_core\ *|herdr_core)
+        hc\ [0-9]*|herdr-core\ [0-9]*|herdr_core\ [0-9]*)
             printf 'path=%s\n' "$candidate"
             printf 'capability=herdr-core-cli-v1\n'
             printf 'version=%s\n' "$version"
@@ -350,23 +361,28 @@ mod tests {
     #[test]
     fn parses_a_supported_herdr_core_probe() {
         let check = parse_hc_probe(
-            "path=/usr/local/bin/hc\ncapability=herdr-core-cli-v1\nversion=herdr-core 0.1.14\n",
+            "path=/home/a/.local/bin/herdr-core\ncapability=herdr-core-cli-v1\nversion=hc 0.1.23\n",
             Some(0),
         )
         .unwrap();
         assert_eq!(
             check,
             BridgeCheck {
-                herdr_path: "/usr/local/bin/hc".into(),
+                herdr_path: "/home/a/.local/bin/herdr-core".into(),
                 capability: HERDR_CORE_CAPABILITY.into(),
-                version: Some("herdr-core 0.1.14".into()),
+                version: Some("hc 0.1.23".into()),
             }
         );
         assert!(matches!(
             parse_hc_probe("", Some(127)),
             Err(CheckError::NotFound)
         ));
-        assert!(hc_probe_script(Some("/opt/hc")).contains("emit '/opt/hc'"));
+        let default_script = hc_probe_script(None);
+        let herdr_core_pos = default_script.find("command -v herdr-core").unwrap();
+        let hc_pos = default_script.find("command -v hc").unwrap();
+        assert!(herdr_core_pos < hc_pos);
+        assert!(default_script.contains("hc\\ [0-9]*|herdr-core\\ [0-9]*"));
+        assert!(hc_probe_script(Some("/opt/herdr-core")).contains("emit '/opt/herdr-core'"));
     }
 
     #[test]

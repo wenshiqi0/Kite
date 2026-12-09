@@ -53,7 +53,7 @@ impl HcClient {
         if output.exit_status != Some(0) {
             return Err(ApiError::Remote {
                 code: "hc_unavailable".into(),
-                details: bounded_stderr(&output.stderr),
+                details: bounded_error_output(&output),
             });
         }
         let line = String::from_utf8_lossy(&output.stdout)
@@ -69,11 +69,11 @@ impl HcClient {
     }
 
     pub async fn agents(&self) -> Result<Vec<Agent>, ApiError> {
-        let output = self.exec_hc("list --json", &[]).await?;
+        let output = self.exec_hc("ls --json", &[]).await?;
         if output.exit_status != Some(0) {
             return Err(ApiError::Remote {
-                code: "hc_list_failed".into(),
-                details: bounded_stderr(&output.stderr),
+                code: "hc_ls_failed".into(),
+                details: bounded_error_output(&output),
             });
         }
         parse_hc_list(&output.stdout)
@@ -81,13 +81,11 @@ impl HcClient {
 
     pub async fn read_agent(&self, target: &str) -> Result<String, ApiError> {
         let handle = normalize_handle(target)?;
-        let output = self
-            .exec_hc(&format!("read {} --json", shell_quote(handle)), &[])
-            .await?;
+        let output = self.exec_hc(&format_read_args(handle), &[]).await?;
         if output.exit_status != Some(0) {
             return Err(ApiError::Remote {
                 code: "hc_read_failed".into(),
-                details: bounded_stderr(&output.stderr),
+                details: bounded_error_output(&output),
             });
         }
         parse_hc_read(&output.stdout)
@@ -100,16 +98,13 @@ impl HcClient {
     pub async fn prompt_agent(&self, target: &str, text: &str) -> Result<(), ApiError> {
         let handle = normalize_handle(target)?;
         validate_prompt(text)?;
-        let output = self
-            .exec_hc(
-                &format!("send {} {}", shell_quote(handle), shell_quote(text)),
-                &[],
-            )
-            .await?;
+        // `herdr-core` `send` pastes text and presses Enter; `--` prevents text
+        // starting with `-` from being parsed by clap as a flag.
+        let output = self.exec_hc(&format_send_args(handle, text), &[]).await?;
         if output.exit_status != Some(0) {
             return Err(ApiError::Remote {
                 code: "hc_send_failed".into(),
-                details: bounded_stderr(&output.stderr),
+                details: bounded_error_output(&output),
             });
         }
         Ok(())
@@ -118,25 +113,41 @@ impl HcClient {
     pub async fn send_keys(&self, target: &str, keys: &[String]) -> Result<(), ApiError> {
         let handle = normalize_handle(target)?;
         validate_keys(keys)?;
-        let quoted: Vec<String> = keys.iter().map(|key| shell_quote(key)).collect();
-        let output = self
-            .exec_hc(
-                &format!("keys {} {}", shell_quote(handle), quoted.join(" ")),
-                &[],
-            )
-            .await?;
+        let output = self.exec_hc(&format_keys_args(handle, keys), &[]).await?;
         if output.exit_status != Some(0) {
             return Err(ApiError::Remote {
                 code: "hc_keys_failed".into(),
-                details: bounded_stderr(&output.stderr),
+                details: bounded_error_output(&output),
             });
         }
         Ok(())
     }
 }
 
-fn bounded_stderr(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
+fn format_read_args(handle: &str) -> String {
+    format!("read --json -- {}", shell_quote(handle))
+}
+
+fn format_send_args(handle: &str, text: &str) -> String {
+    format!("send --json {} -- {}", shell_quote(handle), shell_quote(text))
+}
+
+fn format_keys_args(handle: &str, keys: &[String]) -> String {
+    let quoted: Vec<String> = keys.iter().map(|key| shell_quote(key)).collect();
+    format!(
+        "keys --json {} -- {}",
+        shell_quote(handle),
+        quoted.join(" ")
+    )
+}
+
+fn bounded_error_output(output: &kite_ssh::ExecOutput) -> String {
+    let source = if !output.stderr.is_empty() {
+        &output.stderr
+    } else {
+        &output.stdout
+    };
+    String::from_utf8_lossy(source)
         .trim()
         .chars()
         .take(512)
@@ -191,22 +202,67 @@ fn normalize_status(raw: Option<&str>) -> String {
         "running" | "working" | "busy" | "active" => "working".into(),
         "blocked" | "waiting" | "waiting_approval" | "needs_input" | "needs_attention"
         | "approval" | "permission" => "blocked".into(),
-        "done" | "exited" | "completed" | "stopped" => "done".into(),
+        "done" | "exited" | "completed" | "stopped" | "finished" => "done".into(),
         "failed" | "error" | "crashed" => "failed".into(),
-        "idle" | "ready" | "" => "idle".into(),
+        "idle" | "ready" | "live" | "" => "idle".into(),
         other => other.chars().take(32).collect(),
     }
 }
 
+fn extract_status(row: &Value) -> String {
+    if let Some(raw) = row["agent_status"]
+        .as_str()
+        .or_else(|| row["program_status"].as_str())
+        .or_else(|| row["status"].as_str())
+        .or_else(|| {
+            row["status"]
+                .as_object()
+                .and_then(|obj| obj.get("state").or_else(|| obj.get("status")))
+                .and_then(Value::as_str)
+        })
+    {
+        return normalize_status(Some(raw));
+    }
+    // `herdr-core` `state` is terminal lifecycle (`"live"` | `"finished"`), not agent status.
+    match row["state"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "finished" | "exited" | "stopped" => "done".into(),
+        _ => "idle".into(),
+    }
+}
+
 fn detect_provider(item: &Value) -> Option<String> {
+    if let Some(label_agent) = item["labels"]
+        .as_object()
+        .and_then(|labels| labels.get("kite_agent"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(known) = known_provider(&label_agent.to_ascii_lowercase()) {
+            return Some(known.into());
+        }
+    }
+    if let Some(app) = item["status"]
+        .as_object()
+        .and_then(|obj| obj.get("app"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(known) = known_provider(&app.to_ascii_lowercase()) {
+            return Some(known.into());
+        }
+    }
     for key in ["agent", "provider", "program", "kind"] {
         if let Some(value) = item[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            let lower = value.to_ascii_lowercase();
-            if let Some(known) = known_provider(&lower) {
+            if let Some(known) = known_provider(&value.to_ascii_lowercase()) {
                 return Some(known.into());
-            }
-            if key == "agent" || key == "provider" {
-                return Some(lower);
             }
         }
     }
@@ -216,7 +272,10 @@ fn detect_provider(item: &Value) -> Option<String> {
             return Some(known.into());
         }
     }
-    if let Some(parts) = item["command"].as_array() {
+    if let Some(parts) = item["command"]
+        .as_array()
+        .or_else(|| item["argv"].as_array())
+    {
         for part in parts.iter().take(2) {
             if let Some(token) = part.as_str() {
                 let lower = token.to_ascii_lowercase();
@@ -272,6 +331,20 @@ fn parse_agent_session(item: &Value, provider: Option<&str>) -> Option<AgentSess
         });
     }
     let provider = provider?;
+    if let Some(id) = item["labels"]
+        .as_object()
+        .and_then(|labels| labels.get("kite_session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(AgentSession {
+            source: format!("hc:{provider}"),
+            agent: provider.to_owned(),
+            kind: "id".into(),
+            value: id.to_owned(),
+        });
+    }
     for key in [
         "agent_session_id",
         "thread_id",
@@ -290,11 +363,10 @@ fn parse_agent_session(item: &Value, provider: Option<&str>) -> Option<AgentSess
     None
 }
 
-/// Parses `hc list --json` output into Kite's normalized [`Agent`] list.
+/// Parses `hc ls --json` output into Kite's normalized [`Agent`] list.
 ///
-/// Accepts either a top-level JSON array or an object with a `terminals` /
-/// `agents` / `items` array so minor `herdr-core` CLI envelope revisions remain
-/// compatible.
+/// Accepts either the canonical `herdr-core` envelope (`{"terminals":[...]}`) or
+/// a flat array so minor `herdr-core` CLI revisions remain compatible.
 pub fn parse_hc_list(bytes: &[u8]) -> Result<Vec<Agent>, ApiError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
@@ -318,10 +390,10 @@ pub fn parse_hc_list(bytes: &[u8]) -> Result<Vec<Agent>, ApiError> {
     }
     let mut agents = Vec::with_capacity(rows.len());
     for row in rows {
-        let Some(raw_id) = row["id"]
+        let Some(raw_id) = row["address"]
             .as_str()
+            .or_else(|| row["id"].as_str())
             .or_else(|| row["terminal_id"].as_str())
-            .or_else(|| row["address"].as_str())
             .filter(|s| !s.is_empty())
         else {
             continue;
@@ -341,19 +413,22 @@ pub fn parse_hc_list(bytes: &[u8]) -> Result<Vec<Agent>, ApiError> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{workspace_id}:{handle}"));
-        let status = normalize_status(
-            row["agent_status"]
-                .as_str()
-                .or_else(|| row["program_status"].as_str())
-                .or_else(|| row["status"].as_str())
-                .or_else(|| row["state"].as_str()),
-        );
+        let status = extract_status(row);
         let launch_pending = row["launch_pending"].as_bool().unwrap_or(false);
+        let finished = row["state"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("finished"));
         let interactive_ready = row["interactive_ready"]
             .as_bool()
-            .unwrap_or(!launch_pending);
-        let revision = row["revision"].as_u64().unwrap_or(1);
-        let state_change_seq = row["state_change_seq"].as_u64().unwrap_or(revision);
+            .unwrap_or(!launch_pending && !finished);
+        let revision = row["revision"]
+            .as_u64()
+            .or_else(|| row["turn"].as_u64())
+            .unwrap_or(0);
+        let state_change_seq = row["state_change_seq"]
+            .as_u64()
+            .or_else(|| row["turn"].as_u64())
+            .unwrap_or(revision);
         let prefixed = format!("hc:{handle}");
         agents.push(Agent {
             terminal_id: prefixed.clone(),
@@ -410,46 +485,74 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn normalizes_herdr_core_t1_terminals_to_agent_dtos() {
+    fn normalizes_real_herdr_core_0_1_23_ls_and_get_shapes() {
         let payload = serde_json::to_vec(&json!({
+            "hidden_finished": 0,
             "terminals": [
                 {
-                    "id": "t1",
-                    "name": "kite-codex",
-                    "program": "codex",
-                    "title": "Refactor control room",
-                    "program_status": "idle",
-                    "session": "default",
-                    "cwd": "/home/user/Kite",
-                    "thread_id": "thr_abc123",
-                    "revision": 7
+                    "address": "t1",
+                    "agent": "bash",
+                    "cwd": "/tmp",
+                    "name": "demo_shell",
+                    "state": "live",
+                    "turn": 0
                 },
                 {
-                    "id": "t2",
-                    "command": ["/usr/local/bin/claude", "--resume", "sess-9"],
-                    "status": "waiting",
-                    "cwd": "/home/user/app",
-                    "agent_session": {
-                        "agent": "claude",
-                        "kind": "id",
-                        "value": "sess-9"
+                    "address": "t2",
+                    "agent": "codex",
+                    "cwd": "/home/user/Kite",
+                    "name": "kite_codex",
+                    "state": "live",
+                    "status": "blocked",
+                    "turn": 7,
+                    "labels": {
+                        "kite_agent": "codex",
+                        "kite_session_id": "thr_abc123"
                     }
+                },
+                {
+                    "address": "t3",
+                    "agent": "sh",
+                    "cwd": "/home/user/app",
+                    "name": "old_claude",
+                    "state": "finished",
+                    "status": {
+                        "app": "claude",
+                        "state": "done"
+                    },
+                    "turn": 12
+                },
+                {
+                    "address": "t4",
+                    "agent": "bash",
+                    "cwd": "/tmp",
+                    "name": "exited_shell",
+                    "state": "finished",
+                    "turn": 2
                 }
             ]
         }))
         .unwrap();
         let agents = parse_hc_list(&payload).unwrap();
-        assert_eq!(agents.len(), 2);
+        assert_eq!(agents.len(), 4);
 
+        // Plain live shell without OSC 7501 status: agent=None, status="idle" (NOT "live").
         assert_eq!(agents[0].terminal_id, "hc:t1");
         assert_eq!(agents[0].pane_id, "hc:t1");
-        assert_eq!(agents[0].workspace_id, "default");
-        assert_eq!(agents[0].tab_id, "default:t1");
-        assert_eq!(agents[0].agent.as_deref(), Some("codex"));
+        assert_eq!(agents[0].agent, None);
         assert_eq!(agents[0].agent_status, "idle");
         assert!(agents[0].interactive_ready);
+        assert_eq!(agents[0].revision, 0);
+        assert_eq!(agents[0].state_change_seq, 0);
+
+        // Codex terminal with string status, turn counter, and kite labels.
+        assert_eq!(agents[1].terminal_id, "hc:t2");
+        assert_eq!(agents[1].agent.as_deref(), Some("codex"));
+        assert_eq!(agents[1].agent_status, "blocked");
+        assert_eq!(agents[1].revision, 7);
+        assert_eq!(agents[1].state_change_seq, 7);
         assert_eq!(
-            agents[0].agent_session,
+            agents[1].agent_session,
             Some(AgentSession {
                 source: "hc:codex".into(),
                 agent: "codex".into(),
@@ -458,34 +561,48 @@ mod tests {
             })
         );
 
-        assert_eq!(agents[1].terminal_id, "hc:t2");
-        assert_eq!(agents[1].pane_id, "hc:t2");
-        assert_eq!(agents[1].agent.as_deref(), Some("claude"));
-        assert_eq!(agents[1].agent_status, "blocked");
+        // `hc get`-style object status `{app, state}` on finished terminal.
+        assert_eq!(agents[2].terminal_id, "hc:t3");
+        assert_eq!(agents[2].agent.as_deref(), Some("claude"));
+        assert_eq!(agents[2].agent_status, "done");
+        assert!(!agents[2].interactive_ready);
+        assert_eq!(agents[2].revision, 12);
+
+        // Plain finished shell without OSC status -> "done" and not interactive_ready.
+        assert_eq!(agents[3].terminal_id, "hc:t4");
+        assert_eq!(agents[3].agent, None);
+        assert_eq!(agents[3].agent_status, "done");
+        assert!(!agents[3].interactive_ready);
+        assert_eq!(agents[3].revision, 2);
+    }
+
+    #[test]
+    fn formats_hc_cli_args_with_clap_end_of_options_separator() {
+        assert_eq!(format_read_args("t1"), "read --json -- 't1'");
         assert_eq!(
-            agents[1].agent_session,
-            Some(AgentSession {
-                source: "hc:claude".into(),
-                agent: "claude".into(),
-                kind: "id".into(),
-                value: "sess-9".into(),
-            })
+            format_send_args("t1", "- leading dash"),
+            "send --json 't1' -- '- leading dash'"
+        );
+        assert_eq!(
+            format_keys_args("t1", &["Ctrl+C".into(), "Enter".into()]),
+            "keys --json 't1' -- 'Ctrl+C' 'Enter'"
         );
     }
 
     #[test]
     fn accepts_flat_terminal_arrays_and_rejects_bad_handles() {
         let flat = serde_json::to_vec(&json!([
-            {"id": "t9", "program": "codex", "status": "running"}
+            {"address": "t9", "agent": "codex", "status": "running", "turn": 3}
         ]))
         .unwrap();
         let agents = parse_hc_list(&flat).unwrap();
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].terminal_id, "hc:t9");
         assert_eq!(agents[0].agent_status, "working");
+        assert_eq!(agents[0].revision, 3);
 
         let bad = serde_json::to_vec(&json!([
-            {"id": "t1; rm -rf /", "program": "codex"}
+            {"address": "t1; rm -rf /", "agent": "codex"}
         ]))
         .unwrap();
         assert!(parse_hc_list(&bad).is_err());
@@ -502,6 +619,7 @@ mod tests {
         assert!(validate_keys(&[]).is_err());
 
         assert!(validate_prompt("hello world\n").is_ok());
+        assert!(validate_prompt("- leading dash").is_ok());
         assert!(validate_prompt("hello\0world").is_err());
         assert!(validate_prompt(&"a".repeat(MAX_PROMPT_BYTES + 1)).is_err());
     }
@@ -509,7 +627,8 @@ mod tests {
     #[test]
     fn parses_hc_read_json_and_plain_text() {
         assert_eq!(
-            parse_hc_read(br#"{"text":"Proceed?\n1. Yes\n2. No"}"#).unwrap(),
+            parse_hc_read(br#"{"complete":true,"how":"screen","text":"Proceed?\n1. Yes\n2. No"}"#)
+                .unwrap(),
             "Proceed?\n1. Yes\n2. No"
         );
         assert_eq!(

@@ -187,19 +187,23 @@ impl server::Handler for Peer {
             }
         } else if command == "/bin/sh -s" {
             "path=/owned/herdr\ncapability=herdr-api-bridge-v1\nversion=fixture\n".into()
-        } else if command.contains("'/owned/hc' --version") {
-            "herdr-core 0.1.14\n".into()
-        } else if command.contains("'/owned/hc' list --json") {
+        } else if command.contains("'/owned/herdr-core' --version") {
+            "hc 0.1.23\n".into()
+        } else if command.contains("'/owned/herdr-core' ls --json") {
             json!({
+                "hidden_finished": 0,
                 "terminals": [{
-                    "id": "t1",
-                    "name": "hc-codex",
-                    "program": "codex",
-                    "program_status": "idle",
-                    "session": "default",
+                    "address": "t1",
+                    "name": "hc_codex",
+                    "agent": "codex",
+                    "state": "live",
+                    "status": "idle",
                     "cwd": "/home/fixture/Kite",
-                    "thread_id": "hc-thread-1",
-                    "revision": 3
+                    "turn": 3,
+                    "labels": {
+                        "kite_agent": "codex",
+                        "kite_session_id": "hc-thread-1"
+                    }
                 }]
             })
             .to_string()
@@ -351,7 +355,7 @@ impl server::Handler for Peer {
                 return finish(
                     session,
                     channel,
-                    b"path=/owned/hc\ncapability=herdr-core-cli-v1\nversion=herdr-core 0.1.14\n"
+                    b"path=/owned/herdr-core\ncapability=herdr-core-cli-v1\nversion=hc 0.1.23\n"
                         .to_vec(),
                 );
             }
@@ -1115,12 +1119,13 @@ async fn herdr_core_host_probes_hc_and_normalizes_t1_terminals() {
 
     let snapshot = f.core.snapshot();
     assert_eq!(snapshot.terminal_backend, TerminalBackendKind::HerdrCore);
-    assert_eq!(snapshot.herdr_path.as_deref(), Some("/owned/hc"));
-    assert_eq!(snapshot.herdr_version.as_deref(), Some("herdr-core 0.1.14"));
+    assert_eq!(snapshot.herdr_path.as_deref(), Some("/owned/herdr-core"));
+    assert_eq!(snapshot.herdr_version.as_deref(), Some("hc 0.1.23"));
     assert_eq!(snapshot.agents.len(), 1);
     assert_eq!(snapshot.agents[0].terminal_id, "hc:t1");
     assert_eq!(snapshot.agents[0].pane_id, "hc:t1");
     assert_eq!(snapshot.agents[0].agent.as_deref(), Some("codex"));
+    assert_eq!(snapshot.agents[0].agent_status, "idle");
     assert_eq!(
         snapshot.agents[0]
             .agent_session
