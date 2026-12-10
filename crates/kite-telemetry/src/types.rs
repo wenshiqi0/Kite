@@ -149,6 +149,8 @@ pub struct RawHostSample {
     pub cpu_total_ticks: u64,
     pub cpu_idle_ticks: u64,
     pub cpu_cores: u32,
+    #[serde(default)]
+    pub cpu_threads: u32,
     pub load_average: [f64; 3],
     pub memory_total_bytes: u64,
     pub memory_available_bytes: u64,
