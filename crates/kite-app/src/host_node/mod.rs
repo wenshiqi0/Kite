@@ -1596,7 +1596,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // Desktop handoff gracefully reports unavailable when DISPLAY is unset
-        let handoff = rpc(&path, NodeRequest::new("desktop-handoff")).await.unwrap();
+        let handoff = rpc(&path, NodeRequest::new("desktop-handoff"))
+            .await
+            .unwrap();
         assert_eq!(handoff["available"], false);
         assert_eq!(handoff["reason"], "display_not_configured");
         assert_eq!(handoff["backend"], "x11");
