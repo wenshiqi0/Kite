@@ -377,9 +377,10 @@ final class ClientModel {
         let previousSession = snapshot?.selectedSession
         let changed = next.selectedHost != snapshot?.selectedHost || next.conversationContext != snapshot?.conversationContext
             || next.conversationRevision != snapshot?.conversationRevision
-        if previous.host != nextDestination.host || next.desktop.status != .streaming || next.connection != .connected {
+        let connectionDropped = snapshot?.connection == .connected && next.connection != .connected
+        if previous.host != nextDestination.host || next.desktop.status != .streaming || connectionDropped || next.connection == .reconnecting {
             desktopOperationRequested = false
-            if next.desktop.status != .streaming || next.connection != .connected {
+            if next.desktop.status != .streaming || connectionDropped || next.connection == .reconnecting {
                 media.input.cancel()
             }
         }
