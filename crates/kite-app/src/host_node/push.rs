@@ -966,7 +966,7 @@ mod tests {
 
         let generic = build_delivery_job(
             &device,
-            &[event.clone()],
+            std::slice::from_ref(&event),
             PrivacyMode::Generic,
             Some("Workstation"),
         );
