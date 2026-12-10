@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kite Preview</string>
+    <string name="connection_notification_title">Kite Preview 主机连接</string>
+    <string name="connection_notification_text">SSH 会话保持中，点此返回 Kite Preview。</string>
+</resources>

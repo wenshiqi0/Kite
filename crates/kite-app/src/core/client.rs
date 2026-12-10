@@ -860,6 +860,27 @@ impl ClientCore {
             .inspect_subagent(host, parent, child)
             .await
     }
+    pub async fn antigravity_swarm(
+        &self,
+        host: String,
+        session_id: String,
+        etag: Option<String>,
+        before: Option<u32>,
+    ) -> Result<SwarmSnapshot, AppError> {
+        self.runtime(&host)?
+            .antigravity_swarm(host, session_id, etag, before)
+            .await
+    }
+    pub async fn inspect_swarm_member(
+        &self,
+        host: String,
+        session_id: String,
+        member_name: String,
+    ) -> Result<SubagentInspection, AppError> {
+        self.runtime(&host)?
+            .inspect_swarm_member(host, session_id, member_name)
+            .await
+    }
     pub async fn chat_attachment(&self, context: String, id: String) -> Result<Vec<u8>, AppError> {
         self.selected()?.chat_attachment(context, id).await
     }
