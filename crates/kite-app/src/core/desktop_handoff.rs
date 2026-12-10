@@ -76,7 +76,7 @@ fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, AppEr
         .bytes()
         .filter(|b| !matches!(b, b'\r' | b'\n' | b' ' | b'\t'))
         .collect();
-    if clean.is_empty() || clean.len() % 4 != 0 {
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
         return Err(AppError::State(
             "invalid desktop handoff screenshot encoding".into(),
         ));
