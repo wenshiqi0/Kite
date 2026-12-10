@@ -13,6 +13,8 @@ val appVersion = Properties().apply {
 }
 val rustAbis = providers.gradleProperty("kite.rustAbis")
     .map { it.split(',').map(String::trim) }
+val previewVersionSuffix = providers.gradleProperty("kite.previewVersionSuffix")
+    .orElse("-preview")
 
 android {
     namespace = "io.github.wenshiqi0.kite"
@@ -47,6 +49,17 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += rustAbis.get()
+        }
+    }
+
+    buildTypes {
+        // Side-by-side installable preview app with its own package ID, launcher label, and data sandbox.
+        create("preview") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = previewVersionSuffix.get()
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release", "debug")
         }
     }
 
@@ -170,10 +183,12 @@ val uniffiBindgen = tasks.register<UniffiBindgen>("uniffiBindgen") {
 
 androidComponents {
     // AGP 9 enables host unit tests only for the tested build type by default.
-    beforeVariants(selector().withBuildType("release")) { variant ->
-        val tests = variant.hostTests.values.filter { test -> test.type == com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE }
-        check(tests.isNotEmpty()) { "Release unit test builder is not registered" }
-        tests.forEach { test -> test.enable = true }
+    for (buildType in listOf("release", "preview")) {
+        beforeVariants(selector().withBuildType(buildType)) { variant ->
+            val tests = variant.hostTests.values.filter { test -> test.type == com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE }
+            check(tests.isNotEmpty()) { "$buildType unit test builder is not registered" }
+            tests.forEach { test -> test.enable = true }
+        }
     }
 
     onVariants { variant ->
