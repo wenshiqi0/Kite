@@ -105,9 +105,9 @@ fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, AppEr
             _ => None,
         }
     };
-    let chunks = clean.chunks_exact(4);
+    let (chunks, _) = clean.as_chunks::<4>();
     let total_chunks = chunks.len();
-    for (index, chunk) in chunks.enumerate() {
+    for (index, chunk) in chunks.iter().enumerate() {
         let last = index + 1 == total_chunks;
         let a = val(chunk[0])
             .ok_or_else(|| AppError::State("invalid desktop handoff screenshot encoding".into()))?;
