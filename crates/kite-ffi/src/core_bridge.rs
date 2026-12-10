@@ -1731,6 +1731,346 @@ impl kite_app::Observer for Observer {
     }
 }
 
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum SwarmStatusInfo {
+    Empty,
+    Ready,
+    Unchanged,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SwarmGoalInfo {
+    pub title: String,
+    pub line: String,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SwarmPhaseInfo {
+    pub label: String,
+    pub index: u32,
+    pub total: u32,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SwarmCountsInfo {
+    pub active: u32,
+    pub waiting: u32,
+    pub killed: u32,
+    pub done_tasks: u32,
+    pub total_tasks: u32,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SwarmChannelInfo {
+    pub name: String,
+    pub topic: String,
+    pub archived: bool,
+    pub message_count: u32,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SwarmMemberInfo {
+    pub name: String,
+    pub conversation_id: String,
+    pub role: String,
+    pub status: String,
+    pub waiting_on: Option<String>,
+    pub parked: bool,
+    pub wake_mode: String,
+    pub model: String,
+    pub workspace_mode: String,
+    pub killed: bool,
+    pub system_role: bool,
+    pub task_title: String,
+    pub steps: u32,
+    pub posts: u32,
+    pub unread: u32,
+    pub last_read_seq: u32,
+    pub last_post_seq: u32,
+    pub last_post_time: String,
+    pub activity: String,
+    pub activity_kind: String,
+    pub issue_kind: Option<String>,
+    pub issue_detail: Option<String>,
+    pub updated_ms: i64,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SwarmTaskInfo {
+    pub id: String,
+    pub title: String,
+    pub owner: String,
+    pub state: String,
+    pub note: String,
+    pub live_activity: Option<String>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SwarmThreadInfo {
+    pub id: String,
+    pub title: String,
+    pub goal: String,
+    pub state: String,
+    pub done_count: u32,
+    pub total_count: u32,
+    pub members: Vec<String>,
+    pub tasks: Vec<SwarmTaskInfo>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SwarmAlertInfo {
+    pub id: String,
+    pub kind: String,
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+    pub member: Option<String>,
+    pub seq: Option<u32>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SwarmMessageInfo {
+    pub seq: u32,
+    pub agent: String,
+    pub text: String,
+    pub time: String,
+    pub time_ms: i64,
+    pub channel: String,
+    pub mentions: Vec<String>,
+    pub is_broadcast: bool,
+    pub is_done: bool,
+    pub is_control: bool,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SwarmEdgeInfo {
+    pub from: String,
+    pub to: String,
+    pub count: u32,
+    pub direct: u32,
+    pub via_all: u32,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SwarmSnapshotInfo {
+    pub status: SwarmStatusInfo,
+    pub etag: String,
+    pub swarm_id: String,
+    pub title: String,
+    pub conversation_id: String,
+    pub current_member: String,
+    pub head_seq: u32,
+    pub finished: bool,
+    pub updated_ms: i64,
+    pub goal: Option<SwarmGoalInfo>,
+    pub headline: String,
+    pub phase: Option<SwarmPhaseInfo>,
+    pub counts: SwarmCountsInfo,
+    pub channels: Vec<SwarmChannelInfo>,
+    pub members: Vec<SwarmMemberInfo>,
+    pub threads: Vec<SwarmThreadInfo>,
+    pub alerts: Vec<SwarmAlertInfo>,
+    pub messages: Vec<SwarmMessageInfo>,
+    pub messages_offset: u32,
+    pub total_messages: u32,
+    pub unread_after_seq: u32,
+    pub edges: Vec<SwarmEdgeInfo>,
+}
+
+impl From<kite_app::SwarmSnapshot> for SwarmSnapshotInfo {
+    fn from(s: kite_app::SwarmSnapshot) -> Self {
+        Self {
+            status: match s.status {
+                kite_app::SwarmStatus::Empty => SwarmStatusInfo::Empty,
+                kite_app::SwarmStatus::Ready => SwarmStatusInfo::Ready,
+                kite_app::SwarmStatus::Unchanged => SwarmStatusInfo::Unchanged,
+                kite_app::SwarmStatus::Unavailable => SwarmStatusInfo::Unavailable,
+            },
+            etag: s.etag,
+            swarm_id: s.swarm_id,
+            title: s.title,
+            conversation_id: s.conversation_id,
+            current_member: s.current_member,
+            head_seq: s.head_seq,
+            finished: s.finished,
+            updated_ms: s.updated_ms,
+            goal: s.goal.map(|g| SwarmGoalInfo {
+                title: g.title,
+                line: g.line,
+            }),
+            headline: s.headline,
+            phase: s.phase.map(|p| SwarmPhaseInfo {
+                label: p.label,
+                index: p.index,
+                total: p.total,
+            }),
+            counts: SwarmCountsInfo {
+                active: s.counts.active,
+                waiting: s.counts.waiting,
+                killed: s.counts.killed,
+                done_tasks: s.counts.done_tasks,
+                total_tasks: s.counts.total_tasks,
+            },
+            channels: s
+                .channels
+                .into_iter()
+                .map(|c| SwarmChannelInfo {
+                    name: c.name,
+                    topic: c.topic,
+                    archived: c.archived,
+                    message_count: c.message_count,
+                })
+                .collect(),
+            members: s
+                .members
+                .into_iter()
+                .map(|m| SwarmMemberInfo {
+                    name: m.name,
+                    conversation_id: m.conversation_id,
+                    role: m.role,
+                    status: m.status,
+                    waiting_on: m.waiting_on,
+                    parked: m.parked,
+                    wake_mode: m.wake_mode,
+                    model: m.model,
+                    workspace_mode: m.workspace_mode,
+                    killed: m.killed,
+                    system_role: m.system_role,
+                    task_title: m.task_title,
+                    steps: m.steps,
+                    posts: m.posts,
+                    unread: m.unread,
+                    last_read_seq: m.last_read_seq,
+                    last_post_seq: m.last_post_seq,
+                    last_post_time: m.last_post_time,
+                    activity: m.activity,
+                    activity_kind: m.activity_kind,
+                    issue_kind: m.issue_kind,
+                    issue_detail: m.issue_detail,
+                    updated_ms: m.updated_ms,
+                })
+                .collect(),
+            threads: s
+                .threads
+                .into_iter()
+                .map(|t| SwarmThreadInfo {
+                    id: t.id,
+                    title: t.title,
+                    goal: t.goal,
+                    state: t.state,
+                    done_count: t.done_count,
+                    total_count: t.total_count,
+                    members: t.members,
+                    tasks: t
+                        .tasks
+                        .into_iter()
+                        .map(|task| SwarmTaskInfo {
+                            id: task.id,
+                            title: task.title,
+                            owner: task.owner,
+                            state: task.state,
+                            note: task.note,
+                            live_activity: task.live_activity,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            alerts: s
+                .alerts
+                .into_iter()
+                .map(|a| SwarmAlertInfo {
+                    id: a.id,
+                    kind: a.kind,
+                    severity: a.severity,
+                    title: a.title,
+                    detail: a.detail,
+                    member: a.member,
+                    seq: a.seq,
+                })
+                .collect(),
+            messages: s
+                .messages
+                .into_iter()
+                .map(|m| SwarmMessageInfo {
+                    seq: m.seq,
+                    agent: m.agent,
+                    text: m.text,
+                    time: m.time,
+                    time_ms: m.time_ms,
+                    channel: m.channel,
+                    mentions: m.mentions,
+                    is_broadcast: m.is_broadcast,
+                    is_done: m.is_done,
+                    is_control: m.is_control,
+                })
+                .collect(),
+            messages_offset: s.messages_offset,
+            total_messages: s.total_messages,
+            unread_after_seq: s.unread_after_seq,
+            edges: s
+                .edges
+                .into_iter()
+                .map(|e| SwarmEdgeInfo {
+                    from: e.from,
+                    to: e.to,
+                    count: e.count,
+                    direct: e.direct,
+                    via_all: e.via_all,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct KiteCore {
     inner: Arc<kite_app::ClientCore>,
@@ -2210,6 +2550,34 @@ impl KiteCore {
         let inspection = self
             .inner
             .inspect_subagent(host_id, parent_id, child_id)
+            .await?;
+        Ok(SubagentInspectionInfo {
+            items: inspection.items.iter().map(Into::into).collect(),
+            has_older: inspection.has_older,
+        })
+    }
+    pub async fn antigravity_swarm(
+        &self,
+        host_id: String,
+        session_id: String,
+        etag: Option<String>,
+        before: Option<u32>,
+    ) -> Result<SwarmSnapshotInfo, KiteError> {
+        self.inner
+            .antigravity_swarm(host_id, session_id, etag, before)
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+    pub async fn inspect_swarm_member(
+        &self,
+        host_id: String,
+        session_id: String,
+        member_name: String,
+    ) -> Result<SubagentInspectionInfo, KiteError> {
+        let inspection = self
+            .inner
+            .inspect_swarm_member(host_id, session_id, member_name)
             .await?;
         Ok(SubagentInspectionInfo {
             items: inspection.items.iter().map(Into::into).collect(),

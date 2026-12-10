@@ -19,6 +19,7 @@ import {
   UUID,
 } from "@kite/protocol";
 import { readHostAccountUsage } from "@kite/providers/account-usage";
+import { swarmMemberTranscriptJson, swarmSnapshotJson } from "@kite/providers/antigravity-swarm";
 import { catalogRead, catalogWrite } from "@kite/providers/catalog";
 import {
   api,
@@ -196,6 +197,30 @@ export async function main(argv: string[]): Promise<void> {
         providers: await providers({ checkAntigravityAuth: false }),
         agents: await harnessAgents((await catalogRead()).sessions),
       });
+      break;
+    case "antigravity-swarm": {
+      const before =
+        typeof values.before === "string" && values.before.length > 0
+          ? Number(values.before)
+          : undefined;
+      const tail =
+        typeof values.size === "string" && values.size.length > 0 ? Number(values.size) : undefined;
+      check(
+        before === undefined || (Number.isInteger(before) && before >= 0),
+        "invalid swarm offset",
+      );
+      check(tail === undefined || (Number.isInteger(tail) && tail > 0), "invalid swarm tail size");
+      output(
+        swarmSnapshotJson(arg("thread"), {
+          ...(typeof values.name === "string" && values.name ? { etag: values.name } : {}),
+          ...(before !== undefined ? { before } : {}),
+          ...(tail !== undefined ? { tail } : {}),
+        }),
+      );
+      break;
+    }
+    case "antigravity-swarm-member":
+      output(swarmMemberTranscriptJson(arg("thread"), arg("name")));
       break;
     case "harness-history": {
       const file = join(harnessDirectory(arg("thread")), "history.jsonl");
