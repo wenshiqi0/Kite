@@ -227,6 +227,13 @@ enum Command {
         cwd: String,
         title: String,
     },
+    PrepareSessionHandoff {
+        host_id: String,
+        session_id: String,
+    },
+    ExecuteSessionHandoff {
+        request: ExecuteSessionHandoffRequestInfo,
+    },
     OpenSession {
         host_id: String,
         session_id: String,
@@ -436,6 +443,15 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
             cwd,
             title,
         } => core.create_session(host_id, provider, cwd, title).await?,
+        PrepareSessionHandoff {
+            host_id,
+            session_id,
+        } => {
+            return value(core.prepare_session_handoff(host_id, session_id).await?);
+        }
+        ExecuteSessionHandoff { request } => {
+            return value(core.execute_session_handoff(request).await?);
+        }
         OpenSession {
             host_id,
             session_id,
@@ -809,6 +825,111 @@ mod tests {
             )
             .unwrap(),
             Command::RemoveWorktree { force: false, .. }
+        ));
+    }
+
+    #[test]
+    fn snapshot_json_includes_wave3_fields_and_accepts_wave3_handoff_commands() {
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.sessions.push(kite_app::ConversationSession {
+            id: "s1".into(),
+            provider: "codex".into(),
+            title: "Wave 3".into(),
+            preview: String::new(),
+            cwd: None,
+            archived: false,
+            updated_ms: 10,
+            created_ms: 5,
+            agent_id: None,
+            status: "working".into(),
+            recorded: true,
+            subagents: Vec::new(),
+            associated_tasks: vec![kite_app::AssociatedTask {
+                activity: kite_app::Subagent {
+                    id: "delegated/h2/s2".into(),
+                    parent_id: "s1".into(),
+                    name: "Build".into(),
+                    task: "builder".into(),
+                    status: "working".into(),
+                    updated_ms: 10,
+                },
+                session: None,
+                delegation_policy: Some("auto".into()),
+                inherited_from_parent: true,
+                role: Some("builder".into()),
+                label: Some("Build".into()),
+            }],
+            subagents_error: false,
+            delegation: Some(kite_app::SessionDelegation {
+                parent: None,
+                label: Some("Root".into()),
+                role: Some("lead".into()),
+                policy: kite_app::DelegationPolicy::Strict,
+                worktree_isolated: None,
+                write_lock: None,
+                inherited_from_parent: Some(false),
+            }),
+            delegated_child: false,
+            git_workspace: None,
+            handoff: Some(kite_app::SessionHandoffOrigin {
+                from_host_id: Some("h0".into()),
+                from_machine: Some("wen-h255".into()),
+                from_session_id: "s0".into(),
+                from_provider: "claude".into(),
+                from_title: Some("Seed".into()),
+                handed_off_at_ms: 1733640000123,
+            }),
+            workflow_summary: Some(kite_app::WorkflowStageSummary {
+                total: 1,
+                running: 1,
+                waiting_approval: 0,
+                waiting_question: 0,
+                completed: 0,
+                failed: 0,
+            }),
+        });
+        let json = value(CoreSnapshot::from(snapshot)).unwrap();
+        assert_eq!(json["sessions"][0]["delegation_policy"], "strict");
+        assert_eq!(json["sessions"][0]["inherited_from_parent"], false);
+        assert_eq!(json["sessions"][0]["role"], "lead");
+        assert_eq!(json["sessions"][0]["label"], "Root");
+        assert_eq!(
+            json["sessions"][0]["handoff_origin"]["from_session_id"],
+            "s0"
+        );
+        assert_eq!(json["sessions"][0]["workflow_summary"]["running"], 1);
+        assert_eq!(
+            json["sessions"][0]["subagents"][0]["delegation_policy"],
+            "auto"
+        );
+        assert_eq!(
+            json["sessions"][0]["subagents"][0]["inherited_from_parent"],
+            true
+        );
+
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"prepare_session_handoff","host_id":"h1","session_id":"s1"}"#
+            )
+            .unwrap(),
+            Command::PrepareSessionHandoff {
+                host_id,
+                session_id,
+            } if host_id == "h1" && session_id == "s1"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"execute_session_handoff","request":{"source_host_id":"h1","source_session_id":"s1","target_host_id":"h2","target_provider":"claude","prompt":"Continue"}}"#
+            )
+            .unwrap(),
+            Command::ExecuteSessionHandoff { request }
+                if request.source_host_id == "h1"
+                    && request.target_host_id == "h2"
+                    && request.target_provider == "claude"
+                    && request.prompt == "Continue"
+                    && !request.send_immediately
+                    && request.target_cwd.is_none()
+                    && request.title.is_none()
         ));
     }
 }

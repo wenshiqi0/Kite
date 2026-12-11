@@ -1567,6 +1567,154 @@ impl From<CreateWorktreeRequestInfo> for kite_app::CreateWorktreeRequest {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SessionHandoffOriginInfo {
+    pub from_host_id: Option<String>,
+    pub from_machine: Option<String>,
+    pub from_session_id: String,
+    pub from_provider: String,
+    pub from_title: Option<String>,
+    pub handed_off_at_ms: i64,
+}
+impl From<kite_app::SessionHandoffOrigin> for SessionHandoffOriginInfo {
+    fn from(value: kite_app::SessionHandoffOrigin) -> Self {
+        Self {
+            from_host_id: value.from_host_id,
+            from_machine: value.from_machine,
+            from_session_id: value.from_session_id,
+            from_provider: value.from_provider,
+            from_title: value.from_title,
+            handed_off_at_ms: value.handed_off_at_ms,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct WorkflowStageSummaryInfo {
+    pub total: u32,
+    pub running: u32,
+    pub waiting_approval: u32,
+    pub waiting_question: u32,
+    pub completed: u32,
+    pub failed: u32,
+}
+impl From<kite_app::WorkflowStageSummary> for WorkflowStageSummaryInfo {
+    fn from(value: kite_app::WorkflowStageSummary) -> Self {
+        Self {
+            total: value.total,
+            running: value.running,
+            waiting_approval: value.waiting_approval,
+            waiting_question: value.waiting_question,
+            completed: value.completed,
+            failed: value.failed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SessionHandoffBriefInfo {
+    pub source_host_id: String,
+    pub source_host_label: String,
+    pub source_session_id: String,
+    pub source_provider: String,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub git_workspace: Option<GitWorkspaceInfo>,
+    pub git_status_summary: Option<String>,
+    pub git_diff_stat: Option<String>,
+    pub recent_summary: String,
+    pub suggested_prompt: String,
+    pub captured_ms: i64,
+}
+impl From<kite_app::SessionHandoffBrief> for SessionHandoffBriefInfo {
+    fn from(value: kite_app::SessionHandoffBrief) -> Self {
+        Self {
+            source_host_id: value.source_host_id,
+            source_host_label: value.source_host_label,
+            source_session_id: value.source_session_id,
+            source_provider: value.source_provider,
+            title: value.title,
+            cwd: value.cwd,
+            git_workspace: value.git_workspace.map(Into::into),
+            git_status_summary: value.git_status_summary,
+            git_diff_stat: value.git_diff_stat,
+            recent_summary: value.recent_summary,
+            suggested_prompt: value.suggested_prompt,
+            captured_ms: value.captured_ms,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ExecuteSessionHandoffRequestInfo {
+    pub source_host_id: String,
+    pub source_session_id: String,
+    pub target_host_id: String,
+    pub target_provider: String,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub target_cwd: Option<String>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub title: Option<String>,
+    pub prompt: String,
+    #[uniffi(default = false)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub send_immediately: bool,
+}
+impl From<ExecuteSessionHandoffRequestInfo> for kite_app::ExecuteSessionHandoffRequest {
+    fn from(value: ExecuteSessionHandoffRequestInfo) -> Self {
+        Self {
+            source_host_id: value.source_host_id,
+            source_session_id: value.source_session_id,
+            target_host_id: value.target_host_id,
+            target_provider: value.target_provider,
+            target_cwd: value.target_cwd,
+            title: value.title,
+            prompt: value.prompt,
+            send_immediately: value.send_immediately,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SessionHandoffResultInfo {
+    pub host_id: String,
+    pub session_id: String,
+    pub initial_draft: String,
+    pub sent: bool,
+}
+impl From<kite_app::SessionHandoffResult> for SessionHandoffResultInfo {
+    fn from(value: kite_app::SessionHandoffResult) -> Self {
+        Self {
+            host_id: value.host_id,
+            session_id: value.session_id,
+            initial_draft: value.initial_draft,
+            sent: value.sent,
+        }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(
     feature = "windows-client",
@@ -1590,6 +1738,24 @@ pub struct SessionInfo {
     #[uniffi(default = None)]
     #[cfg_attr(feature = "windows-client", serde(default))]
     pub git_workspace: Option<GitWorkspaceInfo>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub delegation_policy: Option<String>,
+    #[uniffi(default = false)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub inherited_from_parent: bool,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub role: Option<String>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub label: Option<String>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub handoff_origin: Option<SessionHandoffOriginInfo>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub workflow_summary: Option<WorkflowStageSummaryInfo>,
 }
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(
@@ -1613,6 +1779,18 @@ pub struct SubagentInfo {
     pub provider: Option<String>,
     #[uniffi(default = None)]
     pub connected: Option<bool>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub delegation_policy: Option<String>,
+    #[uniffi(default = false)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub inherited_from_parent: bool,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub role: Option<String>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub label: Option<String>,
 }
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(feature = "windows-client", derive(serde::Serialize))]
@@ -1638,11 +1816,23 @@ impl From<kite_app::AssociatedTask> for SubagentInfo {
             machine: task.session.as_ref().map(|target| target.machine.clone()),
             provider: task.session.as_ref().map(|target| target.provider.clone()),
             connected: task.session.as_ref().map(|target| target.connected),
+            delegation_policy: task.delegation_policy,
+            inherited_from_parent: task.inherited_from_parent,
+            role: task.role,
+            label: task.label,
         }
     }
 }
 impl From<kite_app::ConversationSession> for SessionInfo {
     fn from(s: kite_app::ConversationSession) -> Self {
+        let delegation_policy = s.delegation.as_ref().map(|d| d.policy.as_wire().to_owned());
+        let inherited_from_parent = s
+            .delegation
+            .as_ref()
+            .and_then(|d| d.inherited_from_parent)
+            .unwrap_or(false);
+        let role = s.delegation.as_ref().and_then(|d| d.role.clone());
+        let label = s.delegation.as_ref().and_then(|d| d.label.clone());
         Self {
             id: s.id,
             provider: s.provider,
@@ -1658,6 +1848,12 @@ impl From<kite_app::ConversationSession> for SessionInfo {
             subagents_error: s.subagents_error,
             delegated_child: s.delegated_child,
             git_workspace: s.git_workspace.map(Into::into),
+            delegation_policy,
+            inherited_from_parent,
+            role,
+            label,
+            handoff_origin: s.handoff.map(Into::into),
+            workflow_summary: s.workflow_summary.map(Into::into),
         }
     }
 }
@@ -2425,6 +2621,27 @@ impl KiteCore {
             .await
             .map_err(Into::into)
     }
+    pub async fn prepare_session_handoff(
+        &self,
+        host_id: String,
+        session_id: String,
+    ) -> Result<SessionHandoffBriefInfo, KiteError> {
+        self.inner
+            .prepare_session_handoff(host_id, session_id)
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+    pub async fn execute_session_handoff(
+        &self,
+        request: ExecuteSessionHandoffRequestInfo,
+    ) -> Result<SessionHandoffResultInfo, KiteError> {
+        self.inner
+            .execute_session_handoff(request.into())
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
     pub async fn open_session(&self, host_id: String, session_id: String) -> Result<(), KiteError> {
         self.inner
             .open_session(host_id, session_id)
@@ -3053,6 +3270,8 @@ mod tests {
                 linked: true,
                 write_locked: true,
             }),
+            handoff: None,
+            workflow_summary: None,
         });
         let ffi_snapshot = CoreSnapshot::from(snapshot);
         assert_eq!(
@@ -3097,5 +3316,149 @@ mod tests {
             }],
         });
         assert_eq!(inv.repos[0].worktrees[0].branch, "feat/wave2");
+    }
+
+    #[test]
+    fn wave3_delegation_workflow_and_session_handoff_types_cross_ffi_cleanly() {
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.sessions.push(kite_app::ConversationSession {
+            id: "s-parent".into(),
+            provider: "codex".into(),
+            title: "Wave 3".into(),
+            preview: String::new(),
+            cwd: Some("/home/user/Kite".into()),
+            archived: false,
+            updated_ms: 50,
+            created_ms: 10,
+            agent_id: Some("hc:t1".into()),
+            status: "working".into(),
+            recorded: true,
+            subagents: Vec::new(),
+            associated_tasks: vec![kite_app::AssociatedTask {
+                activity: kite_app::Subagent {
+                    id: "delegated/h2/child-1".into(),
+                    parent_id: "s-parent".into(),
+                    name: "Build core".into(),
+                    task: "builder".into(),
+                    status: "blocked".into(),
+                    updated_ms: 49,
+                },
+                session: Some(kite_app::AssociatedSession {
+                    host_id: "h2".into(),
+                    session_id: "child-1".into(),
+                    machine: "wen-mini".into(),
+                    provider: "antigravity".into(),
+                    connected: true,
+                }),
+                delegation_policy: Some("auto".into()),
+                inherited_from_parent: true,
+                role: Some("builder".into()),
+                label: Some("Build core".into()),
+            }],
+            subagents_error: false,
+            delegation: Some(kite_app::SessionDelegation {
+                parent: None,
+                label: Some("Coordinator".into()),
+                role: Some("lead".into()),
+                policy: kite_app::DelegationPolicy::HumanInTheLoop,
+                worktree_isolated: Some(true),
+                write_lock: Some(false),
+                inherited_from_parent: Some(false),
+            }),
+            delegated_child: false,
+            git_workspace: None,
+            handoff: Some(kite_app::SessionHandoffOrigin {
+                from_host_id: Some("h0".into()),
+                from_machine: Some("wen-h255".into()),
+                from_session_id: "s-prev".into(),
+                from_provider: "claude".into(),
+                from_title: Some("Initial research".into()),
+                handed_off_at_ms: 1733640000000,
+            }),
+            workflow_summary: Some(kite_app::WorkflowStageSummary {
+                total: 1,
+                running: 0,
+                waiting_approval: 1,
+                waiting_question: 0,
+                completed: 0,
+                failed: 0,
+            }),
+        });
+        let ffi_snapshot = CoreSnapshot::from(snapshot);
+        let session = &ffi_snapshot.sessions[0];
+        assert_eq!(
+            session.delegation_policy.as_deref(),
+            Some("human_in_the_loop")
+        );
+        assert!(!session.inherited_from_parent);
+        assert_eq!(session.role.as_deref(), Some("lead"));
+        assert_eq!(session.label.as_deref(), Some("Coordinator"));
+        assert_eq!(
+            session.handoff_origin.as_ref().map(|h| (
+                h.from_host_id.as_deref(),
+                h.from_session_id.as_str(),
+                h.from_provider.as_str(),
+                h.handed_off_at_ms
+            )),
+            Some((Some("h0"), "s-prev", "claude", 1733640000000))
+        );
+        assert_eq!(
+            session.workflow_summary,
+            Some(WorkflowStageSummaryInfo {
+                total: 1,
+                running: 0,
+                waiting_approval: 1,
+                waiting_question: 0,
+                completed: 0,
+                failed: 0,
+            })
+        );
+        let sub = &session.subagents[0];
+        assert_eq!(sub.delegation_policy.as_deref(), Some("auto"));
+        assert!(sub.inherited_from_parent);
+        assert_eq!(sub.role.as_deref(), Some("builder"));
+        assert_eq!(sub.label.as_deref(), Some("Build core"));
+        assert_eq!(sub.host_id.as_deref(), Some("h2"));
+        assert_eq!(sub.session_id.as_deref(), Some("child-1"));
+
+        let brief = SessionHandoffBriefInfo::from(kite_app::SessionHandoffBrief {
+            source_host_id: "h1".into(),
+            source_host_label: "wen-h255".into(),
+            source_session_id: "s1".into(),
+            source_provider: "codex".into(),
+            title: "Wave 3".into(),
+            cwd: Some("/repo".into()),
+            git_workspace: None,
+            git_status_summary: Some("M a.rs".into()),
+            git_diff_stat: Some("1 file changed".into()),
+            recent_summary: "Recent".into(),
+            suggested_prompt: "Continue".into(),
+            captured_ms: 42,
+        });
+        assert_eq!(brief.source_host_label, "wen-h255");
+        assert_eq!(brief.suggested_prompt, "Continue");
+
+        let req = kite_app::ExecuteSessionHandoffRequest::from(ExecuteSessionHandoffRequestInfo {
+            source_host_id: "h1".into(),
+            source_session_id: "s1".into(),
+            target_host_id: "h2".into(),
+            target_provider: "claude".into(),
+            target_cwd: Some("/repo".into()),
+            title: Some("Continued".into()),
+            prompt: "Finish tests".into(),
+            send_immediately: false,
+        });
+        assert!(!req.send_immediately);
+        assert_eq!(req.target_provider, "claude");
+
+        let res = SessionHandoffResultInfo::from(kite_app::SessionHandoffResult {
+            host_id: "h2".into(),
+            session_id: "s2".into(),
+            initial_draft: "Finish tests".into(),
+            sent: false,
+        });
+        assert_eq!(res.host_id, "h2");
+        assert_eq!(res.initial_draft, "Finish tests");
+        assert!(!res.sent);
     }
 }

@@ -101,6 +101,8 @@ pub(super) fn views_with_git(
                     .git_workspace
                     .clone()
                     .or_else(|| git_workspaces.and_then(|map| map.get(&r.id).cloned())),
+                handoff: r.handoff.clone(),
+                workflow_summary: None,
             }
         })
         .collect();
@@ -1383,6 +1385,19 @@ impl AppCore {
         cwd: String,
         title: String,
     ) -> Result<(), AppError> {
+        self.create_session_with_handoff(provider, cwd, title, None, false)
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn create_session_with_handoff(
+        self: &Arc<Self>,
+        provider: String,
+        cwd: String,
+        title: String,
+        handoff: Option<SessionHandoffOrigin>,
+        activate: bool,
+    ) -> Result<String, AppError> {
         let core = self.clone();
         dispatch(async move {
             let _guard = core.operations.lock().await;
@@ -1400,7 +1415,7 @@ impl AppCore {
             }
             let id = format!("{}{}", new_device_id()?, new_device_id()?);
             let catalog = Repository::new(&c.ssh)
-                .create(
+                .create_with_handoff(
                     id.clone(),
                     provider.clone(),
                     title.into(),
@@ -1409,6 +1424,7 @@ impl AppCore {
                     } else {
                         Some(cwd.into())
                     },
+                    handoff,
                 )
                 .await?;
             core.install_catalog(&c.host.id, &catalog)?;
@@ -1429,14 +1445,14 @@ impl AppCore {
                 );
                 s.failure = None;
             });
-            if providers::managed(&provider) {
+            if providers::managed(&provider) || activate {
                 core.activate_session(&c, &id).await?;
             }
             let agents = core.snapshot().agents;
             drop(_guard);
             core.sync_sessions(&c, &agents, core.generation.load(Ordering::SeqCst))
                 .await?;
-            Ok(())
+            Ok(id)
         })
         .await
     }
@@ -1600,6 +1616,7 @@ mod tests {
             policy: DelegationPolicy::HumanInTheLoop,
             worktree_isolated: None,
             write_lock: None,
+            inherited_from_parent: None,
         });
         let peer = Record::draft("peer".into(), "codex".into(), "Peer".into(), None, 10);
         let mut records = vec![parent.clone(), child.clone(), peer];

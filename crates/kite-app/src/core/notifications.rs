@@ -638,7 +638,11 @@ impl AppCore {
         let core = self.clone();
         dispatch(async move {
             let host = core.notification_host(&id)?;
-            if session_id.is_empty() || session_id.len() > 128 || created_ms < 0 {
+            if session_id.is_empty()
+                || session_id.len() > 128
+                || session_id.chars().any(char::is_control)
+                || created_ms < 0
+            {
                 return Err(AppError::State("invalid push event metadata".into()));
             }
             let label = core.host_label(&host);
@@ -1005,5 +1009,168 @@ mod tests {
         assert_eq!(value["channel"], "ntfy");
         assert!(value["endpoint"].is_null());
         assert_eq!(value["privacy_mode"], "labels");
+    }
+
+    #[tokio::test]
+    async fn cold_unifiedpush_payload_persists_without_ssh_and_survives_restart() {
+        struct MemSecrets(Mutex<BTreeMap<String, Vec<u8>>>);
+        impl SecretStorage for MemSecrets {
+            fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+                Ok(lock(&self.0).get(name).cloned())
+            }
+            fn write(&self, name: &str, value: &[u8]) -> Result<(), String> {
+                lock(&self.0).insert(name.into(), value.to_vec());
+                Ok(())
+            }
+        }
+        struct Silent;
+        impl Observer for Silent {
+            fn changed(&self, _: Snapshot) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("kite-cold-up-{}", new_device_id().unwrap()));
+        let secrets = Arc::new(MemSecrets(Mutex::new(BTreeMap::new())));
+
+        // Step 1: persist a saved host, then drop the client so the next instance starts cold.
+        {
+            let client = ClientCore::new(secrets.clone(), Arc::new(Silent));
+            client
+                .initialize(
+                    dir.clone(),
+                    "phone".into(),
+                    LegacyImport {
+                        source: "test".into(),
+                        host: None,
+                        trusted_keys: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            client
+                .save_host(Host {
+                    id: "host-a".into(),
+                    host: "wen-h255.ts.net".into(),
+                    port: 22,
+                    username: "user".into(),
+                    herdr_path: None,
+                    stream_host: None,
+                    sunshine_port: 47989,
+                })
+                .await
+                .unwrap();
+        }
+
+        // Step 2: cold start with zero SSH connections (simulating background UnifiedPush wake-up).
+        let notice_id = format!("host-a/{}", "b".repeat(64));
+        {
+            let cold = ClientCore::new(secrets.clone(), Arc::new(Silent));
+            cold.initialize(
+                dir.clone(),
+                "phone".into(),
+                LegacyImport {
+                    source: "test".into(),
+                    host: None,
+                    trusted_keys: vec![],
+                },
+            )
+            .await
+            .unwrap();
+            let before = cold.snapshot();
+            assert_eq!(before.unread_count, 0);
+            assert!(
+                before
+                    .host_connections
+                    .iter()
+                    .all(|ws| ws.connection == ConnectionPhase::Disconnected)
+            );
+
+            // Unknown host is rejected before writing anything.
+            let unknown_payload = serde_json::json!({
+                "version": 1,
+                "kite_notice_id": format!("unknown-host/{}", "c".repeat(64)),
+                "host_id": "unknown-host",
+                "session_id": "sess-1",
+                "kind": "attention",
+                "created_ms": 100
+            })
+            .to_string();
+            assert!(cold.receive_push_payload(unknown_payload).await.is_err());
+
+            // Control characters in session_id are rejected.
+            let bad_session_payload = serde_json::json!({
+                "version": 1,
+                "kite_notice_id": format!("host-a/{}", "d".repeat(64)),
+                "host_id": "host-a",
+                "session_id": "sess\n1",
+                "kind": "attention",
+                "created_ms": 100
+            })
+            .to_string();
+            assert!(
+                cold.receive_push_payload(bad_session_payload)
+                    .await
+                    .is_err()
+            );
+
+            // Valid cold UnifiedPush payload succeeds, resolves host_label, increments unread & revision.
+            let valid_payload = serde_json::json!({
+                "version": 1,
+                "kite_notice_id": notice_id,
+                "host_id": "host-a",
+                "session_id": "sess-cold",
+                "kind": "question",
+                "created_ms": 1733640000100i64,
+                "session_title": "Review\tPR #55"
+            })
+            .to_string();
+            let notice = cold
+                .receive_push_payload(valid_payload.clone())
+                .await
+                .unwrap();
+            assert_eq!(notice.id, notice_id);
+            assert_eq!(notice.host_id, "host-a");
+            assert_eq!(notice.host_label, "wen-h255.ts.net");
+            assert_eq!(notice.session_id, "sess-cold");
+            assert_eq!(notice.title, "Review PR #55");
+            assert!(!notice.read);
+            assert!(!notice.verified);
+
+            let after = cold.snapshot();
+            assert_eq!(after.unread_count, 1);
+            assert!(after.notification_revision > before.notification_revision);
+            assert_eq!(cold.notifications().len(), 1);
+
+            // Re-delivering the same payload is idempotent.
+            let dup = cold.receive_push_payload(valid_payload).await.unwrap();
+            assert_eq!(dup.id, notice_id);
+            assert_eq!(dup.host_label, "wen-h255.ts.net");
+            assert_eq!(cold.snapshot().unread_count, 1);
+            assert_eq!(cold.notifications().len(), 1);
+        }
+
+        // Step 3: fresh process restart reads the persisted notice from notifications.json.
+        {
+            let restarted = ClientCore::new(secrets, Arc::new(Silent));
+            restarted
+                .initialize(
+                    dir.clone(),
+                    "phone".into(),
+                    LegacyImport {
+                        source: "test".into(),
+                        host: None,
+                        trusted_keys: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(restarted.snapshot().unread_count, 1);
+            let items = restarted.notifications();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, notice_id);
+            assert_eq!(items[0].host_label, "wen-h255.ts.net");
+            assert_eq!(items[0].session_id, "sess-cold");
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
