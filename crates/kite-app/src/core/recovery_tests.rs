@@ -55,6 +55,7 @@ enum PeerMode {
     HerdrTui,
     HerdrCore,
     NoHerdr,
+    SessionHandoff,
 }
 struct Peer {
     mode: PeerMode,
@@ -62,6 +63,9 @@ struct Peer {
     seen: Arc<Mutex<Vec<String>>>,
     push_registrations: Arc<Mutex<Vec<Value>>>,
     worktree_requests: Arc<Mutex<Vec<Value>>>,
+    catalog_writes: Arc<Mutex<Vec<Value>>>,
+    prompt_sends: Arc<Mutex<Vec<String>>>,
+    opened_handoff: bool,
     pending: BTreeMap<ChannelId, Vec<u8>>,
     push_channels: BTreeSet<ChannelId>,
     worktree_create_channels: BTreeSet<ChannelId>,
@@ -100,21 +104,21 @@ impl server::Handler for Peer {
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).to_string();
         lock(&self.seen).push(command.clone());
-        let forbidden: &[&str] = if self.mode == PeerMode::HerdrTui {
-            &[
+        let forbidden: &[&str] = match self.mode {
+            PeerMode::HerdrTui => &[
                 "session-open",
                 "catalog-write",
                 "agent.start",
                 "workspace.create",
                 "turn/start",
-            ]
-        } else {
-            &[
+            ],
+            PeerMode::HerdrCore | PeerMode::NoHerdr => &[
                 "session-open",
                 "agent.start",
                 "workspace.create",
                 "turn/start",
-            ]
+            ],
+            PeerMode::SessionHandoff => &[],
         };
         assert!(
             !forbidden.iter().any(|s| command.contains(s)),
@@ -163,7 +167,7 @@ impl server::Handler for Peer {
                     "terminalBackend": "herdr_tui"
                 })
                 .to_string(),
-                PeerMode::HerdrCore => json!({
+                PeerMode::HerdrCore | PeerMode::SessionHandoff => json!({
                     "api": 1,
                     "backendProtocol": 5,
                     "harnessApi": 2,
@@ -192,26 +196,37 @@ impl server::Handler for Peer {
         } else if command.contains("'/owned/herdr-core' ls --json") {
             // Exact real `herdr-core 0.1.23` `ls --json` output: omits `labels`,
             // `foreground`, and object `status`, and reports shell `agent: "bash"`.
+            let mut terminals = vec![
+                json!({
+                    "address": "t1",
+                    "name": "hc_codex",
+                    "agent": "bash",
+                    "state": "live",
+                    "cwd": "/tmp",
+                    "turn": 3
+                }),
+                json!({
+                    "address": "t2",
+                    "name": "plain_shell",
+                    "agent": "bash",
+                    "state": "live",
+                    "cwd": "/tmp",
+                    "turn": 0
+                }),
+            ];
+            if self.opened_handoff {
+                terminals.push(json!({
+                    "address": "t9",
+                    "name": "hc_claude",
+                    "agent": "bash",
+                    "state": "live",
+                    "cwd": "/home/fixture/Kite",
+                    "turn": 1
+                }));
+            }
             json!({
                 "hidden_finished": 0,
-                "terminals": [
-                    {
-                        "address": "t1",
-                        "name": "hc_codex",
-                        "agent": "bash",
-                        "state": "live",
-                        "cwd": "/tmp",
-                        "turn": 3
-                    },
-                    {
-                        "address": "t2",
-                        "name": "plain_shell",
-                        "agent": "bash",
-                        "state": "live",
-                        "cwd": "/tmp",
-                        "turn": 0
-                    }
-                ]
+                "terminals": terminals
             })
             .to_string()
         } else if command.contains("'/owned/herdr-core' get 't1' --json") {
@@ -253,6 +268,91 @@ impl server::Handler for Peer {
                 "state": "live",
                 "status": null,
                 "turn": 0
+            })
+            .to_string()
+        } else if command.contains("'/owned/herdr-core' get 't9' --json") {
+            json!({
+                "address": "t9",
+                "name": "hc_claude",
+                "title": "Claude",
+                "cwd": "/home/fixture/Kite",
+                "pid": 1009,
+                "argv": ["/bin/bash"],
+                "foreground": {
+                    "pid": 1010,
+                    "name": "claude",
+                    "argv": ["claude", "--resume", "claude-handoff-1"],
+                    "cwd": "/home/fixture/Kite"
+                },
+                "labels": {
+                    "kite_agent": "claude",
+                    "kite_session_id": "claude-handoff-1"
+                },
+                "state": "live",
+                "status": {
+                    "app": "claude",
+                    "state": "idle"
+                },
+                "turn": 1
+            })
+            .to_string()
+        } else if command.contains("'/owned/herdr-core' send ") {
+            lock(&self.prompt_sends).push(command.clone());
+            String::new()
+        } else if command.contains("session-handoff-brief") {
+            json!({
+                "session_id": "a".repeat(32),
+                "title": "Original conversation",
+                "provider": "codex",
+                "cwd": "/home/fixture/Kite",
+                "git_workspace": {
+                    "repo_name": "Kite",
+                    "repo_root": "/home/fixture/Kite",
+                    "branch": "feat/wave3",
+                    "linked": true,
+                    "write_locked": false
+                },
+                "git_status_summary": "M crates/kite-app/src/core.rs",
+                "git_diff_stat": "1 file changed, 20 insertions(+)",
+                "recent_summary": "User: prepare wave 3\nAssistant: contract locked",
+                "suggested_prompt": "Continue Wave 3 handoff implementation from feat/wave3.",
+                "captured_ms": 1733640000123i64
+            })
+            .to_string()
+        } else if command.contains("session-open") && self.mode == PeerMode::SessionHandoff {
+            self.opened_handoff = true;
+            let reference = json!({
+                "source": "hc:claude",
+                "agent": "claude",
+                "kind": "id",
+                "value": "claude-handoff-1"
+            });
+            if let Some(sessions) = self.catalog["sessions"].as_array_mut()
+                && let Some(record) = sessions
+                    .iter_mut()
+                    .find(|r| r["id"].as_str().is_some_and(|id| command.contains(id)))
+            {
+                record["reference"] = reference.clone();
+                record["terminal_id"] = "hc:t9".into();
+                record["pane_id"] = "hc:t9".into();
+            }
+            json!({
+                "agent": {
+                    "terminal_id": "hc:t9",
+                    "name": "Claude",
+                    "agent": "claude",
+                    "title": "Handoff",
+                    "agent_status": "idle",
+                    "workspace_id": "default",
+                    "tab_id": "default:t9",
+                    "pane_id": "hc:t9",
+                    "cwd": "/home/fixture/Kite",
+                    "revision": 1,
+                    "launch_pending": false,
+                    "interactive_ready": true,
+                    "state_change_seq": 1,
+                    "agent_session": reference
+                }
             })
             .to_string()
         } else if command.contains("worktrees list") {
@@ -332,6 +432,35 @@ impl server::Handler for Peer {
                     }]
                 })
                 .to_string()
+            } else if self.mode == PeerMode::SessionHandoff {
+                json!({
+                    "providers": [
+                        {
+                            "id": "claude",
+                            "managed_chat": false,
+                            "models": false,
+                            "attachments": false,
+                            "skills": false,
+                            "usage": true,
+                            "pause": false,
+                            "terminal": true,
+                            "release": true
+                        },
+                        {
+                            "id": "codex",
+                            "managed_chat": true,
+                            "models": true,
+                            "attachments": true,
+                            "skills": true,
+                            "usage": true,
+                            "pause": false,
+                            "terminal": true,
+                            "release": true
+                        }
+                    ],
+                    "agents": []
+                })
+                .to_string()
             } else {
                 json!({"providers":[],"agents":[]}).to_string()
             }
@@ -399,7 +528,9 @@ impl server::Handler for Peer {
                 return Ok(());
             }
             self.probe_channels.remove(&channel);
-            if self.mode == PeerMode::HerdrCore && script.contains("herdr-core-cli-v1") {
+            if matches!(self.mode, PeerMode::HerdrCore | PeerMode::SessionHandoff)
+                && script.contains("herdr-core-cli-v1")
+            {
                 return finish(
                     session,
                     channel,
@@ -415,6 +546,7 @@ impl server::Handler for Peer {
                 let next_rev = written["revision"].as_u64().unwrap_or(1) + 1;
                 written["revision"] = next_rev.into();
                 self.catalog = written.clone();
+                lock(&self.catalog_writes).push(written.clone());
                 return finish(session, channel, written.to_string().into_bytes());
             }
             return Ok(());
@@ -537,10 +669,14 @@ impl Fixture {
         let seen = Arc::new(Mutex::new(vec![]));
         let push_registrations = Arc::new(Mutex::new(vec![]));
         let worktree_requests = Arc::new(Mutex::new(vec![]));
+        let catalog_writes = Arc::new(Mutex::new(vec![]));
+        let prompt_sends = Arc::new(Mutex::new(vec![]));
         let connections = Arc::new(AtomicU64::new(0));
         let seen_server = seen.clone();
         let push_server = push_registrations.clone();
         let worktree_server = worktree_requests.clone();
+        let catalog_writes_server = catalog_writes.clone();
+        let prompt_sends_server = prompt_sends.clone();
         let accepts = connections.clone();
         let server_catalog = catalog.clone();
         let blocked_catalog = Arc::new(AtomicBool::new(false));
@@ -555,6 +691,9 @@ impl Fixture {
                     seen: seen_server.clone(),
                     push_registrations: push_server.clone(),
                     worktree_requests: worktree_server.clone(),
+                    catalog_writes: catalog_writes_server.clone(),
+                    prompt_sends: prompt_sends_server.clone(),
+                    opened_handoff: false,
                     pending: BTreeMap::new(),
                     push_channels: BTreeSet::new(),
                     worktree_create_channels: BTreeSet::new(),
@@ -590,7 +729,7 @@ impl Fixture {
                     username: "fixture".into(),
                     herdr_path: match mode {
                         PeerMode::HerdrTui => Some("/owned/herdr".into()),
-                        PeerMode::HerdrCore | PeerMode::NoHerdr => None,
+                        PeerMode::HerdrCore | PeerMode::NoHerdr | PeerMode::SessionHandoff => None,
                     },
                     stream_host: None,
                     sunshine_port: 47989,
@@ -1191,4 +1330,279 @@ async fn herdr_core_host_probes_hc_and_normalizes_t1_terminals() {
     assert_eq!(snapshot.agents[1].agent_status, "idle");
     assert_eq!(snapshot.agents[1].agent_session, None);
     f.stop().await;
+}
+
+async fn spawn_handoff_peer(
+    key: &kite_ssh::KeyPair,
+) -> (
+    u16,
+    JoinHandle<()>,
+    Arc<Mutex<Vec<Value>>>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let config = Arc::new(server::Config {
+        keys: vec![PrivateKey::from_openssh(&key.private_key_openssh).unwrap()],
+        auth_rejection_time: Duration::ZERO,
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let record = kite_agent::sessions::Record::draft(
+        "a".repeat(32),
+        "codex".into(),
+        "Original conversation".into(),
+        Some("/home/fixture/Kite".into()),
+        1,
+    );
+    let catalog = json!({"revision":1,"now_ms":100,"sessions":[record]});
+    let seen = Arc::new(Mutex::new(vec![]));
+    let push_registrations = Arc::new(Mutex::new(vec![]));
+    let worktree_requests = Arc::new(Mutex::new(vec![]));
+    let catalog_writes = Arc::new(Mutex::new(vec![]));
+    let prompt_sends = Arc::new(Mutex::new(vec![]));
+    let blocked_catalog = Arc::new(AtomicBool::new(false));
+    let cw = catalog_writes.clone();
+    let ps = prompt_sends.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let peer = Peer {
+                mode: PeerMode::SessionHandoff,
+                catalog: catalog.clone(),
+                seen: seen.clone(),
+                push_registrations: push_registrations.clone(),
+                worktree_requests: worktree_requests.clone(),
+                catalog_writes: cw.clone(),
+                prompt_sends: ps.clone(),
+                opened_handoff: false,
+                pending: BTreeMap::new(),
+                push_channels: BTreeSet::new(),
+                worktree_create_channels: BTreeSet::new(),
+                worktree_remove_channels: BTreeSet::new(),
+                catalog_write_channels: BTreeSet::new(),
+                probe_channels: BTreeSet::new(),
+                reject_auth: false,
+                blocked_catalog: blocked_catalog.clone(),
+            };
+            let config = config.clone();
+            tokio::spawn(async move {
+                if let Ok(session) = server::run_stream(config, socket, peer).await {
+                    let _ = session.await;
+                }
+            });
+        }
+    });
+    (port, handle, catalog_writes, prompt_sends)
+}
+
+#[tokio::test]
+async fn cross_host_session_handoff_prepares_drafts_and_sends_once_when_explicitly_requested() {
+    let key = kite_ssh::generate_ed25519("handoff-test").unwrap();
+    let (src_port, src_listener, _src_writes, _src_sends) = spawn_handoff_peer(&key).await;
+    let (dst_port, dst_listener, dst_writes, dst_sends) = spawn_handoff_peer(&key).await;
+
+    let directory = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(Secrets {
+        key: key.private_key_openssh.clone(),
+    });
+    let client =
+        ClientCore::with_auth(secrets, Arc::new(Silent), AuthRegistry::loopback_for_test());
+    client
+        .initialize(
+            directory.path().into(),
+            "handoff-client".into(),
+            LegacyImport {
+                source: "fixture".into(),
+                host: None,
+                trusted_keys: vec![
+                    (
+                        format!("127.0.0.1:{src_port}"),
+                        key.public_key_openssh.clone(),
+                    ),
+                    (
+                        format!("127.0.0.1:{dst_port}"),
+                        key.public_key_openssh.clone(),
+                    ),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .save_host(Host {
+            id: "host-src".into(),
+            host: "127.0.0.1".into(),
+            port: src_port,
+            username: "fixture".into(),
+            herdr_path: None,
+            stream_host: None,
+            sunshine_port: 47989,
+        })
+        .await
+        .unwrap();
+    client
+        .save_host(Host {
+            id: "host-dst".into(),
+            host: "127.0.0.1".into(),
+            port: dst_port,
+            username: "fixture".into(),
+            herdr_path: None,
+            stream_host: None,
+            sunshine_port: 47989,
+        })
+        .await
+        .unwrap();
+
+    client.connect("host-src".into()).await.unwrap();
+    until(|| {
+        client.snapshot().host_connections.iter().any(|ws| {
+            ws.host_id == "host-src"
+                && ws.connection == ConnectionPhase::Connected
+                && !ws.sessions.is_empty()
+        })
+    })
+    .await;
+
+    let src_session_id = "a".repeat(32);
+    let brief = client
+        .prepare_session_handoff("host-src".into(), src_session_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(brief.source_host_id, "host-src");
+    assert_eq!(brief.source_session_id, src_session_id);
+    assert_eq!(brief.source_provider, "codex");
+    assert_eq!(brief.title, "Original conversation");
+    assert_eq!(
+        brief.git_workspace.as_ref().map(|w| w.branch.as_str()),
+        Some("feat/wave3")
+    );
+    assert_eq!(
+        brief.git_status_summary.as_deref(),
+        Some("M crates/kite-app/src/core.rs")
+    );
+    assert!(brief.suggested_prompt.contains("feat/wave3"));
+
+    // Disconnected target host is rejected cleanly.
+    let disconnected_err = client
+        .execute_session_handoff(ExecuteSessionHandoffRequest {
+            source_host_id: "host-src".into(),
+            source_session_id: src_session_id.clone(),
+            target_host_id: "host-dst".into(),
+            target_provider: "claude".into(),
+            target_cwd: Some("/home/fixture/Kite".into()),
+            title: None,
+            prompt: "Draft prompt".into(),
+            send_immediately: false,
+        })
+        .await;
+    assert!(disconnected_err.is_err());
+
+    // Connect target host and wait for provider discovery.
+    client.connect("host-dst".into()).await.unwrap();
+    until(|| {
+        client.snapshot().host_connections.iter().any(|ws| {
+            ws.host_id == "host-dst"
+                && ws.connection == ConnectionPhase::Connected
+                && ws.providers.iter().any(|p| p.id == "claude")
+        })
+    })
+    .await;
+
+    // Unsupported provider on target host is rejected cleanly.
+    let unsupported_err = client
+        .execute_session_handoff(ExecuteSessionHandoffRequest {
+            source_host_id: "host-src".into(),
+            source_session_id: src_session_id.clone(),
+            target_host_id: "host-dst".into(),
+            target_provider: "ply".into(),
+            target_cwd: None,
+            title: None,
+            prompt: "Draft prompt".into(),
+            send_immediately: false,
+        })
+        .await;
+    assert!(unsupported_err.is_err());
+
+    // Safe default (send_immediately = false): creates session with persisted handoff origin,
+    // selects (host-dst, new_session_id), returns initial_draft, and NEVER sends a turn.
+    let draft_result = client
+        .execute_session_handoff(ExecuteSessionHandoffRequest {
+            source_host_id: "host-src".into(),
+            source_session_id: src_session_id.clone(),
+            target_host_id: "host-dst".into(),
+            target_provider: "claude".into(),
+            target_cwd: Some("/home/fixture/Kite".into()),
+            title: Some("Handoff draft".into()),
+            prompt: "Review Wave 3 diff".into(),
+            send_immediately: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(draft_result.host_id, "host-dst");
+    assert!(!draft_result.session_id.is_empty());
+    assert_eq!(draft_result.initial_draft, "Review Wave 3 diff");
+    assert!(!draft_result.sent);
+    assert!(
+        lock(&dst_sends).is_empty(),
+        "draft handoff must never send a turn"
+    );
+
+    let snap = client.snapshot();
+    assert_eq!(snap.selected_host.as_deref(), Some("host-dst"));
+    assert_eq!(
+        snap.selected_session.as_deref(),
+        Some(draft_result.session_id.as_str())
+    );
+    let created = snap
+        .sessions
+        .iter()
+        .find(|s| s.id == draft_result.session_id)
+        .expect("handoff draft session present in snapshot");
+    let origin = created
+        .handoff
+        .as_ref()
+        .expect("handoff provenance persisted");
+    assert_eq!(origin.from_host_id.as_deref(), Some("host-src"));
+    assert_eq!(origin.from_session_id, src_session_id);
+    assert_eq!(origin.from_provider, "codex");
+    assert_eq!(origin.from_title.as_deref(), Some("Original conversation"));
+    assert!(origin.handed_off_at_ms > 0);
+    assert!(
+        lock(&dst_writes).iter().any(|cat| {
+            cat["sessions"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["id"] == draft_result.session_id
+                        && row["handoff"]["from_session_id"] == src_session_id
+                })
+            })
+        }),
+        "catalog-write must persist handoff origin on target host"
+    );
+
+    // Explicit opt-in (send_immediately = true): activates target session and submits prompt ONCE.
+    let immediate_result = client
+        .execute_session_handoff(ExecuteSessionHandoffRequest {
+            source_host_id: "host-src".into(),
+            source_session_id: src_session_id,
+            target_host_id: "host-dst".into(),
+            target_provider: "claude".into(),
+            target_cwd: Some("/home/fixture/Kite".into()),
+            title: Some("Handoff live".into()),
+            prompt: "Execute handoff turn once".into(),
+            send_immediately: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(immediate_result.host_id, "host-dst");
+    assert!(!immediate_result.session_id.is_empty());
+    assert!(immediate_result.initial_draft.is_empty());
+    assert!(immediate_result.sent);
+    let sends = lock(&dst_sends).clone();
+    assert_eq!(sends.len(), 1, "immediate handoff must submit exactly once");
+    assert!(sends[0].contains("Execute handoff turn once"));
+
+    client.disconnect_all().await.unwrap();
+    src_listener.abort();
+    dst_listener.abort();
 }

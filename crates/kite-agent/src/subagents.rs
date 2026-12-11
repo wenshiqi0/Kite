@@ -24,6 +24,10 @@ pub struct AssociatedSession {
 pub struct AssociatedTask {
     pub activity: Subagent,
     pub session: Option<AssociatedSession>,
+    pub delegation_policy: Option<String>,
+    pub inherited_from_parent: bool,
+    pub role: Option<String>,
+    pub label: Option<String>,
 }
 
 impl From<Subagent> for AssociatedTask {
@@ -31,8 +35,45 @@ impl From<Subagent> for AssociatedTask {
         Self {
             activity,
             session: None,
+            delegation_policy: None,
+            inherited_from_parent: false,
+            role: None,
+            label: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowStageSummary {
+    pub total: u32,
+    pub running: u32,
+    pub waiting_approval: u32,
+    pub waiting_question: u32,
+    pub completed: u32,
+    pub failed: u32,
+}
+
+pub fn summarize_workflow(tasks: &[AssociatedTask]) -> Option<WorkflowStageSummary> {
+    if tasks.is_empty() {
+        return None;
+    }
+    let mut summary = WorkflowStageSummary {
+        total: tasks.len().min(u32::MAX as usize) as u32,
+        ..Default::default()
+    };
+    for task in tasks {
+        match task.activity.status.as_str() {
+            "working" | "starting" => summary.running = summary.running.saturating_add(1),
+            "blocked" => summary.waiting_approval = summary.waiting_approval.saturating_add(1),
+            "question" => summary.waiting_question = summary.waiting_question.saturating_add(1),
+            "done" | "released" | "idle" => {
+                summary.completed = summary.completed.saturating_add(1);
+            }
+            "failed" => summary.failed = summary.failed.saturating_add(1),
+            _ => {}
+        }
+    }
+    Some(summary)
 }
 
 pub fn delegated_status(connected: bool, archived: bool, status: &str) -> &str {
@@ -100,5 +141,44 @@ mod tests {
             });
             assert_eq!(agent.status, expected, "{runtime}/{flag}/{outcome}");
         }
+    }
+
+    #[test]
+    fn summarize_workflow_returns_none_when_empty_and_aggregates_all_stages() {
+        assert_eq!(summarize_workflow(&[]), None);
+        let mk = |id: &str, status: &str| {
+            AssociatedTask::from(Subagent {
+                id: id.into(),
+                parent_id: "root".into(),
+                name: id.into(),
+                task: String::new(),
+                status: status.into(),
+                updated_ms: 1,
+            })
+        };
+        let tasks = vec![
+            mk("a", "working"),
+            mk("b", "starting"),
+            mk("c", "blocked"),
+            mk("d", "question"),
+            mk("e", "done"),
+            mk("f", "released"),
+            mk("g", "idle"),
+            mk("h", "failed"),
+            mk("i", "offline"),
+            mk("j", "paused"),
+            mk("k", "unknown"),
+        ];
+        assert_eq!(
+            summarize_workflow(&tasks),
+            Some(WorkflowStageSummary {
+                total: 11,
+                running: 2,
+                waiting_approval: 1,
+                waiting_question: 1,
+                completed: 3,
+                failed: 1,
+            })
+        );
     }
 }

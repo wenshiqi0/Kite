@@ -941,6 +941,149 @@ impl ClientCore {
             .create_session(provider, cwd, title)
             .await
     }
+    pub async fn prepare_session_handoff(
+        &self,
+        host: String,
+        session_id: String,
+    ) -> Result<SessionHandoffBrief, AppError> {
+        let mut brief = self
+            .runtime(&host)?
+            .prepare_session_handoff(host.clone(), session_id)
+            .await?;
+        let snapshot = self.snapshot();
+        let machines = lock(&self.base.session_book).machines.clone();
+        brief.source_host_label = notifications::resolve_host_label(
+            &host,
+            &snapshot.host_connections,
+            &snapshot.hosts,
+            &machines,
+        );
+        Ok(brief)
+    }
+    pub async fn execute_session_handoff(
+        &self,
+        request: ExecuteSessionHandoffRequest,
+    ) -> Result<SessionHandoffResult, AppError> {
+        let (target_cwd, requested_title) = session_handoff::validate_execute_request(&request)?;
+        let _guard = self.operations.lock().await;
+        self.base.host(&request.source_host_id)?;
+        let target_runtime = self.runtime(&request.target_host_id)?;
+        let target_snapshot = target_runtime.snapshot();
+        if target_snapshot.connection != ConnectionPhase::Connected {
+            return Err(AppError::State("target host is not connected".into()));
+        }
+        if !target_snapshot
+            .providers
+            .iter()
+            .any(|p| p.id == request.target_provider)
+        {
+            return Err(AppError::State(
+                "target provider unavailable on selected host".into(),
+            ));
+        }
+
+        let snapshot = self.snapshot();
+        let machines = lock(&self.base.session_book).machines.clone();
+        let source_session = snapshot
+            .host_connections
+            .iter()
+            .find(|ws| ws.host_id == request.source_host_id)
+            .and_then(|ws| {
+                ws.sessions
+                    .iter()
+                    .find(|s| s.id == request.source_session_id)
+            });
+        let source_record = self
+            .runtime(&request.source_host_id)
+            .ok()
+            .and_then(|rt| rt.session_record(&request.source_host_id, &request.source_session_id));
+        let from_provider = source_session
+            .map(|s| s.provider.clone())
+            .or_else(|| source_record.as_ref().map(|r| r.provider.clone()))
+            .unwrap_or_else(|| "unknown".into());
+        let source_title = source_session
+            .map(|s| s.title.as_str())
+            .or_else(|| source_record.as_ref().map(|r| r.title.as_str()))
+            .map(|t| session_handoff::sanitize_single_line(t, 256))
+            .filter(|t| !t.is_empty());
+        let from_machine = snapshot
+            .host_connections
+            .iter()
+            .find(|ws| ws.host_id == request.source_host_id)
+            .and_then(|ws| ws.machine.clone())
+            .or_else(|| machines.get(&request.source_host_id).cloned())
+            .or_else(|| {
+                let label = notifications::resolve_host_label(
+                    &request.source_host_id,
+                    &snapshot.host_connections,
+                    &snapshot.hosts,
+                    &machines,
+                );
+                (!label.is_empty()).then_some(label)
+            });
+        let origin = SessionHandoffOrigin {
+            from_host_id: Some(request.source_host_id.clone()),
+            from_machine,
+            from_session_id: request.source_session_id.clone(),
+            from_provider,
+            from_title: source_title.clone(),
+            handed_off_at_ms: kite_agent::usage::now_ms(),
+        };
+        let title = requested_title.or(source_title).unwrap_or_default();
+
+        self.select_inner(&request.target_host_id).await?;
+        let new_session_id = target_runtime
+            .create_session_with_handoff(
+                request.target_provider.clone(),
+                target_cwd.unwrap_or_default(),
+                title,
+                Some(origin),
+                request.send_immediately,
+            )
+            .await?;
+
+        if !request.send_immediately {
+            return Ok(SessionHandoffResult {
+                host_id: request.target_host_id,
+                session_id: new_session_id,
+                initial_draft: request.prompt,
+                sent: false,
+            });
+        }
+
+        if target_runtime.snapshot().selected_session.as_deref() != Some(new_session_id.as_str()) {
+            return Err(AppError::State(
+                "handoff target session is no longer selected".into(),
+            ));
+        }
+        if providers::managed(&request.target_provider) {
+            target_runtime.reload_composer().await?;
+        }
+        let target_snapshot = target_runtime.snapshot();
+        let agent_id = target_snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == new_session_id)
+            .and_then(|s| s.agent_id.clone())
+            .or_else(|| {
+                (target_snapshot.selected_session.as_deref() == Some(new_session_id.as_str()))
+                    .then(|| target_snapshot.selected_agent.clone())
+                    .flatten()
+            })
+            .ok_or_else(|| {
+                AppError::State("handoff target session did not attach an active agent".into())
+            })?;
+        // Single submission only: never retry or replay on transient disconnect.
+        target_runtime
+            .prompt_agent(agent_id, request.prompt)
+            .await?;
+        Ok(SessionHandoffResult {
+            host_id: request.target_host_id,
+            session_id: new_session_id,
+            initial_draft: String::new(),
+            sent: true,
+        })
+    }
     pub async fn delete_session(&self, host: String, id: String) -> Result<(), AppError> {
         let before = self.snapshot();
         self.runtime(&host)?
@@ -1613,6 +1756,7 @@ mod tests {
                     policy: DelegationPolicy::Strict,
                     worktree_isolated: None,
                     write_lock: None,
+                    inherited_from_parent: None,
                 });
                 records.push(task);
             }
@@ -2075,6 +2219,8 @@ mod tests {
                 delegation: None,
                 delegated_child: false,
                 git_workspace: None,
+                handoff: None,
+                workflow_summary: None,
             }];
             state.pending_details.insert(
                 "sess-a".into(),
@@ -2106,6 +2252,8 @@ mod tests {
                 delegation: None,
                 delegated_child: false,
                 git_workspace: None,
+                handoff: None,
+                workflow_summary: None,
             }];
             state.pending_details.insert(
                 "sess-b".into(),
@@ -2422,6 +2570,8 @@ mod tests {
                     delegation: None,
                     delegated_child: false,
                     git_workspace: None,
+                    handoff: None,
+                    workflow_summary: None,
                 },
                 ConversationSession {
                     id: "s-blocked".into(),
@@ -2441,6 +2591,8 @@ mod tests {
                     delegation: None,
                     delegated_child: false,
                     git_workspace: None,
+                    handoff: None,
+                    workflow_summary: None,
                 },
             ];
         });
