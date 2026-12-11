@@ -2,10 +2,12 @@ use kite_setup::{
     Result, SetupError, current_username, expand_tilde,
     host::{DEFAULT_ACP_PORT, DEFAULT_GITHUB_REPO, HostSetupOptions, setup_host},
     outline::{
+        AutoDreamInstallOptions, AutoDreamRunOptions, AutoDreamRunner, AutoDreamWritePolicy,
         DEFAULT_OUTLINE_PORT, DEFAULT_STALE_STATE_DAYS, DEFAULT_STALE_VERIFIED_DAYS, DreamOptions,
         ImportKnowledgeOptions, OutlineDeployOptions, SyncIndexOptions, configure_mcp,
-        create_api_key_from_container, deploy_outline, import_knowledge, root_bootstrap, run_dream,
-        run_mcp_stdio_with_paths, sync_index,
+        create_api_key_from_container, deploy_outline, import_knowledge, inspect_auto_dream_status,
+        install_auto_dream, root_bootstrap, run_auto_dream, run_dream, run_mcp_stdio_with_paths,
+        sync_index, uninstall_auto_dream,
     },
     push::{PushConfigureOptions, configure_push, inspect_push},
     sunshine::{
@@ -110,6 +112,23 @@ USAGE:
         --sync-index-doc           With --apply, publish/update per-project `[INDEX]` docs in Outline
         --emit-prompt              Include a bounded Dream consolidation prompt in JSON output
         --prompt-out <PATH>        Write the Dream consolidation prompt Markdown to a file
+
+  kite-setup outline auto-dream [install | run | status | uninstall] [OPTIONS]
+      Multi-host Auto-Dream on the Outline host: harvest incremental sessions from peer hosts
+      (Antigravity, Codex, Claude Code) + local host, run headless consolidation, sync `[INDEX]`:
+        install [--peer <USER@HOST>] [--no-local] [--interval-hours <N>] [--min-sessions <N>]
+                [--max-sessions <N>] [--lookback-hours <N>]
+                [--write-policy <hybrid|draft-only|auto-verified>]
+                [--runner <antigravity|codex>] [--model <MODEL>] [--effort <EFFORT>]
+                [--timeout-secs <N>] [--repo <PATH>] [--config <PATH>] [--state-dir <PATH>]
+                [--no-systemd]
+        run     [--config <PATH>] [--outline-config <PATH>] [--cache <PATH>] [--state-dir <PATH>]
+                [--peer <USER@HOST>] [--no-local] [--lookback-hours <N>] [--max-sessions <N>]
+                [--write-policy <hybrid|draft-only|auto-verified>]
+                [--runner <antigravity|codex>] [--model <MODEL>] [--effort <EFFORT>]
+                [--dry-run] [--force] [--harvest-only] [--prompt-out <PATH>]
+        status  [--config <PATH>] [--state-dir <PATH>]
+        uninstall
 ";
 
 fn take_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
@@ -754,6 +773,238 @@ fn run_cli(args: Vec<String>) -> Result<()> {
                     let out = run_dream(&opts)?;
                     println!("{}", serde_json::to_string_pretty(&out)?);
                     Ok(())
+                }
+                "auto-dream" => {
+                    let home = user_home()?;
+                    let sub = args.get(2).map(String::as_str).unwrap_or("status");
+                    match sub {
+                        "-h" | "--help" | "help" => {
+                            print!("{USAGE}");
+                            Ok(())
+                        }
+                        "install" => {
+                            let mut opts = AutoDreamInstallOptions::default();
+                            let mut i = 3usize;
+                            while i < args.len() {
+                                match args[i].as_str() {
+                                    "--config" => {
+                                        let v = take_val(&args, &mut i, "--config")?;
+                                        opts.config_path = Some(expand_tilde(&v, &home));
+                                    }
+                                    "--state-dir" => {
+                                        let v = take_val(&args, &mut i, "--state-dir")?;
+                                        opts.state_dir = Some(expand_tilde(&v, &home));
+                                    }
+                                    "--peer" => {
+                                        opts.peers.push(take_val(&args, &mut i, "--peer")?);
+                                    }
+                                    "--no-local" => opts.include_local = false,
+                                    "--interval-hours" => {
+                                        opts.interval_hours = Some(
+                                            take_val(&args, &mut i, "--interval-hours")?
+                                                .parse()
+                                                .map_err(|_| {
+                                                    SetupError::Config(
+                                                        "invalid --interval-hours".into(),
+                                                    )
+                                                })?,
+                                        );
+                                    }
+                                    "--min-sessions" => {
+                                        opts.min_sessions = Some(
+                                            take_val(&args, &mut i, "--min-sessions")?
+                                                .parse()
+                                                .map_err(|_| {
+                                                    SetupError::Config(
+                                                        "invalid --min-sessions".into(),
+                                                    )
+                                                })?,
+                                        );
+                                    }
+                                    "--max-sessions" => {
+                                        opts.max_sessions_per_run = Some(
+                                            take_val(&args, &mut i, "--max-sessions")?
+                                                .parse()
+                                                .map_err(|_| {
+                                                    SetupError::Config(
+                                                        "invalid --max-sessions".into(),
+                                                    )
+                                                })?,
+                                        );
+                                    }
+                                    "--lookback-hours" => {
+                                        opts.lookback_hours = Some(
+                                            take_val(&args, &mut i, "--lookback-hours")?
+                                                .parse()
+                                                .map_err(|_| {
+                                                    SetupError::Config(
+                                                        "invalid --lookback-hours".into(),
+                                                    )
+                                                })?,
+                                        );
+                                    }
+                                    "--write-policy" => {
+                                        let v = take_val(&args, &mut i, "--write-policy")?;
+                                        opts.write_policy = Some(AutoDreamWritePolicy::parse(&v)?);
+                                    }
+                                    "--runner" => {
+                                        let v = take_val(&args, &mut i, "--runner")?;
+                                        opts.runner = Some(AutoDreamRunner::parse(&v)?);
+                                    }
+                                    "--model" => {
+                                        opts.model = Some(take_val(&args, &mut i, "--model")?);
+                                    }
+                                    "--effort" => {
+                                        opts.effort = Some(take_val(&args, &mut i, "--effort")?);
+                                    }
+                                    "--timeout-secs" => {
+                                        opts.timeout_secs = Some(
+                                            take_val(&args, &mut i, "--timeout-secs")?
+                                                .parse()
+                                                .map_err(|_| {
+                                                    SetupError::Config(
+                                                        "invalid --timeout-secs".into(),
+                                                    )
+                                                })?,
+                                        );
+                                    }
+                                    "--repo" => {
+                                        let v = take_val(&args, &mut i, "--repo")?;
+                                        opts.repos.push(expand_tilde(&v, &home));
+                                    }
+                                    "--no-systemd" => opts.no_systemd = true,
+                                    other => {
+                                        return Err(SetupError::Config(format!(
+                                            "unknown `outline auto-dream install` option: `{other}`"
+                                        )));
+                                    }
+                                }
+                                i += 1;
+                            }
+                            let report = install_auto_dream(&opts)?;
+                            println!("{}", serde_json::to_string_pretty(&report)?);
+                            Ok(())
+                        }
+                        "run" => {
+                            let mut opts = AutoDreamRunOptions::default();
+                            let mut i = 3usize;
+                            while i < args.len() {
+                                match args[i].as_str() {
+                                    "--config" => {
+                                        let v = take_val(&args, &mut i, "--config")?;
+                                        opts.config_path = Some(expand_tilde(&v, &home));
+                                    }
+                                    "--outline-config" => {
+                                        let v = take_val(&args, &mut i, "--outline-config")?;
+                                        opts.outline_config = Some(expand_tilde(&v, &home));
+                                    }
+                                    "--cache" => {
+                                        let v = take_val(&args, &mut i, "--cache")?;
+                                        opts.cache_path = Some(expand_tilde(&v, &home));
+                                    }
+                                    "--state-dir" => {
+                                        let v = take_val(&args, &mut i, "--state-dir")?;
+                                        opts.state_dir = Some(expand_tilde(&v, &home));
+                                    }
+                                    "--peer" => {
+                                        opts.peers_override
+                                            .push(take_val(&args, &mut i, "--peer")?);
+                                    }
+                                    "--no-local" => opts.include_local_override = Some(false),
+                                    "--lookback-hours" => {
+                                        opts.lookback_hours_override = Some(
+                                            take_val(&args, &mut i, "--lookback-hours")?
+                                                .parse()
+                                                .map_err(|_| {
+                                                    SetupError::Config(
+                                                        "invalid --lookback-hours".into(),
+                                                    )
+                                                })?,
+                                        );
+                                    }
+                                    "--max-sessions" => {
+                                        opts.max_sessions_override = Some(
+                                            take_val(&args, &mut i, "--max-sessions")?
+                                                .parse()
+                                                .map_err(|_| {
+                                                    SetupError::Config(
+                                                        "invalid --max-sessions".into(),
+                                                    )
+                                                })?,
+                                        );
+                                    }
+                                    "--write-policy" => {
+                                        let v = take_val(&args, &mut i, "--write-policy")?;
+                                        opts.write_policy_override =
+                                            Some(AutoDreamWritePolicy::parse(&v)?);
+                                    }
+                                    "--runner" => {
+                                        let v = take_val(&args, &mut i, "--runner")?;
+                                        opts.runner_override = Some(AutoDreamRunner::parse(&v)?);
+                                    }
+                                    "--model" => {
+                                        opts.model_override =
+                                            Some(take_val(&args, &mut i, "--model")?);
+                                    }
+                                    "--effort" => {
+                                        opts.effort_override =
+                                            Some(take_val(&args, &mut i, "--effort")?);
+                                    }
+                                    "--dry-run" => opts.dry_run = true,
+                                    "--force" => opts.force = true,
+                                    "--harvest-only" => opts.harvest_only = true,
+                                    "--prompt-out" => {
+                                        let v = take_val(&args, &mut i, "--prompt-out")?;
+                                        opts.prompt_out = Some(expand_tilde(&v, &home));
+                                    }
+                                    other => {
+                                        return Err(SetupError::Config(format!(
+                                            "unknown `outline auto-dream run` option: `{other}`"
+                                        )));
+                                    }
+                                }
+                                i += 1;
+                            }
+                            let report = run_auto_dream(&opts)?;
+                            println!("{}", serde_json::to_string_pretty(&report)?);
+                            Ok(())
+                        }
+                        "status" => {
+                            let mut config: Option<PathBuf> = None;
+                            let mut state_dir: Option<PathBuf> = None;
+                            let mut i = 3usize;
+                            while i < args.len() {
+                                match args[i].as_str() {
+                                    "--config" => {
+                                        let v = take_val(&args, &mut i, "--config")?;
+                                        config = Some(expand_tilde(&v, &home));
+                                    }
+                                    "--state-dir" => {
+                                        let v = take_val(&args, &mut i, "--state-dir")?;
+                                        state_dir = Some(expand_tilde(&v, &home));
+                                    }
+                                    other => {
+                                        return Err(SetupError::Config(format!(
+                                            "unknown `outline auto-dream status` option: `{other}`"
+                                        )));
+                                    }
+                                }
+                                i += 1;
+                            }
+                            let report =
+                                inspect_auto_dream_status(config.as_deref(), state_dir.as_deref())?;
+                            println!("{}", serde_json::to_string_pretty(&report)?);
+                            Ok(())
+                        }
+                        "uninstall" => {
+                            let out = uninstall_auto_dream()?;
+                            println!("{}", serde_json::to_string_pretty(&out)?);
+                            Ok(())
+                        }
+                        other => Err(SetupError::Config(format!(
+                            "unknown `outline auto-dream` subcommand: `{other}`"
+                        ))),
+                    }
                 }
                 other => Err(SetupError::Config(format!(
                     "unknown `kite-setup outline` subcommand: `{other}`"
