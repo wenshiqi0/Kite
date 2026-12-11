@@ -108,6 +108,7 @@ final class ClientModel {
     private(set) var handoffNotice: String?
     private(set) var navigationRequest: InboxNavigationRequest?
     private(set) var showActiveConversationTrigger: UInt64 = 0
+    private(set) var sessionHandoffRequestTrigger: UInt64 = 0
     private var transcript = ChatTimeline()
     private(set) var messageRevision: UInt64 = 0
     private(set) var chatPaneState = ChatPaneState()
@@ -223,6 +224,29 @@ final class ClientModel {
             throw NSError(domain: "Kite", code: 1, userInfo: [NSLocalizedDescriptionKey: tr("worktree_remove_failed")])
         }
         try await core.removeWorktree(hostId: hostId, path: path, force: force)
+    }
+    func prepareSessionHandoff(hostId: String, sessionId: String) async throws -> SessionHandoffBriefInfo {
+        guard let core else {
+            throw NSError(domain: "Kite", code: 1, userInfo: [NSLocalizedDescriptionKey: tr("session_handoff_load_failed")])
+        }
+        return try await core.prepareSessionHandoff(hostId: hostId, sessionId: sessionId)
+    }
+    func executeSessionHandoff(request: ExecuteSessionHandoffRequestInfo) async throws -> SessionHandoffResultInfo {
+        guard !busy, let core else {
+            throw NSError(domain: "Kite", code: 1, userInfo: [NSLocalizedDescriptionKey: tr("session_handoff_failed")])
+        }
+        busy = true
+        defer { busy = false }
+        let result = try await core.executeSessionHandoff(request: request)
+        if let latest = try? core.snapshot() { accept(latest) }
+        if !result.sent,
+           !result.initialDraft.isEmpty,
+           snapshot?.selectedHost == result.hostId,
+           snapshot?.selectedSession == result.sessionId {
+            draft = result.initialDraft
+            handoffNotice = tr("session_handoff_draft_ready")
+        }
+        return result
     }
     var recovering: Bool { snapshot?.connection == .reconnecting }
     var desktopOperating: Bool { desktopOperationRequested && snapshot?.desktop.takeover == true }
@@ -464,6 +488,12 @@ final class ClientModel {
 
     func requestShowActiveConversation() {
         showActiveConversationTrigger &+= 1
+        onRequestFocusWorkspace?()
+    }
+
+    func requestSessionHandoff() {
+        guard connected, selectedHost != nil, selectedSession != nil else { return }
+        sessionHandoffRequestTrigger &+= 1
         onRequestFocusWorkspace?()
     }
 

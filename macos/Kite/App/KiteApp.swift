@@ -219,6 +219,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let desktop = connection.addItem(withTitle: tr("open_desktop"), action: #selector(toggleDesktopShortcut), keyEquivalent: "d")
         desktop.target = self
         desktop.keyEquivalentModifierMask = [.command, .shift]
+        let handoff = connection.addItem(withTitle: tr("session_handoff_action"), action: #selector(triggerSessionHandoff), keyEquivalent: "h")
+        handoff.target = self
+        handoff.keyEquivalentModifierMask = [.command, .shift]
         let watch = connection.addItem(withTitle: tr("watch"), action: #selector(watchDesktop), keyEquivalent: "w")
         watch.target = self
         watch.keyEquivalentModifierMask = [.command, .option]
@@ -227,6 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func disconnect() { model.disconnect() }
     @objc private func watchDesktop() { model.takeover(false) }
+    @objc private func triggerSessionHandoff() { model.requestSessionHandoff() }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(disconnect) {
@@ -234,6 +238,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         if item.action == #selector(toggleDesktopShortcut) {
             return model.connected || desktopWindow?.window?.isVisible == true
+        }
+        if item.action == #selector(triggerSessionHandoff) {
+            return model.connected && model.selectedHost != nil && model.selectedSession != nil && !model.busy
         }
         return true
     }

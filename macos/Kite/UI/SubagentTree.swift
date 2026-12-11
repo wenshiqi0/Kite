@@ -6,10 +6,95 @@ struct AssociatedTaskSelection: Identifiable {
     var id: WorkspaceSessionKey { parent }
 }
 
+struct WorkflowStagePill: Identifiable, Equatable {
+    enum Kind: String {
+        case running
+        case waitingApproval
+        case waitingQuestion
+        case completed
+        case failed
+    }
+
+    let kind: Kind
+    let label: String
+    var id: String { kind.rawValue }
+
+    var color: Color {
+        switch kind {
+        case .running: .cyan
+        case .waitingApproval, .waitingQuestion: .orange
+        case .completed: .green
+        case .failed: .red
+        }
+    }
+}
+
+enum WorkflowStageSummaryFormatting {
+    static func pills(_ summary: WorkflowStageSummaryInfo) -> [WorkflowStagePill] {
+        var result: [WorkflowStagePill] = []
+        if summary.running > 0 {
+            result.append(WorkflowStagePill(kind: .running, label: String(format: tr("workflow_stage_running"), Int(summary.running))))
+        }
+        if summary.waitingApproval > 0 {
+            result.append(WorkflowStagePill(kind: .waitingApproval, label: String(format: tr("workflow_stage_waiting_approval"), Int(summary.waitingApproval))))
+        }
+        if summary.waitingQuestion > 0 {
+            result.append(WorkflowStagePill(kind: .waitingQuestion, label: String(format: tr("workflow_stage_waiting_question"), Int(summary.waitingQuestion))))
+        }
+        if summary.completed > 0 {
+            result.append(WorkflowStagePill(kind: .completed, label: String(format: tr("workflow_stage_completed"), Int(summary.completed))))
+        }
+        if summary.failed > 0 {
+            result.append(WorkflowStagePill(kind: .failed, label: String(format: tr("workflow_stage_failed"), Int(summary.failed))))
+        }
+        return result
+    }
+}
+
+struct WorkflowStageSummaryView: View {
+    let summary: WorkflowStageSummaryInfo
+
+    var body: some View {
+        let pills = WorkflowStageSummaryFormatting.pills(summary)
+        if !pills.isEmpty {
+            HStack(spacing: 4) {
+                ForEach(pills) { pill in
+                    Text(pill.label)
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(pill.color)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(pill.color.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+}
+
+struct DelegationPolicyBadge: View {
+    let policy: String?
+    let inheritedFromParent: Bool
+
+    var body: some View {
+        if let text = delegationPolicyLabel(policy, inheritedFromParent: inheritedFromParent) {
+            let color = delegationPolicyColor(policy, inheritedFromParent: inheritedFromParent)
+            Text(text)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(color)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(color.opacity(0.14), in: Capsule())
+                .lineLimit(1)
+        }
+    }
+}
+
 struct AssociatedTasks {
     let tasks: [SubagentInfo]
     let failed: Bool
     let connected: Bool
+    let workflowSummary: WorkflowStageSummaryInfo?
 
     init?(parent: WorkspaceSessionKey, in snapshot: CoreSnapshot?) {
         guard let host = snapshot?.hostConnections.first(where: { $0.hostId == parent.hostId }),
@@ -17,6 +102,7 @@ struct AssociatedTasks {
         tasks = session.subagents
         failed = session.subagentsError
         connected = host.connection == .connected
+        workflowSummary = session.workflowSummary
     }
 
     var hasContent: Bool { !tasks.isEmpty || failed }
@@ -50,6 +136,23 @@ extension SubagentInfo {
             .compactMap { $0 }.joined(separator: " · ")
     }
 
+    var associatedTaskRoleTag: String? {
+        let existing = Set([
+            associatedTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines),
+            task.trimmingCharacters(in: .whitespacesAndNewlines)
+        ].filter { !$0.isEmpty })
+        let parts = [role, label]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !existing.contains($0) }
+        var seen: Set<String> = []
+        let unique = parts.filter { seen.insert($0).inserted }
+        return unique.isEmpty ? nil : unique.joined(separator: " · ")
+    }
+
+    var delegationPolicyBadgeText: String? {
+        delegationPolicyLabel(delegationPolicy, inheritedFromParent: inheritedFromParent)
+    }
+
     var takeoverTarget: WorkspaceSessionKey? {
         guard let hostId, let sessionId else { return nil }
         return WorkspaceSessionKey(hostId: hostId, sessionId: sessionId)
@@ -61,6 +164,7 @@ struct SubagentTree: View {
     let agents: [SubagentInfo]
     let failed: Bool
     let connected: Bool
+    var workflowSummary: WorkflowStageSummaryInfo? = nil
     var searching = false
     let inspect: (String) -> Void
     @State private var expanded = false
@@ -70,7 +174,12 @@ struct SubagentTree: View {
             DisclosureGroup(isExpanded: $expanded) {
                 AssociatedTaskRows(model: model, tasks: agents, failed: failed, connected: connected, inspect: inspect)
             } label: {
-                Text(String(format: tr("subagents_count"), agents.count)).font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(String(format: tr("subagents_count"), agents.count)).font(.caption).foregroundStyle(.secondary)
+                    if let workflowSummary, workflowSummary.total > 0 {
+                        WorkflowStageSummaryView(summary: workflowSummary)
+                    }
+                }
             }.onChange(of: searching, initial: true) { _, value in expanded = value }
         }
     }
@@ -95,9 +204,15 @@ private struct AssociatedTaskRows: View {
     private func row(_ task: SubagentInfo) -> some View {
         HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(task.associatedTaskTitle).font(.caption).lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(task.associatedTaskTitle).font(.caption).lineLimit(1)
+                    DelegationPolicyBadge(policy: task.delegationPolicy, inheritedFromParent: task.inheritedFromParent)
+                }
                 let source = task.associatedTaskSource(machine: model.displayMachine(for: task))
                 if !source.isEmpty { Text(source).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+                if let roleTag = task.associatedTaskRoleTag {
+                    Text(roleTag).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
                 if let executor = task.associatedTaskExecutor {
                     Text(executor).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -176,13 +291,19 @@ struct AssociatedTaskSheet: View {
                         let source = task.associatedTaskSource(machine: model.displayMachine(for: task))
                         HStack(spacing: 6) {
                             if !source.isEmpty { Text(source).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                            DelegationPolicyBadge(policy: task.delegationPolicy, inheritedFromParent: task.inheritedFromParent)
                             AssociatedTaskStatus(status: task.status, available: task.isAvailable(parentConnected: group.connected),
                                                  unreliable: group.failed && task.sessionId == nil)
+                        }
+                        if let roleTag = task.associatedTaskRoleTag {
+                            Text(roleTag).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         if let executor = task.associatedTaskExecutor {
                             Text(String(format: tr("associated_task_executor"), executor))
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
+                    } else if let summary = group?.workflowSummary, summary.total > 0 {
+                        WorkflowStageSummaryView(summary: summary)
                     }
                 }
                 Spacer(minLength: 0)
@@ -198,9 +319,16 @@ struct AssociatedTaskSheet: View {
             }
             if let task, let group {
                 let scope = AssociatedTaskPreview.Scope(parent: selection.parent, childID: task.id, target: task.takeoverTarget)
+                let canOpen = group.takeoverTarget(for: task.id) != nil && !model.busy
                 AssociatedTaskPreview(model: model, scope: scope, task: task,
                                       available: task.isAvailable(parentConnected: group.connected),
-                                      unreliable: group.failed && task.sessionId == nil)
+                                      unreliable: group.failed && task.sessionId == nil,
+                                      canOpenChildSession: canOpen,
+                                      openChildSession: task.takeoverTarget == nil ? nil : {
+                                          if let target = AssociatedTasks(parent: selection.parent, in: model.snapshot)?.takeoverTarget(for: task.id) {
+                                              takeOver(target)
+                                          }
+                                      })
                     .id(scope)
             } else if childID == nil, let group {
                 ScrollView {
@@ -244,6 +372,8 @@ private struct AssociatedTaskPreview: View {
     let task: SubagentInfo
     let available: Bool
     let unreliable: Bool
+    var canOpenChildSession = false
+    var openChildSession: (() -> Void)? = nil
     @State private var history = AssociatedTaskHistory()
     @State private var refresh: UInt64 = 0
     @State private var completedRequest: Request?
@@ -273,6 +403,13 @@ private struct AssociatedTaskPreview: View {
                 Text(tr(history.hasOlder ? "associated_task_recent_history" : "associated_task_readonly_history"))
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
+                if let openChildSession {
+                    Button(tr("associated_open_child_session"), action: openChildSession)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(!canOpenChildSession)
+                        .accessibilityIdentifier("associated-task-open-session")
+                }
                 if loading {
                     ProgressView().controlSize(.small).accessibilityLabel(tr("associated_task_loading"))
                 }
