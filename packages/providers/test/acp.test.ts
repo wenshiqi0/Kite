@@ -1039,7 +1039,33 @@ test("v2 auto policy runs target auto tier without linked worktree while preserv
     label: "Turbo worker",
   });
 
-  // 6. Reject forged inheritedFromParent without parent or with non-auto policy.
+  // 6. Reject raw `auto` without inheritedFromParent+parent, and forged inheritedFromParent.
+  await expect(
+    client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { policy: "auto" },
+        },
+      },
+    }),
+  ).rejects.toThrow("inheritedFromParent");
+  await expect(
+    client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { parent, policy: "auto" },
+        },
+      },
+    }),
+  ).rejects.toThrow("inheritedFromParent");
   await expect(
     client.call("session/new", {
       cwd: f.root,
@@ -1067,7 +1093,7 @@ test("v2 auto policy runs target auto tier without linked worktree while preserv
     }),
   ).rejects.toThrow("inheritedFromParent");
 
-  // 7. Strict session cannot escalate to auto or isolated_auto via submit().
+  // 7. Neither strict nor human_in_the_loop sessions can escalate to auto via submit().
   const strict = await client.call("session/new", {
     cwd: f.root,
     mcpServers: [],
@@ -1083,6 +1109,22 @@ test("v2 auto policy runs target auto tier without linked worktree while preserv
   await expect(
     client.call("_kite/session/submit", { sessionId: strictId, prompt: f.prompt, policy: "auto" }),
   ).rejects.toThrow("strict delegated session cannot escalate");
+
+  const manual = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "codex",
+        controlPlaneVersion: 2,
+        delegation: { parent, policy: "human_in_the_loop" },
+      },
+    },
+  });
+  const manualId = string(manual.sessionId);
+  await expect(
+    client.call("_kite/session/submit", { sessionId: manualId, prompt: f.prompt, policy: "auto" }),
+  ).rejects.toThrow('cannot escalate to "auto"');
 
   // 8. Realpath containment still rejects symlink escapes under auto policy.
   const outside = directory();

@@ -726,6 +726,10 @@ async function sessionControl(
       !parentStrict || (resolvedPolicy !== "auto" && resolvedPolicy !== "isolated_auto"),
       `Strict parent session cannot escalate child policy to ${resolvedPolicy}`,
     );
+    check(
+      resolvedPolicy !== "auto" || (verifiedLocal && parentAuto),
+      'Automatic policy "auto" requires a verified local parent with active Turbo/Full-Auto permission',
+    );
     const inheritedFromParent =
       verifiedLocal && parentAuto && resolvedPolicy === "auto" ? true : undefined;
     const directory = string(cwd);

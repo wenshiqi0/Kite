@@ -325,6 +325,11 @@ export class AcpControl {
         (delegation.policy === "auto" && Boolean(delegation.parent)),
       "inheritedFromParent requires auto policy with a verified parent",
     );
+    check(
+      delegation.policy !== "auto" ||
+        (delegation.inheritedFromParent === true && Boolean(delegation.parent)),
+      'policy "auto" requires inheritedFromParent with a verified parent',
+    );
     const title =
       delegation.label ?? (meta.title === undefined ? "" : boundedString(meta.title, 512));
     const release = await this.workLease(
@@ -689,6 +694,10 @@ export class AcpControl {
       check(
         basePolicy !== "strict" || (policy !== "auto" && policy !== "isolated_auto"),
         "strict delegated session cannot escalate to automatic permission policy",
+      );
+      check(
+        policy !== "auto" || basePolicy === "auto" || basePolicy === "isolated_auto",
+        'session cannot escalate to "auto" policy from a non-automatic delegation',
       );
       const cwd = this.paths.cwd(string(record.cwd));
       work = await this.workLease(record, policy);

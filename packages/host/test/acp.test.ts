@@ -484,10 +484,13 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
   expect(await spawn({ KITE_SESSION_ID: ids.agyNative })).toMatchObject({ code: 0 });
   expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
 
-  // 3. Antigravity Default parent stays human_in_the_loop without inheritance.
+  // 3. Antigravity Default parent stays human_in_the_loop and CANNOT escalate to auto.
   expect(await spawn({ KITE_SESSION_ID: ids.agyDefault })).toMatchObject({ code: 0 });
   expect(latest().policy).toBe("human_in_the_loop");
   expect(latest().inheritedFromParent).toBeUndefined();
+  const defaultEsc = await spawn({ KITE_SESSION_ID: ids.agyDefault }, "--policy", "auto");
+  expect(defaultEsc.code).not.toBe(0);
+  expect(defaultEsc.error).toContain("requires a verified local parent");
 
   // 4. Ply Bypass parent -> child defaults to auto + inheritedFromParent: true.
   expect(await spawn({ KITE_SESSION_ID: ids.plyBypass })).toMatchObject({ code: 0 });
@@ -545,6 +548,9 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
   expect(await spawn({ CODEX_THREAD_ID: codexThread })).toMatchObject({ code: 0 });
   expect(latest().policy).toBe("human_in_the_loop");
   expect(latest().inheritedFromParent).toBeUndefined();
+  const codexDefaultEsc = await spawn({ CODEX_THREAD_ID: codexThread }, "--policy", "auto");
+  expect(codexDefaultEsc.code).not.toBe(0);
+  expect(codexDefaultEsc.error).toContain("requires a verified local parent");
 
   // 10. Codex per-turn Kite UI override (`never`) grants auto even when config.toml says `on-request`.
   writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "on-request"\n');
@@ -563,21 +569,21 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
   expect(await spawn({ CODEX_THREAD_ID: codexThread })).toMatchObject({ code: 0 });
   expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
 
-  // 11. Standalone & external callers NEVER set inheritedFromParent: true.
-  expect(await spawn({}, "--standalone", "--policy", "auto")).toMatchObject({ code: 0 });
-  expect(latest().inheritedFromParent).toBeUndefined();
-  expect(
-    await spawn(
-      {},
-      "--parent-machine",
-      "external-host",
-      "--parent-session",
-      "ext-1",
-      "--policy",
-      "auto",
-    ),
-  ).toMatchObject({ code: 0 });
-  expect(latest().inheritedFromParent).toBeUndefined();
+  // 11. Standalone & external callers CANNOT escalate to `auto` and NEVER set inheritedFromParent.
+  const standaloneEsc = await spawn({}, "--standalone", "--policy", "auto");
+  expect(standaloneEsc.code).not.toBe(0);
+  expect(standaloneEsc.error).toContain("requires a verified local parent");
+  const externalEsc = await spawn(
+    {},
+    "--parent-machine",
+    "external-host",
+    "--parent-session",
+    "ext-1",
+    "--policy",
+    "auto",
+  );
+  expect(externalEsc.code).not.toBe(0);
+  expect(externalEsc.error).toContain("requires a verified local parent");
 });
 
 test("ACP defaults to the least loaded eligible peer for a nested child and honors an explicit peer", async () => {
