@@ -208,29 +208,39 @@ export function acpTurnSettings(
   policy: DelegationPolicy,
 ): ObjectValue | undefined {
   const isolated = policy === "isolated_auto";
+  const automatic = isolated || policy === "auto";
   const mode =
     provider === "antigravity"
-      ? (["tool_permission", "default", "turbo"] as const)
+      ? (["tool_permission", "default", ["turbo"]] as const)
       : provider === "ply"
-        ? (["approval_mode", "ask", "bypass"] as const)
+        ? (["approval_mode", "ask", ["bypass", "auto"]] as const)
         : undefined;
   if (!mode) {
     check(!isolated, "provider has not enabled an isolated automatic permission mode");
     return;
   }
-  const [id, manual, automatic] = mode;
+  const [id, manual, autoChoices] = mode;
   const setting = settings?.find((entry) => entry.id === id);
   // Ply without a permission selector uses its existing ask-mode protocol.
-  if (!isolated && provider === "ply" && !setting) return;
-  const value = isolated ? automatic : manual;
+  if (!automatic && provider === "ply" && !setting) return;
+  if (automatic) {
+    const options = Array.isArray(setting?.options) ? setting.options : [];
+    const chosen = autoChoices.find((candidate) =>
+      options.some((option) => optionalObject(option).value === candidate),
+    );
+    check(
+      setting && chosen && (!isolated || setting.currentValue === chosen),
+      isolated
+        ? "provider has not enabled an isolated automatic permission mode"
+        : "provider has not enabled an automatic permission mode",
+    );
+    return { [id]: chosen };
+  }
   check(
     setting &&
-      (!isolated || setting.currentValue === value) &&
       Array.isArray(setting.options) &&
-      setting.options.some((option) => optionalObject(option).value === value),
-    isolated
-      ? "provider has not enabled an isolated automatic permission mode"
-      : "provider permission routing is unavailable",
+      setting.options.some((option) => optionalObject(option).value === manual),
+    "provider permission routing is unavailable",
   );
-  return { [id]: value };
+  return { [id]: manual };
 }

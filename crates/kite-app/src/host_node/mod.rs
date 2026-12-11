@@ -27,6 +27,7 @@ mod bridge;
 mod configuration;
 mod desktop;
 mod docs;
+mod handoff;
 mod launchd;
 mod lifecycle;
 #[cfg(target_os = "macos")]
@@ -263,7 +264,7 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
             "version" | "--version" => {
                 println!(
                     "{}",
-                    json!({"version":version(),"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"terminalBackends":["herdr_tui","herdr_core","none"],"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"resourceApi":if cfg!(target_os = "linux") {1} else {0}})
+                    json!({"version":version(),"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_tui","herdr_core","none"],"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"resourceApi":if cfg!(target_os = "linux") {1} else {0}})
                 );
                 Ok(0)
             }
@@ -321,6 +322,11 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
             }
             "worktrees" => {
                 let request = worktrees::cli(&args[1..]).await?;
+                println!("{}", rpc(&socket, request).await?);
+                Ok(0)
+            }
+            "session-handoff-brief" => {
+                let request = handoff::cli(&args[1..])?;
                 println!("{}", rpc(&socket, request).await?);
                 Ok(0)
             }
@@ -810,6 +816,9 @@ impl Node {
             "worktrees-list" => worktrees::list(&self.config.current()?, &request.params).await,
             "worktrees-create" => worktrees::create(&self.config.current()?, &request.params).await,
             "worktrees-remove" => worktrees::remove(&self.config.current()?, &request.params).await,
+            "session-handoff-brief" => {
+                handoff::brief(&self.config.current()?, &request.params).await
+            }
             "resource-limit" => Ok(serde_json::to_value(
                 self.resources
                     .set_limit(
@@ -891,7 +900,7 @@ impl Node {
                     .clone()
                     .or_else(|| host_push.problem.clone());
                 let terminal_backend = detect_terminal_backend(&config);
-                let mut status = json!({"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"terminalBackends":["herdr_tui","herdr_core","none"],"terminalBackend":terminal_backend,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
+                let mut status = json!({"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_tui","herdr_core","none"],"terminalBackend":terminal_backend,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
                 status["machine"] = machine.into();
                 status["configurationApi"] = 1.into();
                 let mut public_cfg = config.public_configuration()?;
@@ -1260,6 +1269,7 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     | "session-open"
                     | "session-delete"
                     | "session-archive-release"
+                    | "session-handoff-brief"
                     | "session-facts"
                     | "image-read"
                     | "attachment-read"
@@ -1285,6 +1295,8 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     | "--before"
                     | "--after"
                     | "--id"
+                    | "--session"
+                    | "--handoff-json"
                     | "--name"
                     | "--size"
                     | "--sha256"
@@ -1298,6 +1310,16 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     || !matches!(request.args[i + 1].as_str(), "codex" | "claude"))
             {
                 return Err(Error::Protocol("invalid history provider"));
+            }
+            if flag == "--session"
+                && request.args.first().map(String::as_str) != Some("session-handoff-brief")
+            {
+                return Err(Error::Protocol("backend option denied"));
+            }
+            if flag == "--handoff-json"
+                && request.args.first().map(String::as_str) != Some("session-open")
+            {
+                return Err(Error::Protocol("backend option denied"));
             }
             if flag == "--herdr" && !is_allowed_herdr_arg(config, &request.args[i + 1]) {
                 return Err(Error::Protocol("unconfigured herdr binary"));

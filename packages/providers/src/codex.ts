@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync, rmSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 import {
   admit,
@@ -20,8 +20,10 @@ import {
   type ObjectValue,
   object,
   optionalString,
+  parse,
   reference as parseReference,
   type Reference,
+  type SessionHandoffOrigin,
   type SessionRecord,
   string,
   UUID,
@@ -43,7 +45,12 @@ import {
   startTicks,
 } from "@kite/runtime";
 import { type RpcClient, RpcProcess } from "@kite/runtime/rpc";
-import { bridgeSocket, listening, requirePrivateSocket } from "@kite/runtime/socket";
+import {
+  bridgeSocket,
+  listening,
+  optionalObject,
+  requirePrivateSocket,
+} from "@kite/runtime/socket";
 import { catalogRead, catalogRoot, patchSession, sessionLock, stateDir } from "./catalog";
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
 import { harnessDirectory, harnessInfo, openHarness } from "./harness";
@@ -588,20 +595,153 @@ export async function noteSessionOpen(pane: string): Promise<void> {
     atomic(registryPath(pane), { ...owner, last_open_ms: Date.now() });
   });
 }
+const CODEX_APPROVAL_POLICIES = new Set(["never", "on-request", "untrusted", "on-failure"]);
+const MAX_OBSERVED_PROXY_LINE = 256 * 1024;
+
+export function codexPermissionPath(threadId: string): string {
+  check(UUID.test(threadId), "invalid Codex thread ID");
+  return join(privateDir(join(stateDir(), "permissions")), `${threadId}.json`);
+}
+
+export function recordCodexTurnApprovalPolicy(
+  pane: string,
+  threadId: string,
+  approvalPolicy?: string,
+): void {
+  if (!UUID.test(threadId)) return;
+  const path = codexPermissionPath(threadId);
+  if (!approvalPolicy || approvalPolicy === "default") {
+    rmSync(path, { force: true });
+    return;
+  }
+  if (!CODEX_APPROVAL_POLICIES.has(approvalPolicy)) return;
+  const owner = readRegistry(pane);
+  atomic(path, {
+    protocol: 1,
+    pane,
+    pid: owner.pid,
+    start_ticks: owner.start_ticks,
+    thread_id: threadId,
+    approval_policy: approvalPolicy,
+    updated_ms: Date.now(),
+  });
+}
+
+export function readCodexTurnApprovalPolicy(
+  pane: string | null | undefined,
+  threadId: string,
+): string | undefined {
+  if (!UUID.test(threadId)) return undefined;
+  const path = join(stateDir(), "permissions", `${threadId}.json`);
+  if (!existsSync(path)) return undefined;
+  try {
+    const row = object(readJson(path));
+    if (
+      row.protocol !== 1 ||
+      row.thread_id !== threadId ||
+      typeof row.approval_policy !== "string" ||
+      !CODEX_APPROVAL_POLICIES.has(row.approval_policy) ||
+      typeof row.pid !== "number" ||
+      typeof row.start_ticks !== "string"
+    ) {
+      return undefined;
+    }
+    if (pane && existsSync(registryPath(pane))) {
+      const owner = readRegistry(pane);
+      if (owner.pid !== row.pid || owner.start_ticks !== row.start_ticks) return undefined;
+    } else if (startTicks(row.pid) !== row.start_ticks) {
+      return undefined;
+    }
+    return row.approval_policy;
+  } catch {
+    return undefined;
+  }
+}
+
+export function observeCodexProxyLine(pane: string, line: string): void {
+  if (!line.includes('"turn/start"')) return;
+  try {
+    const msg = object(parse(line));
+    if (msg.method !== "turn/start") return;
+    const params = optionalObject(msg.params);
+    if (typeof params.threadId !== "string" || !UUID.test(params.threadId)) return;
+    const policy = typeof params.approvalPolicy === "string" ? params.approvalPolicy : undefined;
+    recordCodexTurnApprovalPolicy(pane, params.threadId, policy);
+  } catch {
+    /* never interrupt proxy forwarding on malformed or partial client input */
+  }
+}
+
+function observeCodexProxyInput(
+  pane: string,
+  source: ReadableStream<Uint8Array>,
+): ReadableStream<Uint8Array> {
+  let chunks: Uint8Array[] = [];
+  let pendingBytes = 0;
+  let skipping = false;
+  const flushLine = () => {
+    if (!skipping && pendingBytes > 0) {
+      const line = Buffer.concat(chunks, pendingBytes).toString("utf8");
+      observeCodexProxyLine(pane, line);
+    }
+    chunks = [];
+    pendingBytes = 0;
+    skipping = false;
+  };
+  return source.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        controller.enqueue(chunk);
+        let offset = 0;
+        while (offset < chunk.length) {
+          const nl = chunk.indexOf(10, offset);
+          const end = nl >= 0 ? nl : chunk.length;
+          if (!skipping && end > offset) {
+            const slice = chunk.subarray(offset, end);
+            if (pendingBytes + slice.length <= MAX_OBSERVED_PROXY_LINE) {
+              chunks.push(slice);
+              pendingBytes += slice.length;
+            } else {
+              chunks = [];
+              pendingBytes = 0;
+              skipping = true;
+            }
+          }
+          if (nl >= 0) {
+            flushLine();
+            offset = nl + 1;
+          } else {
+            break;
+          }
+        }
+      },
+      flush() {
+        flushLine();
+      },
+    }),
+  );
+}
+
 export async function proxy(pane: string): Promise<void> {
   if (pane.startsWith("kite-harness-")) {
     const path = harnessDirectory(pane.slice("kite-harness-".length));
     await bridgeSocket(join(path, "owner.sock"));
     return;
   }
-  await websocketProxy(readRegistry(pane).socket);
+  await websocketProxy(readRegistry(pane).socket, observeCodexProxyInput(pane, Bun.stdin.stream()));
 }
-export async function sessionOpen(id: string, binary: string, allowArchived = true): Promise<Json> {
+export async function sessionOpen(
+  id: string,
+  binary: string,
+  allowArchived = true,
+  handoff?: SessionHandoffOrigin,
+): Promise<Json> {
   return locked(sessionLock(id), async () => {
     const found = (await catalogRead()).sessions.find((r) => r.id === id);
     check(found, "session not found");
     check(allowArchived || !found.archived, "remote session is archived");
-    let record: SessionRecord = found;
+    let record: SessionRecord =
+      handoff && !found.handoff ? await patchSession(id, { handoff }) : found;
     const provider = record.provider;
     const thread = codexThread(record);
     if (thread)

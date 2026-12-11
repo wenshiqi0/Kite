@@ -15,6 +15,7 @@ import {
   object,
   parse,
   RPC_LIMIT,
+  sessionHandoffOrigin,
   string,
   UUID,
 } from "@kite/protocol";
@@ -33,6 +34,7 @@ import {
   upgrade,
 } from "@kite/providers/codex";
 import { sessionDelete } from "@kite/providers/deletion";
+import { sessionHandoffBrief } from "@kite/providers/handoff";
 import {
   HARNESS_STARTUP_TIMEOUT_EXIT,
   harnessAgents,
@@ -139,6 +141,8 @@ export async function main(argv: string[]): Promise<void> {
       before: { type: "string" },
       after: { type: "string" },
       id: { type: "string" },
+      session: { type: "string" },
+      "handoff-json": { type: "string" },
       name: { type: "string" },
       size: { type: "string" },
       sha256: { type: "string" },
@@ -285,8 +289,23 @@ export async function main(argv: string[]): Promise<void> {
       process.stdout.write(readGeneratedImage(arg("id")));
       break;
     case "session-open":
-      output(await sessionOpen(arg("id"), arg("herdr")));
+      output(
+        await sessionOpen(
+          arg("id"),
+          arg("herdr"),
+          true,
+          typeof values["handoff-json"] === "string"
+            ? sessionHandoffOrigin(parse(values["handoff-json"]))
+            : undefined,
+        ),
+      );
       break;
+    case "session-handoff-brief": {
+      const id = typeof values.session === "string" ? values.session : arg("id");
+      const herdr = typeof values.herdr === "string" ? values.herdr : "none";
+      output(json(await sessionHandoffBrief(id, herdr)));
+      break;
+    }
     case "session-delete":
       output(json(await sessionDelete(arg("id"), arg("herdr"))));
       break;

@@ -57,7 +57,12 @@ export interface Reference {
   kind: string;
   value: string;
 }
-export const DELEGATION_POLICIES = ["strict", "human_in_the_loop", "isolated_auto"] as const;
+export const DELEGATION_POLICIES = [
+  "strict",
+  "human_in_the_loop",
+  "isolated_auto",
+  "auto",
+] as const;
 export type DelegationPolicy = (typeof DELEGATION_POLICIES)[number];
 export const REMOTE_SESSION_STATES = [
   "idle",
@@ -80,6 +85,15 @@ export interface SessionDelegation {
   policy: DelegationPolicy;
   writeLock?: boolean;
   worktreeIsolated?: boolean;
+  inheritedFromParent?: boolean;
+}
+export interface SessionHandoffOrigin {
+  from_host_id?: string;
+  from_machine?: string;
+  from_session_id: string;
+  from_provider: string;
+  from_title?: string;
+  handed_off_at_ms: number;
 }
 export interface SessionSelection {
   model?: string;
@@ -130,6 +144,34 @@ export function sessionDelegation(value: unknown): SessionDelegation {
     ...(row.worktreeIsolated === undefined
       ? {}
       : { worktreeIsolated: boolean(row.worktreeIsolated) }),
+    ...(row.inheritedFromParent === undefined
+      ? {}
+      : { inheritedFromParent: boolean(row.inheritedFromParent) }),
+  };
+}
+export function sessionHandoffOrigin(value: unknown): SessionHandoffOrigin {
+  const row = object(value);
+  const handedOffAt = integer(row.handed_off_at_ms);
+  check(handedOffAt >= 0, "invalid handoff timestamp");
+  const fromHostId =
+    row.from_host_id === undefined || row.from_host_id === null || row.from_host_id === ""
+      ? undefined
+      : boundedString(row.from_host_id, 128);
+  const fromMachine =
+    row.from_machine === undefined || row.from_machine === null || row.from_machine === ""
+      ? undefined
+      : boundedString(row.from_machine, 128);
+  const fromTitle =
+    row.from_title === undefined || row.from_title === null || row.from_title === ""
+      ? undefined
+      : boundedString(row.from_title, 512);
+  return {
+    ...(fromHostId === undefined ? {} : { from_host_id: fromHostId }),
+    ...(fromMachine === undefined ? {} : { from_machine: fromMachine }),
+    from_session_id: boundedString(row.from_session_id, 128),
+    from_provider: boundedString(row.from_provider, 64),
+    ...(fromTitle === undefined ? {} : { from_title: fromTitle }),
+    handed_off_at_ms: handedOffAt,
   };
 }
 export function sessionSelection(value: unknown): SessionSelection {
@@ -153,6 +195,7 @@ export interface SessionRecord {
   archived?: boolean;
   delegation?: SessionDelegation;
   acp_selection?: SessionSelection;
+  handoff?: SessionHandoffOrigin;
   [key: string]: unknown;
 }
 export interface Catalog {
@@ -194,6 +237,11 @@ export function session(value: unknown): SessionRecord {
   }
   if (row.delegation !== undefined) result.delegation = sessionDelegation(row.delegation);
   if (row.acp_selection !== undefined) result.acp_selection = sessionSelection(row.acp_selection);
+  if (row.handoff !== undefined && row.handoff !== null) {
+    result.handoff = sessionHandoffOrigin(row.handoff);
+  } else {
+    delete result.handoff;
+  }
   return result;
 }
 export function catalogEnvelope(value: unknown) {

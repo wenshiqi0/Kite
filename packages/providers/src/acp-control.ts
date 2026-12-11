@@ -320,6 +320,16 @@ export class AcpControl {
       meta.delegation === undefined
         ? { policy: "strict" as const }
         : sessionDelegation(meta.delegation);
+    check(
+      !delegation.inheritedFromParent ||
+        (delegation.policy === "auto" && Boolean(delegation.parent)),
+      "inheritedFromParent requires auto policy with a verified parent",
+    );
+    check(
+      delegation.policy !== "auto" ||
+        (delegation.inheritedFromParent === true && Boolean(delegation.parent)),
+      'policy "auto" requires inheritedFromParent with a verified parent',
+    );
     const title =
       delegation.label ?? (meta.title === undefined ? "" : boundedString(meta.title, 512));
     const release = await this.workLease(
@@ -434,9 +444,12 @@ export class AcpControl {
                       parent: json(row.delegation.parent ?? null),
                       label: row.delegation.label,
                       role: row.delegation.role,
+                      policy: row.delegation.policy,
+                      ...(row.delegation.inheritedFromParent ? { inheritedFromParent: true } : {}),
                       writeLock: row.delegation.writeLock,
                     }
                   : {}),
+                ...(row.handoff ? { handoff: json(row.handoff) } : {}),
                 ...(git ? { gitBranch: git.branch, worktree: git.path } : {}),
               },
             },
@@ -490,6 +503,13 @@ export class AcpControl {
       return;
     }
     if (approval) {
+      if (turn.policy === "auto") {
+        turn.backend.write({
+          id,
+          result: { decision: turn.cancelRequested ? "decline" : "accept" },
+        });
+        return;
+      }
       const toolInput =
         params.toolInput && typeof params.toolInput === "object" && !Array.isArray(params.toolInput)
           ? object(params.toolInput)
@@ -669,10 +689,16 @@ export class AcpControl {
     try {
       const record = await this.record(id);
       check(!record.archived, "remote session is archived");
-      const policy =
-        params.policy === undefined
-          ? (record.delegation?.policy ?? "strict")
-          : delegationPolicy(params.policy);
+      const basePolicy = record.delegation?.policy ?? "strict";
+      const policy = params.policy === undefined ? basePolicy : delegationPolicy(params.policy);
+      check(
+        basePolicy !== "strict" || (policy !== "auto" && policy !== "isolated_auto"),
+        "strict delegated session cannot escalate to automatic permission policy",
+      );
+      check(
+        policy !== "auto" || basePolicy === "auto" || basePolicy === "isolated_auto",
+        'session cannot escalate to "auto" policy from a non-automatic delegation',
+      );
       const cwd = this.paths.cwd(string(record.cwd));
       work = await this.workLease(record, policy);
       await verifyRevision(cwd, params.expectedRevision);
@@ -717,6 +743,8 @@ export class AcpControl {
         record.provider === "codex",
       );
       const settings = acpTurnSettings(record.provider, backend.settings, policy);
+      const codexApprovalPolicy =
+        record.provider === "codex" && policy === "auto" ? "never" : undefined;
       check(!signal.aborted, "connection closed before submitting");
       check(!current.cancelRequested, "submission cancelled before delivery");
       // Serialize against the actual owner, including clients outside the gateway.
@@ -728,6 +756,7 @@ export class AcpControl {
             ...current.selected,
             ...(record.provider === "codex" ? {} : { _kiteRequireIdle: true }),
             ...(settings ? { sessionSettings: settings } : {}),
+            ...(codexApprovalPolicy ? { approvalPolicy: codexApprovalPolicy } : {}),
           }),
         ).turn,
       );

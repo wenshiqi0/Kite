@@ -1131,6 +1131,8 @@ export async function notificationFacts(binary: string, includeArchived = false)
       lifecycle: isChatProvider(reference?.agent),
       ...(pending ? { interaction: json(pending) } : {}),
       ...(gitWorkspaceInfo ? { git_workspace: json(gitWorkspaceInfo) } : {}),
+      ...(record.delegation ? { delegation: json(record.delegation) } : {}),
+      ...(record.handoff ? { handoff: json(record.handoff) } : {}),
     });
   }
   const result = { facts };
