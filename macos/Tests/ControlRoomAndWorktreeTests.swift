@@ -276,14 +276,15 @@ final class ControlRoomAndWorktreeTests: XCTestCase {
         let model = ClientModel(core: core)
         model.accept(try core.snapshot())
 
-        XCTAssertEqual(model.snapshot?.terminalBackend, .none)
+        XCTAssertEqual(model.snapshot?.terminalBackend, TerminalBackendKind.none)
         XCTAssertTrue(model.connected)
         XCTAssertNil(model.snapshot?.failure)
 
-        let summary = try XCTUnwrap(try await model.refreshControlRoom())
+        let refreshed = try await model.refreshControlRoom()
+        let summary = try XCTUnwrap(refreshed)
         XCTAssertEqual(summary.connectedHosts, 2)
         XCTAssertEqual(summary.recommendedHostId, "h-harness")
-        XCTAssertEqual(summary.hosts[0].terminalBackend, .none)
+        XCTAssertEqual(summary.hosts[0].terminalBackend, TerminalBackendKind.none)
         XCTAssertEqual(summary.hosts[0].providersUsage.first?.provider, "claude")
         XCTAssertEqual(summary.hosts[0].providersUsage.first?.accountLabel, "work-max")
         XCTAssertEqual(summary.hosts[0].providersUsage.first?.usage.plan, "max")
