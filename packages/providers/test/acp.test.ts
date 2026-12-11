@@ -14,6 +14,7 @@ import {
 import { ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
 import { type AcpBackend, type AcpRepository, KiteAcp, kiteAcpConnector } from "../src/acp";
 import { selectModel } from "../src/acp-backend";
+import { acpTurnSettings } from "../src/acp-owner";
 
 const directories: string[] = [];
 afterEach(() => {
@@ -918,4 +919,219 @@ test("selectModel applies bundled Neon XHigh and Codex 6.2 max defaults when pre
     model: "fixture-model",
     effort: "low",
   });
+});
+
+test("v2 auto policy runs target auto tier without linked worktree while preserving containment, writeLock, and non-escalation", async () => {
+  const f = controlFixture(),
+    client = await f.client();
+  const parent = { machine: "h255", sessionId: "a".repeat(32), provider: "antigravity" };
+
+  // 1. Antigravity auto child runs in plain non-Git workspace with tool_permission=turbo.
+  const agy = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "antigravity",
+        controlPlaneVersion: 2,
+        delegation: {
+          parent,
+          policy: "auto",
+          inheritedFromParent: true,
+          role: "worker",
+          label: "Turbo worker",
+          writeLock: true,
+        },
+      },
+    },
+  });
+  const agyId = string(agy.sessionId);
+  expect(object(object(agy._meta).kite).delegation).toMatchObject({
+    policy: "auto",
+    inheritedFromParent: true,
+    role: "worker",
+    label: "Turbo worker",
+  });
+  await client.call("_kite/session/submit", { sessionId: agyId, prompt: f.prompt });
+  expect(f.runs.get(agyId)?.params).toMatchObject({
+    sessionSettings: { tool_permission: "turbo" },
+  });
+
+  // 2. writeLock conflict check is still enforced for overlapping auto writers!
+  await expect(
+    client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { parent, policy: "auto", inheritedFromParent: true, writeLock: true },
+        },
+      },
+    }),
+  ).rejects.toThrow("workspace is occupied");
+  f.finish(agyId);
+
+  // 3. Codex auto child passes approvalPolicy="never" and auto-approves matching turn requests.
+  const codex = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "codex",
+        controlPlaneVersion: 2,
+        delegation: { parent, policy: "auto", inheritedFromParent: true },
+      },
+    },
+  });
+  const codexId = string(codex.sessionId);
+  await client.call("_kite/session/submit", { sessionId: codexId, prompt: f.prompt });
+  expect(f.runs.get(codexId)?.params).toMatchObject({ approvalPolicy: "never" });
+  f.runs.get(codexId)?.send({
+    id: "auto-approve-1",
+    method: "item/commandExecution/requestApproval",
+    params: { command: "bun test", cwd: f.root },
+  });
+  f.runs.get(codexId)?.send({
+    id: "auto-question-1",
+    method: "item/tool/requestUserInput",
+    params: { questions: [{ question: "Need input?" }] },
+  });
+  expect(f.writes.get(codexId)).toEqual([
+    { id: "auto-approve-1", result: { decision: "accept" } },
+    {
+      id: "auto-question-1",
+      error: { code: -32601, message: "Interaction requires a Kite client" },
+    },
+  ]);
+  f.finish(codexId);
+
+  // 4. Ply auto child passes approval_mode="bypass" without requiring a linked worktree.
+  const ply = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "ply",
+        controlPlaneVersion: 2,
+        delegation: { parent, policy: "auto", inheritedFromParent: true },
+      },
+    },
+  });
+  const plyId = string(ply.sessionId);
+  await client.call("_kite/session/submit", { sessionId: plyId, prompt: f.prompt });
+  expect(f.runs.get(plyId)?.params).toMatchObject({
+    sessionSettings: { approval_mode: "bypass" },
+  });
+  f.finish(plyId);
+
+  // 5. session/list exposes policy and inheritedFromParent metadata.
+  const listed = await client.call("session/list", {
+    _meta: { kite: { parentSessionId: parent.sessionId } },
+  });
+  const sessions = array(listed.sessions).map(object);
+  const agyListed = sessions.find((row) => row.sessionId === agyId);
+  expect(object(object(agyListed?._meta).kite)).toMatchObject({
+    policy: "auto",
+    inheritedFromParent: true,
+    role: "worker",
+    label: "Turbo worker",
+  });
+
+  // 6. Reject forged inheritedFromParent without parent or with non-auto policy.
+  await expect(
+    client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { policy: "auto", inheritedFromParent: true },
+        },
+      },
+    }),
+  ).rejects.toThrow("inheritedFromParent");
+  await expect(
+    client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { parent, policy: "strict", inheritedFromParent: true },
+        },
+      },
+    }),
+  ).rejects.toThrow("inheritedFromParent");
+
+  // 7. Strict session cannot escalate to auto or isolated_auto via submit().
+  const strict = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "codex",
+        controlPlaneVersion: 2,
+        delegation: { parent, policy: "strict" },
+      },
+    },
+  });
+  const strictId = string(strict.sessionId);
+  await expect(
+    client.call("_kite/session/submit", { sessionId: strictId, prompt: f.prompt, policy: "auto" }),
+  ).rejects.toThrow("strict delegated session cannot escalate");
+
+  // 8. Realpath containment still rejects symlink escapes under auto policy.
+  const outside = directory();
+  symlinkSync(outside, join(f.root, "auto-escape"));
+  await expect(
+    client.call("session/new", {
+      cwd: join(f.root, "auto-escape"),
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { parent, policy: "auto", inheritedFromParent: true },
+        },
+      },
+    }),
+  ).rejects.toThrow();
+
+  client.close();
+});
+
+test("acpTurnSettings distinguishes auto vs isolated_auto for Antigravity, Ply, and Codex", () => {
+  const agyDefault = [
+    {
+      id: "tool_permission",
+      currentValue: "default",
+      options: [{ value: "default" }, { value: "turbo" }],
+    },
+  ];
+  expect(acpTurnSettings("antigravity", agyDefault, "auto")).toEqual({
+    tool_permission: "turbo",
+  });
+  expect(() => acpTurnSettings("antigravity", agyDefault, "isolated_auto")).toThrow(
+    "isolated automatic",
+  );
+  expect(acpTurnSettings("antigravity", agyDefault, "human_in_the_loop")).toEqual({
+    tool_permission: "default",
+  });
+
+  const plyAuto = [
+    {
+      id: "approval_mode",
+      currentValue: "ask",
+      options: [{ value: "ask" }, { value: "auto" }],
+    },
+  ];
+  expect(acpTurnSettings("ply", plyAuto, "auto")).toEqual({ approval_mode: "auto" });
+  expect(() => acpTurnSettings("ply", plyAuto, "isolated_auto")).toThrow("isolated automatic");
+
+  expect(acpTurnSettings("codex", undefined, "auto")).toBeUndefined();
+  expect(() => acpTurnSettings("codex", undefined, "isolated_auto")).toThrow("isolated automatic");
 });
