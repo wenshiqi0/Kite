@@ -36,7 +36,8 @@ Kite 在 commit `243bc3c`（`v0.2.22`）于 `crates/kite-setup` 引入了自托�
   - `schema.rs`：纯 Rust UTC ISO-8601 编解码、`KnowledgeKind`（`decision | pitfall | convention | environment | reference | project_state`）、`KnowledgeStatus`（`draft | verified | deprecated`）、v2 Markdown 渲染与防嵌套头剥离、对历史 v1 文档的宽容读取解析（标注 `legacy: true`）、严格 v2 写入校验（拒绝 `"conversation"` 等伪来源、限制 `body <= 32 KiB`、`title/trigger/summary <= 200` 字符）；
   - `index.rs`：本地同步索引缓存（`~/.cache/kite/knowledge-index.json`，权限 `0600`，schema `version: 2`）、CJK bigram + Latin 分词器、字段加权 BM25 + 精确子串加权、RRF 混合融合、同项目写前重复候选检测（Dice/Jaccard 阈值 `0.42`）与写透刷新；
   - `mcp.rs`：`kite-outline-knowledge` v2.0.0 stdio MCP 服务，持久化幂等状态至 `~/.local/state/kite/knowledge-idempotency.json`（上限 512 条），暴露 `list_index`、`search`、`read`、`submit`、`deprecate` 五个工具；
-  - `dream.rs`：`sync-index` 与 `dream` 审计/索引页同步/提示词生成引擎。
+  - `dream.rs`：`sync-index` 与 `dream` 审计/索引页同步/提示词生成引擎；
+  - `auto_dream.rs`：运行在中心 Outline 主机的 `outline auto-dream [install | run | status | uninstall]`：通过只读跨机采集器增量抓取本机与 Tailscale SSH 节点上的 Antigravity / Codex / Claude Code 会话摘要（敏感信息脱敏、活跃静默期、防自循环哨兵与 6h/活跃度门控），交由无头本地代理（默认 `agy`，备选 `codex`）经 `knowledge` MCP v2 按策略归并入库，完成后自动刷新全部 `[INDEX]` 目录页并推进水位线，配套 `kite-outline-auto-dream.timer` / `.service` 用户级定时器。
 - **`packages/providers/src/kite-context.ts` 及 4 个 provider 适配器**：
   - `KITE_SYSTEM_PROMPT` 追加精简共享记忆宪法（允许的 6 类高信噪比知识、4 类禁止内容、写前先查索引优先合并/替代原则）；
   - `kiteMcpServers()` 在存在 `~/.config/kite/outline.json`（或 `OUTLINE_URL` + `OUTLINE_API_KEY`）且找到 `kite-setup` 时自动注入 `knowledge` MCP（可通过 `KITE_DISABLE_KNOWLEDGE_MCP=1` 禁用）；
