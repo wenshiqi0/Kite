@@ -547,6 +547,128 @@ export async function userManagerCgroup(
   if (current && marker >= 0) return current.slice(0, marker);
   return lookup();
 }
+function parseCpuList(text: string): string | null {
+  const ids: number[] = [];
+  for (const part of text.trim().split(",")) {
+    const token = part.trim();
+    if (!token) continue;
+    const dash = token.indexOf("-");
+    if (dash >= 0) {
+      const start = Number(token.slice(0, dash).trim()),
+        end = Number(token.slice(dash + 1).trim());
+      if (
+        !Number.isInteger(start) ||
+        !Number.isInteger(end) ||
+        start < 0 ||
+        end < start ||
+        end - start > 4096
+      )
+        return null;
+      for (let i = start; i <= end; i += 1) ids.push(i);
+    } else {
+      const n = Number(token);
+      if (!Number.isInteger(n) || n < 0) return null;
+      ids.push(n);
+    }
+  }
+  if (!ids.length) return null;
+  ids.sort((a, b) => a - b);
+  return [...new Set(ids)].join(",");
+}
+
+function readTrimmed(path: string): string | null {
+  try {
+    const text = readFileSync(path, "utf8").trim();
+    return text.length > 0 ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+export function cpuTopology(options?: {
+  sysRoot?: string;
+  procRoot?: string;
+  logicalCpus?: number;
+}): { cpu_cores: number; cpu_threads: number } {
+  const sysRoot = options?.sysRoot ?? "/sys",
+    procRoot = options?.procRoot ?? "/proc",
+    threads = Math.max(1, Math.floor(options?.logicalCpus ?? (cpus().length || 1)));
+  let physical: number | null = null;
+  try {
+    const cpuRoot = join(sysRoot, "devices/system/cpu"),
+      siblingGroups = new Set<string>(),
+      coreTuples = new Set<string>();
+    for (const entry of readdirSync(cpuRoot)) {
+      if (!/^cpu\d+$/.test(entry)) continue;
+      const dir = join(cpuRoot, entry);
+      if (readTrimmed(join(dir, "online")) === "0") continue;
+      const topo = join(dir, "topology"),
+        siblings =
+          readTrimmed(join(topo, "core_cpus_list")) ??
+          readTrimmed(join(topo, "thread_siblings_list"));
+      const canonical = siblings ? parseCpuList(siblings) : null;
+      if (canonical) siblingGroups.add(canonical);
+      const coreId = readTrimmed(join(topo, "core_id"));
+      if (coreId !== null) {
+        const pkg = readTrimmed(join(topo, "physical_package_id")) ?? "0",
+          die = readTrimmed(join(topo, "die_id")) ?? "0",
+          cluster = readTrimmed(join(topo, "cluster_id")) ?? "0";
+        coreTuples.add(`${pkg}:${die}:${cluster}:${coreId}`);
+      }
+    }
+    if (siblingGroups.size > 0) physical = siblingGroups.size;
+    else if (coreTuples.size > 0) physical = coreTuples.size;
+  } catch {
+    /* sysfs topology unavailable; fall back to /proc/cpuinfo */
+  }
+  if (physical === null) {
+    try {
+      const text = readFileSync(join(procRoot, "cpuinfo"), "utf8"),
+        corePairs = new Set<string>(),
+        socketCores = new Map<string, number>();
+      let phys: string | null = null,
+        core: string | null = null,
+        coresCount: number | null = null;
+      const flush = () => {
+        const pkg = phys ?? "0";
+        if (core !== null) corePairs.add(`${pkg}:${core}`);
+        if (coresCount !== null && coresCount > 0 && !socketCores.has(pkg))
+          socketCores.set(pkg, coresCount);
+        phys = null;
+        core = null;
+        coresCount = null;
+      };
+      for (const line of text.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          flush();
+          continue;
+        }
+        const colon = trimmed.indexOf(":");
+        if (colon < 0) continue;
+        const key = trimmed.slice(0, colon).trim(),
+          val = trimmed.slice(colon + 1).trim();
+        if (key === "physical id" && val) phys = val;
+        else if (key === "core id" && val) core = val;
+        else if (key === "cpu cores") {
+          const parsed = Number.parseInt(val, 10);
+          if (Number.isInteger(parsed) && parsed > 0) coresCount = parsed;
+        }
+      }
+      flush();
+      if (corePairs.size > 0) physical = corePairs.size;
+      else if (socketCores.size > 0) {
+        const sum = [...socketCores.values()].reduce((acc, n) => acc + n, 0);
+        if (sum > 0) physical = sum;
+      }
+    } catch {
+      /* /proc/cpuinfo unavailable; fall back to logical thread count */
+    }
+  }
+  const cores = Math.min(threads, Math.max(1, physical ?? threads));
+  return { cpu_cores: cores, cpu_threads: threads };
+}
+
 export async function sample(): Promise<Json> {
   const mem = Object.fromEntries(
     readFileSync("/proc/meminfo", "utf8")
@@ -595,11 +717,13 @@ export async function sample(): Promise<Json> {
     stats = pairs(join(budget, "cpu.stat")),
     memory = pairs(join(budget, "memory.stat")),
     current = readInteger(join(budget, "memory.current"));
+  const topology = cpuTopology();
   return {
     sampled_at_ms: Date.now(),
     cpu_total_ticks: cpu.reduce((n, v) => n + v, 0),
     cpu_idle_ticks: (cpu[3] || 0) + (cpu[4] || 0),
-    cpu_cores: cpus().length || 1,
+    cpu_cores: topology.cpu_cores,
+    cpu_threads: topology.cpu_threads,
     load_average: loadavg(),
     memory_total_bytes: mem.MemTotal ?? 0,
     memory_available_bytes: mem.MemAvailable ?? 0,

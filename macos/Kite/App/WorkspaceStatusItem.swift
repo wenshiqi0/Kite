@@ -44,10 +44,10 @@ final class WorkspaceStatusItem: NSObject {
         let displayCount = pending > 0 ? pending : unread
         if displayCount <= 0 {
             item.length = NSStatusItem.squareLength
-            button.image = KiteMark.image
-            button.imagePosition = .imageOnly
             button.attributedTitle = NSAttributedString(string: "")
             button.title = ""
+            button.image = KiteMark.image
+            button.imagePosition = .imageOnly
             button.toolTip = "Kite"
             button.setAccessibilityLabel("Kite")
             return

@@ -54,6 +54,8 @@ pub struct HostResources {
     pub sampled_at_ms: u64,
     pub cpu_percent: Option<f64>,
     pub cpu_cores: u32,
+    #[serde(default)]
+    pub cpu_threads: u32,
     pub load_one: f64,
     pub load_five: f64,
     pub load_fifteen: f64,
@@ -188,6 +190,8 @@ pub struct RawResources {
     pub cpu_total_ticks: u64,
     pub cpu_idle_ticks: u64,
     pub cpu_cores: u32,
+    #[serde(default)]
+    pub cpu_threads: u32,
     pub load_average: [f64; 3],
     pub memory_total_bytes: u64,
     pub memory_available_bytes: u64,
@@ -222,6 +226,7 @@ impl From<kite_telemetry::RawHostSample> for RawResources {
             cpu_total_ticks: raw.cpu_total_ticks,
             cpu_idle_ticks: raw.cpu_idle_ticks,
             cpu_cores: raw.cpu_cores,
+            cpu_threads: raw.cpu_threads,
             load_average: raw.load_average,
             memory_total_bytes: raw.memory_total_bytes,
             memory_available_bytes: raw.memory_available_bytes,
@@ -295,6 +300,7 @@ impl ResourceTracker {
             (total_delta > 0 && idle <= total_delta)
                 .then(|| 100.0 * (total_delta - idle) as f64 / total_delta as f64)
         });
+        let cpu_threads = raw.cpu_threads.max(raw.cpu_cores);
         let agent_cpu_percent = previous.and_then(|old| {
             let elapsed = raw.sampled_at_ms.checked_sub(old.sampled_at_ms)?;
             ratio(
@@ -302,7 +308,7 @@ impl ResourceTracker {
                 old.agent_cpu_usage_usec,
                 elapsed
                     .saturating_mul(1000)
-                    .saturating_mul(raw.cpu_cores as u64),
+                    .saturating_mul(cpu_threads as u64),
             )
         });
         let old_processes: BTreeMap<_, _> = previous
@@ -405,6 +411,7 @@ impl ResourceTracker {
             sampled_at_ms: raw.sampled_at_ms,
             cpu_percent,
             cpu_cores: raw.cpu_cores,
+            cpu_threads,
             load_one: raw.load_average[0],
             load_five: raw.load_average[1],
             load_fifteen: raw.load_average[2],
@@ -453,6 +460,7 @@ mod tests {
             cpu_total_ticks: 100,
             cpu_idle_ticks: 50,
             cpu_cores: 4,
+            cpu_threads: 4,
             load_average: [1.0, 0.5, 0.2],
             memory_total_bytes: 20 * GIB,
             memory_available_bytes: 10 * GIB,
@@ -677,5 +685,37 @@ mod tests {
 
         profile.cpu_temp_c = Some(93.0);
         assert_eq!(profile.placement_score(), None);
+    }
+
+    #[test]
+    fn agent_cpu_percent_uses_logical_threads_while_preserving_physical_core_count() {
+        let mut tracker = ResourceTracker::default();
+        let mut first = raw();
+        first.cpu_cores = 8;
+        first.cpu_threads = 16;
+        first.agent_cpu_usage_usec = 1_000_000;
+        let first_profile = tracker.observe(first, 10 * GIB, 0, true);
+        assert_eq!(first_profile.cpu_cores, 8);
+        assert_eq!(first_profile.cpu_threads, 16);
+
+        let mut next = raw();
+        next.sampled_at_ms = 2000;
+        next.cpu_cores = 8;
+        next.cpu_threads = 16;
+        // 8 logical-CPU-seconds of cgroup execution in 1 wall-second on a 16-thread host = 50%.
+        next.agent_cpu_usage_usec = 9_000_000;
+        let second_profile = tracker.observe(next, 10 * GIB, 0, true);
+        assert_eq!(second_profile.cpu_cores, 8);
+        assert_eq!(second_profile.cpu_threads, 16);
+        assert_eq!(second_profile.agent_cpu_percent, Some(50.0));
+
+        // Legacy payload without cpu_threads falls back to cpu_cores.
+        let mut legacy_tracker = ResourceTracker::default();
+        let mut legacy = raw();
+        legacy.cpu_cores = 6;
+        legacy.cpu_threads = 0;
+        let legacy_profile = legacy_tracker.observe(legacy, 10 * GIB, 0, true);
+        assert_eq!(legacy_profile.cpu_cores, 6);
+        assert_eq!(legacy_profile.cpu_threads, 6);
     }
 }

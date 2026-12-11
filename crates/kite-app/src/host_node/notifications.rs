@@ -333,7 +333,9 @@ mod tests {
             lifecycle: false,
             interaction: None,
         });
-        journal.ingest(&[claude_working.clone()], 20).unwrap();
+        journal
+            .ingest(std::slice::from_ref(&claude_working), 20)
+            .unwrap();
         journal.ingest(&[claude_question], 21).unwrap();
         journal.ingest(&[claude_working], 22).unwrap();
         journal.ingest(&[claude_done], 23).unwrap();

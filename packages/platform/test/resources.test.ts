@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MIN_CGROUP, prepareMemoryLimit, reclaimableMemory } from "../src/resources";
+import { cpuTopology, MIN_CGROUP, prepareMemoryLimit, reclaimableMemory } from "../src/resources";
 
 const MIB = 1024 * 1024;
 
@@ -79,5 +79,52 @@ test("failed cache reclaim cannot apply a lower kernel limit", async () => {
     expect(readFileSync(join(path, "memory.max"), "utf8")).toBe(String(256 * MIB));
   } finally {
     rmSync(path, { recursive: true });
+  }
+});
+
+test("cpuTopology separates physical cores from logical threads via sysfs and cpuinfo", () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-cpu-topo-"));
+  try {
+    const sysRoot = join(root, "sys"),
+      procRoot = join(root, "proc");
+    for (let cpu = 0; cpu < 16; cpu += 1) {
+      const core = cpu % 8,
+        topo = join(sysRoot, `devices/system/cpu/cpu${cpu}/topology`);
+      mkdirSync(topo, { recursive: true });
+      writeFileSync(join(topo, "core_cpus_list"), `${core},${core + 8}\n`);
+      writeFileSync(join(topo, "physical_package_id"), "0\n");
+      writeFileSync(join(topo, "core_id"), `${core}\n`);
+    }
+    expect(cpuTopology({ sysRoot, procRoot, logicalCpus: 16 })).toEqual({
+      cpu_cores: 8,
+      cpu_threads: 16,
+    });
+
+    const cpuinfoProc = join(root, "proc-only");
+    mkdirSync(cpuinfoProc, { recursive: true });
+    let cpuinfo = "";
+    for (let cpu = 0; cpu < 12; cpu += 1) {
+      cpuinfo += `processor\t: ${cpu}\nphysical id\t: 0\nsiblings\t: 12\ncore id\t\t: ${cpu % 6}\ncpu cores\t: 6\n\n`;
+    }
+    writeFileSync(join(cpuinfoProc, "cpuinfo"), cpuinfo);
+    expect(
+      cpuTopology({ sysRoot: join(root, "missing-sys"), procRoot: cpuinfoProc, logicalCpus: 12 }),
+    ).toEqual({
+      cpu_cores: 6,
+      cpu_threads: 12,
+    });
+
+    expect(
+      cpuTopology({
+        sysRoot: join(root, "missing-sys"),
+        procRoot: join(root, "missing-proc"),
+        logicalCpus: 4,
+      }),
+    ).toEqual({
+      cpu_cores: 4,
+      cpu_threads: 4,
+    });
+  } finally {
+    rmSync(root, { recursive: true });
   }
 });

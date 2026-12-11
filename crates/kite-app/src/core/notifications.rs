@@ -299,10 +299,10 @@ pub(super) fn validate_push_endpoint(channel: PushChannel, endpoint: &str) -> Re
     } else {
         let mut parts = authority.split(':');
         let host = parts.next().unwrap_or_default();
-        if let Some(port) = parts.next() {
-            if parts.next().is_some() || port.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
-                return Err(AppError::State("invalid push endpoint port".into()));
-            }
+        if let Some(port) = parts.next()
+            && (parts.next().is_some() || port.parse::<u16>().ok().filter(|p| *p > 0).is_none())
+        {
+            return Err(AppError::State("invalid push endpoint port".into()));
         }
         if host.is_empty()
             || !host
