@@ -9,6 +9,7 @@ import com.google.android.gms.common.GoogleApiAvailability
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.messaging.FirebaseMessaging
+import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.ConnectionStatus
 import io.github.wenshiqi0.kite.core.KiteException
 import io.github.wenshiqi0.kite.core.PushChannelKind
@@ -32,11 +33,16 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
     private var sdkRegistered = false
     private var retryAt = 0L
 
+    val unifiedPush = UnifiedPushConnector(context)
     var status by mutableStateOf(Status.UNCONFIGURED)
         private set
     var channel by mutableStateOf(PushChannelOption.fromWireId(preferences.getString("channel", null)))
         private set
     var endpoint by mutableStateOf(preferences.getString("endpoint", "").orEmpty())
+        private set
+    var unifiedPushDistributors by mutableStateOf<List<UnifiedPushDistributor>>(emptyList())
+        private set
+    var unifiedPushDistributor by mutableStateOf(unifiedPush.selectedDistributor())
         private set
 
     enum class Status {
@@ -49,6 +55,8 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
         RETRY,
         DISABLED,
         INVALID_ENDPOINT,
+        DISTRIBUTOR_FAILED,
+        DISTRIBUTOR_REFUSED,
     }
 
     private fun PushChannelOption.toCoreKind(): PushChannelKind = when (this) {
@@ -76,6 +84,13 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
         preferences.edit().putString("channel", option.wireId).apply()
         registered = null
         retryAt = 0L
+        if (previous == PushChannelOption.UNIFIED_PUSH && option != PushChannelOption.UNIFIED_PUSH && unifiedPushDistributor != null) {
+            unifiedPush.unregister()
+            unifiedPushDistributor = null
+        }
+        if (option == PushChannelOption.UNIFIED_PUSH) {
+            refreshUnifiedPushDistributors()
+        }
         if (previous.selfHosted && !option.selfHosted && connectedHosts().isNotEmpty()) {
             engine.scope.launch {
                 runCatching {
@@ -98,6 +113,10 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
     fun saveSelfHostedEndpoint(option: PushChannelOption, rawEndpoint: String) {
         require(option.selfHosted)
         val trimmed = rawEndpoint.trim()
+        if (option == PushChannelOption.UNIFIED_PUSH && unifiedPushDistributor != null && trimmed != unifiedPush.savedEndpoint()) {
+            unifiedPush.unregister()
+            unifiedPushDistributor = null
+        }
         channel = option
         endpoint = trimmed
         preferences.edit()
@@ -115,8 +134,87 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
         refresh()
     }
 
+    fun refreshUnifiedPushDistributors() {
+        unifiedPushDistributors = unifiedPush.discoverDistributors()
+    }
+
+    fun connectUnifiedPushDistributor(distributorPackage: String) {
+        val pkg = distributorPackage.trim()
+        if (pkg.isEmpty()) return
+        val previous = unifiedPushDistributor
+        if (previous != null && previous != pkg) {
+            unifiedPush.unregister(previous)
+        }
+        channel = PushChannelOption.UNIFIED_PUSH
+        unifiedPushDistributor = pkg
+        endpoint = ""
+        preferences.edit()
+            .putString("channel", PushChannelOption.UNIFIED_PUSH.wireId)
+            .remove("endpoint")
+            .apply()
+        registered = null
+        retryAt = 0L
+        status = if (engine.agentNotifications.enabled) Status.REGISTERING else Status.DISABLED
+        unifiedPush.register(pkg, context.getString(R.string.app_name))
+    }
+
+    fun disconnectUnifiedPushDistributor() {
+        unifiedPush.unregister()
+        unifiedPushDistributor = null
+        endpoint = ""
+        preferences.edit().remove("endpoint").apply()
+        registered = null
+        retryAt = 0L
+        revokeSelfHosted(PushChannelOption.UNIFIED_PUSH)
+        status = if (engine.agentNotifications.enabled) Status.UNCONFIGURED else Status.DISABLED
+        refresh()
+    }
+
+    fun onUnifiedPushEndpoint(rawEndpoint: String) {
+        val trimmed = rawEndpoint.trim()
+        if (trimmed.isEmpty()) return
+        if (unifiedPush.selectedDistributor() == null && channel != PushChannelOption.UNIFIED_PUSH) return
+        unifiedPush.recordEndpoint(trimmed)
+        unifiedPushDistributor = unifiedPush.selectedDistributor()
+        channel = PushChannelOption.UNIFIED_PUSH
+        endpoint = trimmed
+        preferences.edit()
+            .putString("channel", PushChannelOption.UNIFIED_PUSH.wireId)
+            .putString("endpoint", trimmed)
+            .apply()
+        registered = null
+        retryAt = 0L
+        status = Status.UNCONFIGURED
+        refresh()
+    }
+
+    fun onUnifiedPushUnregistered() {
+        unifiedPush.clearLocalRegistration()
+        unifiedPushDistributor = null
+        if (channel == PushChannelOption.UNIFIED_PUSH) {
+            endpoint = ""
+            preferences.edit().remove("endpoint").apply()
+            registered = null
+            retryAt = 0L
+            revokeSelfHosted(PushChannelOption.UNIFIED_PUSH)
+            status = if (engine.agentNotifications.enabled) Status.UNCONFIGURED else Status.DISABLED
+            refresh()
+        }
+    }
+
+    fun onUnifiedPushRegistrationFailed(refused: Boolean) {
+        if (channel == PushChannelOption.UNIFIED_PUSH) {
+            registered = null
+            status = if (refused) Status.DISTRIBUTOR_REFUSED else Status.DISTRIBUTOR_FAILED
+        }
+    }
+
     fun clearSelfHostedEndpoint() {
         val current = channel
+        if (current == PushChannelOption.UNIFIED_PUSH && unifiedPushDistributor != null) {
+            disconnectUnifiedPushDistributor()
+            return
+        }
         endpoint = ""
         preferences.edit().remove("endpoint").apply()
         registered = null
@@ -172,7 +270,12 @@ class SystemPush(private val context: Context, private val engine: CoreControlle
         val activeChannel = channel
         val url = endpoint.trim()
         if (url.isEmpty()) {
-            status = Status.UNCONFIGURED
+            val waitingOrFailedDistributor = activeChannel == PushChannelOption.UNIFIED_PUSH &&
+                unifiedPushDistributor != null &&
+                status in listOf(Status.REGISTERING, Status.DISTRIBUTOR_FAILED, Status.DISTRIBUTOR_REFUSED)
+            if (!waitingOrFailedDistributor) {
+                status = Status.UNCONFIGURED
+            }
             return
         }
         if (System.currentTimeMillis() < retryAt) return

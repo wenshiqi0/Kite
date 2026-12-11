@@ -91,11 +91,42 @@ internal fun AssociatedTaskInspector(
                     val label = stringResource(R.string.dismiss)
                     IconButton(onClick = dismiss, modifier = Modifier.semantics { contentDescription = label }) { ProductIcon(Mark.Close) }
                 }
-                task.machine?.let { machine ->
-                    Text(listOfNotNull(machine, task.provider?.let { providerLabel(it) }).joinToString(" · "), color = KiteColors.Muted, fontSize = 12.sp)
+                val roleLabel = subagentRoleLabel(task.role, task.label)
+                val metaParts = listOfNotNull(
+                    task.machine,
+                    task.provider?.let { providerLabel(it) },
+                    roleLabel,
+                ).joinToString(" · ")
+                if (metaParts.isNotEmpty() || task.delegationPolicy != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (metaParts.isNotEmpty()) {
+                            Text(
+                                metaParts,
+                                color = KiteColors.Muted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
+                        PermissionPolicyBadge(task.delegationPolicy, task.inheritedFromParent)
+                    }
                 }
-                if (takeOver != null) TextButton(onClick = takeOver, enabled = connected) {
-                    Text(stringResource(R.string.associated_task_take_over))
+                if (takeOver != null) {
+                    FilledTonalButton(
+                        onClick = takeOver,
+                        enabled = connected,
+                        modifier = Modifier.padding(top = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        ProductIcon(Mark.Chat, KiteColors.Accent, Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.associated_task_take_over), fontSize = 12.sp)
+                    }
                 }
                 if (task.sessionId == null && task.name.isNotBlank()) Text(stringResource(R.string.associated_task_executor, task.name), fontSize = 12.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (task.updatedMs > 0) Text(stringResource(R.string.associated_task_last_update,

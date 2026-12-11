@@ -15,7 +15,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 
-enum class Mark { Search, Sort, Menu, Monitor, Eye, Expand, Shrink, Split, Dock, Keyboard, Stop, Plus, Send, Close, Touchpad, Clipboard, Pan, More, Back, Terminal, Settings, Chat, Chevron, Check, Image, Audio, Video, Play, Pause, File, Pointer, Rotate, Zoom, Mouse, Wheel, Windows, Skill, Bell, Dashboard, Branch, Refresh, Lock }
+enum class Mark { Search, Sort, Menu, Monitor, Eye, Expand, Shrink, Split, Dock, Keyboard, Stop, Plus, Send, Close, Touchpad, Clipboard, Pan, More, Back, Terminal, Settings, Chat, Chevron, Check, Image, Audio, Video, Play, Pause, File, Pointer, Rotate, Zoom, Mouse, Wheel, Windows, Skill, Bell, Dashboard, Branch, Refresh, Lock, Handoff }
 
 @Composable
 fun ProductIcon(mark: Mark, color: Color = KiteColors.Muted, modifier: Modifier = Modifier) {
@@ -124,6 +124,14 @@ fun ProductIcon(mark: Mark, color: Color = KiteColors.Muted, modifier: Modifier 
                     lineTo(16f * unit, 11f * unit)
                 }
                 drawPath(p, color, style = stroke)
+            }
+            Mark.Handoff -> {
+                line(4f, 8f, 19f, 8f)
+                line(15f, 4f, 19f, 8f)
+                line(15f, 12f, 19f, 8f)
+                line(20f, 16f, 5f, 16f)
+                line(9f, 12f, 5f, 16f)
+                line(9f, 20f, 5f, 16f)
             }
         }
     }

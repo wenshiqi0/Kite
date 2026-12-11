@@ -70,6 +70,7 @@ fun SessionDrawer(
     inspectSubagent: ((String, String, SubagentInfo) -> Unit)? = null,
     openInbox: (() -> Unit)? = null,
     openControlRoom: (() -> Unit)? = null,
+    handoffSession: ((String, SessionInfo) -> Unit)? = null,
 ) {
     var archived by rememberSaveable { mutableStateOf(false) }
     var groupByProject by rememberSaveable { mutableStateOf(false) }
@@ -168,12 +169,12 @@ fun SessionDrawer(
                         }
                     }
                     items(group.items, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
-                        SessionDrawerRow(vm, state, row, search, open, inspectSubagent)
+                        SessionDrawerRow(vm, state, row, search, open, inspectSubagent, handoffSession)
                     }
                 }
             } else {
                 items(rows, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
-                    SessionDrawerRow(vm, state, row, search, open, inspectSubagent)
+                    SessionDrawerRow(vm, state, row, search, open, inspectSubagent, handoffSession)
                 }
             }
             if (rows.isEmpty()) item {
@@ -215,6 +216,7 @@ private fun SessionDrawerRow(
     search: String,
     open: (String, String) -> Unit,
     inspectSubagent: ((String, String, SubagentInfo) -> Unit)?,
+    handoffSession: ((String, SessionInfo) -> Unit)?,
 ) {
     val (host, session, connected) = row
     var menu by remember { mutableStateOf(false) }
@@ -235,12 +237,31 @@ private fun SessionDrawerRow(
                 session.gitWorkspace?.let { ws ->
                     GitWorkspaceBadgeRow(ws)
                 }
+                if (session.handoffOrigin != null || session.delegationPolicy != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        session.handoffOrigin?.let { origin ->
+                            HandoffOriginBadge(origin, Modifier.weight(1f, fill = false))
+                        }
+                        PermissionPolicyBadge(session.delegationPolicy, session.inheritedFromParent)
+                    }
+                }
                 if (session.preview.isNotBlank()) Text(session.preview, fontSize = 11.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Box {
                 val label = stringResource(R.string.session_actions)
                 IconButton(onClick = { menu = true }, modifier = Modifier.size(40.dp).semantics { contentDescription = label }) { ProductIcon(Mark.More, modifier = Modifier.size(17.dp)) }
                 DropdownMenu(menu, { menu = false }) {
+                    if (handoffSession != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.handoff_session_action)) },
+                            leadingIcon = { ProductIcon(Mark.Handoff, modifier = Modifier.size(16.dp)) },
+                            onClick = { menu = false; handoffSession(host.id, session) },
+                            enabled = connected && !vm.sessionBusy && !session.archived,
+                        )
+                    }
                     DropdownMenuItem(text = { Text(stringResource(if (session.archived) R.string.restore_session else R.string.archive_session)) }, onClick = { menu = false; vm.archiveSession(session.id, !session.archived, host.id) }, enabled = connected && !vm.sessionBusy)
                     DropdownMenuItem(text = { Text(stringResource(R.string.delete_session), color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; vm.requestSessionDeletion(session, host.id) }, enabled = connected && !vm.sessionBusy)
                 }
@@ -249,7 +270,8 @@ private fun SessionDrawerRow(
     }
     AssociatedTasks("${host.id}/${session.id}/${search.isNotEmpty()}", session.subagents, session.subagentsError, connected,
         Modifier.padding(start = 16.dp, bottom = 4.dp), initiallyExpanded = search.isNotEmpty(),
-        inspect = inspectSubagent?.let { inspect -> { child -> inspect(host.id, session.id, child) } })
+        inspect = inspectSubagent?.let { inspect -> { child -> inspect(host.id, session.id, child) } },
+        workflowSummary = session.workflowSummary)
 }
 
 @Composable
