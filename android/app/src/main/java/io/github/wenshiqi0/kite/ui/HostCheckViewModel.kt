@@ -28,6 +28,9 @@ import io.github.wenshiqi0.kite.core.QuestionInfo
 import io.github.wenshiqi0.kite.core.SessionInfo
 import io.github.wenshiqi0.kite.core.QuestionAnswerInfo
 import io.github.wenshiqi0.kite.core.CreateWorktreeRequestInfo
+import io.github.wenshiqi0.kite.core.ExecuteSessionHandoffRequestInfo
+import io.github.wenshiqi0.kite.core.SessionHandoffBriefInfo
+import io.github.wenshiqi0.kite.core.SessionHandoffResultInfo
 import io.github.wenshiqi0.kite.core.WorktreeInfo
 import io.github.wenshiqi0.kite.core.WorktreeInventoryInfo
 import io.github.wenshiqi0.kite.media.DesktopInput
@@ -390,6 +393,19 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         engine.core.createWorktree(hostId, request)
     suspend fun removeWorktree(hostId: String, path: String, force: Boolean) {
         engine.core.removeWorktree(hostId, path, force)
+    }
+    suspend fun prepareSessionHandoff(hostId: String, sessionId: String): SessionHandoffBriefInfo =
+        engine.core.prepareSessionHandoff(hostId, sessionId)
+    suspend fun executeSessionHandoff(request: ExecuteSessionHandoffRequestInfo): SessionHandoffResultInfo {
+        val result = engine.core.executeSessionHandoff(request)
+        if (!result.sent && result.initialDraft.isNotBlank()) {
+            val targetKey = "${result.hostId}/${result.sessionId}"
+            agentDrafts[targetKey] = result.initialDraft
+            if (draftAgent == targetKey) {
+                draft = result.initialDraft
+            }
+        }
+        return result
     }
     fun openHostDesktop(host: String) = engine.command {
         engine.core.selectHost(host)

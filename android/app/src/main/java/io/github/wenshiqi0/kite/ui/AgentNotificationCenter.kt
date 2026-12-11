@@ -506,6 +506,17 @@ private fun InboxPushSettingsCard(
                 }
             }
 
+            if (systemPush.channel == PushChannelOption.UNIFIED_PUSH) {
+                LaunchedEffect(systemPush.channel) {
+                    systemPush.refreshUnifiedPushDistributors()
+                }
+                UnifiedPushDistributorSection(
+                    enabled = enabled,
+                    systemPush = systemPush,
+                    onClearDraft = { onEndpointDraftChange("") },
+                )
+            }
+
             if (systemPush.channel.selfHosted) {
                 OutlinedTextField(
                     value = endpointDraft,
@@ -551,14 +562,25 @@ private fun InboxPushSettingsCard(
                 SystemPush.Status.PERMISSION -> R.string.notice_permission_missing
                 SystemPush.Status.DISABLED -> R.string.notice_push_disabled
                 SystemPush.Status.INVALID_ENDPOINT -> R.string.inbox_push_invalid_endpoint
-                SystemPush.Status.UNCONFIGURED -> if (systemPush.channel.selfHosted) R.string.inbox_push_self_hosted_unconfigured else R.string.notice_push_unconfigured
+                SystemPush.Status.DISTRIBUTOR_FAILED -> R.string.inbox_push_up_failed
+                SystemPush.Status.DISTRIBUTOR_REFUSED -> R.string.inbox_push_up_refused
+                SystemPush.Status.UNCONFIGURED -> if (systemPush.channel == PushChannelOption.UNIFIED_PUSH) {
+                    R.string.inbox_push_up_unconfigured
+                } else if (systemPush.channel.selfHosted) {
+                    R.string.inbox_push_self_hosted_unconfigured
+                } else {
+                    R.string.notice_push_unconfigured
+                }
             }
             Text(
                 text = stringResource(statusRes),
                 style = MaterialTheme.typography.bodySmall,
                 color = when (systemPush.status) {
                     SystemPush.Status.READY -> KiteColors.Success
-                    SystemPush.Status.INVALID_ENDPOINT -> MaterialTheme.colorScheme.error
+                    SystemPush.Status.INVALID_ENDPOINT,
+                    SystemPush.Status.DISTRIBUTOR_FAILED,
+                    SystemPush.Status.DISTRIBUTOR_REFUSED,
+                    -> MaterialTheme.colorScheme.error
                     else -> KiteColors.Muted
                 },
             )
@@ -568,6 +590,100 @@ private fun InboxPushSettingsCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = KiteColors.Accent,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UnifiedPushDistributorSection(
+    enabled: Boolean,
+    systemPush: SystemPush,
+    onClearDraft: () -> Unit,
+) {
+    val distributors = systemPush.unifiedPushDistributors
+    val activePackage = systemPush.unifiedPushDistributor
+    val rescanLabel = stringResource(R.string.inbox_push_up_rescan)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.inbox_push_up_distributors_label),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = KiteColors.Muted,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(
+                onClick = systemPush::refreshUnifiedPushDistributors,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+            ) {
+                Text(rescanLabel, fontSize = 11.sp)
+            }
+        }
+        if (distributors.isEmpty()) {
+            Text(
+                text = stringResource(R.string.inbox_push_up_no_distributor),
+                style = MaterialTheme.typography.bodySmall,
+                color = KiteColors.Muted,
+            )
+        } else {
+            distributors.forEach { distributor ->
+                val paired = activePackage == distributor.packageName
+                Surface(
+                    color = if (paired) KiteColors.AccentSurface else KiteColors.Surface,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, if (paired) KiteColors.Accent else KiteColors.Line),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                text = distributor.label,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (paired) KiteColors.Accent else KiteColors.Text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = distributor.packageName,
+                                fontSize = 10.sp,
+                                color = KiteColors.Muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (paired) {
+                            OutlinedButton(
+                                onClick = {
+                                    onClearDraft()
+                                    systemPush.disconnectUnifiedPushDistributor()
+                                },
+                                enabled = enabled,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text(stringResource(R.string.inbox_push_up_disconnect), fontSize = 11.sp)
+                            }
+                        } else {
+                            Button(
+                                onClick = { systemPush.connectUnifiedPushDistributor(distributor.packageName) },
+                                enabled = enabled,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text(stringResource(R.string.inbox_push_up_connect), fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

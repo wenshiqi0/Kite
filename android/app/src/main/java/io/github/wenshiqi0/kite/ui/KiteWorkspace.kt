@@ -128,6 +128,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     var modelSettings by remember { mutableStateOf(false) }
     var usageDialog by remember { mutableStateOf(false) }
     var controlRoomTab by remember { mutableStateOf<ControlRoomTab?>(null) }
+    var handoffTarget by remember { mutableStateOf<SessionHandoffTarget?>(null) }
     var noticeCenter by remember { mutableStateOf(false) }
     val videoReference=remember { mutableStateOf<VideoSurface?>(null) }
     var videoArea by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
@@ -229,7 +230,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     LaunchedEffect(imeVisible){if(imeVisible)vm.hideTouchpad()}
     LaunchedEffect(bridgeActive){if(!bridgeActive){videoReference.value?.closeRemoteKeyboard();vm.releaseMouseButtons()}}
     ClipboardBridge(vm,blocked=hideChrome || vm.settingsVisible || drawerActive)
-    LaunchedEffect(hideChrome) { drawer.close(); if (hideChrome) { tools = false; terminal = false; diagnostics = false; arrows = false; newSession = false; gestureHelp = false; usageDialog = false; controlRoomTab = null; noticeCenter = false } }
+    LaunchedEffect(hideChrome) { drawer.close(); if (hideChrome) { tools = false; terminal = false; diagnostics = false; arrows = false; newSession = false; gestureHelp = false; usageDialog = false; controlRoomTab = null; handoffTarget = null; noticeCenter = false } }
     LaunchedEffect(state?.pendingHostKey) { if (state?.pendingHostKey != null) controlRoomTab = null }
     LaunchedEffect(landscape, vm.inPip) {
         if (vm.inPip) return@LaunchedEffect
@@ -256,7 +257,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 openUsage = { controlRoomTab = ControlRoomTab.USAGE; vm.refreshControlRoom(); scope.launch { drawer.close() } },
                 inspectSubagent = { host, parent, child -> inspectedTask = AssociatedTaskTarget(host, parent, child); scope.launch { drawer.close() } },
                 openInbox = { noticeCenter = true; vm.engine.refreshAgentNotifications(); scope.launch { drawer.close() } },
-                openControlRoom = { controlRoomTab = ControlRoomTab.FLEET; vm.refreshControlRoom(); scope.launch { drawer.close() } })
+                openControlRoom = { controlRoomTab = ControlRoomTab.FLEET; vm.refreshControlRoom(); scope.launch { drawer.close() } },
+                handoffSession = { hostId, session -> handoffTarget = SessionHandoffTarget(hostId, session); scope.launch { drawer.close() } })
         }
     }) {
         BoxWithConstraints(Modifier.fillMaxSize().background(if (vm.layout == DesktopLayout.Fullscreen || vm.inPip) Paper else KiteColors.Surface).pointerInput(vm.target,bridgeActive){
@@ -340,6 +342,19 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             DropdownMenuItem(text = { Text(stringResource(R.string.mode_split)) }, leadingIcon = { ProductIcon(Mark.Split) }, onClick = { tools = false; vm.changeLayout(DesktopLayout.Split) }, enabled = state?.connection == ConnectionStatus.CONNECTED)
                             if(vm.showDesktop||state?.desktop?.status in listOf(DesktopStatus.STARTING,DesktopStatus.STREAMING,DesktopStatus.PAIRING))DropdownMenuItem(text={Text(stringResource(R.string.desktop_disconnect))},leadingIcon={ProductIcon(Mark.Close)},onClick={tools=false;videoReference.value?.closeRemoteKeyboard();softwareKeyboard?.hide();focusManager.clearFocus();vm.closeDesktop();updatePip()})
                             if(vm.showDesktop)DropdownMenuItem(text={Text(stringResource(if(vm.engine.desktopAudioEnabled)R.string.desktop_audio_mute else R.string.desktop_audio_enable))},onClick={vm.engine.setDesktopAudio(!vm.engine.desktopAudioEnabled);tools=false})
+                            currentSession?.let { session ->
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.handoff_session_action)) },
+                                    leadingIcon = { ProductIcon(Mark.Handoff) },
+                                    onClick = {
+                                        tools = false
+                                        state?.selectedHost?.let { hostId ->
+                                            handoffTarget = SessionHandoffTarget(hostId, session)
+                                        }
+                                    },
+                                    enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy && !session.archived && state.selectedHost != null,
+                                )
+                            }
                             currentSession?.let { session -> DropdownMenuItem(text = { Text(stringResource(if (session.archived) R.string.restore_session else R.string.archive_session)) }, onClick = { tools = false; vm.archiveSession(session.id, !session.archived) }, enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy) }
                             currentSession?.let { session ->
                                 DropdownMenuItem(
@@ -358,10 +373,23 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         }
                     }
                 }
+                currentSession?.takeIf { it.handoffOrigin != null || it.delegationPolicy != null }?.let { session ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        session.handoffOrigin?.let { origin ->
+                            HandoffOriginBadge(origin, Modifier.weight(1f, fill = false))
+                        }
+                        PermissionPolicyBadge(session.delegationPolicy, session.inheritedFromParent)
+                    }
+                }
                 currentSession?.takeIf { it.subagents.isNotEmpty() || it.subagentsError }?.let { session ->
                     AssociatedTasks("${state?.selectedHost}/${session.id}", session.subagents, session.subagentsError,
                             state?.connection == ConnectionStatus.CONNECTED, Modifier.padding(horizontal = 12.dp),
-                            inspect = { child -> state?.selectedHost?.let { host -> inspectedTask = AssociatedTaskTarget(host, session.id, child) } })
+                            inspect = { child -> state?.selectedHost?.let { host -> inspectedTask = AssociatedTaskTarget(host, session.id, child) } },
+                            workflowSummary = session.workflowSummary)
                 }
                 if (state?.connection == ConnectionStatus.CONNECTED) {
                     ResourceWarning(state.hostResources, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
@@ -734,6 +762,15 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 sessionName = ""
             },
             onDismiss = { newSession = false },
+        )
+    }
+    handoffTarget?.takeIf { !hideChrome && !vm.settingsVisible }?.let { target ->
+        SessionHandoffDialog(
+            vm = vm,
+            state = state,
+            source = target,
+            onCompleted = { handoffTarget = null },
+            onDismiss = { handoffTarget = null },
         )
     }
     if (gestureHelp && !hideChrome) AlertDialog(onDismissRequest = { gestureHelp = false }, title = { Text(stringResource(R.string.gesture_help)) }, text = { Text(stringResource(R.string.gesture_help_text)) }, confirmButton = { TextButton(onClick = { gestureHelp = false }) { Text(stringResource(R.string.dismiss)) } })
