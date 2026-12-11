@@ -21,7 +21,7 @@ pub(super) struct SessionBook {
     selected: BTreeMap<String, Option<String>>,
     revisions: BTreeMap<String, u64>,
     #[serde(default)]
-    machines: BTreeMap<String, String>,
+    pub(super) machines: BTreeMap<String, String>,
     #[serde(default)]
     sorts: BTreeMap<String, SessionSort>,
     #[serde(default, skip_serializing)]
@@ -283,7 +283,9 @@ impl AppCore {
         let snapshot = self.snapshot();
         let clients = self.chat_clients.lock().await;
         let mut states = BTreeMap::new();
+        let mut details = BTreeMap::new();
         let mut routed = Vec::new();
+        let observed_at = now_ms();
         for session in &snapshot.sessions {
             let agent = session
                 .agent_id
@@ -303,19 +305,84 @@ impl AppCore {
                 client.reconcile_async(controls);
             }
             let runtime = client.map(|c| c.runtime());
-            let question = runtime.as_ref().is_some_and(|r| r.question().is_some())
+            let runtime_question = runtime.as_ref().and_then(|r| r.question());
+            let runtime_approval = runtime.as_ref().and_then(|r| r.approval());
+            let question = runtime_question.is_some()
                 || controls.as_ref().is_some_and(|h| !h.pending.is_empty());
             let paused = lock(&self.paused_processes)
                 .contains_key(&pane_key(&c.host.id, &agent.terminal_id));
-            let status = match fact
-                .and_then(|fact| fact.interaction.as_ref())
-                .map(|interaction| interaction.kind)
-            {
+            let fact_interaction = fact.and_then(|fact| fact.interaction.as_ref());
+            let status = match fact_interaction.map(|interaction| interaction.kind) {
                 Some(kite_agent::notifications::InteractionKind::Approval) => "blocked",
                 Some(kite_agent::notifications::InteractionKind::Question) => "question",
                 None => activity_status(agent, paused, question, runtime.as_ref()),
             };
             states.insert(session.id.clone(), status.to_owned());
+            if !session.archived {
+                match status {
+                    "question" => {
+                        let (summary, detail_key) = if let Some(q) = runtime_question.as_ref() {
+                            (live::question_summary(q), format!("q:{}", q.id))
+                        } else if let Some(interaction) = fact_interaction.filter(|i| {
+                            i.kind == kite_agent::notifications::InteractionKind::Question
+                        }) {
+                            (
+                                interaction
+                                    .question
+                                    .as_deref()
+                                    .map(live::sanitize_summary)
+                                    .unwrap_or_default(),
+                                format!("fi:{}", interaction.id),
+                            )
+                        } else if let Some(pending) =
+                            controls.as_ref().and_then(|h| h.pending.first())
+                        {
+                            (
+                                live::question_summary(&pending.prompt),
+                                format!("async:{}", pending.prompt.id),
+                            )
+                        } else {
+                            (String::new(), "status:question".into())
+                        };
+                        details.insert(
+                            session.id.clone(),
+                            live::PendingActionDetail {
+                                kind: InboxPendingActionKind::Question,
+                                summary,
+                                key: detail_key,
+                                observed_ms: observed_at,
+                            },
+                        );
+                    }
+                    "blocked" => {
+                        let (summary, detail_key) = if let Some(a) = runtime_approval.as_ref() {
+                            (live::approval_summary(a), format!("a:{}", a.id))
+                        } else if let Some(interaction) = fact_interaction.filter(|i| {
+                            i.kind == kite_agent::notifications::InteractionKind::Approval
+                        }) {
+                            let text = interaction
+                                .command
+                                .as_deref()
+                                .or(interaction.cwd.as_deref())
+                                .map(live::sanitize_summary)
+                                .unwrap_or_default();
+                            (text, format!("fi:{}", interaction.id))
+                        } else {
+                            (String::new(), "status:blocked".into())
+                        };
+                        details.insert(
+                            session.id.clone(),
+                            live::PendingActionDetail {
+                                kind: InboxPendingActionKind::Approval,
+                                summary,
+                                key: detail_key,
+                                observed_ms: observed_at,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
             if let Some(runtime) = runtime.filter(|_| !session.archived) {
                 routed.push((ConversationKey::new(&c.host.id, &session.id), runtime));
             }
@@ -323,8 +390,19 @@ impl AppCore {
         drop(clients);
         if self.generation.load(Ordering::SeqCst) == generation {
             self.route_runtime(routed);
-            self.update(|s| {
-                for session in &mut s.sessions {
+            self.update_state(|state| {
+                let mut next_details = BTreeMap::new();
+                for (session_id, mut detail) in details {
+                    if let Some(existing) = state.pending_details.get(&session_id)
+                        && existing.kind == detail.kind
+                        && existing.key == detail.key
+                    {
+                        detail.observed_ms = existing.observed_ms;
+                    }
+                    next_details.insert(session_id, detail);
+                }
+                state.pending_details = next_details;
+                for session in &mut state.snapshot.sessions {
                     if let Some(status) = states.get(&session.id) {
                         session.status = status.clone();
                     }
@@ -1157,7 +1235,10 @@ impl AppCore {
         lock(&self.session_book)
             .selected
             .insert(host.into(), next.clone());
-        self.update_state(|state| state.live.forget(&key));
+        self.update_state(|state| {
+            state.live.forget(&key);
+            state.pending_details.remove(id);
+        });
         let update = |snapshot: &mut Snapshot| {
             snapshot.sessions = views(&catalog.sessions, &agents, snapshot.session_sort);
             snapshot.agents = agents;

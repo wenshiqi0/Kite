@@ -43,6 +43,22 @@ class CoreController(private val context: Context) {
     fun visible(value:Boolean){visible=value;if(value){networkMonitor.refresh();refreshAgentNotifications();systemPush.refresh()}}
     fun stageNotification(id:String){stagedNoticeId=id;notificationNavigationActive=true}
     fun enableAgentNotifications(value:Boolean){agentNotifications.enable(value);systemPush.enabledChanged(value);refreshAgentNotifications()}
+    fun markAllNotificationsRead() {
+        command {
+            core.markAllNotificationsRead()
+            notificationInbox.value.forEach { agentNotifications.cancel(it.id) }
+            refreshAgentNotifications()
+        }
+    }
+    fun markSessionNotificationsRead(hostId: String, sessionId: String) {
+        command {
+            core.markSessionNotificationsRead(hostId, sessionId)
+            notificationInbox.value
+                .filter { it.hostId == hostId && it.sessionId == sessionId }
+                .forEach { agentNotifications.cancel(it.id) }
+            refreshAgentNotifications()
+        }
+    }
     fun refreshAgentNotifications(){
         if(current.value?.initialized!=true)return
         if(refreshingNotices){refreshNoticesAgain=true;return}

@@ -1395,6 +1395,177 @@ pub struct HistoryInfo {
     pub details: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum InboxPendingActionKind {
+    Approval,
+    Question,
+}
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct InboxPendingActionInfo {
+    pub host_id: String,
+    pub host_label: String,
+    pub session_id: String,
+    pub session_title: String,
+    pub provider: String,
+    pub kind: InboxPendingActionKind,
+    pub summary: String,
+    pub updated_ms: i64,
+}
+impl From<kite_app::InboxPendingAction> for InboxPendingActionInfo {
+    fn from(value: kite_app::InboxPendingAction) -> Self {
+        Self {
+            host_id: value.host_id,
+            host_label: value.host_label,
+            session_id: value.session_id,
+            session_title: value.session_title,
+            provider: value.provider,
+            kind: match value.kind {
+                kite_app::InboxPendingActionKind::Approval => InboxPendingActionKind::Approval,
+                kite_app::InboxPendingActionKind::Question => InboxPendingActionKind::Question,
+            },
+            summary: value.summary,
+            updated_ms: value.updated_ms,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum PushChannelKind {
+    Fcm,
+    Ntfy,
+    UnifiedPush,
+}
+impl From<PushChannelKind> for kite_app::PushChannel {
+    fn from(value: PushChannelKind) -> Self {
+        match value {
+            PushChannelKind::Fcm => Self::Fcm,
+            PushChannelKind::Ntfy => Self::Ntfy,
+            PushChannelKind::UnifiedPush => Self::UnifiedPush,
+        }
+    }
+}
+impl From<kite_app::PushChannel> for PushChannelKind {
+    fn from(value: kite_app::PushChannel) -> Self {
+        match value {
+            kite_app::PushChannel::Fcm => Self::Fcm,
+            kite_app::PushChannel::Ntfy => Self::Ntfy,
+            kite_app::PushChannel::UnifiedPush => Self::UnifiedPush,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum PushPrivacyMode {
+    Generic,
+    Labels,
+}
+impl From<PushPrivacyMode> for kite_app::PushPrivacyMode {
+    fn from(value: PushPrivacyMode) -> Self {
+        match value {
+            PushPrivacyMode::Generic => Self::Generic,
+            PushPrivacyMode::Labels => Self::Labels,
+        }
+    }
+}
+impl From<kite_app::PushPrivacyMode> for PushPrivacyMode {
+    fn from(value: kite_app::PushPrivacyMode) -> Self {
+        match value {
+            kite_app::PushPrivacyMode::Generic => Self::Generic,
+            kite_app::PushPrivacyMode::Labels => Self::Labels,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct PushRegistrationRequestInfo {
+    pub device_id: String,
+    pub channel: PushChannelKind,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub token: Option<String>,
+    #[uniffi(default = "")]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub project_id: String,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub endpoint: Option<String>,
+    pub privacy_mode: PushPrivacyMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct PushRegistrationStatusInfo {
+    pub configured: bool,
+    pub registered: bool,
+    pub channel: PushChannelKind,
+    pub privacy_mode: PushPrivacyMode,
+}
+impl From<kite_app::PushRegistrationStatus> for PushRegistrationStatusInfo {
+    fn from(value: kite_app::PushRegistrationStatus) -> Self {
+        Self {
+            configured: value.configured,
+            registered: value.registered,
+            channel: value.channel.into(),
+            privacy_mode: value.privacy_mode.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DesktopHandoffInfo {
+    pub host_id: String,
+    pub available: bool,
+    pub reason: Option<String>,
+    pub backend: String,
+    pub display: Option<String>,
+    pub active_window_title: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub screenshot_png: Option<Vec<u8>>,
+    pub screenshot_sha256: Option<String>,
+    pub captured_ms: i64,
+}
+impl From<kite_app::DesktopHandoffContext> for DesktopHandoffInfo {
+    fn from(value: kite_app::DesktopHandoffContext) -> Self {
+        Self {
+            host_id: value.host_id,
+            available: value.available,
+            reason: value.reason,
+            backend: value.backend,
+            display: value.display,
+            active_window_title: value.active_window_title,
+            width: value.width,
+            height: value.height,
+            screenshot_png: value.screenshot_png,
+            screenshot_sha256: value.screenshot_sha256,
+            captured_ms: value.captured_ms,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
 #[cfg_attr(
     feature = "windows-client",
@@ -1426,6 +1597,9 @@ pub struct AgentNoticeInfo {
     pub cwd: Option<String>,
     #[uniffi(default = None)]
     pub question: Option<String>,
+    #[uniffi(default = "")]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub host_label: String,
 }
 impl From<kite_app::AgentNotice> for AgentNoticeInfo {
     fn from(value: kite_app::AgentNotice) -> Self {
@@ -1436,6 +1610,7 @@ impl From<kite_app::AgentNotice> for AgentNoticeInfo {
         Self {
             id: value.id,
             host_id: value.host_id,
+            host_label: value.host_label,
             session_id: value.session_id,
             title: value.title,
             created_ms: value.created_ms,
@@ -1493,6 +1668,9 @@ pub struct ConversationDeltaInfo {
 pub struct CoreSnapshot {
     pub notification_revision: u64,
     pub notification_problem: Option<String>,
+    pub pending_actions: Vec<InboxPendingActionInfo>,
+    pub pending_action_count: u32,
+    pub unread_count: u32,
     pub revision: u64,
     pub initialized: bool,
     pub device_key: Option<DeviceKeyInfo>,
@@ -1540,6 +1718,9 @@ impl From<kite_app::Snapshot> for CoreSnapshot {
             initialized: s.initialized,
             notification_revision: s.notification_revision,
             notification_problem: s.notification_problem,
+            pending_actions: s.pending_actions.into_iter().map(Into::into).collect(),
+            pending_action_count: s.pending_action_count,
+            unread_count: s.unread_count,
             device_key: s.key.map(|k| DeviceKeyInfo {
                 public_key_openssh: k.public_key,
                 fingerprint: k.fingerprint,
@@ -1789,6 +1970,23 @@ impl KiteCore {
             .await
             .map_err(Into::into)
     }
+    pub async fn register_push_channel(
+        &self,
+        request: PushRegistrationRequestInfo,
+    ) -> Result<PushRegistrationStatusInfo, KiteError> {
+        self.inner
+            .register_push_channel(kite_app::PushRegistrationRequest {
+                device_id: request.device_id,
+                channel: request.channel.into(),
+                token: request.token,
+                project_id: request.project_id,
+                endpoint: request.endpoint,
+                privacy_mode: request.privacy_mode.into(),
+            })
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
     pub async fn receive_push(
         &self,
         id: String,
@@ -1804,6 +2002,16 @@ impl KiteCore {
         };
         self.inner
             .receive_push(id, kind, session_id, created_ms)
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+    pub async fn receive_push_payload(
+        &self,
+        payload_json: String,
+    ) -> Result<AgentNoticeInfo, KiteError> {
+        self.inner
+            .receive_push_payload(payload_json)
             .await
             .map(Into::into)
             .map_err(Into::into)
@@ -1833,6 +2041,22 @@ impl KiteCore {
     ) -> Result<(), KiteError> {
         self.inner
             .acknowledge_notification(id, read, alerted)
+            .await
+            .map_err(Into::into)
+    }
+    pub async fn mark_all_notifications_read(&self) -> Result<(), KiteError> {
+        self.inner
+            .mark_all_notifications_read()
+            .await
+            .map_err(Into::into)
+    }
+    pub async fn mark_session_notifications_read(
+        &self,
+        host_id: String,
+        session_id: String,
+    ) -> Result<(), KiteError> {
+        self.inner
+            .mark_session_notifications_read(host_id, session_id)
             .await
             .map_err(Into::into)
     }
@@ -2181,6 +2405,16 @@ impl KiteCore {
     pub async fn stop_desktop(&self, host_id: String) -> Result<(), KiteError> {
         self.inner.stop_desktop(host_id).await.map_err(Into::into)
     }
+    pub async fn capture_desktop_handoff(
+        &self,
+        host_id: String,
+    ) -> Result<DesktopHandoffInfo, KiteError> {
+        self.inner
+            .capture_desktop_handoff(host_id)
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
     pub fn conversation_since(&self, context: String, revision: u64) -> ConversationDeltaInfo {
         let delta = self.inner.conversation_since(&context, revision);
         ConversationDeltaInfo {
@@ -2364,5 +2598,57 @@ mod tests {
             panic!("snapshot reference expected");
         };
         assert!(matches!(&blocks[0], BlockInfo::Text { text } if text == "copied"));
+    }
+
+    #[test]
+    fn unified_inbox_handoff_and_push_types_cross_ffi_cleanly() {
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.unread_count = 3;
+        snapshot.pending_action_count = 1;
+        snapshot.pending_actions.push(kite_app::InboxPendingAction {
+            host_id: "h1".into(),
+            host_label: "wen-h255".into(),
+            session_id: "s1".into(),
+            session_title: "Deploy".into(),
+            provider: "codex".into(),
+            kind: kite_app::InboxPendingActionKind::Approval,
+            summary: "cargo test".into(),
+            updated_ms: 42,
+        });
+        let core_snapshot = CoreSnapshot::from(snapshot);
+        assert_eq!(core_snapshot.unread_count, 3);
+        assert_eq!(core_snapshot.pending_action_count, 1);
+        assert_eq!(core_snapshot.pending_actions.len(), 1);
+        assert_eq!(core_snapshot.pending_actions[0].host_label, "wen-h255");
+        assert_eq!(
+            core_snapshot.pending_actions[0].kind,
+            InboxPendingActionKind::Approval
+        );
+
+        let handoff = DesktopHandoffInfo::from(kite_app::DesktopHandoffContext {
+            host_id: "h1".into(),
+            available: true,
+            reason: None,
+            backend: "x11".into(),
+            display: Some(":10".into()),
+            active_window_title: Some("Browser".into()),
+            width: 1920,
+            height: 1080,
+            screenshot_png: Some(b"\x89PNG\r\n\x1a\n".to_vec()),
+            screenshot_sha256: Some("a".repeat(64)),
+            captured_ms: 99,
+        });
+        assert!(handoff.available);
+        assert_eq!(handoff.active_window_title.as_deref(), Some("Browser"));
+        assert_eq!(handoff.screenshot_png.as_ref().map(Vec::len), Some(8));
+
+        let status = PushRegistrationStatusInfo::from(kite_app::PushRegistrationStatus {
+            configured: true,
+            registered: true,
+            channel: kite_app::PushChannel::UnifiedPush,
+            privacy_mode: kite_app::PushPrivacyMode::Generic,
+        });
+        assert_eq!(status.channel, PushChannelKind::UnifiedPush);
+        assert_eq!(status.privacy_mode, PushPrivacyMode::Generic);
     }
 }

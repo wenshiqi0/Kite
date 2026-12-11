@@ -1,6 +1,6 @@
 # 会话图谱、Provider 接入与交互规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-07
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-08
 > 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)
 
 ## 1. 会话图谱与核心模型（RFC 0027）
@@ -24,13 +24,14 @@
 - 显式断开或修改主机配置仅取消目标主机的任务；“断开全部”清除全部连接意图。
 - 会话列表与操作命令必须显式携带 `host_id` 与 `session_id`，异步执行不得随界面当前选中项漂移目标。
 - 会话排序按主机持久化，默认按创建时间从新到旧，同时支持从旧到新、最近活动和标题；时间相同时以会话 ID 稳定兜底，排序不改变当前选中会话。归档或删除当前选中项后，按操作前顺序选下一条可用会话（末尾选前一条）；操作非选中项不改变当前选中。
+- **跨主机统一收件箱（Inbox）**：Rust `ClientCore` 在快照中统一投影跨全部已连接主机的实时待处理动作（`pending_actions`：`Approval` / `Question`，附带 `host_label`、`session_title`、`provider`、`summary`、`updated_ms`），以及 `pending_action_count` 与耐久通知未读计数 `unread_count`（各耐久 `AgentNotice` 同样动态填充 `host_label`）。用户在任意会话完成审批、回答问题、中断或主机断线时，对应实时待处理动作必须立即清除；提供 `mark_all_notifications_read` 与 `mark_session_notifications_read(host_id, session_id)` 命令供各端复用。
 
 ### 2.2 自动重连与恢复边界
 
 - 显式连接意图持久化全部目标。遇到临时网络/SSH 故障时，进入可取消的指数退避自动重连（`1 / 2 / 4 / 8 / 16 / 30` 秒）；无网络时等待，网络切换或前台恢复触发有界只读探测。
 - 认证被拒（免密钥与公钥均失败的 `AuthRejected`）、未知主机指纹（`AwaitingTrust`）、主机指纹变化（`HostKeyChanged`）以及纯免密钥模式下的未授权对端（`UnauthorizedPeer`）均不得自动重连放行；默认双模模式下，非 Tailscale 地址（局域网 IP、`.local`、公网/映射端口等）正常走 SSH 密钥与严格主机指纹校验流程，不再直接报 `UnauthorizedPeer`。
 - 重连恢复**只重新连接并观察原会话**，绝不自动创建新会话、恢复 owner，或重放用户消息、回答、审批与桌面输入。
-- 断线立即退出桌面操作接管；视频恢复后强制回到只看模式。
+- 断线立即退出桌面操作接管（`takeover = false`）并保留当前主机的桌面串流意图与已注册媒体句柄；若未收到显式 `stop_desktop`、切换主机、显式断开或不可重试认证/信任错误，SSH 自动重连成功后自动以**只看模式（`takeover = false`）**恢复桌面串流，绝不自动重新开启接管。重连成功时同步清除过期连接/历史失败状态与退避计时，并立即触发会话目录、待处理审批/问题与活跃对话历史同步，无需人工点击“重试同步”。
 - 新建会话尚未落盘 provider 历史文件时处于初始化等待状态，不得误报同步失败或以空记录覆盖已有缓存。Chat 视图不自动退回终端原文，终端诊断仅由用户显式打开。
 
 ---

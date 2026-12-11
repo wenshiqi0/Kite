@@ -24,6 +24,18 @@ struct ClientState {
     workspaces: BTreeMap<String, Snapshot>,
 }
 
+fn fold_privacy_mode(
+    current: Option<PushPrivacyMode>,
+    incoming: PushPrivacyMode,
+) -> PushPrivacyMode {
+    match (current, incoming) {
+        (Some(PushPrivacyMode::Generic), _) | (_, PushPrivacyMode::Generic) => {
+            PushPrivacyMode::Generic
+        }
+        (_, PushPrivacyMode::Labels) => PushPrivacyMode::Labels,
+    }
+}
+
 fn recommended_session_host(
     workspaces: &BTreeMap<String, Snapshot>,
     now: Instant,
@@ -134,6 +146,19 @@ impl ClientCore {
             if snapshot.key.is_none() {
                 snapshot.key = state.base.key.clone();
             }
+            let mut pending_actions: Vec<InboxPendingAction> = state
+                .workspaces
+                .values()
+                .filter(|s| s.connection == ConnectionPhase::Connected)
+                .flat_map(|s| s.pending_actions.iter().cloned())
+                .collect();
+            pending_actions.sort_by(|a, b| {
+                b.updated_ms
+                    .cmp(&a.updated_ms)
+                    .then_with(|| a.host_id.cmp(&b.host_id))
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+            snapshot.pending_actions = pending_actions;
             snapshot.host_connections = state
                 .workspaces
                 .iter()
@@ -156,6 +181,18 @@ impl ClientCore {
             snapshot.hosts = store.data().hosts.clone();
             snapshot.device_id = store.data().device_id.clone();
         }
+        let machines = lock(&self.base.session_book).machines.clone();
+        for action in &mut snapshot.pending_actions {
+            action.host_label = notifications::resolve_host_label(
+                &action.host_id,
+                &snapshot.host_connections,
+                &snapshot.hosts,
+                &machines,
+            );
+        }
+        snapshot.pending_action_count =
+            snapshot.pending_actions.len().min(u32::MAX as usize) as u32;
+        snapshot.unread_count = self.base.unread_notifications.load(Ordering::SeqCst);
         super::subagent_history::associate(&mut snapshot.host_connections, &snapshot.hosts);
         snapshot.workspace_session_order =
             sessions::workspace_order(&snapshot.host_connections, snapshot.workspace_session_sort);
@@ -395,16 +432,44 @@ impl ClientCore {
         Ok(())
     }
 
+    fn enrich_notice(&self, mut notice: AgentNotice) -> AgentNotice {
+        let snapshot = self.snapshot();
+        let machines = lock(&self.base.session_book).machines.clone();
+        notice.host_label = notifications::resolve_host_label(
+            &notice.host_id,
+            &snapshot.host_connections,
+            &snapshot.hosts,
+            &machines,
+        );
+        notice
+    }
+
     pub fn notifications(&self) -> Vec<AgentNotice> {
-        self.base.notifications()
+        let snapshot = self.snapshot();
+        let machines = lock(&self.base.session_book).machines.clone();
+        self.base
+            .notifications()
+            .into_iter()
+            .map(|mut item| {
+                item.host_label = notifications::resolve_host_label(
+                    &item.host_id,
+                    &snapshot.host_connections,
+                    &snapshot.hosts,
+                    &machines,
+                );
+                item
+            })
+            .collect()
     }
     pub fn notification_host(&self, id: &str) -> Result<String, AppError> {
         self.base.notification_host(id)
     }
     pub async fn load_notification(&self, id: String) -> Result<AgentNotice, AppError> {
-        self.runtime(&self.notification_host(&id)?)?
+        let notice = self
+            .runtime(&self.notification_host(&id)?)?
             .load_notification(id)
-            .await
+            .await?;
+        Ok(self.enrich_notice(notice))
     }
     pub async fn receive_push(
         &self,
@@ -413,7 +478,18 @@ impl ClientCore {
         session: String,
         created_ms: i64,
     ) -> Result<AgentNotice, AppError> {
-        self.base.receive_push(id, kind, session, created_ms).await
+        let notice = self
+            .base
+            .receive_push(id, kind, session, created_ms)
+            .await?;
+        Ok(self.enrich_notice(notice))
+    }
+    pub async fn receive_push_payload(
+        &self,
+        payload_json: String,
+    ) -> Result<AgentNotice, AppError> {
+        let notice = self.base.receive_push_payload(payload_json).await?;
+        Ok(self.enrich_notice(notice))
     }
     pub async fn acknowledge_notification(
         &self,
@@ -422,6 +498,18 @@ impl ClientCore {
         alerted: bool,
     ) -> Result<(), AppError> {
         self.base.acknowledge_notification(id, read, alerted).await
+    }
+    pub async fn mark_all_notifications_read(&self) -> Result<(), AppError> {
+        self.base.mark_all_notifications_read().await
+    }
+    pub async fn mark_session_notifications_read(
+        &self,
+        host_id: String,
+        session_id: String,
+    ) -> Result<(), AppError> {
+        self.base
+            .mark_session_notifications_read(host_id, session_id)
+            .await
     }
     pub async fn register_push(
         &self,
@@ -452,6 +540,48 @@ impl ClientCore {
             Err(error)
         } else {
             Ok(configured)
+        }
+    }
+    pub async fn register_push_channel(
+        &self,
+        request: PushRegistrationRequest,
+    ) -> Result<PushRegistrationStatus, AppError> {
+        // Validate eagerly before contacting any host.
+        notifications::build_push_register_payload("validate", &request)?;
+        let runtimes: Vec<_> = lock(&self.runtimes)
+            .values()
+            .filter(|core| core.snapshot().connection == ConnectionPhase::Connected)
+            .cloned()
+            .collect();
+        let mut configured = !runtimes.is_empty();
+        let mut registered = !runtimes.is_empty();
+        let mut channel = request.channel;
+        let mut privacy_mode: Option<PushPrivacyMode> = None;
+        let mut failure = None;
+        for core in runtimes {
+            match core.register_push_channel(request.clone()).await {
+                Ok(status) => {
+                    configured &= status.configured;
+                    registered &= status.registered;
+                    channel = status.channel;
+                    privacy_mode = Some(fold_privacy_mode(privacy_mode, status.privacy_mode));
+                }
+                Err(error) => {
+                    configured = false;
+                    registered = false;
+                    failure = Some(error);
+                }
+            }
+        }
+        if let Some(error) = failure {
+            Err(error)
+        } else {
+            Ok(PushRegistrationStatus {
+                configured,
+                registered,
+                channel,
+                privacy_mode: privacy_mode.unwrap_or(request.privacy_mode),
+            })
         }
     }
     pub fn conversation_since(&self, context: &str, revision: u64) -> ConversationDelta {
@@ -799,6 +929,12 @@ impl ClientCore {
     pub async fn stop_desktop(&self, host: String) -> Result<(), AppError> {
         let _guard = self.operations.lock().await;
         self.runtime(&host)?.stop_desktop().await
+    }
+    pub async fn capture_desktop_handoff(
+        &self,
+        host: String,
+    ) -> Result<DesktopHandoffContext, AppError> {
+        self.runtime(&host)?.capture_desktop_handoff(host).await
     }
     pub async fn read_clipboard(&self, host: String) -> Result<RemoteClipboard, AppError> {
         self.selected()?.read_clipboard(host).await
@@ -1569,5 +1705,205 @@ mod tests {
         );
         assert_eq!(restored.snapshot().session_sort, SessionSort::Newest);
         first.stop().await;
+    }
+
+    #[tokio::test]
+    async fn multi_host_unified_inbox_aggregates_pending_actions_badges_and_clears_immediately() {
+        let first = Fixture::new(false).await;
+        let directory = tempfile::tempdir().unwrap();
+        let client = ClientCore::new(first.core.secrets.clone(), first.core.observer.clone());
+        let mut host_a = first.core.host("host").unwrap();
+        host_a.id = "host-a".into();
+        host_a.host = "alpha.ts.net".into();
+        let mut host_b = host_a.clone();
+        host_b.id = "host-b".into();
+        host_b.host = "beta.ts.net".into();
+        client
+            .initialize(
+                directory.path().into(),
+                "unified-inbox".into(),
+                LegacyImport {
+                    source: "unified-inbox".into(),
+                    host: Some(host_a),
+                    trusted_keys: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        client.save_host(host_b).await.unwrap();
+
+        let runtime_a = client.runtime("host-a").unwrap();
+        let runtime_b = client.runtime("host-b").unwrap();
+
+        // Populate connected workspaces with live pending actions:
+        // host-a has a pending Approval; host-b has a pending Question.
+        runtime_a.update_state(|state| {
+            state.snapshot.connection = ConnectionPhase::Connected;
+            state.snapshot.machine = Some("wen-h255".into());
+            state.snapshot.sessions = vec![ConversationSession {
+                id: "sess-a".into(),
+                provider: "codex".into(),
+                title: "Build release".into(),
+                preview: String::new(),
+                cwd: None,
+                archived: false,
+                updated_ms: 100,
+                created_ms: 100,
+                agent_id: Some("t1".into()),
+                status: "blocked".into(),
+                recorded: true,
+                subagents: Vec::new(),
+                associated_tasks: Vec::new(),
+                subagents_error: false,
+                delegation: None,
+                delegated_child: false,
+            }];
+            state.pending_details.insert(
+                "sess-a".into(),
+                live::PendingActionDetail {
+                    kind: InboxPendingActionKind::Approval,
+                    summary: "cargo test --release".into(),
+                    key: "a1".into(),
+                    observed_ms: 150,
+                },
+            );
+        });
+        runtime_b.update_state(|state| {
+            state.snapshot.connection = ConnectionPhase::Connected;
+            state.snapshot.sessions = vec![ConversationSession {
+                id: "sess-b".into(),
+                provider: "antigravity".into(),
+                title: "Confirm deploy".into(),
+                preview: String::new(),
+                cwd: None,
+                archived: false,
+                updated_ms: 200,
+                created_ms: 200,
+                agent_id: Some("t2".into()),
+                status: "question".into(),
+                recorded: true,
+                subagents: Vec::new(),
+                associated_tasks: Vec::new(),
+                subagents_error: false,
+                delegation: None,
+                delegated_child: false,
+            }];
+            state.pending_details.insert(
+                "sess-b".into(),
+                live::PendingActionDetail {
+                    kind: InboxPendingActionKind::Question,
+                    summary: "Ship to staging now?".into(),
+                    key: "q1".into(),
+                    observed_ms: 250,
+                },
+            );
+        });
+
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.pending_action_count, 2);
+        assert_eq!(snapshot.pending_actions.len(), 2);
+        // Sorted newest updated_ms first (sess-b 250 > sess-a 150).
+        assert_eq!(snapshot.pending_actions[0].host_id, "host-b");
+        assert_eq!(snapshot.pending_actions[0].host_label, "beta.ts.net");
+        assert_eq!(snapshot.pending_actions[0].session_id, "sess-b");
+        assert_eq!(snapshot.pending_actions[0].provider, "antigravity");
+        assert_eq!(
+            snapshot.pending_actions[0].kind,
+            InboxPendingActionKind::Question
+        );
+        assert_eq!(snapshot.pending_actions[0].summary, "Ship to staging now?");
+        assert_eq!(snapshot.pending_actions[1].host_id, "host-a");
+        assert_eq!(snapshot.pending_actions[1].host_label, "wen-h255");
+        assert_eq!(snapshot.pending_actions[1].session_id, "sess-a");
+        assert_eq!(
+            snapshot.pending_actions[1].kind,
+            InboxPendingActionKind::Approval
+        );
+        assert_eq!(snapshot.pending_actions[1].summary, "cargo test --release");
+
+        // Resolving host-a's pending action clears it immediately from ClientCore snapshot.
+        runtime_a.update_state(|state| {
+            state.pending_details.remove("sess-a");
+            state.snapshot.sessions[0].status = "working".into();
+        });
+        let after_resolve = client.snapshot();
+        assert_eq!(after_resolve.pending_action_count, 1);
+        assert_eq!(after_resolve.pending_actions[0].session_id, "sess-b");
+
+        // Disconnecting host-b clears its live pending action immediately.
+        runtime_b.update_state(|state| {
+            state.snapshot.connection = ConnectionPhase::Reconnecting;
+        });
+        assert_eq!(client.snapshot().pending_action_count, 0);
+        assert!(client.snapshot().pending_actions.is_empty());
+
+        // Durable notifications across hosts + unread_count + mark_session / mark_all read.
+        let id_a = format!("host-a/{}", "1".repeat(64));
+        let id_b = format!("host-b/{}", "2".repeat(64));
+        let n1 = client
+            .receive_push(
+                id_a.clone(),
+                crate::AgentNoticeKind::Attention,
+                "sess-a".into(),
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(n1.host_label, "wen-h255");
+        let n2 = client
+            .receive_push_payload(
+                serde_json::json!({
+                    "version": 1,
+                    "kite_notice_id": id_b,
+                    "kind": "question",
+                    "host_id": "host-b",
+                    "session_id": "sess-b",
+                    "created_ms": 2000,
+                    "session_title": "Confirm deploy"
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(n2.host_label, "beta.ts.net");
+        assert_eq!(n2.title, "Confirm deploy");
+        assert_eq!(client.snapshot().unread_count, 2);
+
+        let all = client.notifications();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].host_label, "beta.ts.net");
+        assert_eq!(all[1].host_label, "wen-h255");
+
+        client
+            .mark_session_notifications_read("host-a".into(), "sess-a".into())
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().unread_count, 1);
+
+        client.mark_all_notifications_read().await.unwrap();
+        assert_eq!(client.snapshot().unread_count, 0);
+        assert!(client.notifications().iter().all(|n| n.read && n.alerted));
+
+        first.stop().await;
+    }
+
+    #[test]
+    fn mixed_multi_host_privacy_mode_folds_conservatively_to_generic() {
+        assert_eq!(
+            fold_privacy_mode(Some(PushPrivacyMode::Labels), PushPrivacyMode::Generic),
+            PushPrivacyMode::Generic
+        );
+        assert_eq!(
+            fold_privacy_mode(Some(PushPrivacyMode::Generic), PushPrivacyMode::Labels),
+            PushPrivacyMode::Generic
+        );
+        assert_eq!(
+            fold_privacy_mode(Some(PushPrivacyMode::Labels), PushPrivacyMode::Labels),
+            PushPrivacyMode::Labels
+        );
+        assert_eq!(
+            fold_privacy_mode(None, PushPrivacyMode::Labels),
+            PushPrivacyMode::Labels
+        );
     }
 }

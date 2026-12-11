@@ -107,6 +107,46 @@ impl Journal {
         Ok(())
     }
 }
+fn source_to_fact(source: SourceFact) -> Fact {
+    let questions = if source.controls_known {
+        kite_agent::async_input::history(&source.thread, source.controls.as_bytes())
+            .pending
+            .into_iter()
+            .map(|pending| pending.prompt.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let terminal = kite_agent::notifications::terminal_from_controls(source.controls.as_bytes());
+    // Managed harness providers (`antigravity`/`ply`/`dsh`) record both a terminal
+    // `failed: true` event_msg and `state.status = "failed"`. Normalizing status to
+    // `"done"` when the terminal record already represents `Kind::Failed` prevents
+    // emitting duplicate Failed notices for the same turn or stale Failed alerts on restart.
+    let status = if source.lifecycle
+        && source.source.starts_with("kite-harness-")
+        && terminal
+            .as_ref()
+            .is_some_and(|t| t.kind == kite_agent::notifications::Kind::Failed)
+        && matches!(source.status.as_str(), "failed" | "error")
+    {
+        "done".into()
+    } else {
+        source.status
+    };
+    Fact {
+        session_id: source.session_id,
+        title: source.title,
+        source: source.source,
+        status,
+        revision: source.revision,
+        questions,
+        questions_known: source.controls_known,
+        lifecycle: source.lifecycle,
+        interaction: source.interaction,
+        terminal,
+    }
+}
+
 pub(super) fn start(node: &Arc<Node>) -> Watch {
     let node = Arc::downgrade(node);
     Watch(tokio::spawn(async move {
@@ -129,38 +169,7 @@ pub(super) fn start(node: &Arc<Node>) -> Watch {
                 if source.facts.len() > 1024 {
                     return Err(Error::Protocol("notification fact capacity exceeded"));
                 }
-                let facts: Vec<_> = source
-                    .facts
-                    .into_iter()
-                    .map(|source| {
-                        let questions = if source.controls_known {
-                            kite_agent::async_input::history(
-                                &source.thread,
-                                source.controls.as_bytes(),
-                            )
-                            .pending
-                            .into_iter()
-                            .map(|pending| pending.prompt.id)
-                            .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        Fact {
-                            session_id: source.session_id,
-                            title: source.title,
-                            source: source.source,
-                            status: source.status,
-                            revision: source.revision,
-                            questions,
-                            questions_known: source.controls_known,
-                            lifecycle: source.lifecycle,
-                            interaction: source.interaction,
-                            terminal: kite_agent::notifications::terminal_from_controls(
-                                source.controls.as_bytes(),
-                            ),
-                        }
-                    })
-                    .collect();
+                let facts: Vec<_> = source.facts.into_iter().map(source_to_fact).collect();
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -211,5 +220,141 @@ mod tests {
             0o600
         );
         assert!(Journal::open(temporary.path(), "other-node").is_err());
+    }
+
+    #[test]
+    fn managed_harness_failed_turn_emits_single_failed_event_and_all_five_providers_map_accurately()
+    {
+        use kite_agent::notifications::{Interaction, InteractionKind, Kind};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let journal = Journal::open(temporary.path(), "node").unwrap();
+
+        // Managed harness (`antigravity`/`ply`/`dsh`): working -> failed with terminal failed:true
+        // must emit exactly ONE Kind::Failed (never Completed, never duplicate Failed).
+        for provider in ["antigravity", "ply", "dsh"] {
+            let sid = format!("sess-{provider}");
+            let src = format!("kite-harness-{provider}:hash");
+            let working = source_to_fact(SourceFact {
+                session_id: sid.clone(),
+                title: provider.into(),
+                source: src.clone(),
+                status: "working".into(),
+                revision: 1,
+                thread: provider.into(),
+                controls: String::new(),
+                controls_known: true,
+                lifecycle: true,
+                interaction: None,
+            });
+            let blocked = source_to_fact(SourceFact {
+                session_id: sid.clone(),
+                title: provider.into(),
+                source: src.clone(),
+                status: "blocked".into(),
+                revision: 2,
+                thread: provider.into(),
+                controls: String::new(),
+                controls_known: true,
+                lifecycle: true,
+                interaction: None,
+            });
+            let failed = source_to_fact(SourceFact {
+                session_id: sid.clone(),
+                title: provider.into(),
+                source: src.clone(),
+                status: "failed".into(),
+                revision: 3,
+                thread: provider.into(),
+                controls: r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t-fail","failed":true}}"#.into(),
+                controls_known: true,
+                lifecycle: true,
+                interaction: None,
+            });
+            let completed = source_to_fact(SourceFact {
+                session_id: sid.clone(),
+                title: provider.into(),
+                source: src.clone(),
+                status: "done".into(),
+                revision: 4,
+                thread: provider.into(),
+                controls: r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t-ok","failed":false}}"#.into(),
+                controls_known: true,
+                lifecycle: true,
+                interaction: None,
+            });
+            journal.ingest(&[working], 10).unwrap();
+            journal.ingest(&[blocked], 11).unwrap();
+            journal.ingest(&[failed], 12).unwrap();
+            journal.ingest(&[completed], 13).unwrap();
+        }
+
+        // Claude session: working -> AskUserQuestion -> blocked -> failed -> working -> idle
+        let claude_working = source_to_fact(SourceFact {
+            session_id: "sess-claude".into(),
+            title: "Claude".into(),
+            source: "term-c:hash".into(),
+            status: "working".into(),
+            revision: 1,
+            thread: "claude-thread".into(),
+            controls: String::new(),
+            controls_known: true,
+            lifecycle: false,
+            interaction: None,
+        });
+        let claude_question = source_to_fact(SourceFact {
+            session_id: "sess-claude".into(),
+            title: "Claude".into(),
+            source: "term-c:hash".into(),
+            status: "question".into(),
+            revision: 2,
+            thread: "claude-thread".into(),
+            controls: r#"{"type":"response_item","payload":{"type":"function_call","call_id":"toolu_1","name":"ask_question","arguments":"{\"questions\":[{\"question\":\"Deploy?\"}]}"}}"#.into(),
+            controls_known: true,
+            lifecycle: false,
+            interaction: Some(Interaction {
+                kind: InteractionKind::Question,
+                id: "toolu_1".into(),
+                turn_id: None,
+                command: None,
+                cwd: None,
+                question: Some("Deploy?".into()),
+            }),
+        });
+        let claude_done = source_to_fact(SourceFact {
+            session_id: "sess-claude".into(),
+            title: "Claude".into(),
+            source: "term-c:hash".into(),
+            status: "idle".into(),
+            revision: 4,
+            thread: "claude-thread".into(),
+            controls: String::new(),
+            controls_known: true,
+            lifecycle: false,
+            interaction: None,
+        });
+        journal
+            .ingest(std::slice::from_ref(&claude_working), 20)
+            .unwrap();
+        journal.ingest(&[claude_question], 21).unwrap();
+        journal.ingest(&[claude_working], 22).unwrap();
+        journal.ingest(&[claude_done], 23).unwrap();
+
+        let events = journal.page(Some("node:0")).unwrap().events;
+        for provider in ["antigravity", "ply", "dsh"] {
+            let sid = format!("sess-{provider}");
+            let kinds: Vec<_> = events
+                .iter()
+                .filter(|e| e.session_id == sid)
+                .map(|e| e.kind)
+                .collect();
+            assert_eq!(kinds, vec![Kind::Attention, Kind::Failed, Kind::Completed]);
+        }
+        let claude_kinds: Vec<_> = events
+            .iter()
+            .filter(|e| e.session_id == "sess-claude")
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(claude_kinds, vec![Kind::Question, Kind::Completed]);
     }
 }

@@ -15,7 +15,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 
-enum class Mark { Search, Sort, Menu, Monitor, Eye, Expand, Shrink, Split, Dock, Keyboard, Stop, Plus, Send, Close, Touchpad, Clipboard, Pan, More, Back, Terminal, Settings, Chat, Chevron, Check, Image, Audio, Video, Play, Pause, File, Pointer, Rotate, Zoom, Mouse, Wheel, Windows, Skill }
+enum class Mark { Search, Sort, Menu, Monitor, Eye, Expand, Shrink, Split, Dock, Keyboard, Stop, Plus, Send, Close, Touchpad, Clipboard, Pan, More, Back, Terminal, Settings, Chat, Chevron, Check, Image, Audio, Video, Play, Pause, File, Pointer, Rotate, Zoom, Mouse, Wheel, Windows, Skill, Bell }
 
 @Composable
 fun ProductIcon(mark: Mark, color: Color = KiteColors.Muted, modifier: Modifier = Modifier) {
@@ -71,6 +71,20 @@ fun ProductIcon(mark: Mark, color: Color = KiteColors.Muted, modifier: Modifier 
             Mark.Rotate -> { box(7f, 6f, 10f, 14f, 2f); line(3f, 8f, 3f, 3f); line(3f, 3f, 8f, 3f); line(21f, 16f, 21f, 21f); line(21f, 21f, 16f, 21f) }
             Mark.Zoom -> { drawCircle(color, 6.5f*unit, Offset(10f*unit, 10f*unit), style = stroke); line(15f,15f,21f,21f); line(7f,10f,13f,10f); line(10f,7f,10f,13f) }
             Mark.Chat -> { box(3f, 4f, 18f, 13f, 3f); line(7f, 17f, 6f, 21f); line(6f, 21f, 12f, 17f); line(7f, 9f, 17f, 9f); line(7f, 13f, 14f, 13f) }
+            Mark.Bell -> {
+                val p = Path().apply {
+                    moveTo(6f * unit, 16f * unit)
+                    lineTo(6f * unit, 10f * unit)
+                    cubicTo(6f * unit, 6.2f * unit, 8.7f * unit, 4f * unit, 12f * unit, 4f * unit)
+                    cubicTo(15.3f * unit, 4f * unit, 18f * unit, 6.2f * unit, 18f * unit, 10f * unit)
+                    lineTo(18f * unit, 16f * unit)
+                    lineTo(20f * unit, 18f * unit)
+                    lineTo(4f * unit, 18f * unit)
+                    close()
+                }
+                drawPath(p, color, style = stroke)
+                line(10f, 20.5f, 14f, 20.5f)
+            }
         }
     }
 }

@@ -7,6 +7,7 @@ use kite_setup::{
         create_api_key_from_container, deploy_outline, import_knowledge, root_bootstrap, run_dream,
         run_mcp_stdio_with_paths, sync_index,
     },
+    push::{PushConfigureOptions, configure_push, inspect_push},
     sunshine::{
         DEFAULT_SUNSHINE_PORT, SunshineSetupOptions, root_bootstrap_sunshine,
         setup_sunshine_standalone,
@@ -14,7 +15,7 @@ use kite_setup::{
     tailscale::inspect_tailscale,
     user_home,
 };
-use std::{env, path::PathBuf, process};
+use std::{env, io::Read, path::PathBuf, process};
 
 const USAGE: &str = "\
 Kite Host & Outline Stack Bootstrap CLI (`kite-setup`)
@@ -43,6 +44,16 @@ USAGE:
       Bootstrap, reconcile, or inspect Sunshine remote-desktop streaming & auto-PIN pairing:
         setup [--port <PORT>] [--with-input-rules] [--force-install]
         root-bootstrap [--user <USER>] [--install-deb]
+
+  kite-setup push [status | configure] [OPTIONS]
+      Inspect or configure host push notifications (zero-GMS ntfy/UnifiedPush & FCM):
+        status [--config <PATH>] [--node-config <PATH>] [--state-dir <PATH>]
+        configure [--config <PATH>] [--node-config <PATH>] [--state-dir <PATH>]
+                  [--enable-self-hosted | --disable-self-hosted]
+                  [--privacy-mode <generic|labels>]
+                  [--host-label <LABEL> | --clear-host-label]
+                  [--bearer-token-stdin | --bearer-token-file <PATH> | --clear-bearer-token]
+                  [--fcm-service-account <PATH> | --clear-fcm-service-account]
 
   kite-setup outline deploy [OPTIONS]
       Install Docker + Tailscale HTTPS reverse proxy (if needed), generate .env &
@@ -233,6 +244,113 @@ fn run_cli(args: Vec<String>) -> Result<()> {
                 }
                 other => Err(SetupError::Config(format!(
                     "unknown `kite-setup sunshine` subcommand: `{other}`"
+                ))),
+            }
+        }
+        "push" => {
+            let home = user_home()?;
+            let sub = args.get(1).map(String::as_str).unwrap_or("status");
+            match sub {
+                "-h" | "--help" | "help" => {
+                    print!("{USAGE}");
+                    Ok(())
+                }
+                "status" => {
+                    let mut config: Option<PathBuf> = None;
+                    let mut node_config: Option<PathBuf> = None;
+                    let mut state_dir: Option<PathBuf> = None;
+                    let mut i = 2usize;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--config" => {
+                                let v = take_val(&args, &mut i, "--config")?;
+                                config = Some(expand_tilde(&v, &home));
+                            }
+                            "--node-config" => {
+                                let v = take_val(&args, &mut i, "--node-config")?;
+                                node_config = Some(expand_tilde(&v, &home));
+                            }
+                            "--state-dir" => {
+                                let v = take_val(&args, &mut i, "--state-dir")?;
+                                state_dir = Some(expand_tilde(&v, &home));
+                            }
+                            other => {
+                                return Err(SetupError::Config(format!(
+                                    "unknown `kite-setup push status` option: `{other}`"
+                                )));
+                            }
+                        }
+                        i += 1;
+                    }
+                    let report = inspect_push(
+                        config.as_deref(),
+                        node_config.as_deref(),
+                        state_dir.as_deref(),
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    Ok(())
+                }
+                "configure" => {
+                    let mut opts = PushConfigureOptions::default();
+                    let mut i = 2usize;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--config" => {
+                                let v = take_val(&args, &mut i, "--config")?;
+                                opts.config_path = Some(expand_tilde(&v, &home));
+                            }
+                            "--node-config" => {
+                                let v = take_val(&args, &mut i, "--node-config")?;
+                                opts.node_config_path = Some(expand_tilde(&v, &home));
+                            }
+                            "--state-dir" => {
+                                let v = take_val(&args, &mut i, "--state-dir")?;
+                                opts.state_dir = Some(expand_tilde(&v, &home));
+                            }
+                            "--enable-self-hosted" => opts.allow_self_hosted = Some(true),
+                            "--disable-self-hosted" => opts.allow_self_hosted = Some(false),
+                            "--privacy-mode" => {
+                                opts.privacy_mode =
+                                    Some(take_val(&args, &mut i, "--privacy-mode")?);
+                            }
+                            "--host-label" => {
+                                opts.host_label =
+                                    Some(Some(take_val(&args, &mut i, "--host-label")?));
+                            }
+                            "--clear-host-label" => opts.host_label = Some(None),
+                            "--bearer-token-stdin" => {
+                                let mut raw = String::new();
+                                std::io::stdin().take(4097).read_to_string(&mut raw)?;
+                                opts.bearer_token = Some(Some(raw.trim().to_string()));
+                            }
+                            "--bearer-token-file" => {
+                                let v = take_val(&args, &mut i, "--bearer-token-file")?;
+                                let p = expand_tilde(&v, &home);
+                                let raw = std::fs::read_to_string(&p)?;
+                                opts.bearer_token = Some(Some(raw.trim().to_string()));
+                            }
+                            "--clear-bearer-token" => opts.bearer_token = Some(None),
+                            "--fcm-service-account" => {
+                                let v = take_val(&args, &mut i, "--fcm-service-account")?;
+                                opts.fcm_service_account = Some(Some(expand_tilde(&v, &home)));
+                            }
+                            "--clear-fcm-service-account" => {
+                                opts.fcm_service_account = Some(None);
+                            }
+                            other => {
+                                return Err(SetupError::Config(format!(
+                                    "unknown `kite-setup push configure` option: `{other}`"
+                                )));
+                            }
+                        }
+                        i += 1;
+                    }
+                    let report = configure_push(&opts)?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    Ok(())
+                }
+                other => Err(SetupError::Config(format!(
+                    "unknown `kite-setup push` subcommand: `{other}`"
                 ))),
             }
         }

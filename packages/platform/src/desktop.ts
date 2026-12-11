@@ -23,6 +23,7 @@ import {
 import { home, locked, privateDir, run, sha256, sleep } from "@kite/runtime";
 
 const MAX_IMAGE = 8 * 1024 * 1024;
+export const MAX_HANDOFF_IMAGE = 2 * 1024 * 1024;
 const ptrValue = (value: Pointer | null): Pointer => {
   check(value, "x11_unavailable");
   return value;
@@ -304,28 +305,48 @@ export class X11 {
       check(stride >= width * 4 && stride * height <= 128 * 1024 * 1024, "invalid_image_stride");
       const data = Number(frame.readBigUInt64LE(16)) as Pointer,
         raw = bytes(data, stride * height),
-        rgb = Buffer.alloc(height * (1 + width * 3));
-      for (let row = 0; row < height; row++)
-        for (let col = 0; col < width; col++) {
-          const source = row * stride + col * 4,
-            target = row * (1 + width * 3) + 1 + col * 3;
-          rgb[target] = raw[source + 2] ?? 0;
-          rgb[target + 1] = raw[source + 1] ?? 0;
-          rgb[target + 2] = raw[source] ?? 0;
-        }
-      const header = Buffer.alloc(13);
-      header.writeUInt32BE(width, 0);
-      header.writeUInt32BE(height, 4);
-      header[8] = 8;
-      header[9] = 2;
-      const png = Buffer.concat([
-        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-        pngChunk("IHDR", header),
-        pngChunk("IDAT", deflateSync(rgb, { level: 3 })),
-        pngChunk("IEND", Buffer.alloc(0)),
-      ]);
+        png = encodeBgraPng(raw, width, height, stride, 1, 3).png;
       check(png.length <= MAX_IMAGE, "image_too_large_use_region");
       return { png, metadata: { width, height, origin: { x, y } } };
+    } finally {
+      this.x.XDestroyImage(image);
+    }
+  }
+  handoffScreenshot(maxBytes = MAX_HANDOFF_IMAGE): { png: Buffer; width: number; height: number } {
+    check(
+      this.width > 0 && this.height > 0 && this.width * this.height <= 16777216,
+      "invalid_capture_region",
+    );
+    const image = ptrValue(
+      this.x.XGetImage(
+        this.display,
+        this.root,
+        0,
+        0,
+        this.width,
+        this.height,
+        0xffffffffffffffffn,
+        2,
+      ),
+    );
+    try {
+      const frame = bytes(image, 88);
+      check(
+        frame.readInt32LE(24) === 0 &&
+          frame.readInt32LE(48) === 32 &&
+          frame.readBigUInt64LE(56) === 0xff0000n &&
+          frame.readBigUInt64LE(64) === 0xff00n &&
+          frame.readBigUInt64LE(72) === 0xffn,
+        "unsupported_pixel_format",
+      );
+      const stride = frame.readInt32LE(44);
+      check(
+        stride >= this.width * 4 && stride * this.height <= 128 * 1024 * 1024,
+        "invalid_image_stride",
+      );
+      const data = Number(frame.readBigUInt64LE(16)) as Pointer,
+        raw = bytes(data, stride * this.height);
+      return encodeBoundedBgraPng(raw, this.width, this.height, stride, maxBytes);
     } finally {
       this.x.XDestroyImage(image);
     }
@@ -502,6 +523,66 @@ export class X11 {
     });
   }
 }
+export function encodeBgraPng(
+  raw: Buffer,
+  width: number,
+  height: number,
+  stride: number,
+  scale = 1,
+  level = 6,
+): { png: Buffer; width: number; height: number } {
+  const step = Math.max(1, Math.floor(scale)),
+    outWidth = Math.max(1, Math.floor(width / step)),
+    outHeight = Math.max(1, Math.floor(height / step)),
+    rowBytes = 1 + outWidth * 3,
+    filtered = Buffer.alloc(outHeight * rowBytes);
+  for (let row = 0; row < outHeight; row++) {
+    const srcRow = row * step,
+      rowOffset = row * rowBytes;
+    filtered[rowOffset] = 1; // PNG Sub filter for compact UI screenshots.
+    let prevR = 0,
+      prevG = 0,
+      prevB = 0;
+    for (let col = 0; col < outWidth; col++) {
+      const source = srcRow * stride + col * step * 4,
+        r = raw[source + 2] ?? 0,
+        g = raw[source + 1] ?? 0,
+        b = raw[source] ?? 0,
+        target = rowOffset + 1 + col * 3;
+      filtered[target] = (r - prevR) & 0xff;
+      filtered[target + 1] = (g - prevG) & 0xff;
+      filtered[target + 2] = (b - prevB) & 0xff;
+      prevR = r;
+      prevG = g;
+      prevB = b;
+    }
+  }
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(outWidth, 0);
+  header.writeUInt32BE(outHeight, 4);
+  header[8] = 8;
+  header[9] = 2;
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", header),
+    pngChunk("IDAT", deflateSync(filtered, { level })),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+  return { png, width: outWidth, height: outHeight };
+}
+export function encodeBoundedBgraPng(
+  raw: Buffer,
+  width: number,
+  height: number,
+  stride: number,
+  maxBytes = MAX_HANDOFF_IMAGE,
+): { png: Buffer; width: number; height: number } {
+  for (const scale of [1, 2, 3, 4, 6, 8]) {
+    const encoded = encodeBgraPng(raw, width, height, stride, scale, 6);
+    if (encoded.png.length <= maxBytes) return encoded;
+  }
+  throw new Error("screenshot_too_large");
+}
 function pngChunk(name: string, data: Buffer): Buffer {
   const payload = Buffer.concat([Buffer.from(name), data]);
   let crc = 0xffffffff;
@@ -526,11 +607,50 @@ async function inputCommand(args: string[], env: NodeJS.ProcessEnv, text?: strin
 }
 export async function desktop(request: ObjectValue): Promise<Json> {
   let x11: X11 | undefined;
+  let action = "";
   try {
+    action = string(request.action);
+    if (action === "handoff" && process.platform === "darwin") {
+      return {
+        ok: true,
+        result: {
+          available: false,
+          reason: "agent_desktop_actions_unavailable_on_macos",
+          backend: "macos",
+          captured_ms: Date.now(),
+        },
+      };
+    }
     const env = sessionEnvironment();
     x11 = new X11(env);
-    const action = string(request.action),
-      artifacts = process.env.KITE_DESKTOP_ARTIFACTS || "";
+    const artifacts = process.env.KITE_DESKTOP_ARTIFACTS || "";
+    if (action === "handoff") {
+      const capturedMs = Date.now(),
+        active = x11.property(x11.root, "_NET_ACTIVE_WINDOW"),
+        activeWindow = Array.isArray(active) && active[0] ? (x11.window(active[0]) ?? null) : null;
+      const result: ObjectValue = {
+        available: true,
+        backend: "x11",
+        display: env.DISPLAY,
+        active_window: activeWindow,
+        width: x11.width,
+        height: x11.height,
+        captured_ms: capturedMs,
+      };
+      try {
+        const shot = x11.handoffScreenshot(MAX_HANDOFF_IMAGE);
+        result.width = shot.width;
+        result.height = shot.height;
+        result.screenshot_png_base64 = shot.png.toString("base64");
+        result.screenshot_sha256 = sha256(shot.png);
+      } catch (captureError) {
+        result.reason =
+          captureError instanceof Error && /^[a-z_]+$/.test(captureError.message)
+            ? captureError.message
+            : "screenshot_unavailable";
+      }
+      return { ok: true, result };
+    }
     if (action === "status") {
       const active = x11.property(x11.root, "_NET_ACTIVE_WINDOW");
       return {
@@ -650,12 +770,33 @@ export async function desktop(request: ObjectValue): Promise<Json> {
     } else throw new Error("unknown_action");
     return { ok: true, result: { dispatched: true, action, display: env.DISPLAY } };
   } catch (error) {
+    const code =
+      error instanceof Error && /^[a-z_]+$/.test(error.message)
+        ? error.message
+        : "desktop_adapter_failed";
+    if (
+      action === "handoff" &&
+      [
+        "display_not_configured",
+        "x11_unavailable",
+        "wayland_session_unsupported",
+        "libx11_missing",
+        "unsupported_x11_architecture",
+      ].includes(code)
+    ) {
+      return {
+        ok: true,
+        result: {
+          available: false,
+          reason: code,
+          backend: process.platform === "darwin" ? "macos" : "x11",
+          captured_ms: Date.now(),
+        },
+      };
+    }
     return {
       ok: false,
-      error:
-        error instanceof Error && /^[a-z_]+$/.test(error.message)
-          ? error.message
-          : "desktop_adapter_failed",
+      error: code,
     };
   } finally {
     x11?.close();

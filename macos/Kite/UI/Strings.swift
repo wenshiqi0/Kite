@@ -43,3 +43,105 @@ func sessionStatusColor(_ status: String, connection: ConnectionStatus) -> Color
     default: return .gray
     }
 }
+
+func noticeKindLabel(_ kind: AgentNoticeKind) -> String {
+    switch kind {
+    case .completed: tr("notice_completed")
+    case .attention: tr("notice_attention")
+    case .question: tr("notice_question")
+    case .failed: tr("notice_failed")
+    }
+}
+
+func noticeKindSymbol(_ kind: AgentNoticeKind) -> String {
+    switch kind {
+    case .completed: "checkmark.circle.fill"
+    case .attention: "hand.raised.fill"
+    case .question: "questionmark.bubble.fill"
+    case .failed: "exclamationmark.triangle.fill"
+    }
+}
+
+func noticeKindColor(_ kind: AgentNoticeKind) -> Color {
+    switch kind {
+    case .completed: .green
+    case .attention, .question: .orange
+    case .failed: .red
+    }
+}
+
+func pendingActionKindLabel(_ kind: InboxPendingActionKind) -> String {
+    switch kind {
+    case .approval: tr("inbox_pending_approval")
+    case .question: tr("inbox_pending_question")
+    }
+}
+
+func pendingActionKindSymbol(_ kind: InboxPendingActionKind) -> String {
+    switch kind {
+    case .approval: "hand.raised.fill"
+    case .question: "questionmark.bubble.fill"
+    }
+}
+
+func desktopAgentStatusLabel(
+    sessionStatus: String?,
+    connection: ConnectionStatus,
+    hasApproval: Bool,
+    hasQuestion: Bool,
+    responsePhase: ResponsePhase
+) -> String {
+    guard connection == .connected else { return connectionLabel(connection) }
+    if hasApproval || sessionStatus == "blocked" { return tr("desktop_agent_status_approval") }
+    if hasQuestion || sessionStatus == "question" { return tr("desktop_agent_status_question") }
+    if sessionStatus == "working" || [.sending, .thinking, .tool, .responding].contains(responsePhase) {
+        return tr("desktop_agent_status_working")
+    }
+    if sessionStatus == "done" || sessionStatus == "completed" { return tr("desktop_agent_status_completed") }
+    if let sessionStatus, !sessionStatus.isEmpty {
+        return sessionStatusLabel(sessionStatus, connection: connection)
+    }
+    return tr("session_idle")
+}
+
+func desktopAgentStatusColor(
+    sessionStatus: String?,
+    connection: ConnectionStatus,
+    hasApproval: Bool,
+    hasQuestion: Bool,
+    responsePhase: ResponsePhase
+) -> Color {
+    guard connection == .connected else {
+        return connection == .failed ? .red : connection == .disconnected ? .gray : .orange
+    }
+    if hasApproval || hasQuestion || sessionStatus == "blocked" || sessionStatus == "question" { return .orange }
+    if sessionStatus == "working" || [.sending, .thinking, .tool, .responding].contains(responsePhase) { return .cyan }
+    if sessionStatus == "done" || sessionStatus == "completed" { return .green }
+    if sessionStatus == "failed" || sessionStatus == "error" { return .red }
+    return .gray
+}
+
+func formatDesktopHandoffDraft(
+    existingDraft: String,
+    activeWindowTitle: String?,
+    display: String?,
+    width: UInt32?,
+    height: UInt32?,
+    screenshotAttached: Bool
+) -> String {
+    var lines: [String] = [tr("desktop_handoff_draft_header")]
+    if let window = activeWindowTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !window.isEmpty {
+        lines.append(String(format: tr("desktop_handoff_draft_window"), window))
+    }
+    if let display = display?.trimmingCharacters(in: .whitespacesAndNewlines), !display.isEmpty {
+        lines.append(String(format: tr("desktop_handoff_draft_display"), display))
+    }
+    if let width, let height, width > 0, height > 0 {
+        lines.append(String(format: tr("desktop_handoff_draft_resolution"), Int(width), Int(height)))
+    }
+    lines.append(tr(screenshotAttached ? "desktop_handoff_draft_screenshot_attached" : "desktop_handoff_draft_no_screenshot"))
+    let block = lines.joined(separator: "\n")
+    let trimmed = existingDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return block }
+    return existingDraft + "\n\n" + block
+}

@@ -1,4 +1,16 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
 import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import {
@@ -42,7 +54,7 @@ import {
 } from "@kite/runtime";
 import { listening } from "@kite/runtime/socket";
 import { inspectOwner, isActive, type OwnerStatus, ownerPresent } from "./acp-owner";
-import { delegatedInteraction } from "./acp-state";
+import { type DelegatedInteraction, delegatedInteraction } from "./acp-state";
 import {
   catalogRead,
   catalogRoot,
@@ -726,6 +738,193 @@ export async function sessionArchiveRelease(
     return catalogRead();
   });
 }
+const CLAUDE_TAIL_LIMIT = 1024 * 1024;
+
+function replaceManagedTerminalControl(
+  controls: string,
+  turnId: string,
+  status: "done" | "failed" | "cancelled",
+): string {
+  const terminal = JSON.stringify({
+    type: "event_msg",
+    payload: {
+      type: status === "cancelled" ? "task_aborted" : "task_complete",
+      turn_id: turnId,
+      failed: status !== "done",
+    },
+  });
+  const kept = controls.split("\n").filter((line) => {
+    if (!line.trim()) return false;
+    try {
+      const parsed = object(JSON.parse(line) as unknown);
+      if (parsed.type === "event_msg") {
+        const payload = object(parsed.payload);
+        if (
+          ["task_complete", "task_aborted"].includes(String(payload.type)) &&
+          String(payload.turn_id) === turnId
+        ) {
+          return false;
+        }
+      }
+    } catch {
+      /* keep unrecognized non-terminal lines untouched */
+    }
+    return true;
+  });
+  kept.push(terminal);
+  return `${kept.join("\n")}\n`;
+}
+
+function claudeAskQuestionState(file: string): {
+  controls: string;
+  interaction?: DelegatedInteraction;
+} {
+  const fd = openSync(file, "r");
+  let raw = "";
+  try {
+    const info = fstatSync(fd);
+    const start = Math.max(0, info.size - CLAUDE_TAIL_LIMIT);
+    const size = info.size - start;
+    if (size <= 0) return { controls: "" };
+    const buf = Buffer.alloc(size);
+    const n = readSync(fd, buf, 0, size, start);
+    raw = buf.subarray(0, n).toString("utf8");
+    if (start > 0) {
+      const nl = raw.indexOf("\n");
+      raw = nl >= 0 ? raw.slice(nl + 1) : "";
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const pending = new Map<string, { id: string; questions: ObjectValue[] }>();
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    let row: ObjectValue;
+    try {
+      row = object(JSON.parse(line) as unknown);
+    } catch {
+      continue;
+    }
+    if (row.type === "assistant") {
+      const msg = row.message && typeof row.message === "object" ? object(row.message) : undefined;
+      const content = Array.isArray(msg?.content) ? msg.content : [];
+      for (const entry of content) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const block = object(entry);
+        if (
+          block.type !== "tool_use" ||
+          block.name !== "AskUserQuestion" ||
+          typeof block.id !== "string" ||
+          !block.id ||
+          block.id.length > 128
+        )
+          continue;
+        const input =
+          block.input && typeof block.input === "object" && !Array.isArray(block.input)
+            ? object(block.input)
+            : undefined;
+        const rawQuestions = Array.isArray(input?.questions) ? input.questions : [];
+        const normalized: ObjectValue[] = [];
+        for (const q of rawQuestions.slice(0, 12)) {
+          if (!q || typeof q !== "object" || Array.isArray(q)) continue;
+          const qObj = object(q);
+          const title = optionalString(qObj.question || qObj.title).trim();
+          if (!title || title.length > 4096) continue;
+          let options: string[] | undefined;
+          if (Array.isArray(qObj.options)) {
+            options = qObj.options
+              .slice(0, 32)
+              .map((opt) => {
+                if (typeof opt === "string") return opt.trim();
+                if (opt && typeof opt === "object" && !Array.isArray(opt))
+                  return optionalString(object(opt).label || object(opt).value).trim();
+                return "";
+              })
+              .filter((label) => label.length > 0 && label.length <= 2048);
+            if (!options.length) options = undefined;
+          }
+          normalized.push({
+            question: title,
+            ...(options ? { options } : {}),
+            ...(qObj.multiSelect === true || qObj.is_multi_select === true
+              ? { is_multi_select: true }
+              : {}),
+          });
+        }
+        if (normalized.length > 0) pending.set(block.id, { id: block.id, questions: normalized });
+      }
+    } else if (row.type === "user") {
+      const msg = row.message && typeof row.message === "object" ? object(row.message) : undefined;
+      const content = msg?.content;
+      if (Array.isArray(content)) {
+        let hasUserText = false;
+        for (const entry of content) {
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+          const block = object(entry);
+          if (block.type === "tool_result" && typeof block.tool_use_id === "string") {
+            pending.delete(block.tool_use_id);
+          } else if (block.type === "text" && optionalString(block.text).trim()) {
+            hasUserText = true;
+          }
+        }
+        if (hasUserText) pending.clear();
+      } else if (typeof content === "string" && content.trim()) {
+        pending.clear();
+      }
+    }
+  }
+  if (!pending.size) return { controls: "" };
+  const rows = [...pending.values()];
+  const controls = `${rows
+    .map((entry) =>
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: entry.id,
+          name: "ask_question",
+          arguments: JSON.stringify({ questions: entry.questions }),
+        },
+      }),
+    )
+    .join("\n")}\n`;
+  const latest = rows.at(-1);
+  const summary = latest
+    ? latest.questions
+        .map((q) => optionalString(q.question))
+        .filter(Boolean)
+        .join("\n")
+        .slice(0, 1000)
+    : "";
+  return {
+    controls,
+    ...(latest
+      ? {
+          interaction: {
+            kind: "question" as const,
+            id: latest.id,
+            ...(summary ? { question: summary } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+function normalizeNotificationStatus(
+  rawStatus: unknown,
+  pending: DelegatedInteraction | undefined,
+  hasControlQuestion: boolean,
+): string {
+  if (pending?.kind === "approval") return "blocked";
+  if (pending?.kind === "question") return "question";
+  const raw = optionalString(rawStatus) || "idle";
+  if (raw === "waiting_approval" || raw === "needs_attention") return "blocked";
+  if (raw === "waiting_question" || raw === "waiting_for_input" || raw === "question") {
+    return hasControlQuestion ? "question" : "blocked";
+  }
+  return raw;
+}
+
 export async function notificationFacts(binary: string, includeArchived = false): Promise<Json> {
   const records = (await catalogRead()).sessions,
     agents = [
@@ -740,11 +939,15 @@ export async function notificationFacts(binary: string, includeArchived = false)
     if (record.archived && !includeArchived) continue;
     const agent = agents.find(
       (a) =>
-        sameReference(a, record) || (!record.reference && a.terminal_id === record.terminal_id),
+        sameReference(a, record) ||
+        (!record.reference &&
+          Boolean(record.terminal_id) &&
+          a.terminal_id === record.terminal_id &&
+          (!a.agent || a.agent === record.provider)),
     );
     if (!agent || agent.launch_pending) continue;
     const reference = record.reference;
-    const pending = delegatedInteraction(record);
+    let pending = delegatedInteraction(record);
     let controls = "",
       known = true;
     if (reference?.source === "kite:harness" && isManagedProvider(reference.agent)) {
@@ -753,17 +956,13 @@ export async function notificationFacts(binary: string, includeArchived = false)
         const historyPath = join(dir, "history.jsonl");
         if (existsSync(historyPath)) controls = (await questionRecords(historyPath)).toString();
         const state = object(readJson(join(dir, "state.json")));
-        if (state.turn_id && ["done", "failed", "cancelled"].includes(String(state.status))) {
-          const terminal = JSON.stringify({
-            type: "event_msg",
-            payload: {
-              type: state.status === "done" ? "task_complete" : "task_aborted",
-              turn_id: state.turn_id,
-            },
-          });
-          if (!controls.includes(`"turn_id":${JSON.stringify(state.turn_id)}`)) {
-            controls = controls ? `${controls.trimEnd()}\n${terminal}\n` : terminal;
-          }
+        const stateStatus = String(state.status);
+        if (
+          typeof state.turn_id === "string" &&
+          state.turn_id &&
+          (stateStatus === "done" || stateStatus === "failed" || stateStatus === "cancelled")
+        ) {
+          controls = replaceManagedTerminalControl(controls, state.turn_id, stateStatus);
         }
       } catch {
         known = false;
@@ -771,17 +970,30 @@ export async function notificationFacts(binary: string, includeArchived = false)
     }
     if (reference?.agent === "codex") {
       try {
-        const root = join(process.env.CODEX_HOME || join(home(), ".codex"), "sessions");
+        const codexHome = process.env.CODEX_HOME || join(home(), ".codex");
+        const activeRoot = join(codexHome, "sessions");
+        const archivedRoot = join(codexHome, "archived_sessions");
         let file: string | undefined;
         if (reference.kind === "id" && UUID.test(reference.value)) {
-          const sources = historyFiles(root, reference.value);
+          const sources = existsSync(activeRoot) ? historyFiles(activeRoot, reference.value) : [];
           check(sources.length <= 1, "ambiguous source");
           file = sources[0];
+          if (!file && includeArchived && existsSync(archivedRoot)) {
+            const archivedSources = historyFiles(archivedRoot, reference.value);
+            check(archivedSources.length <= 1, "ambiguous source");
+            file = archivedSources[0];
+          }
         } else if (reference.kind === "path") file = reference.value;
         if (file) {
-          const { realpathSync } = await import("node:fs");
+          const resolvedFile = realpathSync(file);
+          const underActive =
+            existsSync(activeRoot) && resolvedFile.startsWith(`${realpathSync(activeRoot)}/`);
+          const underArchived =
+            includeArchived &&
+            existsSync(archivedRoot) &&
+            resolvedFile.startsWith(`${realpathSync(archivedRoot)}/`);
           check(
-            realpathSync(file).startsWith(`${realpathSync(root)}/`) && file.endsWith(".jsonl"),
+            (underActive || underArchived) && file.endsWith(".jsonl"),
             "invalid history source",
           );
           controls = (await questionRecords(file)).toString();
@@ -790,16 +1002,49 @@ export async function notificationFacts(binary: string, includeArchived = false)
         known = false;
       }
     }
+    if (reference?.agent === "claude") {
+      try {
+        const claudeRoot = process.env.CLAUDE_CONFIG_DIR || join(home(), ".claude");
+        let file: string | undefined;
+        if (reference.kind === "path") file = reference.value;
+        else if (reference.kind === "id" && UUID.test(reference.value)) {
+          const projectsDir = join(claudeRoot, "projects");
+          if (existsSync(projectsDir)) {
+            const matches = Array.from(
+              new Bun.Glob(`**/${reference.value}.jsonl`).scanSync({
+                cwd: projectsDir,
+                absolute: true,
+                onlyFiles: true,
+              }),
+            );
+            check(matches.length <= 1, "ambiguous source");
+            file = matches[0];
+          }
+        }
+        if (file) {
+          check(
+            existsSync(claudeRoot) &&
+              realpathSync(file).startsWith(`${realpathSync(claudeRoot)}/`) &&
+              file.endsWith(".jsonl"),
+            "invalid history source",
+          );
+          const claudeState = claudeAskQuestionState(file);
+          controls = claudeState.controls;
+          if (!pending && claudeState.interaction) pending = claudeState.interaction;
+        }
+      } catch {
+        known = false;
+      }
+    }
+    const hasControlQuestion =
+      controls.includes('"ask_question"') ||
+      controls.includes('"Run ask_question"') ||
+      controls.includes('"request_user_input_async"');
     facts.push({
       session_id: record.id,
       title: [...record.title].slice(0, 160).join(""),
       source: `${agent.terminal_id}:${sha256(JSON.stringify(reference ?? {}))}`,
-      status:
-        pending?.kind === "approval"
-          ? "blocked"
-          : pending?.kind === "question"
-            ? "question"
-            : agent.agent_status,
+      status: normalizeNotificationStatus(agent.agent_status, pending, hasControlQuestion),
       revision: agent.state_change_seq ?? 0,
       thread: reference?.value ?? "",
       controls,

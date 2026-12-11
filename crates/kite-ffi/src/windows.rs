@@ -327,6 +327,26 @@ enum Command {
     StopDesktop {
         host_id: String,
     },
+    CaptureDesktopHandoff {
+        host_id: String,
+    },
+    Notifications {},
+    LoadNotification {
+        id: String,
+    },
+    AcknowledgeNotification {
+        id: String,
+        read: bool,
+        alerted: bool,
+    },
+    MarkAllNotificationsRead {},
+    MarkSessionNotificationsRead {
+        host_id: String,
+        session_id: String,
+    },
+    RegisterPushChannel {
+        request: PushRegistrationRequestInfo,
+    },
     ApprovePairing {
         host_id: String,
         pin: String,
@@ -508,6 +528,38 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
             media_target,
         } => core.start_desktop(host_id, media_target).await?,
         StopDesktop { host_id } => core.stop_desktop(host_id).await?,
+        CaptureDesktopHandoff { host_id } => {
+            let handoff = core.capture_desktop_handoff(host_id).await?;
+            return value(json!({
+                "host_id": handoff.host_id,
+                "available": handoff.available,
+                "reason": handoff.reason,
+                "backend": handoff.backend,
+                "display": handoff.display,
+                "active_window_title": handoff.active_window_title,
+                "width": handoff.width,
+                "height": handoff.height,
+                "screenshot_png_base64": handoff.screenshot_png.as_deref().map(|b| STANDARD.encode(b)),
+                "screenshot_sha256": handoff.screenshot_sha256,
+                "captured_ms": handoff.captured_ms,
+            }));
+        }
+        Notifications {} => return value(core.notifications()),
+        LoadNotification { id } => return value(core.load_notification(id).await?),
+        AcknowledgeNotification { id, read, alerted } => {
+            core.acknowledge_notification(id, read, alerted).await?
+        }
+        MarkAllNotificationsRead {} => core.mark_all_notifications_read().await?,
+        MarkSessionNotificationsRead {
+            host_id,
+            session_id,
+        } => {
+            core.mark_session_notifications_read(host_id, session_id)
+                .await?
+        }
+        RegisterPushChannel { request } => {
+            return value(core.register_push_channel(request).await?);
+        }
         ApprovePairing { host_id, pin } => core.approve_pairing(host_id, pin).await?,
         SetTakeover { host_id, enabled } => core.set_takeover(host_id, enabled).await?,
         SynchronizeClipboard { host_id, local } => {
@@ -622,5 +674,62 @@ mod tests {
         let error: Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(error["ok"], false);
         unsafe { kite_windows_buffer_free(buffer) };
+    }
+    #[test]
+    fn snapshot_json_includes_unified_inbox_fields_and_accepts_wave1_commands() {
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.unread_count = 4;
+        snapshot.pending_action_count = 1;
+        snapshot.pending_actions.push(kite_app::InboxPendingAction {
+            host_id: "h1".into(),
+            host_label: "wen-h255".into(),
+            session_id: "s1".into(),
+            session_title: "Refactor".into(),
+            provider: "antigravity".into(),
+            kind: kite_app::InboxPendingActionKind::Question,
+            summary: "Continue?".into(),
+            updated_ms: 777,
+        });
+        let json = value(CoreSnapshot::from(snapshot)).unwrap();
+        assert_eq!(json["unread_count"], 4);
+        assert_eq!(json["pending_action_count"], 1);
+        assert_eq!(json["pending_actions"][0]["host_label"], "wen-h255");
+        assert_eq!(json["pending_actions"][0]["kind"], "Question");
+        assert_eq!(json["pending_actions"][0]["summary"], "Continue?");
+
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"op":"notifications"}"#).unwrap(),
+            Command::Notifications {}
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"op":"mark_all_notifications_read"}"#).unwrap(),
+            Command::MarkAllNotificationsRead {}
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"mark_session_notifications_read","host_id":"h1","session_id":"s1"}"#
+            )
+            .unwrap(),
+            Command::MarkSessionNotificationsRead { host_id, session_id }
+                if host_id == "h1" && session_id == "s1"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"capture_desktop_handoff","host_id":"h1"}"#
+            )
+            .unwrap(),
+            Command::CaptureDesktopHandoff { host_id } if host_id == "h1"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"register_push_channel","request":{"device_id":"win1","channel":"Ntfy","endpoint":"https://ntfy.sh/kite","privacy_mode":"Generic"}}"#
+            )
+            .unwrap(),
+            Command::RegisterPushChannel { request }
+                if request.device_id == "win1"
+                    && request.channel == PushChannelKind::Ntfy
+                    && request.endpoint.as_deref() == Some("https://ntfy.sh/kite")
+                    && request.privacy_mode == PushPrivacyMode::Generic
+        ));
     }
 }

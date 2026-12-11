@@ -81,6 +81,10 @@ internal static class SelfTest
             Check(snapshot.Field("device_key").Text("public_key_openssh").StartsWith("ssh-ed25519 ", StringComparison.Ordinal), "public key missing");
             deviceId = snapshot.Text("device_id"); Check(deviceId.Length > 0, "device_id missing");
             var unchanged = await core.Call(new { op = "snapshot", after_revision = snapshot.Number("revision") }); Check(unchanged.ValueKind == JsonValueKind.Null, "unchanged snapshot transmitted");
+            var inbox = InboxSnapshotSummary.FromSnapshot(snapshot);
+            Check(inbox.PendingActionCount == 0 && inbox.UnreadCount == 0 && inbox.PendingActions.Count == 0, "initial inbox empty");
+            Check((await core.GetNotificationsAsync()).Count == 0, "initial notifications empty");
+            await core.MarkAllNotificationsReadAsync();
             var id = await core.Call(new { op = "save_host", host = new Host("", "fixture.invalid", 22, "fixture", null, null, 47990) });
             await core.Call(new { op = "save_host", host = new Host(id.Text(), "edited.invalid", 2222, "fixture", null, null, 47990) });
             var second = await core.Call(new { op = "save_host", host = new Host("", "other.invalid", 22, "fixture", null, null, 47990) });

@@ -23,7 +23,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -37,9 +37,13 @@ pub use account_usage::{HostAccountUsage, HostAccountUsageStatus};
 mod client;
 pub mod clipboard;
 mod conversation;
+mod desktop_handoff;
 mod images;
 mod recovery;
 pub use client::ClientCore;
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use desktop_handoff::parse_handoff_response;
+pub use desktop_handoff::{DesktopHandoffContext, MAX_HANDOFF_SCREENSHOT_BYTES};
 mod key;
 mod live;
 pub use conversation::{ConversationDelta, ConversationEdit, HistoryStatus, ItemRef, SharedItems};
@@ -59,7 +63,12 @@ use crate::{QuestionAnswer, QuestionPrompt, ResponseActivity};
 pub use key::ConversationKey;
 use key::{AgentKey, agent_source, approval_token, pane_key};
 use live::{CoreState, LiveSession, PendingItem};
-pub use notifications::AgentNotice;
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use notifications::build_push_register_payload;
+pub use notifications::{
+    AgentNotice, InboxPendingAction, InboxPendingActionKind, PushChannel, PushPrivacyMode,
+    PushRegistrationRequest, PushRegistrationStatus,
+};
 use sessions::SessionBook;
 pub use subagent_history::SubagentInspection;
 
@@ -238,6 +247,9 @@ pub struct Snapshot {
     pub failure: Option<Failure>,
     pub notification_revision: u64,
     pub notification_problem: Option<String>,
+    pub pending_actions: Vec<InboxPendingAction>,
+    pub pending_action_count: u32,
+    pub unread_count: u32,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -283,6 +295,9 @@ impl Default for Snapshot {
             failure: None,
             notification_revision: 0,
             notification_problem: None,
+            pending_actions: Vec::new(),
+            pending_action_count: 0,
+            unread_count: 0,
         }
     }
 }
@@ -363,6 +378,7 @@ pub struct AppCore {
     desktop_job: AsyncMutex<Option<DesktopJob>>,
     pending_pair: Mutex<Option<PendingPair>>,
     media: Mutex<Option<Arc<dyn MediaSink>>>,
+    desktop_wanted: AtomicBool,
     generation: AtomicU64,
     desktop_generation: AtomicU64,
     self_weak: std::sync::Weak<AppCore>,
@@ -377,6 +393,7 @@ pub struct AppCore {
     dirty_histories: Arc<Mutex<BTreeSet<String>>>,
     history_cache_written: Arc<Mutex<BTreeMap<String, Instant>>>,
     notifications: Arc<Mutex<notifications::NotificationInbox>>,
+    unread_notifications: Arc<AtomicU32>,
     notification_job: Mutex<Option<JoinHandle<()>>>,
     notification_ready: Arc<AtomicBool>,
     clipboard_mirrors: Mutex<BTreeMap<String, clipboard::Mirror>>,
@@ -495,6 +512,7 @@ impl AppCore {
             desktop_job: AsyncMutex::new(None),
             pending_pair: Mutex::new(None),
             media: Mutex::new(None),
+            desktop_wanted: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             desktop_generation: AtomicU64::new(0),
             paused_processes: base.map(|b| b.paused_processes.clone()).unwrap_or_default(),
@@ -510,6 +528,9 @@ impl AppCore {
                 .map(|b| b.history_cache_written.clone())
                 .unwrap_or_default(),
             notifications: base.map(|b| b.notifications.clone()).unwrap_or_default(),
+            unread_notifications: base
+                .map(|b| b.unread_notifications.clone())
+                .unwrap_or_default(),
             notification_job: Mutex::new(None),
             notification_ready: base
                 .map(|b| b.notification_ready.clone())
@@ -570,7 +591,10 @@ impl AppCore {
                 let book: SessionBook = store.read_document("sessions")?.unwrap_or_default();
                 match store.read_document::<notifications::NotificationInbox>("notifications") {
                     Ok(notices) if notices.as_ref().is_none_or(|inbox|inbox.valid())=>{
-                        *lock(&core.notifications)=notices.unwrap_or_default();
+                        let inbox = notices.unwrap_or_default();
+                        let unread = inbox.unread_count();
+                        *lock(&core.notifications)=inbox;
+                        core.unread_notifications.store(unread, Ordering::SeqCst);
                         core.notification_ready.store(true,Ordering::SeqCst);
                     }
                     _=>core.update(|s|s.notification_problem=Some("Notification storage unavailable; existing file preserved. Chat remains available.".into())),
@@ -738,7 +762,7 @@ impl AppCore {
             s.resources_observed_at = None;
             s.pending_key = None;
         });
-        core.disconnect_inner(false).await?;
+        core.disconnect_inner_mode(false, automatic).await?;
         let generation = core.generation.fetch_add(1, Ordering::SeqCst) + 1;
         core.update(|s| {
             s.connection = if automatic {
@@ -773,7 +797,9 @@ impl AppCore {
                 self.start_notification_sync(connection.clone(), generation);
                 *lock(&self.connected) = Some(connection.clone());
                 self.remember_machine(&connection.host.id, connection.machine.as_deref());
-                self.update(|s| {
+                self.update_state(|state| {
+                    state.live.reset_sync_for_reconnect();
+                    let s = &mut state.snapshot;
                     s.connection_step = ConnectionStep::Agent;
                     s.pending_key = None;
                     s.failure = None;
@@ -799,6 +825,7 @@ impl AppCore {
                 match &prepared {
                     Ok(agents) => self.select(preferred, |s| {
                         s.connection = ConnectionPhase::Connected;
+                        s.failure = None;
                         s.agents = agents.clone();
                         s.connection_step = if agents.first().is_some_and(|a| a.launch_pending) {
                             ConnectionStep::Agent
@@ -809,17 +836,28 @@ impl AppCore {
                     Err(_) => self.update(|s| s.connection = ConnectionPhase::Connected),
                 }
                 self.recovery_attempt.store(0, Ordering::SeqCst);
-                if let Err(e) = prepared {
-                    self.update(|s| {
-                        s.failure = Some(Failure {
-                            code: FailureCode::AgentStart,
-                            details: e.to_string(),
-                            username: connection.host.username.clone(),
-                            trusted: String::new(),
-                            presented: String::new(),
-                        })
-                    });
-                }
+                let initial_agents = match prepared {
+                    Ok(agents) => {
+                        self.ensure_history_source(generation);
+                        if automatic && self.desktop_wanted.load(Ordering::SeqCst) {
+                            self.resume_desktop_watch_only(connection.clone(), generation)
+                                .await;
+                        }
+                        Some(agents)
+                    }
+                    Err(e) => {
+                        self.update(|s| {
+                            s.failure = Some(Failure {
+                                code: FailureCode::AgentStart,
+                                details: e.to_string(),
+                                username: connection.host.username.clone(),
+                                trusted: String::new(),
+                                presented: String::new(),
+                            })
+                        });
+                        None
+                    }
+                };
                 let resource_core = self.clone();
                 let resource_connection = connection.clone();
                 *lock(&self.resource_job) = Some(tokio::spawn(async move {
@@ -829,27 +867,38 @@ impl AppCore {
                 }));
                 let core = self.clone();
                 let task = tokio::spawn(async move {
-                    core.poll_connection(connection, generation).await;
+                    core.poll_connection(connection, generation, initial_agents)
+                        .await;
                 });
                 *lock(&self.poll_job) = Some(task);
             }
             Err(AppError::Ssh(SshError::UnknownHostKey {
                 fingerprint,
                 public_key,
-            })) => self.update(|s| {
-                s.connection = ConnectionPhase::AwaitingTrust;
-                s.pending_key = Some(HostKeyPrompt {
-                    host_id: host.id.clone(),
-                    address: host.address(),
-                    fingerprint,
-                    public_key,
+            })) => {
+                self.desktop_wanted.store(false, Ordering::SeqCst);
+                if let Some(media) = lock(&self.media).take() {
+                    media.set_takeover(false);
+                }
+                self.update(|s| {
+                    s.connection = ConnectionPhase::AwaitingTrust;
+                    s.pending_key = Some(HostKeyPrompt {
+                        host_id: host.id.clone(),
+                        address: host.address(),
+                        fingerprint,
+                        public_key,
+                    });
                 });
-            }),
+            }
             Err(error) => {
                 self.report(&error);
                 if recovery::retryable(&error) {
                     self.schedule_recovery(&host.id, generation);
                 } else {
+                    self.desktop_wanted.store(false, Ordering::SeqCst);
+                    if let Some(media) = lock(&self.media).take() {
+                        media.set_takeover(false);
+                    }
                     if let Err(error) = self.set_connection_intent(None) {
                         self.report(&error);
                     }
@@ -998,7 +1047,12 @@ impl AppCore {
         .await
     }
 
-    async fn poll_connection(self: Arc<Self>, connection: Arc<Connected>, generation: u64) {
+    async fn poll_connection(
+        self: Arc<Self>,
+        connection: Arc<Connected>,
+        generation: u64,
+        mut initial_agents: Option<Vec<Agent>>,
+    ) {
         let mut network_revision = self.network_revision.load(Ordering::SeqCst).wrapping_sub(1);
         loop {
             if self.generation.load(Ordering::SeqCst) != generation {
@@ -1040,9 +1094,13 @@ impl AppCore {
                 self.schedule_recovery(&connection.host.id, generation);
                 return;
             }
-            let agents = tokio::select! {
-                result = tokio::time::timeout(Duration::from_secs(55), self.fetch_agents(&connection)) => result,
-                _ = self.network_wake.notified() => continue,
+            let agents = if let Some(initial) = initial_agents.take() {
+                Ok(Ok(initial))
+            } else {
+                tokio::select! {
+                    result = tokio::time::timeout(Duration::from_secs(55), self.fetch_agents(&connection)) => result,
+                    _ = self.network_wake.notified() => continue,
+                }
             };
             if agents.is_err() && !recovery::probe(&connection.ssh).await {
                 self.schedule_recovery(&connection.host.id, generation);
@@ -1299,13 +1357,18 @@ impl AppCore {
         if self.generation.load(Ordering::SeqCst) != generation || current != Some(true) {
             return;
         }
-        self.update_live(key, |live| {
-            live.agent_output = text;
-            live.approval = approval;
-            live.question = question;
-            live.response_activity = activity;
-            if lock(&self.paused_processes).get(&base) == observed_token.as_ref() {
-                live.agent_pause = pause;
+        self.update_state(|state| {
+            if let Some(live) = state.live.get_mut(key) {
+                live.agent_output = text;
+                live.approval = approval.clone();
+                live.question = question.clone();
+                live.response_activity = activity;
+                if lock(&self.paused_processes).get(&base) == observed_token.as_ref() {
+                    live.agent_pause = pause;
+                }
+            }
+            if question.is_none() && approval.is_none() && agent.agent_status != "blocked" {
+                state.pending_details.remove(&key.conversation);
             }
         });
     }
@@ -1740,6 +1803,13 @@ impl AppCore {
         .await
     }
     async fn disconnect_inner(&self, notify: bool) -> Result<(), AppError> {
+        self.disconnect_inner_mode(notify, false).await
+    }
+    async fn disconnect_inner_mode(
+        &self,
+        notify: bool,
+        preserve_desktop_intent: bool,
+    ) -> Result<(), AppError> {
         if let Some(job) = lock(&self.recovery_job).take() {
             job.abort();
         }
@@ -1748,7 +1818,7 @@ impl AppCore {
         }
         self.flush_history_caches(true)?;
         self.generation.fetch_add(1, Ordering::SeqCst);
-        self.stop_desktop_inner().await;
+        self.stop_desktop_inner(preserve_desktop_intent).await;
         let connect = lock(&self.connect_job).take();
         if let Some(task) = connect {
             task.abort();
@@ -1783,6 +1853,7 @@ impl AppCore {
             s.resources_observed_at = None;
             s.agents.clear();
             s.providers.clear();
+            state.pending_details.clear();
             // Only a saved conversation outlives the panes of this connection.
             if s.selected_session.is_none() {
                 state.selected = None;
@@ -2016,13 +2087,31 @@ impl AppCore {
                     .ok_or_else(|| AppError::State("chat connection unavailable".into()))?;
                 client.interrupt().await?;
                 let runtime = client.runtime();
-                core.update_live(&core.agent_conversation(&c.host.id, agent), |live| {
-                    if core.generation.load(Ordering::SeqCst) == generation
+                let conversation = core.agent_conversation(&c.host.id, agent);
+                core.update_state(|state| {
+                    if core.generation.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    let next_question = runtime.question();
+                    let next_approval = runtime.approval();
+                    if let Some(live) = state.live.get_mut(&conversation)
                         && live.agent.as_ref().is_some_and(|a| a.terminal == id)
                     {
                         live.response_activity = runtime.phase();
-                        live.question = runtime.question();
-                        live.approval = runtime.approval();
+                        live.question = next_question.clone();
+                        live.approval = next_approval.clone();
+                    }
+                    if next_question.is_none() && next_approval.is_none() {
+                        state.pending_details.remove(&conversation.conversation);
+                        if let Some(session) = state
+                            .snapshot
+                            .sessions
+                            .iter_mut()
+                            .find(|s| s.id == conversation.conversation)
+                            && matches!(session.status.as_str(), "blocked" | "question")
+                        {
+                            session.status = "idle".into();
+                        }
                     }
                 });
             } else if provider.terminal {
@@ -2111,9 +2200,33 @@ impl AppCore {
                     .cloned()
                     .ok_or_else(|| AppError::State("approval connection expired".into()))?;
                 client.approve(&request, choice).await?;
-                core.update_live(&core.agent_conversation(&c.host.id, &agent), |live| {
-                    live.approval = None;
-                    live.response_activity = client.runtime().phase();
+                let conversation = core.agent_conversation(&c.host.id, &agent);
+                let next_phase = client.runtime().phase();
+                core.update_state(|state| {
+                    if let Some(live) = state.live.get_mut(&conversation) {
+                        live.approval = None;
+                        live.response_activity = next_phase;
+                    }
+                    if state
+                        .pending_details
+                        .get(&conversation.conversation)
+                        .is_some_and(|d| d.kind == InboxPendingActionKind::Approval)
+                    {
+                        state.pending_details.remove(&conversation.conversation);
+                    }
+                    if let Some(session) = state
+                        .snapshot
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.id == conversation.conversation)
+                        && session.status == "blocked"
+                    {
+                        session.status = if next_phase == ResponseActivity::Idle {
+                            "idle".into()
+                        } else {
+                            "working".into()
+                        };
+                    }
                 });
                 return Ok(());
             }
@@ -2132,8 +2245,27 @@ impl AppCore {
             if !lock(&core.consumed_approvals).insert(token) {
                 return Err(AppError::State("approval was already submitted".into()));
             }
-            core.update_live(&core.agent_conversation(&c.host.id, &agent), |live| {
-                live.approval = None;
+            let conversation = core.agent_conversation(&c.host.id, &agent);
+            core.update_state(|state| {
+                if let Some(live) = state.live.get_mut(&conversation) {
+                    live.approval = None;
+                }
+                if state
+                    .pending_details
+                    .get(&conversation.conversation)
+                    .is_some_and(|d| d.kind == InboxPendingActionKind::Approval)
+                {
+                    state.pending_details.remove(&conversation.conversation);
+                }
+                if let Some(session) = state
+                    .snapshot
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.id == conversation.conversation)
+                    && session.status == "blocked"
+                {
+                    session.status = "working".into();
+                }
             });
             let result = c
                 .api
@@ -2197,17 +2329,44 @@ impl AppCore {
                 .map(|m| m.id.clone())
                 .collect::<BTreeSet<_>>();
             let runtime = client.runtime();
-            core.update_live(&core.agent_conversation(&c.host.id, agent), |live| {
+            let conversation = core.agent_conversation(&c.host.id, agent);
+            core.update_state(|state| {
                 if core.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                live.question = runtime.question();
-                live.response_activity = runtime.phase();
-                live.stage_pending(PendingItem {
-                    item,
-                    previous,
-                    receipt: None,
-                });
+                let next_question = runtime.question();
+                let next_phase = runtime.phase();
+                if let Some(live) = state.live.get_mut(&conversation) {
+                    live.question = next_question.clone();
+                    live.response_activity = next_phase;
+                    live.stage_pending(PendingItem {
+                        item,
+                        previous,
+                        receipt: None,
+                    });
+                }
+                if next_question.is_none() {
+                    if state
+                        .pending_details
+                        .get(&conversation.conversation)
+                        .is_some_and(|d| d.kind == InboxPendingActionKind::Question)
+                    {
+                        state.pending_details.remove(&conversation.conversation);
+                    }
+                    if let Some(session) = state
+                        .snapshot
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.id == conversation.conversation)
+                        && session.status == "question"
+                    {
+                        session.status = if next_phase == ResponseActivity::Idle {
+                            "idle".into()
+                        } else {
+                            "working".into()
+                        };
+                    }
+                }
             });
             Ok(())
         })
@@ -2343,14 +2502,17 @@ impl AppCore {
         let core = self.clone();
         dispatch(async move {
             let _guard = core.operations.lock().await;
-            core.stop_desktop_inner().await;
+            core.stop_desktop_inner(false).await;
             let c = core.connection()?;
             let generation = core.desktop_generation.fetch_add(1, Ordering::SeqCst) + 1;
             let (tx, rx) = watch::channel(false);
+            sink.set_takeover(false);
+            core.desktop_wanted.store(true, Ordering::SeqCst);
             *lock(&core.media) = Some(sink.clone());
             core.update(|s| {
                 s.desktop = Desktop {
                     phase: DesktopPhase::Starting,
+                    takeover: false,
                     ..Desktop::default()
                 };
                 s.failure = None;
@@ -2363,6 +2525,52 @@ impl AppCore {
             Ok(())
         })
         .await
+    }
+    async fn resume_desktop_watch_only(
+        self: &Arc<Self>,
+        c: Arc<Connected>,
+        connection_generation: u64,
+    ) {
+        let mut slot = self.desktop_job.lock().await;
+        if self.generation.load(Ordering::SeqCst) != connection_generation
+            || !self.desktop_wanted.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let Some(sink) = lock(&self.media).clone() else {
+            return;
+        };
+        // Reconnect MUST ALWAYS resume in watch-only mode; never auto-enable takeover.
+        sink.set_takeover(false);
+        if let Some(old) = slot.take() {
+            let _ = old.cancel.send(true);
+            let _ = old.task.await;
+        }
+        if self.generation.load(Ordering::SeqCst) != connection_generation
+            || !self.desktop_wanted.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let desktop_generation = self.desktop_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = watch::channel(false);
+        self.update(|s| {
+            s.desktop = Desktop {
+                phase: DesktopPhase::Starting,
+                takeover: false,
+                ..Desktop::default()
+            };
+            if s.failure
+                .as_ref()
+                .is_some_and(|f| matches!(f.code, FailureCode::Connection | FailureCode::Stream))
+            {
+                s.failure = None;
+            }
+        });
+        let job_core = self.clone();
+        let task = tokio::spawn(async move {
+            job_core.desktop_flow(c, sink, desktop_generation, rx).await;
+        });
+        *slot = Some(DesktopJob { cancel: tx, task });
     }
     async fn desktop_flow(
         self: Arc<Self>,
@@ -2538,6 +2746,12 @@ impl AppCore {
                     s.desktop.rendered = stats.rendered;
                     if stats.rendered > 0 {
                         s.desktop.phase = DesktopPhase::Streaming;
+                        if s.failure
+                            .as_ref()
+                            .is_some_and(|f| f.code == FailureCode::Stream)
+                        {
+                            s.failure = None;
+                        }
                     }
                 });
                 published = std::time::Instant::now();
@@ -2552,6 +2766,9 @@ impl AppCore {
         }
     }
     fn desktop_error(&self, generation: u64, error: &AppError) {
+        if let Some(media) = lock(&self.media).as_ref() {
+            media.set_takeover(false);
+        }
         self.desktop_update(generation, |s| {
             s.desktop.phase = DesktopPhase::Failed;
             s.desktop.pin = None;
@@ -2610,16 +2827,24 @@ impl AppCore {
         let core = self.clone();
         dispatch(async move {
             let _guard = core.operations.lock().await;
-            core.stop_desktop_inner().await;
+            core.desktop_wanted.store(false, Ordering::SeqCst);
+            core.stop_desktop_inner(false).await;
             Ok(())
         })
         .await
     }
-    async fn stop_desktop_inner(&self) {
+    async fn stop_desktop_inner(&self, preserve_intent: bool) {
         self.desktop_generation.fetch_add(1, Ordering::SeqCst);
         *lock(&self.pending_pair) = None;
-        if let Some(media) = lock(&self.media).take() {
-            media.set_takeover(false);
+        if preserve_intent {
+            if let Some(media) = lock(&self.media).as_ref() {
+                media.set_takeover(false);
+            }
+        } else {
+            self.desktop_wanted.store(false, Ordering::SeqCst);
+            if let Some(media) = lock(&self.media).take() {
+                media.set_takeover(false);
+            }
         }
         let job = self.desktop_job.lock().await.take();
         if let Some(job) = job {
@@ -2630,7 +2855,18 @@ impl AppCore {
             let _ = job.cancel.send(true);
             let _ = job.task.await;
         }
-        self.update(|s| s.desktop = Desktop::default());
+        let keep_resume = preserve_intent && self.desktop_wanted.load(Ordering::SeqCst);
+        self.update(|s| {
+            if keep_resume {
+                s.desktop = Desktop {
+                    phase: DesktopPhase::Starting,
+                    takeover: false,
+                    ..Desktop::default()
+                };
+            } else {
+                s.desktop = Desktop::default();
+            }
+        });
     }
 }
 
