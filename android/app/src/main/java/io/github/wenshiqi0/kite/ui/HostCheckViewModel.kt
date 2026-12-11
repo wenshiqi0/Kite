@@ -27,6 +27,9 @@ import io.github.wenshiqi0.kite.core.UploadInfo
 import io.github.wenshiqi0.kite.core.QuestionInfo
 import io.github.wenshiqi0.kite.core.SessionInfo
 import io.github.wenshiqi0.kite.core.QuestionAnswerInfo
+import io.github.wenshiqi0.kite.core.CreateWorktreeRequestInfo
+import io.github.wenshiqi0.kite.core.WorktreeInfo
+import io.github.wenshiqi0.kite.core.WorktreeInventoryInfo
 import io.github.wenshiqi0.kite.media.DesktopInput
 import io.github.wenshiqi0.kite.media.PointerMotion
 import io.github.wenshiqi0.kite.core.ClipboardPlatformInfo
@@ -60,6 +63,8 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     var savingHost by mutableStateOf(false)
         private set
     var updatingMemoryLimit by mutableStateOf(false)
+        private set
+    var refreshingControlRoom by mutableStateOf(false)
         private set
     var externalActivity by mutableStateOf(false)
     var inPip by mutableStateOf(false)
@@ -367,6 +372,24 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             engine.core.connect(host.id)
             if(engine.state.value?.selectedHost==host.id&&engine.state.value?.connection==ConnectionStatus.CONNECTED){settingsVisible=false;hostEditorVisible=false;pendingConnectHost=null}
         }
+    }
+    fun connectHostById(hostId: String) {
+        engine.state.value?.hosts?.find { it.id == hostId }?.let(::connectSaved)
+    }
+    fun refreshControlRoom() {
+        if (refreshingControlRoom) return
+        refreshingControlRoom = true
+        engine.command {
+            try { engine.core.refreshControlRoom() }
+            finally { refreshingControlRoom = false }
+        }
+    }
+    suspend fun listWorktrees(hostId: String): WorktreeInventoryInfo =
+        engine.core.listWorktrees(hostId)
+    suspend fun createWorktree(hostId: String, request: CreateWorktreeRequestInfo): WorktreeInfo =
+        engine.core.createWorktree(hostId, request)
+    suspend fun removeWorktree(hostId: String, path: String, force: Boolean) {
+        engine.core.removeWorktree(hostId, path, force)
     }
     fun openHostDesktop(host: String) = engine.command {
         engine.core.selectHost(host)

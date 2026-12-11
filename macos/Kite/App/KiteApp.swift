@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var workspace: WorkspaceStatusItem?
     private var desktopWindow: NSWindowController?
     private weak var workspaceBeforeDesktop: NSWindow?
+    private var controlRoomWindow: NSWindowController?
     private var hostWindow: NSWindowController?
     private var settingsWindow: NSWindowController?
     private var windowKeyObserver: NSObjectProtocol?
@@ -31,7 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             openDesktop: { [weak self] in self?.showDesktop() },
             openLocalHost: { [weak self] in self?.showLocalHost() },
             openSettings: { [weak self] in self?.showSettings() },
-            openDesktopOperate: { [weak self] in self?.showDesktopAndToggleOperate() }
+            openDesktopOperate: { [weak self] in self?.showDesktopAndToggleOperate() },
+            openControlRoom: { [weak self] in self?.showControlRoom() }
         ))
         workspace = statusItem
         model.onBadgeChange = { [weak statusItem] pending, unread in
@@ -138,6 +140,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    @objc func showControlRoom() {
+        if controlRoomWindow == nil {
+            controlRoomWindow = makeWindow(title: tr("control_room_title"), name: "KiteControlRoom", size: NSSize(width: 700, height: 620),
+                                           content: ControlRoomView(model: model, showsCloseButton: false).preferredColorScheme(.dark))
+        }
+        show(controlRoomWindow)
+    }
+
     @objc func showLocalHost() {
         if hostWindow == nil {
             hostWindow = makeWindow(title: tr("local_host"), name: "KiteLocalHost", size: NSSize(width: 680, height: 760),
@@ -186,6 +196,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         let app = addMenu("Kite")
+        let controlRoom = app.addItem(withTitle: tr("control_room_title"), action: #selector(showControlRoom), keyEquivalent: "r")
+        controlRoom.target = self
+        controlRoom.keyEquivalentModifierMask = [.command, .shift]
         app.addItem(withTitle: tr("settings"), action: #selector(showSettings), keyEquivalent: ",").target = self
         app.addItem(withTitle: tr("local_host"), action: #selector(showLocalHost), keyEquivalent: "").target = self
         app.addItem(.separator())

@@ -145,3 +145,46 @@ func formatDesktopHandoffDraft(
     if trimmed.isEmpty { return block }
     return existingDraft + "\n\n" + block
 }
+
+func terminalBackendLabel(_ backend: TerminalBackendKind) -> String {
+    switch backend {
+    case .herdrTui: tr("terminal_backend_herdr_tui")
+    case .herdrCore: tr("terminal_backend_herdr_core")
+    case .none: tr("terminal_backend_none")
+    }
+}
+
+func terminalBackendColor(_ backend: TerminalBackendKind) -> Color {
+    switch backend {
+    case .herdrTui: .cyan
+    case .herdrCore: .green
+    case .none: .mint
+    }
+}
+
+func memoryPressureLabel(_ pressure: HostMemoryPressure) -> String {
+    switch pressure {
+    case .normal: tr("control_room_pressure_normal")
+    case .warning: tr("control_room_pressure_warning")
+    case .critical: tr("control_room_pressure_critical")
+    case .unknown: tr("control_room_pressure_unknown")
+    }
+}
+
+func memoryPressureColor(_ pressure: HostMemoryPressure) -> Color {
+    switch pressure {
+    case .normal: .green
+    case .warning: .orange
+    case .critical: .red
+    case .unknown: .secondary
+    }
+}
+
+func accountUsageProviderName(_ id: String) -> String {
+    switch id.lowercased() {
+    case "codex": "Codex"
+    case "claude": "Claude"
+    case "antigravity": "Antigravity"
+    default: providerLabel(id)
+    }
+}

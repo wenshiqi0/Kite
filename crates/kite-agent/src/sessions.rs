@@ -41,6 +41,77 @@ pub struct SessionDelegation {
     pub write_lock: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeBackend {
+    HerdrTui,
+    HerdrCore,
+    KiteHarness,
+    Direct,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeAttachment {
+    pub backend: RuntimeBackend,
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitWorkspace {
+    pub repo_name: String,
+    pub repo_root: String,
+    pub branch: String,
+    #[serde(default)]
+    pub linked: bool,
+    #[serde(default)]
+    pub write_locked: bool,
+}
+
+fn runtime_from_agent(agent: &Agent, previous: Option<&RuntimeAttachment>) -> RuntimeAttachment {
+    let source = agent
+        .agent_session
+        .as_ref()
+        .map(|reference| reference.source.as_str())
+        .unwrap_or_default();
+    let raw_handle = if !agent.pane_id.is_empty() {
+        agent.pane_id.as_str()
+    } else {
+        agent.terminal_id.as_str()
+    };
+    let backend = if source == "kite:harness" || raw_handle.starts_with("kite-harness-") {
+        RuntimeBackend::KiteHarness
+    } else if source.starts_with("hc:")
+        || raw_handle.starts_with("hc:")
+        || agent.terminal_id.starts_with("hc:")
+    {
+        RuntimeBackend::HerdrCore
+    } else if raw_handle.starts_with("codex:") {
+        RuntimeBackend::Direct
+    } else if source.starts_with("herdr:") || raw_handle.contains(":p") {
+        RuntimeBackend::HerdrTui
+    } else {
+        RuntimeBackend::Direct
+    };
+    let handle = if backend == RuntimeBackend::HerdrCore {
+        raw_handle
+            .strip_prefix("hc:")
+            .unwrap_or(raw_handle)
+            .to_owned()
+    } else {
+        raw_handle.to_owned()
+    };
+    RuntimeAttachment {
+        backend,
+        handle,
+        workspace_id: (!agent.workspace_id.is_empty()).then(|| agent.workspace_id.clone()),
+        owner_id: previous.and_then(|rt| rt.owner_id.clone()),
+    }
+}
+
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
@@ -74,6 +145,10 @@ pub struct Record {
     pub subagents: Vec<crate::subagents::Subagent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<SessionDelegation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_workspace: Option<GitWorkspace>,
 }
 impl Record {
     pub fn is_delegated_child(&self) -> bool {
@@ -85,10 +160,25 @@ impl Record {
         self.reference
             .as_ref()
             .zip(agent.agent_session.as_ref())
-            .is_some_and(|(a, b)| a == b && a.agent == self.provider)
+            .is_some_and(|(a, b)| a.agent == self.provider && history::references_match(a, b))
             || (self.reference.is_none()
                 && !self.terminal_id.is_empty()
                 && self.terminal_id == agent.terminal_id)
+            || (self.reference.is_none()
+                && self.runtime.as_ref().is_some_and(|runtime| {
+                    if runtime.handle.is_empty() {
+                        return false;
+                    }
+                    let pane_norm = agent.pane_id.strip_prefix("hc:").unwrap_or(&agent.pane_id);
+                    let term_norm = agent
+                        .terminal_id
+                        .strip_prefix("hc:")
+                        .unwrap_or(&agent.terminal_id);
+                    runtime.handle == agent.pane_id
+                        || runtime.handle == agent.terminal_id
+                        || (runtime.backend == RuntimeBackend::HerdrCore
+                            && (runtime.handle == pane_norm || runtime.handle == term_norm))
+                }))
     }
     pub fn draft(
         id: String,
@@ -114,6 +204,8 @@ impl Record {
             agent_name: String::new(),
             subagents: Vec::new(),
             delegation: None,
+            runtime: None,
+            git_workspace: None,
         }
     }
 }
@@ -204,6 +296,7 @@ impl<'a> Repository<'a> {
                 record.pane_id = agent.pane_id.clone();
                 record.workspace_id = agent.workspace_id.clone();
                 record.agent_name = agent.name.clone().unwrap_or_default();
+                record.runtime = Some(runtime_from_agent(agent, record.runtime.as_ref()));
                 if let Some(children) = &agent.subagents {
                     record.subagents = children.iter().cloned().map(Into::into).collect();
                 }
@@ -405,5 +498,85 @@ mod tests {
         assert_ne!(history::key(&a), history::key(&b));
         let draft = Record::draft("draft".into(), "claude".into(), "".into(), None, 5);
         assert!(draft.reference.is_none() && !draft.archived && draft.automatic_title);
+    }
+
+    #[test]
+    fn runtime_and_git_workspace_round_trip_and_cross_source_match_preserves_record_id() {
+        let mut record = Record::draft(
+            history::key(&AgentSession {
+                source: "herdr:codex".into(),
+                agent: "codex".into(),
+                kind: "id".into(),
+                value: "thr-77".into(),
+            }),
+            "codex".into(),
+            "Migration".into(),
+            Some("/home/user/Kite".into()),
+            10,
+        );
+        let original_id = record.id.clone();
+        record.reference = Some(AgentSession {
+            source: "herdr:codex".into(),
+            agent: "codex".into(),
+            kind: "id".into(),
+            value: "thr-77".into(),
+        });
+        record.runtime = Some(RuntimeAttachment {
+            backend: RuntimeBackend::HerdrCore,
+            handle: "t1".into(),
+            workspace_id: Some("default".into()),
+            owner_id: Some("owner-1".into()),
+        });
+        record.git_workspace = Some(GitWorkspace {
+            repo_name: "Kite".into(),
+            repo_root: "/home/user/Kite".into(),
+            branch: "feat/wave2".into(),
+            linked: true,
+            write_locked: true,
+        });
+
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(wire["runtime"]["backend"], "herdr_core");
+        assert_eq!(wire["runtime"]["handle"], "t1");
+        assert_eq!(wire["git_workspace"]["branch"], "feat/wave2");
+        let restored: Record = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored, record);
+
+        let hc_agent: Agent = serde_json::from_value(serde_json::json!({
+            "terminal_id": "hc:t1",
+            "agent": "codex",
+            "agent_status": "idle",
+            "workspace_id": "default",
+            "tab_id": "default:t1",
+            "pane_id": "t1",
+            "revision": 2,
+            "agent_session": {
+                "source": "hc:codex",
+                "agent": "codex",
+                "kind": "id",
+                "value": "thr-77"
+            }
+        }))
+        .unwrap();
+        assert!(restored.matches(&hc_agent));
+        assert_eq!(restored.id, original_id);
+
+        let wrong_provider: Agent = serde_json::from_value(serde_json::json!({
+            "terminal_id": "hc:t2",
+            "agent": "claude",
+            "agent_status": "idle",
+            "workspace_id": "default",
+            "tab_id": "default:t2",
+            "pane_id": "t2",
+            "revision": 2,
+            "agent_session": {
+                "source": "hc:claude",
+                "agent": "claude",
+                "kind": "id",
+                "value": "thr-77"
+            }
+        }))
+        .unwrap();
+        assert!(!restored.matches(&wrong_provider));
     }
 }

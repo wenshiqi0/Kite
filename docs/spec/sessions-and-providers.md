@@ -1,7 +1,7 @@
 # 会话图谱、Provider 接入与交互规范
 
 > 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-08
-> 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)
+> 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. 会话图谱与核心模型（RFC 0027）
 
@@ -12,6 +12,8 @@
 - **引用与分叉**：活引用仅存在于 Kite 目录叠加层；进入 provider 的引用必须是带来源标记的快照。分叉能力按 provider 真实公布呈现（Codex 按轮、Claude 整会话、ACP 快照拷贝），无能力时不显示入口。
 - **本机订阅状态**：阅读状态、置顶、静音归本机 `Subscription`，不回写主机目录。`conversation_revision` 仅是进程内展示增量版本，不得持久化为阅读游标；阅读游标必须基于稳定的 provider Item ID、内容摘要及已验证通知位置。
 - **原始历史只读保留**：任何情况下不得移动或改写 provider 的原始历史文件。
+- **会话身份与终端运行时解耦（RFC 0041）**：`SessionRecord` 的逻辑主身份固定为 `(record.id, reference)`，可选 `runtime: RuntimeAttachment { backend, handle, workspace_id?, owner_id? }` 与历史 `terminal_id` / `pane_id` / `workspace_id` 字段并存以保持零破坏。对原生 `id` 类会话（`codex` / `claude`），跨来源匹配升级为规范三元组 `(agent, kind, value)`（互通 `herdr:*` / `hc:*` / `kite:*`），既有的 `record.id` 与历史投影缓存键（`history::key`）保持不变；`kite:harness`（`antigravity` / `ply` / `dsh`）继续执行严格来源绑定。
+- **项目级 Git Worktree 关联（RFC 0040）**：`Record` / `ConversationSession` 携带可选 `git_workspace { repo_name, repo_root, branch, linked, write_locked }`，由宿主机 `session-facts` 采集并在客户端 `SessionBook` 持久化缓存，用于跨重连与重启保持项目归组与分支状态。
 
 ---
 
@@ -25,6 +27,7 @@
 - 会话列表与操作命令必须显式携带 `host_id` 与 `session_id`，异步执行不得随界面当前选中项漂移目标。
 - 会话排序按主机持久化，默认按创建时间从新到旧，同时支持从旧到新、最近活动和标题；时间相同时以会话 ID 稳定兜底，排序不改变当前选中会话。归档或删除当前选中项后，按操作前顺序选下一条可用会话（末尾选前一条）；操作非选中项不改变当前选中。
 - **跨主机统一收件箱（Inbox）**：Rust `ClientCore` 在快照中统一投影跨全部已连接主机的实时待处理动作（`pending_actions`：`Approval` / `Question`，附带 `host_label`、`session_title`、`provider`、`summary`、`updated_ms`），以及 `pending_action_count` 与耐久通知未读计数 `unread_count`（各耐久 `AgentNotice` 同样动态填充 `host_label`）。用户在任意会话完成审批、回答问题、中断或主机断线时，对应实时待处理动作必须立即清除；提供 `mark_all_notifications_read` 与 `mark_session_notifications_read(host_id, session_id)` 命令供各端复用。
+- **双模终端后端与无 Herdr 优雅降级（RFC 0041）**：Rust 连接主机时按 `HerdrTui`（既有 `herdr 0.9.5` `remote-api-bridge`）→ `HerdrCore`（`herdr-core` / `hc` JSON CLI，优先探测 `herdr-core` 再回退 `hc` 并核验 `--version`，通过 `ls --json` + `get <t> --json` 补全活跃终端 `foreground`/`labels`/`status`、以及 `read --json --` / `send --json <t> --` / `keys --json <t> --` 适配真实 CLI 语义、严格校验句柄/按键/NUL 字符并隔离 `hc:` 句柄命名空间）→ `None`（无 Herdr 模式）探测 `TerminalBackendKind`。无 Herdr 主机不再阻断 SSH 连接，受管 harness（`antigravity` / `ply` / `dsh`）与直连 Codex `app-server` 完整可用，仅对依赖终端的入口如实呈现不可用状态；重连时自动重新检测后端变化。
 
 ### 2.2 自动重连与恢复边界
 

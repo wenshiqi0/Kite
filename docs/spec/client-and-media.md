@@ -1,7 +1,7 @@
 # 客户端分界、通道与多端原生规范
 
 > 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-08
-> 相关提案：[RFC 0001](../../rfcs/0001-architecture.md)、[RFC 0002](../../rfcs/0002-ios.md)、[RFC 0003](../../rfcs/0003-persistent-desktop.md)、[RFC 0004](../../rfcs/0004-chat-desktop-workspace.md)、[RFC 0005](../../rfcs/0005-mobile-operation-and-session-entry.md)、[RFC 0010](../../rfcs/0010-hybrid-input-and-clipboard.md)、[RFC 0011](../../rfcs/0011-compact-desktop-controls.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0016](../../rfcs/0016-desktop-audio.md)、[RFC 0027-mac](../../rfcs/0027-macos-client.md)、[RFC 0028-keychain](../../rfcs/0028-macos-keychain-access.md)、[RFC 0031](../../rfcs/0031-windows-client.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)
+> 相关提案：[RFC 0001](../../rfcs/0001-architecture.md)、[RFC 0002](../../rfcs/0002-ios.md)、[RFC 0003](../../rfcs/0003-persistent-desktop.md)、[RFC 0004](../../rfcs/0004-chat-desktop-workspace.md)、[RFC 0005](../../rfcs/0005-mobile-operation-and-session-entry.md)、[RFC 0010](../../rfcs/0010-hybrid-input-and-clipboard.md)、[RFC 0011](../../rfcs/0011-compact-desktop-controls.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0016](../../rfcs/0016-desktop-audio.md)、[RFC 0027-mac](../../rfcs/0027-macos-client.md)、[RFC 0028-keychain](../../rfcs/0028-macos-keychain-access.md)、[RFC 0031](../../rfcs/0031-windows-client.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. Rust 与原生界面的职责边界
 
@@ -75,7 +75,8 @@
 
 - 有会话工作区的客户端必须以会话作为侧栏入口，统一展示跨主机会话，并将跨主机统一收件箱（Inbox，展示来自 Rust 快照的 `pending_actions`、`pending_action_count` 与 `unread_count`）作为一级入口呈现；点击任意收件箱条目或系统通知仅导航至 `(host_id, session_id)`，不得自动审批、自动作答或自动发送。主机是执行资源，管理入口独立于会话列表。跨机任务按直接父会话关联，打开会话及接管任务使用完整的主机与会话身份。详见[跨主机会话侧栏](network-acp-and-collaboration.md#11-跨主机会话侧栏)。
 - 新建会话界面打开时，必须查询 Rust Core 的[默认选机建议](network-acp-and-collaboration.md#13-基于资源的默认选机)。用户可改选执行主机，当前窗口内的选择保持固定，提交时传入该主机及其可用的 provider。无建议时由用户选择。
-- 额度总览入口与侧栏的主机管理相邻，不依赖当前会话，展示已读回的 provider、额度池、用量窗口、重置和采集时间。Android 以 provider 统一分组，主机作为来源说明；同服务的完全相同读数可合并显示来源，不据此推断同一账户，也不相加额度。不同数值、套餐、重置时间和失败/过期状态保留各自读数，离线或不可用来源另行标明。上游共享池必须明确服务归属，不能误呈现为独立 provider 的订阅额度合并。
+- **统一总控台（Control Room）与账户额度**：Rust `ClientCore` 在 `Snapshot.control_room: ControlRoomSummary` 中跨全部已保存主机实时聚合集群 KPI（主机总数/在线数/运行中/待处理/未读）、选机推荐、每台主机的连接与 `terminal_backend` 状态、工况遥测与资源评分，以及缓存的多供应商额度（Codex / Antigravity / Claude，附带脱敏 `account_label`）；提供 `refresh_control_room()` 命令主动刷新全部已连接主机的遥测与额度。断线或瞬时刷新失败时保留最近已知有效供应商读数并标为过期（`stale`），不丢失缓存；同服务的完全相同读数可合并显示来源，不据此推断同一账户，也不相加额度，Claude 仅按套餐与可用状态诚实展示而不编造剩余百分比。总控台入口与侧栏主机管理相邻（Android 为 `ControlRoomSheet`、macOS 为可缩放 `KiteControlRoom` 独立窗口及 `⌘⇧R` 快捷键、Windows 为侧栏总控台对话框）。
+- **项目级 Git Worktree 与无 Herdr 体验（RFC 0040 / 0041）**：侧栏支持持久化的“按项目分组”切换、展示 `repo@branch` 与 linked / 写锁徽章并支持按仓库或分支检索；新建会话支持通过 `list_worktrees` / `create_worktree` / `remove_worktree` 选择、创建或受保护删除分支工作树（禁止删除主仓库或存在活跃会话的工作树，脏目录须经显式二次确认后以 `force = true` 删除）。主机详情、菜单与总控台清晰标注 `Herdr TUI` / `herdr-core` / `独立 Harness`（`None`）后端徽章；当主机处于无 Herdr 模式时仅提供平静提示且**不得**弹出 Herdr 缺失报错横幅。
 - ViewModel 只做三件事：映射只读快照为 UI 状态、转发用户操作为 Rust 命令、选择本地化文案；不得在 ViewModel 中写网络、协议或业务规则，不得就地修改 Rust 快照。
 - 自动生成的 FFI 绑定禁止手改；所有可见文案放在平台字符串资源中。
 
@@ -95,7 +96,7 @@
 
 - macOS 14+ 原生 SwiftUI/AppKit 客户端，XcodeGen 维护 `macos/project.yml`，同次生成 FFI 绑定。
 - Apple 媒体通过 FFI 共享 `media` 模块 C ABI 回调与不透明整数 handle 传输，由 VideoToolbox 解码、Metal 展示、原生音频播放。
-- 客户端常驻 macOS 状态栏，不显示 Dock 图标或启动主窗口。状态栏图标展示跨主机待处理/未读角标，状态栏面板默认展示跨主机会话列表与一级收件箱入口，并接入 `UNUserNotificationCenter` 系统通知（仅点击导航）；远程桌面按需经工具栏按钮或 `⌘⇧D` 在独立窗口打开，内含 Agent 上下文栏与草稿级“交回 Agent”，关闭桌面只停止串流，收起面板保留 SSH 与会话连接。
+- 客户端常驻 macOS 状态栏，不显示 Dock 图标或启动主窗口。状态栏图标展示跨主机待处理/未读角标，状态栏面板默认展示跨主机会话列表、一级收件箱入口及“按项目分组”切换，并接入 `UNUserNotificationCenter` 系统通知（仅点击导航）；总控台经侧栏入口或 `⌘⇧R` 在独立窗口打开，远程桌面按需经工具栏按钮或 `⌘⇧D` 在独立窗口打开，内含 Agent 上下文栏与草稿级“交回 Agent”，关闭桌面只停止串流，收起面板保留 SSH 与会话连接。
 - 客户端与本机主机双角色独立：本机服务窗口通过结构化 `kite-node` CLI 管理 launchd 用户服务；关闭应用不停止后台节点或 agent。初始化、连接恢复与剪贴板监控由应用生命周期承载，不依附状态栏面板；桌面失焦或关闭立即释放接管输入。
 - 本机开发版采用固定证书签名 + 只安装一次、按需启动的原生钥匙串组件（校验证书与 bundle ID，通过私有管道读写设备 SSH 私钥 `ssh-ed25519` 与串流凭据 `sunshine-identity` 等既定条目），正常读写无弹窗，禁止静默降级或重建设备身份。
 - Mac 正式分发使用只读 DMG，由同一标签的 CI 构建、挂载验证并纳入 Release 清单与校验和；现阶段采用预构建应用加本机固定证书安装入口，必须能从只读卷完成首次配置和升级。升级复用既有证书、钥匙串组件与机内设备私钥/串流凭据，不分发私钥或签名私钥。未完成 Developer ID 签名、公证时必须在安装包与发布说明中明确标注。
@@ -103,7 +104,7 @@
 ### 4.5 Windows（RFC 0031）
 
 - Windows x64 使用 C# / WPF 实现**纯客户端**（支持远程主机管理、独立多主机连接、聊天、审批、问题、附件和远程桌面），**不包含**本机主机角色（不打包 Node、Herdr、Sunshine 或 Bun）。
-- 通过 `kite-ffi` 的进程内 C ABI（同次构建、显式生命周期、捕获 panic，含收件箱、推送通道注册与 `capture_desktop_handoff` 命令）与独立 C 媒体通道通信；原生工作线程执行命令，UI 线程仅呈现；设备 SSH 私钥（`ssh-ed25519`）与串流凭据（`sunshine-identity`）使用当前用户 DPAPI 保存，损坏或解密失败显式报错而不静默重建身份。
+- 通过 `kite-ffi` 的进程内 C ABI（同次构建、显式生命周期、捕获 panic，含收件箱、推送通道注册、`capture_desktop_handoff`、总控台 `control_room`/`refresh_control_room` 与 Git Worktree `list_worktrees`/`create_worktree`/`remove_worktree` 命令）与独立 C 媒体通道通信；原生工作线程执行命令，UI 线程仅呈现；设备 SSH 私钥（`ssh-ed25519`）与串流凭据（`sunshine-identity`）使用当前用户 DPAPI 保存，损坏或解密失败显式报错而不静默重建身份。
 - Linux MinGW 交叉出包与 Windows 实机验收须分开记录。
 
 ### 4.6 Linux 原生主机面板

@@ -14,6 +14,7 @@ use kite_setup::{
     },
     tailscale::inspect_tailscale,
     user_home,
+    workspaces::{add_workspace, inspect_workspaces, remove_workspace},
 };
 use std::{env, io::Read, path::PathBuf, process};
 
@@ -54,6 +55,12 @@ USAGE:
                   [--host-label <LABEL> | --clear-host-label]
                   [--bearer-token-stdin | --bearer-token-file <PATH> | --clear-bearer-token]
                   [--fcm-service-account <PATH> | --clear-fcm-service-account]
+
+  kite-setup workspaces [status | add <DIR> | remove <DIR>] [OPTIONS]
+      Manage allowed workspace roots in ~/.config/kite/workspaces.json (0600) for Git worktrees:
+        status [--config <PATH>] [--acp-unit <PATH>]
+        add <DIR> [--config <PATH>] [--acp-unit <PATH>]
+        remove <DIR> [--config <PATH>] [--acp-unit <PATH>]
 
   kite-setup outline deploy [OPTIONS]
       Install Docker + Tailscale HTTPS reverse proxy (if needed), generate .env &
@@ -351,6 +358,86 @@ fn run_cli(args: Vec<String>) -> Result<()> {
                 }
                 other => Err(SetupError::Config(format!(
                     "unknown `kite-setup push` subcommand: `{other}`"
+                ))),
+            }
+        }
+        "workspaces" => {
+            let home = user_home()?;
+            let sub = args.get(1).map(String::as_str).unwrap_or("status");
+            match sub {
+                "-h" | "--help" | "help" => {
+                    print!("{USAGE}");
+                    Ok(())
+                }
+                "status" => {
+                    let mut config: Option<PathBuf> = None;
+                    let mut acp_unit: Option<PathBuf> = None;
+                    let mut i = 2usize;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--config" => {
+                                let v = take_val(&args, &mut i, "--config")?;
+                                config = Some(expand_tilde(&v, &home));
+                            }
+                            "--acp-unit" => {
+                                let v = take_val(&args, &mut i, "--acp-unit")?;
+                                acp_unit = Some(expand_tilde(&v, &home));
+                            }
+                            other => {
+                                return Err(SetupError::Config(format!(
+                                    "unknown `kite-setup workspaces status` option: `{other}`"
+                                )));
+                            }
+                        }
+                        i += 1;
+                    }
+                    let report = inspect_workspaces(config.as_deref(), acp_unit.as_deref())?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    Ok(())
+                }
+                "add" | "remove" => {
+                    let dir_arg = args.get(2).ok_or_else(|| {
+                        SetupError::Config(format!(
+                            "`kite-setup workspaces {sub}` requires a <DIR> argument"
+                        ))
+                    })?;
+                    if dir_arg.starts_with('-') {
+                        return Err(SetupError::Config(format!(
+                            "`kite-setup workspaces {sub}` requires a <DIR> argument"
+                        )));
+                    }
+                    let dir = expand_tilde(dir_arg, &home);
+                    let mut config: Option<PathBuf> = None;
+                    let mut acp_unit: Option<PathBuf> = None;
+                    let mut i = 3usize;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--config" => {
+                                let v = take_val(&args, &mut i, "--config")?;
+                                config = Some(expand_tilde(&v, &home));
+                            }
+                            "--acp-unit" => {
+                                let v = take_val(&args, &mut i, "--acp-unit")?;
+                                acp_unit = Some(expand_tilde(&v, &home));
+                            }
+                            other => {
+                                return Err(SetupError::Config(format!(
+                                    "unknown `kite-setup workspaces {sub}` option: `{other}`"
+                                )));
+                            }
+                        }
+                        i += 1;
+                    }
+                    let report = if sub == "add" {
+                        add_workspace(&dir, config.as_deref(), acp_unit.as_deref())?
+                    } else {
+                        remove_workspace(&dir, config.as_deref(), acp_unit.as_deref())?
+                    };
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    Ok(())
+                }
+                other => Err(SetupError::Config(format!(
+                    "unknown `kite-setup workspaces` subcommand: `{other}`"
                 ))),
             }
         }

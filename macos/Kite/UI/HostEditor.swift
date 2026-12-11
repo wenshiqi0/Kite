@@ -34,6 +34,7 @@ struct HostEditor: View {
                 TextField(tr("ssh_username"), text: $draft.username)
                 DisclosureGroup(tr("advanced")) {
                     TextField(tr("herdr_path"), text: $draft.herdr)
+                    Text(tr("herdr_optional_hint")).font(.caption).foregroundStyle(.secondary)
                     TextField(tr("stream_address"), text: $draft.streamHost)
                     TextField(tr("sunshine_port"), text: $draft.sunshinePort)
                 }
@@ -143,6 +144,10 @@ struct SessionEditor: View {
                 TextField(tr("session_title"), text: $title)
                 TextField(tr("working_directory"), text: $cwd)
             }.textFieldStyle(.roundedBorder).disabled(saving)
+            if !machine.isEmpty {
+                WorktreePickerSection(model: model, hostId: machine, selectedCwd: $cwd)
+                    .disabled(saving)
+            }
             if failed {
                 Text(model.nativeError ?? tr("action_failed")).font(.caption).foregroundStyle(.orange).lineLimit(3)
             }

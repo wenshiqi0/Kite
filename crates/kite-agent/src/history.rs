@@ -39,6 +39,30 @@ pub fn key(reference: &AgentSession) -> String {
     ))
 }
 
+fn is_portable_source(source: &str) -> bool {
+    source.starts_with("herdr:") || source.starts_with("hc:") || source.starts_with("kite:")
+}
+
+/// Cross-source provider reference matching for runtime-decoupled sessions.
+///
+/// Exact equality always matches. For native `id`-kind Codex and Claude
+/// sessions across `herdr:*`, `hc:*`, and `kite:*` sources, matching compares
+/// `(agent, kind, value)` so existing `record.id` and `history::key` values
+/// stay intact across terminal runtime changes.
+pub fn references_match(a: &AgentSession, b: &AgentSession) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!(a.agent.as_str(), "codex" | "claude")
+        && a.agent == b.agent
+        && a.kind == "id"
+        && b.kind == "id"
+        && !a.value.is_empty()
+        && a.value == b.value
+        && is_portable_source(&a.source)
+        && is_portable_source(&b.source)
+}
+
 pub async fn read(
     ssh: &Session,
     reference: &AgentSession,
@@ -638,6 +662,64 @@ mod transport_tests {
         assert_eq!(
             record_positions(&projected).values().next(),
             Some(&(12345, 0))
+        );
+    }
+
+    #[test]
+    fn cross_source_matching_bridges_herdr_hc_and_kite_without_changing_history_keys() {
+        let herdr_codex = AgentSession {
+            source: "herdr:codex".into(),
+            agent: "codex".into(),
+            kind: "id".into(),
+            value: "thread-42".into(),
+        };
+        let hc_codex = AgentSession {
+            source: "hc:codex".into(),
+            ..herdr_codex.clone()
+        };
+        let kite_codex = AgentSession {
+            source: "kite:codex".into(),
+            ..herdr_codex.clone()
+        };
+        let herdr_claude = AgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            kind: "id".into(),
+            value: "thread-42".into(),
+        };
+        let hc_claude = AgentSession {
+            source: "hc:claude".into(),
+            ..herdr_claude.clone()
+        };
+        let path_ref = AgentSession {
+            kind: "path".into(),
+            ..herdr_codex.clone()
+        };
+        let path_hc = AgentSession {
+            source: "hc:codex".into(),
+            ..path_ref.clone()
+        };
+        let harness = AgentSession {
+            source: "kite:harness".into(),
+            agent: "antigravity".into(),
+            kind: "id".into(),
+            value: "thread-42".into(),
+        };
+        let harness_other = AgentSession {
+            source: "hc:antigravity".into(),
+            ..harness.clone()
+        };
+
+        assert!(references_match(&herdr_codex, &hc_codex));
+        assert!(references_match(&herdr_codex, &kite_codex));
+        assert!(references_match(&hc_codex, &kite_codex));
+        assert!(references_match(&herdr_claude, &hc_claude));
+        assert!(!references_match(&herdr_codex, &herdr_claude));
+        assert!(!references_match(&path_ref, &path_hc));
+        assert!(!references_match(&harness, &harness_other));
+        assert_eq!(
+            key(&herdr_codex),
+            crate::fingerprint("herdr:codex:codex:id:thread-42")
         );
     }
 }

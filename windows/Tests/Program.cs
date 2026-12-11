@@ -118,4 +118,131 @@ Check(Strings.DesktopAgentStatusLabel("idle", true, false, "Waiting") == Strings
 Check(Strings.DesktopAgentStatusLabel("idle", false, true, "Waiting") == Strings.DesktopStatusQuestion, "desktop question label");
 Check(Strings.DesktopAgentStatusLabel("done", false, false, "Idle") == Strings.DesktopStatusCompleted, "desktop completed label");
 
-Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff");
+// Wave 2: Unified Control Room, Claude usage + account_label, Git worktrees, project grouping & Herdr-free backends.
+using (var doc = JsonDocument.Parse("""
+{
+  "connected_hosts": 2,
+  "total_hosts": 3,
+  "working_sessions": 2,
+  "blocked_sessions": 1,
+  "pending_action_count": 1,
+  "unread_count": 4,
+  "recommended_host_id": "h-harness",
+  "hosts": [
+    {
+      "host_id": "h-harness",
+      "host_label": "wen-h255",
+      "address": "wen-h255.ts.net",
+      "connection": "Connected",
+      "terminal_backend": "None",
+      "active_sessions": 2,
+      "working_sessions": 1,
+      "blocked_sessions": 0,
+      "pending_action_count": 0,
+      "unread_count": 1,
+      "placement_score": 92,
+      "telemetry": {
+        "available": true,
+        "sampled_at_ms": 1700000000000,
+        "cpu_percent": 28.4,
+        "memory_used_bytes": 17179869184,
+        "memory_total_bytes": 68719476736,
+        "agent_memory_used_bytes": 4294967296,
+        "agent_memory_limit_bytes": 25769803776,
+        "memory_pressure": "Normal",
+        "can_start_agents": true,
+        "cpu_temp_c": 57.0,
+        "gpu_percent": 15.0,
+        "gpu_temp_c": 44.0,
+        "package_power_watts": 31.5,
+        "profile_label": "balanced"
+      },
+      "account_usage_status": "Ready",
+      "providers_usage": [
+        {
+          "provider": "claude",
+          "account_label": "work-max",
+          "usage": {
+            "status": "Unavailable",
+            "unavailable": "NoData",
+            "loading": false,
+            "stale": false,
+            "plan": "max",
+            "buckets": []
+          }
+        }
+      ],
+      "usage_updated_ms": 1700000000000
+    },
+    {
+      "host_id": "h-hc",
+      "host_label": "wen-mini",
+      "address": "wen-mini.ts.net",
+      "connection": "Connected",
+      "terminal_backend": "HerdrCore",
+      "active_sessions": 1,
+      "working_sessions": 1,
+      "blocked_sessions": 1,
+      "pending_action_count": 1,
+      "unread_count": 3,
+      "placement_score": 74,
+      "telemetry": null,
+      "account_usage_status": "Ready",
+      "providers_usage": [],
+      "usage_updated_ms": null
+    }
+  ]
+}
+"""))
+{
+    var room = ControlRoomSummary.From(doc.RootElement);
+    Check(room.ConnectedHosts == 2 && room.TotalHosts == 3 && room.RecommendedHostId == "h-harness", "control room fleet summary");
+    Check(room.Hosts.Count == 2, "control room hosts count");
+    Check(Strings.TerminalBackendLabel(room.Hosts[0].TerminalBackend) == Strings.TerminalBackendNone, "herdr-free backend label");
+    Check(Strings.TerminalBackendLabel(room.Hosts[1].TerminalBackend) == Strings.TerminalBackendHerdrCore, "herdr-core backend label");
+    Check(Strings.TerminalBackendLabel("HerdrTui") == Strings.TerminalBackendHerdrTui, "herdr-tui backend label");
+    Check(room.Hosts[0].ProvidersUsage[0].Provider == "claude" && room.Hosts[0].ProvidersUsage[0].AccountLabel == "work-max", "claude account label");
+    Check(Strings.ProviderUsageName("claude") == "Claude" && Strings.ProviderUsageName("codex") == "Codex", "provider display names");
+    string telemetryLine = room.Hosts[0].Telemetry!.FormatSummaryLine();
+    Check(telemetryLine.Contains("CPU 28%", StringComparison.Ordinal) && telemetryLine.Contains("16.0/64.0 GiB", StringComparison.Ordinal) && telemetryLine.Contains("GPU 15%", StringComparison.Ordinal), "telemetry summary formatting");
+}
+
+using (var doc = JsonDocument.Parse("""
+{
+  "host_id": "h-harness",
+  "roots": ["/work"],
+  "repos": [
+    {
+      "repo_root": "/work/kite",
+      "repo_name": "Kite",
+      "worktrees": [
+        {"path":"/work/kite","branch":"main","head_sha":"aaa1111","linked":false,"dirty":false,"active_session_ids":[],"write_locked_by":null},
+        {"path":"/work/kite-a","branch":"feat/a","head_sha":"bbb2222","linked":true,"dirty":false,"active_session_ids":["s1"],"write_locked_by":"s1"},
+        {"path":"/work/kite-d","branch":"feat/d","head_sha":"ccc3333","linked":true,"dirty":true,"active_session_ids":[],"write_locked_by":null},
+        {"path":"/work/kite-c","branch":"feat/c","head_sha":"ddd4444","linked":true,"dirty":false,"active_session_ids":[],"write_locked_by":null}
+      ]
+    }
+  ]
+}
+"""))
+{
+    var inv = WorktreeInventory.From(doc.RootElement);
+    Check(inv.Repos.Count == 1 && inv.Repos[0].Worktrees.Count == 4, "parse worktree inventory");
+    var wts = inv.Repos[0].Worktrees;
+    Check(wts[0].RemovalAction == WorktreeRemovalAction.BlockedMain && !wts[0].CanAttemptRemoval, "block main worktree removal");
+    Check(wts[1].RemovalAction == WorktreeRemovalAction.BlockedActiveSessions && !wts[1].CanAttemptRemoval, "block active-session worktree removal");
+    Check(wts[2].RemovalAction == WorktreeRemovalAction.ConfirmDirty && wts[2].CanAttemptRemoval, "require confirmation on dirty worktree");
+    Check(wts[3].RemovalAction == WorktreeRemovalAction.AllowDirect && wts[3].CanAttemptRemoval, "allow clean linked worktree removal");
+}
+
+var wsKiteMain = new GitWorkspaceSummary("Kite", "/work/kite", "main", false, false);
+var wsKiteFeat = new GitWorkspaceSummary("Kite", "/work/kite", "feat/x", true, true);
+var wsDocs = new GitWorkspaceSummary("Docs", "/work/docs", "main", false, false);
+Check(wsKiteFeat.BadgeText.Contains("Kite@feat/x", StringComparison.Ordinal) && wsKiteFeat.BadgeText.Contains(Strings.WorktreeWriteLockedBadge, StringComparison.Ordinal), "git workspace badge");
+var groupedSessions = ProjectGrouping.Group(
+    new[] { ("1", (GitWorkspaceSummary?)wsKiteMain), ("2", null), ("3", wsDocs), ("4", wsKiteFeat) },
+    Strings.ProjectGroupOther,
+    item => item.Item2);
+Check(groupedSessions.Count == 3 && groupedSessions[0].Title == "Kite" && groupedSessions[0].Items.Count == 2 && groupedSessions[1].Title == "Docs" && groupedSessions[2].Title == Strings.ProjectGroupOther, "project grouping order");
+
+Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees");

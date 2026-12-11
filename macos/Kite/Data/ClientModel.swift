@@ -99,6 +99,7 @@ struct InboxNavigationRequest: Identifiable, Equatable {
 final class ClientModel {
     private static let hostAliasesKey = "hostAliases"
     private static let notificationsEnabledKey = "notificationsEnabled"
+    private static let groupByProjectKey = "groupByProject"
     @ObservationIgnored private let defaults: UserDefaults
     private var hostAliases: [String: String]
     private(set) var snapshot: CoreSnapshot?
@@ -131,6 +132,7 @@ final class ClientModel {
     private(set) var busy = false { didSet { refreshChatPaneState() } }
     var draft = ""
     var showArchived = false
+    var groupByProject: Bool { didSet { defaults.set(groupByProject, forKey: Self.groupByProjectKey) } }
     var clipboardEnabled: Bool { didSet { defaults.set(clipboardEnabled, forKey: "clipboardEnabled") } }
     var muted: Bool { didSet { media.audio.muted = muted; defaults.set(muted, forKey: "muted") } }
     var notificationsEnabled: Bool {
@@ -192,10 +194,35 @@ final class ClientModel {
     var destination: Destination { Destination(host: snapshot?.selectedHost, agent: snapshot?.selectedAgent, conversation: snapshot?.conversationContext ?? "") }
     var connected: Bool { snapshot?.connection == .connected }
     var pendingHostKey: HostKeyConfirmation? { snapshot?.pendingHostKey }
+    var controlRoom: ControlRoomSummaryInfo? { snapshot?.controlRoom }
     func recommendSessionHost() -> String? { core?.recommendSessionHost() }
     func workspaceAccountUsage() async throws -> [HostAccountUsageInfo] {
         guard let core else { return [] }
         return try await core.workspaceAccountUsage()
+    }
+    func refreshControlRoom() async throws -> ControlRoomSummaryInfo? {
+        guard let core else { return snapshot?.controlRoom }
+        let summary = try await core.refreshControlRoom()
+        if let latest = try? core.snapshot() { accept(latest) }
+        return summary
+    }
+    func listWorktrees(hostId: String) async throws -> WorktreeInventoryInfo {
+        guard let core else {
+            return WorktreeInventoryInfo(hostId: hostId, roots: [], repos: [])
+        }
+        return try await core.listWorktrees(hostId: hostId)
+    }
+    func createWorktree(hostId: String, request: CreateWorktreeRequestInfo) async throws -> WorktreeInfo {
+        guard let core else {
+            throw NSError(domain: "Kite", code: 1, userInfo: [NSLocalizedDescriptionKey: tr("worktree_create_failed")])
+        }
+        return try await core.createWorktree(hostId: hostId, request: request)
+    }
+    func removeWorktree(hostId: String, path: String, force: Bool) async throws {
+        guard let core else {
+            throw NSError(domain: "Kite", code: 1, userInfo: [NSLocalizedDescriptionKey: tr("worktree_remove_failed")])
+        }
+        try await core.removeWorktree(hostId: hostId, path: path, force: force)
     }
     var recovering: Bool { snapshot?.connection == .reconnecting }
     var desktopOperating: Bool { desktopOperationRequested && snapshot?.desktop.takeover == true }
@@ -296,6 +323,7 @@ final class ClientModel {
         self.core = core
         self.systemNotifications = systemNotifications ?? MacSystemNotificationCenter()
         hostAliases = defaults.dictionary(forKey: Self.hostAliasesKey) as? [String: String] ?? [:]
+        groupByProject = defaults.bool(forKey: Self.groupByProjectKey)
         clipboardEnabled = defaults.bool(forKey: "clipboardEnabled")
         muted = defaults.bool(forKey: "muted")
         notificationsEnabled = defaults.object(forKey: Self.notificationsEnabledKey) as? Bool ?? true

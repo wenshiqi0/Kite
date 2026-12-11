@@ -1,7 +1,7 @@
 # 主机节点、资源预算与运维能力规范
 
 > 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-08
-> 相关提案：[RFC 0014](../../rfcs/0014-linux-host-node.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0017](../../rfcs/0017-agent-notifications.md)、[RFC 0018](../../rfcs/0018-live-node-upgrade.md)、[RFC 0019](../../rfcs/0019-agent-docs-and-linux-desktop.md)、[RFC 0022](../../rfcs/0022-host-resources-and-agent-budget.md)、[RFC 0028-docker](../../rfcs/0028-docker-linux-host.md)、[RFC 0029](../../rfcs/0029-macos-host.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)
+> 相关提案：[RFC 0014](../../rfcs/0014-linux-host-node.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0017](../../rfcs/0017-agent-notifications.md)、[RFC 0018](../../rfcs/0018-live-node-upgrade.md)、[RFC 0019](../../rfcs/0019-agent-docs-and-linux-desktop.md)、[RFC 0022](../../rfcs/0022-host-resources-and-agent-budget.md)、[RFC 0028-docker](../../rfcs/0028-docker-linux-host.md)、[RFC 0029](../../rfcs/0029-macos-host.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. 主机节点架构（Linux & macOS）
 
@@ -51,8 +51,9 @@
 
 ### 4.1 主机账户额度
 
-- 客户端通过已连接主机的 Kite Node 读取额度总览，Rust 最多并行读取四台主机。主机按本机配置分别查询 Codex 和 Antigravity 已有的只读额度来源。额度查询不绑定会话、创建线程或启动模型轮次。
-- Node 在内存中批量缓存额度。同一 Node 在五分钟内的总览请求共用一次刷新，首次读取、缓存到期后的读取才访问供应商。查询失败时保留上次已知窗口并标记为旧数据。已过重置时间的旧窗口仍按最后一次观察展示。
+- 客户端通过已连接主机的 Kite Node 读取额度总览，Rust 最多并行读取四台主机。主机按本机配置分别查询 Codex、Antigravity 与 Claude 的只读额度来源：其中 Claude 通过 `claude auth status --json`（有界超时）只读探测套餐标识与认证状态，诚实映射 `noAccount` / `unsupportedAuth` / `noData` 与 `plan` 而不编造剩余百分比，并严格剥离 `email`、`orgId`、`orgName` 与凭据。额度查询不绑定会话、创建线程或启动模型轮次。
+- 主机支持私有本地别名文件 `~/.config/kite/account-labels.json`（常规非符号链接文件、严格 `0600` 权限、标签长度 `1..=48` 且拒绝 `@` 与控制字符），为 Codex / Antigravity / Claude 返回脱敏的 `accountLabel` 供总控台展示；非法或放宽权限的文件 fail-closed 忽略，绝不泄露真实邮箱或组织标识。
+- Node 在内存中批量缓存额度。同一 Node 在五分钟内的总览请求共用一次刷新，首次读取、缓存到期后的读取才访问供应商。查询失败时保留上次已知窗口并标记为旧数据（`stale`）。已过重置时间的旧窗口仍按最后一次观察展示。
 - 返回有界、结构化的供应商额度、窗口、时间和状态。账户邮箱、凭据与重置卡标识不随额度传输。原有会话内的额度仍按该会话 owner 的账户显示。
 
 ---
@@ -74,3 +75,11 @@
 - Linux X11 桌面动作由应用层校验与选择目标，Bun/TypeScript 平台适配器实现具体观测、输入与 `argv` 级进程启动（禁止经 shell 自动解释命令）。
 - 截图保存为私有制品并以标准 PNG 图像块返回，不得用 base64 文本消耗模型上下文；无视觉能力的消费者必须如实声明限制。
 - 客户端 Chat ↔ Desktop 交接通过独立只读主机命令 `kite-node desktop-handoff`（别名 `kite-node desktop handoff`）返回有界 JSON 上下文（活动窗口元数据、尺寸、可选 `<= 2 MiB` PNG base64 与 SHA-256 及 `captured_ms`，在 macOS 或缺少 `DISPLAY`/X11 时优雅返回 `available: false`）；该命令**不得**暴露到 MCP `kite_desktop` 工具中，以防止 base64 数据污染 agent 模型上下文。
+
+---
+
+## 7. 项目级 Git Worktree 工作区与节点能力通告（RFC 0040 / 0041）
+
+- **白名单工作区根路径**：`kite-setup workspaces {status|add <DIR>|remove <DIR>}` 管理私有 `~/.config/kite/workspaces.json`（非符号链接常规文件、严格 `0600` 权限、最多 32 个绝对路径，拒绝 `..` 与控制字符）；该文件不存在时兼容只读回退 `~/.config/systemd/user/kite-acp.service` 的 `--workspace` 参数，不得在无白名单时扫描整个 `$HOME` 或 `/`。
+- **受保护 Git Worktree API**：`kite-node worktrees {list|create|remove}` 与对应私有 IPC 仅操作白名单根路径下的 Git 仓库，执行 `realpath` + `within()` 越界校验、`lstat` 悬空符号链接拒绝、`git check-ref-format --branch` 分支名校验与每仓库 `flock` 串行化；严禁删除主仓库根目录（`isMain`）或存在未归档活跃会话的工作树，脏工作树默认 fail-closed 拒绝删除（仅在显式 `force: true` 时允许）。
+- **节点能力与终端后端通告**：`kite-node version` 与 `status` 显式暴露 `worktreeApi: 1`、`terminalBackends: ["herdr_tui", "herdr_core", "none"]` 与实时探测的 `terminalBackend`。无 Herdr 主机允许配置 `configuration.herdr.executable: null` 并正常运行受管 harness / 直连 Codex；启用 `herdr_core` 时优先探测并规范校验可信 `PATH` 内的 `herdr-core` / `hc` 可执行文件（核验 `--version` 匹配 `hc [0-9]*` 或 `herdr-core [0-9]*`），禁止 `--herdr` 传入任意非受信任路径。

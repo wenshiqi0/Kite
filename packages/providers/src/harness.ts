@@ -258,6 +258,12 @@ export function harnessAgent(info: HarnessInfo, state: ObjectValue): ObjectValue
     launch_pending: false,
     interactive_ready: true,
     agent_session: { source: "kite:harness", agent: info.provider, kind: "id", value: info.thread },
+    runtime: {
+      backend: "kite_harness",
+      handle: terminal,
+      workspace_id: terminal,
+      owner_id: info.thread,
+    },
   };
 }
 export async function harnessAgents(records: SessionRecord[]): Promise<ObjectValue[]> {

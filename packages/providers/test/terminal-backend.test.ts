@@ -1,0 +1,370 @@
+import { afterAll, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { catalogRead, catalogWrite, markSessionDeleted, sessionDeleted } from "../src/catalog";
+import {
+  detectTerminalBackend,
+  isValidOwnerHandle,
+  normalizeRuntimeAttachment,
+  probeHerdrCoreVersion,
+  rawTerminalRequest,
+} from "../src/terminal-backend";
+
+const root = mkdtempSync(join(tmpdir(), "kite-terminal-backend-"));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+function makeHcFixture(name = "herdr-core"): { binary: string; logFile: string } {
+  const dir = mkdtempSync(join(root, "hc-"));
+  const binary = join(dir, name);
+  const logFile = join(dir, "calls.jsonl");
+  writeFileSync(
+    binary,
+    `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
+if (args[0] === "--version") {
+  console.log("hc 0.1.23");
+  process.exit(0);
+}
+if (args[0] === "ls" && args[1] === "--json") {
+  console.log(JSON.stringify({
+    hidden_finished: 0,
+    terminals: [
+      {
+        address: "t1",
+        name: "codex-work",
+        cwd: "/ws/demo",
+        agent: "bash",
+        state: "live",
+        turn: 7
+      },
+      {
+        address: "t2",
+        name: "plain-shell",
+        cwd: "/ws/demo",
+        agent: "bash",
+        state: "live",
+        turn: 0
+      },
+      {
+        address: "t9",
+        name: "done-shell",
+        cwd: "/ws/demo",
+        agent: "bash",
+        state: "finished",
+        turn: 2
+      }
+    ]
+  }));
+  process.exit(0);
+}
+if (args[0] === "get" && args[2] === "--json") {
+  if (args[1] === "missing") {
+    console.error(JSON.stringify({ error: { kind: "not_found", message: 'no terminal "missing"' } }));
+    process.exit(3);
+  }
+  if (args[1] === "t1") {
+    console.log(JSON.stringify({
+      address: "t1",
+      pid: 4242,
+      argv: ["/bin/bash"],
+      cwd: "/ws/demo",
+      state: "live",
+      status: { app: "codex", state: "blocked" },
+      labels: { kite_agent: "codex", kite_session_id: "11111111-2222-3333-4444-555555555555" },
+      foreground: { pid: 4243, name: "codex", argv: ["codex", "--remote", "unix:///tmp/c.sock"], cwd: "/ws/demo" },
+      turn: 7
+    }));
+    process.exit(0);
+  }
+  console.log(JSON.stringify({
+    address: args[1],
+    pid: 4242,
+    argv: ["/bin/bash"],
+    cwd: "/ws/demo",
+    state: "live",
+    status: null,
+    labels: {},
+    foreground: { pid: 4242, name: "bash", argv: ["/bin/bash"], cwd: "/ws/demo" },
+    turn: 0
+  }));
+  process.exit(0);
+}
+if (args[0] === "run" && args.includes("--bg") && args.includes("--no-parent") && args.includes("--json")) {
+  const nameIdx = args.indexOf("--name");
+  if (nameIdx >= 0 && args[nameIdx + 1] === "taken-name") {
+    console.error(JSON.stringify({ error: { kind: "name_taken", message: 'name "taken-name" already in use' } }));
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    address: nameIdx >= 0 ? "t3" : "t4",
+    agent: "bash",
+    cwd: "/ws/demo",
+    name: nameIdx >= 0 ? args[nameIdx + 1] : null,
+    state: "live",
+    turn: 0
+  }));
+  process.exit(0);
+}
+if (args[0] === "send" && args[1] === "--json" && args[3] === "--") {
+  console.log(JSON.stringify({ started: null, status: null, turn: 0 }));
+  process.exit(0);
+}
+if (args[0] === "label") {
+  console.log(JSON.stringify({ address: args[1], labels: {} }));
+  process.exit(0);
+}
+console.error("unknown hc args: " + JSON.stringify(args));
+process.exit(2);
+`,
+  );
+  chmodSync(binary, 0o700);
+  return { binary, logFile };
+}
+
+test("detects backend kind (hc and herdr-core) and validates owner handles + runtime attachments", () => {
+  expect(detectTerminalBackend("none")).toBe("none");
+  expect(detectTerminalBackend("")).toBe("none");
+  expect(detectTerminalBackend(undefined)).toBe("none");
+  expect(detectTerminalBackend("/usr/local/bin/hc")).toBe("herdr_core");
+  expect(detectTerminalBackend("/home/user/.local/bin/herdr-core")).toBe("herdr_core");
+  expect(detectTerminalBackend("/usr/local/bin/herdr")).toBe("herdr_tui");
+
+  expect(isValidOwnerHandle("w1:p1")).toBe(true);
+  expect(isValidOwnerHandle("hc:t1")).toBe(true);
+  expect(isValidOwnerHandle("codex:11111111-2222-3333-4444-555555555555")).toBe(true);
+  expect(isValidOwnerHandle("../bad")).toBe(false);
+  expect(isValidOwnerHandle("codex:not-a-uuid")).toBe(false);
+
+  expect(
+    normalizeRuntimeAttachment({
+      backend: "herdr_core",
+      handle: "t1",
+      workspace_id: "hc",
+      owner_id: "owner-1",
+    }),
+  ).toEqual({
+    backend: "herdr_core",
+    handle: "t1",
+    workspace_id: "hc",
+    owner_id: "owner-1",
+  });
+  expect(() => normalizeRuntimeAttachment({ backend: "unknown", handle: "t1" })).toThrow();
+});
+
+test("Herdr-free none mode degrades gracefully without spawning a binary", async () => {
+  expect(await rawTerminalRequest("none", { id: "r1", method: "agent.list", params: {} })).toEqual({
+    id: "r1",
+    result: { agents: [] },
+  });
+  const missing = await rawTerminalRequest("", {
+    id: "r2",
+    method: "pane.process_info",
+    params: { pane_id: "w1:p1" },
+  });
+  expect((missing.error as Record<string, unknown>).code).toBe("not_found");
+});
+
+test("herdr-core 0.1.23 adapter uses ls/get/run/send(--)/label and normalizes address, status, and plain shells", async () => {
+  const { binary, logFile } = makeHcFixture("herdr-core");
+  expect(await probeHerdrCoreVersion(binary)).toBe("hc 0.1.23");
+
+  const list = await rawTerminalRequest(binary, { id: "1", method: "agent.list", params: {} });
+  const agents = (list.result as Record<string, unknown>).agents as Record<string, unknown>[];
+  expect(agents).toHaveLength(3);
+  // Real `hc ls` omits labels/foreground/object status; agent.list enriches via `hc get <addr> --json`
+  expect(agents[0]).toMatchObject({
+    terminal_id: "hc:t1",
+    pane_id: "hc:t1",
+    agent: "codex",
+    agent_status: "blocked",
+    interactive_ready: true,
+    revision: 7,
+    cwd: "/ws/demo",
+    agent_session: {
+      source: "hc:codex",
+      agent: "codex",
+      kind: "id",
+      value: "11111111-2222-3333-4444-555555555555",
+    },
+    runtime: {
+      backend: "herdr_core",
+      handle: "t1",
+      workspace_id: "hc",
+    },
+  });
+  // Plain bash shell with state="live" & no OSC 7501 status must be agent=null, status="idle"
+  expect(agents[1]).toMatchObject({
+    terminal_id: "hc:t2",
+    agent: null,
+    agent_status: "idle",
+    interactive_ready: true,
+  });
+  // Finished terminal must have status="done" and interactive_ready=false
+  expect(agents[2]).toMatchObject({
+    terminal_id: "hc:t9",
+    agent: null,
+    agent_status: "done",
+    interactive_ready: false,
+  });
+
+  const proc = await rawTerminalRequest(binary, {
+    id: "2",
+    method: "pane.process_info",
+    params: { pane_id: "hc:t2" },
+  });
+  expect((proc.result as Record<string, unknown>).process_info).toMatchObject({
+    shell_pid: 4242,
+    foreground_process_group_id: 4242,
+    cwd: "/ws/demo",
+  });
+
+  const notFound = await rawTerminalRequest(binary, {
+    id: "3",
+    method: "pane.process_info",
+    params: { pane_id: "hc:missing" },
+  });
+  expect((notFound.error as Record<string, unknown>).code).toBe("not_found");
+
+  const created = await rawTerminalRequest(binary, {
+    id: "4",
+    method: "workspace.create",
+    params: { cwd: "/ws/demo", label: "Kite Codex Session!" },
+  });
+  expect((created.result as Record<string, unknown>).root_pane).toEqual({
+    pane_id: "hc:t3",
+    terminal_id: "hc:t3",
+  });
+
+  // Duplicate `--name` (`name_taken`) retries cleanly without `--name`
+  const retryUnnamed = await rawTerminalRequest(binary, {
+    id: "4b",
+    method: "workspace.create",
+    params: { cwd: "/ws/demo", label: "taken-name" },
+  });
+  expect((retryUnnamed.result as Record<string, unknown>).root_pane).toEqual({
+    pane_id: "hc:t4",
+    terminal_id: "hc:t4",
+  });
+
+  const started = await rawTerminalRequest(binary, {
+    id: "5",
+    method: "agent.start",
+    params: {
+      pane_id: "hc:t3",
+      name: "kite-codex-1234",
+      kind: "codex",
+      args: ["--remote", "unix:///tmp/a.sock"],
+    },
+  });
+  expect((started.result as Record<string, unknown>).agent).toMatchObject({
+    pane_id: "hc:t3",
+    agent: "codex",
+    runtime: { backend: "herdr_core", handle: "t3", workspace_id: "hc" },
+  });
+
+  const calls = readFileSync(logFile, "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l) as string[]);
+  expect(calls.some((c) => c[0] === "ls" && c[1] === "--json")).toBe(true);
+  expect(calls.some((c) => c[0] === "get" && c[1] === "t1" && c[2] === "--json")).toBe(true);
+  expect(
+    calls.some(
+      (c) =>
+        c[0] === "run" &&
+        c.includes("--bg") &&
+        c.includes("--no-parent") &&
+        c.includes("--json") &&
+        c.includes("kite-codex-session"),
+    ),
+  ).toBe(true);
+  // Real `hc send` presses Enter itself and uses `--` separator; never send an extra `hc keys Enter`
+  expect(
+    calls.some((c) => c[0] === "send" && c[1] === "--json" && c[2] === "t3" && c[3] === "--"),
+  ).toBe(true);
+  expect(calls.some((c) => c[0] === "keys")).toBe(false);
+});
+
+test("catalog preserves runtime attachment across legacy CAS writes and fences cross-source deletion", async () => {
+  const prevHome = process.env.HOME;
+  const fakeHome = mkdtempSync(join(root, "catalog-home-"));
+  process.env.HOME = fakeHome;
+  try {
+    const thread = "22222222-3333-4444-5555-666666666666";
+    const id = "b".repeat(32);
+    const first = await catalogWrite({
+      revision: 0,
+      sessions: [
+        {
+          id,
+          provider: "codex",
+          title: "Decoupled session",
+          cwd: "/ws/demo",
+          archived: false,
+          reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+          runtime: { backend: "herdr_core", handle: "t1", workspace_id: "hc", owner_id: thread },
+        },
+      ],
+    });
+    expect("conflict" in first).toBe(false);
+
+    // Legacy client omitting `runtime` must preserve previous `runtime`
+    const second = await catalogWrite({
+      revision: 1,
+      sessions: [
+        {
+          id,
+          provider: "codex",
+          title: "Renamed by legacy client",
+          cwd: "/ws/demo",
+          archived: false,
+          reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+        },
+      ],
+    });
+    expect("conflict" in second).toBe(false);
+    const loaded = await catalogRead();
+    expect(loaded.sessions[0]?.runtime).toEqual({
+      backend: "herdr_core",
+      handle: "t1",
+      workspace_id: "hc",
+      owner_id: thread,
+    });
+
+    // Deleting a herdr:codex session also fences hc:codex and kite:codex rediscovery
+    markSessionDeleted({
+      id,
+      provider: "codex",
+      title: "Decoupled session",
+      cwd: "/ws/demo",
+      archived: false,
+      reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+    });
+    expect(
+      sessionDeleted({
+        id: "c".repeat(32),
+        provider: "codex",
+        title: "Rediscovered under hc",
+        cwd: "/ws/demo",
+        archived: false,
+        reference: { source: "hc:codex", agent: "codex", kind: "id", value: thread },
+      }),
+    ).toBe(true);
+    expect(
+      sessionDeleted({
+        id: "d".repeat(32),
+        provider: "codex",
+        title: "Rediscovered direct",
+        cwd: "/ws/demo",
+        archived: false,
+        reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
+      }),
+    ).toBe(true);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+  }
+});

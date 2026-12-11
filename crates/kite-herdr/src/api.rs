@@ -205,6 +205,83 @@ impl Api {
     }
 }
 
+/// Active terminal backend client for a connected host.
+///
+/// Supports Herdr TUI (`herdr 0.9.5`), `herdr-core` (`hc`), or Herdr-free
+/// (`None`) hosts where only `kite:harness` providers and host services run.
+#[derive(Clone)]
+pub enum TerminalClient {
+    HerdrTui(Arc<Api>),
+    HerdrCore(Arc<crate::hc::HcClient>),
+    None,
+}
+
+impl TerminalClient {
+    pub fn kind(&self) -> crate::TerminalBackendKind {
+        match self {
+            Self::HerdrTui(_) => crate::TerminalBackendKind::HerdrTui,
+            Self::HerdrCore(_) => crate::TerminalBackendKind::HerdrCore,
+            Self::None => crate::TerminalBackendKind::None,
+        }
+    }
+
+    pub fn api(&self) -> Option<&Arc<Api>> {
+        match self {
+            Self::HerdrTui(api) => Some(api),
+            Self::HerdrCore(_) | Self::None => None,
+        }
+    }
+
+    pub async fn agents(&self) -> Result<Vec<Agent>, ApiError> {
+        match self {
+            Self::HerdrTui(api) => api.agents().await,
+            Self::HerdrCore(hc) => hc.agents().await,
+            Self::None => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn read_agent(&self, target: &str) -> Result<String, ApiError> {
+        match self {
+            Self::HerdrTui(api) => api.read_agent(target).await,
+            Self::HerdrCore(hc) => hc.read_agent(target).await,
+            Self::None => Err(ApiError::Remote {
+                code: "terminal_backend_unavailable".into(),
+                details: "host connected in Herdr-free mode".into(),
+            }),
+        }
+    }
+
+    pub async fn read_pane(&self, pane: &str) -> Result<String, ApiError> {
+        match self {
+            Self::HerdrTui(api) => api.read_pane(pane).await,
+            Self::HerdrCore(hc) => hc.read_pane(pane).await,
+            Self::None => Ok(String::new()),
+        }
+    }
+
+    pub async fn prompt_agent(&self, target: &str, text: &str) -> Result<(), ApiError> {
+        match self {
+            Self::HerdrTui(api) => api.prompt_agent(target, text).await,
+            Self::HerdrCore(hc) => hc.prompt_agent(target, text).await,
+            Self::None => Err(ApiError::Remote {
+                code: "terminal_backend_unavailable".into(),
+                details: "terminal prompting requires Herdr TUI or herdr-core".into(),
+            }),
+        }
+    }
+
+    pub async fn send_keys(&self, target: &str, keys: &[String]) -> Result<(), ApiError> {
+        match self {
+            Self::HerdrTui(api) => api.send_keys(target, keys).await,
+            Self::HerdrCore(hc) => hc.send_keys(target, keys).await,
+            Self::None => Err(ApiError::Remote {
+                code: "terminal_backend_unavailable".into(),
+                details: "terminal key input requires Herdr TUI or herdr-core".into(),
+            }),
+        }
+    }
+}
+
 async fn read_response(reader: impl AsyncRead + Unpin, id: &str) -> Result<Value, ApiError> {
     let mut reader = BufReader::new(reader.take(MAX_RESPONSE + 1));
     let mut bytes = Vec::new();

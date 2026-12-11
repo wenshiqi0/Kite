@@ -15,6 +15,129 @@ impl Observer for WorkspaceObserver {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControlRoomTelemetrySummary {
+    pub available: bool,
+    pub sampled_at_ms: u64,
+    pub cpu_percent: Option<f64>,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub agent_memory_used_bytes: u64,
+    pub agent_memory_limit_bytes: u64,
+    pub memory_pressure: crate::resources::MemoryPressure,
+    pub can_start_agents: bool,
+    pub cpu_temp_c: Option<f64>,
+    pub gpu_percent: Option<f64>,
+    pub gpu_temp_c: Option<f64>,
+    pub package_power_watts: Option<f64>,
+    pub profile_label: Option<String>,
+}
+
+impl ControlRoomTelemetrySummary {
+    fn from_resources(resources: &crate::resources::HostResources) -> Self {
+        let point = resources.to_telemetry_point();
+        Self {
+            available: resources.available,
+            sampled_at_ms: resources.sampled_at_ms,
+            cpu_percent: resources.cpu_percent,
+            memory_used_bytes: point.memory_used_bytes,
+            memory_total_bytes: resources.memory_total_bytes,
+            agent_memory_used_bytes: resources.agent_memory_used_bytes,
+            agent_memory_limit_bytes: resources.agent_memory_limit_bytes,
+            memory_pressure: resources.memory_pressure,
+            can_start_agents: resources.can_start_agents,
+            cpu_temp_c: resources.cpu_temp_c,
+            gpu_percent: point.gpu_percent,
+            gpu_temp_c: point.gpu_temp_c,
+            package_power_watts: resources.package_power_watts,
+            profile_label: point.profile_label,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlRoomHostSummary {
+    pub host_id: String,
+    pub host_label: String,
+    pub address: String,
+    pub connection: ConnectionPhase,
+    pub terminal_backend: TerminalBackendKind,
+    pub active_sessions: u32,
+    pub working_sessions: u32,
+    pub blocked_sessions: u32,
+    pub pending_action_count: u32,
+    pub unread_count: u32,
+    pub placement_score: Option<u32>,
+    pub telemetry: Option<ControlRoomTelemetrySummary>,
+    pub account_usage_status: HostAccountUsageStatus,
+    pub providers_usage: Vec<AccountUsageRow>,
+    pub usage_updated_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControlRoomSummary {
+    pub connected_hosts: u32,
+    pub total_hosts: u32,
+    pub working_sessions: u32,
+    pub blocked_sessions: u32,
+    pub pending_action_count: u32,
+    pub unread_count: u32,
+    pub recommended_host_id: Option<String>,
+    pub hosts: Vec<ControlRoomHostSummary>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedHostAccountUsage {
+    usage: HostAccountUsage,
+    updated_ms: i64,
+}
+
+fn merge_cached_account_usage(
+    cache: &mut BTreeMap<String, CachedHostAccountUsage>,
+    saved_hosts: &BTreeSet<String>,
+    rows: &[HostAccountUsage],
+    now_ms: i64,
+) {
+    use HostAccountUsageStatus::{Offline, Ready, Unavailable};
+
+    cache.retain(|host_id, _| saved_hosts.contains(host_id));
+    for row in rows {
+        if !saved_hosts.contains(&row.host_id) {
+            continue;
+        }
+        match row.status {
+            Ready => {
+                cache.insert(
+                    row.host_id.clone(),
+                    CachedHostAccountUsage {
+                        usage: row.clone(),
+                        updated_ms: now_ms,
+                    },
+                );
+            }
+            Unavailable => {
+                if let Some(existing) = cache.get_mut(&row.host_id)
+                    && !existing.usage.providers.is_empty()
+                {
+                    existing.usage.status = Unavailable;
+                    for provider in &mut existing.usage.providers {
+                        provider.usage.stale = true;
+                    }
+                } else {
+                    cache.insert(
+                        row.host_id.clone(),
+                        CachedHostAccountUsage {
+                            usage: row.clone(),
+                            updated_ms: now_ms,
+                        },
+                    );
+                }
+            }
+            Offline => {}
+        }
+    }
+}
+
 #[derive(Default)]
 struct ClientState {
     revision: u64,
@@ -22,6 +145,7 @@ struct ClientState {
     selected: Option<String>,
     base: Snapshot,
     workspaces: BTreeMap<String, Snapshot>,
+    account_usage: BTreeMap<String, CachedHostAccountUsage>,
 }
 
 fn fold_privacy_mode(
@@ -131,7 +255,7 @@ impl ClientCore {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let mut snapshot = {
+        let (mut snapshot, recommended_host_id, cached_usage) = {
             let state = lock(&self.state);
             let mut snapshot = state
                 .selected
@@ -167,6 +291,7 @@ impl ClientCore {
                     machine: s.machine.clone(),
                     connection: s.connection,
                     connection_step: s.connection_step,
+                    terminal_backend: s.terminal_backend,
                     failure: s.failure.clone(),
                     resources: s.host_resources.clone(),
                     sessions: s.sessions.clone(),
@@ -175,13 +300,16 @@ impl ClientCore {
                     session_sort: s.session_sort,
                 })
                 .collect();
-            snapshot
+            let recommended = recommended_session_host(&state.workspaces, Instant::now());
+            let cached_usage = state.account_usage.clone();
+            (snapshot, recommended, cached_usage)
         };
         if let Some(store) = lock(&self.base.store).as_ref() {
             snapshot.hosts = store.data().hosts.clone();
             snapshot.device_id = store.data().device_id.clone();
         }
         let machines = lock(&self.base.session_book).machines.clone();
+        let unread_by_host = lock(&self.base.notifications).unread_counts_by_host();
         for action in &mut snapshot.pending_actions {
             action.host_label = notifications::resolve_host_label(
                 &action.host_id,
@@ -203,6 +331,122 @@ impl ClientCore {
         {
             snapshot.sessions.clone_from(&workspace.sessions);
         }
+        let mut connected_hosts = 0u32;
+        let mut total_working = 0u32;
+        let mut total_blocked = 0u32;
+        let mut control_hosts = Vec::with_capacity(snapshot.hosts.len());
+        for host in &snapshot.hosts {
+            let workspace = snapshot
+                .host_connections
+                .iter()
+                .find(|entry| entry.host_id == host.id);
+            let connection = workspace
+                .map(|entry| entry.connection)
+                .unwrap_or(ConnectionPhase::Disconnected);
+            let connected = connection == ConnectionPhase::Connected;
+            if connected {
+                connected_hosts = connected_hosts.saturating_add(1);
+            }
+            let terminal_backend = workspace
+                .map(|entry| entry.terminal_backend)
+                .unwrap_or(TerminalBackendKind::None);
+            let host_label = notifications::resolve_host_label(
+                &host.id,
+                &snapshot.host_connections,
+                &snapshot.hosts,
+                &machines,
+            );
+            let (active_sessions, working_sessions, blocked_sessions) =
+                if let Some(ws) = workspace.filter(|_| connected) {
+                    let mut active = 0u32;
+                    let mut working = 0u32;
+                    let mut blocked = 0u32;
+                    for session in &ws.sessions {
+                        if session.archived || session.agent_id.is_none() {
+                            continue;
+                        }
+                        active = active.saturating_add(1);
+                        match session.status.as_str() {
+                            "working" | "starting" => working = working.saturating_add(1),
+                            "blocked" | "question" => blocked = blocked.saturating_add(1),
+                            _ => {}
+                        }
+                    }
+                    (active, working, blocked)
+                } else {
+                    (0, 0, 0)
+                };
+            total_working = total_working.saturating_add(working_sessions);
+            total_blocked = total_blocked.saturating_add(blocked_sessions);
+            let host_pending = snapshot
+                .pending_actions
+                .iter()
+                .filter(|action| action.host_id == host.id)
+                .count()
+                .min(u32::MAX as usize) as u32;
+            let host_unread = unread_by_host.get(&host.id).copied().unwrap_or(0);
+            let resources = workspace
+                .filter(|_| connected)
+                .and_then(|entry| entry.resources.as_ref());
+            let telemetry = resources.map(ControlRoomTelemetrySummary::from_resources);
+            let placement_score =
+                resources.and_then(crate::resources::HostResources::placement_score);
+            let (account_usage_status, providers_usage, usage_updated_ms) =
+                match cached_usage.get(&host.id) {
+                    Some(cached) if connected => (
+                        cached.usage.status,
+                        cached.usage.providers.clone(),
+                        Some(cached.updated_ms),
+                    ),
+                    Some(cached) => {
+                        let mut providers = cached.usage.providers.clone();
+                        for row in &mut providers {
+                            row.usage.stale = true;
+                        }
+                        (
+                            HostAccountUsageStatus::Offline,
+                            providers,
+                            Some(cached.updated_ms),
+                        )
+                    }
+                    None => (
+                        if connected {
+                            HostAccountUsageStatus::Unavailable
+                        } else {
+                            HostAccountUsageStatus::Offline
+                        },
+                        Vec::new(),
+                        None,
+                    ),
+                };
+            control_hosts.push(ControlRoomHostSummary {
+                host_id: host.id.clone(),
+                host_label,
+                address: host.address(),
+                connection,
+                terminal_backend,
+                active_sessions,
+                working_sessions,
+                blocked_sessions,
+                pending_action_count: host_pending,
+                unread_count: host_unread,
+                placement_score,
+                telemetry,
+                account_usage_status,
+                providers_usage,
+                usage_updated_ms,
+            });
+        }
+        snapshot.control_room = ControlRoomSummary {
+            connected_hosts,
+            total_hosts: snapshot.hosts.len().min(u32::MAX as usize) as u32,
+            working_sessions: total_working,
+            blocked_sessions: total_blocked,
+            pending_action_count: snapshot.pending_action_count,
+            unread_count: snapshot.unread_count,
+            recommended_host_id,
+            hosts: control_hosts,
+        };
         snapshot
     }
 
@@ -422,6 +666,7 @@ impl ClientCore {
         {
             let mut state = lock(&self.state);
             state.workspaces.remove(&host);
+            state.account_usage.remove(&host);
             if state.selected.as_deref() == Some(&host) {
                 state.selected = selected;
             }
@@ -793,7 +1038,7 @@ impl ClientCore {
                 });
             }
         }
-        dispatch(async move {
+        let rows = dispatch(async move {
             for batch in targets.chunks(4) {
                 let mut jobs = tokio::task::JoinSet::new();
                 for (index, runtime) in batch {
@@ -812,7 +1057,79 @@ impl ClientCore {
             }
             Ok(rows)
         })
-        .await
+        .await?;
+        let now = kite_agent::usage::now_ms();
+        let saved_hosts: BTreeSet<String> = lock(&self.base.store)
+            .as_ref()
+            .map(|store| {
+                store
+                    .data()
+                    .hosts
+                    .iter()
+                    .map(|host| host.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        {
+            let mut state = lock(&self.state);
+            merge_cached_account_usage(&mut state.account_usage, &saved_hosts, &rows, now);
+        }
+        self.publish();
+        Ok(rows)
+    }
+
+    /// Refreshes telemetry and cached provider account usage across all connected
+    /// hosts, updates `Snapshot.control_room`, and returns the fresh summary.
+    pub async fn refresh_control_room(&self) -> Result<ControlRoomSummary, AppError> {
+        let snapshot = self.snapshot();
+        let connected: Vec<_> = {
+            let runtimes = lock(&self.runtimes);
+            snapshot
+                .host_connections
+                .iter()
+                .filter(|host| host.connection == ConnectionPhase::Connected)
+                .filter_map(|host| runtimes.get(&host.host_id).cloned())
+                .collect()
+        };
+        dispatch(async move {
+            for batch in connected.chunks(4) {
+                let mut jobs = tokio::task::JoinSet::new();
+                for runtime in batch {
+                    let runtime = runtime.clone();
+                    jobs.spawn(async move {
+                        let _ = runtime.refresh_host_resources().await;
+                    });
+                }
+                while jobs.join_next().await.is_some() {}
+            }
+            Ok(())
+        })
+        .await?;
+        let _ = self.workspace_account_usage().await?;
+        Ok(self.snapshot().control_room)
+    }
+
+    pub async fn list_worktrees(&self, host: String) -> Result<WorktreeInventory, AppError> {
+        self.runtime(&host)?.list_worktrees(host).await
+    }
+
+    pub async fn create_worktree(
+        &self,
+        host: String,
+        request: CreateWorktreeRequest,
+    ) -> Result<Worktree, AppError> {
+        self.runtime(&host)?.create_worktree(host, request).await
+    }
+
+    pub async fn remove_worktree(
+        &self,
+        host: String,
+        path: String,
+        force: bool,
+    ) -> Result<(), AppError> {
+        self.runtime(&host)?
+            .remove_worktree(host, path, force)
+            .await
     }
     pub async fn set_chat_model(
         &self,
@@ -1757,6 +2074,7 @@ mod tests {
                 subagents_error: false,
                 delegation: None,
                 delegated_child: false,
+                git_workspace: None,
             }];
             state.pending_details.insert(
                 "sess-a".into(),
@@ -1787,6 +2105,7 @@ mod tests {
                 subagents_error: false,
                 delegation: None,
                 delegated_child: false,
+                git_workspace: None,
             }];
             state.pending_details.insert(
                 "sess-b".into(),
@@ -1905,5 +2224,346 @@ mod tests {
             fold_privacy_mode(None, PushPrivacyMode::Labels),
             PushPrivacyMode::Labels
         );
+    }
+
+    #[tokio::test]
+    async fn control_room_refreshes_caches_claude_and_labels_and_runs_worktrees() {
+        let first = Fixture::new(false).await;
+        let directory = tempfile::tempdir().unwrap();
+        let client = ClientCore::with_auth(
+            first.core.secrets.clone(),
+            first.core.observer.clone(),
+            AuthRegistry::loopback_for_test(),
+        );
+        let online_host = first.core.host("host").unwrap();
+        let mut offline_host = online_host.clone();
+        offline_host.id = "offline-box".into();
+        offline_host.host = "offline.ts.net".into();
+        let keys = lock(&first.core.store)
+            .as_ref()
+            .unwrap()
+            .data()
+            .trusted_keys
+            .clone()
+            .into_iter()
+            .collect();
+        client
+            .initialize(
+                directory.path().into(),
+                "control-room".into(),
+                LegacyImport {
+                    source: "control-room".into(),
+                    host: Some(online_host),
+                    trusted_keys: keys,
+                },
+            )
+            .await
+            .unwrap();
+        client.save_host(offline_host).await.unwrap();
+        client.connect("host".into()).await.unwrap();
+        until(|| client.snapshot().connection == ConnectionPhase::Connected).await;
+
+        let summary = client.refresh_control_room().await.unwrap();
+        assert_eq!(summary.total_hosts, 2);
+        assert_eq!(summary.connected_hosts, 1);
+
+        let online_card = summary.hosts.iter().find(|h| h.host_id == "host").unwrap();
+        assert_eq!(online_card.terminal_backend, TerminalBackendKind::HerdrTui);
+        assert_eq!(
+            online_card.account_usage_status,
+            HostAccountUsageStatus::Ready
+        );
+        assert_eq!(online_card.providers_usage.len(), 2);
+        assert_eq!(online_card.providers_usage[0].provider, "codex");
+        assert_eq!(
+            online_card.providers_usage[0].account_label.as_deref(),
+            Some("Work Pro")
+        );
+        assert_eq!(online_card.providers_usage[1].provider, "claude");
+        assert_eq!(
+            online_card.providers_usage[1].account_label.as_deref(),
+            Some("Personal Max")
+        );
+        assert_eq!(
+            online_card.providers_usage[1].usage.plan.as_deref(),
+            Some("max")
+        );
+        assert!(online_card.usage_updated_ms.is_some());
+
+        let offline_card = summary
+            .hosts
+            .iter()
+            .find(|h| h.host_id == "offline-box")
+            .unwrap();
+        assert_eq!(offline_card.connection, ConnectionPhase::Disconnected);
+        assert_eq!(
+            offline_card.account_usage_status,
+            HostAccountUsageStatus::Offline
+        );
+        assert!(offline_card.placement_score.is_none());
+
+        // ClientCore worktree delegation works end-to-end.
+        let wt = client.list_worktrees("host".into()).await.unwrap();
+        assert_eq!(wt.repos.len(), 1);
+        let created = client
+            .create_worktree(
+                "host".into(),
+                CreateWorktreeRequest {
+                    repo_root: "/home/fixture/workspace/Kite".into(),
+                    branch: "feat/client-wt".into(),
+                    base_ref: None,
+                    path: None,
+                    create_branch: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.branch, "feat/client-wt");
+        client
+            .remove_worktree("host".into(), created.path, true)
+            .await
+            .unwrap();
+
+        // Disconnecting preserves last-known usage as stale + Offline in Control Room.
+        client.disconnect_host("host".into()).await.unwrap();
+        let after_disconnect = client.snapshot().control_room;
+        assert_eq!(after_disconnect.connected_hosts, 0);
+        let host_after = after_disconnect
+            .hosts
+            .iter()
+            .find(|h| h.host_id == "host")
+            .unwrap();
+        assert_eq!(
+            host_after.account_usage_status,
+            HostAccountUsageStatus::Offline
+        );
+        assert_eq!(host_after.providers_usage.len(), 2);
+        assert!(host_after.providers_usage.iter().all(|row| row.usage.stale));
+
+        first.stop().await;
+    }
+
+    #[tokio::test]
+    async fn control_room_aggregates_sessions_telemetry_placement_and_unread_across_hosts() {
+        use crate::resources::{GIB, HostResources, MemoryPressure};
+
+        let first = Fixture::new(false).await;
+        let directory = tempfile::tempdir().unwrap();
+        let client = ClientCore::new(first.core.secrets.clone(), first.core.observer.clone());
+        let mut host_a = first.core.host("host").unwrap();
+        host_a.id = "host-a".into();
+        host_a.host = "alpha.ts.net".into();
+        let mut host_b = host_a.clone();
+        host_b.id = "host-b".into();
+        host_b.host = "beta.ts.net".into();
+        client
+            .initialize(
+                directory.path().into(),
+                "control-room-agg".into(),
+                LegacyImport {
+                    source: "control-room-agg".into(),
+                    host: Some(host_a),
+                    trusted_keys: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        client.save_host(host_b).await.unwrap();
+
+        let rt_a = client.runtime("host-a").unwrap();
+        rt_a.update_state(|state| {
+            state.snapshot.connection = ConnectionPhase::Connected;
+            state.snapshot.terminal_backend = TerminalBackendKind::None;
+            state.snapshot.machine = Some("wen-h255".into());
+            state.snapshot.resources_observed_at = Some(Instant::now());
+            state.snapshot.host_resources = Some(HostResources {
+                available: true,
+                sampled_at_ms: 42,
+                cpu_percent: Some(20.0),
+                cpu_cores: 8,
+                memory_total_bytes: 32 * GIB,
+                memory_available_bytes: 24 * GIB,
+                agent_memory_used_bytes: 2 * GIB,
+                agent_memory_limit_bytes: 16 * GIB,
+                limit_enforced: true,
+                memory_pressure: MemoryPressure::Normal,
+                can_start_agents: true,
+                cpu_temp_c: Some(54.5),
+                package_power_watts: Some(18.0),
+                ..HostResources::default()
+            });
+            state.snapshot.providers = vec![providers::Provider {
+                id: "antigravity".into(),
+                managed_chat: true,
+                models: true,
+                attachments: true,
+                skills: false,
+                usage: true,
+                pause: false,
+                terminal: false,
+                release: true,
+            }];
+            state.snapshot.sessions = vec![
+                ConversationSession {
+                    id: "s-working".into(),
+                    provider: "antigravity".into(),
+                    title: "Working".into(),
+                    preview: String::new(),
+                    cwd: None,
+                    archived: false,
+                    updated_ms: 100,
+                    created_ms: 100,
+                    agent_id: Some("kite-harness-1".into()),
+                    status: "working".into(),
+                    recorded: true,
+                    subagents: Vec::new(),
+                    associated_tasks: Vec::new(),
+                    subagents_error: false,
+                    delegation: None,
+                    delegated_child: false,
+                    git_workspace: None,
+                },
+                ConversationSession {
+                    id: "s-blocked".into(),
+                    provider: "antigravity".into(),
+                    title: "Blocked".into(),
+                    preview: String::new(),
+                    cwd: None,
+                    archived: false,
+                    updated_ms: 200,
+                    created_ms: 200,
+                    agent_id: Some("kite-harness-2".into()),
+                    status: "question".into(),
+                    recorded: true,
+                    subagents: Vec::new(),
+                    associated_tasks: Vec::new(),
+                    subagents_error: false,
+                    delegation: None,
+                    delegated_child: false,
+                    git_workspace: None,
+                },
+            ];
+        });
+
+        let id_a = format!("host-a/{}", "3".repeat(64));
+        client
+            .receive_push(
+                id_a,
+                crate::AgentNoticeKind::Question,
+                "s-blocked".into(),
+                500,
+            )
+            .await
+            .unwrap();
+
+        let summary = client.snapshot().control_room;
+        assert_eq!(summary.total_hosts, 2);
+        assert_eq!(summary.connected_hosts, 1);
+        assert_eq!(summary.working_sessions, 1);
+        assert_eq!(summary.blocked_sessions, 1);
+        assert_eq!(summary.pending_action_count, 1);
+        assert_eq!(summary.unread_count, 1);
+        assert_eq!(summary.recommended_host_id.as_deref(), Some("host-a"));
+
+        let card_a = summary
+            .hosts
+            .iter()
+            .find(|h| h.host_id == "host-a")
+            .unwrap();
+        assert_eq!(card_a.host_label, "wen-h255");
+        assert_eq!(card_a.terminal_backend, TerminalBackendKind::None);
+        assert_eq!(card_a.active_sessions, 2);
+        assert_eq!(card_a.working_sessions, 1);
+        assert_eq!(card_a.blocked_sessions, 1);
+        assert_eq!(card_a.pending_action_count, 1);
+        assert_eq!(card_a.unread_count, 1);
+        assert!(card_a.placement_score.is_some());
+        assert_eq!(
+            card_a.telemetry.as_ref().and_then(|t| t.cpu_temp_c),
+            Some(54.5)
+        );
+        assert_eq!(
+            card_a
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.package_power_watts),
+            Some(18.0)
+        );
+
+        let card_b = summary
+            .hosts
+            .iter()
+            .find(|h| h.host_id == "host-b")
+            .unwrap();
+        assert_eq!(card_b.connection, ConnectionPhase::Disconnected);
+        assert_eq!(card_b.active_sessions, 0);
+        assert!(card_b.telemetry.is_none());
+        assert!(card_b.placement_score.is_none());
+
+        first.stop().await;
+    }
+
+    #[test]
+    fn transient_account_usage_failure_preserves_cached_providers_as_stale_and_skips_removed_hosts()
+    {
+        let mut cache = BTreeMap::new();
+        let saved = BTreeSet::from(["h1".to_owned(), "h2".to_owned()]);
+        let ready = HostAccountUsage {
+            host_id: "h1".into(),
+            host: "h1.ts.net".into(),
+            status: HostAccountUsageStatus::Ready,
+            providers: vec![AccountUsageRow {
+                provider: "codex".into(),
+                account_label: Some("Work Pro".into()),
+                usage: crate::AccountUsage {
+                    status: crate::UsageStatus::Ready,
+                    plan: Some("pro".into()),
+                    stale: false,
+                    ..Default::default()
+                },
+            }],
+        };
+        merge_cached_account_usage(&mut cache, &saved, std::slice::from_ref(&ready), 1_000);
+        assert_eq!(cache["h1"].usage.status, HostAccountUsageStatus::Ready);
+        assert_eq!(cache["h1"].updated_ms, 1_000);
+        assert!(!cache["h1"].usage.providers[0].usage.stale);
+
+        // Transient refresh failure on a connected host preserves last-known providers marked stale.
+        let transient_fail = HostAccountUsage {
+            host_id: "h1".into(),
+            host: "h1.ts.net".into(),
+            status: HostAccountUsageStatus::Unavailable,
+            providers: Vec::new(),
+        };
+        let removed_in_flight = HostAccountUsage {
+            host_id: "deleted-host".into(),
+            host: "deleted.ts.net".into(),
+            status: HostAccountUsageStatus::Ready,
+            providers: ready.providers.clone(),
+        };
+        merge_cached_account_usage(
+            &mut cache,
+            &saved,
+            &[transient_fail, removed_in_flight],
+            2_000,
+        );
+        assert!(!cache.contains_key("deleted-host"));
+        assert_eq!(
+            cache["h1"].usage.status,
+            HostAccountUsageStatus::Unavailable
+        );
+        assert_eq!(cache["h1"].updated_ms, 1_000);
+        assert_eq!(cache["h1"].usage.providers.len(), 1);
+        assert!(cache["h1"].usage.providers[0].usage.stale);
+        assert_eq!(
+            cache["h1"].usage.providers[0].account_label.as_deref(),
+            Some("Work Pro")
+        );
+
+        // Subsequent Ready refresh clears staleness and updates timestamp.
+        merge_cached_account_usage(&mut cache, &saved, &[ready], 3_000);
+        assert_eq!(cache["h1"].usage.status, HostAccountUsageStatus::Ready);
+        assert_eq!(cache["h1"].updated_ms, 3_000);
+        assert!(!cache["h1"].usage.providers[0].usage.stale);
     }
 }

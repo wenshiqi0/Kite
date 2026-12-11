@@ -162,7 +162,7 @@ pub(super) fn start(node: &Arc<Node>) -> Watch {
                 command
                     .arg(&config.backend)
                     .args(["notification-facts", "--herdr"])
-                    .arg(&config.herdr)
+                    .arg(effective_herdr_arg(&config))
                     .envs(&config.environment);
                 let bytes = bounded_output(command).await?;
                 let source: Facts = serde_json::from_slice(&bytes)?;

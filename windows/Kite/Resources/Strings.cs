@@ -48,6 +48,63 @@ internal static class Strings
     public const string DesktopHandoffDraftScreenshotAttached = "已附带当前桌面截图，请结合画面继续处理。";
     public const string DesktopHandoffDraftNoScreenshot = "未附带截图，请结合上述桌面上下文继续处理。";
 
+    public const string ControlRoomTitle = "总控台";
+    public const string ControlRoomButton = "总控台";
+    public const string ControlRoomTooltip = "跨主机总控台（主机状态、运行后端、资源与 Provider 额度）";
+    public const string ControlRoomRefresh = "刷新";
+    public const string ControlRoomClose = "关闭";
+    public const string ControlRoomOnlineHosts = "在线主机";
+    public const string ControlRoomWorkingSessions = "工作中";
+    public const string ControlRoomPendingActions = "待处理";
+    public const string ControlRoomUnreadNotices = "未读";
+    public const string ControlRoomRecommendedPrefix = "推荐执行主机：";
+    public const string ControlRoomRecommendedBadge = "推荐";
+    public const string ControlRoomPlacementScorePrefix = "评分 ";
+    public const string ControlRoomEmpty = "暂无主机，请先添加一台远程主机。";
+    public const string ControlRoomLoading = "正在刷新总控台…";
+    public const string ControlRoomFailed = "总控台刷新失败，请重试。";
+    public const string UsageClaudePlanOnly = "Claude 暂不提供精确剩余百分比，仅展示当前订阅方案。";
+    public const string UsageHostOffline = "主机未连接";
+    public const string UsageHostUnavailable = "主机额度暂不可用";
+    public const string UsageHostNoProviders = "暂无支持的额度来源";
+    public const string UsageNoAccount = "主机账户未登录";
+    public const string UsageAuthUnavailable = "当前登录方式不提供额度";
+    public const string UsageNotProvided = "供应商未提供额度数据";
+    public const string UsageStaleHint = "下方为上次查询的额度。";
+    public const string UsageFailedHint = "额度读取失败";
+
+    public const string TerminalBackendHerdrTui = "Herdr TUI";
+    public const string TerminalBackendHerdrCore = "herdr-core";
+    public const string TerminalBackendNone = "独立 Harness";
+    public const string TerminalBackendNoneHint = "无 Herdr 运行模式：独立 Harness、远程桌面、Worktree 与通知正常可用。";
+    public const string RuntimeBackendPrefix = "运行后端：";
+    public const string HerdrOptionalHint = "未安装 Herdr 或 herdr-core 时，仍可使用 Antigravity / Ply / DSH 等独立 Harness 连接。";
+    public const string ControlRoomUpdatedPrefix = "查询时间 · ";
+
+    public const string GroupByProject = "按项目分组";
+    public const string ProjectGroupOther = "其他会话";
+    public const string WorktreeSectionTitle = "Git Worktree 工作区";
+    public const string WorktreeLoading = "正在读取 Git Worktree…";
+    public const string WorktreeEmpty = "此主机尚未配置可用的 Git 工作区，可手动填写远程绝对路径。";
+    public const string WorktreeLoadFailed = "无法读取此主机的 Worktree 列表。";
+    public const string WorktreeNewButton = "＋ 新建 Worktree";
+    public const string WorktreeDialogTitle = "新建 Git Worktree";
+    public const string WorktreeRepoLabel = "代码仓库";
+    public const string WorktreeBranchLabel = "分支名称（例如 feat/my-task）";
+    public const string WorktreeBaseRefLabel = "基准分支或提交（可选）";
+    public const string WorktreeCreateBranchToggle = "新建分支";
+    public const string WorktreeCreateSubmit = "创建并选用";
+    public const string WorktreeBranchRequired = "请选择代码仓库并填写分支名称。";
+    public const string WorktreeCreateFailed = "创建 Worktree 失败。";
+    public const string WorktreeRemoveButton = "移除 Worktree";
+    public const string WorktreeRemoveFailed = "移除 Worktree 失败。";
+    public const string WorktreeRemoveDirtyTitle = "强制移除 Worktree";
+    public const string WorktreeRemoveDirtyConfirm = "该 Worktree 存在未提交修改，强制移除将丢弃未保存的工作区改动。继续？";
+    public const string WorktreeLinkedBadge = "Worktree";
+    public const string WorktreeMainBadge = "主工作区";
+    public const string WorktreeDirtyBadge = "有改动";
+    public const string WorktreeWriteLockedBadge = "写入锁";
+
     public static string InboxButtonLabel(int pendingCount, int unreadCount)
     {
         int badge = pendingCount > 0 ? pendingCount : unreadCount;
@@ -80,4 +137,51 @@ internal static class Strings
         if (sessionStatus is "done" or "completed") return DesktopStatusCompleted;
         return DesktopStatusIdle;
     }
+
+    public static string TerminalBackendLabel(string backend) => backend switch
+    {
+        "HerdrTui" => TerminalBackendHerdrTui,
+        "HerdrCore" => TerminalBackendHerdrCore,
+        "None" => TerminalBackendNone,
+        _ => TerminalBackendNone,
+    };
+
+    public static string ConnectionLabel(string connection) => connection switch
+    {
+        "Connected" => "已连接",
+        "Connecting" => "连接中",
+        "Reconnecting" => "自动重连中",
+        "AwaitingTrust" => "等待确认主机指纹",
+        "Failed" => "连接失败",
+        _ => "未连接",
+    };
+
+    public static string MemoryPressureLabel(string pressure) => pressure switch
+    {
+        "Normal" => "内存正常",
+        "Warning" => "内存偏高",
+        "Critical" => "内存紧张",
+        _ => "压力未知",
+    };
+
+    public static string ProviderUsageName(string id) => id.ToLowerInvariant() switch
+    {
+        "codex" => "Codex",
+        "claude" => "Claude",
+        "antigravity" => "Antigravity",
+        _ => id,
+    };
+
+    public static string ControlRoomSessionsSummary(int active, int working, int pending) =>
+        $"活跃 {active} · 工作中 {working} · 待处理 {pending}";
+
+    public static string MemoryRatioLabel(double usedGiB, double totalGiB) =>
+        $"内存 {usedGiB.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)}/{totalGiB.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)} GiB";
+
+    public static string AgentMemoryRatioLabel(double usedGiB, double totalGiB) =>
+        $"Agent {usedGiB.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)}/{totalGiB.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)} GiB";
+
+    public static string ResetCreditsLabel(long count) => $"可用重置卡 {count} 张";
+
+    public static string WorktreeActiveSessionsLabel(int count) => $"{count} 个活跃会话";
 }

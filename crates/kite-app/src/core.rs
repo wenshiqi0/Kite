@@ -1,14 +1,18 @@
 //! Process-owned domain state, command execution and cancellation.
 use crate::AppError;
+pub use kite_agent::sessions::{GitWorkspace, RuntimeAttachment, RuntimeBackend};
+pub use kite_agent::usage::AccountUsageRow;
 use kite_agent::{
     Approval, Block, Item, Role,
     composer::skills::SkillDraft,
     composer::{self, Client as ChatClient, Composer, Selection, Upload},
     fingerprint, history, process, providers,
 };
+pub use kite_herdr::TerminalBackendKind;
 use kite_herdr::{
+    HcClient, TerminalClient,
     api::{Agent, Api},
-    check_api_bridge,
+    check_terminal_backend,
 };
 use kite_ssh::{AuthRegistry, Session, SshError, Target};
 use kite_store::{Host, PairedServer, Store};
@@ -33,6 +37,8 @@ use tokio::{
     task::JoinHandle,
 };
 mod account_usage;
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use account_usage::parse_host_account_usage;
 pub use account_usage::{HostAccountUsage, HostAccountUsageStatus};
 mod client;
 pub mod clipboard;
@@ -40,10 +46,19 @@ mod conversation;
 mod desktop_handoff;
 mod images;
 mod recovery;
-pub use client::ClientCore;
+pub use client::{
+    ClientCore, ControlRoomHostSummary, ControlRoomSummary, ControlRoomTelemetrySummary,
+};
 #[cfg(all(test, feature = "host-node"))]
 pub(crate) use desktop_handoff::parse_handoff_response;
 pub use desktop_handoff::{DesktopHandoffContext, MAX_HANDOFF_SCREENSHOT_BYTES};
+mod worktrees;
+pub use worktrees::{CreateWorktreeRequest, Worktree, WorktreeInventory, WorktreeRepo};
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use worktrees::{
+    build_create_worktree_payload, build_remove_worktree_payload, parse_create_worktree_response,
+    parse_remove_worktree_response, parse_worktrees_list,
+};
 mod key;
 mod live;
 pub use conversation::{ConversationDelta, ConversationEdit, HistoryStatus, ItemRef, SharedItems};
@@ -90,6 +105,7 @@ pub struct ConversationSession {
     pub subagents_error: bool,
     pub delegation: Option<kite_agent::sessions::SessionDelegation>,
     pub delegated_child: bool,
+    pub git_workspace: Option<GitWorkspace>,
 }
 
 pub trait SecretStorage: Send + Sync {
@@ -218,6 +234,7 @@ pub struct Snapshot {
     pub connection: ConnectionPhase,
     pub connection_step: ConnectionStep,
     pub pending_key: Option<HostKeyPrompt>,
+    pub terminal_backend: TerminalBackendKind,
     pub herdr_version: Option<String>,
     pub herdr_path: Option<String>,
     pub capability: Option<String>,
@@ -250,6 +267,7 @@ pub struct Snapshot {
     pub pending_actions: Vec<InboxPendingAction>,
     pub pending_action_count: u32,
     pub unread_count: u32,
+    pub control_room: ControlRoomSummary,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -268,6 +286,7 @@ impl Default for Snapshot {
             connection: ConnectionPhase::Disconnected,
             connection_step: ConnectionStep::Idle,
             pending_key: None,
+            terminal_backend: TerminalBackendKind::None,
             herdr_version: None,
             herdr_path: None,
             capability: None,
@@ -298,6 +317,7 @@ impl Default for Snapshot {
             pending_actions: Vec::new(),
             pending_action_count: 0,
             unread_count: 0,
+            control_room: ControlRoomSummary::default(),
         }
     }
 }
@@ -308,6 +328,7 @@ pub struct HostConnection {
     machine: Option<String>,
     pub connection: ConnectionPhase,
     pub connection_step: ConnectionStep,
+    pub terminal_backend: TerminalBackendKind,
     pub failure: Option<Failure>,
     pub resources: Option<crate::resources::HostResources>,
     pub sessions: Vec<ConversationSession>,
@@ -335,10 +356,15 @@ struct Connected {
     generation: u64,
     host: Host,
     ssh: Arc<Session>,
-    api: Arc<Api>,
-    version: String,
-    path: String,
-    capability: String,
+    terminal: TerminalClient,
+    version: Option<String>,
+    path: Option<String>,
+    capability: Option<String>,
+}
+impl Connected {
+    fn herdr_arg(&self) -> &str {
+        self.path.as_deref().unwrap_or("none")
+    }
 }
 struct DesktopJob {
     cancel: watch::Sender<bool>,
@@ -425,7 +451,7 @@ async fn dispatch<T: Send + 'static>(
 
 impl AppCore {
     async fn fetch_agents(&self, c: &Connected) -> Result<Vec<Agent>, AppError> {
-        let mut agents = c.api.agents().await?;
+        let mut agents = c.terminal.agents().await?;
         // Discover Kite-managed harnesses through their owner inventory.
         agents.retain(|agent| !agent.agent.as_deref().is_some_and(providers::harness_owner));
         let scan = providers::scan(&c.ssh).await?;
@@ -803,9 +829,10 @@ impl AppCore {
                     s.connection_step = ConnectionStep::Agent;
                     s.pending_key = None;
                     s.failure = None;
-                    s.herdr_version = Some(connection.version.clone());
-                    s.herdr_path = Some(connection.path.clone());
-                    s.capability = Some(connection.capability.clone());
+                    s.terminal_backend = connection.terminal.kind();
+                    s.herdr_version = connection.version.clone();
+                    s.herdr_path = connection.path.clone();
+                    s.capability = connection.capability.clone();
                     s.host_key_fingerprint = Some(connection.ssh.host_key_fingerprint());
                     s.machine = connection.machine.clone().or_else(|| s.machine.clone());
                 });
@@ -936,12 +963,47 @@ impl AppCore {
         }
         let node = composer::require_node(&ssh).await?;
         let host = configured_host(host, &node)?;
-        let checked = check_api_bridge(&ssh, host.herdr_path.as_deref()).await?;
-        if self.generation.load(Ordering::SeqCst) == generation {
-            self.update(|s| s.connection_step = ConnectionStep::HerdrApi);
-        }
-        let api = Arc::new(Api::new(ssh.clone(), &checked.herdr_path));
-        let version = api.ping().await?;
+        let declared_herdr_free = is_declared_herdr_free(&node);
+        let checked = if declared_herdr_free {
+            kite_herdr::TerminalBackendCheck::none()
+        } else {
+            check_terminal_backend(&ssh, host.herdr_path.as_deref()).await?
+        };
+        let (terminal, version, path, capability) = match checked.kind {
+            TerminalBackendKind::HerdrTui => {
+                if self.generation.load(Ordering::SeqCst) == generation {
+                    self.update(|s| s.connection_step = ConnectionStep::HerdrApi);
+                }
+                let path = checked
+                    .binary_path
+                    .ok_or_else(|| AppError::State("missing herdr binary path".into()))?;
+                let api = Arc::new(Api::new(ssh.clone(), &path));
+                let version = api.ping().await?;
+                (
+                    TerminalClient::HerdrTui(api),
+                    Some(version),
+                    Some(path),
+                    checked.capability,
+                )
+            }
+            TerminalBackendKind::HerdrCore => {
+                if self.generation.load(Ordering::SeqCst) == generation {
+                    self.update(|s| s.connection_step = ConnectionStep::HerdrApi);
+                }
+                let path = checked
+                    .binary_path
+                    .ok_or_else(|| AppError::State("missing herdr-core binary path".into()))?;
+                let hc = Arc::new(HcClient::new(ssh.clone(), &path));
+                let version = hc.ping().await?;
+                (
+                    TerminalClient::HerdrCore(hc),
+                    Some(version),
+                    Some(path),
+                    checked.capability,
+                )
+            }
+            TerminalBackendKind::None => (TerminalClient::None, None, None, None),
+        };
         Ok(Connected {
             machine: node["machine"]
                 .as_str()
@@ -950,10 +1012,10 @@ impl AppCore {
             generation,
             host: host.clone(),
             ssh,
-            api,
+            terminal,
             version,
-            path: checked.herdr_path,
-            capability: checked.capability,
+            path,
+            capability,
         })
     }
     async fn prepare_agent(&self, c: &Connected) -> Result<Vec<Agent>, AppError> {
@@ -977,7 +1039,7 @@ impl AppCore {
                     .create(id.clone(), provider.id.clone(), String::new(), None)
                     .await?;
                 self.install_catalog(&c.host.id, &catalog)?;
-                Some(repository.resume(&id, &c.path).await?)
+                Some(repository.resume(&id, c.herdr_arg()).await?)
             } else {
                 self.prepare_session_agent(c, &agents).await?
             };
@@ -1137,7 +1199,11 @@ impl AppCore {
                         });
                     }
                     for (terminal, conversation, workspace, pane) in failed_starts {
-                        let output = connection.api.read_pane(&pane).await.unwrap_or_default();
+                        let output = connection
+                            .terminal
+                            .read_pane(&pane)
+                            .await
+                            .unwrap_or_default();
                         if self.generation.load(Ordering::SeqCst) == generation {
                             self.update_state(|state| {
                                 let selected = match conversation.as_ref() {
@@ -1250,6 +1316,7 @@ impl AppCore {
         if agent.agent.as_deref() == Some("codex")
             && agent.agent_session.is_none()
             && !agent.launch_pending
+            && c.terminal.kind() != TerminalBackendKind::None
         {
             let _ = c
                 .ssh
@@ -1257,7 +1324,7 @@ impl AppCore {
                     &composer::helper_command(&format!(
                         "bind --pane {} --herdr {}",
                         composer::quote(&agent.pane_id),
-                        composer::quote(&c.path)
+                        composer::quote(c.herdr_arg())
                     )),
                     &[],
                 )
@@ -1270,10 +1337,12 @@ impl AppCore {
             .await
             .get(&AgentKey::new(&c.host.id, &agent))
             .cloned();
-        let text = if agent.agent.as_deref().is_some_and(providers::harness_owner) {
+        let text = if agent.agent.as_deref().is_some_and(providers::harness_owner)
+            || c.terminal.kind() == TerminalBackendKind::None
+        {
             String::new()
         } else {
-            let Ok(text) = c.api.read_agent(&agent.pane_id).await else {
+            let Ok(text) = c.terminal.read_agent(&agent.pane_id).await else {
                 return;
             };
             text
@@ -1845,6 +1914,7 @@ impl AppCore {
             }
             s.pending_key = None;
             s.connection_step = ConnectionStep::Idle;
+            s.terminal_backend = TerminalBackendKind::None;
             s.herdr_version = None;
             s.herdr_path = None;
             s.capability = None;
@@ -1988,7 +2058,7 @@ impl AppCore {
                         "attachments and skills require the Codex backend".into(),
                     ));
                 }
-                c.api
+                c.terminal
                     .prompt_agent(&agent.pane_id, &text)
                     .await
                     .map_err(AppError::from)
@@ -2126,7 +2196,9 @@ impl AppCore {
                     })
                     .ok_or_else(|| AppError::State("agent session changed".into()))?;
                 if live.agent_status == "working" || live.agent_status == "blocked" {
-                    c.api.send_keys(&live.pane_id, &["Escape".into()]).await?;
+                    c.terminal
+                        .send_keys(&live.pane_id, &["Escape".into()])
+                        .await?;
                 }
             } else {
                 return Err(AppError::State("harness interruption unavailable".into()));
@@ -2156,14 +2228,14 @@ impl AppCore {
                 return Err(AppError::State("selected agent changed".into()));
             }
             let agent = c
-                .api
+                .terminal
                 .agents()
                 .await?
                 .into_iter()
                 .find(|a| a.terminal_id == id)
                 .ok_or_else(|| AppError::State("agent unavailable".into()))?;
             core.require_confirmed_agent(&c.host.id, &agent)?;
-            c.api.send_keys(&agent.pane_id, &[key]).await?;
+            c.terminal.send_keys(&agent.pane_id, &[key]).await?;
             Ok(())
         })
         .await
@@ -2230,7 +2302,7 @@ impl AppCore {
                 });
                 return Ok(());
             }
-            let text = c.api.read_agent(&agent.pane_id).await?;
+            let text = c.terminal.read_agent(&agent.pane_id).await?;
             let provider = agent
                 .agent_session
                 .as_ref()
@@ -2268,7 +2340,7 @@ impl AppCore {
                 }
             });
             let result = c
-                .api
+                .terminal
                 .send_keys(&agent.pane_id, &keys)
                 .await
                 .map_err(AppError::from);
@@ -2396,8 +2468,12 @@ impl AppCore {
             };
             let result = async {
                 if paused {
-                    let agent = c
-                        .api
+                    let api = c.terminal.api().ok_or_else(|| {
+                        AppError::State(
+                            "process pause is not supported by this terminal backend".into(),
+                        )
+                    })?;
+                    let agent = api
                         .agents()
                         .await?
                         .into_iter()
@@ -2413,7 +2489,7 @@ impl AppCore {
                             "process pause is not supported by this host/provider".into(),
                         ));
                     }
-                    let token = process::prepare(&c.api, &c.ssh, &agent).await?;
+                    let token = process::prepare(api, &c.ssh, &agent).await?;
                     lock(&core.paused_processes).insert(key.clone(), token.clone());
                     core.persist_pauses()?;
                     set_pause(AgentPause::Unknown);
@@ -2870,17 +2946,27 @@ impl AppCore {
     }
 }
 
-fn configured_host(host: &Host, node: &serde_json::Value) -> Result<Host, AppError> {
+pub(crate) fn is_declared_herdr_free(node: &serde_json::Value) -> bool {
+    node["terminalBackend"].as_str() == Some("none")
+        || (node["configurationApi"] == 1 && node["configuration"]["herdr"]["executable"].is_null())
+}
+
+pub(crate) fn configured_host(host: &Host, node: &serde_json::Value) -> Result<Host, AppError> {
     let mut host = host.clone();
     if node["configurationApi"] != 1 {
         return Ok(host);
     }
     let configuration = &node["configuration"];
-    let herdr = configuration["herdr"]["executable"]
-        .as_str()
-        .filter(|path| path.starts_with('/') && !path.chars().any(char::is_control))
-        .ok_or_else(|| AppError::State("invalid host Herdr configuration".into()))?;
-    host.herdr_path = Some(herdr.into());
+    let herdr_value = &configuration["herdr"]["executable"];
+    if herdr_value.is_null() {
+        host.herdr_path = None;
+    } else {
+        let herdr = herdr_value
+            .as_str()
+            .filter(|path| path.starts_with('/') && !path.chars().any(char::is_control))
+            .ok_or_else(|| AppError::State("invalid host Herdr configuration".into()))?;
+        host.herdr_path = Some(herdr.into());
+    }
     let sunshine = &configuration["sunshine"];
     if !sunshine.is_null() {
         host.sunshine_port = sunshine["port"]
@@ -3001,6 +3087,23 @@ mod tests {
             configured_host(&saved, &serde_json::json!({})).unwrap(),
             saved
         );
+        let herdr_free = serde_json::json!({
+            "configurationApi": 1,
+            "terminalBackend": "none",
+            "configuration": {
+                "herdr": {"executable": null},
+                "sunshine": null
+            }
+        });
+        let free_host = configured_host(&saved, &herdr_free).unwrap();
+        assert!(free_host.herdr_path.is_none());
+        let bad_herdr = serde_json::json!({
+            "configurationApi": 1,
+            "configuration": {
+                "herdr": {"executable": "relative/herdr"}
+            }
+        });
+        assert!(configured_host(&saved, &bad_herdr).is_err());
     }
     struct Secrets {
         values: Mutex<BTreeMap<String, Vec<u8>>>,

@@ -397,10 +397,10 @@ impl Fixture {
                 sunshine_port: 47989,
             },
             ssh: ssh.clone(),
-            api: Arc::new(Api::new(ssh.clone(), "fixture-herdr")),
-            version: "fixture".into(),
-            path: "fixture-herdr".into(),
-            capability: String::new(),
+            terminal: TerminalClient::HerdrTui(Arc::new(Api::new(ssh.clone(), "fixture-herdr"))),
+            version: Some("fixture".into()),
+            path: Some("fixture-herdr".into()),
+            capability: None,
         });
         core.chat_clients
             .lock()

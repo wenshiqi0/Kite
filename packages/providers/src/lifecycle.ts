@@ -63,12 +63,23 @@ import {
   sessionLock,
   stateDir,
 } from "./catalog";
-import { api, backendRpc, ownerLock, readRegistry, registryPath, sameReference } from "./codex";
+import {
+  api,
+  backendRpc,
+  codexAgentStatus,
+  ownerLock,
+  readRegistry,
+  registryPath,
+  sameCanonicalReference,
+  sameReference,
+} from "./codex";
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
 import { type SessionTerminator, sessionTerminators } from "./deletion";
 import { harnessAgents, harnessDirectory, harnessInfo } from "./harness";
 import { historyFiles, questionRecords } from "./history";
 import { codexSubagents } from "./subagents";
+import { isDirectCodexHandle, isValidOwnerHandle } from "./terminal-backend";
+import { type GitWorkspaceSummary, sessionGitWorkspace } from "./worktrees";
 
 export interface LifecycleFact {
   session_id: string;
@@ -137,15 +148,19 @@ export async function codexLifecycleFact(
   let paneMissing = false;
   let front: ObjectValue[] = [];
   let shell = false;
-  try {
-    const p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
-    front = array(p.foreground_processes).map(object);
-    shell = p.foreground_process_group_id === p.shell_pid;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes("not_found")) {
-      paneMissing = true;
-    } else {
-      throw error;
+  if (isDirectCodexHandle(pane)) {
+    paneMissing = true;
+  } else {
+    try {
+      const p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
+      front = array(p.foreground_processes).map(object);
+      shell = p.foreground_process_group_id === p.shell_pid;
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("not_found")) {
+        paneMissing = true;
+      } else {
+        throw error;
+      }
     }
   }
   const first = front[0],
@@ -720,7 +735,10 @@ export async function sessionArchiveRelease(
           const peers = catalog.sessions.filter((row) => row.id !== id);
           const activePeers = peers.filter((row) => !row.archived);
           if (
-            activePeers.some((row) => current.reference && same(current.reference, row.reference))
+            activePeers.some(
+              (row) =>
+                current.reference && sameCanonicalReference(current.reference, row.reference),
+            )
           )
             return;
           const shared = activePeers.filter(
@@ -934,10 +952,24 @@ export async function notificationFacts(binary: string, includeArchived = false)
       )),
       ...(await harnessAgents(records)),
     ],
-    facts: ObjectValue[] = [];
+    facts: ObjectValue[] = [],
+    gitMemo = new Map<string, Promise<GitWorkspaceSummary | undefined>>();
+  const resolveGitWorkspace = async (
+    cwd: string | null | undefined,
+    writeLocked: boolean,
+  ): Promise<GitWorkspaceSummary | undefined> => {
+    if (!cwd) return undefined;
+    let pending = gitMemo.get(cwd);
+    if (!pending) {
+      pending = sessionGitWorkspace(cwd, false).catch(() => undefined);
+      gitMemo.set(cwd, pending);
+    }
+    const base = await pending;
+    return base ? { ...base, write_locked: writeLocked } : undefined;
+  };
   for (const record of records) {
     if (record.archived && !includeArchived) continue;
-    const agent = agents.find(
+    let agent = agents.find(
       (a) =>
         sameReference(a, record) ||
         (!record.reference &&
@@ -945,6 +977,49 @@ export async function notificationFacts(binary: string, includeArchived = false)
           a.terminal_id === record.terminal_id &&
           (!a.agent || a.agent === record.provider)),
     );
+    if (
+      !agent &&
+      record.provider === "codex" &&
+      record.pane_id &&
+      isDirectCodexHandle(record.pane_id) &&
+      existsSync(registryPath(record.pane_id))
+    ) {
+      try {
+        readRegistry(record.pane_id);
+        let directStatus = "idle";
+        const threadId = codexThread(record);
+        if (threadId) {
+          try {
+            const read = object(
+              object(
+                await backendRpc(
+                  record.pane_id,
+                  "thread/read",
+                  { threadId, includeTurns: false },
+                  1500,
+                ),
+              ).thread,
+            );
+            if (read.id === threadId && read.status) {
+              directStatus = codexAgentStatus(object(read.status), "idle") ?? "idle";
+            }
+          } catch {
+            /* preserve idle default when direct thread read is temporarily unavailable */
+          }
+        }
+        agent = {
+          terminal_id: record.pane_id,
+          pane_id: record.pane_id,
+          agent: "codex",
+          agent_status: directStatus,
+          state_change_seq: typeof record.updated_ms === "number" ? record.updated_ms : 0,
+          launch_pending: false,
+          agent_session: record.reference ? json(record.reference) : null,
+        };
+      } catch {
+        /* stale direct Codex owner */
+      }
+    }
     if (!agent || agent.launch_pending) continue;
     const reference = record.reference;
     let pending = delegatedInteraction(record);
@@ -1040,6 +1115,10 @@ export async function notificationFacts(binary: string, includeArchived = false)
       controls.includes('"ask_question"') ||
       controls.includes('"Run ask_question"') ||
       controls.includes('"request_user_input_async"');
+    const gitWorkspaceInfo = await resolveGitWorkspace(
+      record.cwd,
+      record.delegation?.writeLock === true,
+    );
     facts.push({
       session_id: record.id,
       title: [...record.title].slice(0, 160).join(""),
@@ -1051,6 +1130,7 @@ export async function notificationFacts(binary: string, includeArchived = false)
       controls_known: known,
       lifecycle: isChatProvider(reference?.agent),
       ...(pending ? { interaction: json(pending) } : {}),
+      ...(gitWorkspaceInfo ? { git_workspace: json(gitWorkspaceInfo) } : {}),
     });
   }
   const result = { facts };
@@ -1238,7 +1318,7 @@ export async function reapOrphanedCodexOwners(
       typeof parsed.pid !== "number" ||
       typeof parsed.start_ticks !== "string" ||
       typeof parsed.socket !== "string" ||
-      !/^[A-Za-z0-9_-]+:p\d+$/.test(parsed.pane)
+      !isValidOwnerHandle(parsed.pane)
     ) {
       continue;
     }
@@ -1280,18 +1360,20 @@ export async function reapOrphanedCodexOwners(
       if (owner.pid !== pid || owner.start_ticks !== ticks) continue;
       if (scopeHasStoppedProcess(owner.budget_unit)) continue;
 
-      // Ensure Herdr pane is either gone (`not_found`) or sitting at an idle shell.
-      let paneIdleOrGone = false;
-      try {
-        const info = object(
-          (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
-        );
-        paneIdleOrGone = info.foreground_process_group_id === info.shell_pid;
-      } catch (error) {
-        if (error instanceof Error && error.message.includes("not_found")) {
-          paneIdleOrGone = true;
-        } else {
-          continue;
+      // Ensure Herdr pane is either gone (`not_found`), direct Codex, or sitting at an idle shell.
+      let paneIdleOrGone = isDirectCodexHandle(pane);
+      if (!paneIdleOrGone) {
+        try {
+          const info = object(
+            (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
+          );
+          paneIdleOrGone = info.foreground_process_group_id === info.shell_pid;
+        } catch (error) {
+          if (error instanceof Error && error.message.includes("not_found")) {
+            paneIdleOrGone = true;
+          } else {
+            continue;
+          }
         }
       }
       if (!paneIdleOrGone) continue;
