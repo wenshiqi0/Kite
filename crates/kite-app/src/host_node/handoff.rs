@@ -320,4 +320,361 @@ else:
 
         task.abort();
     }
+
+    #[tokio::test]
+    async fn host_node_handoff_brief_parses_cleanly_through_core_parser() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = super::super::tests::config(root.path());
+        let socket_path = cfg.socket.clone();
+        let backend_path = cfg.backend.clone();
+        let sid = "c".repeat(32);
+
+        let task = tokio::spawn(serve(cfg));
+        for _ in 0..100 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Emit the exact wire schema produced by `packages/providers/src/handoff.ts`.
+        fs::write(
+            &backend_path,
+            r#"import json, sys
+args = sys.argv[1:]
+sid = args[args.index("--session") + 1]
+print(json.dumps({
+    "session_id": sid,
+    "title": "Wave 3 Integration",
+    "provider": "codex",
+    "cwd": "/home/user/Kite",
+    "git_workspace": {
+        "repo_name": "Kite",
+        "repo_root": "/home/user/Kite",
+        "branch": "feat/wave3-p2-workflow",
+        "linked": True,
+        "write_locked": False
+    },
+    "git_status_summary": "M crates/kite-app/src/core.rs",
+    "git_diff_stat": "1 file changed, 12 insertions(+)",
+    "recent_summary": "User: ship wave 3\nAssistant: contract locked",
+    "suggested_prompt": "Continue Wave 3 integration from feat/wave3-p2-workflow.",
+    "captured_ms": 1733900000123
+}))
+"#,
+        )
+        .unwrap();
+
+        let wire_value = rpc(
+            &socket_path,
+            cli(&[
+                "--session".into(),
+                sid.clone(),
+                "--herdr".into(),
+                "none".into(),
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let wire_bytes = serde_json::to_vec(&wire_value).unwrap();
+        let parsed = crate::core::parse_session_handoff_brief(
+            "host-1".into(),
+            "wen-h255".into(),
+            &sid,
+            &wire_bytes,
+        )
+        .unwrap();
+        assert_eq!(parsed.source_host_id, "host-1");
+        assert_eq!(parsed.source_host_label, "wen-h255");
+        assert_eq!(parsed.source_session_id, sid);
+        assert_eq!(parsed.source_provider, "codex");
+        assert_eq!(parsed.title, "Wave 3 Integration");
+        assert_eq!(parsed.cwd.as_deref(), Some("/home/user/Kite"));
+        assert_eq!(
+            parsed.git_workspace.as_ref().map(|w| (
+                w.repo_name.as_str(),
+                w.branch.as_str(),
+                w.linked,
+                w.write_locked
+            )),
+            Some(("Kite", "feat/wave3-p2-workflow", true, false))
+        );
+        assert_eq!(
+            parsed.git_status_summary.as_deref(),
+            Some("M crates/kite-app/src/core.rs")
+        );
+        assert_eq!(
+            parsed.git_diff_stat.as_deref(),
+            Some("1 file changed, 12 insertions(+)")
+        );
+        assert_eq!(
+            parsed.recent_summary,
+            "User: ship wave 3\nAssistant: contract locked"
+        );
+        assert!(parsed.suggested_prompt.contains("feat/wave3-p2-workflow"));
+        assert_eq!(parsed.captured_ms, 1733900000123);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn host_catalog_auto_delegation_and_handoff_provenance_round_trip_into_core_snapshot() {
+        use kite_agent::sessions::{Catalog, DelegationPolicy};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        struct MemSecrets(Mutex<BTreeMap<String, Vec<u8>>>);
+        impl crate::SecretStorage for MemSecrets {
+            fn read(&self, name: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+                Ok(self.0.lock().unwrap().get(name).cloned())
+            }
+            fn write(&self, name: &str, value: &[u8]) -> std::result::Result<(), String> {
+                self.0.lock().unwrap().insert(name.into(), value.to_vec());
+                Ok(())
+            }
+        }
+        struct Silent;
+        impl crate::Observer for Silent {
+            fn changed(&self, _: crate::Snapshot) {}
+        }
+
+        let parent_id = "1".repeat(32);
+        let child_id = "2".repeat(32);
+        let handoff_id = "3".repeat(32);
+
+        // Exact host wire JSON emitted by `packages/protocol` / `packages/providers/src/catalog.ts`.
+        let parent_catalog_wire = json!({
+            "revision": 4,
+            "now_ms": 1733900000200i64,
+            "sessions": [
+                {
+                    "id": parent_id,
+                    "provider": "codex",
+                    "reference": {
+                        "source": "hc:codex",
+                        "agent": "codex",
+                        "kind": "id",
+                        "value": "thr-parent"
+                    },
+                    "title": "Coordinator Task",
+                    "automatic_title": false,
+                    "preview": "Running subtasks",
+                    "cwd": "/home/user/Kite",
+                    "archived": false,
+                    "created_ms": 100,
+                    "updated_ms": 200,
+                    "terminal_id": "hc:t1",
+                    "pane_id": "hc:t1",
+                    "workspace_id": "default",
+                    "agent_name": "Codex",
+                    "subagents": [
+                        {
+                            "id": "sub-1",
+                            "parent_id": "thr-parent",
+                            "name": "Local worker",
+                            "task": "audit",
+                            "status": "done",
+                            "updated_ms": 180
+                        }
+                    ]
+                },
+                {
+                    "id": handoff_id,
+                    "provider": "claude",
+                    "reference": null,
+                    "title": "Handed-off Task",
+                    "automatic_title": false,
+                    "preview": "",
+                    "cwd": "/home/user/Kite",
+                    "archived": false,
+                    "created_ms": 150,
+                    "updated_ms": 150,
+                    "terminal_id": "",
+                    "pane_id": "",
+                    "workspace_id": "",
+                    "agent_name": "",
+                    "subagents": [],
+                    "handoff": {
+                        "from_host_id": "host-b",
+                        "from_machine": "wen-mini",
+                        "from_session_id": child_id,
+                        "from_provider": "antigravity",
+                        "from_title": "Original Subtask",
+                        "handed_off_at_ms": 1733900000150i64
+                    }
+                }
+            ]
+        });
+        let child_catalog_wire = json!({
+            "revision": 2,
+            "now_ms": 1733900000210i64,
+            "sessions": [
+                {
+                    "id": child_id,
+                    "provider": "antigravity",
+                    "reference": {
+                        "source": "kite:harness",
+                        "agent": "antigravity",
+                        "kind": "id",
+                        "value": "00000000-0000-0000-0000-0000000000aa"
+                    },
+                    "title": "Build Core",
+                    "automatic_title": false,
+                    "preview": "",
+                    "cwd": "/home/user/Kite",
+                    "archived": false,
+                    "created_ms": 120,
+                    "updated_ms": 210,
+                    "terminal_id": "kite-harness-1",
+                    "pane_id": "kite-harness-1",
+                    "workspace_id": "kite-harness",
+                    "agent_name": "Antigravity",
+                    "subagents": [],
+                    "delegation": {
+                        "parent": {
+                            "machine": "wen-h255",
+                            "sessionId": parent_id,
+                            "provider": "codex"
+                        },
+                        "label": "Build Wave 3",
+                        "role": "builder",
+                        "policy": "auto",
+                        "worktreeIsolated": false,
+                        "writeLock": true,
+                        "inheritedFromParent": true
+                    }
+                }
+            ]
+        });
+
+        let parent_catalog: Catalog = serde_json::from_value(parent_catalog_wire).unwrap();
+        let child_catalog: Catalog = serde_json::from_value(child_catalog_wire).unwrap();
+        assert_eq!(
+            child_catalog.sessions[0]
+                .delegation
+                .as_ref()
+                .map(|d| (d.policy, d.inherited_from_parent)),
+            Some((DelegationPolicy::Auto, Some(true)))
+        );
+        assert_eq!(
+            parent_catalog.sessions[1]
+                .handoff
+                .as_ref()
+                .map(|h| (h.from_session_id.as_str(), h.from_provider.as_str())),
+            Some((child_id.as_str(), "antigravity"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = kite_store::Store::open(dir.path()).unwrap();
+        store
+            .write_document(
+                "sessions",
+                &json!({
+                    "catalogs": {
+                        "host-a": parent_catalog.sessions,
+                        "host-b": child_catalog.sessions
+                    },
+                    "selected": {},
+                    "revisions": {
+                        "host-a": parent_catalog.revision,
+                        "host-b": child_catalog.revision
+                    },
+                    "machines": {
+                        "host-a": "wen-h255",
+                        "host-b": "wen-mini"
+                    }
+                }),
+            )
+            .unwrap();
+        drop(store);
+
+        let secrets = Arc::new(MemSecrets(Mutex::new(BTreeMap::new())));
+        let client = crate::ClientCore::new(secrets, Arc::new(Silent));
+        client
+            .initialize(
+                dir.path().to_path_buf(),
+                "integration-test".into(),
+                crate::LegacyImport {
+                    source: "test".into(),
+                    host: None,
+                    trusted_keys: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        client
+            .save_host(crate::SavedHost {
+                id: "host-a".into(),
+                host: "wen-h255.ts.net".into(),
+                port: 22,
+                username: "user".into(),
+                herdr_path: None,
+                stream_host: None,
+                sunshine_port: 47989,
+            })
+            .await
+            .unwrap();
+        client
+            .save_host(crate::SavedHost {
+                id: "host-b".into(),
+                host: "wen-mini.ts.net".into(),
+                port: 22,
+                username: "user".into(),
+                herdr_path: None,
+                stream_host: None,
+                sunshine_port: 47989,
+            })
+            .await
+            .unwrap();
+
+        let snapshot = client.snapshot();
+        let ws_a = snapshot
+            .host_connections
+            .iter()
+            .find(|ws| ws.host_id == "host-a")
+            .unwrap();
+        let parent_view = ws_a.sessions.iter().find(|s| s.id == parent_id).unwrap();
+        assert_eq!(parent_view.associated_tasks.len(), 2);
+        let delegated = parent_view
+            .associated_tasks
+            .iter()
+            .find(|task| {
+                task.session
+                    .as_ref()
+                    .is_some_and(|s| s.session_id == child_id)
+            })
+            .expect("cross-host delegated task associated onto parent");
+        assert_eq!(delegated.delegation_policy.as_deref(), Some("auto"));
+        assert!(delegated.inherited_from_parent);
+        assert_eq!(delegated.role.as_deref(), Some("builder"));
+        assert_eq!(delegated.label.as_deref(), Some("Build Wave 3"));
+        assert_eq!(
+            delegated.session.as_ref().map(|s| s.host_id.as_str()),
+            Some("host-b")
+        );
+        assert_eq!(
+            parent_view.workflow_summary,
+            Some(crate::WorkflowStageSummary {
+                total: 2,
+                running: 0,
+                waiting_approval: 0,
+                waiting_question: 0,
+                completed: 1,
+                failed: 0,
+            })
+        );
+
+        let handed_off_view = ws_a.sessions.iter().find(|s| s.id == handoff_id).unwrap();
+        let origin = handed_off_view
+            .handoff
+            .as_ref()
+            .expect("handoff provenance projected onto ConversationSession");
+        assert_eq!(origin.from_host_id.as_deref(), Some("host-b"));
+        assert_eq!(origin.from_machine.as_deref(), Some("wen-mini"));
+        assert_eq!(origin.from_session_id, child_id);
+        assert_eq!(origin.from_provider, "antigravity");
+        assert_eq!(origin.from_title.as_deref(), Some("Original Subtask"));
+        assert_eq!(origin.handed_off_at_ms, 1733900000150);
+    }
 }

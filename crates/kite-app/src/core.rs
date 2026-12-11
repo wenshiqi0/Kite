@@ -70,6 +70,8 @@ mod notifications;
 mod pending;
 mod resources;
 mod session_handoff;
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use session_handoff::parse_session_handoff_brief;
 pub use session_handoff::{
     ExecuteSessionHandoffRequest, MAX_SESSION_HANDOFF_BRIEF_BYTES,
     MAX_SESSION_HANDOFF_PROMPT_BYTES, SessionHandoffBrief, SessionHandoffResult,
