@@ -52,7 +52,7 @@ export interface SessionParent {
   provider?: string;    // 发起方 provider 名称（如 "antigravity" | "codex" | "claude"）
 }
 
-export type DelegationPolicy = "strict" | "human_in_the_loop" | "isolated_auto";
+export type DelegationPolicy = "strict" | "human_in_the_loop" | "isolated_auto" | "auto";
 
 export interface SessionDelegation {
   parent?: SessionParent;
@@ -61,6 +61,7 @@ export interface SessionDelegation {
   policy: DelegationPolicy;
   worktreeIsolated?: boolean; // 是否已由调用方隔离在独立 worktree/目录
   writeLock?: boolean;        // 是否声明写入当前 cwd（默认只读观测为 false，编码任务为 true）
+  inheritedFromParent?: boolean; // 仅当经本机权威核实的 Turbo/Full-Auto 父会话继承 `policy: "auto"` 时置为 true
 }
 ```
 
@@ -91,13 +92,13 @@ export type RemoteSessionState =
 | `session/cancel` | Client → Server | 沿用现有语义，补充允许基于 `sessionId` 中断即使不是当前连接创建的活跃 turn（经鉴权并核对会话归属同工作区）。 |
 | `_kite/session/release` | Client → Server | 显式归档并调用既有 `HarnessLifecycle`（[RFC 0020](0020-session-owner-lifecycle.md)）释放空闲 owner 及其本地子进程；若当前仍有活跃 turn，支持 `forceCancel?: boolean`（默认 `false`，拒绝释放并返回 `working`）。保留原始 provider 历史与会话引用。 |
 
-### 3.3 权限与人工介入策略（三档分流）
+### 3.3 权限与人工介入策略（四档分流与严格非提权）
 
 在 `KiteAcp` 收到后端 `requestApproval` 或提问交互时，按该会话/该轮生效的 `DelegationPolicy` 明确分流：
 
 1. **`strict`（显式严格模式；外部、独立及旧接口的保守默认）**：
    - 仅当命令精确命中 `allowCommands` 且 `cwd` 匹配时回 `accept`；其余审批直接 `decline`；非审批提问返回 `-32601`。适用于无人值守构建与确定性校验脚本。
-2. **`human_in_the_loop`（本机核实的普通父会话的默认路由）**：
+2. **`human_in_the_loop`（本机核实的普通人工审批父会话的默认路由）**：
    - 保留父派发会话的 `strict` 限制；血缘本身不授予自动权限，跨主机执行继续遵守目标主机与 provider 的权限边界。
    - 远端 owner 发出审批或提问请求时，**不自动拒绝**，而是保留在 owner 的待处理交互队列中，使会话状态进入 `waiting_approval` / `waiting_question`；
    - 通过主机通知日志（[RFC 0017](0017-agent-notifications.md)）触发事件推送，用户手机/桌面客户端收到带完整命令与工作目录的通知；
@@ -106,6 +107,9 @@ export type RemoteSessionState =
 3. **`isolated_auto`（隔离自动模式）**：
    - 前置校验：`cwd` 必须显式声明 `worktreeIsolated = true` 且主机端验证其与已知其他活跃会话的工作目录不重合（或为独立 git worktree 路径）；
    - 仅对明确支持受控自动权限的 provider 透传对应会话级策略（例如 Antigravity `tool_permission = turbo`、Ply `approval_mode = bypass`、Codex 经 `configRequirements/read` 允许的 workspace 策略），**不得绕过主机管理约束或修改全局配置**。
+4. **`auto`（已核实 Turbo / Full-Auto 父会话的权限继承模式）**：
+   - 仅当调用端从本机目录与权威运行态核实父会话已处于自动/Turbo 权限档位（Antigravity `tool_permission = turbo`、Ply `approval_mode = bypass | auto`、Codex 绑定 owner 进程核实的 `approvalPolicy = never`，或本机核实的 `auto`/`isolated_auto` 父子会话）且未显式传入更严策略时，自动设置 `policy = "auto"` 与 `inheritedFromParent = true`（不强制要求独立 Git linked worktree，仍保持 `realpath` 工作区白名单与 `writeLock` 保护）；
+   - **严格非提权**：`strict` 父会话、普通人工审批父会话、独立会话（`--standalone`）及外部调用方在 `spawn`、`/acp` `session/new` 与 `_kite/session/submit` 均禁止提权到 `auto`（`strict` 父会话同时禁止提权到 `isolated_auto`）；执行端拒绝任何缺少 `inheritedFromParent: true` + `parent` 的 `auto` 创建，并阻止 `human_in_the_loop` 会话在 `submit` 时提权到 `auto`。
 
 ### 3.4 `kite acp` CLI 与 `kite acp mcp` 管理面（`@kite/host/src/acp.ts`）
 
@@ -130,7 +134,7 @@ export type RemoteSessionState =
   1. 来源 A：Codex 原生 `thread/list` 后代（保持现有只读语义不变）；
   2. 来源 B：带有 `delegation.parent` 指向当前 `(host_id, session_id)` 的跨供应商/跨机器派生会话。
 - 原生侧栏主列表默认折叠或弱化显示由另一活跃会话派生的子会话（用户仍可通过全局搜索或展开“关联任务”直接查看）；
-- 在主会话的“关联任务”平层折叠区中展示子任务的标题（`label`）、目标主机、provider 标识与状态徽章（运行中 / 待审批 / 待回答 / 已完成 / 失败）；点击可只读预览最近回复，并提供显式“打开并接管”按钮原子跳转至目标机器与会话处理审批或人工介入。
+- 在主会话的“关联任务”平层折叠区中由 Rust 统一聚合多 Agent 阶段汇总 `WorkflowStageSummary`（运行中 / 待审批 / 待回答 / 已完成 / 失败），并展示子任务的标题（`label`）、角色（`role`）、权限策略徽章（`delegation_policy` + `inherited_from_parent`，如“继承 Turbo / 全自动 / 人工审批 / 严格白名单 / 隔离自动”）、目标主机、provider 标识与状态；点击可只读预览最近回复，并提供醒目的“打开并接管子会话”按钮原子跳转至目标机器与会话处理审批或人工介入。
 
 ### 3.6 安全、并发与资源上限
 

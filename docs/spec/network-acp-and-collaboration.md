@@ -1,6 +1,6 @@
 # 网络 ACP 与跨供应商协作规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：第 1 节记录工作区、网络 ACP 与默认选机，第 2 节记录 RFC 0033 已通过代码与隔离夹具验证的规则 · 更新：2026-12-05
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：第 1 节记录工作区、网络 ACP 与默认选机，第 2 节记录 RFC 0033 已通过代码与隔离夹具验证的规则 · 更新：2026-12-11
 > 相关提案：[RFC 0030](../../rfcs/0030-network-acp-and-shared-workspaces.md)、[RFC 0033](../../rfcs/0033-cross-provider-async-session-control.md)、[RFC 0034](../../rfcs/0034-resource-aware-session-placement.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)
 
 ## 1. 多主机会话工作区与网络 ACP
@@ -59,9 +59,12 @@
 - 可选 `delegation` 在目录写入和 CAS 更新间保留，支持按父机器、父会话、标签和状态筛选。单执行主机对每组父机器与父会话最多保留 16 个未释放子会话。旧记录沿用独立会话语义。遇到格式合法但当前适配器不认识的 provider 时，读取隔离该条目，后续目录写回完整保留其原始 JSON。
 - `kite acp spawn` 和 `kite_session_spawn` 通过本机目录核实受管会话 ID 或 Codex 原生线程 ID，自动绑定实际父会话。调用参数与托管父会话冲突或托管身份无法核实时，拒绝创建。外部调用方可提供完整父引用；显式创建独立会话时，独立会话选项与父引用互斥。
 - 会话和轮次可选模型及思考强度需通过 owner 目录验证。服务档位使用目标 Codex 模型公布的值。附件为执行主机上的本地文件引用，路径和 cwd 均需经过真实路径白名单校验。显式声明写入的会话在同一真实 cwd 竞争写锁时返回冲突，Git 工作区可查询分支与工作树路径。
-- CLI/MCP 从本机目录核实父会话后，普通派发默认采用 `human_in_the_loop`，使新增审批和提问进入用户交互，而不是直接拒绝；父派发会话为 `strict` 时默认保持 `strict`。外部父引用、独立会话和未指定策略的原始 ACP 请求保持 `strict`。父引用只证明血缘，不传递自动权限档位，显式策略仍须通过目标主机校验。`strict` 只有显式白名单中的完整命令及匹配的 cwd 可以获得一次许可。`human_in_the_loop` 要求执行主机上的 Kite Node 可达，原始审批和提问由 owner 保留，复用通知日志和原生交互。`isolated_auto` 校验明确声明的独立 Git linked worktree 及已知活动会话的目录重叠，仅复用目标 provider 已启用并公布的自动档位。
+- CLI/MCP 从本机目录核实父会话后，会进一步从本机权威运行态核验父会话当前生效权限（Antigravity `tool_permission = turbo`、Ply `approval_mode = bypass | auto`、Codex 经 `pid`/`start_ticks` 绑定核实的单轮 `approvalPolicy = never` 或 live/config `approval_policy = never`，以及本机核实的 `auto` / `isolated_auto` 派生父会话）：
+  - **已核实的 Turbo / Full-Auto 父会话**：未显式指定更严策略时，默认继承 `policy: "auto"` 并记录 `inheritedFromParent: true`（显式指定 `human_in_the_loop` / `strict` / `isolated_auto` 时按显式更严策略执行且不设 `inheritedFromParent`）；执行主机在 `auto` 策略下复用对应 provider 的会话级自动档位（Antigravity `turbo`、Codex `approvalPolicy: "never"` 并自动放行匹配审批、Ply `bypass`/`auto`），**不强制要求独立 Git linked worktree**，但仍强制保留工作区 `realpath` 白名单与 `writeLock` 防踩踏校验。
+  - **严格非提权边界（Hard Non-Escalation）**：普通人工审批父会话默认保持 `human_in_the_loop`；`strict` 父会话默认保持 `strict`；外部父引用、独立会话（`--standalone`）及未核实请求保持 `strict` 且绝不设置 `inheritedFromParent`。上述非 Turbo/非自动父会话、独立会话与外部调用方**均禁止**在 `spawn` 或 `submit` 中提权到 `auto`（`strict` 父会话同时禁止提权到 `isolated_auto`）；执行端 `/acp` `session/new` 亦强制双向核验 `policy === "auto"` 必须具备合法 `inheritedFromParent: true` 与 `parent`，`_kite/session/submit` 仅允许基础策略已为 `auto` / `isolated_auto` 的会话继续使用 `auto`。
+  - `strict` 只有显式白名单中的完整命令及匹配的 cwd 可以获得一次许可；`human_in_the_loop` 要求执行主机上的 Kite Node 可达，原始审批和提问由 owner 保留并复用通知日志和原生交互；`isolated_auto` 继续校验明确声明的独立 Git linked worktree 及已知活动会话的目录重叠。
 - 远程 `strict` 和 `human_in_the_loop` 轮次显式采用 Antigravity 的常规权限档位，或已公布的 Ply `ask` 档位。兼容的短任务同样采用严格审批。
-- Rust Core 将已认证机器身份和会话 ID 用于统一投影 Codex 原生后代及派生会话。离线的派生任务标记为离线。打开目标会话绑定主机与会话后统一发布选中状态。交互本身由用户在目标会话的审批或问答卡上操作。
+- Rust Core 将已认证机器身份和会话 ID 用于统一投影 Codex 原生后代及派生会话（附带 `delegation_policy`、`inherited_from_parent`、`role`、`label` 与多 Agent 阶段汇总 `workflow_summary`）。离线的派生任务标记为离线。打开目标会话绑定主机与会话后统一发布选中状态。交互本身由用户在目标会话的审批或问答卡上操作。
 
 ### 2.3 独立网关的版本
 
