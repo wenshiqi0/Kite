@@ -950,16 +950,16 @@ internal sealed class MainWindow : Window
                 {
                     status.Text = Strings.SessionHandoffSentReady;
                 }
-                window.Close();
+                if (!dialogClosed) window.Close();
             }
             catch (Exception error)
             {
-                progress.Text = Strings.SessionHandoffFailedPrefix + error.Message;
+                if (!dialogClosed) progress.Text = Strings.SessionHandoffFailedPrefix + error.Message;
             }
             finally
             {
                 busyHandoff = false;
-                UpdateActionButtons();
+                if (!dialogClosed) UpdateActionButtons();
             }
         }
 
@@ -1080,7 +1080,6 @@ internal sealed class MainWindow : Window
             Content = body,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
         };
-        window.Closed += (_, _) => dialogClosed = true;
         bool loading = false;
 
         void RenderSummary(ControlRoomSummary summary)
@@ -1352,7 +1351,6 @@ internal sealed class MainWindow : Window
             Content = body,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
         };
-        window.Closed += (_, _) => dialogClosed = true;
         string lastInboxSignature = "";
         void Rebuild()
         {
