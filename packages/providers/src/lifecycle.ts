@@ -357,7 +357,20 @@ async function releaseCodex(
     while (live(pid, ticks) && Date.now() < deadline) await sleep(50);
     if (live(pid, ticks)) return no("tui_still_connected");
   }
-  const after = await codexLifecycleFact(record, binary);
+  let after = await codexLifecycleFact(record, binary);
+  if (fresh.tui_pid !== null && !changed(after, fresh) && !after.idle && after.persisted) {
+    // Herdr drops a terminated TUI from agent.list asynchronously after the process exits.
+    const settleDeadline = Date.now() + 2000;
+    while (
+      !changed(after, fresh) &&
+      !after.idle &&
+      after.persisted &&
+      Date.now() < settleDeadline
+    ) {
+      await sleep(100);
+      after = await codexLifecycleFact(record, binary);
+    }
+  }
   if (changed(after, fresh) || !after.idle || !after.persisted) return no("activity_changed");
   if (!same(readRegistry(pane), owner) || pgid(owner.pid) !== owner.pid) return no("owner_changed");
   if (owner.budget_unit) await stopOwner(owner);

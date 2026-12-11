@@ -61,6 +61,7 @@ import {
   writeDelegatedInteraction,
 } from "./acp-state";
 import { backendRpc } from "./codex";
+import { sessionDelete } from "./deletion";
 import { releaseRemoteSession } from "./lifecycle";
 
 const MAX_ACTIVE_TURNS = 32;
@@ -371,18 +372,26 @@ export class AcpControl {
       };
     } catch (error) {
       if (!record) throw error;
+      const hadBackend = backend !== undefined;
       if (backend) {
         backend.close();
         backend = undefined;
-        try {
-          await this.reclaim(record);
-        } catch {
-          // Keep a discoverable record when owner startup or release cannot be verified.
+      }
+      let discarded = false;
+      try {
+        await this.discard(record);
+        discarded = true;
+      } catch {
+        if (hadBackend) {
+          try {
+            await this.reclaim(record);
+          } catch {
+            // Keep a discoverable record when owner startup or teardown cannot be verified.
+          }
         }
       }
-      throw new Error(
-        `${error instanceof Error ? error.message : "session creation failed"}; remote session: ${record.id}`,
-      );
+      const message = error instanceof Error ? error.message : "session creation failed";
+      throw new Error(discarded ? message : `${message}; remote session: ${record.id}`);
     } finally {
       backend?.close();
       release();
@@ -928,6 +937,20 @@ export class AcpControl {
 
   private reclaim(record: SessionRecord) {
     return this.options.release?.(record) ?? releaseRemoteSession(record.id, this.options.herdr);
+  }
+
+  private async discard(record: SessionRecord): Promise<void> {
+    if (this.options.discard) {
+      await this.options.discard(record);
+      return;
+    }
+    if (this.options.repository || this.options.release) {
+      if (this.options.release) await this.options.release(record);
+      check(this.repo.remove, "repository cannot discard failed session");
+      await this.repo.remove(record.id);
+      return;
+    }
+    await sessionDelete(record.id, this.options.herdr);
   }
 
   async release(params: ObjectValue): Promise<Json> {

@@ -51,6 +51,7 @@ export interface AcpRepository {
     selection?: SessionSelection,
   ): Promise<SessionRecord>;
   configure?(id: string, selection: SessionSelection): Promise<void>;
+  remove?(id: string): Promise<void>;
 }
 export interface KiteAcpOptions {
   machine: string;
@@ -65,6 +66,7 @@ export interface KiteAcpOptions {
   inspect?(record: SessionRecord): Promise<OwnerStatus>;
   interrupt?(record: SessionRecord, turnId: string): Promise<void>;
   release?(record: SessionRecord): Promise<void>;
+  discard?(record: SessionRecord): Promise<void>;
   backend?(
     record: SessionRecord,
     event: (message: RpcMessage) => void,

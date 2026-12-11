@@ -291,8 +291,15 @@ const schema = (required: string[], properties: ObjectValue) => ({
   properties,
 });
 const selectionFields = {
-  model: textField,
-  effort: textField,
+  model: {
+    ...textField,
+    description:
+      "Optional base model ID (pass thinking/reasoning level via effort; combined model-effort IDs are also accepted).",
+  },
+  effort: {
+    ...textField,
+    description: "Optional reasoning/thinking effort level (e.g. low, medium, high, xhigh, max).",
+  },
   serviceTier: textField,
   policy: choices(...DELEGATION_POLICIES),
 };
