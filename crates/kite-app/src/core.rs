@@ -1,6 +1,10 @@
 //! Process-owned domain state, command execution and cancellation.
 use crate::AppError;
-pub use kite_agent::sessions::{GitWorkspace, RuntimeAttachment, RuntimeBackend};
+pub use kite_agent::sessions::{
+    DelegationPolicy, GitWorkspace, RuntimeAttachment, RuntimeBackend, SessionDelegation,
+    SessionHandoffOrigin,
+};
+pub use kite_agent::subagents::{AssociatedSession, Subagent, WorkflowStageSummary};
 pub use kite_agent::usage::AccountUsageRow;
 use kite_agent::{
     Approval, Block, Item, Role,
@@ -65,6 +69,13 @@ pub use conversation::{ConversationDelta, ConversationEdit, HistoryStatus, ItemR
 mod notifications;
 mod pending;
 mod resources;
+mod session_handoff;
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use session_handoff::parse_session_handoff_brief;
+pub use session_handoff::{
+    ExecuteSessionHandoffRequest, MAX_SESSION_HANDOFF_BRIEF_BYTES,
+    MAX_SESSION_HANDOFF_PROMPT_BYTES, SessionHandoffBrief, SessionHandoffResult,
+};
 mod sessions;
 pub use sessions::SessionCleanup;
 #[cfg(test)]
@@ -106,6 +117,8 @@ pub struct ConversationSession {
     pub delegation: Option<kite_agent::sessions::SessionDelegation>,
     pub delegated_child: bool,
     pub git_workspace: Option<GitWorkspace>,
+    pub handoff: Option<SessionHandoffOrigin>,
+    pub workflow_summary: Option<WorkflowStageSummary>,
 }
 
 pub trait SecretStorage: Send + Sync {

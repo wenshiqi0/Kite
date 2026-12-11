@@ -99,6 +99,7 @@ export class Owner {
   private lastTurn: string | undefined;
   private lastStatus: "completed" | "failed" | "interrupted" | undefined;
   private revision = 0;
+  private lastSettingsJson = "";
   private cancelled = false;
   private appends = 0;
   private saved: Json | undefined;
@@ -174,9 +175,23 @@ export class Owner {
     for (const client of this.clients)
       this.send(client, { method, params: { threadId: this.info.thread, ...params } });
   }
+  private activeSettings(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const entry of this.native?.settings ?? []) {
+      out[entry.id] = entry.currentValue;
+    }
+    if (this.selection?.[2]) {
+      for (const [key, value] of Object.entries(this.selection[2])) {
+        out[key] = value;
+      }
+    }
+    return out;
+  }
   private state(status: string): void {
     this.revision++;
     if (this.turn) this.lastTurn = this.turn;
+    const sessionSettings = this.activeSettings();
+    this.lastSettingsJson = JSON.stringify(sessionSettings);
     atomic(join(this.path, "state.json"), {
       protocol: 2,
       status,
@@ -184,6 +199,7 @@ export class Owner {
       pid: process.pid,
       start_ticks: startTicks(process.pid),
       turn_id: this.lastTurn ?? null,
+      ...(Object.keys(sessionSettings).length ? { session_settings: sessionSettings } : {}),
     });
   }
   private permission(request: ObjectValue): void {
@@ -342,6 +358,9 @@ export class Owner {
       while (true) {
         let [blocks, model, effort, settings] = current;
         await this.adapter.configure?.(settings);
+        if (JSON.stringify(this.activeSettings()) !== this.lastSettingsJson) {
+          this.state(this.pending.size ? "blocked" : "working");
+        }
         if (this.migration) {
           blocks = [
             {

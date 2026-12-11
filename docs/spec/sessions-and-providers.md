@@ -1,6 +1,6 @@
 # 会话图谱、Provider 接入与交互规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-08
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-11
 > 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. 会话图谱与核心模型（RFC 0027）
@@ -14,6 +14,7 @@
 - **原始历史只读保留**：任何情况下不得移动或改写 provider 的原始历史文件。
 - **会话身份与终端运行时解耦（RFC 0041）**：`SessionRecord` 的逻辑主身份固定为 `(record.id, reference)`，可选 `runtime: RuntimeAttachment { backend, handle, workspace_id?, owner_id? }` 与历史 `terminal_id` / `pane_id` / `workspace_id` 字段并存以保持零破坏。对原生 `id` 类会话（`codex` / `claude`），跨来源匹配升级为规范三元组 `(agent, kind, value)`（互通 `herdr:*` / `hc:*` / `kite:*`），既有的 `record.id` 与历史投影缓存键（`history::key`）保持不变；`kite:harness`（`antigravity` / `ply` / `dsh`）继续执行严格来源绑定。
 - **项目级 Git Worktree 关联（RFC 0040）**：`Record` / `ConversationSession` 携带可选 `git_workspace { repo_name, repo_root, branch, linked, write_locked }`，由宿主机 `session-facts` 采集并在客户端 `SessionBook` 持久化缓存，用于跨重连与重启保持项目归组与分支状态。
+- **跨主机/跨 Provider 会话交接与多 Agent 阶段投影**：`Record` / `ConversationSession` 支持可选 `handoff: SessionHandoffOrigin { from_host_id?, from_machine?, from_session_id, from_provider, from_title?, handed_off_at_ms }`（跨目录 CAS 写回保留）与 Rust 实时计算的 `workflow_summary: WorkflowStageSummary { total, running, waiting_approval, waiting_question, completed, failed }`。交接分两步：`prepare_session_handoff(host_id, session_id)` 只读采集 `<= 64 KiB` 结构化交接摘要（含 `git_workspace`、有界 `git status` / `diff --stat` 与脱敏近期摘要，不启动模型）；`execute_session_handoff(request)` 校验目标主机在线与 provider 可用后创建持久化来源的新会话并切换选中，默认 `send_immediately = false` 仅返回 `initial_draft` 绝不发消息，仅在显式 `send_immediately = true` 时执行单次提交且断线绝不重放。
 
 ---
 

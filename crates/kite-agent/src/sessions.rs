@@ -23,6 +23,18 @@ pub enum DelegationPolicy {
     Strict,
     HumanInTheLoop,
     IsolatedAuto,
+    Auto,
+}
+
+impl DelegationPolicy {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::HumanInTheLoop => "human_in_the_loop",
+            Self::IsolatedAuto => "isolated_auto",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +51,21 @@ pub struct SessionDelegation {
     pub worktree_isolated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_lock: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_from_parent: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHandoffOrigin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_machine: Option<String>,
+    pub from_session_id: String,
+    pub from_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_title: Option<String>,
+    pub handed_off_at_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +176,8 @@ pub struct Record {
     pub runtime: Option<RuntimeAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_workspace: Option<GitWorkspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<SessionHandoffOrigin>,
 }
 impl Record {
     pub fn is_delegated_child(&self) -> bool {
@@ -206,6 +235,7 @@ impl Record {
             delegation: None,
             runtime: None,
             git_workspace: None,
+            handoff: None,
         }
     }
 }
@@ -377,18 +407,36 @@ impl<'a> Repository<'a> {
         title: String,
         cwd: Option<String>,
     ) -> Result<Catalog, Error> {
+        self.create_with_handoff(id, provider, title, cwd, None)
+            .await
+    }
+    pub async fn create_with_handoff(
+        &self,
+        id: String,
+        provider: String,
+        title: String,
+        cwd: Option<String>,
+        handoff: Option<SessionHandoffOrigin>,
+    ) -> Result<Catalog, Error> {
         if !crate::providers::registered(&provider) || title.len() > 512 {
             return Err(Error::Invalid("session parameters"));
         }
         self.change(|records, now| {
             if !records.iter().any(|r| r.id == id) {
-                records.push(Record::draft(
+                let mut record = Record::draft(
                     id.clone(),
                     provider.clone(),
                     title.clone(),
                     cwd.clone(),
                     now,
-                ));
+                );
+                if let Some(mut origin) = handoff.clone() {
+                    if origin.handed_off_at_ms <= 0 {
+                        origin.handed_off_at_ms = now;
+                    }
+                    record.handoff = Some(origin);
+                }
+                records.push(record);
             }
             Ok(())
         })
@@ -578,5 +626,69 @@ mod tests {
         }))
         .unwrap();
         assert!(!restored.matches(&wrong_provider));
+    }
+
+    #[test]
+    fn delegation_auto_inherited_from_parent_and_handoff_origin_round_trip() {
+        let mut record = Record::draft(
+            "handed-off".into(),
+            "claude".into(),
+            "Continue Wave 3".into(),
+            Some("/home/user/Kite".into()),
+            100,
+        );
+        record.delegation = Some(SessionDelegation {
+            parent: Some(SessionParent {
+                machine: "wen-h255".into(),
+                session_id: "root-1".into(),
+                provider: Some("codex".into()),
+            }),
+            label: Some("Implement".into()),
+            role: Some("builder".into()),
+            policy: DelegationPolicy::Auto,
+            worktree_isolated: Some(true),
+            write_lock: Some(true),
+            inherited_from_parent: Some(true),
+        });
+        record.handoff = Some(SessionHandoffOrigin {
+            from_host_id: Some("host-a".into()),
+            from_machine: Some("wen-h255".into()),
+            from_session_id: "src-session".into(),
+            from_provider: "codex".into(),
+            from_title: Some("Original Task".into()),
+            handed_off_at_ms: 1733640000123,
+        });
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(wire["delegation"]["policy"], "auto");
+        assert_eq!(wire["delegation"]["inheritedFromParent"], true);
+        assert_eq!(wire["handoff"]["from_host_id"], "host-a");
+        assert_eq!(wire["handoff"]["from_machine"], "wen-h255");
+        assert_eq!(wire["handoff"]["from_session_id"], "src-session");
+        assert_eq!(wire["handoff"]["from_provider"], "codex");
+        assert_eq!(wire["handoff"]["from_title"], "Original Task");
+        assert_eq!(wire["handoff"]["handed_off_at_ms"], 1733640000123i64);
+        assert_eq!(DelegationPolicy::Strict.as_wire(), "strict");
+        assert_eq!(
+            DelegationPolicy::HumanInTheLoop.as_wire(),
+            "human_in_the_loop"
+        );
+        assert_eq!(DelegationPolicy::IsolatedAuto.as_wire(), "isolated_auto");
+        assert_eq!(DelegationPolicy::Auto.as_wire(), "auto");
+
+        let restored: Record = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored, record);
+
+        // Older records without inheritedFromParent or handoff stay backward compatible.
+        let legacy = serde_json::json!({
+            "id": "legacy",
+            "provider": "codex",
+            "reference": null,
+            "title": "Legacy",
+            "created_ms": 1,
+            "updated_ms": 2
+        });
+        let legacy_record: Record = serde_json::from_value(legacy).unwrap();
+        assert!(legacy_record.handoff.is_none());
+        assert!(legacy_record.delegation.is_none());
     }
 }

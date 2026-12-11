@@ -245,4 +245,93 @@ var groupedSessions = ProjectGrouping.Group(
     item => item.Item2);
 Check(groupedSessions.Count == 3 && groupedSessions[0].Title == "Kite" && groupedSessions[0].Items.Count == 2 && groupedSessions[1].Title == "Docs" && groupedSessions[2].Title == Strings.ProjectGroupOther, "project grouping order");
 
-Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees");
+// Wave 3: Multi-agent workflow stages, subtask permission policy badges & cross-host session handoff.
+Check(Strings.DelegationPolicyLabel("auto", true) == Strings.DelegationPolicyInheritedTurbo, "inherited turbo badge");
+Check(Strings.DelegationPolicyLabel("auto", false) == Strings.DelegationPolicyAuto, "auto badge");
+Check(Strings.DelegationPolicyLabel("isolated_auto", false) == Strings.DelegationPolicyIsolatedAuto, "isolated_auto badge");
+Check(Strings.DelegationPolicyLabel("human_in_the_loop", false) == Strings.DelegationPolicyHitl, "human_in_the_loop badge");
+Check(Strings.DelegationPolicyLabel("strict", false) == Strings.DelegationPolicyStrict, "strict badge");
+Check(Strings.DelegationPolicyLabel(null, false) is null && Strings.DelegationPolicyLabel("", true) is null, "empty policy returns null");
+
+using (var doc = JsonDocument.Parse("""{"total":4,"running":1,"waiting_approval":1,"waiting_question":0,"completed":1,"failed":1}"""))
+{
+    var wf = WorkflowStageSummary.From(doc.RootElement);
+    Check(wf is not null && wf.Total == 4, "parse workflow summary");
+    string compact = wf!.FormatCompactSummary();
+    Check(compact.Contains(Strings.WorkflowStageRunning(1), StringComparison.Ordinal)
+        && compact.Contains(Strings.WorkflowStageWaitingApproval(1), StringComparison.Ordinal)
+        && !compact.Contains(Strings.WorkflowStageWaitingQuestion(0), StringComparison.Ordinal)
+        && compact.Contains(Strings.WorkflowStageCompleted(1), StringComparison.Ordinal)
+        && compact.Contains(Strings.WorkflowStageFailed(1), StringComparison.Ordinal), "workflow stage compact formatting");
+}
+
+using (var doc = JsonDocument.Parse("""
+{
+  "id": "delegated/h2/c1",
+  "name": "Implement API",
+  "task": "backend-worker",
+  "machine": "wen-mini",
+  "provider": "codex",
+  "status": "working",
+  "delegation_policy": "auto",
+  "inherited_from_parent": true,
+  "role": "implementer",
+  "label": "wave3-backend"
+}
+"""))
+{
+    Check(SubagentDisplayInfo.PermissionBadge(doc.RootElement) == Strings.DelegationPolicyInheritedTurbo, "subagent inherited turbo badge");
+    Check(SubagentDisplayInfo.FormatRoleAndLabel(doc.RootElement) == "implementer · wave3-backend", "subagent role and label");
+    string caption = SubagentDisplayInfo.FormatCaption(doc.RootElement, id => Strings.ProviderUsageName(id), _ => "运行中");
+    Check(caption.Contains("Implement API", StringComparison.Ordinal)
+        && caption.Contains("wen-mini", StringComparison.Ordinal)
+        && caption.Contains("Codex", StringComparison.Ordinal)
+        && caption.Contains("implementer · wave3-backend", StringComparison.Ordinal)
+        && caption.Contains($"[{Strings.DelegationPolicyInheritedTurbo}]", StringComparison.Ordinal), "subagent rich caption");
+}
+
+using (var doc = JsonDocument.Parse("""
+{
+  "from_host_id": "h1",
+  "from_machine": "wen-h255.ts.net",
+  "from_session_id": "s1",
+  "from_provider": "antigravity",
+  "from_title": "Wave 3 Design",
+  "handed_off_at_ms": 1700000000000
+}
+"""))
+{
+    var origin = SessionHandoffOrigin.From(doc.RootElement);
+    Check(origin is not null && origin.FromSessionId == "s1" && origin.FromProvider == "antigravity", "parse handoff origin");
+    string badge = origin!.FormatBadgeText(_ => "wen-h255");
+    Check(badge == "交接自 wen-h255 · Antigravity", "format handoff origin badge");
+}
+
+using (var doc = JsonDocument.Parse("""
+{
+  "source_host_id": "h1",
+  "source_host_label": "wen-h255",
+  "source_session_id": "s1",
+  "source_provider": "antigravity",
+  "title": "Wave 3 Architecture",
+  "cwd": "/work/kite",
+  "git_workspace": {"repo_name":"Kite","repo_root":"/work/kite","branch":"feat/wave3","linked":true,"write_locked":false},
+  "git_status_summary": " M crates/kite-app/src/core.rs",
+  "git_diff_stat": " 1 file changed, 12 insertions(+)",
+  "recent_summary": "Design complete",
+  "suggested_prompt": "Continue Wave 3 implementation.",
+  "captured_ms": 1700000000000
+}
+"""))
+{
+    var brief = SessionHandoffBrief.From(doc.RootElement);
+    Check(brief.SourceHostId == "h1" && brief.GitWorkspace?.Branch == "feat/wave3" && brief.SuggestedPrompt == "Continue Wave 3 implementation.", "parse session handoff brief");
+}
+
+using (var doc = JsonDocument.Parse("""{"host_id":"h2","session_id":"s2","initial_draft":"Continue Wave 3 implementation.","sent":false}"""))
+{
+    var res = SessionHandoffResult.From(doc.RootElement);
+    Check(res.HostId == "h2" && res.SessionId == "s2" && !res.Sent && res.InitialDraft == "Continue Wave 3 implementation.", "parse session handoff draft result");
+}
+
+Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow & session handoff");

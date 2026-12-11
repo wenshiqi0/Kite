@@ -1,6 +1,6 @@
 # 客户端分界、通道与多端原生规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-08
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-11
 > 相关提案：[RFC 0001](../../rfcs/0001-architecture.md)、[RFC 0002](../../rfcs/0002-ios.md)、[RFC 0003](../../rfcs/0003-persistent-desktop.md)、[RFC 0004](../../rfcs/0004-chat-desktop-workspace.md)、[RFC 0005](../../rfcs/0005-mobile-operation-and-session-entry.md)、[RFC 0010](../../rfcs/0010-hybrid-input-and-clipboard.md)、[RFC 0011](../../rfcs/0011-compact-desktop-controls.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0016](../../rfcs/0016-desktop-audio.md)、[RFC 0027-mac](../../rfcs/0027-macos-client.md)、[RFC 0028-keychain](../../rfcs/0028-macos-keychain-access.md)、[RFC 0031](../../rfcs/0031-windows-client.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. Rust 与原生界面的职责边界
@@ -76,7 +76,8 @@
 - 有会话工作区的客户端必须以会话作为侧栏入口，统一展示跨主机会话，并将跨主机统一收件箱（Inbox，展示来自 Rust 快照的 `pending_actions`、`pending_action_count` 与 `unread_count`）作为一级入口呈现；点击任意收件箱条目或系统通知仅导航至 `(host_id, session_id)`，不得自动审批、自动作答或自动发送。主机是执行资源，管理入口独立于会话列表。跨机任务按直接父会话关联，打开会话及接管任务使用完整的主机与会话身份。详见[跨主机会话侧栏](network-acp-and-collaboration.md#11-跨主机会话侧栏)。
 - 新建会话界面打开时，必须查询 Rust Core 的[默认选机建议](network-acp-and-collaboration.md#13-基于资源的默认选机)。用户可改选执行主机，当前窗口内的选择保持固定，提交时传入该主机及其可用的 provider。无建议时由用户选择。
 - **统一总控台（Control Room）与账户额度**：Rust `ClientCore` 在 `Snapshot.control_room: ControlRoomSummary` 中跨全部已保存主机实时聚合集群 KPI（主机总数/在线数/运行中/待处理/未读）、选机推荐、每台主机的连接与 `terminal_backend` 状态、工况遥测与资源评分，以及缓存的多供应商额度（Codex / Antigravity / Claude，附带脱敏 `account_label`）；提供 `refresh_control_room()` 命令主动刷新全部已连接主机的遥测与额度。断线或瞬时刷新失败时保留最近已知有效供应商读数并标为过期（`stale`），不丢失缓存；同服务的完全相同读数可合并显示来源，不据此推断同一账户，也不相加额度，Claude 仅按套餐与可用状态诚实展示而不编造剩余百分比。总控台入口与侧栏主机管理相邻（Android 为 `ControlRoomSheet`、macOS 为可缩放 `KiteControlRoom` 独立窗口及 `⌘⇧R` 快捷键、Windows 为侧栏总控台对话框）。
-- **项目级 Git Worktree 与无 Herdr 体验（RFC 0040 / 0041）**：侧栏支持持久化的“按项目分组”切换、展示 `repo@branch` 与 linked / 写锁徽章并支持按仓库或分支检索；新建会话支持通过 `list_worktrees` / `create_worktree` / `remove_worktree` 选择、创建或受保护删除分支工作树（禁止删除主仓库或存在活跃会话的工作树，脏目录须经显式二次确认后以 `force = true` 删除）。主机详情、菜单与总控台清晰标注 `Herdr TUI` / `herdr-core` / `独立 Harness`（`None`）后端徽章；当主机处于无 Herdr 模式时仅提供平静提示且**不得**弹出 Herdr 缺失报错横幅。
+- **多 Agent 协作阶段汇总、权限徽章与跨机/跨 Provider 会话交接**：Rust `ClientCore` 在 `ConversationSession` / `SessionInfo` 与 `SubagentInfo` 中统一投影 `workflow_summary: Option<WorkflowStageSummary>`（运行中 / 待审批 / 待回答 / 已完成 / 失败计数）、`delegation_policy`、`inherited_from_parent`、`role`、`label` 与 `handoff_origin: Option<SessionHandoffOrigin>`；原生端在关联任务区直接渲染阶段计数胶囊、子任务权限徽章（区分继承 Turbo / 全自动 / 人工审批 / 严格白名单 / 隔离自动）与一键“打开并接管子会话”。通过 `prepare_session_handoff(host_id, session_id)`（只读采集 `<= 64 KiB` 交接摘要）与 `execute_session_handoff(request)` 支持跨主机/跨供应商交接（Android 顶部菜单/抽屉、macOS 顶部操作栏/右键/`⌘⇧H`、Windows 顶部操作栏/右键/`Ctrl+Shift+H`），默认安全走**草稿优先（`send_immediately = false`）**仅创建带持久化 `handoff` 来源的新会话并预填草稿，绝不自动发送；仅在用户显式二次确认选择立即发送（`send_immediately = true`）时提交单次轮次且断线绝不重试重放。
+- **项目级 Git Worktree 与无 Herdr 体验（RFC 0040 / 0041）**：侧栏支持持久化的“按项目分组”切换、展示 `repo@branch` 与 linked / 写锁徽章并支持按仓库或分支检索；新建会话与会话交接共享 Worktree 选择器，支持通过 `list_worktrees` / `create_worktree` / `remove_worktree` 选择、创建或受保护删除分支工作树（禁止删除主仓库或存在活跃会话的工作树，脏目录须经显式二次确认后以 `force = true` 删除）。主机详情、菜单与总控台清晰标注 `Herdr TUI` / `herdr-core` / `独立 Harness`（`None`）后端徽章；当主机处于无 Herdr 模式时仅提供平静提示且**不得**弹出 Herdr 缺失报错横幅。
 - ViewModel 只做三件事：映射只读快照为 UI 状态、转发用户操作为 Rust 命令、选择本地化文案；不得在 ViewModel 中写网络、协议或业务规则，不得就地修改 Rust 快照。
 - 自动生成的 FFI 绑定禁止手改；所有可见文案放在平台字符串资源中。
 
@@ -84,7 +85,7 @@
 
 - 包结构：`io.github.wenshiqi0.kite.{core, ui, data, media}`。
 - 文案在 `strings.xml`，敏感数据用 Android Keystore 加密存储。
-- 使用 `MediaCodec` + `SurfaceView` + 预分配 direct `ByteBuffer`；SSH 瞬断重连期间保留 `VideoSurface` 挂载以便 Rust 自动以只看模式恢复串流；后台在系统 PiP 中保留视频否则暂停；前台服务管理 SSH 生命周期，并妥善处理快速失败时先升前台再停止服务的顺序；提供默认网络状态事实，服务重建按 Rust 持久化意图恢复；支持通过 `register_push_channel` 注册 FCM 及无 GMS 的自建推送通道（`ntfy` / `unifiedpush`）。
+- 使用 `MediaCodec` + `SurfaceView` + 预分配 direct `ByteBuffer`；SSH 瞬断重连期间保留 `VideoSurface` 挂载以便 Rust 自动以只看模式恢复串流；后台在系统 PiP 中保留视频否则暂停；前台服务管理 SSH 生命周期，并妥善处理快速失败时先升前台再停止服务的顺序；提供默认网络状态事实，服务重建按 Rust 持久化意图恢复；支持通过 `register_push_channel` 注册 FCM 及无 GMS 的自建推送通道（`ntfy` / `unifiedpush`），内置零三方依赖的原生 `UnifiedPushReceiver` / `UnifiedPushConnector` 支持本机已安装 UnifiedPush distributor 发现、一键连接与进程冷唤醒收件（仅导航，零自动审批/发送）。
 
 ### 4.3 iOS（iPhone & iPad，RFC 0002）
 
@@ -104,7 +105,7 @@
 ### 4.5 Windows（RFC 0031）
 
 - Windows x64 使用 C# / WPF 实现**纯客户端**（支持远程主机管理、独立多主机连接、聊天、审批、问题、附件和远程桌面），**不包含**本机主机角色（不打包 Node、Herdr、Sunshine 或 Bun）。
-- 通过 `kite-ffi` 的进程内 C ABI（同次构建、显式生命周期、捕获 panic，含收件箱、推送通道注册、`capture_desktop_handoff`、总控台 `control_room`/`refresh_control_room` 与 Git Worktree `list_worktrees`/`create_worktree`/`remove_worktree` 命令）与独立 C 媒体通道通信；原生工作线程执行命令，UI 线程仅呈现；设备 SSH 私钥（`ssh-ed25519`）与串流凭据（`sunshine-identity`）使用当前用户 DPAPI 保存，损坏或解密失败显式报错而不静默重建身份。
+- 通过 `kite-ffi` 的进程内 C ABI（同次构建、显式生命周期、捕获 panic，含收件箱、推送通道注册、`capture_desktop_handoff`、总控台 `control_room`/`refresh_control_room`、Git Worktree `list_worktrees`/`create_worktree`/`remove_worktree` 与跨机交接 `prepare_session_handoff`/`execute_session_handoff` 命令）与独立 C 媒体通道通信；原生工作线程执行命令，UI 线程仅呈现；设备 SSH 私钥（`ssh-ed25519`）与串流凭据（`sunshine-identity`）使用当前用户 DPAPI 保存，损坏或解密失败显式报错而不静默重建身份。
 - Linux MinGW 交叉出包与 Windows 实机验收须分开记录。
 
 ### 4.6 Linux 原生主机面板

@@ -460,3 +460,37 @@
 "worktree_dirty_badge" = "有改动";
 "worktree_write_locked_badge" = "写入锁";
 "worktree_active_sessions_count" = "%ld 个活跃会话";
+
+"delegation_policy_inherited_turbo" = "继承 Turbo";
+"delegation_policy_auto" = "全自动";
+"delegation_policy_isolated_auto" = "隔离自动";
+"delegation_policy_hitl" = "人工审批";
+"delegation_policy_strict" = "严格白名单";
+"workflow_stage_running" = "运行中 %ld";
+"workflow_stage_waiting_approval" = "待审批 %ld";
+"workflow_stage_waiting_question" = "待回答 %ld";
+"workflow_stage_completed" = "已完成 %ld";
+"workflow_stage_failed" = "失败 %ld";
+"associated_open_child_session" = "打开子会话";
+
+"session_handoff_action" = "交接任务…";
+"session_handoff_shortcut" = "交接任务 (⌘⇧H)";
+"session_handoff_title" = "交接任务";
+"session_handoff_loading" = "正在整理任务交接摘要…";
+"session_handoff_load_failed" = "无法读取此会话的交接摘要，请检查主机连接或节点版本。";
+"session_handoff_source_section" = "来源会话";
+"session_handoff_git_changes" = "工作区改动摘要";
+"session_handoff_target_section" = "目标执行环境";
+"session_handoff_target_host" = "目标主机";
+"session_handoff_target_provider" = "目标 Harness";
+"session_handoff_target_title" = "新会话标题";
+"session_handoff_target_cwd" = "目标工作目录";
+"session_handoff_prompt_label" = "交接提示词（可编辑）";
+"session_handoff_create_draft" = "创建并填入草稿";
+"session_handoff_send_now" = "交接并立即发送";
+"session_handoff_send_confirm_title" = "确认交接并立即发送？";
+"session_handoff_send_confirm_message" = "将在目标主机创建新会话并立即向 Agent 发送上方交接提示词。";
+"session_handoff_failed" = "任务交接失败";
+"session_handoff_no_target_hosts" = "当前没有已连接的目标主机，请先连接至少一台主机。";
+"session_handoff_origin_badge" = "交接自 %@";
+"session_handoff_draft_ready" = "已交接并填入草稿，确认后可发送。";

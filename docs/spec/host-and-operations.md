@@ -1,6 +1,6 @@
 # 主机节点、资源预算与运维能力规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-08
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-11
 > 相关提案：[RFC 0014](../../rfcs/0014-linux-host-node.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0017](../../rfcs/0017-agent-notifications.md)、[RFC 0018](../../rfcs/0018-live-node-upgrade.md)、[RFC 0019](../../rfcs/0019-agent-docs-and-linux-desktop.md)、[RFC 0022](../../rfcs/0022-host-resources-and-agent-budget.md)、[RFC 0028-docker](../../rfcs/0028-docker-linux-host.md)、[RFC 0029](../../rfcs/0029-macos-host.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. 主机节点架构（Linux & macOS）
@@ -62,7 +62,7 @@
 
 - Rust 持有通知事件身份、主机持久日志、移动端接收游标、去重逻辑、跨主机实时待处理动作聚合与目标主机/会话验证；原生层负责系统通知渠道、权限与点击导航。
 - 宿主机 `notificationFacts` 覆盖 `codex`、`antigravity`、`ply`、`dsh` 与 `claude`，准确识别完成、审批、提问与失败终态而不丢失挂起交互。
-- 主机推送同时支持 FCM HTTP v1（`channel: "fcm"`，保持向后兼容）与无 GMS 自建 HTTP 通道（`channel: "ntfy"` / `"unifiedpush"`，严格校验 `https://` 或环回/Tailscale `http://`，`ntfy` 必须包含非空 topic 路径，有界重试与 404/410 自动清理）；主机侧隐私策略与可选 Bearer 凭据存放于私有 `0600` 非符号链接 `~/.config/kite/push.json`（经 `kite-setup push` 配置与诊断），默认 `generic` 锁屏安全模式，严禁在任何推送载荷或状态日志中携带提示词、消息正文、终端输出、命令参数或密钥。
+- 主机推送同时支持 FCM HTTP v1（`channel: "fcm"`，保持向后兼容）与无 GMS 自建 HTTP 通道（`channel: "ntfy"` / `"unifiedpush"`，严格校验 `https://` 或环回/Tailscale `http://`，`ntfy` 必须包含非空 topic 路径，有界重试与 404/410 自动清理）；Android 端内置零三方依赖的原生 `UnifiedPushReceiver` / `UnifiedPushConnector`（支持 distributor 发现、常量时间 token 校验、64 KiB UTF-8 截断保护与冷启动等待 `KiteCore` 初始化后调用 `receive_push_payload` 原子落盘），冷唤醒全流程无需预先建立 SSH 连接即可持久化并弹出仅导航通知。主机侧隐私策略与可选 Bearer 凭据存放于私有 `0600` 非符号链接 `~/.config/kite/push.json`（经 `kite-setup push` 配置与诊断），默认 `generic` 锁屏安全模式，严禁在任何推送载荷或状态日志中携带提示词、消息正文、终端输出、命令参数或密钥。
 - 点击通知**仅导航打开对应主机与会话**，绝不自动执行审批、跳过问题或发送消息。
 - 后台保活连接收到的通知与进程被系统回收后的系统推送（如 FCM / `ntfy` / `unifiedpush`）必须分别验收，不能混作同一完成状态。
 
@@ -82,4 +82,5 @@
 
 - **白名单工作区根路径**：`kite-setup workspaces {status|add <DIR>|remove <DIR>}` 管理私有 `~/.config/kite/workspaces.json`（非符号链接常规文件、严格 `0600` 权限、最多 32 个绝对路径，拒绝 `..` 与控制字符）；该文件不存在时兼容只读回退 `~/.config/systemd/user/kite-acp.service` 的 `--workspace` 参数，不得在无白名单时扫描整个 `$HOME` 或 `/`。
 - **受保护 Git Worktree API**：`kite-node worktrees {list|create|remove}` 与对应私有 IPC 仅操作白名单根路径下的 Git 仓库，执行 `realpath` + `within()` 越界校验、`lstat` 悬空符号链接拒绝、`git check-ref-format --branch` 分支名校验与每仓库 `flock` 串行化；严禁删除主仓库根目录（`isMain`）或存在未归档活跃会话的工作树，脏工作树默认 fail-closed 拒绝删除（仅在显式 `force: true` 时允许）。
-- **节点能力与终端后端通告**：`kite-node version` 与 `status` 显式暴露 `worktreeApi: 1`、`terminalBackends: ["herdr_tui", "herdr_core", "none"]` 与实时探测的 `terminalBackend`。无 Herdr 主机允许配置 `configuration.herdr.executable: null` 并正常运行受管 harness / 直连 Codex；启用 `herdr_core` 时优先探测并规范校验可信 `PATH` 内的 `herdr-core` / `hc` 可执行文件（核验 `--version` 匹配 `hc [0-9]*` 或 `herdr-core [0-9]*`），禁止 `--herdr` 传入任意非受信任路径。
+- **只读会话交接摘要 API（`handoffApi: 1`）**：`kite-node session-handoff-brief --session <id> [--herdr <path|none>]` 与对应私有 IPC 只读采集目标会话的结构化交接摘要（响应硬限 `<= 64 KiB`、15s 超时），返回 `session_id`、`title`、`provider`、`cwd`、`git_workspace`、有界 `git_status_summary`（`<= 2 KiB`）与 `git_diff_stat`（`<= 2 KiB`，严格过滤 `.env*` / 私钥文件且不含原始 patch）、脱敏公开 `recent_summary`（`<= 8 KiB`，不含工具 dump、推理过程或凭据）与可编辑 `suggested_prompt`；绝不启动或恢复模型轮次。
+- **节点能力与终端后端通告**：`kite-node version` 与 `status` 显式暴露 `worktreeApi: 1`、`handoffApi: 1`、`terminalBackends: ["herdr_tui", "herdr_core", "none"]` 与实时探测的 `terminalBackend`。无 Herdr 主机允许配置 `configuration.herdr.executable: null` 并正常运行受管 harness / 直连 Codex；启用 `herdr_core` 时优先探测并规范校验可信 `PATH` 内的 `herdr-core` / `hc` 可执行文件（核验 `--version` 匹配 `hc [0-9]*` 或 `herdr-core [0-9]*`），禁止 `--herdr` 传入任意非受信任路径。

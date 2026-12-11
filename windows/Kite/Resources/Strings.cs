@@ -105,6 +105,36 @@ internal static class Strings
     public const string WorktreeDirtyBadge = "有改动";
     public const string WorktreeWriteLockedBadge = "写入锁";
 
+    public const string DelegationPolicyInheritedTurbo = "继承 Turbo";
+    public const string DelegationPolicyAuto = "全自动";
+    public const string DelegationPolicyIsolatedAuto = "隔离自动";
+    public const string DelegationPolicyHitl = "人工审批";
+    public const string DelegationPolicyStrict = "严格白名单";
+    public const string OpenChildSessionButton = "打开子会话";
+
+    public const string SessionHandoffAction = "交接任务…";
+    public const string SessionHandoffButton = "交接任务";
+    public const string SessionHandoffTooltip = "将当前会话整理摘要并交接到其他主机或 Harness (Ctrl+Shift+H)";
+    public const string SessionHandoffTitle = "交接任务";
+    public const string SessionHandoffLoading = "正在整理任务交接摘要…";
+    public const string SessionHandoffLoadFailed = "无法读取此会话的交接摘要，请检查主机连接或节点版本。";
+    public const string SessionHandoffSourceHeader = "来源会话";
+    public const string SessionHandoffGitChangesHeader = "工作区改动摘要";
+    public const string SessionHandoffTargetHost = "目标主机";
+    public const string SessionHandoffTargetProvider = "目标 Harness";
+    public const string SessionHandoffTargetTitle = "新会话标题";
+    public const string SessionHandoffTargetCwd = "目标工作目录（绝对路径，可选）";
+    public const string SessionHandoffPromptLabel = "交接提示词（可编辑）";
+    public const string SessionHandoffCreateDraft = "创建并填入草稿";
+    public const string SessionHandoffSendNow = "交接并立即发送";
+    public const string SessionHandoffSendConfirmTitle = "确认交接并立即发送？";
+    public const string SessionHandoffSendConfirmMessage = "将在目标主机创建新会话并立即向 Agent 发送上方交接提示词。";
+    public const string SessionHandoffFailedPrefix = "任务交接失败：";
+    public const string SessionHandoffNoTargetHosts = "当前没有已连接的目标主机，请先连接至少一台主机。";
+    public const string SessionHandoffRequiredFields = "请选择目标主机、目标 Harness 并填写交接提示词。";
+    public const string SessionHandoffDraftReady = "已交接并填入草稿，确认后可发送。";
+    public const string SessionHandoffSentReady = "已交接并立即发送。";
+
     public static string InboxButtonLabel(int pendingCount, int unreadCount)
     {
         int badge = pendingCount > 0 ? pendingCount : unreadCount;
@@ -184,4 +214,32 @@ internal static class Strings
     public static string ResetCreditsLabel(long count) => $"可用重置卡 {count} 张";
 
     public static string WorktreeActiveSessionsLabel(int count) => $"{count} 个活跃会话";
+
+    public static string? DelegationPolicyLabel(string? policy, bool inheritedFromParent)
+    {
+        if (string.IsNullOrWhiteSpace(policy)) return null;
+        return policy.Trim().ToLowerInvariant() switch
+        {
+            "auto" => inheritedFromParent ? DelegationPolicyInheritedTurbo : DelegationPolicyAuto,
+            "isolated_auto" => DelegationPolicyIsolatedAuto,
+            "human_in_the_loop" => DelegationPolicyHitl,
+            "strict" => DelegationPolicyStrict,
+            _ => null,
+        };
+    }
+
+    public static string WorkflowStageRunning(int count) => $"运行中 {count}";
+    public static string WorkflowStageWaitingApproval(int count) => $"待审批 {count}";
+    public static string WorkflowStageWaitingQuestion(int count) => $"待回答 {count}";
+    public static string WorkflowStageCompleted(int count) => $"已完成 {count}";
+    public static string WorkflowStageFailed(int count) => $"失败 {count}";
+
+    public static string FormatHandoffOriginBadge(string? machine, string? provider)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(machine)) parts.Add(machine.Trim());
+        if (!string.IsNullOrWhiteSpace(provider)) parts.Add(ProviderUsageName(provider.Trim()));
+        string source = parts.Count > 0 ? string.Join(" · ", parts) : UntitledSession;
+        return $"交接自 {source}";
+    }
 }

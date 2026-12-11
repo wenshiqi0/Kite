@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { array, type ObjectValue, object, optionalString, parse } from "@kite/protocol";
 import { ACP_MESSAGE_LIMIT, ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
-import { lines } from "@kite/runtime";
+import { lines, startTicks } from "@kite/runtime";
 import { serveAcp } from "@kite/runtime/acp";
 import { acpTask, acpToken } from "../src/acp";
 
@@ -234,10 +234,12 @@ test("ACP spawn binds the verified caller and requires explicit standalone inten
   expect(latest().policy).toBe("human_in_the_loop");
   expect(await spawn({ KITE_SESSION_ID: caller.isolated.sessionId })).toMatchObject({ code: 0 });
   expect(latest().parent).toEqual(caller.isolated);
-  // An automatic mode is not authority to run automatically on another host or worktree.
-  expect(latest().policy).toBe("human_in_the_loop");
+  // A verified automatic parent subtask inherits `auto` with explicit provenance.
+  expect(latest().policy).toBe("auto");
+  expect(latest().inheritedFromParent).toBe(true);
   expect(await spawn(codex, "--policy", "strict")).toMatchObject({ code: 0 });
   expect(latest().policy).toBe("strict");
+  expect(latest().inheritedFromParent).toBeUndefined();
   expect(
     (
       await spawn(
@@ -269,11 +271,319 @@ test("ACP spawn binds the verified caller and requires explicit standalone inten
   expect(await spawn({}, "--standalone")).toMatchObject({ code: 0 });
   expect(latest().parent).toBeUndefined();
   expect(latest().policy).toBe("strict");
+  expect(latest().inheritedFromParent).toBeUndefined();
   expect(
     await spawn({}, "--parent-machine", "external-host", "--parent-session", "external-context"),
   ).toMatchObject({ code: 0 });
   expect(latest().parent).toEqual({ machine: "external-host", sessionId: "external-context" });
   expect(latest().policy).toBe("strict");
+  expect(latest().inheritedFromParent).toBeUndefined();
+});
+
+test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks strict escalation", async () => {
+  const f = fixture();
+  const codexThread = "11495004-826c-4603-b99a-b2fe50ecd267";
+  const agyTurboThread = "22ed3f7b-e252-4bb4-b641-3f57f8a7ccd2";
+  const agyNativeThread = "33ed3f7b-e252-4bb4-b641-3f57f8a7ccd2";
+  const agyDefaultThread = "44ed3f7b-e252-4bb4-b641-3f57f8a7ccd2";
+  const plyBypassThread = "55ed3f7b-e252-4bb4-b641-3f57f8a7ccd2";
+  const autoParentThread = "66ed3f7b-e252-4bb4-b641-3f57f8a7ccd2";
+  const strictParentThread = "77ed3f7b-e252-4bb4-b641-3f57f8a7ccd2";
+  const machine = "parent-host";
+  const ids = {
+    codex: "1".repeat(32),
+    agyTurbo: "2".repeat(32),
+    agyNative: "3".repeat(32),
+    agyDefault: "4".repeat(32),
+    plyBypass: "5".repeat(32),
+    autoParent: "6".repeat(32),
+    strictParent: "7".repeat(32),
+  };
+  const shareDir = join(f.root, ".local/share/kite");
+  const harnessDir = (thread: string) => join(f.root, ".local/state/kite/harnesses", thread);
+  mkdirSync(shareDir, { recursive: true });
+  writeFileSync(
+    join(shareDir, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      revision: 1,
+      sessions: [
+        {
+          id: ids.codex,
+          title: "Codex Parent",
+          provider: "codex",
+          reference: { source: "herdr:codex", agent: "codex", kind: "id", value: codexThread },
+        },
+        {
+          id: ids.agyTurbo,
+          title: "Antigravity Turbo Parent",
+          provider: "antigravity",
+          reference: {
+            source: "kite:harness",
+            agent: "antigravity",
+            kind: "id",
+            value: agyTurboThread,
+          },
+        },
+        {
+          id: ids.agyNative,
+          title: "Antigravity Native Turbo Parent",
+          provider: "antigravity",
+          reference: {
+            source: "kite:harness",
+            agent: "antigravity",
+            kind: "id",
+            value: agyNativeThread,
+          },
+        },
+        {
+          id: ids.agyDefault,
+          title: "Antigravity Default Parent",
+          provider: "antigravity",
+          reference: {
+            source: "kite:harness",
+            agent: "antigravity",
+            kind: "id",
+            value: agyDefaultThread,
+          },
+        },
+        {
+          id: ids.plyBypass,
+          title: "Ply Bypass Parent",
+          provider: "ply",
+          reference: { source: "kite:harness", agent: "ply", kind: "id", value: plyBypassThread },
+        },
+        {
+          id: ids.autoParent,
+          title: "Auto Subtask Parent",
+          provider: "antigravity",
+          delegation: {
+            parent: { machine, sessionId: ids.agyTurbo, provider: "antigravity" },
+            policy: "auto",
+            inheritedFromParent: true,
+          },
+          reference: {
+            source: "kite:harness",
+            agent: "antigravity",
+            kind: "id",
+            value: autoParentThread,
+          },
+        },
+        {
+          id: ids.strictParent,
+          title: "Strict Subtask Parent",
+          provider: "antigravity",
+          delegation: {
+            parent: { machine, sessionId: ids.codex, provider: "codex" },
+            policy: "strict",
+          },
+          reference: {
+            source: "kite:harness",
+            agent: "antigravity",
+            kind: "id",
+            value: strictParentThread,
+          },
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+
+  // Authoritative state.json / native.json fixtures for managed harness parents.
+  mkdirSync(harnessDir(agyTurboThread), { recursive: true });
+  writeFileSync(
+    join(harnessDir(agyTurboThread), "state.json"),
+    JSON.stringify({
+      protocol: 2,
+      status: "working",
+      revision: 1,
+      pid: process.pid,
+      start_ticks: startTicks(process.pid),
+      session_settings: { tool_permission: "turbo" },
+    }),
+  );
+  mkdirSync(harnessDir(agyNativeThread), { recursive: true });
+  writeFileSync(
+    join(harnessDir(agyNativeThread), "native.json"),
+    JSON.stringify({
+      sessionId: "native-1",
+      hasHistory: true,
+      restorable: true,
+      toolPermission: "turbo",
+    }),
+  );
+  mkdirSync(harnessDir(agyDefaultThread), { recursive: true });
+  // Active state.json says default even if older native.json had turbo.
+  writeFileSync(
+    join(harnessDir(agyDefaultThread), "state.json"),
+    JSON.stringify({
+      protocol: 2,
+      status: "working",
+      revision: 2,
+      pid: process.pid,
+      start_ticks: startTicks(process.pid),
+      session_settings: { tool_permission: "default" },
+    }),
+  );
+  writeFileSync(
+    join(harnessDir(agyDefaultThread), "native.json"),
+    JSON.stringify({
+      sessionId: "native-2",
+      hasHistory: true,
+      restorable: true,
+      toolPermission: "turbo",
+    }),
+  );
+  mkdirSync(harnessDir(plyBypassThread), { recursive: true });
+  writeFileSync(
+    join(harnessDir(plyBypassThread), "state.json"),
+    JSON.stringify({
+      protocol: 2,
+      status: "working",
+      revision: 1,
+      pid: process.pid,
+      start_ticks: startTicks(process.pid),
+      session_settings: { approval_mode: "bypass" },
+    }),
+  );
+
+  const baseEnv: NodeJS.ProcessEnv = { ...process.env, HOME: f.root, KITE_ACP_MACHINE: machine };
+  delete baseEnv.CODEX_THREAD_ID;
+  delete baseEnv.KITE_SESSION_ID;
+  delete baseEnv.CODEX_HOME;
+
+  const spawn = async (extra: NodeJS.ProcessEnv, ...args: string[]) => {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        resolve("packages/host/src/cli.ts"),
+        "acp",
+        "spawn",
+        "--peers",
+        f.peers,
+        "--peer",
+        "mini",
+        "--cwd",
+        f.root,
+        "--provider",
+        "codex",
+        ...args,
+      ],
+      { env: { ...baseEnv, ...extra }, stdin: "ignore", stdout: "ignore", stderr: "pipe" },
+    );
+    const [code, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    return { code, error };
+  };
+  const latest = () => object(object(object(f.created.at(-1)?._meta).kite).delegation);
+
+  // 1. Antigravity Turbo parent -> child defaults to auto + inheritedFromParent: true.
+  expect(await spawn({ KITE_SESSION_ID: ids.agyTurbo })).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
+
+  // 2. Antigravity native.json Turbo fallback -> child defaults to auto + inheritedFromParent: true.
+  expect(await spawn({ KITE_SESSION_ID: ids.agyNative })).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
+
+  // 3. Antigravity Default parent stays human_in_the_loop and CANNOT escalate to auto.
+  expect(await spawn({ KITE_SESSION_ID: ids.agyDefault })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  const defaultEsc = await spawn({ KITE_SESSION_ID: ids.agyDefault }, "--policy", "auto");
+  expect(defaultEsc.code).not.toBe(0);
+  expect(defaultEsc.error).toContain("requires a verified local parent");
+
+  // 4. Ply Bypass parent -> child defaults to auto + inheritedFromParent: true.
+  expect(await spawn({ KITE_SESSION_ID: ids.plyBypass })).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
+
+  // 5. Explicit stricter override on Turbo parent honors stricter policy without inheritance.
+  expect(
+    await spawn({ KITE_SESSION_ID: ids.agyTurbo }, "--policy", "human_in_the_loop"),
+  ).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  expect(await spawn({ KITE_SESSION_ID: ids.agyTurbo }, "--policy", "strict")).toMatchObject({
+    code: 0,
+  });
+  expect(latest().policy).toBe("strict");
+  expect(latest().inheritedFromParent).toBeUndefined();
+
+  // 6. Grandchild inheritance from an `auto` parent subtask.
+  expect(await spawn({ KITE_SESSION_ID: ids.autoParent })).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
+
+  // 7. Strict parent defaults to strict and REFUSES escalation to auto or isolated_auto.
+  expect(await spawn({ KITE_SESSION_ID: ids.strictParent })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("strict");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  expect((await spawn({ KITE_SESSION_ID: ids.strictParent }, "--policy", "auto")).error).toContain(
+    "Strict parent session cannot escalate",
+  );
+  expect(
+    (await spawn({ KITE_SESSION_ID: ids.strictParent }, "--policy", "isolated_auto")).error,
+  ).toContain("Strict parent session cannot escalate");
+
+  // 8. Codex parent with host config.toml `approval_policy = "never"` -> auto + inheritedFromParent.
+  const codexHome = join(f.root, ".codex");
+  mkdirSync(codexHome, { recursive: true });
+  writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "never"\n');
+  expect(await spawn({ CODEX_THREAD_ID: codexThread })).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
+
+  // 9. Codex per-turn Kite UI override (`on-request`) revokes auto even if config.toml says `never`.
+  const permDir = join(f.root, ".local/state/kite/codex/permissions");
+  mkdirSync(permDir, { recursive: true });
+  writeFileSync(
+    join(permDir, `${codexThread}.json`),
+    JSON.stringify({
+      protocol: 1,
+      pane: "codex:direct",
+      pid: process.pid,
+      start_ticks: startTicks(process.pid),
+      thread_id: codexThread,
+      approval_policy: "on-request",
+      updated_ms: Date.now(),
+    }),
+  );
+  expect(await spawn({ CODEX_THREAD_ID: codexThread })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  const codexDefaultEsc = await spawn({ CODEX_THREAD_ID: codexThread }, "--policy", "auto");
+  expect(codexDefaultEsc.code).not.toBe(0);
+  expect(codexDefaultEsc.error).toContain("requires a verified local parent");
+
+  // 10. Codex per-turn Kite UI override (`never`) grants auto even when config.toml says `on-request`.
+  writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "on-request"\n');
+  writeFileSync(
+    join(permDir, `${codexThread}.json`),
+    JSON.stringify({
+      protocol: 1,
+      pane: "codex:direct",
+      pid: process.pid,
+      start_ticks: startTicks(process.pid),
+      thread_id: codexThread,
+      approval_policy: "never",
+      updated_ms: Date.now(),
+    }),
+  );
+  expect(await spawn({ CODEX_THREAD_ID: codexThread })).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
+
+  // 11. Standalone & external callers CANNOT escalate to `auto` and NEVER set inheritedFromParent.
+  const standaloneEsc = await spawn({}, "--standalone", "--policy", "auto");
+  expect(standaloneEsc.code).not.toBe(0);
+  expect(standaloneEsc.error).toContain("requires a verified local parent");
+  const externalEsc = await spawn(
+    {},
+    "--parent-machine",
+    "external-host",
+    "--parent-session",
+    "ext-1",
+    "--policy",
+    "auto",
+  );
+  expect(externalEsc.code).not.toBe(0);
+  expect(externalEsc.error).toContain("requires a verified local parent");
 });
 
 test("ACP defaults to the least loaded eligible peer for a nested child and honors an explicit peer", async () => {

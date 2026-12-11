@@ -17,6 +17,7 @@ struct WorkspaceView: View {
     @State private var showingConversation = false
     @State private var opening: WorkspaceSessionKey?
     @State private var taskSelection: AssociatedTaskSelection?
+    @State private var handoffTarget: SessionHandoffTarget?
 
     private struct SessionRow: Identifiable {
         let host: HostRecord
@@ -61,6 +62,13 @@ struct WorkspaceView: View {
         .sheet(item: $taskSelection) { value in
             AssociatedTaskSheet(model: model, selection: value, takeOver: { openSession($0) })
         }
+        .sheet(item: $handoffTarget) { value in
+            SessionHandoffSheet(model: model, source: value.source) {
+                showingInbox = false
+                opening = nil
+                showingConversation = true
+            }
+        }
         .onChange(of: showingConversation, initial: true) { _, value in
             model.setViewingConversation(value)
         }
@@ -75,6 +83,14 @@ struct WorkspaceView: View {
             showingInbox = false
             opening = nil
             showingConversation = true
+        }
+        .onChange(of: model.sessionHandoffRequestTrigger) { _, _ in
+            guard model.connected,
+                  canCreateSession,
+                  let hostId = model.snapshot?.selectedHost,
+                  let sessionId = model.snapshot?.selectedSession else { return }
+            showingInbox = false
+            handoffTarget = SessionHandoffTarget(source: WorkspaceSessionKey(hostId: hostId, sessionId: sessionId))
         }
     }
 
@@ -139,8 +155,19 @@ struct WorkspaceView: View {
                 Text(opening == nil ? (model.selectedSession?.title.isEmpty == false ? model.selectedSession!.title : tr("untitled_session")) : tr("opening_session"))
                     .font(.headline).lineLimit(1)
                 if opening == nil, let host = model.selectedHost {
-                    Text([providerLabel(model.selectedSession?.provider ?? ""), model.displayName(for: host)].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text([providerLabel(model.selectedSession?.provider ?? ""), model.displayName(for: host)].filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        if let session = model.selectedSession {
+                            DelegationPolicyBadge(policy: session.delegationPolicy, inheritedFromParent: session.inheritedFromParent)
+                        }
+                    }
+                }
+                if opening == nil, let origin = model.selectedSession?.handoffOrigin {
+                    handoffOriginChip(origin)
+                }
+                if opening == nil, let summary = model.selectedSession?.workflowSummary, summary.total > 0 {
+                    WorkflowStageSummaryView(summary: summary)
                 }
             }
             Spacer(minLength: 0)
@@ -155,6 +182,14 @@ struct WorkspaceView: View {
                     .accessibilityLabel(tr("associated_tasks_title"))
                     .accessibilityIdentifier("chat-associated-tasks")
                 }
+                Button { handoffTarget = SessionHandoffTarget(source: parent) } label: {
+                    Image(systemName: "arrow.right.arrow.left.circle").font(.title3)
+                }
+                .buttonStyle(.borderless)
+                .help(tr("session_handoff_shortcut"))
+                .accessibilityLabel(tr("session_handoff_action"))
+                .accessibilityIdentifier("chat-handoff-session")
+                .disabled(!model.connected || !canCreateSession || model.busy)
             }
             if opening == nil, let state = model.snapshot, let agent = state.selectedAgent,
                state.agents.first(where: { $0.id == agent })?.canPause == true {
@@ -323,12 +358,32 @@ struct WorkspaceView: View {
 
     private func matches(_ query: String, session: SessionInfo, host: HostRecord, hosts: [String: HostRecord]) -> Bool {
         if query.isEmpty || model.hostMatches(host, query: query) { return true }
-        let workspaceFields = [session.gitWorkspace?.repoName ?? "", session.gitWorkspace?.branch ?? ""]
+        let workspaceFields = [
+            session.gitWorkspace?.repoName ?? "",
+            session.gitWorkspace?.branch ?? "",
+            session.handoffOrigin?.fromTitle ?? "",
+            session.handoffOrigin?.fromMachine ?? ""
+        ]
         return ([session.title, session.preview, session.provider] + workspaceFields).contains { $0.localizedCaseInsensitiveContains(query) }
             || session.subagents.contains { task in
                 if let id = task.hostId, let host = hosts[id], model.hostMatches(host, query: query) { return true }
-                return [task.name, task.task, task.machine ?? "", task.provider ?? ""].contains { $0.localizedCaseInsensitiveContains(query) }
+                return [task.name, task.task, task.machine ?? "", task.provider ?? "", task.role ?? "", task.label ?? ""].contains { $0.localizedCaseInsensitiveContains(query) }
             }
+    }
+
+    private func handoffOriginChip(_ origin: SessionHandoffOriginInfo) -> some View {
+        let machine = origin.fromHostId.map { model.displayHostLabel(for: $0, fallback: origin.fromMachine ?? "") } ?? origin.fromMachine
+        return HStack(spacing: 4) {
+            Image(systemName: "arrow.right.arrow.left")
+                .font(.caption2)
+            Text(formatHandoffOriginBadge(machine: machine, provider: origin.fromProvider))
+                .font(.caption2)
+                .lineLimit(1)
+        }
+        .foregroundStyle(Color.accentColor)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.accentColor.opacity(0.12), in: Capsule())
     }
 
     private func sessionRow(_ row: SessionRow, searching: Bool) -> some View {
@@ -375,15 +430,21 @@ struct WorkspaceView: View {
                                 }
                             }
                         }
+                        if let origin = session.handoffOrigin {
+                            handoffOriginChip(origin)
+                        }
                     }
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).disabled(model.busy)
                 .contextMenu {
+                    Button(tr("session_handoff_action")) {
+                        handoffTarget = SessionHandoffTarget(source: row.id)
+                    }.disabled(row.connection != .connected || !canCreateSession)
                     Button(tr(session.archived ? "restore_session" : "archive_session")) {
                         model.command(scoped: false) { try await $0.archiveSession(hostId: row.host.id, sessionId: session.id, archived: !session.archived) }
                     }.disabled(row.connection != .connected)
                 }
-            SubagentTree(model: model, agents: session.subagents, failed: session.subagentsError, connected: row.connection == .connected, searching: searching) {
+            SubagentTree(model: model, agents: session.subagents, failed: session.subagentsError, connected: row.connection == .connected, workflowSummary: session.workflowSummary, searching: searching) {
                 taskSelection = AssociatedTaskSelection(parent: row.id, childID: $0)
             }.padding(.leading, 68).padding(.trailing, 12)
         }.background(selected ? Color.cyan.opacity(0.07) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
@@ -393,6 +454,7 @@ struct WorkspaceView: View {
         guard opening == nil, !model.busy else { return }
         let previousConversation = showingConversation
         taskSelection = nil
+        handoffTarget = nil
         opening = key
         showingConversation = true
         Task {

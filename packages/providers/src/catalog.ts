@@ -112,6 +112,8 @@ export async function catalogWrite(value: unknown): Promise<Catalog | { conflict
       else delete record.delegation;
       if (previous?.acp_selection) record.acp_selection = previous.acp_selection;
       else delete record.acp_selection;
+      if (previous?.handoff) record.handoff = previous.handoff;
+      else if (record.handoff === undefined) delete record.handoff;
       if (record.runtime !== undefined && record.runtime !== null) {
         record.runtime = normalizeRuntimeAttachment(record.runtime);
       } else if (previous?.runtime !== undefined && previous.runtime !== null) {
