@@ -222,7 +222,11 @@ fn format_read_args(handle: &str) -> String {
 }
 
 fn format_send_args(handle: &str, text: &str) -> String {
-    format!("send --json {} -- {}", shell_quote(handle), shell_quote(text))
+    format!(
+        "send --json {} -- {}",
+        shell_quote(handle),
+        shell_quote(text)
+    )
 }
 
 fn format_keys_args(handle: &str, keys: &[String]) -> String {
@@ -239,13 +243,12 @@ fn is_not_found_response(output: &kite_ssh::ExecOutput) -> bool {
         return true;
     }
     for stream in [&output.stderr, &output.stdout] {
-        if let Ok(value) = serde_json::from_slice::<Value>(stream) {
-            if value["error"]["kind"]
+        if let Ok(value) = serde_json::from_slice::<Value>(stream)
+            && value["error"]["kind"]
                 .as_str()
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("not_found"))
-            {
-                return true;
-            }
+        {
+            return true;
         }
     }
     false
@@ -370,10 +373,9 @@ fn detect_provider(item: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        && let Some(known) = known_provider(&label_agent.to_ascii_lowercase())
     {
-        if let Some(known) = known_provider(&label_agent.to_ascii_lowercase()) {
-            return Some(known.into());
-        }
+        return Some(known.into());
     }
     if let Some(app) = item["status"]
         .as_object()
@@ -381,10 +383,9 @@ fn detect_provider(item: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        && let Some(known) = known_provider(&app.to_ascii_lowercase())
     {
-        if let Some(known) = known_provider(&app.to_ascii_lowercase()) {
-            return Some(known.into());
-        }
+        return Some(known.into());
     }
     if let Some(fg) = item["foreground"].as_object() {
         if let Some(name) = fg
@@ -392,26 +393,25 @@ fn detect_provider(item: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            && let Some(known) = known_provider(&name.to_ascii_lowercase())
         {
-            if let Some(known) = known_provider(&name.to_ascii_lowercase()) {
-                return Some(known.into());
-            }
+            return Some(known.into());
         }
         if let Some(argv) = fg.get("argv").and_then(Value::as_array) {
             for part in argv.iter().take(4) {
-                if let Some(token) = part.as_str() {
-                    if let Some(known) = known_provider(&token.to_ascii_lowercase()) {
-                        return Some(known.into());
-                    }
+                if let Some(token) = part.as_str()
+                    && let Some(known) = known_provider(&token.to_ascii_lowercase())
+                {
+                    return Some(known.into());
                 }
             }
         }
     }
     for key in ["agent", "provider", "program", "kind"] {
-        if let Some(value) = item[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(known) = known_provider(&value.to_ascii_lowercase()) {
-                return Some(known.into());
-            }
+        if let Some(value) = item[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(known) = known_provider(&value.to_ascii_lowercase())
+        {
+            return Some(known.into());
         }
     }
     if let Some(cmd) = item["command"].as_str() {

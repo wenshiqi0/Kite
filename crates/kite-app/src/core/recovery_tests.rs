@@ -54,7 +54,7 @@ fn finish(
 enum PeerMode {
     HerdrTui,
     HerdrCore,
-    HerdrFree,
+    NoHerdr,
 }
 struct Peer {
     mode: PeerMode,
@@ -171,7 +171,7 @@ impl server::Handler for Peer {
                     "terminalBackend": "herdr_core"
                 })
                 .to_string(),
-                PeerMode::HerdrFree => json!({
+                PeerMode::NoHerdr => json!({
                     "api": 1,
                     "backendProtocol": 5,
                     "harnessApi": 2,
@@ -296,7 +296,7 @@ impl server::Handler for Peer {
         } else if command.contains("catalog-read") {
             self.catalog.to_string()
         } else if command.ends_with("harness-scan") {
-            if self.mode == PeerMode::HerdrFree {
+            if self.mode == PeerMode::NoHerdr {
                 json!({
                     "providers": [{
                         "id": "antigravity",
@@ -590,7 +590,7 @@ impl Fixture {
                     username: "fixture".into(),
                     herdr_path: match mode {
                         PeerMode::HerdrTui => Some("/owned/herdr".into()),
-                        PeerMode::HerdrCore | PeerMode::HerdrFree => None,
+                        PeerMode::HerdrCore | PeerMode::NoHerdr => None,
                     },
                     stream_host: None,
                     sunshine_port: 47989,
@@ -1049,7 +1049,7 @@ async fn capture_desktop_handoff_and_zero_gms_push_register_match_wire_contracts
 
 #[tokio::test]
 async fn herdr_free_host_connects_cleanly_runs_harness_worktrees_and_persists_git_workspace() {
-    let f = Fixture::with_mode(false, PeerMode::HerdrFree).await;
+    let f = Fixture::with_mode(false, PeerMode::NoHerdr).await;
     f.core.restore_connection().await.unwrap();
     until(|| {
         let s = f.core.snapshot();
@@ -1174,7 +1174,10 @@ async fn herdr_core_host_probes_hc_and_normalizes_t1_terminals() {
     assert_eq!(snapshot.agents[0].pane_id, "hc:t1");
     assert_eq!(snapshot.agents[0].agent.as_deref(), Some("codex"));
     assert_eq!(snapshot.agents[0].agent_status, "blocked");
-    assert_eq!(snapshot.agents[0].cwd.as_deref(), Some("/home/fixture/Kite"));
+    assert_eq!(
+        snapshot.agents[0].cwd.as_deref(),
+        Some("/home/fixture/Kite")
+    );
     assert_eq!(
         snapshot.agents[0]
             .agent_session

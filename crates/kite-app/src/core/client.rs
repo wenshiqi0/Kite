@@ -2523,7 +2523,7 @@ mod tests {
                 },
             }],
         };
-        merge_cached_account_usage(&mut cache, &saved, &[ready.clone()], 1_000);
+        merge_cached_account_usage(&mut cache, &saved, std::slice::from_ref(&ready), 1_000);
         assert_eq!(cache["h1"].usage.status, HostAccountUsageStatus::Ready);
         assert_eq!(cache["h1"].updated_ms, 1_000);
         assert!(!cache["h1"].usage.providers[0].usage.stale);

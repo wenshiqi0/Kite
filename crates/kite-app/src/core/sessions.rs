@@ -434,10 +434,8 @@ impl AppCore {
                         }
                     }
                 }
-                if git_changed {
-                    if let Err(error) = self.persist_session_book() {
-                        log::debug!("git workspace cache persistence unavailable: {error}");
-                    }
+                if git_changed && let Err(error) = self.persist_session_book() {
+                    log::debug!("git workspace cache persistence unavailable: {error}");
                 }
             }
             self.route_runtime(routed);
