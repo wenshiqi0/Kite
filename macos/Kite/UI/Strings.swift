@@ -188,3 +188,50 @@ func accountUsageProviderName(_ id: String) -> String {
     default: providerLabel(id)
     }
 }
+
+func delegationPolicyLabel(_ policy: String?, inheritedFromParent: Bool) -> String? {
+    guard let raw = policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+        return nil
+    }
+    switch raw {
+    case "auto":
+        return tr(inheritedFromParent ? "delegation_policy_inherited_turbo" : "delegation_policy_auto")
+    case "isolated_auto":
+        return tr("delegation_policy_isolated_auto")
+    case "human_in_the_loop":
+        return tr("delegation_policy_hitl")
+    case "strict":
+        return tr("delegation_policy_strict")
+    default:
+        return nil
+    }
+}
+
+func delegationPolicyColor(_ policy: String?, inheritedFromParent: Bool) -> Color {
+    guard let raw = policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+        return .secondary
+    }
+    switch raw {
+    case "auto":
+        return inheritedFromParent ? .orange : .orange
+    case "isolated_auto":
+        return .mint
+    case "human_in_the_loop":
+        return .cyan
+    case "strict":
+        return .secondary
+    default:
+        return .secondary
+    }
+}
+
+func formatHandoffOriginBadge(machine: String?, provider: String) -> String {
+    let source = [
+        machine?.trimmingCharacters(in: .whitespacesAndNewlines),
+        provider.isEmpty ? nil : providerLabel(provider)
+    ]
+    .compactMap { $0 }
+    .filter { !$0.isEmpty }
+    .joined(separator: " · ")
+    return String(format: tr("session_handoff_origin_badge"), source.isEmpty ? tr("untitled_session") : source)
+}

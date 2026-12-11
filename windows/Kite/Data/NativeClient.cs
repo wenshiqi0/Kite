@@ -150,6 +150,40 @@ internal sealed class NativeClient : IDisposable
     public Task RemoveWorktreeAsync(string hostId, string path, bool force) =>
         Call(new { op = "remove_worktree", host_id = hostId, path, force });
 
+    public async Task<SessionHandoffBrief> PrepareSessionHandoffAsync(string hostId, string sessionId)
+    {
+        var result = await Call(new { op = "prepare_session_handoff", host_id = hostId, session_id = sessionId });
+        return SessionHandoffBrief.From(result);
+    }
+
+    public async Task<SessionHandoffResult> ExecuteSessionHandoffAsync(
+        string sourceHostId,
+        string sourceSessionId,
+        string targetHostId,
+        string targetProvider,
+        string? targetCwd,
+        string? title,
+        string prompt,
+        bool sendImmediately)
+    {
+        var result = await Call(new
+        {
+            op = "execute_session_handoff",
+            request = new
+            {
+                source_host_id = sourceHostId,
+                source_session_id = sourceSessionId,
+                target_host_id = targetHostId,
+                target_provider = targetProvider,
+                target_cwd = targetCwd,
+                title,
+                prompt,
+                send_immediately = sendImmediately,
+            }
+        });
+        return SessionHandoffResult.From(result);
+    }
+
     public Task<JsonElement> RegisterPushChannelAsync(
         string deviceId,
         string channel,
