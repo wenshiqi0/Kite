@@ -25,6 +25,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -1039,6 +1041,72 @@ class WorkspaceRefinementPresentationTest {
             assertTrue(actionNode(requireNotNull(find(text = "Owned alternative option")), AccessibilityNodeInfo.ACTION_CLICK)
                 .performAction(AccessibilityNodeInfo.ACTION_CLICK))
             waitFor("Selection stays attached to the original setting") { selected.get() == "owned-existing:alternative" }
+        }
+    }
+
+    @Test fun scrollingBackToATableShowsEveryCellWithoutTapping() {
+        lateinit var list: LazyListState
+        lateinit var scope: CoroutineScope
+        val bounds = Rect()
+        val table = "| 模式 | 输入 | 画面 |\n| --- | --- | --- |\n| 只看 | 缩放 | 原图 |\n| 操作 | 点击 | 放大 |"
+        val longReply = "明细\n\n$table" + (1..30).joinToString("") { "\n| $it | 多行内容需要换行 | 已完成 |" }
+        overlay({
+            list = rememberLazyListState()
+            scope = rememberCoroutineScope()
+            LazyColumn(Modifier.safeDrawingPadding().padding(12.dp).width(310.dp).height(320.dp), state = list) {
+                items(40, key = { it }, contentType = { "item" }) { index ->
+                    val text = when {
+                        index == 15 -> longReply
+                        index % 3 == 0 -> table
+                        else -> "历史消息 $index"
+                    }
+                    MarkdownMessage(text, Modifier.onGloballyPositioned {
+                        if (index == 0) {
+                            val pos = it.positionOnScreen()
+                            bounds.set(pos.x.toInt(), pos.y.toInt(), pos.x.toInt() + it.size.width, pos.y.toInt() + it.size.height)
+                        }
+                    })
+                }
+            }
+        }) {
+            val area = Rect()
+            for (index in listOf(0, 15, 0, 30, 18, 0)) {
+                main { scope.launch { list.scrollToItem(index) } }
+                waitFor("Position the chat without tapping a message") {
+                    !list.isScrollInProgress && list.firstVisibleItemIndex == index && list.firstVisibleItemScrollOffset == 0
+                }
+                if (index == 15) {
+                    // Fling through a reply taller than the viewport, then reverse direction.
+                    gesture(area, -area.height() * .75f, fling = true)
+                    waitFor("The long table scrolls off the top") {
+                        list.firstVisibleItemIndex > index || list.firstVisibleItemScrollOffset > 0
+                    }
+                    gesture(area, area.height() * .75f, fling = true)
+                    waitFor("The reverse fling settles") { !list.isScrollInProgress }
+                }
+                if (index != 0) continue
+                // The list state can already point at item 0 while the display still shows the fling.
+                test.uiAutomation.waitForIdle(200, 4000)
+                test.waitForIdleSync()
+                main { area.set(bounds) }
+                assertFalse("A table-only message must occupy space", area.isEmpty)
+                val screen = test.uiAutomation.takeScreenshot()
+                try {
+                    // Look for light glyphs in each dark cell, not just a populated text buffer.
+                    val w = area.width() / 3
+                    val h = area.height() / 3
+                    val pixels = IntArray(w * h)
+                    for (row in 0..2) for (col in 0..2) {
+                        screen.getPixels(pixels, 0, w, area.left + col * w, area.top + row * h, w, h)
+                        assertTrue("Missing text in cell ($row, $col)", pixels.any { android.graphics.Color.red(it) > 160 })
+                    }
+                } finally {
+                    File(test.targetContext.getExternalFilesDir(null), "markdown-table-return.png").outputStream().use {
+                        screen.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                    screen.recycle()
+                }
+            }
         }
     }
 

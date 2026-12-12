@@ -293,6 +293,81 @@ class NativePresentationTest {
         assertEquals("local blocked web", text.toString())
     }
 
+    @Test fun tablesHaveTheirFullSizeBeforeDrawingAndAfterReuse() = onMain {
+        val view = MarkdownTextView(instrumentation.targetContext)
+        FrameLayout(view.context).addView(view, FrameLayout.LayoutParams(-2, -2))
+        val density = view.resources.displayMetrics.density
+        val table = """
+            | 模式 | 输入方式 | 画面 |
+            | --- | :---: | ---: |
+            | 只看 | 双指缩放和平移 | 保留源分辨率 |
+            | 操作 | 将触摸映射到远端坐标 | 放大后仍可操作 |
+        """.trimIndent()
+        fun measure(widthDp: Int): Int {
+            val width = (widthDp * density).toInt()
+            view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+            view.layout(0, 0, view.measuredWidth, view.measuredHeight)
+            assertEquals("A table-only bubble must use its available width", width, view.width)
+            val text = view.text as Spanned
+            val rows = text.getSpans(0, text.length, TableRowSpan::class.java)
+            assertEquals(3, rows.size)
+            for (row in rows) {
+                val line = view.layout.getLineForOffset(text.getSpanStart(row))
+                val height = view.layout.getLineBottom(line) - view.layout.getLineTop(line)
+                val cell = requireNotNull(row.findLayoutForHorizontalOffset(row.cellWidth()))
+                assertTrue("The native line must fit the wrapped cell before any draw", height >= cell.height)
+            }
+            return view.height
+        }
+        view.bind(table, true)
+        val wide = measure(310)
+        val buffer = view.text
+        view.resetForReuse()
+        view.bind(table)
+        assertSame(buffer, view.text)
+        assertTrue("Narrower columns require more lines", measure(190) > wide)
+        assertEquals(wide, measure(310))
+        view.textSize = 22f
+        assertTrue("Changing font size must reflow the cells", measure(310) > wide)
+        view.textSize = 16f
+        view.bind("短句")
+        measureText(view, (310 * density).toInt())
+        assertTrue(view.height < wide)
+        view.bind(table)
+        assertEquals(wide, measure(310))
+    }
+
+    @Test fun streamingTableMeasuresOffscreenRowsAndRetainsInlineActions() = onMain {
+        val view = MarkdownTextView(instrumentation.targetContext)
+        FrameLayout(view.context).addView(view, FrameLayout.LayoutParams(-1, -2))
+        val width = (300 * view.resources.displayMetrics.density).toInt()
+        val table = "明细\n\n| 步骤 | 结果 |\n| --- | ---: |\n" +
+            (1..30).joinToString("\n") { "| $it | 已检查并保留原始记录 |" }
+        view.bind(table, true)
+        measureText(view, width)
+        val initial = view.height
+        val file = AttachmentInfo("plan", "plan.md", "text/markdown", 1uL, false)
+        var opened: AttachmentInfo? = null
+        view.bind("$table\n| `done` | [文件](kite-attachment:0) |", false, listOf(file)) { opened = it }
+        measureText(view, width)
+        assertTrue("Appending a row increases the height before drawing", view.height > initial)
+        val body = view.text as android.text.Spannable
+        val rows = body.getSpans(0, body.length, TableRowSpan::class.java)
+        assertEquals(32, rows.size)
+        val row = rows.maxBy { body.getSpanStart(it) }
+        val code = requireNotNull(row.findLayoutForHorizontalOffset(0)).text as Spanned
+        assertEquals(1, code.getSpans(0, code.length, io.noties.markwon.core.spans.CodeSpan::class.java).size)
+        val link = requireNotNull(row.findLayoutForHorizontalOffset(row.cellWidth()))
+        assertEquals("文件", link.text.toString())
+        val line = view.layout.getLineForOffset(body.getSpanStart(row))
+        val x = row.cellWidth() + link.getPrimaryHorizontal(1)
+        val y = (view.layout.getLineTop(line) + view.layout.getLineBottom(line)) / 2f
+        val event = MotionEvent.obtain(0, 0, MotionEvent.ACTION_UP, x, y, 0)
+        try { view.movementMethod.onTouchEvent(view, body, event) } finally { event.recycle() }
+        assertEquals(file, opened)
+    }
+
     @Test fun tablesSettleOnScreenWithoutResizeOrTouch() {
         val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         lateinit var overlay: ScrollView
@@ -310,8 +385,7 @@ class NativePresentationTest {
                 root.addView(overlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
                 added = true
             }
-            // Tables compute cell layouts on draw, then schedule their own native
-            // remeasure. The attached view must settle without a gesture or resize.
+            // The attached view must display the table without a gesture or resize.
             instrumentation.uiAutomation.waitForIdle(200, 4000)
             instrumentation.waitForIdleSync()
             onMain {
