@@ -14,8 +14,10 @@ class SessionStatusTest {
         assertEquals(SessionStatus.Idle, sessionStatus("idle", true))
         assertEquals(SessionStatus.Failed, sessionStatus("failed", true))
         assertEquals(SessionStatus.Saved, sessionStatus("saved", true))
+        assertEquals(SessionStatus.Stopped, sessionStatus("stopped", true))
+        assertEquals(SessionStatus.Released, sessionStatus("released", true))
         assertEquals(SessionStatus.Unknown, sessionStatus("future-state", true))
-        for (state in listOf("working", "question", "blocked", "saved")) {
+        for (state in listOf("working", "question", "blocked", "saved", "released")) {
             assertEquals(SessionStatus.Disconnected, sessionStatus(state, false))
         }
     }

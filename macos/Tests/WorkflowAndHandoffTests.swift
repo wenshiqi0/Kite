@@ -252,6 +252,10 @@ final class WorkflowAndHandoffTests: XCTestCase {
         XCTAssertEqual(child.delegationPolicyBadgeText, tr("delegation_policy_inherited_turbo"))
         XCTAssertEqual(child.associatedTaskRoleTag, "implementer · wave3-backend")
         XCTAssertEqual(child.takeoverTarget, WorkspaceSessionKey(hostId: "h2", sessionId: "child-1"))
+        XCTAssertEqual(associatedTaskStatusKey(status: "released", available: true, unreliable: false), "subagent_released")
+        XCTAssertEqual(associatedTaskStatusKey(status: "stopped", available: true, unreliable: false), "subagent_stopped")
+        XCTAssertEqual(sessionStatusLabel("released", connection: .connected), tr("session_released"))
+        XCTAssertEqual(sessionStatusLabel("stopped", connection: .connected), tr("session_stopped"))
     }
 
     @MainActor
