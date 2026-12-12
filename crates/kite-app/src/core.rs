@@ -1460,6 +1460,71 @@ impl AppCore {
         });
     }
 
+    // Capture the choice at creation, before a slow launch has a provider thread ID.
+    // An existing session opened later must never follow another session's changes.
+    fn inherit_session_model(
+        &self,
+        host: &str,
+        provider: &str,
+        session: &str,
+    ) -> Result<(), AppError> {
+        let snapshot = self.snapshot();
+        let store = lock(&self.store);
+        let store = store
+            .as_ref()
+            .ok_or_else(|| AppError::State("store unavailable".into()))?;
+        let mut settings: BTreeMap<AgentKey, Selection> =
+            store.read_document("chat-settings")?.unwrap_or_default();
+        let previous = settings
+            .get(&AgentKey::last_model(host, provider))
+            .or_else(|| {
+                // Older installs only have per-thread choices.
+                let agent = snapshot.agents.iter().find(|agent| {
+                    snapshot.selected_host.as_deref() == Some(host)
+                        && snapshot.selected_agent.as_ref() == Some(&agent.terminal_id)
+                        && agent.agent.as_deref() == Some(provider)
+                })?;
+                settings.get(&AgentKey::new(host, agent))
+            });
+        if let Some(previous) = previous {
+            let choice = Selection {
+                model: previous.model.clone(),
+                effort: previous.effort.clone(),
+                ..Selection::default()
+            };
+            settings.insert(AgentKey::draft_model(host, session), choice);
+            store.write_document("chat-settings", &settings)?;
+        }
+        Ok(())
+    }
+
+    fn chat_selection(
+        &self,
+        conversation: &ConversationKey,
+        key: &AgentKey,
+        client: &ChatClient,
+    ) -> Result<Selection, AppError> {
+        let store = lock(&self.store);
+        let store = store
+            .as_ref()
+            .ok_or_else(|| AppError::State("store unavailable".into()))?;
+        let mut settings: BTreeMap<AgentKey, Selection> =
+            store.read_document("chat-settings")?.unwrap_or_default();
+        let draft = AgentKey::draft_model(&conversation.host, &conversation.conversation);
+        if let Some(choice) = settings.remove(&draft) {
+            // Resolve with the destination's live catalog. A missing model uses
+            // its configured initial choice, and an invalid effort its model default.
+            if !settings.contains_key(key) && client.models.iter().any(|m| m.model == choice.model)
+            {
+                settings.insert(key.clone(), composer::selection(&client.models, &choice)?);
+            }
+            store.write_document("chat-settings", &settings)?;
+        }
+        Ok(settings
+            .remove(key)
+            .unwrap_or_else(|| client.initial.clone()))
+    }
+
     async fn refresh_composer(
         &self,
         c: &Connected,
@@ -1525,17 +1590,11 @@ impl AppCore {
             client.refresh_usage(false);
         }
         let _ = client.observe_thread().await;
-        let stored = lock(&self.store)
-            .as_ref()
-            .and_then(|s| {
-                s.read_document::<BTreeMap<AgentKey, Selection>>("chat-settings")
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|m| m.get(&key).cloned());
+        let stored = self
+            .chat_selection(conversation, &key, &client)
+            .unwrap_or_else(|_| client.initial.clone());
         let mut selected =
-            composer::selection(&client.models, stored.as_ref().unwrap_or(&client.initial))
-                .unwrap_or_else(|_| client.initial.clone());
+            composer::selection(&client.models, &stored).unwrap_or_else(|_| client.initial.clone());
         selected.settings.retain(|id, value| {
             client.settings.iter().any(|setting| {
                 setting.id == *id && setting.options.iter().any(|option| option.value == *value)
@@ -1664,6 +1723,13 @@ impl AppCore {
                     .ok_or_else(|| AppError::State("store unavailable".into()))?;
                 let mut settings: BTreeMap<AgentKey, Selection> =
                     store.read_document("chat-settings")?.unwrap_or_default();
+                // Only the model and effort are defaults for future sessions.
+                if let Some(reference) = &agent.agent_session {
+                    settings.insert(
+                        AgentKey::last_model(&c.host.id, &reference.agent),
+                        selected.clone(),
+                    );
+                }
                 if let Some(previous) = settings.get(&key) {
                     selected.settings = previous.settings.clone();
                     selected.service_tier = previous.service_tier.clone();
@@ -2057,15 +2123,9 @@ impl AppCore {
                     .get(&key)
                     .cloned()
                     .ok_or_else(|| AppError::State("Codex chat backend requires setup".into()))?;
-                let selected = lock(&core.store)
-                    .as_ref()
-                    .and_then(|s| {
-                        s.read_document::<BTreeMap<AgentKey, Selection>>("chat-settings")
-                            .ok()
-                            .flatten()
-                    })
-                    .and_then(|m| m.get(&key).cloned())
-                    .unwrap_or_else(|| client.initial.clone());
+                let selected = core
+                    .chat_selection(&conversation, &key, &client)
+                    .unwrap_or_else(|_| client.initial.clone());
                 client
                     .send(&blocks, &selected, &skills)
                     .await
