@@ -157,6 +157,8 @@ export function configuration(
       "install Herdr Core using kite-setup host",
     );
     check(["hc", "herdr-core"].includes(basename(binary)), "terminal backend path mismatch");
+    // Existing SSH clients cache the original path until they reconnect.
+    if (saved && isAbsolute(saved) && saved !== binary) config.previous_terminal_path = saved;
     return { ...config, herdr: binary, services };
   };
   const path = join(home, ".config/kite/node.json"),

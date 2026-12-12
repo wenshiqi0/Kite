@@ -233,7 +233,12 @@ test("automatic upgrades replace the retired runtime and preserve explicit none"
   writeFileSync(tui, "");
   const which = (name: string) => (name === "bun" ? process.execPath : null);
   const next = configuration(f.home, (name) => (name === "herdr-core" ? core : which(name)));
-  expect(next).toMatchObject({ node_id: "stable", herdr: core, services: [input.services[1]] });
+  expect(next).toMatchObject({
+    node_id: "stable",
+    herdr: core,
+    previous_terminal_path: input.herdr,
+    services: [input.services[1]],
+  });
   writeFileSync(f.config, JSON.stringify(next));
   expect(configuration(f.home, which, {})).toEqual(next);
   expect(configuration(f.home, which, {}, "none")).toMatchObject({

@@ -364,6 +364,13 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
         machine,
         socket,
         backend: generation.join("host.js"),
+        previous_terminal_path: existing.as_ref().and_then(|saved| {
+            if saved.herdr.is_absolute() && saved.herdr != herdr {
+                Some(saved.herdr.clone())
+            } else {
+                saved.previous_terminal_path.clone()
+            }
+        }),
         herdr,
         bun: installed_bin.join("bun"),
         systemctl: "/usr/bin/false".into(),

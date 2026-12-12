@@ -218,6 +218,13 @@ impl server::Handler for Peer {
                 let herdr = self.agent["agent"] == "codex";
                 let result = match request["method"].as_str().unwrap() {
                     "ping" => json!({"type":"pong","version":"fixture"}),
+                    "agent.read" => {
+                        return finish(
+                            session,
+                            channel,
+                            json!({"id":request["id"],"error":{"code":"unavailable","message":"screen read failed"}}),
+                        );
+                    }
                     "agent.list" => {
                         json!({"type":"agent_list","agents":if herdr {vec![self.agent.clone()]} else {vec![]}})
                     }
@@ -289,6 +296,23 @@ impl server::Handler for Peer {
                 }
                 "thread/turns/list" => {
                     json!({"data":if self.active { vec![json!({"id":"turn-1","status":"inProgress"})] } else { vec![] },"nextCursor":null})
+                }
+                "fixture/resolved" => {
+                    send(
+                        session,
+                        channel,
+                        json!({"method":"serverRequest/resolved","params":{"threadId":THREAD,"requestId":"permission-1"}}),
+                    )?;
+                    json!({})
+                }
+                "fixture/complete" => {
+                    self.active = false;
+                    send(
+                        session,
+                        channel,
+                        json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":"turn-1","status":"completed"}}}),
+                    )?;
+                    json!({})
                 }
                 "turn/interrupt" => {
                     assert_eq!(
@@ -526,6 +550,45 @@ async fn a_send_receipt_follows_catalog_registration_during_the_native_request()
         1
     );
     fixture.stop().await;
+}
+
+#[tokio::test]
+async fn failed_terminal_reads_still_publish_rpc_approvals_and_completed_turns() {
+    let f = Fixture::start("codex").await;
+    let id = &f.agent.terminal_id;
+    let key = ConversationKey::new("owned-host", id);
+    f.core.update_live(&key, |live| {
+        live.agent_output = "last screen".into();
+        live.response_activity = ResponseActivity::Thinking;
+        live.approval = None;
+    });
+    f.core.refresh_agent(&f.connection, &key, id, 0).await;
+    let waiting = f.core.snapshot();
+    assert_eq!(waiting.response_activity, ResponseActivity::Waiting);
+    assert!(waiting.approval.is_some());
+    f.client
+        .request("fixture/resolved", json!({}))
+        .await
+        .unwrap();
+    f.core.refresh_agent(&f.connection, &key, id, 0).await;
+    assert_eq!(
+        f.core.snapshot().response_activity,
+        ResponseActivity::Thinking
+    );
+    assert!(f.core.snapshot().approval.is_none());
+    f.client
+        .request("fixture/complete", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(f.client.runtime().phase(), ResponseActivity::Idle);
+    f.core.refresh_agent(&f.connection, &key, id, 0).await;
+    let done = f.core.snapshot();
+    assert_eq!(done.response_activity, ResponseActivity::Idle);
+    assert!(done.approval.is_none());
+    assert_eq!(done.agent_output, "last screen");
+    assert!(lock(&f.seen).iter().any(|r| r["method"] == "agent.read"));
+    assert!(lock(&f.seen).iter().all(|r| r["method"] != "turn/start"));
+    f.stop().await;
 }
 
 #[tokio::test]

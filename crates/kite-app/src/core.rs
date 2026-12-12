@@ -1338,12 +1338,11 @@ impl AppCore {
         let text = if agent.agent.as_deref().is_some_and(providers::harness_owner)
             || c.terminal.kind() == TerminalBackendKind::None
         {
-            String::new()
+            Some(String::new())
         } else {
-            let Ok(text) = c.terminal.read_agent(&agent.pane_id).await else {
-                return;
-            };
-            text
+            // A failed screen read must not mask turn/completed or an RPC
+            // question. Only fresh screen text may offer terminal choices.
+            c.terminal.read_agent(&agent.pane_id).await.ok()
         };
         let history = self
             .read_live(key, |live| live.history.clone())
@@ -1371,8 +1370,9 @@ impl AppCore {
             .map(|s| s.agent.as_str())
             .or(agent.agent.as_deref())
             .unwrap_or_default();
-        let mut approval =
-            kite_agent::terminal_choices(agent.agent_status == "blocked", provider, &text);
+        let mut approval = text.as_deref().and_then(|screen| {
+            kite_agent::terminal_choices(agent.agent_status == "blocked", provider, screen)
+        });
         if let Some(a) = &mut approval {
             a.id = approval_id(&agent, &a.id);
         }
@@ -1426,7 +1426,9 @@ impl AppCore {
         }
         self.update_state(|state| {
             if let Some(live) = state.live.get_mut(key) {
-                live.agent_output = text;
+                if let Some(text) = text {
+                    live.agent_output = text;
+                }
                 live.approval = approval.clone();
                 live.question = question.clone();
                 live.response_activity = activity;
