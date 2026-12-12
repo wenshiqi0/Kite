@@ -18,6 +18,7 @@ import {
   type SessionRecord,
   type SessionSelection,
   sessionDelegation,
+  sessionParent,
   sessionSelection,
   string,
 } from "@kite/protocol";
@@ -49,6 +50,7 @@ import {
   type OwnerStatus,
   terminalState,
 } from "./acp-owner";
+import { answerQuestion, type ParentQuestion, parentQuestion } from "./acp-questions";
 import {
   acpStateDir,
   boundedTurn,
@@ -79,6 +81,17 @@ function selectionForDisk(selected: SelectedModel): SessionSelection {
   };
 }
 
+type ParentApproval = {
+  kind: "approval";
+  id: string;
+  turnId: string;
+  approvalId: string;
+  method: string;
+  details: ObjectValue;
+  decisions: string[];
+};
+type PendingInteraction = DelegatedInteraction | ParentQuestion | ParentApproval;
+
 interface Turn {
   record: SessionRecord;
   selected: SelectedModel;
@@ -89,7 +102,10 @@ interface Turn {
   updatedAt: string;
   unlock: Release;
   done: PromiseWithResolvers<TurnResult | undefined>;
-  pending: Map<string | number, DelegatedInteraction>;
+  pending: Map<string | number, PendingInteraction>;
+  followUps: ParentQuestion[];
+  seenForms: Set<string>;
+  answering?: string | undefined;
   messages: Map<string, string>;
   tools: Map<string, ObjectValue>;
   truncated: boolean;
@@ -103,7 +119,7 @@ interface SessionStatus extends OwnerStatus, SessionSelection {
   provider: string;
   updatedAt: string;
   revision: string;
-  pendingInteraction?: DelegatedInteraction;
+  pendingInteraction?: PendingInteraction;
 }
 
 async function nodeAvailable(): Promise<boolean> {
@@ -150,9 +166,9 @@ export class AcpControl {
   private inspect(record: SessionRecord) {
     return this.options.inspect?.(record) ?? inspectOwner(record);
   }
-  private pending(turn: Turn): DelegatedInteraction | undefined {
+  private pending(turn: Turn): PendingInteraction | undefined {
     const values = [...turn.pending.values()];
-    return values.find((p) => p.kind === "approval") ?? values[0];
+    return values.find((p) => p.kind === "approval") ?? values[0] ?? turn.followUps[0];
   }
   private changed(turn?: Turn): void {
     if (turn) turn.updatedAt = now();
@@ -188,11 +204,19 @@ export class AcpControl {
     const owner = await this.ownerStatus(record);
     const turn = this.turns.get(record.id);
     const last = recentTurns(record, this.directory())[0];
+    const followUp =
+      !turn &&
+      !record.archived &&
+      record.delegation?.parent &&
+      owner.state === "idle" &&
+      (!owner.lastTurnId || owner.lastTurnId === last?.turnId)
+        ? last?.followUps?.forms[0]
+        : undefined;
     const pendingInteraction = isActive(owner.state)
       ? turn
         ? this.pending(turn)
         : delegatedInteraction(record, this.directory())
-      : undefined;
+      : followUp;
     const select = turn?.id ? turn.selected : (last?.selection ?? record.acp_selection ?? {});
     const state = {
       sessionId: record.id,
@@ -201,6 +225,7 @@ export class AcpControl {
       ...select,
       ...(last ? { lastTurnId: last.turnId, lastTurnStatus: last.lastTurnStatus } : {}),
       ...owner,
+      ...(followUp ? { state: "waiting_question" as const } : {}),
       ...(pendingInteraction ? { pendingInteraction } : {}),
       updatedAt:
         turn?.updatedAt ??
@@ -250,7 +275,9 @@ export class AcpControl {
   ): Promise<Release> {
     const isolated = policy === "isolated_auto";
     const cwd = this.paths.cwd(string(record.cwd));
-    if (policy === "human_in_the_loop") {
+    // A delegated manual review is handled by the parent over ACP. It does
+    // not depend on a user client or a notification service on this host.
+    if (policy === "human_in_the_loop" && !record.delegation?.parent) {
       check(
         await (this.options.humanAvailable?.() ?? nodeAvailable()),
         "human intervention requires a reachable Kite host",
@@ -471,9 +498,119 @@ export class AcpControl {
   }
 
   private updateInteraction(turn: Turn): void {
-    if (turn.policy === "human_in_the_loop")
-      writeDelegatedInteraction(turn.record, this.pending(turn), this.directory());
+    if (turn.policy === "human_in_the_loop") {
+      // A child contributes only its waiting state to session-facts.
+      // Only the control plane carries forms and approval details.
+      const p = this.pending(turn);
+      writeDelegatedInteraction(
+        turn.record,
+        p && turn.record.delegation?.parent
+          ? { kind: p.kind, id: tailText(p.id, 128), turnId: p.turnId }
+          : p,
+        this.directory(),
+      );
+    }
     this.changed(turn);
+  }
+
+  private async directChild(params: ObjectValue): Promise<SessionRecord> {
+    const record = await this.record(acpSessionId(params.sessionId));
+    const caller = sessionParent(params.parent);
+    const parent = record.delegation?.parent;
+    check(
+      !record.archived &&
+        parent &&
+        parent.machine === caller.machine &&
+        parent.sessionId === caller.sessionId &&
+        (!parent.provider || parent.provider === caller.provider),
+      "only the immediate parent can resolve a child request",
+    );
+    return record;
+  }
+
+  async decide(params: ObjectValue, signal: AbortSignal): Promise<Json> {
+    const { id } = await this.directChild(params);
+    const approvalId = boundedString(params.approvalId, 64);
+    const decision = string(params.decision);
+    const turn = this.turns.get(id);
+    check(
+      turn?.backend && turn.id && !turn.cancelRequested && turn.policy === "human_in_the_loop",
+      "approval expired",
+    );
+    const pending = this.pending(turn);
+    check(
+      pending?.kind === "approval" &&
+        "approvalId" in pending &&
+        pending.approvalId === approvalId &&
+        pending.turnId === turn.id,
+      "approval expired",
+    );
+    check(pending.decisions.includes(decision), "decision was not offered");
+    const request = [...turn.pending].find(([, p]) => p === pending);
+    check(request, "approval unavailable");
+    signal.throwIfAborted();
+    turn.backend.write({ id: request[0], result: { decision } });
+    turn.pending.delete(request[0]);
+    this.updateInteraction(turn);
+    return { sessionId: id, turnId: turn.id, decided: true };
+  }
+
+  async answer(params: ObjectValue, signal: AbortSignal): Promise<Json> {
+    const record = await this.directChild(params);
+    const { id } = record;
+    const questionId = boundedString(params.questionId, 64);
+    const turn = this.turns.get(id);
+    if (!turn) {
+      // A completed async prompt needs a new owner turn. Recheck the saved
+      // question under the normal submission lease before delivery.
+      const last = recentTurns(record, this.directory())[0];
+      const followUps = last?.followUps;
+      const form = followUps?.forms[0];
+      check(last && followUps && form?.questionId === questionId, "question expired");
+      const { message } = answerQuestion(form, params.answers);
+      return this.submit(
+        {
+          sessionId: id,
+          prompt: [{ type: "text", text: message }],
+          ...last.selection,
+          policy: followUps.policy,
+        },
+        signal,
+        questionId,
+      );
+    }
+    const form = this.pending(turn);
+    check(
+      turn.backend &&
+        turn.id &&
+        !turn.cancelRequested &&
+        !turn.answering &&
+        form?.kind === "question" &&
+        "questionId" in form &&
+        form.questionId === questionId,
+      "question expired or not answerable",
+    );
+    const { rpc, message } = answerQuestion(form, params.answers);
+    signal.throwIfAborted();
+    turn.answering = questionId;
+    try {
+      const request = [...turn.pending].find(([, pending]) => pending === form);
+      if (request) {
+        turn.backend.write({ id: request[0], result: { answers: rpc } });
+        turn.pending.delete(request[0]);
+      } else {
+        await turn.backend.call("turn/steer", {
+          threadId: turn.backend.thread,
+          expectedTurnId: turn.id,
+          input: [{ type: "text", text: message }],
+        });
+        turn.followUps = turn.followUps.filter((f) => f !== form);
+      }
+      if (this.turns.get(id) === turn) this.updateInteraction(turn);
+      return { sessionId: id, turnId: turn.id, answered: true };
+    } finally {
+      turn.answering = undefined;
+    }
   }
 
   private interaction(turn: Turn, message: RpcMessage): void {
@@ -489,6 +626,61 @@ export class AcpControl {
       return;
     const approval = message.method.endsWith("requestApproval");
     const question = message.method === "item/tool/requestUserInput";
+    if (question && turn.record.delegation?.parent && turn.id) {
+      try {
+        check(turn.pending.size < 32, "too many pending requests");
+        turn.pending.set(id, parentQuestion(turn.id, String(id), params.questions));
+      } catch {
+        turn.backend.write({ id, error: { code: -32602, message: "Invalid delegated question" } });
+        return;
+      }
+      this.updateInteraction(turn);
+      return;
+    }
+    if (
+      approval &&
+      turn.policy === "human_in_the_loop" &&
+      turn.record.delegation?.parent &&
+      turn.id
+    ) {
+      // Never ask the parent to allow an unknown or truncated operation, and
+      // never grant persistent authority as part of a one-request decision.
+      const offered = params.availableDecisions;
+      const decisions = ["accept", "decline"].filter(
+        (d) => offered == null || (Array.isArray(offered) && offered.includes(d)),
+      );
+      const supported =
+        message.method === "item/commandExecution/requestApproval" ||
+        message.method === "item/fileChange/requestApproval";
+      if (
+        !supported ||
+        !decisions.length ||
+        turn.pending.size >= 32 ||
+        Buffer.byteLength(JSON.stringify(params)) > 48 * 1024
+      ) {
+        turn.backend.write({ id, error: { code: -32602, message: "Invalid delegated approval" } });
+        return;
+      }
+      const existing = turn.pending.get(id);
+      if (
+        existing &&
+        "approvalId" in existing &&
+        existing.method === message.method &&
+        JSON.stringify(existing.details) === JSON.stringify(params)
+      )
+        return;
+      turn.pending.set(id, {
+        kind: "approval",
+        id: String(id),
+        turnId: turn.id,
+        approvalId: crypto.randomUUID(),
+        method: message.method,
+        details: params,
+        decisions,
+      });
+      this.updateInteraction(turn);
+      return;
+    }
     if (turn.policy === "human_in_the_loop" && (approval || question)) {
       const pending: DelegatedInteraction = {
         kind: approval ? "approval" : "question",
@@ -552,7 +744,12 @@ export class AcpControl {
 
   private event(turn: Turn, message: RpcMessage): void {
     const params = optionalObject(message.params);
-    if (turn.backend && params.threadId !== turn.backend.thread) return;
+    if (
+      turn.backend &&
+      params.threadId !== turn.backend.thread &&
+      !(message.method === "serverRequest/resolved" && params.threadId === undefined)
+    )
+      return;
     if (message.method === "_kite/backend_closed") {
       this.complete(turn);
       return;
@@ -586,6 +783,44 @@ export class AcpControl {
     ) {
       const item = optionalObject(params.item);
       const id = optionalString(params.itemId) || optionalString(item.id);
+      if (id && turn.record.delegation?.parent && message.method !== "item/agentMessage/delta") {
+        if (
+          item.type === "agentMessage" &&
+          item.delivery === "async" &&
+          Array.isArray(item.questions)
+        ) {
+          try {
+            const tool =
+              item.providerTool === "ask_question" ? "ask_question" : "request_user_input_async";
+            // A provider may send both item/started and item/completed,
+            // including a late completion after the parent has replied.
+            if (turn.seenForms.has(id)) return;
+            const form = parentQuestion(turn.id, id, item.questions, tool);
+            check(
+              turn.seenForms.size < 128 &&
+                turn.followUps.length < 8 &&
+                Buffer.byteLength(JSON.stringify([...turn.followUps, form])) <= 64 * 1024,
+              "too many async questions",
+            );
+            turn.seenForms.add(id);
+            turn.followUps.push(form);
+          } catch {
+            turn.truncated = true;
+            return;
+          }
+          this.updateInteraction(turn);
+          return;
+        }
+        if (
+          message.method === "item/completed" &&
+          item.type === "commandExecution" &&
+          turn.followUps.some((f) => f.id === id)
+        ) {
+          // Managed ask_question is also resolved by its native tool result.
+          turn.followUps = turn.followUps.filter((f) => f.id !== id);
+          this.updateInteraction(turn);
+        }
+      }
       if (id) this.project(turn, id, item, message.method, optionalString(params.delta));
     }
   }
@@ -651,6 +886,9 @@ export class AcpControl {
     try {
       if (completed && turn.id) {
         const status = string(completed.status);
+        // Completion may precede the steer acknowledgement. Never offer
+        // an in-flight answer for replay against a subsequent turn.
+        const open = turn.followUps.filter((f) => f.questionId !== turn.answering);
         result = {
           turnId: turn.id,
           reply: [...turn.messages.values()].join(""),
@@ -660,6 +898,9 @@ export class AcpControl {
           updatedAt: now(),
           truncated: turn.truncated,
           selection: selectionForDisk(turn.selected),
+          ...(status === "completed" && open.length
+            ? { followUps: { policy: turn.policy, forms: open } }
+            : {}),
         };
         saveTurn(turn.record, result, this.options.stateDirectory);
       }
@@ -680,7 +921,7 @@ export class AcpControl {
     }
   }
 
-  async submit(params: ObjectValue, signal: AbortSignal): Promise<Json> {
+  async submit(params: ObjectValue, signal: AbortSignal, answering?: string): Promise<Json> {
     const id = acpSessionId(params.sessionId);
     const requested = sessionSelection(params);
     const input = this.paths.prompt(params.prompt);
@@ -713,6 +954,17 @@ export class AcpControl {
       await verifyRevision(cwd, params.expectedRevision);
       const status = await this.ownerStatus(record);
       check(!isActive(status.state), "remote session already has an active turn");
+      let followUps: ParentQuestion[] = [];
+      if (answering) {
+        const last = recentTurns(record, this.directory())[0];
+        check(
+          status.state === "idle" &&
+            last?.followUps?.forms[0]?.questionId === answering &&
+            (!status.lastTurnId || status.lastTurnId === last.turnId),
+          "question expired",
+        );
+        followUps = last.followUps.forms.slice(1);
+      }
       check(this.turns.size < MAX_ACTIVE_TURNS, "gateway active session limit reached");
       const current: Turn = {
         record,
@@ -727,6 +979,8 @@ export class AcpControl {
           unlock();
         },
         pending: new Map(),
+        followUps,
+        seenForms: new Set(followUps.map((form) => form.id)),
         messages: new Map(),
         tools: new Map(),
         truncated: false,
@@ -793,16 +1047,19 @@ export class AcpControl {
       if (result)
         return {
           ...boundedTurn(id, result, ACP_READ_DEFAULT, false),
-          state: terminalState(result.lastTurnStatus),
+          state: result.followUps ? "waiting_question" : terminalState(result.lastTurnStatus),
+          ...(result.followUps ? { pendingInteraction: result.followUps.forms[0] } : {}),
           completed: true,
         };
+      const pendingInteraction = this.pending(current);
       return {
         sessionId: id,
         turnId,
+        ...(pendingInteraction ? { pendingInteraction: json(pendingInteraction) } : {}),
         state:
-          this.pending(current)?.kind === "approval"
+          pendingInteraction?.kind === "approval"
             ? "waiting_approval"
-            : this.pending(current)?.kind === "question"
+            : pendingInteraction?.kind === "question"
               ? "waiting_question"
               : "working",
       };
@@ -818,15 +1075,21 @@ export class AcpControl {
   }
 
   private async awaitResult(turn: Turn, timeout: number, signal: AbortSignal) {
+    if (this.pending(turn)) return;
     const timeoutResult = Promise.withResolvers<undefined>();
     const abort = () => timeoutResult.resolve(undefined);
     const timer = setTimeout(abort, timeout);
+    const onInteraction = () => {
+      if (this.pending(turn)) abort();
+    };
+    this.waiters.add(onInteraction);
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) abort();
     try {
       return await Promise.race([turn.done.promise, timeoutResult.promise]);
     } finally {
       clearTimeout(timer);
+      this.waiters.delete(onInteraction);
       signal.removeEventListener("abort", abort);
     }
   }
@@ -957,16 +1220,15 @@ export class AcpControl {
     const id = acpSessionId(params.sessionId);
     const force = params.forceCancel === undefined ? false : boolean(params.forceCancel);
     let record = await this.record(id);
-    let status = await this.ownerStatus(record);
-    if (status.state === "released")
-      return json({ ...(await this.snapshot(record)), released: true });
-    if (isActive(status.state) || this.turns.has(id)) {
-      if (!force)
-        return {
-          ...object(json(await this.snapshot(record))),
-          released: false,
-          reason: "active_turn",
-        };
+    const current = await this.snapshot(record);
+    if (current.state === "released") return json({ ...current, released: true });
+    const followUp = current.state === "waiting_question" && !current.activeTurnId;
+    if (followUp && !force) {
+      return json({ ...current, released: false, reason: "pending_question" });
+    }
+    if ((!followUp && isActive(current.state)) || this.turns.has(id)) {
+      if (!force) return json({ ...current, released: false, reason: "active_turn" });
+      let status: OwnerStatus;
       await this.cancel(id);
       const deadline = Date.now() + 10_000;
       do {

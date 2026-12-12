@@ -10,7 +10,7 @@ use std::{
 pub(super) fn cli(args: &[String]) -> Result<i32> {
     if args.is_empty() || args.iter().any(|value| value == "--help" || value == "-h") {
         println!(
-            "Kite network ACP (v1 WebSocket profile)\n  kite acp serve --workspace PATH [--workspace PATH] [--port N] [--auth auto|tailscale|token] [--token-file PATH]\n  kite acp proxy --peer NAME [--peers PATH]\n  kite acp spawn [--peer NAME] --cwd PATH [--provider ID] [--standalone]\n  kite acp send --peer NAME --session ID [--wait-ms N] < prompt.txt\n  kite acp status|read|cancel|release --peer NAME --session ID\n  kite acp list --peer NAME [--parent-session ID]\n  kite acp wait --target NAME/ID [--target NAME/ID] [--timeout-ms N]\n  kite acp mcp [--peers PATH]\nExisting automation only\n  kite acp task --peer NAME --cwd PATH [--session ID] [--expected-revision SHA] < prompt.txt\nPeer file: ~/.config/kite/acp/peers.json (optional with Tailscale discovery); private tokens stay outside the repository."
+            "Kite network ACP (v1 WebSocket profile)\n  kite acp serve --workspace PATH [--workspace PATH] [--port N] [--auth auto|tailscale|token] [--token-file PATH]\n  kite acp proxy --peer NAME [--peers PATH]\n  kite acp spawn [--peer NAME] --cwd PATH [--provider ID] [--standalone]\n  kite acp send --peer NAME --session ID [--wait-ms N] < prompt.txt\n  kite acp answer --peer NAME --session ID --question QUESTION_ID < answers.json\n  kite acp decide --peer NAME --session ID --approval APPROVAL_ID --decision accept|decline\n  kite acp status|read|cancel|release --peer NAME --session ID\n  kite acp list --peer NAME [--parent-session ID]\n  kite acp wait --target NAME/ID [--target NAME/ID] [--timeout-ms N]\n  kite acp mcp [--peers PATH]\nExisting automation only\n  kite acp task --peer NAME --cwd PATH [--session ID] [--expected-revision SHA] < prompt.txt\nPeer file: ~/.config/kite/acp/peers.json (optional with Tailscale discovery); private tokens stay outside the repository."
         );
         return Ok(0);
     }
@@ -23,6 +23,8 @@ pub(super) fn cli(args: &[String]) -> Result<i32> {
                 | "mcp"
                 | "spawn"
                 | "send"
+                | "answer"
+                | "decide"
                 | "status"
                 | "read"
                 | "list"

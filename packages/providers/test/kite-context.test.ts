@@ -17,6 +17,10 @@ import {
 test("KITE_SYSTEM_PROMPT covers subtasks, runtime defaults, host/desktop, shared memory, and structured questions", () => {
   expect(KITE_SYSTEM_PROMPT).toContain("kite acp");
   expect(KITE_SYSTEM_PROMPT).toContain("kite_session_*");
+  expect(KITE_SYSTEM_PROMPT).toContain("kite_session_answer");
+  expect(KITE_SYSTEM_PROMPT).toContain("kite_session_decide");
+  expect(KITE_SYSTEM_PROMPT).toContain("Only the root asks the user");
+  expect(KITE_SYSTEM_PROMPT).toContain("ask in your own session first");
   expect(KITE_SYSTEM_PROMPT).toContain("antigravity/gemini-4-neon/xhigh");
   expect(KITE_SYSTEM_PROMPT).toContain("gpt-6.2-sol/max");
   expect(KITE_SYSTEM_PROMPT).toContain("kite desktop");

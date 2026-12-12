@@ -781,6 +781,7 @@ test("MCP keeps status and cancel available during multi-peer waits and closes l
   const id = "b".repeat(32);
   const caller = callerFixture(dir);
   const created: ObjectValue[] = [];
+  const answered: ObjectValue[] = [];
   const waits: (() => void)[] = [];
   let waiting = 0,
     closed = 0;
@@ -800,10 +801,22 @@ test("MCP keeps status and cancel available during multi-peer waits and closes l
                 result: {
                   protocolVersion: 1,
                   _meta: {
-                    kite: { controlPlaneVersion: 2, controlMethods: [ACP_PLACEMENT_METHOD] },
+                    kite: {
+                      controlPlaneVersion: 2,
+                      controlMethods: winner
+                        ? [ACP_PLACEMENT_METHOD, "_kite/session/answer", "_kite/session/decide"]
+                        : [ACP_PLACEMENT_METHOD],
+                    },
                   },
                 },
               });
+            if (
+              message.method === "_kite/session/answer" ||
+              message.method === "_kite/session/decide"
+            ) {
+              answered.push(object(message.params));
+              send({ id: requestId, result: { sessionId: id, answered: true } });
+            }
             if (message.method === ACP_PLACEMENT_METHOD)
               send({ id: requestId, result: { score: winner ? 20 : 100 } });
             if (message.method === "_kite/session/status" || message.method === "session/cancel")
@@ -882,6 +895,8 @@ test("MCP keeps status and cancel available during multi-peer waits and closes l
     expect(names).toEqual([
       "kite_session_spawn",
       "kite_session_send",
+      "kite_session_answer",
+      "kite_session_decide",
       "kite_session_status",
       "kite_session_read",
       "kite_session_list",
@@ -893,6 +908,31 @@ test("MCP keeps status and cancel available during multi-peer waits and closes l
     expect(tools.find((tool) => tool.name === "kite_remote_task")?.description).toContain(
       "Deprecated. Reserved for existing automation.",
     );
+    const reply = { peer: "b", sessionId: id, questionId: "form", answers: ["staging"] };
+    call(12, "kite_session_answer", reply);
+    call(13, "kite_session_answer", { ...reply, parent: caller.managed });
+    call(14, "kite_session_answer", { ...reply, peer: "a" });
+    await until(() => [12, 13, 14].every((id) => responses.has(id)));
+    expect(object(responses.get(12)).isError).toBe(false);
+    expect(object(responses.get(13)).isError).toBe(true);
+    expect(object(responses.get(14)).isError).toBe(true);
+    expect(answered).toEqual([
+      { sessionId: id, questionId: "form", answers: ["staging"], parent: caller.managed },
+    ]);
+    call(15, "kite_session_decide", {
+      peer: "b",
+      sessionId: id,
+      approvalId: "one",
+      decision: "decline",
+    });
+    await until(() => responses.has(15));
+    expect(object(responses.get(15)).isError).toBe(false);
+    expect(answered[1]).toEqual({
+      sessionId: id,
+      approvalId: "one",
+      decision: "decline",
+      parent: caller.managed,
+    });
     call(10, "kite_session_spawn", { cwd: dir, provider: "codex" });
     await until(() => responses.has(10));
     expect(object(responses.get(10)).isError).toBe(false);

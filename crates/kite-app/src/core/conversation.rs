@@ -405,25 +405,29 @@ impl Transcript {
 
 impl AppCore {
     pub fn conversation_since(&self, context: &str, revision: u64) -> ConversationDelta {
-        let snapshot = self.snapshot();
-        let current = snapshot.conversation_context();
+        // A streaming reader needs the journal, not a copy of every session on the host.
+        let (current, latest, journal, conversation) = {
+            let state = lock(&self.state);
+            let s = &state.snapshot;
+            (
+                s.conversation_context(),
+                s.conversation_revision,
+                s.conversation_journal.clone(),
+                s.conversation.clone(),
+            )
+        };
         let reset = context != current
-            || revision > snapshot.conversation_revision
-            || (revision < snapshot.conversation_revision
-                && snapshot
-                    .conversation_journal
-                    .front()
-                    .is_none_or(|p| p.revision > revision + 1));
+            || revision > latest
+            || (revision < latest && journal.front().is_none_or(|p| p.revision > revision + 1));
         let edits = if reset {
             vec![ConversationEdit {
-                revision: snapshot.conversation_revision,
+                revision: latest,
                 at: 0,
                 remove: 0,
-                items: snapshot.conversation.as_ref().clone(),
+                items: conversation.as_ref().clone(),
             }]
         } else {
-            snapshot
-                .conversation_journal
+            journal
                 .iter()
                 .filter(|e| e.revision > revision)
                 .cloned()
@@ -431,7 +435,7 @@ impl AppCore {
         };
         ConversationDelta {
             context: current,
-            revision: snapshot.conversation_revision,
+            revision: latest,
             reset,
             edits,
         }

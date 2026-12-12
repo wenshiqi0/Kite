@@ -254,6 +254,20 @@ final class ControlRoomAndWorktreeTests: XCTestCase {
         XCTAssertFalse(groups[2].isGitRepo)
     }
 
+    func testNewSessionScansOnlyOnFirstExpansionPerHost() {
+        var disclosure = WorktreeDisclosure.unopened
+        XCTAssertNil(disclosure.scanHost("host-a", collapsible: true))
+        XCTAssertEqual(disclosure.scanHost("host-a", collapsible: false), "host-a")
+        disclosure.toggle()
+        XCTAssertEqual(disclosure.scanHost("host-a", collapsible: true), "host-a")
+        disclosure.toggle()
+        XCTAssertEqual(disclosure, .collapsed)
+        XCTAssertEqual(disclosure.scanHost("host-a", collapsible: true), "host-a")
+        disclosure.toggle()
+        XCTAssertEqual(disclosure.scanHost("host-a", collapsible: true), "host-a")
+        XCTAssertNil(WorktreeDisclosure.unopened.scanHost("host-b", collapsible: true))
+    }
+
     func testWorktreeRemovalPolicyEnforcesSafetyGuards() {
         let main = WorktreeInfo(path: "/work/kite", branch: "main", headSha: "aaa", linked: false, dirty: false, activeSessionIds: [], writeLockedBy: nil)
         let active = WorktreeInfo(path: "/work/kite-a", branch: "feat/a", headSha: "bbb", linked: true, dirty: false, activeSessionIds: ["s1"], writeLockedBy: "s1")

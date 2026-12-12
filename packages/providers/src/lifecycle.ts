@@ -956,7 +956,9 @@ function normalizeNotificationStatus(
   return raw;
 }
 
-export async function notificationFacts(binary: string, includeArchived = false): Promise<Json> {
+// session-facts also covers archived owners and supplies workspace details
+// to the client. The node's notification-facts scan needs only user events.
+export async function notificationFacts(binary: string, forSessions = false): Promise<Json> {
   const records = (await catalogRead()).sessions,
     agents = [
       ...(await api(binary, "agent.list", {}).then(
@@ -981,7 +983,9 @@ export async function notificationFacts(binary: string, includeArchived = false)
     return base ? { ...base, write_locked: writeLocked } : undefined;
   };
   for (const record of records) {
-    if (record.archived && !includeArchived) continue;
+    // Children report every interaction and outcome to their immediate
+    // parent via ACP. They never feed the user's notification journal.
+    if (!forSessions && (record.archived || record.delegation?.parent)) continue;
     let agent = agents.find(
       (a) =>
         sameReference(a, record) ||
@@ -1034,8 +1038,8 @@ export async function notificationFacts(binary: string, includeArchived = false)
       }
     }
     if (!agent || agent.launch_pending) continue;
-    const reference = record.reference;
     let pending = delegatedInteraction(record);
+    const reference = record.reference;
     let controls = "",
       known = true;
     if (reference?.source === "kite:harness" && isManagedProvider(reference.agent)) {
@@ -1066,7 +1070,7 @@ export async function notificationFacts(binary: string, includeArchived = false)
           const sources = existsSync(activeRoot) ? historyFiles(activeRoot, reference.value) : [];
           check(sources.length <= 1, "ambiguous source");
           file = sources[0];
-          if (!file && includeArchived && existsSync(archivedRoot)) {
+          if (!file && forSessions && existsSync(archivedRoot)) {
             const archivedSources = historyFiles(archivedRoot, reference.value);
             check(archivedSources.length <= 1, "ambiguous source");
             file = archivedSources[0];
@@ -1077,7 +1081,7 @@ export async function notificationFacts(binary: string, includeArchived = false)
           const underActive =
             existsSync(activeRoot) && resolvedFile.startsWith(`${realpathSync(activeRoot)}/`);
           const underArchived =
-            includeArchived &&
+            forSessions &&
             existsSync(archivedRoot) &&
             resolvedFile.startsWith(`${realpathSync(archivedRoot)}/`);
           check(
@@ -1128,10 +1132,11 @@ export async function notificationFacts(binary: string, includeArchived = false)
       controls.includes('"ask_question"') ||
       controls.includes('"Run ask_question"') ||
       controls.includes('"request_user_input_async"');
-    const gitWorkspaceInfo = await resolveGitWorkspace(
-      record.cwd,
-      record.delegation?.writeLock === true,
-    );
+    // Only the session list consumes Git metadata. Notification scans run
+    // independently on the host, even with no connected clients.
+    const gitWorkspaceInfo = forSessions
+      ? await resolveGitWorkspace(record.cwd, record.delegation?.writeLock === true)
+      : undefined;
     facts.push({
       session_id: record.id,
       title: [...record.title].slice(0, 160).join(""),

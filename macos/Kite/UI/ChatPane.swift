@@ -163,7 +163,7 @@ private struct ChatTranscriptSection: View {
         case .thinking: tr("phase_thinking")
         case .tool: tr("phase_tool")
         case .responding: tr("phase_responding")
-        case .waiting: tr("phase_waiting")
+        case .waiting: tr(model.selectedSession?.delegatedChild == true ? "phase_waiting_parent" : "phase_waiting")
         default: ""
         }
     }

@@ -360,6 +360,7 @@ function controlFixture(
     discard?: (record: SessionRecord) => Promise<void>;
     failConnect?: () => Error | undefined;
     allowRemove?: boolean;
+    humanAvailable?: boolean;
   } = {},
 ) {
   const root = directory();
@@ -367,13 +368,14 @@ function controlFixture(
   const runs = new Map<string, { turn: string; params: Json; send(message: RpcMessage): void }>();
   const writes = new Map<string, RpcMessage[]>();
   const endings = new Map<string, string>();
+  const steers: Json[] = [];
   const fixture = kiteAcpConnector({
     machine: "owned-fixture",
     herdr: "unused",
     workspaces: [root],
     defaultProvider: "codex",
     stateDirectory: root,
-    humanAvailable: async () => true,
+    humanAvailable: async () => overrides.humanAvailable ?? true,
     ...(overrides.discard ? { discard: overrides.discard } : {}),
     repository: {
       list: async () => records,
@@ -460,6 +462,7 @@ function controlFixture(
             runs.set(record.id, { turn, params, send });
             return { turn: { id: turn } };
           }
+          if (method === "turn/steer") steers.push(params);
           if (method === "turn/interrupt") finish(record.id, "interrupted");
           return {};
         },
@@ -494,7 +497,7 @@ function controlFixture(
     return { call, close: () => agent.close() };
   }
   const prompt = [{ type: "text", text: "owned turn" }];
-  return { root, records, runs, writes, finish, client, prompt };
+  return { root, records, runs, writes, steers, finish, client, prompt };
 }
 
 test("v2 strict allowCommands accepts managed harness approvals without toolInput.cwd while enforcing explicit cwd", async () => {
@@ -1018,15 +1021,13 @@ test("v2 auto policy runs target auto tier without linked worktree while preserv
   f.runs.get(codexId)?.send({
     id: "auto-question-1",
     method: "item/tool/requestUserInput",
-    params: { questions: [{ question: "Need input?" }] },
+    params: { questions: [{ id: "input", question: "Need input?" }] },
   });
-  expect(f.writes.get(codexId)).toEqual([
-    { id: "auto-approve-1", result: { decision: "accept" } },
-    {
-      id: "auto-question-1",
-      error: { code: -32601, message: "Interaction requires a Kite client" },
-    },
-  ]);
+  expect(f.writes.get(codexId)).toEqual([{ id: "auto-approve-1", result: { decision: "accept" } }]);
+  expect(await client.call("_kite/session/status", { sessionId: codexId })).toMatchObject({
+    state: "waiting_question",
+    pendingInteraction: { kind: "question", question: "Need input?" },
+  });
   f.finish(codexId);
 
   // 4. Ply auto child passes approval_mode="bypass" without requiring a linked worktree.
@@ -1487,4 +1488,274 @@ test("v2 spawn failure removes the unborn record from the on-disk catalog", asyn
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
   }
+});
+
+test("only the immediate parent answers an exact outstanding native form, never an approval", async () => {
+  const f = controlFixture(),
+    author = await f.client(),
+    parent = { machine: "caller", sessionId: "parent", provider: "codex" };
+  const sessionId = string(
+    (
+      await author.call("session/new", {
+        cwd: f.root,
+        mcpServers: [],
+        _meta: {
+          kite: {
+            provider: "codex",
+            controlPlaneVersion: 2,
+            delegation: { parent, policy: "human_in_the_loop" },
+          },
+        },
+      })
+    ).sessionId,
+  );
+  const submission = author.call("_kite/session/submit", {
+    sessionId,
+    prompt: f.prompt,
+    waitMs: 30_000,
+  });
+  await until(() => f.runs.has(sessionId));
+  const client = await f.client();
+  const run = f.runs.get(sessionId);
+  const ask = () =>
+    run?.send({
+      id: 17,
+      method: "item/tool/requestUserInput",
+      params: {
+        questions: [
+          { id: "env", question: "Target?", options: [{ label: "local" }, { label: "staging" }] },
+          {
+            id: "tasks",
+            question: "Tests?",
+            isMultiSelect: true,
+            options: [{ label: "UI" }, { label: "unit" }],
+          },
+        ],
+      },
+    });
+  ask();
+  expect(await submission).toMatchObject({
+    state: "waiting_question",
+    pendingInteraction: { kind: "question" },
+  });
+  author.close();
+  const ready = await client.call("_kite/session/wait_any", {
+    sessionIds: [sessionId],
+    timeoutMs: 0,
+  });
+  const pending = object(object(array(ready.sessions)[0]).pendingInteraction);
+  expect(pending).toMatchObject({
+    kind: "question",
+    id: "17",
+    questions: [
+      { id: "env", question: "Target?", options: ["local", "staging"] },
+      { id: "tasks", multiSelect: true },
+    ],
+  });
+  const answer = {
+    sessionId,
+    parent,
+    questionId: string(pending.questionId),
+    answers: ["local", "UI\nunit"],
+  };
+  const send = (extra: Record<string, Json> = {}) =>
+    client.call("_kite/session/answer", { ...answer, ...extra });
+  await expect(send({ parent: { ...parent, machine: "sibling" } })).rejects.toThrow(
+    "immediate parent",
+  );
+  await expect(send({ parent: { ...parent, sessionId: "grandparent" } })).rejects.toThrow(
+    "immediate parent",
+  );
+  await expect(send({ answers: ["local"] })).rejects.toThrow("every question");
+  await expect(send({ answers: ["prod", "UI"] })).rejects.toThrow("offered option");
+  run?.send({
+    id: "permission",
+    method: "item/commandExecution/requestApproval",
+    params: { command: "bun test" },
+  });
+  await expect(send()).rejects.toThrow("not answerable");
+  expect(f.writes.get(sessionId)).toEqual([]);
+  run?.send({ method: "serverRequest/resolved", params: { requestId: "permission" } });
+  expect(await send()).toMatchObject({ answered: true });
+  expect(f.writes.get(sessionId)).toEqual([
+    {
+      id: 17,
+      result: { answers: { env: { answers: ["local"] }, tasks: { answers: ["UI\nunit"] } } },
+    },
+  ]);
+  expect((await client.call("_kite/session/status", { sessionId })).state).toBe("working");
+  ask();
+  await expect(send()).rejects.toThrow("expired");
+  expect(f.writes.get(sessionId)?.length).toBe(1);
+  f.finish(sessionId);
+  client.close();
+});
+
+test("async child questions are answered on the live turn or continued once after completion", async () => {
+  const f = controlFixture(),
+    client = await f.client(),
+    parent = { machine: "caller", sessionId: "parent" };
+  const sessionId = string(
+    (
+      await client.call("session/new", {
+        cwd: f.root,
+        mcpServers: [],
+        _meta: {
+          kite: {
+            provider: "antigravity",
+            controlPlaneVersion: 2,
+            delegation: { parent, policy: "strict" },
+          },
+        },
+      })
+    ).sessionId,
+  );
+  const started = await client.call("_kite/session/submit", { sessionId, prompt: f.prompt });
+  const run = f.runs.get(sessionId);
+  const ask = (id: string, providerTool: string) =>
+    run?.send({
+      method: "item/completed",
+      params: {
+        item: {
+          type: "agentMessage",
+          delivery: "async",
+          providerTool,
+          id,
+          questions: [{ title: "Which?", options: ["A", "B"] }],
+        },
+      },
+    });
+  const status = () => client.call("_kite/session/status", { sessionId });
+  const answer = (questionId: Json | undefined) =>
+    client.call("_kite/session/answer", { parent, sessionId, questionId, answers: ["A"] });
+  ask("resolved", "ask_question");
+  run?.send({
+    method: "item/completed",
+    params: { item: { type: "commandExecution", id: "resolved" } },
+  });
+  expect((await status()).state).toBe("working");
+  ask("call-1", "ask_question");
+  const live = object((await status()).pendingInteraction);
+  await answer(live.questionId);
+  expect(f.steers).toHaveLength(1);
+  expect(f.steers[0]).toMatchObject({ expectedTurnId: started.turnId });
+  expect(string(object(array(object(f.steers[0]).input)[0]).text)).toContain(
+    JSON.stringify(JSON.stringify(["ask_question", "call-1", 0])),
+  );
+  ask("call-1", "ask_question");
+  expect((await status()).state).toBe("working");
+  await expect(answer(live.questionId)).rejects.toThrow("expired");
+  ask("call-2", "request_user_input_async");
+  f.finish(sessionId);
+  const waiting = await status();
+  expect(waiting.state).toBe("waiting_question");
+  expect(await client.call("_kite/session/release", { sessionId })).toMatchObject({
+    released: false,
+    reason: "pending_question",
+  });
+  const saved = object(waiting.pendingInteraction);
+  expect(saved.question).toBe("Which?");
+  const next = await answer(saved.questionId);
+  expect(next.turnId).not.toBe(started.turnId);
+  expect(next.state).toBe("working");
+  expect(string(object(array(object(f.runs.get(sessionId)?.params).input)[0]).text)).toContain(
+    JSON.stringify(JSON.stringify(["request_user_input_async", "call-2", 0])),
+  );
+  await expect(answer(saved.questionId)).rejects.toThrow("expired");
+  f.finish(sessionId);
+  expect((await status()).state).toBe("idle");
+  await expect(answer(saved.questionId)).rejects.toThrow("expired");
+  client.close();
+});
+
+test("nested reviews need no human endpoint and only the immediate parent relays a decision", async () => {
+  const f = controlFixture({ humanAvailable: false }),
+    client = await f.client();
+  const caller = (sessionId: string) => ({ machine: "fixture", sessionId, provider: "codex" });
+  const start = async (parent?: ReturnType<typeof caller>) => {
+    const sessionId = string(
+      (
+        await client.call("session/new", {
+          cwd: f.root,
+          mcpServers: [],
+          _meta: {
+            kite: {
+              provider: "codex",
+              controlPlaneVersion: 2,
+              delegation: { parent, policy: "human_in_the_loop" },
+            },
+          },
+        })
+      ).sessionId,
+    );
+    await client.call("_kite/session/submit", { sessionId, prompt: f.prompt });
+    return sessionId;
+  };
+  await expect(start()).rejects.toThrow("reachable Kite host");
+  const root = caller("root"),
+    middle = await start(root),
+    leaf = await start(caller(middle));
+  const status = (sessionId: string) => client.call("_kite/session/status", { sessionId });
+  const request = (decisions: string[]) =>
+    f.runs.get(leaf)?.send({
+      id: 42,
+      method: "item/commandExecution/requestApproval",
+      params: {
+        command: "bun test",
+        cwd: f.root,
+        availableDecisions: decisions,
+        toolInput: { scope: "unit" },
+      },
+    });
+  request(["accept", "decline"]);
+  const approval = object((await status(leaf)).pendingInteraction);
+  expect(approval).toMatchObject({
+    kind: "approval",
+    details: { command: "bun test", cwd: f.root, toolInput: { scope: "unit" } },
+  });
+  expect((await status(middle)).state).toBe("working");
+  const decide = (
+    parent: ReturnType<typeof caller>,
+    approvalId: Json | undefined,
+    decision: string,
+  ) => client.call("_kite/session/decide", { sessionId: leaf, parent, approvalId, decision });
+  await expect(decide(root, approval.approvalId, "accept")).rejects.toThrow("immediate parent");
+  await expect(decide(caller(middle), approval.approvalId, "acceptForSession")).rejects.toThrow(
+    "not offered",
+  );
+  expect(f.writes.get(leaf)).toEqual([]);
+  // The middle session asks its own clarification, then relays the answer.
+  f.runs.get(middle)?.send({
+    id: "clarify",
+    method: "item/tool/requestUserInput",
+    params: { questions: [{ id: "scope", question: "Are unit tests in scope?" }] },
+  });
+  const form = object((await status(middle)).pendingInteraction);
+  expect(form.kind).toBe("question");
+  await client.call("_kite/session/answer", {
+    sessionId: middle,
+    parent: root,
+    questionId: form.questionId,
+    answers: ["yes"],
+  });
+  expect(f.writes.get(middle)).toEqual([
+    { id: "clarify", result: { answers: { scope: { answers: ["yes"] } } } },
+  ]);
+  expect(f.writes.get(leaf)).toEqual([]);
+  expect(await decide(caller(middle), approval.approvalId, "accept")).toMatchObject({
+    decided: true,
+  });
+  expect((await status(leaf)).state).toBe("working");
+  request(["decline"]);
+  const next = object((await status(leaf)).pendingInteraction);
+  await expect(decide(caller(middle), approval.approvalId, "accept")).rejects.toThrow("expired");
+  await expect(decide(caller(middle), next.approvalId, "accept")).rejects.toThrow("not offered");
+  await decide(caller(middle), next.approvalId, "decline");
+  expect(f.writes.get(leaf)).toEqual([
+    { id: 42, result: { decision: "accept" } },
+    { id: 42, result: { decision: "decline" } },
+  ]);
+  f.finish(leaf);
+  f.finish(middle);
+  client.close();
 });

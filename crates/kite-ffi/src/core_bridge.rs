@@ -2524,6 +2524,16 @@ impl KiteCore {
             .await
             .map_err(Into::into)
     }
+    pub async fn acknowledge_notifications(
+        &self,
+        read_ids: Vec<String>,
+        alerted_ids: Vec<String>,
+    ) -> Result<(), KiteError> {
+        self.inner
+            .acknowledge_notifications(read_ids, alerted_ids)
+            .await
+            .map_err(Into::into)
+    }
     pub async fn mark_all_notifications_read(&self) -> Result<(), KiteError> {
         self.inner
             .mark_all_notifications_read()

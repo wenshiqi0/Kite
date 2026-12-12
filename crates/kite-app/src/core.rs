@@ -630,7 +630,8 @@ impl AppCore {
                 let book: SessionBook = store.read_document("sessions")?.unwrap_or_default();
                 match store.read_document::<notifications::NotificationInbox>("notifications") {
                     Ok(notices) if notices.as_ref().is_none_or(|inbox|inbox.valid())=>{
-                        let inbox = notices.unwrap_or_default();
+                        let mut inbox = notices.unwrap_or_default();
+                        inbox.prune_children(&book);
                         let unread = inbox.unread_count();
                         *lock(&core.notifications)=inbox;
                         core.unread_notifications.store(unread, Ordering::SeqCst);
@@ -2276,6 +2277,13 @@ impl AppCore {
                 .find(|a| a.terminal_id == id)
                 .ok_or_else(|| AppError::State("agent unavailable".into()))?;
             core.require_confirmed_agent(&c.host.id, &agent)?;
+            if sessions::record_for_agent(&c.host.id, &lock(&core.session_book), &agent)
+                .is_some_and(|r| r.is_delegated_child())
+            {
+                return Err(AppError::State(
+                    "child approval belongs to its parent".into(),
+                ));
+            }
             if request.starts_with("rpc-") {
                 let client = core
                     .chat_clients

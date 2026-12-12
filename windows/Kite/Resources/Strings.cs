@@ -108,7 +108,7 @@ internal static class Strings
     public const string DelegationPolicyInheritedTurbo = "继承 Turbo";
     public const string DelegationPolicyAuto = "全自动";
     public const string DelegationPolicyIsolatedAuto = "隔离自动";
-    public const string DelegationPolicyHitl = "人工审批";
+    public const string DelegationPolicyHitl = "父任务审批";
     public const string DelegationPolicyStrict = "严格白名单";
     public const string OpenChildSessionButton = "打开子会话";
 

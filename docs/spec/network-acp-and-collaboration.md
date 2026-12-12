@@ -1,6 +1,6 @@
 # 网络 ACP 与跨供应商协作规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：第 1 节记录工作区、网络 ACP 与默认选机，第 2 节记录 RFC 0033 已通过代码与隔离夹具验证的规则 · 更新：2026-12-11
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：第 1 节记录工作区、网络 ACP 与默认选机，第 2 节记录 RFC 0033 已通过代码与隔离夹具验证的规则 · 更新：2026-12-12
 > 相关提案：[RFC 0030](../../rfcs/0030-network-acp-and-shared-workspaces.md)、[RFC 0033](../../rfcs/0033-cross-provider-async-session-control.md)、[RFC 0034](../../rfcs/0034-resource-aware-session-placement.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)
 
 ## 1. 多主机会话工作区与网络 ACP
@@ -48,8 +48,9 @@
 
 ### 2.1 控制面与恢复
 
-- 网关在 ACP v1 `initialize` 的 `_meta.kite` 发布 `controlPlaneVersion: 2` 与 `controlMethods`。CLI 和 MCP 提供 `spawn`、`send`、`status`、`read`、`list`、`wait_any`、`cancel`、`release`。Agent 发起的新任务统一使用 v2。同步 `kite acp task` 和 `kite_remote_task` 保留给已有自动化。
+- 网关在 ACP v1 `initialize` 的 `_meta.kite` 发布 `controlPlaneVersion: 2` 与 `controlMethods`。CLI 和 MCP 提供 `spawn`、`send`、`answer`、`decide`、`status`、`read`、`list`、`wait_any`、`cancel`、`release`。Agent 发起的新任务统一使用 v2。同步 `kite acp task` 和 `kite_remote_task` 保留给已有自动化。
 - `send` 通过既有 owner 启动一轮，收到 owner 确认后即可返回稳定 `turnId`。可短等至多 30 秒。关闭提交连接或等待超时只结束当前等待。恢复时以 `status` 的活跃或最近轮次和 `read` 返回为准。投递结果不明确时先查事实再决定是否发送。
+- 子任务的结构化问题经 `status` 和 `wait_any` 交给直接父会话。父任务有把握时直接答复，遇到不确定的决策时在自己的会话中提问，获得答复后再逐级回传。CLI/MCP 从本机核实调用者，执行端 `_kite/session/answer` 匹配已记录的直接父会话与当前 `questionId`。阻塞表单使用原请求 ID，异步表单按 call ID 关联，轮次结束后通过原会话续答。父任务在已有授权范围内处理独立审批请求，使用 `_kite/session/decide` 匹配当前 `approvalId` 并选择 provider 提供的单次决定。超出授权或有疑问时逐级提问，只有根任务向用户提问。普通答复不能作出审批，断线不重放。
 - `status`、`list` 和 `wait_any` 读取 owner 的活动、交互和终态。单次等待至多 60 秒，支持状态 `revision` 游标。跨 peer 聚合由 CLI/MCP 并发发起，首个就绪结果返回后关闭其他观察连接。MCP 对读取、取消、等待和提交分别限制并发。
 - `read` 按轮次取回公开回复与工具摘要，默认预算 64 KiB，响应硬上限 256 KiB。裁剪保留尾部并设置 `truncated`。可从近期持久化投影或有轮次标记的有界原始历史中读取。历史轮次超过窗口时返回不可用。
 - `cancel` 按目标会话显式中断当前轮次。空闲可直接返回当前终态。`release` 对活跃任务默认返回保留状态，调用方可显式请求先取消。回收前由既有生命周期适配器验证 owner 身份、空闲状态和持久化，保留目录与原始历史。
@@ -62,9 +63,9 @@
 - CLI/MCP 从本机目录核实父会话后，会进一步从本机权威运行态核验父会话当前生效权限（Antigravity `tool_permission = turbo`、Ply `approval_mode = bypass | auto`、Codex 经 `pid`/`start_ticks` 绑定核实的单轮 `approvalPolicy = never` 或 live/config `approval_policy = never`，以及本机核实的 `auto` / `isolated_auto` 派生父会话）：
   - **已核实的 Turbo / Full-Auto 父会话**：未显式指定更严策略时，默认继承 `policy: "auto"` 并记录 `inheritedFromParent: true`（显式指定 `human_in_the_loop` / `strict` / `isolated_auto` 时按显式更严策略执行且不设 `inheritedFromParent`）；执行主机在 `auto` 策略下复用对应 provider 的会话级自动档位（Antigravity `turbo`、Codex `approvalPolicy: "never"` 并自动放行匹配审批、Ply `bypass`/`auto`），**不强制要求独立 Git linked worktree**，但仍强制保留工作区 `realpath` 白名单与 `writeLock` 防踩踏校验。
   - **严格非提权边界（Hard Non-Escalation）**：普通人工审批父会话默认保持 `human_in_the_loop`；`strict` 父会话默认保持 `strict`；外部父引用、独立会话（`--standalone`）及未核实请求保持 `strict` 且绝不设置 `inheritedFromParent`。上述非 Turbo/非自动父会话、独立会话与外部调用方**均禁止**在 `spawn` 或 `submit` 中提权到 `auto`（`strict` 父会话同时禁止提权到 `isolated_auto`）；执行端 `/acp` `session/new` 亦强制双向核验 `policy === "auto"` 必须具备合法 `inheritedFromParent: true` 与 `parent`，`_kite/session/submit` 仅允许基础策略已为 `auto` / `isolated_auto` 的会话继续使用 `auto`。
-  - `strict` 只有显式白名单中的完整命令及匹配的 cwd 可以获得一次许可；`human_in_the_loop` 要求执行主机上的 Kite Node 可达，原始审批和提问由 owner 保留并复用通知日志和原生交互；`isolated_auto` 继续校验明确声明的独立 Git linked worktree 及已知活动会话的目录重叠。
+  - `strict` 只有显式白名单中的完整命令及匹配的 cwd 可以获得一次许可；`human_in_the_loop` 在派生会话中由直接父任务逐项审批，无需执行主机上有在线用户。仅独立会话的人工审批需要执行主机上的 Kite Node 可达；`isolated_auto` 继续校验明确声明的独立 Git linked worktree 及已知活动会话的目录重叠。
 - 远程 `strict` 和 `human_in_the_loop` 轮次显式采用 Antigravity 的常规权限档位，或已公布的 Ply `ask` 档位。兼容的短任务同样采用严格审批。
-- Rust Core 将已认证机器身份和会话 ID 用于统一投影 Codex 原生后代及派生会话（附带 `delegation_policy`、`inherited_from_parent`、`role`、`label` 与多 Agent 阶段汇总 `workflow_summary`）。离线的派生任务标记为离线。打开目标会话绑定主机与会话后统一发布选中状态。交互本身由用户在目标会话的审批或问答卡上操作。
+- Rust Core 将已认证机器身份和会话 ID 用于统一投影 Codex 原生后代及派生会话（附带 `delegation_policy`、`inherited_from_parent`、`role`、`label` 与多 Agent 阶段汇总 `workflow_summary`）。离线的派生任务标记为离线。打开目标会话绑定主机与会话后统一发布选中状态。查看子任务不会把它的提问或审批交给用户。
 
 ### 2.3 独立网关的版本
 

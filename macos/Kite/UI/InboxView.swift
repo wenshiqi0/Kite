@@ -105,52 +105,48 @@ struct InboxView: View {
             }
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 8) {
                     if !actions.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(tr("inbox_pending_actions"))
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.orange)
-                                Spacer()
-                                Text("\(actions.count)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            ForEach(actions, id: \.inboxRowKey) { action in
-                                pendingActionRow(action)
-                            }
+                        HStack {
+                            Text(tr("inbox_pending_actions"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Text("\(actions.count)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(actions, id: \.inboxRowKey) { action in
+                            pendingActionRow(action)
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(tr("inbox_notifications"))
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Picker(tr("inbox_notifications"), selection: $filter) {
-                                ForEach(InboxFilter.allCases) { choice in
-                                    Text(tr(choice.labelKey)).tag(choice)
-                                }
+                    HStack {
+                        Text(tr("inbox_notifications"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker(tr("inbox_notifications"), selection: $filter) {
+                            ForEach(InboxFilter.allCases) { choice in
+                                Text(tr(choice.labelKey)).tag(choice)
                             }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .frame(width: 184)
                         }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 184)
+                    }
 
-                        if notices.isEmpty {
-                            if filter != .pending || actions.isEmpty {
-                                Text(tr(filter.emptyKey))
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                                    .padding(.vertical, 28)
-                            }
-                        } else {
-                            ForEach(notices, id: \.id) { notice in
-                                noticeRow(notice)
-                            }
+                    if notices.isEmpty {
+                        if filter != .pending || actions.isEmpty {
+                            Text(tr(filter.emptyKey))
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 28)
+                        }
+                    } else {
+                        ForEach(notices, id: \.id) { notice in
+                            noticeRow(notice)
                         }
                     }
                 }

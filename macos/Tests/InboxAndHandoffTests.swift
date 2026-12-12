@@ -154,6 +154,11 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
         }
     }
 
+    override func acknowledgeNotifications(readIds: [String], alertedIds: [String]) async throws {
+        for id in readIds { try await acknowledgeNotification(id: id, read: true, alerted: true) }
+        for id in alertedIds { try await acknowledgeNotification(id: id, read: false, alerted: true) }
+    }
+
     override func markAllNotificationsRead() async throws {
         lock.withLock {
             recorded.append(.markAllRead)
@@ -216,6 +221,24 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
 }
 
 final class InboxAndHandoffTests: XCTestCase {
+    @MainActor
+    func testSnapshotBurstDeliversOnlyNewestRevision() async throws {
+        let core = try InboxCoreFixture()
+        var revisions: [UInt64] = []
+        let delivered = expectation(description: "delivered latest snapshot")
+        let observer = StateObserver { snapshot in
+            revisions.append(snapshot.revision)
+            delivered.fulfill()
+        }
+        let first = try core.snapshot()
+        let last = core.change { $0.unreadCount = 5 }
+        observer.stateChanged(snapshot: first)
+        observer.stateChanged(snapshot: last)
+        observer.stateChanged(snapshot: first)
+        await fulfillment(of: [delivered], timeout: 2)
+        XCTAssertEqual(revisions, [last.revision])
+    }
+
     @MainActor
     func testStatusItemBadgeUpdatesAndRestoresTemplateIcon() throws {
         let model = ClientModel()

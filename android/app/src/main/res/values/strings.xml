@@ -406,6 +406,7 @@
     <string name="generated_image_save">保存图片</string>
     <string name="generated_image_saved">图片已保存</string>
     <string name="generated_image_save_failed">图片保存失败</string>
+    <string name="response_waiting_parent">等待父任务处理</string>
     <string name="response_waiting_answer">等待你的回答</string>
     <string name="response_waiting_approval">等待你的确认</string>
     <string name="attachment_open_preview">点击预览</string>
@@ -647,7 +648,7 @@
     <string name="workflow_stage_failed">失败 %1$d</string>
     <string name="permission_policy_inherited_turbo">继承 Turbo</string>
     <string name="permission_policy_auto">全自动</string>
-    <string name="permission_policy_human">人工审批</string>
+    <string name="permission_policy_human">父任务审批</string>
     <string name="permission_policy_strict">严格白名单</string>
     <string name="permission_policy_isolated_auto">隔离自动</string>
     <string name="handoff_origin_badge">交接自 %1$s</string>

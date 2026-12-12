@@ -466,14 +466,29 @@ impl CoreState {
             })
             .unwrap_or_else(|| host_id.clone());
         let mut actions = Vec::new();
-        let mut seen = BTreeSet::new();
+        // Only live sessions with a request can contribute to the fallback.
+        // Index that bounded set instead of allocating keys for every saved row
+        // on every streaming update.
+        let mut remaining: BTreeMap<_, _> = self
+            .live
+            .sessions
+            .iter()
+            .filter(|(key, live)| {
+                key.host == host_id && (live.approval.is_some() || live.question.is_some())
+            })
+            .map(|(key, live)| (key.conversation.as_str(), (key, live)))
+            .collect();
         for session in &s.sessions {
-            if session.archived {
-                seen.insert(session.id.clone());
+            // Consume catalog entries before filtering so a hidden child cannot
+            // come back through the live-only fallback.
+            let live_session = remaining.remove(session.id.as_str()).map(|(_, live)| live);
+            if session.archived
+                || session.delegated_child
+                || (live_session.is_none()
+                    && !matches!(session.status.as_str(), "question" | "blocked"))
+            {
                 continue;
             }
-            let key = ConversationKey::new(&host_id, &session.id);
-            let live_session = self.live.get(&key);
             let detail = self.pending_details.get(&session.id);
             let resolved = if let Some(question) = live_session.and_then(|l| l.question.as_ref()) {
                 Some((
@@ -535,12 +550,8 @@ impl CoreState {
                 summary,
                 updated_ms,
             });
-            seen.insert(session.id.clone());
         }
-        for (key, live_session) in &self.live.sessions {
-            if key.host != host_id || seen.contains(&key.conversation) {
-                continue;
-            }
+        for (key, live_session) in remaining.into_values() {
             let (kind, summary) = if let Some(question) = live_session.question.as_ref() {
                 (InboxPendingActionKind::Question, question_summary(question))
             } else if let Some(approval) = live_session.approval.as_ref() {
@@ -602,7 +613,10 @@ impl CoreState {
             Some(key) => key.context(),
             None => ConversationKey::unselected_context(s.selected_host.as_deref()),
         };
-        if let Some(session) = selected.as_ref().and_then(|key| live.get(key)) {
+        if let Some((key, session)) = selected
+            .as_ref()
+            .and_then(|key| live.get(key).map(|s| (key, s)))
+        {
             s.selected_agent = session.agent.as_ref().map(|a| a.terminal.clone());
             s.agent_output.clone_from(&session.agent_output);
             s.conversation = session.conversation.clone();
@@ -610,8 +624,19 @@ impl CoreState {
             s.conversation_revision = session.revision;
             s.conversation_available = session.available;
             s.history_status.clone_from(&session.history_status);
-            s.approval.clone_from(&session.approval);
-            s.question.clone_from(&session.question);
+            // Opening a child for inspection does not transfer its parent's
+            // responsibility. Retain runtime facts, but expose no user cards.
+            if (session.approval.is_some() || session.question.is_some())
+                && s.sessions
+                    .iter()
+                    .any(|row| row.id == key.conversation && row.delegated_child)
+            {
+                s.approval = None;
+                s.question = None;
+            } else {
+                s.approval.clone_from(&session.approval);
+                s.question.clone_from(&session.question);
+            }
             s.response_activity = session.response_activity;
             s.agent_pause = session.agent_pause;
             s.composer.clone_from(&session.composer);
@@ -684,7 +709,7 @@ impl AppCore {
         }
         Ok(())
     }
-    fn publish(&self, mut state: std::sync::MutexGuard<'_, CoreState>) {
+    pub(super) fn publish(&self, mut state: std::sync::MutexGuard<'_, CoreState>) {
         self.reconcile(&mut state);
         state.snapshot.unread_count = self.unread_notifications.load(Ordering::SeqCst);
         state.snapshot.revision = state.snapshot.revision.saturating_add(1);
@@ -951,6 +976,59 @@ mod tests {
     }
     fn show(core: &AppCore, id: &str) {
         core.select(Some(key(id)), |_| {});
+    }
+
+    #[test]
+    fn child_questions_and_approvals_stay_with_parent_even_when_inspecting_child() {
+        let mut child = Record::draft("worker".into(), "codex".into(), "Worker".into(), None, 1);
+        child.delegation = Some(
+            serde_json::from_value(serde_json::json!({
+                "parent": {"machine":"other", "sessionId":"parent"}, "policy":"human_in_the_loop"
+            }))
+            .unwrap(),
+        );
+        let mut state = CoreState::default();
+        state.snapshot.selected_host = Some("host".into());
+        state.snapshot.connection = ConnectionPhase::Connected;
+        state.snapshot.sessions = sessions::views(&[child], &[], state.snapshot.session_sort);
+        state.snapshot.sessions[0].status = "question".into();
+        state.selected = Some(key("worker"));
+        state.live.open(&key("worker"), None).question = Some(QuestionPrompt {
+            id: "form".into(),
+            questions: vec![],
+            blocking: true,
+        });
+        state.project();
+        assert!(state.snapshot.question.is_none());
+        assert!(state.live.get(&key("worker")).unwrap().question.is_some());
+        assert!(state.snapshot.pending_actions.is_empty());
+        state.snapshot.sessions[0].status = "blocked".into();
+        state.project();
+        assert_eq!(state.snapshot.pending_action_count, 0);
+        state.live.open(&key("worker"), None).approval = Some(approval("requires-parent"));
+        state.pending_details.insert(
+            "worker".into(),
+            PendingActionDetail {
+                kind: InboxPendingActionKind::Approval,
+                summary: "check".into(),
+                key: "fi:1".into(),
+                observed_ms: 1,
+            },
+        );
+        state.project();
+        assert!(state.snapshot.approval.is_none());
+        assert!(state.live.get(&key("worker")).unwrap().approval.is_some());
+        assert_eq!(state.snapshot.pending_action_count, 0);
+        // A standalone session can have a policy without having a parent.
+        let row = &mut state.snapshot.sessions[0];
+        row.delegation.as_mut().unwrap().parent = None;
+        row.delegated_child = false;
+        state.live.open(&key("worker"), None).approval = None;
+        state.project();
+        assert_eq!(
+            state.snapshot.pending_actions[0].kind,
+            InboxPendingActionKind::Question
+        );
     }
 
     #[test]

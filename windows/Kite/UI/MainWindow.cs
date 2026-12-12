@@ -657,11 +657,14 @@ internal sealed class MainWindow : Window
         var name = Ui.Field(panel, "会话名称");
         var cwd = Ui.Field(panel, "远程工作目录（绝对路径）");
 
-        panel.Children.Add(Ui.Label(Strings.WorktreeSectionTitle, 12, Ui.Muted));
+        var worktreePanel = new StackPanel();
+        var worktrees = new Expander { Header = Strings.WorktreeSectionTitle, Content = worktreePanel, Foreground = Ui.Foreground };
+        panel.Children.Add(worktrees);
         var worktreeStatus = Ui.Label(Strings.WorktreeEmpty, 11, Ui.Muted);
         var worktreeCombo = new ComboBox { DisplayMemberPath = "Label", SelectedValuePath = "Path", Margin = new Thickness(0, 0, 0, 6) };
         WorktreeInventory? currentInventory = null;
         long loadGeneration = 0;
+        bool loadingWorktrees = false;
         Button createWorktreeBtn = null!, removeWorktreeBtn = null!;
 
         void UpdateWorktreeButtons()
@@ -673,6 +676,7 @@ internal sealed class MainWindow : Window
         async Task ReloadWorktreesAsync(string host, string? selectPath = null)
         {
             long gen = ++loadGeneration;
+            loadingWorktrees = true;
             currentInventory = null;
             worktreeCombo.ItemsSource = Array.Empty<WorktreeOption>();
             worktreeStatus.Text = Strings.WorktreeLoading;
@@ -700,7 +704,11 @@ internal sealed class MainWindow : Window
             }
             finally
             {
-                if (gen == loadGeneration && machine.SelectedValue as string == host) UpdateWorktreeButtons();
+                if (gen == loadGeneration && machine.SelectedValue as string == host)
+                {
+                    loadingWorktrees = false;
+                    UpdateWorktreeButtons();
+                }
             }
         }
 
@@ -773,26 +781,32 @@ internal sealed class MainWindow : Window
             if (worktreeCombo.SelectedItem is WorktreeOption opt) cwd.Text = opt.Path;
             UpdateWorktreeButtons();
         };
-        panel.Children.Add(worktreeCombo);
-        panel.Children.Add(Ui.Row(createWorktreeBtn, removeWorktreeBtn));
-        panel.Children.Add(worktreeStatus);
+        worktreePanel.Children.Add(worktreeCombo);
+        worktreePanel.Children.Add(Ui.Row(createWorktreeBtn, removeWorktreeBtn));
+        worktreePanel.Children.Add(worktreeStatus);
+        worktrees.Expanded += async (_, _) =>
+        {
+            if (machine.SelectedValue is string host && currentInventory is null && !loadingWorktrees)
+                await ReloadWorktreesAsync(host);
+        };
 
-        machine.SelectionChanged += async (_, _) =>
+        machine.SelectionChanged += (_, _) =>
         {
             cwd.Clear();
+            worktrees.IsExpanded = false;
+            ++loadGeneration;
+            loadingWorktrees = false;
+            currentInventory = null;
+            worktreeCombo.ItemsSource = Array.Empty<WorktreeOption>();
+            worktreeStatus.Text = Strings.WorktreeEmpty;
+            UpdateWorktreeButtons();
             if (machine.SelectedValue is string host)
             {
                 providers.ItemsSource = connected[host].Array("providers").Select(p => p.Text("id")).Select(id => new Selection(id, ProviderLabel(id))).ToArray();
                 providers.SelectedIndex = providers.HasItems ? 0 : -1;
-                await ReloadWorktreesAsync(host);
             }
             else
             {
-                ++loadGeneration;
-                currentInventory = null;
-                worktreeCombo.ItemsSource = Array.Empty<WorktreeOption>();
-                worktreeStatus.Text = Strings.WorktreeEmpty;
-                UpdateWorktreeButtons();
                 providers.ItemsSource = Array.Empty<Selection>();
                 providers.SelectedIndex = -1;
             }
