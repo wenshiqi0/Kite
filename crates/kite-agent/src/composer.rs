@@ -335,35 +335,20 @@ impl Client {
             )
             .await?;
         client.write(json!({"method":"initialized"})).await?;
-        let mut cursor: Option<String> = None;
-        for _ in 0..8 {
-            let page = client
-                .request(
-                    "model/list",
-                    json!({"limit":100,"cursor":cursor,"includeHidden":false}),
-                )
-                .await?;
-            let models: Vec<Model> = serde_json::from_value(page["data"].clone())?;
-            client
-                .models
-                .extend(models.into_iter().filter(|m| !m.hidden));
-            cursor = page["nextCursor"].as_str().map(str::to_owned);
-            if cursor.is_none() {
-                break;
-            }
-        }
-        // The attached Codex app-server already owns this thread, including before its first
-        // persisted turn. Never resume it through a second owner or require a rollout.
-        let loaded = client.request("thread/loaded/list", json!({})).await?;
+        // These reads use distinct RPC IDs and have no data dependencies. Keep
+        // thread/resume behind the owner check even on a high-latency SSH link.
+        let (models, loaded, configuration) = tokio::try_join!(
+            client.list_models(),
+            client.request("thread/loaded/list", json!({})),
+            client.request("config/read", json!({"includeLayers":false})),
+        )?;
+        client.models = models;
         if !loaded["data"]
             .as_array()
             .is_some_and(|ids| ids.iter().any(|id| id == thread))
         {
             return Err(Error::Invalid("pane thread is not loaded in its owner"));
         }
-        let configuration = client
-            .request("config/read", json!({"includeLayers":false}))
-            .await?;
         client.initial = Selection {
             model: configuration["config"]["model"]
                 .as_str()
@@ -393,6 +378,26 @@ impl Client {
             .map(str::to_owned);
         Ok(client)
     }
+    async fn list_models(&self) -> Result<Vec<Model>, Error> {
+        let mut result = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..8 {
+            let page = self
+                .request(
+                    "model/list",
+                    json!({"limit":100,"cursor":cursor,"includeHidden":false}),
+                )
+                .await?;
+            let models: Vec<Model> = serde_json::from_value(page["data"].clone())?;
+            result.extend(models.into_iter().filter(|m| !m.hidden));
+            cursor = page["nextCursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(result)
+    }
+
     fn speed_setting(&self, selected: &Selection) -> Option<SessionSetting> {
         let model = self.models.iter().find(|m| m.model == selected.model)?;
         let mut options = vec![settings::SettingChoice {

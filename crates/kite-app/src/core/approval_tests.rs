@@ -763,6 +763,93 @@ fn enable_codex_models(core: &AppCore) {
 }
 
 #[tokio::test]
+async fn opening_a_confirmed_thread_connects_the_composer_without_an_inventory_poll() {
+    let fixture = Fixture::start("codex").await;
+    let core = &fixture.core;
+    enable_codex_models(core);
+    let mut record = kite_agent::sessions::Record::draft(
+        "saved".into(),
+        "codex".into(),
+        "Saved".into(),
+        None,
+        1,
+    );
+    record.reference = fixture.agent.agent_session.clone();
+    let reference = record.reference.as_mut().unwrap();
+    reference.value = NEW_THREAD.into();
+    reference.source = "hc:codex".into();
+    *lock(&fixture.opened) = json!({
+        "terminal_id":"hc:t42","pane_id":"hc:t42","workspace_id":"hc","tab_id":"hc:t42",
+        "agent":"codex","revision":1,"agent_status":"idle","interactive_ready":true,
+        "agent_session":reference
+    });
+    record.archived = true;
+    *lock(&fixture.catalog) = json!({"revision":1,"now_ms":1,"sessions":[record]});
+    lock(&fixture.seen).clear();
+    core.resume_session("saved".into()).await.unwrap();
+    // This fixture has no background poller. The command must start the real handshake.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !core.snapshot().composer.ready {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let current = core.snapshot();
+    assert_eq!(current.selected_agent.as_deref(), Some("hc:t42"));
+    assert_eq!(current.selected_session.as_deref(), Some("saved"));
+    assert!(
+        current
+            .agents
+            .iter()
+            .any(|a| a.terminal_id == fixture.agent.terminal_id)
+    );
+    assert!(
+        current
+            .sessions
+            .iter()
+            .any(|r| r.id == "saved" && !r.archived && r.agent_id == current.selected_agent)
+    );
+    assert!(current.approval.is_none());
+    let seen = lock(&fixture.seen).clone();
+    assert!(!seen.iter().any(|r| r["method"] == "agent.list"));
+    assert!(
+        seen.iter()
+            .any(|r| r["method"] == "thread/resume" && r["params"]["threadId"] == NEW_THREAD)
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn activation_rejects_a_different_thread_before_opening_its_chat_channel() {
+    let fixture = Fixture::start("codex").await;
+    let mut record = kite_agent::sessions::Record::draft(
+        "saved".into(),
+        "codex".into(),
+        "Saved".into(),
+        None,
+        1,
+    );
+    record.reference = fixture.agent.agent_session.clone();
+    record.reference.as_mut().unwrap().value = NEW_THREAD.into();
+    *lock(&fixture.catalog) = json!({"revision":1,"now_ms":1,"sessions":[record]});
+    *lock(&fixture.opened) = json!({
+        "terminal_id":"hc:t42","pane_id":"hc:t42","workspace_id":"hc","tab_id":"hc:t42",
+        "agent":"codex","revision":1,"agent_status":"idle","interactive_ready":true,
+        "agent_session":fixture.agent.agent_session
+    });
+    lock(&fixture.seen).clear();
+    let err = fixture
+        .core
+        .resume_session("saved".into())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("session thread changed"));
+    assert!(lock(&fixture.seen).is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn new_session_restores_only_the_last_model_and_effort_before_the_first_turn() {
     let fixture = Fixture::start("codex").await;
     let core = &fixture.core;

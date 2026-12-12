@@ -5,6 +5,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SessionInitializationTest {
+    @Test fun newDraftIsEditableOnlyAfterTheDestinationHasItsOwnDraftKey() {
+        for (provider in listOf("codex", "antigravity", "dsh", "ply", "claude")) {
+            val target = NewSessionTarget("mini", provider, setOf("old"))
+            assertFalse(target.ownsDraft("mini", "old", provider, "mini/old"))
+            assertFalse(target.ownsDraft("other", "new", provider, "other/new"))
+            assertFalse(target.ownsDraft("mini", "new", "different", "mini/new"))
+            assertFalse(target.ownsDraft("mini", "new", provider, "mini/old"))
+            assertFalse(target.ownsDraft("mini", null, provider, null))
+            assertTrue(target.ownsDraft("mini", "new", provider, "mini/new"))
+            assertFalse(sessionStartupPhase(true, true, agent(), true, false).canSubmit)
+        }
+    }
+
     private fun agent(launching: Boolean = false) = AgentInfo("owned",null,"codex",null,"working","hc:owned",null,true,launching,!launching)
     @Test fun newSessionCannotUseThePreviousReadySessionToSubmit() {
         val previous = agent()

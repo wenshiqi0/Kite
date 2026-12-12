@@ -53,9 +53,9 @@ export class Dsh implements NativeAdapter {
     }
   }
   constructor(private options: NativeOptions) {}
-  async initialize(): Promise<this> {
+  async initialize(checkModels?: () => Promise<void>): Promise<this> {
     try {
-      await this.start(this.options.route, this.options.model);
+      await Promise.all([this.start(this.options.route, this.options.model), checkModels?.()]);
       if (!this.options.inspect) {
         const saved = this.options.saved;
         const value = object(

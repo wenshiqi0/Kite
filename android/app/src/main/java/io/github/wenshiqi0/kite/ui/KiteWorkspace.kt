@@ -164,6 +164,9 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val timeline=vm.engine.timeline
     val entries=timeline.rows
     val initializingSession = vm.sessionStartup == SessionStartupPhase.INITIALIZING
+    val editDraft = !initializingSession || vm.canEditStartingDraft(
+        state?.selectedHost, currentSession?.id, currentSession?.provider
+    )
     val initializationFailed = vm.sessionStartup == SessionStartupPhase.FAILED
     val showInitialization = (initializingSession || initializationFailed) && (vm.creatingAgent || entries.isEmpty())
     val conversationContext=timeline.context
@@ -424,7 +427,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 if (showInitialization) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
                     val details = state?.failure?.takeIf { it.kind == FailureKind.AGENT_START }?.details
                         ?: state?.composer?.details
-                    SessionInitializationMessage(failed=initializationFailed,details=details,retryEnabled=!vm.sessionBusy,onRetry={
+                    SessionInitializationMessage(failed=initializationFailed,draftAvailable=editDraft,details=details,retryEnabled=!vm.sessionBusy,onRetry={
                         if(currentSession!=null&&(agent==null||state?.failure?.kind==FailureKind.AGENT_START))vm.resumeSession(currentSession.id)
                         else if(agent!=null)vm.engine.command{vm.engine.core.reloadComposer()}
                         else newSession=true
@@ -531,7 +534,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     state.agentPause != AgentPauseStatus.RUNNING -> R.string.composer_checking
                     else -> null
                 }
-                if (initializingSession && !showInitialization) SessionInitializationMessage(Modifier.align(Alignment.CenterHorizontally))
+                if (initializingSession && !showInitialization) SessionInitializationMessage(Modifier.align(Alignment.CenterHorizontally), draftAvailable = editDraft)
                 val composeHint = composeReason ?: state?.question?.let { R.string.question_continue_hint }
                 if (!initializingSession && !showInitialization && composeHint != null && currentSession?.archived != true) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(composeHint), color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
@@ -565,7 +568,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     }
                     val modelSettingsLabel = stringResource(R.string.model_and_effort_settings)
                     if (providerInfo?.models == true) IconButton(onClick={modelSettings=true;vm.refreshUsage()},enabled=!initializingSession&&providerInfo?.models==true,modifier=Modifier.size(48.dp).semantics{contentDescription=modelSettingsLabel}){ProductIcon(Mark.Settings,modifier=Modifier.size(19.dp))}
-                    ChatDraftField(if(vm.creatingAgent)"" else vm.draft,{vm.draft=it},Modifier.weight(1f),onFocus={vm.hideTouchpad();videoReference.value?.closeRemoteKeyboard(false);vm.releaseModifiers()},enabled=!initializingSession)
+                    ChatDraftField(if(editDraft) vm.draft else "",{vm.draft=it},Modifier.weight(1f),onFocus={vm.hideTouchpad();videoReference.value?.closeRemoteKeyboard(false);vm.releaseModifiers()},enabled=editDraft)
                     ComposerActionButton(
                         working = vm.sessionStartup == SessionStartupPhase.READY && if (providerInfo?.managedChat == true) state?.responsePhase in listOf(ResponsePhase.SENDING, ResponsePhase.THINKING, ResponsePhase.TOOL, ResponsePhase.RESPONDING, ResponsePhase.WAITING) else agent?.status in listOf("working", "blocked"),
                         hasInput = !vm.creatingAgent && (vm.draft.isNotBlank() || !state?.composer?.uploads.isNullOrEmpty() || !state?.composer?.skills?.selected.isNullOrEmpty()),

@@ -381,6 +381,54 @@ test("catalog preserves runtime attachment across legacy CAS writes and fences c
   }
 });
 
+test("owned terminals run the exact provider resolved by Node even with a different shell PATH", async () => {
+  const dir = mkdtempSync(join(root, "node path-"));
+  const core = join(dir, "herdr-core");
+  const log = join(dir, "launch.json");
+  const owner = "d".repeat(32);
+  const provider = join(dir, "codex");
+  const before = process.env.PATH;
+  writeFileSync(provider, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  writeFileSync(
+    core,
+    `#!${process.execPath}
+import {writeFileSync} from "node:fs";
+const [cmd,...args] = process.argv.slice(2);
+if(cmd === "connect"){
+  const req=JSON.parse(await Bun.stdin.text());
+  if(req.method!=="terminal.get")throw new Error("unexpected request");
+  console.log(JSON.stringify({jsonrpc:"2.0",id:req.id,result:{labels:{kite_record:"${owner}"},state:"live",pid:42,foreground:{pid:42},argv:["/bin/sh"]}}));
+}else if(cmd === "send"){
+  writeFileSync(${JSON.stringify(log)},JSON.stringify(args));
+  console.log("{}");
+}else throw new Error("unexpected command");
+`,
+    { mode: 0o700 },
+  );
+  try {
+    process.env.PATH = dir;
+    await rawTerminalRequest(core, {
+      method: "agent.start",
+      params: {
+        pane_id: "hc:t1",
+        kind: "codex",
+        kite_record: owner,
+        args: ["--remote", "unix:///owned"],
+        executable: "/untrusted",
+      },
+    });
+    expect(JSON.parse(readFileSync(log, "utf8"))).toEqual([
+      "--json",
+      "t1",
+      "--",
+      `'${provider}' '--remote' 'unix:///owned'; exit`,
+    ]);
+  } finally {
+    if (before === undefined) delete process.env.PATH;
+    else process.env.PATH = before;
+  }
+});
+
 test("Core native RPC lists every terminal and never replays lost input", async () => {
   const dir = mkdtempSync(join(root, "rpc-"));
   const binary = join(dir, "hc");

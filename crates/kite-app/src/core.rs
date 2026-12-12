@@ -460,10 +460,11 @@ async fn dispatch<T: Send + 'static>(
 
 impl AppCore {
     async fn fetch_agents(&self, c: &Connected) -> Result<Vec<Agent>, AppError> {
-        let mut agents = c.terminal.agents().await?;
+        let (agents, scan) = tokio::join!(c.terminal.agents(), providers::scan(&c.ssh));
+        let mut agents = agents?;
+        let scan = scan?;
         // Discover Kite-managed harnesses through their owner inventory.
         agents.retain(|agent| !agent.agent.as_deref().is_some_and(providers::harness_owner));
-        let scan = providers::scan(&c.ssh).await?;
         agents.extend(scan.agents);
         if self.generation.load(Ordering::SeqCst) == c.generation
             && self.snapshot().providers != scan.providers

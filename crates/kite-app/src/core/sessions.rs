@@ -767,6 +767,37 @@ impl AppCore {
                 .unwrap_or_else(|| ConversationKey::new(host, &agent.terminal_id)),
         }
     }
+    fn update_session_rows(&self, snapshot: &mut Snapshot, c: &Connected, generation: u64) {
+        if self.generation.load(Ordering::SeqCst) != generation
+            || snapshot.selected_host.as_deref() != Some(c.host.id.as_str())
+        {
+            return;
+        }
+        // An operation may have installed a newer catalogue while this poll was running.
+        let book = lock(&self.session_book);
+        let Some(records) = book.catalogs.get(&c.host.id) else {
+            return;
+        };
+        let mut rows = views_with_git(
+            records,
+            &snapshot.agents,
+            snapshot.session_sort,
+            book.git_workspaces.get(&c.host.id),
+        );
+        for row in &mut rows {
+            if let Some(previous) = snapshot
+                .sessions
+                .iter()
+                .find(|s| s.id == row.id && s.agent_id == row.agent_id)
+                && matches!(previous.status.as_str(), "question" | "paused" | "failed")
+            {
+                // Retain refined state until this poll's batch reconciliation.
+                row.status = previous.status.clone();
+            }
+        }
+        snapshot.sessions = rows;
+    }
+
     pub(super) async fn sync_sessions(
         &self,
         c: &Connected,
@@ -781,36 +812,8 @@ impl AppCore {
         if self.generation.load(Ordering::SeqCst) != generation {
             return Ok(());
         }
-        let update_rows = |snapshot: &mut Snapshot| {
-            if self.generation.load(Ordering::SeqCst) != generation
-                || snapshot.selected_host.as_deref() != Some(c.host.id.as_str())
-            {
-                return;
-            }
-            // An operation may have installed a newer catalogue while this poll was running.
-            let book = lock(&self.session_book);
-            let Some(records) = book.catalogs.get(&c.host.id) else {
-                return;
-            };
-            let mut rows = views_with_git(
-                records,
-                &snapshot.agents,
-                snapshot.session_sort,
-                book.git_workspaces.get(&c.host.id),
-            );
-            for row in &mut rows {
-                if let Some(previous) = snapshot
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == row.id && s.agent_id == row.agent_id)
-                    && matches!(previous.status.as_str(), "question" | "paused" | "failed")
-                {
-                    // Retain refined state until this poll's batch reconciliation.
-                    row.status = previous.status.clone();
-                }
-            }
-            snapshot.sessions = rows;
-        };
+        let update_rows =
+            |snapshot: &mut Snapshot| self.update_session_rows(snapshot, c, generation);
         let Ok(_selection_guard) = self.operations.try_lock() else {
             // The operation owns selection. The sidebar can still reflect the host catalogue.
             self.update(update_rows);
@@ -1064,7 +1067,11 @@ impl AppCore {
         })
         .await
     }
-    pub(super) async fn activate_session(&self, c: &Connected, id: &str) -> Result<(), AppError> {
+    pub(super) async fn activate_session(
+        self: &Arc<Self>,
+        c: &Arc<Connected>,
+        id: &str,
+    ) -> Result<(), AppError> {
         let key = ConversationKey::new(&c.host.id, id);
         let agent = match Repository::new(&c.ssh).resume(id, c.herdr_arg()).await {
             Ok(agent) => agent,
@@ -1084,15 +1091,21 @@ impl AppCore {
             }
         };
         let catalog = Repository::new(&c.ssh).archive(id, false).await?;
-        self.install_catalog(&c.host.id, &catalog)?;
+        let catalog = self.install_catalog(&c.host.id, &catalog)?;
+        let record = catalog
+            .sessions
+            .iter()
+            .find(|r| r.id == id && !r.archived)
+            .ok_or_else(|| AppError::State("session no longer available".into()))?;
+        if agent.agent_session.is_some() && !record.matches(&agent) {
+            return Err(AppError::State(
+                "session thread changed while opening".into(),
+            ));
+        }
         lock(&self.session_book)
             .selected
             .insert(c.host.id.clone(), Some(id.into()));
         self.persist_session_book()?;
-        let mut agents = self.fetch_agents(c).await?;
-        if !agents.iter().any(|a| a.terminal_id == agent.terminal_id) {
-            agents.push(agent.clone());
-        }
         if agent.launch_pending {
             lock(&self.agent_starts).insert(
                 agent.terminal_id.clone(),
@@ -1104,8 +1117,15 @@ impl AppCore {
                 },
             );
         }
+        // session-open already verified this owner and returned its live agent.
+        // Keep unrelated agents in place until the next inventory refresh.
         self.select_state(Some(key.clone()), |state| {
-            state.snapshot.agents = agents;
+            state
+                .snapshot
+                .agents
+                .retain(|a| a.terminal_id != agent.terminal_id && !record.matches(a));
+            state.snapshot.agents.push(agent.clone());
+            self.update_session_rows(&mut state.snapshot, c, c.generation);
             state.snapshot.failure = None;
             if let Some(live) = state.live.get_mut(&key) {
                 // A slow start returns before the pane reports its thread.
@@ -1115,6 +1135,21 @@ impl AppCore {
                     .then(|| agent.terminal_id.clone());
             }
         });
+        if agent.launch_pending || agent.agent_session.is_none() {
+            self.network_wake.notify_one();
+        } else {
+            // Start the chat handshake now, without holding the command lock while it runs.
+            let core = self.clone();
+            let connection = c.clone();
+            tokio::spawn(async move {
+                if core.generation.load(Ordering::SeqCst) == connection.generation
+                    && core.selected().as_ref() == Some(&key)
+                {
+                    core.refresh_composer(&connection, &key, &agent, connection.generation)
+                        .await;
+                }
+            });
+        }
         Ok(())
     }
     pub async fn resume_session(self: &Arc<Self>, id: String) -> Result<(), AppError> {
@@ -1122,12 +1157,7 @@ impl AppCore {
         dispatch(async move {
             let _guard = core.operations.lock().await;
             let c = core.connection()?;
-            core.activate_session(&c, &id).await?;
-            let agents = core.snapshot().agents;
-            drop(_guard);
-            core.sync_sessions(&c, &agents, core.generation.load(Ordering::SeqCst))
-                .await?;
-            Ok(())
+            core.activate_session(&c, &id).await
         })
         .await
     }
@@ -1480,10 +1510,6 @@ impl AppCore {
             if providers::managed(&provider) || activate {
                 core.activate_session(&c, &id).await?;
             }
-            let agents = core.snapshot().agents;
-            drop(_guard);
-            core.sync_sessions(&c, &agents, core.generation.load(Ordering::SeqCst))
-                .await?;
             Ok(id)
         })
         .await

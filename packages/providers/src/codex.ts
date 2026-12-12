@@ -374,14 +374,15 @@ export async function ensure(
       last_open_ms: Date.now(),
       ...(process.platform === "linux" ? { budget_unit: scopeName(pane, child.pid, ticks) } : {}),
     };
-    for (let i = 0; i < 100; i++) {
+    const deadline = performance.now() + 10_000;
+    while (performance.now() < deadline) {
       check(child.exitCode === null, "Codex backend exited; inspect private host log");
       if (await listening(socket)) {
         chmodSync(socket, 0o600);
         atomic(registryPath(pane), info);
         return readRegistry(pane);
       }
-      await sleep(100);
+      await sleep(40);
     }
     child.kill();
     throw new Error("Codex backend startup timed out");
@@ -418,11 +419,8 @@ async function withBackendRpc<T>(
 }
 async function createOwnedThread(pane: string, cwd: string, title: string): Promise<string> {
   return withBackendRpc(pane, 25_000, async (rpc) => {
-    try {
-      await rpc.call("account/read", { refreshToken: false }, 20_000);
-    } catch {
-      /* read-only warmup is optional for non-ChatGPT auth */
-    }
+    // The composer fetches account usage in the background. Starting a thread
+    // must not wait for a separate network request to the account service.
     const thread = string(
       object(
         object(
@@ -794,7 +792,11 @@ export async function sessionOpen(
         runtime: json(runtime),
       });
     }
-    let agents = array((await api(binary, "agent.list", {})).agents).map(object);
+    // A new draft has neither a thread nor a previous terminal to rediscover.
+    let agents =
+      record.reference || record.terminal_id
+        ? array((await api(binary, "agent.list", {})).agents).map(object)
+        : [];
     const existing = agents.find((a) => sameReference(a, record));
     if (existing) {
       if (provider === "codex") await noteSessionOpen(string(existing.pane_id));
@@ -929,12 +931,6 @@ export async function sessionOpen(
           value: thread,
         };
         record = await patchSession(id, { reference });
-      } else {
-        try {
-          await backendRpc(pane, "account/read", { refreshToken: false }, 20_000);
-        } catch {
-          /* read-only warmup is optional */
-        }
       }
       args = [
         "--remote",
@@ -984,14 +980,25 @@ export async function sessionOpen(
       agent_name: name,
       ...(startedRuntime ? { runtime: startedRuntime } : {}),
     });
-    for (let i = 0; i < 40; i++) {
-      if (provider === "codex")
+    let bound = provider !== "codex";
+    const confirmationDeadline = performance.now() + 8_000;
+    for (
+      let delay = 50;
+      performance.now() < confirmationDeadline;
+      delay = Math.min(200, delay * 2)
+    ) {
+      if (!bound) {
         try {
           await bind(pane, binary, reference?.value);
-        } catch {
-          await sleep(200);
+          bound = true;
+        } catch (error) {
+          if (error instanceof Error && error.message === "not_found") {
+            throw new Error("Core terminal exited during Codex startup");
+          }
+          await sleep(delay);
           continue;
         }
+      }
       const current = array((await api(binary, "agent.list", {})).agents)
         .map(object)
         .find((a) => a.terminal_id === started.terminal_id);
@@ -1011,7 +1018,7 @@ export async function sessionOpen(
           return opened(current);
         }
       }
-      await sleep(200);
+      await sleep(delay);
     }
     throw new Error("Core launch was not confirmed; inspect the terminal before retrying");
   });

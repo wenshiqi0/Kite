@@ -120,8 +120,15 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     var answeringQuestion by mutableStateOf(false)
         private set
     private val questionDrafts = androidx.compose.runtime.mutableStateMapOf<String, androidx.compose.runtime.snapshots.SnapshotStateMap<String, String>>()
-    var creatingAgent by mutableStateOf(false)
-        private set
+    private var newSessionTarget by mutableStateOf<NewSessionTarget?>(null)
+    val creatingAgent get() = newSessionTarget != null
+
+    fun canEditStartingDraft(host: String?, id: String?, provider: String?): Boolean {
+        val target = newSessionTarget
+        return if (target != null) target.ownsDraft(host, id, provider, draftAgent)
+        else host != null && id != null && draftAgent == "$host/$id"
+    }
+
     private var pendingConnectHost: String? = null
     private var lastConnection: ConnectionStatus? = null
     private var lastHost: String? = null
@@ -141,7 +148,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     private val seenComputerCalls = mutableSetOf<String>()
     var target by mutableLongStateOf(0L)
         private set
-    private var draftAgent: String? = null
+    private var draftAgent by mutableStateOf<String?>(null)
     private val agentDrafts = mutableMapOf<String, String>()
     private val sendingAgents = androidx.compose.runtime.mutableStateListOf<String>()
     private val interruptingAgents = androidx.compose.runtime.mutableStateListOf<String>()
@@ -436,12 +443,21 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     fun createSession(provider: String, cwd: String, title: String, hostId: String? = engine.state.value?.selectedHost) {
         val host=hostId?:return
         if (creatingAgent || sessionBusy) return
-        if (!canStartResourceAgent(engine.state.value?.hostConnections?.find { it.hostId == host }?.resources)) {
+        val workspace = engine.state.value?.hostConnections?.find { it.hostId == host } ?: return
+        if (!canStartResourceAgent(workspace.resources)) {
             localError = getApplication<Application>().getString(R.string.resource_new_sessions_paused)
             return
         }
-        creatingAgent = true; sessionBusy = true
-        engine.command { try { engine.core.createSession(host, provider, cwd, title) } finally { creatingAgent = false; sessionBusy = false } }
+        newSessionTarget = NewSessionTarget(host, provider, workspace.sessions.mapTo(mutableSetOf()) { it.id })
+        sessionBusy = true
+        engine.command {
+            try {
+                engine.core.createSession(host, provider, cwd, title)
+            } finally {
+                newSessionTarget = null
+                sessionBusy = false
+            }
+        }
     }
     fun openSession(id: String, hostId: String? = engine.state.value?.selectedHost) {
         val host=hostId?:return

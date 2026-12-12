@@ -10,6 +10,8 @@ const mode = process.argv[2] || "ply",
 let session = "fixture-native-session",
   effort = "high",
   policy = "ask";
+const traceArg = process.argv.indexOf("--startup-trace");
+const startupTrace = traceArg >= 0 ? process.argv[traceArg + 1] : undefined;
 let counter = 0;
 let record = "";
 const pending = new Map<string, { resolve: () => void; reject: () => void }>();
@@ -59,6 +61,10 @@ const config = () => [
   },
 ];
 async function request(method: string, p: ObjectValue, rid: string | number): Promise<Json> {
+  if (startupTrace) {
+    const count = Array.isArray(p.mcpServers) ? ` ${p.mcpServers.length}` : "";
+    appendFileSync(startupTrace, `${method}${count}\n`);
+  }
   if (method === "initialize")
     return mode === "dsh"
       ? {
@@ -67,8 +73,12 @@ async function request(method: string, p: ObjectValue, rid: string | number): Pr
         }
       : {
           protocolVersion: 1,
-          agentInfo: { name: "ply" },
-          agentCapabilities: { loadSession: true, promptCapabilities: { image: true } },
+          agentInfo: { name: "ply", ...(startupTrace ? { version: "0.1.0" } : {}) },
+          agentCapabilities: {
+            loadSession: true,
+            promptCapabilities: { image: true },
+            ...(startupTrace ? { mcpCapabilities: { http: false, sse: false } } : {}),
+          },
           _meta: {
             ply: {
               models: [

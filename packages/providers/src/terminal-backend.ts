@@ -1,4 +1,4 @@
-import { basename } from "node:path";
+import { basename, isAbsolute } from "node:path";
 import {
   array,
   check,
@@ -556,7 +556,14 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
         "Core terminal ownership or foreground changed",
       );
     }
-    const line = [kind, ...args].map(shellQuote).join(" ") + (owner ? "; exit" : "");
+    // A long-lived Core server can have a different PATH from Kite Node.
+    // Resolve only the allowlisted provider on the host, never a caller-supplied path.
+    const executable = owner ? Bun.which(kind, { PATH: process.env.PATH ?? "" }) : kind;
+    check(
+      executable && (!owner || (isAbsolute(executable) && !hasControlChar(executable))),
+      "provider executable unavailable",
+    );
+    const line = [executable, ...args].map(shellQuote).join(" ") + (owner ? "; exit" : "");
     // Real `hc send --json <t> -- <text>` pastes text and presses Enter; `--` shields leading `-`.
     const sent = await run([binary, "send", "--json", rawId, "--", line], {
       timeout: 8000,

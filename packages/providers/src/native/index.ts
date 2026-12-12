@@ -5,12 +5,13 @@ import { Ply } from "./ply";
 export function connectNative(
   provider: ManagedProvider,
   options: NativeOptions,
+  checkModels: () => Promise<void>,
 ): Promise<NativeAdapter> {
   switch (provider) {
     case "dsh":
-      return new Dsh(options).initialize();
+      return new Dsh(options).initialize(checkModels);
     case "ply":
-      return new Ply(options).initialize();
+      return new Ply(options).initialize(checkModels);
     case "antigravity":
       return new Antigravity(options).initialize();
   }

@@ -16,6 +16,13 @@ import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.AgentInfo
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 
+/** The destination host may still be showing a previous conversation during startup. */
+internal data class NewSessionTarget(val host: String, val provider: String, val existingIds: Set<String>) {
+    fun ownsDraft(selectedHost: String?, id: String?, selectedProvider: String?, draftKey: String?): Boolean =
+        selectedHost == host && selectedProvider == provider && !id.isNullOrBlank() &&
+            id !in existingIds && draftKey == "$host/$id"
+}
+
 enum class SessionStartupPhase {
     INITIALIZING, READY, FAILED, INACTIVE;
     val canSubmit: Boolean get() = this == READY
@@ -34,13 +41,19 @@ fun sessionStartupPhase(creating: Boolean, connected: Boolean, agent: AgentInfo?
 fun SessionInitializationMessage(
     modifier: Modifier = Modifier,
     failed: Boolean = false,
+    draftAvailable: Boolean = false,
     details: String? = null,
     retryEnabled: Boolean = true,
     onRetry: () -> Unit = {},
 ) {
     Column(modifier.verticalScroll(rememberScrollState()).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (!failed) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = KiteColors.Muted)
-        Text(stringResource(if(failed)R.string.session_initialization_failed else R.string.session_initializing), color = KiteColors.Muted, fontSize = 14.sp)
+        val label = when {
+            failed -> R.string.session_initialization_failed
+            draftAvailable -> R.string.session_initializing_draft
+            else -> R.string.session_initializing
+        }
+        Text(stringResource(label), color = KiteColors.Muted, fontSize = 14.sp)
         if (failed) {
             details?.trim()?.takeIf { it.isNotEmpty() }?.let { Text(it, color = KiteColors.Muted, fontSize = 13.sp) }
             TextButton(onClick = onRetry, enabled = retryEnabled) { Text(stringResource(R.string.retry)) }

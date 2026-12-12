@@ -158,10 +158,14 @@ async function modelIds(
   return ids;
 }
 export async function connectHarness(provider: ManagedProvider, options: NativeOptions) {
-  const available =
-    provider === "antigravity" ? undefined : await modelIds(provider, options.model);
-  const native = await connectNative(provider, options);
+  // Validate the route alongside the local CLI handshake. Neither a new
+  // session nor a resume is allowed to race the model availability check.
+  let catalog: Set<string> | undefined;
+  const native = await connectNative(provider, options, async () => {
+    if (provider !== "antigravity") catalog = await modelIds(provider, options.model);
+  });
   try {
+    const available = catalog;
     if (available) {
       native.models = native.models.filter((r) => available.has(nativeModelId(r.model)));
       check(
@@ -357,7 +361,8 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
   });
   closeSync(log);
   child.unref();
-  for (let i = 0; i < 300; i++) {
+  const deadline = performance.now() + 30_000;
+  while (performance.now() < deadline) {
     if (child.exitCode === HARNESS_STARTUP_TIMEOUT_EXIT) break;
     check(
       child.exitCode === null && child.signalCode === null,
@@ -376,7 +381,7 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
       }
       return harnessAgent(info, object(readJson(join(path, "state.json"))));
     }
-    await sleep(100);
+    await sleep(40);
   }
   throw new Error(
     `Timed out waiting for ${record.provider} during session initialization. Check the host's network and proxy.`,
