@@ -791,7 +791,9 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     if(usageDialog&&providerInfo?.usage==true&&!hideChrome)AccountUsageDialog(state?.composer?.usage,currentSession?.provider?:state?.agents?.find{it.id==state.selectedAgent}?.agent,state?.connection==ConnectionStatus.CONNECTED&&state.composer.ready,vm::refreshUsage){usageDialog=false}
     controlRoomTab?.takeIf { !hideChrome }?.let { initialTab ->
         ControlRoomSheet(
-            vm = vm,
+            summary = state?.controlRoom,
+            refreshing = vm.refreshingControlRoom,
+            onRefresh = vm::refreshControlRoom,
             initialTab = initialTab,
             onOpenHost = { hostId ->
                 controlRoomTab = null
