@@ -91,7 +91,7 @@ export interface LifecycleFact {
   persisted: boolean;
   activity: string;
   last_activity_ms: number;
-  tui_pid: number | null;
+  foreground_pid: number | null;
 }
 function unlinkQuiet(path?: string): void {
   if (!path) return;
@@ -262,7 +262,7 @@ export async function codexLifecycleFact(
     persisted,
     activity: sha256(JSON.stringify([lastOpen, [...loaded].sort(), histories.sort()])),
     last_activity_ms: Math.max(lastOpen, ...mtimes),
-    tui_pid: remote ? Number(first?.pid) : null,
+    foreground_pid: remote ? Number(first?.pid) : null,
   };
 }
 /** Every managed provider proves its own durable context and owns its release mechanism. */
@@ -346,7 +346,7 @@ export async function managedLifecycleFact(record: SessionRecord): Promise<Lifec
     persisted: restorable && queueEmpty,
     activity: sha256(JSON.stringify([state, histories.sort()])),
     last_activity_ms: Math.max(0, ...mtimes),
-    tui_pid: null,
+    foreground_pid: null,
   };
 }
 const changed = (a: LifecycleFact, b: LifecycleFact) =>
@@ -359,19 +359,19 @@ async function releaseCodex(
   const owner = fresh.owner,
     pane = fresh.pane,
     no = (reason: string) => ({ reclaimed: false, reason });
-  if (fresh.tui_pid !== null) {
-    const pid = fresh.tui_pid,
+  if (fresh.foreground_pid !== null) {
+    const pid = fresh.foreground_pid,
       ticks = startTicks(pid);
-    check(ticks, "TUI identity unavailable");
-    if (stopped(pid)) return no("tui_paused");
+    check(ticks, "foreground process identity unavailable");
+    if (stopped(pid)) return no("foreground_paused");
     process.kill(pid, "SIGTERM");
     const deadline = Date.now() + 4000;
     while (live(pid, ticks) && Date.now() < deadline) await sleep(50);
-    if (live(pid, ticks)) return no("tui_still_connected");
+    if (live(pid, ticks)) return no("foreground_still_connected");
   }
   let after = await codexLifecycleFact(record, binary);
-  if (fresh.tui_pid !== null && !changed(after, fresh) && !after.idle && after.persisted) {
-    // Herdr drops a terminated TUI from agent.list asynchronously after the process exits.
+  if (fresh.foreground_pid !== null && !changed(after, fresh) && !after.idle && after.persisted) {
+    // Core updates agent.list asynchronously after the foreground process exits.
     const settleDeadline = Date.now() + 2000;
     while (
       !changed(after, fresh) &&

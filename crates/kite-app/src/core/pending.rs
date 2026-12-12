@@ -103,7 +103,7 @@ mod tests {
         core.select(Some(key()), |s| {
             s.selected_host = Some("host".into());
             s.agents = vec![serde_json::from_value(serde_json::json!({
-                "terminal_id":"terminal","agent_status":"working","workspace_id":"workspace","tab_id":"tab","pane_id":"workspace:p1","revision":1
+                "terminal_id":"terminal","agent_status":"working","workspace_id":"workspace","tab_id":"tab","pane_id":"hc:t1","revision":1
             })).unwrap()];
         });
         (core, observer)

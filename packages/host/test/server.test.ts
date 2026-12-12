@@ -492,7 +492,7 @@ describe("archived Codex owner reclamation", () => {
     backgroundHistory?: boolean;
     emptyHistory?: boolean;
   }[] = [
-    { name: "a completed TUI without an interactive readiness flag", release: true },
+    { name: "a completed terminal client without an interactive readiness flag", release: true },
     {
       name: "only archived aliases of the same owner",
       alias: "archived",
@@ -516,7 +516,7 @@ describe("archived Codex owner reclamation", () => {
       history: false,
       release: false,
     },
-    { name: "a paused TUI", paused: true, ready: true, release: false },
+    { name: "a paused terminal client", paused: true, ready: true, release: false },
     { name: "an unrelated foreground process", foreign: true, release: false },
     { name: "an active background thread", background: "active", ready: true, release: false },
     { name: "all idle, persisted native threads", background: "idle", ready: true, release: true },
@@ -528,20 +528,20 @@ describe("archived Codex owner reclamation", () => {
       release: false,
     },
     {
-      name: "an idle native thread whose TUI status stayed working",
+      name: "an idle native thread whose terminal status stayed working",
       agentStatus: "working",
       ready: true,
       release: true,
     },
     {
-      name: "an unloaded native thread whose TUI status stayed working",
+      name: "an unloaded native thread whose terminal status stayed working",
       loaded: false,
       agentStatus: "working",
       ready: true,
       release: true,
     },
     {
-      name: "an active native thread whose TUI status reported done",
+      name: "an active native thread whose terminal status reported done",
       status: "active",
       agentStatus: "done",
       ready: true,
@@ -596,12 +596,12 @@ describe("archived Codex owner reclamation", () => {
           ],
           { stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true },
         ),
-        tui = Bun.spawn([process.execPath, "-e", "setInterval(()=>{},1000)"], {
+        foregroundClient = Bun.spawn([process.execPath, "-e", "setInterval(()=>{},1000)"], {
           stdin: "ignore",
           stdout: "ignore",
           stderr: "ignore",
         });
-      const tuiTicks = startTicks(tui.pid),
+      const foregroundTicks = startTicks(foregroundClient.pid),
         ownerTicks = startTicks(owner.pid);
       try {
         const reader = owner.stdout.getReader();
@@ -621,9 +621,9 @@ describe("archived Codex owner reclamation", () => {
           `#!${process.execPath}
 import { readFileSync } from "node:fs";
 let alive = false;
-try { alive = !/\\) [ZX] /.test(readFileSync("/proc/${tui.pid}/stat", "utf8")); } catch {}
+try { alive = !/\\) [ZX] /.test(readFileSync("/proc/${foregroundClient.pid}/stat", "utf8")); } catch {}
 if(process.argv[2]==="get"){
-  const foreground=alive?{pid:${tui.pid},name:${JSON.stringify(mode.foreign ? "bash" : "codex")},argv:["codex","--remote",${JSON.stringify(`unix://${socket}`)}]}:{pid:424242,name:"sh"};
+  const foreground=alive?{pid:${foregroundClient.pid},name:${JSON.stringify(mode.foreign ? "bash" : "codex")},argv:["codex","--remote",${JSON.stringify(`unix://${socket}`)}]}:{pid:424242,name:"sh"};
   console.log(JSON.stringify({address:"t1",pid:424242,foreground}));
 } else {
   const req=JSON.parse(await Bun.stdin.text());
@@ -653,7 +653,7 @@ if(process.argv[2]==="get"){
             )
           ).code,
         ).toBe(0);
-        if (mode.paused) process.kill(tui.pid, "SIGSTOP");
+        if (mode.paused) process.kill(foregroundClient.pid, "SIGSTOP");
         const snapshot = await command(home, ["lifecycle-facts", "--herdr", herdr]);
         expect(snapshot.code).toBe(0);
         const fact = array(object(parse(snapshot.stdout.toString())).facts)
@@ -669,7 +669,7 @@ if(process.argv[2]==="get"){
         expect(result.code).toBe(0);
         expect(object(parse(result.stdout.toString()))).toMatchObject({ reclaimed: mode.release });
         expect(live(owner.pid, ownerTicks || "")).toBe(!mode.release);
-        expect(live(tui.pid, tuiTicks || "")).toBe(!mode.release);
+        expect(live(foregroundClient.pid, foregroundTicks || "")).toBe(!mode.release);
         expect(existsSync(registry)).toBe(!mode.release);
         expect(
           JSON.parse(readFileSync(join(home, ".local/share/kite/sessions.json"), "utf8")).sessions,
@@ -678,10 +678,11 @@ if(process.argv[2]==="get"){
         if (mode.background && mode.backgroundHistory !== false)
           expect(readFileSync(backgroundHistory, "utf8")).toBe("durable background context\n");
       } finally {
-        if (mode.paused && live(tui.pid, tuiTicks || "")) process.kill(tui.pid, "SIGCONT");
-        if (tui.exitCode === null) tui.kill();
+        if (mode.paused && live(foregroundClient.pid, foregroundTicks || ""))
+          process.kill(foregroundClient.pid, "SIGCONT");
+        if (foregroundClient.exitCode === null) foregroundClient.kill();
         if (owner.exitCode === null) owner.kill();
-        await Promise.all([owner.exited, tui.exited]);
+        await Promise.all([owner.exited, foregroundClient.exited]);
       }
     });
 });
@@ -760,10 +761,10 @@ describe("explicit owner termination", () => {
         );
         if (mode === "detached-alias")
           writeFileSync(
-            join(registry, `${sha256("other:p1").slice(0, 20)}.json`),
+            join(registry, `${sha256("hc:other").slice(0, 20)}.json`),
             JSON.stringify({
               protocol: 1,
-              pane: "other:p1",
+              pane: "hc:other",
               pid: owner.pid,
               start_ticks: ticks,
               socket,
@@ -795,7 +796,7 @@ else {
               {
                 ...row("b".repeat(32), "codex"),
                 archived: true,
-                pane_id: mode === "detached-alias" ? "other:p1" : pane,
+                pane_id: mode === "detached-alias" ? "hc:other" : pane,
                 reference: { source: "herdr:codex", agent: "codex", kind: "id", value: peerThread },
               },
             ]

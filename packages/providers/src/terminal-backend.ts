@@ -13,8 +13,8 @@ import { run } from "@kite/runtime";
 import { hcInventory, hcRequest, localForeground } from "./herdr-core";
 
 export type TerminalBackendKind = "herdr_core" | "none";
-// The old discriminator occurs only in persisted records and old clients’ CAS updates.
-export type RuntimeBackendKind = "herdr_tui" | "herdr_core" | "kite_harness" | "direct";
+const RUNTIME_BACKENDS = ["herdr_core", "kite_harness", "direct"] as const;
+export type RuntimeBackendKind = (typeof RUNTIME_BACKENDS)[number];
 
 export interface RuntimeAttachment {
   backend: RuntimeBackendKind;
@@ -23,16 +23,8 @@ export interface RuntimeAttachment {
   owner_id?: string;
 }
 
-const LEGACY_PANE = /^[A-Za-z0-9_-]+:p\d+$/;
-const HERDR_CORE_HANDLE = /^hc:[A-Za-z0-9_-]{1,64}$/;
 const DIRECT_CODEX_HANDLE = /^codex:[0-9a-fA-F-]{36}$/;
 const HC_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const RUNTIME_BACKENDS = new Set<RuntimeBackendKind>([
-  "herdr_tui",
-  "herdr_core",
-  "kite_harness",
-  "direct",
-]);
 
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -50,12 +42,8 @@ export function detectTerminalBackend(binary: string | null | undefined): Termin
   return "none";
 }
 
-export function isLegacyPane(handle: string | null | undefined): boolean {
-  return typeof handle === "string" && LEGACY_PANE.test(handle);
-}
-
 export function isHerdrCoreHandle(handle: string | null | undefined): boolean {
-  return typeof handle === "string" && HERDR_CORE_HANDLE.test(handle);
+  return typeof handle === "string" && handle.startsWith("hc:") && HC_ID.test(handle.slice(3));
 }
 
 export function isDirectCodexHandle(handle: string | null | undefined): boolean {
@@ -66,27 +54,36 @@ export function isDirectCodexHandle(handle: string | null | undefined): boolean 
   );
 }
 
-/** Accept legacy pane IDs only for existing registry and catalog lookups. */
 export function isValidOwnerHandle(handle: string | null | undefined): boolean {
-  return isLegacyPane(handle) || isHerdrCoreHandle(handle) || isDirectCodexHandle(handle);
+  return isHerdrCoreHandle(handle) || isDirectCodexHandle(handle);
 }
 
 export function hcRawId(handle: string): string {
   check(isHerdrCoreHandle(handle), "invalid herdr-core terminal handle");
-  const raw = handle.slice("hc:".length);
-  check(HC_ID.test(raw), "invalid herdr-core terminal handle");
-  return raw;
+  return handle.slice("hc:".length);
+}
+
+export function isRuntimeBackend(backend: string): backend is RuntimeBackendKind {
+  return RUNTIME_BACKENDS.some((name) => name === backend);
 }
 
 export function normalizeRuntimeAttachment(value: unknown): RuntimeAttachment | undefined {
   if (value === undefined || value === null) return undefined;
   const row = object(value);
-  const backend = string(row.backend) as RuntimeBackendKind;
-  check(RUNTIME_BACKENDS.has(backend), "invalid runtime backend");
+  const backend = string(row.backend);
+  check(isRuntimeBackend(backend), "invalid runtime backend");
   const handle = string(row.handle).trim();
   check(
     handle.length > 0 && handle.length <= 256 && !hasControlChar(handle),
     "invalid runtime handle",
+  );
+  check(
+    backend === "herdr_core"
+      ? HC_ID.test(handle)
+      : backend === "direct"
+        ? isDirectCodexHandle(handle)
+        : handle.startsWith("kite-harness-"),
+    "runtime handle does not match backend",
   );
   const workspaceId = optionalString(row.workspace_id).trim();
   const ownerId = optionalString(row.owner_id).trim();

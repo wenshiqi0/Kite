@@ -57,7 +57,7 @@ Kite 早期假设所有非受管终端代理（Codex、Claude）都运行在 Her
 }
 ```
 
-- 新附着使用 `herdr_core`、`kite_harness` 或 `direct`。`herdr_tui` 仅用于读取旧记录。
+- 附着类型限定为 `herdr_core`、`kite_harness` 或 `direct`。读取归档时忽略不支持的后端，保留会话 ID 和原生线程引用。
 - `catalogWrite` 兼容策略：若新客户端写入 `runtime` 则校验字段合法性（禁止控制字符、限制长度）；若旧客户端执行 CAS 更新时未携带 `runtime`，主机端自动保留前序记录中的 `previous.runtime`，防止旧端覆盖清空。
 
 ### 2. 跨运行时规范匹配与删除围栏

@@ -39,7 +39,7 @@
     <string name="core_initializing">正在读取设备密钥与主机记录…</string>
     <string name="connect_herdr">连接主机</string>
     <string name="disconnect">断开连接</string>
-    <string name="connection_active">已连接 herdr</string>
+    <string name="connection_active">已连接 Herdr Core</string>
     <string name="herdr_connected_version">Herdr Core %1$s · SSH 会话保持中</string>
     <string name="connection_channel">主机连接</string>
     <string name="connection_notification_title">Kite 主机连接</string>
@@ -87,7 +87,7 @@
     <string name="error_connection_generic">主机连接失败。</string>
     <string name="error_secure_storage">无法读取设备安全存储。</string>
     <string name="error_herdr_capability">主机上的 Herdr Core 版本不受支持。</string>
-    <string name="error_herdr_api">herdr API 暂时不可用。</string>
+    <string name="error_herdr_api">Herdr Core 终端接口暂时不可用。</string>
     <string name="error_desktop">远程桌面连接失败。</string>
     <string name="host_settings">主机设置</string>
     <string name="workspace_no_agents_short">暂无运行中的 agent</string>

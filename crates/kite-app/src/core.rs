@@ -3141,13 +3141,13 @@ mod tests {
             sunshine_port: 47989,
         };
         let status = serde_json::json!({"configurationApi":1,"configuration":{
-            "herdr":{"executable":"/central/herdr"},
+            "herdr":{"executable":"/central/herdr-core"},
             "sunshine":{"address":null,"port":48123}
         }});
         let host = configured_host(&saved, &status).unwrap();
         assert_eq!(host.host, "renamed-host");
         assert_eq!(host.id, "existing-host");
-        assert_eq!(host.herdr_path.as_deref(), Some("/central/herdr"));
+        assert_eq!(host.herdr_path.as_deref(), Some("/central/herdr-core"));
         assert_eq!(host.sunshine_port, 48123);
         assert!(host.stream_host.is_none());
         assert_eq!(
@@ -3167,7 +3167,7 @@ mod tests {
         let bad_herdr = serde_json::json!({
             "configurationApi": 1,
             "configuration": {
-                "herdr": {"executable": "relative/herdr"}
+                "herdr": {"executable": "relative/herdr-core"}
             }
         });
         assert!(configured_host(&saved, &bad_herdr).is_err());
@@ -3202,9 +3202,9 @@ mod tests {
             agent: Some("claude".into()),
             title: None,
             agent_status: "blocked".into(),
-            workspace_id: "w1".into(),
-            tab_id: "w1:t1".into(),
-            pane_id: "w1:p1".into(),
+            workspace_id: "hc".into(),
+            tab_id: "hc:t1".into(),
+            pane_id: "hc:t1".into(),
             cwd: None,
             revision: 1,
             state_change_seq: 10,

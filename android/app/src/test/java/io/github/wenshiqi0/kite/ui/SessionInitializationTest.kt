@@ -5,7 +5,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SessionInitializationTest {
-    private fun agent(launching: Boolean = false) = AgentInfo("owned",null,"codex",null,"working","owned:p1",null,true,launching,!launching)
+    private fun agent(launching: Boolean = false) = AgentInfo("owned",null,"codex",null,"working","hc:owned",null,true,launching,!launching)
     @Test fun newSessionCannotUseThePreviousReadySessionToSubmit() {
         val previous = agent()
         val creating = sessionStartupPhase(true,true,previous,true,false)

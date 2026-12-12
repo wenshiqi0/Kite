@@ -293,11 +293,7 @@ export function sessionTerminators(binary: string): Record<Provider, SessionTerm
         check(ownedByRecord, "session backend is shared or its thread changed");
         if (!record.reference && loaded.length === 1)
           reference = {
-            source: isHerdrCoreHandle(pane)
-              ? "hc:codex"
-              : isDirectCodexHandle(pane)
-                ? "kite:codex"
-                : "herdr:codex",
+            source: isHerdrCoreHandle(pane) ? "hc:codex" : "kite:codex",
             agent: "codex",
             kind: "id",
             value: string(loaded[0]),

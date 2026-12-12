@@ -99,15 +99,6 @@ export function serviceLauncher(
   service: ObjectValue,
 ): string | undefined {
   if (service.name !== "Sunshine") return undefined;
-  return launcher(node, config, "Sunshine");
-}
-
-// Match only the exact old installer-owned override before unlinking it.
-export function legacyHerdrLauncher(node: string, config: string): string {
-  return launcher(node, config, "Herdr");
-}
-
-function launcher(node: string, config: string, name: "Sunshine" | "Herdr"): string {
   const quote = (value: string) => {
     check(!/[\r\n\0]/.test(value), "invalid service path");
     return `"${value
@@ -119,8 +110,8 @@ function launcher(node: string, config: string, name: "Sunshine" | "Herdr"): str
   return [
     "[Service]",
     "ExecStart=",
-    `ExecStart=${quote(node)} service-exec ${name} --config ${quote(config)}`,
-    ...(name === "Sunshine" ? ["ExecStartPre="] : []),
+    `ExecStart=${quote(node)} service-exec Sunshine --config ${quote(config)}`,
+    "ExecStartPre=",
     "",
   ].join("\n");
 }

@@ -119,13 +119,13 @@ test.skipIf(process.platform !== "linux")(
     try {
       process.env.DISPLAY = ":98765";
       delete process.env.XDG_SESSION_TYPE;
-      process.env.HERDR_PANE_ID = "owned-pane";
+      process.env.HC_TERMINAL_ID = "owned-pane";
       process.env.NOTIFY_SOCKET = "owned-notify";
       process.env.CODEX_THREAD_ID = "owned-thread";
       process.env.KITE_SESSION_ID = "owned-kite-session";
       process.env.CHROME_USER_DATA_DIR = "/owned/profile";
       const env = sessionEnvironment();
-      expect(env.HERDR_PANE_ID).toBeUndefined();
+      expect(env.HC_TERMINAL_ID).toBeUndefined();
       expect(env.NOTIFY_SOCKET).toBeUndefined();
       expect(env.CODEX_THREAD_ID).toBeUndefined();
       expect(env.KITE_SESSION_ID).toBeUndefined();

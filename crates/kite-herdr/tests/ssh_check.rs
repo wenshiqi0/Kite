@@ -1,6 +1,6 @@
 //! End-to-end bridge checks against an in-process SSH server. The server runs
 //! the probe script with a real `/bin/sh`, under a temporary HOME that may
-//! hold a fake herdr.
+//! hold a fake Herdr Core executable.
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -19,7 +19,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 const CURRENT_HERDR: &str = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'hc 0.1.23'\n";
-const OLD_HERDR: &str = "#!/bin/sh\necho 'unrelated binary'\n";
+const UNRELATED_PROGRAM: &str = "#!/bin/sh\necho 'unrelated binary'\n";
 
 struct TestHost {
     port: u16,
@@ -169,11 +169,11 @@ impl server::Handler for ShellHost {
                     serde_json::Value::Null
                 }
                 "workspace.create" => {
-                    serde_json::json!({"type":"workspace_created","workspace":{"workspace_id":"w9"},"root_pane":{"pane_id":"w9:p2"}})
+                    serde_json::json!({"type":"workspace_created","workspace":{"workspace_id":"hc"},"root_pane":{"pane_id":"hc:t2"}})
                 }
                 "agent.start" => {
-                    assert_eq!(request["params"]["pane_id"], "w9:p2");
-                    serde_json::json!({"type":"agent_started","agent":{"terminal_id":"term_900","agent":"codex","agent_status":"idle","workspace_id":"w9","tab_id":"w9:t1","pane_id":"w9:p2","revision":1,"interactive_ready":true}})
+                    assert_eq!(request["params"]["pane_id"], "hc:t2");
+                    serde_json::json!({"type":"agent_started","agent":{"terminal_id":"hc:t2","agent":"codex","agent_status":"idle","workspace_id":"hc","tab_id":"hc:t2","pane_id":"hc:t2","revision":1,"interactive_ready":true}})
                 }
                 "agent.list" => {
                     serde_json::json!({"type":"agent_list","agents":[{"terminal_id":"hc:t7","pane_id":"hc:t7","workspace_id":"hc","tab_id":"hc:t7","agent":"codex","agent_status":"idle","revision":1,"agent_session":{"source":"hc:codex","agent":"codex","kind":"id","value":"thread-a"}}]})
@@ -209,7 +209,7 @@ impl server::Handler for ShellHost {
     }
 }
 
-/// Runs the script with a minimal environment so a herdr installed on the
+/// Runs the script with a minimal environment so Herdr Core installed on the
 /// machine running the tests can't be found.
 async fn run_shell(home: &Path, script: &[u8]) -> std::process::Output {
     let mut child = tokio::process::Command::new("/bin/sh")
@@ -253,7 +253,7 @@ async fn finds_herdr_in_the_default_install_location() {
 #[tokio::test]
 async fn ignores_a_non_core_binary() {
     let host = TestHost::start(true, None).await;
-    let herdr = host.install_herdr("opt/herdr", OLD_HERDR);
+    let herdr = host.install_herdr("opt/herdr", UNRELATED_PROGRAM);
 
     let session = Session::connect_keyless(&host.target(), &AuthRegistry::loopback_for_test())
         .await
@@ -268,7 +268,7 @@ async fn ignores_a_non_core_binary() {
 #[tokio::test]
 async fn reports_a_missing_herdr() {
     let host = TestHost::start(true, None).await;
-    let missing = host.home.path().join("nowhere/herdr");
+    let missing = host.home.path().join("nowhere/herdr-core");
 
     let session = Session::connect_keyless(&host.target(), &AuthRegistry::loopback_for_test())
         .await
@@ -394,7 +394,7 @@ async fn creates_an_agent_in_the_public_pane_and_preserves_directory_text() {
         .create_workspace("kite-test", Some(directory))
         .await
         .unwrap();
-    assert_eq!(workspace, "w9");
+    assert_eq!(workspace, "hc");
     let agent = api
         .start_agent(
             &pane,
@@ -408,8 +408,8 @@ async fn creates_an_agent_in_the_public_pane_and_preserves_directory_text() {
         )
         .await
         .unwrap();
-    assert_eq!(agent.terminal_id, "term_900");
-    assert_eq!(agent.pane_id, "w9:p2");
+    assert_eq!(agent.terminal_id, "hc:t2");
+    assert_eq!(agent.pane_id, "hc:t2");
     assert!(agent.interactive_ready);
     assert!(!agent.launch_pending);
     let log = std::fs::read_to_string(host.home.path().join("api-requests.jsonl")).unwrap();
@@ -419,7 +419,7 @@ async fn creates_an_agent_in_the_public_pane_and_preserves_directory_text() {
         .collect();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0]["params"]["cwd"], directory);
-    assert_eq!(requests[1]["params"]["pane_id"], "w9:p2");
+    assert_eq!(requests[1]["params"]["pane_id"], "hc:t2");
     assert_eq!(
         requests[1]["params"]["args"],
         serde_json::json!(["--no-daemon", "-c", "check_for_update_on_startup=false"])
@@ -435,7 +435,7 @@ async fn failed_workspace_creation_is_reported_once_without_agent_launch() {
             .await
             .unwrap(),
     );
-    let api = kite_herdr::api::Api::new(session.clone(), "/test-herdr");
+    let api = kite_herdr::api::Api::new(session.clone(), "/test/herdr-core");
     let error = api
         .create_workspace("kite-test", Some("/missing"))
         .await

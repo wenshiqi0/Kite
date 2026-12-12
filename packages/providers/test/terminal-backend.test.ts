@@ -2,7 +2,16 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { catalogRead, catalogWrite, markSessionDeleted, sessionDeleted } from "../src/catalog";
+import {
+  catalogRead,
+  catalogRoot,
+  catalogWrite,
+  markSessionDeleted,
+  registryKey,
+  sessionDeleted,
+  stateDir,
+} from "../src/catalog";
+import { sessionOpen } from "../src/codex";
 import {
   detectTerminalBackend,
   isValidOwnerHandle,
@@ -132,7 +141,7 @@ test("detects backend kind (hc and herdr-core) and validates owner handles + run
   expect(detectTerminalBackend("/home/user/.local/bin/herdr-core")).toBe("herdr_core");
   expect(detectTerminalBackend("/usr/local/bin/herdr")).toBe("none");
 
-  expect(isValidOwnerHandle("w1:p1")).toBe(true);
+  expect(isValidOwnerHandle("w1:p1")).toBe(false);
   expect(isValidOwnerHandle("hc:t1")).toBe(true);
   expect(isValidOwnerHandle("codex:11111111-2222-3333-4444-555555555555")).toBe(true);
   expect(isValidOwnerHandle("../bad")).toBe(false);
@@ -152,6 +161,9 @@ test("detects backend kind (hc and herdr-core) and validates owner handles + run
     owner_id: "owner-1",
   });
   expect(() => normalizeRuntimeAttachment({ backend: "unknown", handle: "t1" })).toThrow();
+  for (const backend of ["herdr_core", "direct", "kite_harness"]) {
+    expect(() => normalizeRuntimeAttachment({ backend, handle: "w1:p1" })).toThrow();
+  }
 });
 
 test("Herdr-free none mode degrades gracefully without spawning a binary", async () => {
@@ -162,7 +174,7 @@ test("Herdr-free none mode degrades gracefully without spawning a binary", async
   const missing = await rawTerminalRequest("", {
     id: "r2",
     method: "pane.process_info",
-    params: { pane_id: "w1:p1" },
+    params: { pane_id: "hc:t1" },
   });
   expect((missing.error as Record<string, unknown>).code).toBe("not_found");
 });
@@ -421,6 +433,92 @@ console.log(JSON.stringify({id:msg.method==="terminal.send"?-1:msg.id,jsonrpc:"2
   expect(calls[3].params).toEqual({ terminal: "t69", text: "--one\n第二行", wait: false });
 });
 
+test("detached archives retain their thread and reattach by native identity on Core", async () => {
+  const env = {
+    HOME: process.env.HOME,
+    CODEX_HOME: process.env.CODEX_HOME,
+    PATH: process.env.PATH,
+  };
+  const home = mkdtempSync(join(root, "saved-"));
+  process.env.HOME = home;
+  process.env.CODEX_HOME = join(home, ".codex");
+  process.env.PATH = `${home}:${env.PATH}`;
+  try {
+    const { binary, logFile } = makeHcFixture();
+    writeFileSync(join(home, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const ref = {
+      agent: "codex",
+      source: "herdr:codex",
+      kind: "id",
+      value: "11111111-2222-3333-4444-555555555555",
+    };
+    const record = {
+      id: "a".repeat(32),
+      provider: "codex",
+      title: "Archive",
+      archived: true,
+      pane_id: "retired:slot",
+      terminal_id: "retired-terminal",
+      workspace_id: "retired",
+      reference: ref,
+      runtime: { backend: "retired", handle: "slot" },
+    };
+    const missing = {
+      ...record,
+      id: "b".repeat(32),
+      reference: { ...ref, value: crypto.randomUUID() },
+      runtime: undefined,
+    };
+    const owned = { ...missing, id: "c".repeat(32), pane_id: "unavailable:busy" };
+    writeFileSync(join(stateDir(), `${registryKey(owned.pane_id)}.json`), "{}");
+    const file = join(catalogRoot(), "sessions.json");
+    writeFileSync(
+      file,
+      JSON.stringify({ version: 1, revision: 2, sessions: [record, missing, owned] }),
+    );
+    const saved = await catalogRead();
+    for (const row of saved.sessions.slice(0, 2)) {
+      expect(row).toMatchObject({ pane_id: "", terminal_id: "", workspace_id: "", archived: true });
+      expect(row.runtime).toBeUndefined();
+    }
+    expect(saved.sessions[0]?.reference).toEqual(ref);
+    expect(JSON.parse(readFileSync(file, "utf8")).sessions[0]).toEqual(record);
+    await catalogWrite(saved);
+    await expect(sessionOpen(owned.id, binary)).rejects.toThrow(
+      "release the original backend owner",
+    );
+    for (const backend of [binary, "none"]) {
+      await expect(sessionOpen(missing.id, backend)).rejects.toThrow("saved thread unavailable");
+    }
+    await sessionOpen(record.id, binary);
+    const current = await catalogRead();
+    expect(current.sessions[0]).toMatchObject({
+      id: record.id,
+      archived: false,
+      reference: ref,
+      pane_id: "hc:t1",
+      runtime: { backend: "herdr_core", handle: "t1" },
+    });
+    expect(current.sessions[1]).toMatchObject({
+      id: missing.id,
+      archived: true,
+      reference: missing.reference,
+    });
+    expect(readFileSync(logFile, "utf8")).not.toContain('"run"');
+    await expect(
+      catalogWrite({
+        ...current,
+        sessions: [...current.sessions, { ...record, id: "d".repeat(32) }],
+      }),
+    ).rejects.toThrow("unsupported session attachment");
+  } finally {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("a connected client with a stale pane may rename but cannot undo a Core migration", async () => {
   const before = process.env.HOME;
   process.env.HOME = mkdtempSync(join(root, "cutover-"));
@@ -446,7 +544,7 @@ test("a connected client with a stale pane may rename but cannot undo a Core mig
       workspace_id: "w1",
       agent_name: "stale",
       title: "Renamed",
-      runtime: { backend: "herdr_tui", handle: "w1:p1" },
+      runtime: { backend: "retired", handle: "w1:p1" },
     };
     const { revision } = await catalogRead();
     await catalogWrite({ revision, sessions: [stale] });

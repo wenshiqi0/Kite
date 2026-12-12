@@ -6,17 +6,52 @@ import {
   catalogEnvelope,
   check,
   isChatProvider,
+  isManagedProvider,
   type ObjectValue,
   object,
   SESSION_ID,
   type SessionRecord,
   session,
+  string,
 } from "@kite/protocol";
 import { atomic, home, locked, privateDir, readJson, sha256 } from "@kite/runtime";
 import { codexThread, setCodexArchived } from "./codex-storage";
-import { isHerdrCoreHandle, isLegacyPane, normalizeRuntimeAttachment } from "./terminal-backend";
+import {
+  isRuntimeBackend,
+  isValidOwnerHandle,
+  normalizeRuntimeAttachment,
+} from "./terminal-backend";
 export const catalogRoot = () => privateDir(join(home(), ".local/share/kite"));
 export const stateDir = () => privateDir(join(home(), ".local/state/kite/codex"));
+export const registryKey = (handle: string) => sha256(handle).slice(0, 20);
+
+function unsupportedAttachment(record: SessionRecord): boolean {
+  return (
+    (!isManagedProvider(record.provider) &&
+      !!record.pane_id &&
+      !isValidOwnerHandle(record.pane_id)) ||
+    (record.runtime != null && !isRuntimeBackend(string(object(record.runtime).backend)))
+  );
+}
+
+function savedSession(row: ObjectValue): SessionRecord {
+  const record = session(row);
+  if (!unsupportedAttachment(record)) return record;
+  delete record.runtime;
+  // Keep the native thread and its metadata. An unresolved registration must
+  // still fence reopening and deletion, even though we cannot address its owner.
+  const pane = record.pane_id;
+  if (isValidOwnerHandle(pane)) return record;
+  if (
+    record.provider === "codex" &&
+    pane &&
+    existsSync(join(stateDir(), `${registryKey(pane)}.json`))
+  )
+    return record;
+  record.pane_id = record.terminal_id = record.workspace_id = record.agent_name = "";
+  return record;
+}
+
 function deletionMarkers(record: SessionRecord): string[] {
   check(SESSION_ID.test(record.id), "invalid session ID");
   const names = [`id-${record.id}`];
@@ -51,7 +86,7 @@ function diskCatalog() {
       "invalid or duplicate session ID",
     );
     ids.add(row.id);
-    if (row.provider === "claude" || isChatProvider(row.provider)) sessions.push(session(row));
+    if (row.provider === "claude" || isChatProvider(row.provider)) sessions.push(savedSession(row));
     else {
       check(
         typeof row.provider === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(row.provider),
@@ -114,15 +149,9 @@ export async function catalogWrite(value: unknown): Promise<Catalog | { conflict
       else delete record.acp_selection;
       if (previous?.handoff) record.handoff = previous.handoff;
       else if (record.handoff === undefined) delete record.handoff;
-      // An already connected client can reread the latest revision while
-      // still observing its old pane. A name or archive edit may proceed,
-      // but only a host session operation may replace a migrated attachment.
-      if (
-        previous &&
-        isHerdrCoreHandle(previous.pane_id) &&
-        (isLegacyPane(record.pane_id) ||
-          normalizeRuntimeAttachment(record.runtime)?.backend === "herdr_tui")
-      ) {
+      // A stale client may edit display metadata but cannot reattach an unsupported owner.
+      if (unsupportedAttachment(record)) {
+        check(previous, "unsupported session attachment");
         check(record.provider === previous.provider, "session provider changed");
         for (const field of [
           "reference",

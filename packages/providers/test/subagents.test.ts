@@ -127,7 +127,7 @@ test("bounded persisted outcomes survive unload, and a follow-up is not mistaken
 test("discovery failures do not detach or retarget the parent, and skip other providers", async () => {
   const agent = {
     agent: "codex",
-    pane_id: "owned:p1",
+    pane_id: "hc:owned",
     agent_session: { source: "herdr:codex", agent: "codex", kind: "id", value: parent },
   };
   const claude = { ...agent, agent: "claude" };
@@ -137,7 +137,7 @@ test("discovery failures do not detach or retarget the parent, and skip other pr
     expect(id).toBe(parent);
     throw new Error("offline");
   });
-  expect(called).toEqual(["owned:p1"]);
+  expect(called).toEqual(["hc:owned"]);
   expect(result[0]).toEqual({ ...agent, subagents: null, subagents_error: true });
   expect(result[1]).toEqual(claude);
   expect(await attachSubagents([agent], async () => undefined)).toEqual([agent]);

@@ -43,7 +43,7 @@ try {
   };
   check((await line("startup")) === "ready", "owned allocation peer unavailable");
   const fact = proc(child.pid);
-  scope = scopeName("qa:p1", child.pid, fact.started);
+  scope = scopeName("hc:qa", child.pid, fact.started);
   await call(
     "set-property",
     "--runtime",

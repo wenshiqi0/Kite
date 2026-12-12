@@ -1,4 +1,4 @@
-//! Nonblocking Codex questions use the TUI's correlated user-message envelope.
+//! Nonblocking Codex questions use Codex's correlated user-message envelope.
 use crate::{
     codex_message_text, fingerprint,
     interaction::{OptionItem, Question, QuestionPrompt},

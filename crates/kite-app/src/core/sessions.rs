@@ -1556,7 +1556,7 @@ mod tests {
         assert_eq!(saved.subagents[1].status, "done");
         assert_eq!(saved.subagents[1].parent_id, saved.subagents[0].id);
         let mut live: Agent = serde_json::from_value(serde_json::json!({
-            "terminal_id":"terminal","agent":"codex","agent_status":"working","workspace_id":"w","tab_id":"w:t1","pane_id":"w:p1","revision":1,
+            "terminal_id":"terminal","agent":"codex","agent_status":"working","workspace_id":"w","tab_id":"w:t1","pane_id":"hc:t1","revision":1,
             "agent_session":record.reference,"subagents":record.subagents.iter().map(|child| serde_json::json!({
                 "id":child.id,"parent_id":child.parent_id,"name":child.name,"task":child.task,"updated_ms":child.updated_ms,
                 "runtime_status":if child.status == "working" {"active"} else {"notLoaded"},"active_flags":[],"last_outcome":if child.status == "done" {Some("completed")}else{None},
@@ -1743,7 +1743,7 @@ mod tests {
     #[test]
     fn session_attention_survives_turn_completion_and_resolves_from_fresh_controls() {
         let mut agent: Agent = serde_json::from_value(serde_json::json!({
-            "terminal_id":"terminal", "agent_status":"done", "workspace_id":"workspace", "tab_id":"tab", "pane_id":"workspace:p1", "revision":1
+            "terminal_id":"terminal", "agent_status":"done", "workspace_id":"workspace", "tab_id":"tab", "pane_id":"hc:t1", "revision":1
         })).unwrap();
         let mut runtime = kite_agent::interaction::RuntimeState::default();
         assert_eq!(

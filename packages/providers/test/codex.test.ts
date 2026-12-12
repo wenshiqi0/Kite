@@ -52,14 +52,14 @@ test("rejects stale terminal labels after binding", async () => {
   expect(JSON.parse(readFileSync(state, "utf8")).kite_session_id).toBe("stale");
 });
 
-function agent(thread: string, pane = "parent:p1"): ObjectValue {
+function agent(thread: string, pane = "hc:parent"): ObjectValue {
   return {
     terminal_id: "parent-terminal",
     pane_id: pane,
     agent: "codex",
     agent_status: "working",
     interactive_ready: true,
-    agent_session: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+    agent_session: { source: "hc:codex", agent: "codex", kind: "id", value: thread },
   };
 }
 
@@ -75,10 +75,10 @@ test("nested Codex hook cannot replace the parent pane's history or chat target"
 });
 
 test("real thread changes and independently managed child panes keep their own identity", async () => {
-  const agents = [agent("new-parent-thread"), agent("child-thread", "child:p1")];
+  const agents = [agent("new-parent-thread"), agent("child-thread", "hc:child")];
   expect(
     await reconcileAgentSessions(agents, async (pane) =>
-      pane === "parent:p1" ? ["old-parent-thread", "new-parent-thread"] : ["child-thread"],
+      pane === "hc:parent" ? ["old-parent-thread", "new-parent-thread"] : ["child-thread"],
     ),
   ).toEqual(agents);
 });
@@ -106,7 +106,7 @@ test("external Codex terminals and other providers retain native discovery", asy
       return undefined;
     }),
   ).toEqual([external, claude]);
-  expect(inspected).toEqual(["parent:p1"]);
+  expect(inspected).toEqual(["hc:parent"]);
 });
 
 test("unsupported methods preserve the caller ID without changing Core labels", async () => {
@@ -181,9 +181,9 @@ test("reconcileAgentSessions overrides stale Herdr working status with owner thr
   expect(launching?.agent_status).toBe("working");
 });
 
-test("Track 2C generalizes paneKey and matches Codex/Claude id sessions across herdr/hc/kite sources", async () => {
+test("owner handles are validated independently of the native thread source", async () => {
   const thread = "11111111-2222-3333-4444-555555555555";
-  expect(paneKey("w1:p1")).toHaveLength(20);
+  expect(() => paneKey("retired:slot")).toThrow("invalid pane ID");
   expect(paneKey("hc:t1")).toHaveLength(20);
   expect(paneKey(`codex:${thread}`)).toHaveLength(20);
   expect(() => paneKey("../bad")).toThrow("invalid pane ID");

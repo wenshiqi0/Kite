@@ -51,7 +51,14 @@ import {
   optionalObject,
   requirePrivateSocket,
 } from "@kite/runtime/socket";
-import { catalogRead, catalogRoot, patchSession, sessionLock, stateDir } from "./catalog";
+import {
+  catalogRead,
+  catalogRoot,
+  patchSession,
+  registryKey,
+  sessionLock,
+  stateDir,
+} from "./catalog";
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
 import { harnessDirectory, harnessInfo, openHarness } from "./harness";
 import { hcRequest } from "./herdr-core";
@@ -63,7 +70,6 @@ import {
   hcRawId,
   isDirectCodexHandle,
   isHerdrCoreHandle,
-  isLegacyPane,
   isValidOwnerHandle,
   rawTerminalRequest,
   runtimeAttachmentFromAgent,
@@ -76,7 +82,7 @@ export interface Registry extends OwnerIdentity {
 }
 export function paneKey(pane: string): string {
   check(isValidOwnerHandle(pane), "invalid pane ID");
-  return sha256(pane).slice(0, 20);
+  return registryKey(pane);
 }
 export const registryPath = (pane: string) => join(stateDir(), `${paneKey(pane)}.json`);
 export const ownerLock = (pane: string) => join(stateDir(), `${paneKey(pane)}.lock`);
@@ -125,7 +131,12 @@ export async function reconcileAgentSessions(
 ): Promise<ObjectValue[]> {
   return Promise.all(
     agents.map(async (agent) => {
-      if (agent.agent !== "codex" || typeof agent.pane_id !== "string") return agent;
+      if (
+        agent.agent !== "codex" ||
+        typeof agent.pane_id !== "string" ||
+        !isValidOwnerHandle(agent.pane_id)
+      )
+        return agent;
       const pane = agent.pane_id;
       const reference = agent.agent_session ? object(agent.agent_session) : undefined,
         reported = reference?.agent === "codex" && reference.kind === "id" ? reference.value : null;
@@ -200,13 +211,7 @@ export async function reconcileAgentSessions(
         };
       }
       const reconciled = status ? codexAgentStatus(status, agent.agent_status) : undefined;
-      const source =
-        optionalString(reference?.source) ||
-        (isHerdrCoreHandle(pane)
-          ? "hc:codex"
-          : isDirectCodexHandle(pane)
-            ? "kite:codex"
-            : "herdr:codex");
+      const source = isHerdrCoreHandle(pane) ? "hc:codex" : "kite:codex";
       return {
         ...agent,
         ...(reconciled ? { agent_status: reconciled } : {}),
@@ -246,9 +251,7 @@ export async function api(binary: string, method: string, params: Json): Promise
   if (result.error) throw new Error(`herdr ${JSON.stringify(result.error)}`);
   return object(result.result);
 }
-// Provider environment and resource ownership are independent. A Core pane
-// has no HERDR_* hooks but its shell must enter the scope before starting the
-// foreground TUI, so both are covered during the first five-minute interval.
+// Enter the Core shell's resource scope before the foreground client starts.
 export function budgetedCodexCommand(pane: string, binary: string, launch: string[]): string[] {
   if (detectTerminalBackend(binary) === "herdr_core" && isHerdrCoreHandle(pane)) {
     return selfCommand(
@@ -270,7 +273,6 @@ export async function ensure(
   binary: string,
   explicitCwd?: string,
 ): Promise<Registry> {
-  check(!isLegacyPane(pane), "reopen the saved session using its Kite ID");
   try {
     return readRegistry(pane);
   } catch {
@@ -439,7 +441,7 @@ async function createOwnedThread(pane: string, cwd: string, title: string): Prom
     );
     check(UUID.test(thread), "invalid new Codex thread identity");
     // Naming persists an otherwise empty legacy rollout. Keep the creating
-    // connection alive until this succeeds so the TUI can resume it immediately.
+    // connection alive until this succeeds so the foreground client can resume it immediately.
     await rpc.call("thread/name/set", { threadId: thread, name: title || "Kite" }, 10_000);
     const saved = object(
       object(await rpc.call("thread/read", { threadId: thread, includeTurns: false }, 10_000))
@@ -676,6 +678,11 @@ export async function sessionOpen(
     let record: SessionRecord =
       handoff && !found.handoff ? await patchSession(id, { handoff }) : found;
     const provider = record.provider;
+    const previousPane = record.pane_id;
+    check(
+      isManagedProvider(provider) || !previousPane || isValidOwnerHandle(previousPane),
+      "release the original backend owner before reopening",
+    );
     const thread = codexThread(record);
     if (thread)
       await locked(join(catalogRoot(), "sessions.lock"), () => setCodexArchived(thread, false));
@@ -706,14 +713,9 @@ export async function sessionOpen(
       "backend is not installed or connected",
     );
     const backendKind = detectTerminalBackend(binary);
-    // An open owner still belongs to its original terminal backend. A cutover
-    // must drain it there; a new pane is never proof the old owner disappeared.
-    const previousPane = record.pane_id;
     const crossesBackend =
       previousPane &&
-      (isLegacyPane(previousPane) ||
-        (isHerdrCoreHandle(previousPane) && backendKind !== "herdr_core") ||
-        (isDirectCodexHandle(previousPane) && backendKind !== "none"));
+      (isHerdrCoreHandle(previousPane) ? backendKind !== "herdr_core" : backendKind !== "none");
     if (crossesBackend && provider === "codex" && existsSync(registryPath(previousPane))) {
       const previous = object(readJson(registryPath(previousPane)));
       check(
@@ -739,20 +741,18 @@ export async function sessionOpen(
         record.pane_id && isDirectCodexHandle(record.pane_id)
           ? record.pane_id
           : `codex:${record.reference?.kind === "id" && UUID.test(record.reference.value) ? record.reference.value : fallbackUuid}`;
+      let ref = record.reference;
+      if (ref) check(ref.kind === "id" && UUID.test(ref.value), "invalid Codex session reference");
+      const missing = ref && !codexHistoryFiles(ref.value).length;
+      if (missing)
+        check(previousPane && !crossesBackend, "saved thread unavailable on this terminal");
       const info = await ensure(directHandle, "none", record.cwd ?? undefined);
       await noteSessionOpen(directHandle);
       await reserveExisting(info);
-      let ref = record.reference;
-      if (ref) {
-        check(ref.kind === "id" && UUID.test(ref.value), "invalid Codex session reference");
-        if (!codexHistoryFiles(ref.value).length) {
-          check(!crossesBackend, "saved thread unavailable during terminal migration");
-          const loaded = array(
-            object(await backendRpc(directHandle, "thread/loaded/list", {})).data,
-          );
-          check(!loaded.includes(ref.value), "unpersisted session is still loaded");
-          ref = null;
-        }
+      if (ref && missing) {
+        const loaded = array(object(await backendRpc(directHandle, "thread/loaded/list", {})).data);
+        check(!loaded.includes(ref.value), "unpersisted session is still loaded");
+        ref = null;
       }
       if (!ref) {
         const createdThread = await createOwnedThread(
@@ -861,7 +861,7 @@ export async function sessionOpen(
         "invalid Codex session reference",
       );
       if (!codexHistoryFiles(reference.value).length) {
-        check(!crossesBackend, "saved thread unavailable during terminal migration");
+        check(previousPane && !crossesBackend, "saved thread unavailable on this terminal");
         if (owner && oldPane)
           check(
             !array(object(await backendRpc(oldPane, "thread/loaded/list", {})).data).includes(

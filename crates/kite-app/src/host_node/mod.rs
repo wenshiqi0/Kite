@@ -86,10 +86,6 @@ pub struct Config {
     pub backend: PathBuf,
     #[serde(default)]
     pub herdr: PathBuf,
-    /// Exact path previously advertised to still-connected SSH clients. Used
-    /// only as a routing hint. The executable always comes from current config.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_terminal_path: Option<PathBuf>,
     pub bun: PathBuf,
     pub systemctl: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,10 +117,6 @@ impl Config {
             || (!self.herdr.as_os_str().is_empty()
                 && self.herdr.as_os_str() != "none"
                 && !self.herdr.is_absolute())
-            || self
-                .previous_terminal_path
-                .as_ref()
-                .is_some_and(|p| !p.is_absolute())
             || !self.bun.is_absolute()
             || !self.systemctl.is_absolute()
             || self
@@ -778,13 +770,13 @@ impl Node {
     }
     fn command(&self, request: &NodeRequest) -> Result<Command> {
         let config = self.config.current()?;
-        let args = validate_args(&config, request)?;
+        validate_args(&config, request)?;
         let mut command = Command::new(&self.config.bun);
         command.arg(&self.config.backend);
         if request.method == "herdr-api" {
             command.arg("herdr-api");
         }
-        command.args(args);
+        command.args(&request.args);
         command.envs(&config.environment);
         command
             .env(
@@ -1238,37 +1230,23 @@ pub(super) fn effective_herdr_arg(config: &Config) -> String {
     }
 }
 
-fn terminal_argument(config: &Config, arg: &str) -> Result<String> {
+fn is_allowed_herdr_arg(config: &Config, arg: &str) -> bool {
     if arg.is_empty() || arg == "none" {
-        return Ok(arg.into());
+        return true;
     }
-    // Existing connections cache the executable until reconnect. Never run or
-    // resolve the old path, even if a different program now occupies it.
-    if config
-        .previous_terminal_path
-        .as_ref()
-        .is_some_and(|p| p.as_os_str() == arg && p.is_absolute())
-    {
-        let current = effective_herdr_arg(config);
-        if current != "none" {
-            return Ok(current);
-        }
-    } else if let Ok(requested) = fs::canonicalize(arg)
-        && trusted_hc_candidates(config).contains(&requested)
-    {
-        return Ok(arg.into());
-    }
-    Err(Error::Protocol("unconfigured terminal binary"))
+    let Ok(requested) = fs::canonicalize(arg) else {
+        return false;
+    };
+    trusted_hc_candidates(config).contains(&requested)
 }
 
-fn validate_args(config: &Config, request: &NodeRequest) -> Result<Vec<String>> {
+fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
     if request.args.len() > 32
         || request.args.iter().map(String::len).sum::<usize>() > 8192
         || request.args.iter().any(|s| s.contains('\0'))
     {
         return Err(Error::Protocol("invalid argument size"));
     }
-    let mut args = request.args.clone();
     if request.method == "backend" {
         if !matches!(
             request.args.first().map(String::as_str),
@@ -1336,20 +1314,22 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<Vec<String>> 
             {
                 return Err(Error::Protocol("backend option denied"));
             }
-            if flag == "--herdr" {
-                args[i + 1] = terminal_argument(config, &request.args[i + 1])?;
+            if flag == "--herdr" && !is_allowed_herdr_arg(config, &request.args[i + 1]) {
+                return Err(Error::Protocol("unconfigured terminal binary"));
             }
             i += 2;
         }
     } else if request.method == "herdr-api" {
-        if request.args.len() != 2 || request.args[0] != "--herdr" {
-            return Err(Error::Protocol("invalid terminal bridge arguments"));
+        if request.args.len() != 2
+            || request.args[0] != "--herdr"
+            || !is_allowed_herdr_arg(config, &request.args[1])
+        {
+            return Err(Error::Protocol("unconfigured terminal binary"));
         }
-        args[1] = terminal_argument(config, &request.args[1])?;
     } else {
         return Err(Error::Protocol("invalid bridge method"));
     }
-    Ok(args)
+    Ok(())
 }
 async fn bounded_output(command: Command) -> Result<Vec<u8>> {
     bounded_output_with_timeout(command, Duration::from_secs(15)).await
@@ -1448,7 +1428,6 @@ mod tests {
             socket: root.join("node/host.sock"),
             backend: root.join("adapter.py"),
             herdr: PathBuf::from("/bin/sh"),
-            previous_terminal_path: None,
             bun: PathBuf::from("/usr/bin/python3"),
             systemctl: PathBuf::from("/usr/bin/false"),
             launchctl: None,
@@ -1459,39 +1438,6 @@ mod tests {
             sunshine: None,
             environment: BTreeMap::new(),
         }
-    }
-    #[test]
-    fn cached_terminal_paths_are_routed_only_to_the_verified_current_executable() {
-        let root = tempfile::tempdir().unwrap();
-        let mut config = config(root.path());
-        let current = root.path().join("herdr-core");
-        let old = root.path().join("retired");
-        let old_arg = old.to_string_lossy().into_owned();
-        fs::write(&current, "#!/bin/sh\necho 'hc 0.1.23'\n").unwrap();
-        fs::set_permissions(&current, fs::Permissions::from_mode(0o700)).unwrap();
-        config.herdr = current.clone();
-        let mut terminal = NodeRequest::new("herdr-api");
-        terminal.args = vec!["--herdr".into(), old_arg.clone()];
-        assert!(validate_args(&config, &terminal).is_err());
-        config.previous_terminal_path = Some(old);
-        let expected = fs::canonicalize(&current)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        assert_eq!(validate_args(&config, &terminal).unwrap()[1], expected);
-        let mut facts = NodeRequest::new("backend");
-        facts.args = vec!["session-facts".into(), "--herdr".into(), old_arg.clone()];
-        assert_eq!(validate_args(&config, &facts).unwrap()[2], expected);
-        facts.args = vec!["history".into(), "--file".into(), old_arg.clone()];
-        assert_eq!(validate_args(&config, &facts).unwrap()[2], old_arg);
-        terminal.args[1].push_str("-other");
-        assert!(validate_args(&config, &terminal).is_err());
-        terminal.args[1] = old_arg;
-        config.herdr = "none".into();
-        assert!(validate_args(&config, &terminal).is_err());
-        config.herdr = current.clone();
-        fs::remove_file(current).unwrap();
-        assert!(validate_args(&config, &terminal).is_err());
     }
     #[test]
     fn untrusted_bridge_requests_cannot_choose_executables_or_options() {

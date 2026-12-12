@@ -65,7 +65,7 @@ const node = Bun.spawn([binary, "serve", "--config", config], {
     NOTIFY_SOCKET: "/owned-not-a-manager",
     LISTEN_FDS: "99",
     CODEX_THREAD_ID: "owned-not-a-real-thread",
-    HERDR_ENV: "1",
+    HC_SESSION: "1",
   },
   stdin: "ignore",
   stdout: "ignore",

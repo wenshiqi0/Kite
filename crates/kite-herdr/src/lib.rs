@@ -55,7 +55,7 @@ impl TerminalBackendCheck {
 pub struct BridgeCheck {
     pub herdr_path: String,
     pub capability: String,
-    /// First line of `herdr --version`, if it printed one.
+    /// First line of `herdr-core --version`, if it printed one.
     pub version: Option<String>,
 }
 
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn quotes_explicit_paths() {
-        assert_eq!(shell_quote("/opt/it's/herdr"), r"'/opt/it'\''s/herdr'");
+        assert_eq!(shell_quote("/opt/it's/hc"), r"'/opt/it'\''s/hc'");
         assert!(hc_probe_script(Some("/x/hc")).contains("emit '/x/hc'"));
     }
 }

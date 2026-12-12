@@ -12,8 +12,8 @@
 
 | 路径 | 实施内容 | 不足时的处理 |
 | --- | --- | --- |
-| Herdr 管理的 TUI | 验证所用 Herdr 版本真实接受 `agent.start.kind=acme`，能发现稳定 `agent_session`、接收 `agent.prompt` 并读取状态；补 Kite 的历史/能力适配 | Herdr 不支持该 kind 时，先实现上游集成或另立主机 owner 路径；只修改 Kite 白名单不能使它可用 |
-| provider 自有结构化服务 | 在主机管理明确归属的进程/socket，将其协议适配到 Kite 消息、运行状态和操作；TUI 与 Kite 若共享一个会话，应连接同一 owner | 不要求 provider 实现 Codex 的 `thread/*`、`turn/*`；无等价能力时明确声明限制 |
+| Herdr Core 托管的终端程序 | 验证 Core 可以启动并识别目标进程，补齐原生线程标识、历史、提示提交和状态读取 | 必须能区分活跃程序和退出后留下的空闲 shell |
+| provider 自有结构化服务 | 在主机管理明确归属的进程/socket，将其协议适配到 Kite 消息、运行状态和操作；终端程序与 Kite 若共享一个会话，应连接同一 owner | 不要求 provider 实现 Codex 的 `thread/*`、`turn/*`；无等价能力时明确声明限制 |
 
 只有进程和终端输入、没有可关联的会话与历史时，最多声明终端接入；不能把它列为结构化聊天已完成。新增外部协议或核心依赖按既有 RFC 规则评估。
 

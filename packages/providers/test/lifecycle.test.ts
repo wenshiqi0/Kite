@@ -67,7 +67,7 @@ function owned(r: SessionRecord): LifecycleFact {
     persisted: true,
     activity: "owned-activity",
     last_activity_ms: 1,
-    tui_pid: null,
+    foreground_pid: null,
   };
 }
 function adapter(fact: LifecycleFact, release: () => void = () => {}): HarnessLifecycle {
@@ -167,12 +167,12 @@ test("Codex archives sync only for released sessions and restore the original th
         } satisfies SessionRecord,
       };
     };
-    const finished = makeRecord("a", "w1:p1");
-    const running = makeRecord("b", "w2:p1");
-    const owned = makeRecord("c", "w3:p1");
-    const shared = makeRecord("d", "w4:p1");
+    const finished = makeRecord("a", "hc:t1");
+    const running = makeRecord("b", "hc:t2");
+    const owned = makeRecord("c", "hc:t3");
+    const shared = makeRecord("d", "hc:t4");
     const alias = { ...shared.record, id: "e".repeat(32), archived: false };
-    writeFileSync(registryPath("w3:p1"), "{}");
+    writeFileSync(registryPath("hc:t3"), "{}");
     writeFileSync(
       join(root, "codex"),
       `#!/bin/sh
@@ -188,7 +188,11 @@ mv "$CODEX_HOME/$from/"*"-$2.jsonl" "$CODEX_HOME/$to/"
     );
     const herdr = join(root, "herdr-core");
     const writeAgent = (record: SessionRecord) => {
-      const agent = { address: "t1", agent: "codex", agent_session: record.reference };
+      const agent = {
+        address: record.pane_id?.slice(3),
+        agent: "codex",
+        agent_session: record.reference,
+      };
       writeFileSync(
         herdr,
         `#!${process.execPath}
@@ -475,7 +479,7 @@ test("cascadeArchivedLocalChildren stops local archived or deleted parents' desc
 test("reapOrphanedCodexOwners prunes dead v1 registries and broken socket symlinks while preserving malformed files", async () => {
   const dir = stateDir();
   const runtimeDir = privateDir(join(root, "runtime-kite"));
-  const deadPane = "w99:p1";
+  const deadPane = "hc:t99";
   const deadSock = join(runtimeDir, `codex-${paneKey(deadPane)}.sock`);
   symlinkSync(join(root, "missing-target.sock"), deadSock);
   writeFileSync(
@@ -506,7 +510,7 @@ test("codexLifecycleFact handles pane_not_found, empty archived subtasks, and ow
   const codexHome = process.env.CODEX_HOME;
   process.env.CODEX_HOME = join(root, "codex-home");
   const sessionsDir = privateDir(join(process.env.CODEX_HOME, "sessions"));
-  const pane = "w5S:p1";
+  const pane = "hc:t5S";
   const socket = join(privateDir(join(root, "sock")), `codex-${paneKey(pane)}.sock`);
   const parentThread = crypto.randomUUID();
   const subagentThread = crypto.randomUUID();
@@ -640,7 +644,7 @@ esac
       writeFileSync(hc, `#!/bin/sh\necho '${JSON.stringify(info)}'\n`, { mode: 0o700 });
       const snap = await codexLifecycleFact(coreRecord, hc, shellRows);
       expect(snap.idle).toBe(known);
-      expect(snap.tui_pid).toBeNull();
+      expect(snap.foreground_pid).toBeNull();
     }
 
     // Case 2: Archived parent with owned native subagent loaded & idle
@@ -834,7 +838,7 @@ test("notificationFacts covers codex, antigravity, ply, dsh, and claude with acc
       id: "4".repeat(32),
       provider: "codex",
       title: "Codex session",
-      pane_id: "w1:p1",
+      pane_id: "hc:t1",
       terminal_id: "term-codex",
       archived: false,
       reference: { source: "herdr:codex", agent: "codex", kind: "id", value: codexThreadId },
@@ -871,7 +875,7 @@ test("notificationFacts covers codex, antigravity, ply, dsh, and claude with acc
       id: "5".repeat(32),
       provider: "claude",
       title: "Claude session",
-      pane_id: "w2:p1",
+      pane_id: "hc:t2",
       terminal_id: "term-claude",
       archived: false,
       reference: { source: "herdr:claude", agent: "claude", kind: "path", value: claudeFile },
@@ -898,7 +902,7 @@ test("notificationFacts covers codex, antigravity, ply, dsh, and claude with acc
       {
         agent: "codex",
         terminal_id: "term-codex",
-        pane_id: "w1:p1",
+        pane_id: "hc:t1",
         agent_status: "working",
         state_change_seq: 7,
         agent_session: codexRecord.reference,
@@ -906,7 +910,7 @@ test("notificationFacts covers codex, antigravity, ply, dsh, and claude with acc
       {
         agent: "claude",
         terminal_id: "term-claude",
-        pane_id: "w2:p1",
+        pane_id: "hc:t2",
         agent_status: "blocked",
         state_change_seq: 9,
         agent_session: claudeRecord.reference,
@@ -914,7 +918,7 @@ test("notificationFacts covers codex, antigravity, ply, dsh, and claude with acc
       {
         agent: "codex",
         terminal_id: "",
-        pane_id: "w3:p1",
+        pane_id: "hc:t3",
         agent_status: "working",
         state_change_seq: 1,
         agent_session: null,

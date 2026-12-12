@@ -17,7 +17,7 @@ import { parseArgs } from "node:util";
 import { array, check, type ObjectValue, object, parse, string } from "@kite/protocol";
 import { atomicBytes, sha256, sleep } from "@kite/runtime";
 import { type Command, command } from "./command";
-import { legacyHerdrLauncher, serviceLauncher, unifyConfiguration } from "./configuration";
+import { serviceLauncher, unifyConfiguration } from "./configuration";
 
 export const APP_ID = "io.github.wenshiqi0.Kite.Host";
 export const digest = (path: string): string => sha256(readFileSync(path));
@@ -133,12 +133,12 @@ export function configuration(
 ): ObjectValue {
   check(["auto", "hc", "none"].includes(mode), "invalid terminal backend");
   const configureTerminal = (config: ObjectValue) => {
-    // Drop the old unit dependency on upgrade. Externally owned services
-    // keep their independent lifetime.
+    const saved = typeof config.herdr === "string" ? config.herdr : undefined;
+    // The terminal runs on demand. Do not start its external service with Kite Node.
+    const terminalUnit = saved && isAbsolute(saved) ? `${basename(saved)}.service` : undefined;
     const services = array(config.services)
       .map(object)
-      .filter((s) => s.name !== "Herdr");
-    const saved = typeof config.herdr === "string" ? config.herdr : undefined;
+      .filter((service) => !service.external || service.unit !== terminalUnit);
     if (mode === "none" || (mode === "auto" && (saved === "none" || saved === "")))
       return { ...config, herdr: "none", services };
     const managed = join(home, ".local/lib/kite/core/0.1.23/herdr-core");
@@ -157,8 +157,6 @@ export function configuration(
       "install Herdr Core using kite-setup host",
     );
     check(["hc", "herdr-core"].includes(basename(binary)), "terminal backend path mismatch");
-    // Existing SSH clients cache the original path until they reconnect.
-    if (saved && isAbsolute(saved) && saved !== binary) config.previous_terminal_path = saved;
     return { ...config, herdr: binary, services };
   };
   const path = join(home, ".config/kite/node.json"),
@@ -322,16 +320,6 @@ export async function install(
     }
   }
   atomicBytes(configPath, Buffer.from(`${JSON.stringify(config, null, 2)}\n`));
-  {
-    // Restore the external unit's own ExecStart. A leftover service-exec drop-in
-    // would otherwise run the newly selected backend inside the legacy unit.
-    const dropIn = join(home, ".config/systemd/user/herdr.service.d/50-kite-configuration.conf");
-    if (
-      existsSync(dropIn) &&
-      readFileSync(dropIn, "utf8") === legacyHerdrLauncher(nodeLink, configPath)
-    )
-      unlinkSync(dropIn);
-  }
   for (const service of services) {
     if (service.name === "Sunshine" && !config.sunshine) continue;
     const launcher = serviceLauncher(nodeLink, configPath, service);

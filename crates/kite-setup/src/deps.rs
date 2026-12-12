@@ -95,7 +95,7 @@ pub fn ensure_core(home: &Path) -> Result<(PathBuf, String, bool)> {
     atomic_write(
         &launcher,
         br#"#!/bin/sh
-unset HC_TERMINAL_ID HC_SOCKET HERDR_SOCKET_PATH HERDR_PANE_ID
+unset HC_TERMINAL_ID HC_SOCKET
 export HC_SESSION=kite
 exec "${0%/*}/core-bin" "$@"
 "#,

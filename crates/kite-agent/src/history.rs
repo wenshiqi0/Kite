@@ -33,7 +33,7 @@ pub struct History {
 }
 
 pub fn key(reference: &AgentSession) -> String {
-    // Keep the original TUI cache and settings key when a native thread moves.
+    // Keep the cache and settings key stable when a native thread moves.
     let source = if reference.kind == "id"
         && matches!(reference.agent.as_str(), "codex" | "claude")
         && is_portable_source(&reference.source)

@@ -128,7 +128,12 @@ pub(super) fn cli(args: &[String]) -> Result<NodeRequest> {
 pub(super) async fn brief(config: &Config, params: &Value) -> Result<Value> {
     let (session_id, requested_herdr) = validate_brief_params(params)?;
     let herdr_arg = match requested_herdr {
-        Some(value) => terminal_argument(config, &value)?,
+        Some(value) => {
+            if !is_allowed_herdr_arg(config, &value) {
+                return Err(Error::Protocol("unconfigured terminal binary"));
+            }
+            value
+        }
         None => effective_herdr_arg(config),
     };
 

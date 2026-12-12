@@ -71,9 +71,6 @@ pub struct SessionHandoffOrigin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeBackend {
-    /// Kept solely to round-trip saved session catalogs during migration.
-    #[serde(rename = "herdr_tui")]
-    LegacyPane,
     HerdrCore,
     KiteHarness,
     Direct,
@@ -100,41 +97,51 @@ pub struct GitWorkspace {
     pub write_locked: bool,
 }
 
-fn runtime_from_agent(agent: &Agent, previous: Option<&RuntimeAttachment>) -> RuntimeAttachment {
-    let source = agent
-        .agent_session
-        .as_ref()
-        .map(|reference| reference.source.as_str())
-        .unwrap_or_default();
+fn runtime_from_agent(
+    agent: &Agent,
+    previous: Option<&RuntimeAttachment>,
+) -> Option<RuntimeAttachment> {
     let raw_handle = if !agent.pane_id.is_empty() {
         agent.pane_id.as_str()
     } else {
         agent.terminal_id.as_str()
     };
-    let backend = if source == "kite:harness" || raw_handle.starts_with("kite-harness-") {
-        RuntimeBackend::KiteHarness
-    } else if source.starts_with("hc:")
-        || raw_handle.starts_with("hc:")
-        || agent.terminal_id.starts_with("hc:")
+    // The handle identifies the current owner. The history source can outlive it.
+    let (backend, handle) = if raw_handle.starts_with("kite-harness-") {
+        (RuntimeBackend::KiteHarness, raw_handle)
+    } else if let Some(id) = raw_handle
+        .strip_prefix("hc:")
+        .or_else(|| agent.terminal_id.strip_prefix("hc:"))
     {
-        RuntimeBackend::HerdrCore
+        (RuntimeBackend::HerdrCore, id)
+    } else if raw_handle.starts_with("codex:") {
+        (RuntimeBackend::Direct, raw_handle)
     } else {
-        RuntimeBackend::Direct
+        return None;
     };
-    let handle = if backend == RuntimeBackend::HerdrCore {
-        raw_handle
-            .strip_prefix("hc:")
-            .unwrap_or(raw_handle)
-            .to_owned()
-    } else {
-        raw_handle.to_owned()
-    };
-    RuntimeAttachment {
+    Some(RuntimeAttachment {
         backend,
-        handle,
+        handle: handle.to_owned(),
         workspace_id: (!agent.workspace_id.is_empty()).then(|| agent.workspace_id.clone()),
         owner_id: previous.and_then(|rt| rt.owner_id.clone()),
+    })
+}
+
+// A saved provider thread remains usable when its optional runtime is unavailable.
+fn saved_runtime<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RuntimeAttachment>, D::Error> {
+    let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if let Some(backend @ serde_json::Value::String(_)) = value.get("backend")
+        && RuntimeBackend::deserialize(backend).is_err()
+    {
+        return Ok(None);
     }
+    RuntimeAttachment::deserialize(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -170,7 +177,11 @@ pub struct Record {
     pub subagents: Vec<crate::subagents::Subagent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<SessionDelegation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "saved_runtime",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub runtime: Option<RuntimeAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_workspace: Option<GitWorkspace>,
@@ -330,7 +341,7 @@ impl<'a> Repository<'a> {
                 record.pane_id = agent.pane_id.clone();
                 record.workspace_id = agent.workspace_id.clone();
                 record.agent_name = agent.name.clone().unwrap_or_default();
-                record.runtime = Some(runtime_from_agent(agent, record.runtime.as_ref()));
+                record.runtime = runtime_from_agent(agent, record.runtime.as_ref());
                 if let Some(children) = &agent.subagents {
                     record.subagents = children.iter().cloned().map(Into::into).collect();
                 }
@@ -538,6 +549,21 @@ mod tests {
         assert!(draft.agent_name.is_empty());
     }
     #[test]
+    fn unavailable_runtime_does_not_hide_history_or_mask_malformed_known_attachments() {
+        let mut wire = serde_json::json!({
+            "id":"saved", "provider":"codex", "created_ms":1, "updated_ms":2,
+            "reference":{"source":"herdr:codex","agent":"codex","kind":"id","value":"original"},
+            "runtime":{"backend":"retired","handle":"unused"},
+            "archived":true
+        });
+        let saved: Record = serde_json::from_value(wire.clone()).unwrap();
+        assert!(saved.runtime.is_none() && saved.archived);
+        assert_eq!(saved.reference.unwrap().value, "original");
+        wire["runtime"] = serde_json::json!({"backend":"herdr_core"});
+        assert!(serde_json::from_value::<Record>(wire).is_err());
+    }
+
+    #[test]
     fn provider_is_part_of_session_identity_and_drafts_are_not_provider_history() {
         let a = AgentSession {
             source: "herdr:codex".into(),
@@ -611,6 +637,16 @@ mod tests {
         }))
         .unwrap();
         assert!(restored.matches(&hc_agent));
+        let mut moved = hc_agent.clone();
+        moved.pane_id = "codex:22222222-3333-4444-5555-666666666666".into();
+        moved.terminal_id = moved.pane_id.clone();
+        assert_eq!(
+            runtime_from_agent(&moved, None).unwrap().backend,
+            RuntimeBackend::Direct
+        );
+        moved.pane_id = "unsupported".into();
+        moved.terminal_id.clear();
+        assert!(runtime_from_agent(&moved, None).is_none());
         assert_eq!(restored.id, original_id);
 
         let wrong_provider: Agent = serde_json::from_value(serde_json::json!({

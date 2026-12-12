@@ -101,6 +101,7 @@ export function sessionEnvironment(): NodeJS.ProcessEnv {
   check(env.XDG_SESSION_TYPE !== "wayland", "wayland_session_unsupported");
   for (const key of Object.keys(env))
     if (
+      key.startsWith("HC_") ||
       key.startsWith("HERDR_") ||
       [
         "NOTIFY_SOCKET",

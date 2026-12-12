@@ -213,41 +213,43 @@ test("first-time configuration adopts desktop environment and seeded Sunshine se
   });
 });
 
-test("automatic upgrades replace the retired runtime and preserve explicit none", () => {
+test("upgrades use Core on demand, preserve other services and respect explicit none", () => {
   const f = fixture();
   const input = {
     configuration_version: 1,
     node_id: "stable",
     socket: "/private/host",
-    herdr: "/old/herdr",
+    herdr: "/old/terminal",
     services: [
-      { name: "Herdr", unit: "herdr.service", external: true },
+      { name: "Terminal", unit: "terminal.service", external: true },
+      { name: "Worker", unit: "worker.service", external: true },
       { name: "Sunshine", unit: "sunshine.service", external: true },
     ],
     environment: {},
   };
   writeFileSync(f.config, JSON.stringify(input));
   const core = join(f.home, ".local/bin/herdr-core");
-  const tui = join(f.home, ".local/bin/herdr");
+  const invalid = join(f.home, ".local/bin/unrelated");
   writeFileSync(core, "");
-  writeFileSync(tui, "");
+  writeFileSync(invalid, "");
   const which = (name: string) => (name === "bun" ? process.execPath : null);
   const next = configuration(f.home, (name) => (name === "herdr-core" ? core : which(name)));
   expect(next).toMatchObject({
     node_id: "stable",
     herdr: core,
-    previous_terminal_path: input.herdr,
-    services: [input.services[1]],
+    services: input.services.slice(1),
   });
   writeFileSync(f.config, JSON.stringify(next));
   expect(configuration(f.home, which, {})).toEqual(next);
   expect(configuration(f.home, which, {}, "none")).toMatchObject({
     node_id: "stable",
     herdr: "none",
-    services: [input.services[1]],
+    services: input.services.slice(1),
   });
-  expect(() => configuration(f.home, which, {}, "herdr", tui)).toThrow("invalid terminal backend");
+  expect(() => configuration(f.home, which, {}, "unsupported", invalid)).toThrow(
+    "invalid terminal backend",
+  );
   writeFileSync(f.config, JSON.stringify({ ...next, herdr: "none" }));
   expect(configuration(f.home, which, {}).herdr).toBe("none");
-  expect(() => configuration(f.home, which, {}, "hc", tui)).toThrow("mismatch");
+  expect(() => configuration(f.home, which, {}, "hc", invalid)).toThrow("mismatch");
 });
