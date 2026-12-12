@@ -920,27 +920,42 @@ class WorkspaceRefinementPresentationTest {
     }
 
     @Test fun modelNameHasItsOwnRowWhenEffortAndSpeedAreAvailable() {
-        val name = "GPT-6.3 Astra (extended context preview)"
-        val model = ChatModelInfo("astra", name, "", listOf("high", "max"), "high", listOf("text"))
+        val model = ChatModelInfo("astra", "GPT-6.3 Astra", "", listOf("high", "max"), "high", listOf("text"))
+        val longModel = model.copy(model = "long", name = "Qwen3-Coder-480B-A35B-Instruct")
         val speed = SessionSettingInfo("service_tier", "Speed", "default", listOf(SettingChoiceInfo("default", "Standard")))
-        val composer = ComposerInfo(true, false, "", listOf(model), model.model, "max", emptyList(), usage(),
-            SkillDraftInfo(emptyList(), emptyList(), true, false, ""), listOf(speed))
+        val composer = androidx.compose.runtime.mutableStateOf(ComposerInfo(
+            true, false, "", listOf(model, longModel), model.model, "max", emptyList(), usage(),
+            SkillDraftInfo(emptyList(), emptyList(), true, false, ""), listOf(speed),
+        ))
         val permissions = listOf(
             SessionSettingInfo("approval_policy", "Approval", "never", listOf(SettingChoiceInfo("never", "Never"))),
             SessionSettingInfo("sandbox_mode", "Access", "danger-full-access", listOf(SettingChoiceInfo("danger-full-access", "Full"))),
         )
         overlay({
             ModelSettingsDialog(onClose = {}) {
-                HarnessModelChoices(composer, true, selectSpeed = {}) { _, _ -> }
+                HarnessModelChoices(composer.value, true, selectSpeed = {}) { id, effort ->
+                    composer.value = composer.value.copy(model = id, effort = effort)
+                }
                 SessionPermissionControls(permissions, true) { _, _ -> }
-                AccountUsageAccess(composer.usage) {}
+                AccountUsageAccess(composer.value.usage) {}
             }
         }) {
-            waitFor("Model, reasoning and speed") { find(text = name) != null && find(text = "速度 · 标准") != null }
+            waitFor("Model, reasoning and speed") { find(text = model.name) != null && find(text = "速度 · 标准") != null }
             fun rect(label: String) = Rect().also { requireNotNull(find(text = label)).getBoundsInScreen(it) }
-            val modelBounds = rect(name)
+            fun choose(label: String) {
+                val option = actionNode(requireNotNull(find(text = label)), AccessibilityNodeInfo.ACTION_CLICK)
+                assertTrue(option.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            }
+            assertEquals(model.name, requireNotNull(find(text = model.name)).text.toString())
+            val singleLineHeight = rect(model.name).height()
+            screenshot("model-settings.png")
+            choose(model.name)
+            waitFor("Long model offered") { find(text = longModel.name) != null }
+            choose(longModel.name)
+            waitFor("Long model selected") { composer.value.model == longModel.model && find(text = model.name) == null }
+            val modelBounds = rect(longModel.name)
             val effort = rect("最大思考")
-            assertTrue("The long model wraps", modelBounds.height() > effort.height())
+            assertTrue("The long model wraps", modelBounds.height() > singleLineHeight)
             assertTrue("The model precedes both settings", modelBounds.bottom <= minOf(effort.top, rect("速度 · 标准").top))
             screenshot("model-settings-long-name.png")
         }
