@@ -161,7 +161,7 @@ async fn subscribe(node: &std::sync::Weak<Node>, wake: &tokio::sync::Notify) -> 
     if detect_terminal_backend(&config) != "herdr_core" {
         return Ok(());
     }
-    let path = effective_herdr_arg(&config);
+    let path = effective_terminal_path(&config);
     let mut child = Command::new(&path)
         .arg("connect")
         .envs(&config.environment)
@@ -213,7 +213,7 @@ async fn subscribe(node: &std::sync::Weak<Node>, wake: &tokio::sync::Notify) -> 
         let Some(n) = node.upgrade() else {
             return Ok(());
         };
-        if n.draining() || effective_herdr_arg(&n.config.current()?) != path {
+        if n.draining() || effective_terminal_path(&n.config.current()?) != path {
             return Ok(());
         }
         match message["method"].as_str() {
@@ -257,8 +257,8 @@ pub(super) fn start(node: &Arc<Node>) -> Watch {
                 let mut command = Command::new(&config.bun);
                 command
                     .arg(&config.backend)
-                    .args(["notification-facts", "--herdr"])
-                    .arg(effective_herdr_arg(&config))
+                    .args(["notification-facts", "--terminal-path"])
+                    .arg(effective_terminal_path(&config))
                     .envs(&config.environment);
                 let bytes = bounded_output(command).await?;
                 let source: Facts = serde_json::from_slice(&bytes)?;

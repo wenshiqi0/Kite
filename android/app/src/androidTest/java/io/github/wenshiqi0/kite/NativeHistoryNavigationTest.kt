@@ -52,7 +52,7 @@ class NativeHistoryNavigationTest {
         for(index in 0 until metadata.length()) {
             val m=metadata.getJSONObject(index);val label=m.getString("label");val id="owned-native-$label"
             require(m.getString("host")=="10.0.2.2" && m.getInt("port") in 54000..54999)
-            val host=HostRecord(id,"10.0.2.2",m.getInt("port").toUShort(),"owned",m.getString("herdr"),null,47989u)
+            val host=HostRecord(id,"10.0.2.2",m.getInt("port").toUShort(),"owned",m.getString("terminal_path"),null,47989u)
             runBlocking(Dispatchers.Default){vm.engine.core.saveHost(host);vm.engine.core.connect(id)}
             waitFor("QA host reaches trust or connected") {vm.engine.state.value?.selectedHost==id&&vm.engine.state.value?.connection in listOf(ConnectionStatus.AWAITING_TRUST,ConnectionStatus.CONNECTED)}
             if(vm.engine.state.value!!.connection==ConnectionStatus.AWAITING_TRUST) {

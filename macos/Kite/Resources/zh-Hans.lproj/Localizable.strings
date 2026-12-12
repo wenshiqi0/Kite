@@ -237,7 +237,7 @@
 "ssh_port" = "SSH 端口";
 "ssh_username" = "SSH 用户名";
 "advanced" = "高级设置";
-"herdr_path" = "Herdr 路径（可选）";
+"terminal_path" = "Herdr Core 路径（可选）";
 "stream_address" = "串流地址（可选）";
 "sunshine_port" = "Sunshine 基础端口";
 "host_setup_hint" = "Tailscale SSH 主机可免密钥直连；局域网/IP 或标准 sshd 主机请将此公钥加入远程机器的 ~/.ssh/authorized_keys，首次连接时核对主机指纹。";
@@ -294,7 +294,7 @@
 "host_privacy_settings" = "系统隐私设置";
 "host_sunshine_permissions" = "首次启用请按系统提示为 Sunshine 开启屏幕录制和辅助功能权限。状态刷新不会触发授权；Kite 不会重置这些权限。";
 "host_components" = "主机组件";
-"host_install_herdr" = "安装 Herdr Core";
+"host_install_terminal" = "安装 Herdr Core";
 "host_missing" = "未安装";
 "host_platform_limits" = "Mac 暂不支持 Agent 内存硬限额、进程暂停和 Agent 桌面 MCP 操作。Sunshine 桌面串流独立提供。";
 "host_updated" = "状态更新于";
@@ -436,7 +436,7 @@
 "terminal_backend_herdr_core" = "herdr-core";
 "terminal_backend_none" = "独立 Harness";
 "terminal_backend_none_hint" = "无 Herdr 运行模式：独立 Harness、远程桌面、Worktree 与通知正常可用。";
-"herdr_optional_hint" = "未安装 Herdr Core 时，仍可使用 Antigravity / Ply / DSH 等独立 Harness 连接。";
+"terminal_optional_hint" = "未安装 Herdr Core 时，仍可使用 Antigravity / Ply / DSH 等独立 Harness 连接。";
 
 "group_by_project" = "按项目分组";
 "project_group_other" = "其他会话";

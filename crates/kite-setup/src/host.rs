@@ -76,9 +76,9 @@ pub struct HostSetupReport {
     pub bun_path: String,
     pub bun_version: String,
     pub bun_installed: bool,
-    pub herdr_path: String,
-    pub herdr_version: String,
-    pub herdr_installed: bool,
+    pub terminal_path: String,
+    pub terminal_version: String,
+    pub terminal_installed: bool,
     pub setup_binary: Option<String>,
     pub node_health: String,
     pub sunshine: Option<SunshineReport>,
@@ -383,7 +383,7 @@ pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
             ));
         }
     };
-    let (herdr_path, herdr_version, herdr_installed) = match (mode, configured) {
+    let (terminal_path, terminal_version, terminal_installed) = match (mode, configured) {
         ("none", _) => (PathBuf::from("none"), "disabled".into(), false),
         (_, Some(path)) if options.terminal_backend == "auto" => {
             (path.to_owned(), "existing".into(), false)
@@ -435,7 +435,7 @@ pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
         let install_js = staging.join("install.js");
         let install_js_str = install_js.to_string_lossy().into_owned();
         let mut args = vec![install_js_str.as_str(), "--enable"];
-        let terminal_path = herdr_path.to_string_lossy();
+        let terminal_path = terminal_path.to_string_lossy();
         args.extend([
             "--terminal-backend",
             mode,
@@ -613,9 +613,9 @@ pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
         bun_path: bun_path.to_string_lossy().into_owned(),
         bun_version,
         bun_installed,
-        herdr_path: herdr_path.to_string_lossy().into_owned(),
-        herdr_version,
-        herdr_installed,
+        terminal_path: terminal_path.to_string_lossy().into_owned(),
+        terminal_version,
+        terminal_installed,
         setup_binary,
         node_health,
         sunshine,

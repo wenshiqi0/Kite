@@ -160,7 +160,7 @@ export class AcpControl {
   ) {
     return (
       this.options.backend?.(record, event, request) ??
-      connectBackend(record, this.options.herdr, event, request)
+      connectBackend(record, this.options.terminalPath, event, request)
     );
   }
   private inspect(record: SessionRecord) {
@@ -1199,7 +1199,9 @@ export class AcpControl {
   }
 
   private reclaim(record: SessionRecord) {
-    return this.options.release?.(record) ?? releaseRemoteSession(record.id, this.options.herdr);
+    return (
+      this.options.release?.(record) ?? releaseRemoteSession(record.id, this.options.terminalPath)
+    );
   }
 
   private async discard(record: SessionRecord): Promise<void> {
@@ -1213,7 +1215,7 @@ export class AcpControl {
       await this.repo.remove(record.id);
       return;
     }
-    await sessionDelete(record.id, this.options.herdr);
+    await sessionDelete(record.id, this.options.terminalPath);
   }
 
   async release(params: ObjectValue): Promise<Json> {

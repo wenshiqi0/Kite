@@ -18,7 +18,7 @@ export class Bridge {
     });
     const bridge = new Bridge(socket);
     socket.write(
-      `${JSON.stringify({ method: "herdr-api", args: ["--herdr", herdr], params: {} })}\n`,
+      `${JSON.stringify({ method: "terminal-api", args: ["--terminal-path", herdr], params: {} })}\n`,
     );
     const line: number[] = [];
     while (!line.length || line.at(-1) !== 10) {

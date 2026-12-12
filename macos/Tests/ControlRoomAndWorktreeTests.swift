@@ -34,9 +34,9 @@ private final class Wave2CoreFixture: KiteCore, @unchecked Sendable {
         state.terminalBackend = .none
         state.hosts = [
             HostRecord(id: "h-harness", host: "box-a.ts.net", port: 22, username: "dev",
-                       herdrPath: nil, streamHost: nil, sunshinePort: 47989),
+                       terminalPath: nil, streamHost: nil, sunshinePort: 47989),
             HostRecord(id: "h-hc", host: "box-b.ts.net", port: 22, username: "dev",
-                       herdrPath: nil, streamHost: nil, sunshinePort: 47989)
+                       terminalPath: nil, streamHost: nil, sunshinePort: 47989)
         ]
         let claudeUsage = AccountUsageInfo(
             status: .unavailable,

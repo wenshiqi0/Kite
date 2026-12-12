@@ -23,9 +23,9 @@ internal fun shouldSuppressHerdrFailure(
     backend: TerminalBackendKind,
     failureKind: FailureKind?,
 ): Boolean = connected && backend == TerminalBackendKind.NONE && failureKind in listOf(
-    FailureKind.HERDR_MISSING,
-    FailureKind.HERDR_UNSUPPORTED,
-    FailureKind.HERDR_API,
+    FailureKind.TERMINAL_MISSING,
+    FailureKind.TERMINAL_UNSUPPORTED,
+    FailureKind.TERMINAL_API,
 )
 
 internal fun recommendedControlRoomHost(summary: ControlRoomSummaryInfo): ControlRoomHostSummaryInfo? =

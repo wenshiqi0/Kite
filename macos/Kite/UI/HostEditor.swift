@@ -7,14 +7,14 @@ struct HostDraft: Identifiable {
     var address = ""
     var port = "22"
     var username = NSUserName()
-    var herdr = ""
+    var terminalPath = ""
     var streamHost = ""
     var sunshinePort = "47989"
     init() {}
     init(_ host: HostRecord, alias: String?) {
         self.alias = alias ?? ""
         hostID = host.id; address = host.host; port = String(host.port); username = host.username
-        herdr = host.herdrPath ?? ""; streamHost = host.streamHost ?? ""; sunshinePort = String(host.sunshinePort)
+        terminalPath = host.terminalPath ?? ""; streamHost = host.streamHost ?? ""; sunshinePort = String(host.sunshinePort)
     }
 }
 
@@ -33,8 +33,8 @@ struct HostEditor: View {
                 TextField(tr("ssh_port"), text: $draft.port)
                 TextField(tr("ssh_username"), text: $draft.username)
                 DisclosureGroup(tr("advanced")) {
-                    TextField(tr("herdr_path"), text: $draft.herdr)
-                    Text(tr("herdr_optional_hint")).font(.caption).foregroundStyle(.secondary)
+                    TextField(tr("terminal_path"), text: $draft.terminalPath)
+                    Text(tr("terminal_optional_hint")).font(.caption).foregroundStyle(.secondary)
                     TextField(tr("stream_address"), text: $draft.streamHost)
                     TextField(tr("sunshine_port"), text: $draft.sunshinePort)
                 }
@@ -49,7 +49,7 @@ struct HostEditor: View {
         guard !address.isEmpty, !username.isEmpty, let port = UInt16(draft.port), port > 0,
               let sunshine = UInt16(draft.sunshinePort), sunshine > 0 else { validation = tr("invalid_host"); return }
         let record = HostRecord(id: draft.hostID, host: address, port: port, username: username,
-            herdrPath: draft.herdr.isEmpty ? nil : draft.herdr, streamHost: draft.streamHost.isEmpty ? nil : draft.streamHost, sunshinePort: sunshine)
+            terminalPath: draft.terminalPath.isEmpty ? nil : draft.terminalPath, streamHost: draft.streamHost.isEmpty ? nil : draft.streamHost, sunshinePort: sunshine)
         let alias = draft.alias
         validation = nil
         saving = true

@@ -38,7 +38,7 @@ struct LocalHostView: View {
                                     Button(tr("host_reinstall")) { host.run("update") }
                                 } else {
                                     Button(tr("host_install")) { host.run("install") }.buttonStyle(.borderedProminent)
-                                        .disabled(report.dependencies.herdr == nil || report.dependencies.bun == nil)
+                                        .disabled(report.dependencies.terminal == nil || report.dependencies.bun == nil)
                                 }
                                 if host.busy { ProgressView().controlSize(.small) }
                             }.disabled(host.busy || host.refreshing)
@@ -70,13 +70,13 @@ struct LocalHostView: View {
                     } label: { Label(tr("remote_desktop"), systemImage: "display") }
                     DisclosureGroup(tr("host_components")) {
                         VStack(alignment: .leading, spacing: 8) {
-                            component("Herdr Core", report.dependencies.herdr)
+                            component("Herdr Core", report.dependencies.terminal)
                             component("Bun", report.dependencies.bun)
                             if let path = report.hostApplication {
                                 Text(tr("host_file_access")).font(.caption).foregroundStyle(.secondary)
                                 Button(tr("host_show_component")) { NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "") }
                             }
-                            if report.dependencies.herdr == nil { Link(tr("host_install_herdr"), destination: URL(string: "https://herdr.dev/core/")!) }
+                            if report.dependencies.terminal == nil { Link(tr("host_install_terminal"), destination: URL(string: "https://herdr.dev/core/")!) }
                             Text(tr("host_platform_limits")).font(.caption).foregroundStyle(.secondary)
                         }.padding(.top, 10)
                     }

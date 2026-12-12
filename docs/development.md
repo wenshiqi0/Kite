@@ -1,6 +1,6 @@
 # Development
 
-Kite shares a Rust core between native Android and iOS clients. Rust owns SSH, herdr and Sunshine protocols, domain state and persistence; Kotlin and Swift own UI, lifecycle, secure storage and media presentation. The full rules are in [SPEC](../SPEC.md) and the [RFC index](../rfcs/README.md).
+Kite shares a Rust core between native Android and iOS clients. Rust owns SSH, Kite's terminal bridge and Sunshine protocols, domain state and persistence; Kotlin and Swift own UI, lifecycle, secure storage and media presentation. The full rules are in [SPEC](../SPEC.md) and the [RFC index](../rfcs/README.md).
 
 The native [macOS client](macos.md) also uses this Core. Build with `macos/scripts/build.sh` after `bun install --frozen-lockfile` and submodule initialization; run its offline native checks with `macos/scripts/test.sh`. XcodeGen maintains `macos/project.yml`; generated bindings, projects and all `macos/build/` output are ignored.
 
@@ -14,13 +14,13 @@ Read the [agent harness integration contract](development/harness-integration.md
 | --- | --- |
 | `crates/kite-auth` | Pluggable peer-identity providers (`AuthRegistry`, Tailscale default) |
 | `crates/kite-ssh` | Dual-mode SSH sessions (`kite-auth` keyless priority with `ssh-ed25519` key and strict host-key verification fallback), exec and tunnel forwarding (`direct-tcpip` with automatic `exec` bridge fallback) |
-| `crates/kite-herdr` | herdr discovery, bridge checks and JSON API |
+| `crates/kite-terminal` | Herdr Core discovery and the Kite Node terminal client |
 | `crates/kite-store` | Host profiles, pinned SSH host keys (`trusted_keys`), `device_id`, Sunshine pairing and conversation caches |
 | `crates/kite-stream` | Sunshine control and native Moonlight transport |
 | `crates/kite-app` | Persistent Core, snapshots and task lifecycle |
 | `crates/kite-ffi` | UniFFI, Android JNI and platform adapters |
 | `crates/kite-node` | Linux/macOS host node daemon, CLI (`kite`), and MCP entry |
-| `crates/kite-setup` | Standalone Linux host self-bootstrapper (Bun, Herdr, Sunshine, live Node handover, keyless ACP) and self-hosted Outline stack/MCP deployer |
+| `crates/kite-setup` | Standalone Linux host self-bootstrapper (Bun, Herdr Core, Sunshine, live Node handover, keyless ACP) and self-hosted Outline stack/MCP deployer |
 | `android` | Kotlin and Jetpack Compose app |
 | `ios` | SwiftUI app for iPhone and iPad |
 

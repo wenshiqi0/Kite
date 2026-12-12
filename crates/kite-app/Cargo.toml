@@ -10,7 +10,7 @@ host-node = ["dep:base64", "dep:roxmltree"]
 
 [dependencies]
 kite-ssh.workspace = true
-kite-herdr.workspace = true
+kite-terminal.workspace = true
 kite-agent.workspace = true
 kite-store.workspace = true
 kite-stream.workspace = true

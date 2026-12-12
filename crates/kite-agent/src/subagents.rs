@@ -87,8 +87,8 @@ pub fn delegated_status(connected: bool, archived: bool, status: &str) -> &str {
     }
 }
 
-impl From<kite_herdr::api::Subagent> for Subagent {
-    fn from(value: kite_herdr::api::Subagent) -> Self {
+impl From<kite_terminal::api::Subagent> for Subagent {
+    fn from(value: kite_terminal::api::Subagent) -> Self {
         let status = match value.runtime_status.as_str() {
             "active" if value.active_flags.iter().any(|f| f == "waitingOnUserInput") => "question",
             "active" if value.active_flags.iter().any(|f| f == "waitingOnApproval") => "blocked",
@@ -129,7 +129,7 @@ mod tests {
             ("notLoaded", "", "", "unknown"),
             ("idle", "", "", "idle"),
         ] {
-            let agent = Subagent::from(kite_herdr::api::Subagent {
+            let agent = Subagent::from(kite_terminal::api::Subagent {
                 id: "child".into(),
                 parent_id: "parent".into(),
                 name: "Worker".into(),

@@ -215,11 +215,11 @@ export function selectModel(
 
 export async function connectBackend(
   record: SessionRecord,
-  herdr: string,
+  terminalPath: string,
   event: (message: RpcMessage) => void,
   request: (message: RpcMessage) => void,
 ): Promise<AcpBackend> {
-  const agent = object(object(await sessionOpen(record.id, herdr, false)).agent),
+  const agent = object(object(await sessionOpen(record.id, terminalPath, false)).agent),
     reference = object(agent.agent_session),
     thread = string(reference.value),
     pane = string(agent.pane_id);

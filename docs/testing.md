@@ -116,7 +116,7 @@ The [Alpha 15 acceptance](product/2026-10-31/compact-mouse-and-hosts/acceptance.
 A host check, a listening Sunshine service or receipt of encoded packets is insufficient. Validate all of these on the same build and host:
 
 - The existing device SSH key (`ssh-ed25519`), host records, pinned SSH host keys (`trusted_keys`), `device_id` and Sunshine pairing survive upgrade.
-- SSH and the herdr API remain connected after the initial check.
+- SSH and the Kite Node terminal bridge stay available after the initial check.
 - Pairing succeeds, and the saved client identity is reused on reopen.
 - MediaCodec actually presents frames, with source and video dimensions recorded.
 - Phone rotation preserves the source resolution and aspect ratio.
@@ -125,13 +125,13 @@ A host check, a listening Sunshine service or receipt of encoded packets is insu
 - Closing the desktop retains SSH; background and foreground transitions pause and resume video correctly.
 - Disconnects and repeated connection failures do not crash the foreground service.
 
-The earlier desktop baseline used an ARM64 Android API 36 emulator, a Linux X11 desktop, herdr 0.9.5 and Sunshine v2026.914.233613 over LAN. A 1920×1080 source was decoded at 1920×1080, with a 60fps request; the host refreshed at 50Hz and a SurfaceFlinger sample showed approximately 50 presented frames per second. This is a historical emulator measurement, not a fresh Alpha 11 frame-rate result or physical-phone/WAN acceptance. Source changes, build checks, host state and user-perceived latency are separate evidence. The later Alpha 11 interaction and released-APK checks are recorded below.
+The earlier desktop baseline used an ARM64 Android API 36 emulator, a Linux X11 desktop and Sunshine v2026.914.233613 over LAN. A 1920×1080 source was decoded at 1920×1080, with a 60fps request; the host refreshed at 50Hz and a SurfaceFlinger sample showed approximately 50 presented frames per second. This is a historical emulator measurement, not a fresh Alpha 11 frame-rate result or physical-phone/WAN acceptance. Source changes, build checks, host state and user-perceived latency are separate evidence. The later Alpha 11 interaction and released-APK checks are recorded below.
 
 ## Chat and desktop workspace acceptance
 
-Android Alpha 2 was exercised on the same API 36 ARM64 emulator and real Linux SSH / herdr / Sunshine services. A clearly labelled Claude-format test process supplied deterministic history, approval choices and heartbeats; no model was invoked and no example tool command was executed. Checks cover:
+Android Alpha 2 was exercised on the same API 36 ARM64 emulator and real Linux SSH, terminal and Sunshine services. A clearly labelled Claude-format test process supplied deterministic history, approval choices and heartbeats; no model was invoked and no example tool command was executed. Checks cover:
 
-- Structured messages, tool cards and UTF-8 prompt submission through the selected herdr pane.
+- Structured messages, tool cards and UTF-8 prompt submission through the selected terminal.
 - Allow / reject choices sent once, with stale session / state / prompt rejection in Rust tests.
 - Floating-window movement, edge docking, portrait split and landscape watch / takeover.
 - A host click during takeover while agent heartbeats continue.
@@ -144,7 +144,7 @@ This validates the client transport and product flows with controlled data. It d
 
 The phone usability fixes have dedicated source-pixel viewport tests, plus real emulator gestures injected through the independent `ui-probe` package. Runtime acceptance checks operation-mode pinch without host click / wheel events, click targeting after zoom + pan, trackpad right-click / scroll, orientation controls with system auto-rotation off, automatic default-agent preparation and same-session reconnect, connection failures, terminal keys and PiP decoder reuse. See the [phone feedback record](product/2026-10-29/phone-fixes.md).
 
-The herdr SSH fixture also checks workspace creation followed by `agent.start` in the returned public pane, preservation of project-directory text and reporting a failed create once without starting an agent. Provider `interactive_ready` is a **managed-launch** flag; it is not a gate for ordinary agents started directly in herdr.
+The Kite terminal SSH fixture also checks workspace creation followed by `agent.start` in the returned public pane, preservation of project-directory text and reporting a failed create once without starting an agent. Provider `interactive_ready` is a **managed-launch** flag; it is not a gate for agents started directly in Herdr Core.
 
 ## Alpha 11 hybrid input and clipboard
 
@@ -156,7 +156,7 @@ This delivery passed 60 Rust tests, 10 host-adapter tests, 4 publisher tests, 13
 
 | Tool | Scope |
 | --- | --- |
-| `crates/kite-app/examples/desktop_probe.rs` | Real SSH, herdr API, pairing and encoded transport; no decoder assertion |
+| `crates/kite-app/examples/desktop_probe.rs` | Real SSH, Kite Node terminal bridge, pairing and encoded transport; no decoder assertion |
 | `crates/kite-app/examples/product_agent_fixture.py` | Controlled Claude-format transcript, choices and process-heartbeat fixture; no model or command execution |
 | `crates/kite-app/examples/desktop_fixture.py` | Linux GTK3 animated target; records input counters and one exact test-text match |
 | `android/ui-probe` | Independent test-only accessibility package for entering Unicode in the app's text composer |

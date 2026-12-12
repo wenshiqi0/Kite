@@ -1024,7 +1024,7 @@ export async function acpMain(argv: string[]): Promise<void> {
         "tailscale-socket": { type: "string" },
         workspace: { type: "string", multiple: true },
         "token-file": { type: "string" },
-        herdr: { type: "string" },
+        "terminal-path": { type: "string" },
         provider: { type: "string" },
         peers: { type: "string" },
         peer: { type: "string" },
@@ -1130,7 +1130,7 @@ export async function acpMain(argv: string[]): Promise<void> {
     const connector = kiteAcpConnector({
       machine,
       workspaces: values.workspace,
-      herdr: values.herdr || process.env.KITE_ACP_HERDR || "none",
+      terminalPath: values["terminal-path"] || process.env.KITE_ACP_TERMINAL_PATH || "none",
       defaultProvider,
       newSessionProviders,
       ...(node && isAbsolute(node) && nodeSocket && isAbsolute(nodeSocket)

@@ -78,7 +78,7 @@ function fixture(placement?: () => Promise<number | null>) {
   const agent = new KiteAcp(
     {
       machine: "mini",
-      herdr: "/owned/herdr",
+      terminalPath: "/owned/herdr-core",
       workspaces: [root],
       stateDirectory: root,
       defaultProvider: "ply",
@@ -371,7 +371,7 @@ function controlFixture(
   const steers: Json[] = [];
   const fixture = kiteAcpConnector({
     machine: "owned-fixture",
-    herdr: "unused",
+    terminalPath: "unused",
     workspaces: [root],
     defaultProvider: "codex",
     stateDirectory: root,
@@ -1429,7 +1429,7 @@ test("v2 spawn failure removes the unborn record from the on-disk catalog", asyn
   try {
     const connector = kiteAcpConnector({
       machine: "disk-fixture",
-      herdr: "unused",
+      terminalPath: "unused",
       workspaces: [workspace],
       defaultProvider: "antigravity",
       stateDirectory: workspace,

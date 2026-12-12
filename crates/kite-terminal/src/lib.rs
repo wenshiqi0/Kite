@@ -6,9 +6,10 @@ use kite_ssh::{Session, SshError};
 use serde::{Deserialize, Serialize};
 
 pub mod api;
-pub mod hc;
 pub use api::TerminalClient;
-pub use hc::{HERDR_CORE_CAPABILITY, HcClient};
+
+/// Capability token for the Herdr Core CLI probe.
+pub const HERDR_CORE_CAPABILITY: &str = "herdr-core-cli-v1";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -53,7 +54,7 @@ impl TerminalBackendCheck {
 /// Core executable and version reported by the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeCheck {
-    pub herdr_path: String,
+    pub terminal_path: String,
     pub capability: String,
     /// First line of `herdr-core --version`, if it printed one.
     pub version: Option<String>,
@@ -97,7 +98,7 @@ pub async fn check_terminal_backend(
         Ok(bridge) => {
             return Ok(TerminalBackendCheck {
                 kind: TerminalBackendKind::HerdrCore,
-                binary_path: Some(bridge.herdr_path),
+                binary_path: Some(bridge.terminal_path),
                 capability: Some(bridge.capability),
                 version: bridge.version,
             });
@@ -187,13 +188,14 @@ fn parse_probe_for(
     };
     match exit_status {
         Some(0) => {
-            let herdr_path = field("path").ok_or_else(|| CheckError::Probe(stdout.to_owned()))?;
+            let terminal_path =
+                field("path").ok_or_else(|| CheckError::Probe(stdout.to_owned()))?;
             let capability = field("capability").unwrap_or_default();
             if capability != expected_capability {
                 return Err(CheckError::Probe(stdout.to_owned()));
             }
             Ok(BridgeCheck {
-                herdr_path,
+                terminal_path,
                 capability,
                 version: field("version").filter(|version| !version.is_empty()),
             })
@@ -209,8 +211,23 @@ fn parse_probe_for(
     }
 }
 
-/// Quotes `value` as a single POSIX shell word.
-pub(crate) fn shell_quote(value: &str) -> String {
+/// Validates and unwraps an `hc` terminal address (accepts either `t1` or `hc:t1`).
+pub fn normalize_handle(target: &str) -> Result<&str, api::ApiError> {
+    let raw = target.strip_prefix("hc:").unwrap_or(target);
+    if raw.is_empty()
+        || raw.len() > 64
+        || raw.starts_with('-')
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(api::ApiError::Protocol("invalid hc terminal handle"));
+    }
+    Ok(raw)
+}
+
+/// Quotes a value as a single POSIX shell word.
+fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
@@ -228,7 +245,7 @@ mod tests {
         assert_eq!(
             check,
             BridgeCheck {
-                herdr_path: "/home/a/.local/bin/herdr-core".into(),
+                terminal_path: "/home/a/.local/bin/herdr-core".into(),
                 capability: HERDR_CORE_CAPABILITY.into(),
                 version: Some("hc 0.1.23".into()),
             }

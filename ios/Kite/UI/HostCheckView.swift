@@ -136,11 +136,11 @@ private struct HostFormSection: View {
             TextField("host_username", text: $model.form.username)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            TextField("host_herdr_path", text: $model.form.herdrPath)
+            TextField("host_terminal_path", text: $model.form.terminalPath)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button(action: model.check) {
-                Text(model.isConnected ? "disconnect" : (model.isRunning ? "check_running" : "check_herdr"))
+                Text(model.isConnected ? "disconnect" : (model.isRunning ? "check_running" : "check_terminal"))
             }
             .disabled(model.deviceKey == nil || model.isRunning)
             // ⌘↩ with a hardware keyboard, on iPad or iPhone.
@@ -166,7 +166,7 @@ private struct ResultSection: View {
         case let .passed(check):
             Section("check_passed") {
                 DetailRow(label: "check_capability", value: check.capability)
-                DetailRow(label: "check_path", value: check.herdrPath)
+                DetailRow(label: "check_path", value: check.terminalPath)
                 if let version = check.version {
                     DetailRow(label: "check_version", value: version)
                 }

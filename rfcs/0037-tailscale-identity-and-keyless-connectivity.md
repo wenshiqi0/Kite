@@ -113,6 +113,6 @@ Kite 的跨机器连接最初存在三类耦合与运维瓶颈：
 - **Bun 服务端测试（`packages/auth/test/auth.test.ts`、`packages/runtime/test/acp.test.ts`、`packages/host/test/acp.test.ts`）**：
   - 覆盖 Tailscale `100.64.0.0/10` 与 `fd7a:115c:a1e0::/48` 地址边界、LocalAPI `status`/`whois` 解析、同账号放行、本机自连拒绝、Tagged 节点白名单、`Origin` 跨站拦截与无 Bearer Token WebSocket JSON-RPC 往返；
   - 覆盖可插拔验证：向 `AuthRegistry` 注册自定义模拟 `MeshAuthProvider`，不依赖 Tailscale 即可完成节点发现、peer 解析与 WebSocket ACP 连接。
-- **Rust 客户端测试（`crates/kite-auth`、`crates/kite-ssh`、`crates/kite-store`、`crates/kite-app`、`crates/kite-ffi`、`crates/kite-herdr/tests/ssh_check.rs`）**：
+- **Rust 客户端测试（`crates/kite-auth`、`crates/kite-ssh`、`crates/kite-store`、`crates/kite-app`、`crates/kite-ffi`、`crates/kite-terminal/tests/ssh_check.rs`）**：
   - 覆盖 `kite-auth` Tailscale IPv4/IPv6/映射地址边界、`AuthRegistry::default()` 默认启用、`AuthRegistry::empty()`、`LoopbackTestProvider`（`AuthRegistry::loopback_for_test()`）以及自定义 `SshIdentityProvider`；
   - 进程内 `russh` 夹具验证 `AuthRegistry::default()` 对未授权地址（如 `127.0.0.1`）在握手前直接返回 `SshError::UnauthorizedPeer`、`AuthRegistry::loopback_for_test()` 经 `auth_none` 执行命令与服务端拒绝 `auth_none` 时返回 `SshError::AuthRejected`、`kite-store` 兼容加载含历史 `trusted_keys` 的旧 `state.json` 并持久化 `device_id`，以及四端原生客户端彻底移除公钥与主机指纹交互。

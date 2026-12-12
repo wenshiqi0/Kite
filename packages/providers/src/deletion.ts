@@ -35,18 +35,10 @@ import {
   saveCatalogUnlocked,
   sessionLock,
 } from "./catalog";
-import {
-  api,
-  backendRpc,
-  ownerLock,
-  readRegistry,
-  registryPath,
-  sameCanonicalReference,
-  sameReference,
-} from "./codex";
+import { api, backendRpc, ownerLock, readRegistry, registryPath, sameReference } from "./codex";
 import { codexThread } from "./codex-storage";
 import { harnessDirectory, harnessInfo, newHarnessThread } from "./harness";
-import { detectTerminalBackend, isDirectCodexHandle, isHerdrCoreHandle } from "./terminal-backend";
+import { detectTerminalBackend, isDirectCodexHandle } from "./terminal-backend";
 
 export interface SessionTerminator {
   ownerLock(record: SessionRecord): string;
@@ -293,13 +285,13 @@ export function sessionTerminators(binary: string): Record<Provider, SessionTerm
         check(ownedByRecord, "session backend is shared or its thread changed");
         if (!record.reference && loaded.length === 1)
           reference = {
-            source: isHerdrCoreHandle(pane) ? "hc:codex" : "kite:codex",
+            source: "kite:codex",
             agent: "codex",
             kind: "id",
             value: string(loaded[0]),
           };
         check(
-          !reference || !peers.some((r) => sameCanonicalReference(r.reference, reference)),
+          !reference || !peers.some((r) => same(r.reference, reference)),
           "session thread is shared",
         );
       } else if (saved?.socket)
@@ -410,9 +402,7 @@ export async function sessionDelete(
           peers = catalog.sessions.filter((r) => r.id !== id);
         check(same(saved, current), "session changed during deletion");
         check(
-          !peers.some(
-            (r) => record.reference && sameCanonicalReference(record.reference, r.reference),
-          ),
+          !peers.some((r) => record.reference && same(record.reference, r.reference)),
           "session owner is shared",
         );
         const shared = peers.filter(

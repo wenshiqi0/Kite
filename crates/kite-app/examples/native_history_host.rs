@@ -79,7 +79,7 @@ impl server::Handler for Peer {
             .1
             .extend_from_slice(data);
         let ready = self.commands.get(&ch).is_some_and(|(command, input)| {
-            command.contains("herdr-api") && input.contains(&b'\n')
+            command.contains("terminal-api") && input.contains(&b'\n')
         });
         if ready {
             self.channel_eof(ch, s).await?;
@@ -168,9 +168,9 @@ async fn main() {
     let launcher = root.join("owned-bun");
     fs::write(&launcher,format!("#!/bin/sh\nexport HOME={}\nunset CODEX_HOME CLAUDE_CONFIG_DIR DISPLAY XAUTHORITY\nexport KITE_ENABLE_DSH=0 KITE_ENABLE_PLY=0\nif test \"$2\" = catalog-read; then sleep 0.4; fi\nexec {} \"$@\"\n",kite_agent::composer::quote(root.to_str().unwrap()),kite_agent::composer::quote(&bun))).unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-    let herdr = root.join("herdr-core");
+    let terminal = root.join("herdr-core");
     fs::write(
-        &herdr,
+        &terminal,
         r#"#!/usr/bin/python3
 import json,sys
 if '--version' in sys.argv:print('hc 0.1.23');sys.exit(0)
@@ -182,12 +182,12 @@ if req["method"]=="events.subscribe":sys.stdin.read()
 "#,
     )
     .unwrap();
-    fs::set_permissions(&herdr, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&terminal, fs::Permissions::from_mode(0o700)).unwrap();
     let mut sessions = vec![];
     for index in 0..2 {
         let id = format!("{}{index}", label.repeat(31));
         let thread = format!("{label}0000000-0000-0000-0000-{index:012}");
-        sessions.push(json!({"id":id,"provider":"codex","title":format!("Owned native {label} {index}"),"preview":"","automatic_title":false,"cwd":root,"archived":true,"created_ms":1,"updated_ms":1,"terminal_id":"","pane_id":"","workspace_id":"","agent_name":"","reference":{"source":"herdr:codex","agent":"codex","kind":"id","value":thread}}));
+        sessions.push(json!({"id":id,"provider":"codex","title":format!("Owned native {label} {index}"),"preview":"","automatic_title":false,"cwd":root,"archived":true,"created_ms":1,"updated_ms":1,"terminal_id":"","pane_id":"","workspace_id":"","agent_name":"","reference":{"source":"kite:codex","agent":"codex","kind":"id","value":thread}}));
     }
     fs::write(
         root.join(".local/share/kite/sessions.json"),
@@ -206,7 +206,7 @@ const insert=db.query('INSERT INTO thread_items VALUES(?,?,?,?,?,?,?)');for(cons
         .unwrap();
     assert!(status.success());
     let config = root.join("node.json");
-    fs::write(&config,json!({"node_id":format!("owned-native-{label}"),"machine":format!("Owned native {label}"),"socket":root.join(".local/state/kite/node/host.sock"),"backend":root.join("host.js"),"herdr":herdr,"bun":launcher,"systemctl":"/usr/bin/false","services":[],"environment":{}}).to_string()).unwrap();
+    fs::write(&config,json!({"node_id":format!("owned-native-{label}"),"machine":format!("Owned native {label}"),"socket":root.join(".local/state/kite/node/host.sock"),"backend":root.join("host.js"),"herdr":terminal,"bun":launcher,"systemctl":"/usr/bin/false","services":[],"environment":{}}).to_string()).unwrap();
     let mut process = Command::new(&node)
         .args(["serve", "--config"])
         .arg(&config)
@@ -229,7 +229,7 @@ const insert=db.query('INSERT INTO thread_items VALUES(?,?,?,?,?,?,?)');for(cons
         fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
         key
     };
-    fs::write(root.join("host.json"),json!({"host":"10.0.2.2","port":port,"username":"owned","herdr":herdr,"fingerprint":key.fingerprint,"label":label,"sessions":sessions.iter().map(|s|s["id"].clone()).collect::<Vec<_>>()} ).to_string()).unwrap();
+    fs::write(root.join("host.json"),json!({"host":"10.0.2.2","port":port,"username":"owned","terminal_path":terminal,"fingerprint":key.fingerprint,"label":label,"sessions":sessions.iter().map(|s|s["id"].clone()).collect::<Vec<_>>()} ).to_string()).unwrap();
     let cfg = Arc::new(server::Config {
         keys: vec![PrivateKey::from_openssh(key.private_key_openssh).unwrap()],
         auth_rejection_time: Duration::ZERO,

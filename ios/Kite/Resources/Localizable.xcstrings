@@ -31,12 +31,12 @@
         }
       }
     },
-    "check_herdr": {
+    "check_terminal": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "连接并检查 herdr"
+            "value": "连接并检查终端"
           }
         }
       }
@@ -56,7 +56,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "herdr 可用"
+            "value": "Herdr Core 可用"
           }
         }
       }
@@ -183,7 +183,7 @@
         }
       }
     },
-    "error_herdr_not_found": {
+    "error_terminal_not_found": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -193,7 +193,7 @@
         }
       }
     },
-    "error_herdr_unsupported": {
+    "error_terminal_unsupported": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -248,7 +248,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "检查 herdr 时出错：%@"
+            "value": "检查终端时出错：%@"
           }
         }
       }
@@ -283,7 +283,7 @@
         }
       }
     },
-    "host_herdr_path": {
+    "host_terminal_path": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -358,7 +358,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "填好主机信息后点「连接并检查 herdr」，结果会显示在这里。"
+            "value": "填好主机信息后点「连接并检查终端」，结果会显示在这里。"
           }
         }
       }

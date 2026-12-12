@@ -9,8 +9,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kite_herdr::{CheckError, HERDR_CORE_CAPABILITY, check_herdr_core};
 use kite_ssh::{AuthRegistry, Session, SshError, Target};
+use kite_terminal::{CheckError, HERDR_CORE_CAPABILITY, check_herdr_core};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{self, Auth, Msg, Session as ServerSession, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
@@ -150,7 +150,9 @@ impl server::Handler for ShellHost {
         let mut request = None;
         if let Some((command, stdin)) = self.channels.get_mut(&channel) {
             stdin.extend_from_slice(data);
-            if command.contains("kite-node\" herdr-api --herdr ") && stdin.ends_with(b"\n") {
+            if command.contains("kite-node\" terminal-api --terminal-path ")
+                && stdin.ends_with(b"\n")
+            {
                 request = Some(serde_json::from_slice::<serde_json::Value>(stdin).unwrap());
             }
         }
@@ -176,7 +178,7 @@ impl server::Handler for ShellHost {
                     serde_json::json!({"type":"agent_started","agent":{"terminal_id":"hc:t2","agent":"codex","agent_status":"idle","workspace_id":"hc","tab_id":"hc:t2","pane_id":"hc:t2","revision":1,"interactive_ready":true}})
                 }
                 "agent.list" => {
-                    serde_json::json!({"type":"agent_list","agents":[{"terminal_id":"hc:t7","pane_id":"hc:t7","workspace_id":"hc","tab_id":"hc:t7","agent":"codex","agent_status":"idle","revision":1,"agent_session":{"source":"hc:codex","agent":"codex","kind":"id","value":"thread-a"}}]})
+                    serde_json::json!({"type":"agent_list","agents":[{"terminal_id":"hc:t7","pane_id":"hc:t7","workspace_id":"hc","tab_id":"hc:t7","agent":"codex","agent_status":"idle","revision":1,"agent_session":{"source":"kite:codex","agent":"codex","kind":"id","value":"thread-a"}}]})
                 }
                 "pane.process_info" => serde_json::json!({"process_info":{"shell_pid":73}}),
                 "agent.read" => serde_json::json!({"read":{"text":"from the node"}}),
@@ -245,7 +247,7 @@ async fn finds_herdr_in_the_default_install_location() {
     let check = check_herdr_core(&session, None).await.unwrap();
     session.close().await.unwrap();
 
-    assert_eq!(check.herdr_path, herdr.to_str().unwrap());
+    assert_eq!(check.terminal_path, herdr.to_str().unwrap());
     assert_eq!(check.capability, HERDR_CORE_CAPABILITY);
     assert_eq!(check.version.as_deref(), Some("hc 0.1.23"));
 }
@@ -388,7 +390,7 @@ async fn creates_an_agent_in_the_public_pane_and_preserves_directory_text() {
             .await
             .unwrap(),
     );
-    let api = kite_herdr::api::Api::new(session.clone(), binary.to_str().unwrap());
+    let api = kite_terminal::api::Api::new(session.clone(), binary.to_str().unwrap());
     let directory = "/project's folder/$(ignored)";
     let (workspace, pane) = api
         .create_workspace("kite-test", Some(directory))
@@ -435,13 +437,13 @@ async fn failed_workspace_creation_is_reported_once_without_agent_launch() {
             .await
             .unwrap(),
     );
-    let api = kite_herdr::api::Api::new(session.clone(), "/test/herdr-core");
+    let api = kite_terminal::api::Api::new(session.clone(), "/test/herdr-core");
     let error = api
         .create_workspace("kite-test", Some("/missing"))
         .await
         .unwrap_err();
     assert!(
-        matches!(error, kite_herdr::api::ApiError::Remote { code, .. } if code == "directory_not_found")
+        matches!(error, kite_terminal::api::ApiError::Remote { code, .. } if code == "directory_not_found")
     );
     let log = std::fs::read_to_string(host.home.path().join("api-requests.jsonl")).unwrap();
     assert_eq!(log.lines().count(), 1);
@@ -457,8 +459,8 @@ async fn core_node_bridge_keeps_identity_and_validates_input_over_ssh() {
             .await
             .unwrap(),
     );
-    let terminal = kite_herdr::TerminalClient::HerdrCore(Arc::new(
-        kite_herdr::HcClient::with_node(ssh, "/owned/herdr-core"),
+    let terminal = kite_terminal::TerminalClient::HerdrCore(Arc::new(
+        kite_terminal::api::Api::new(ssh, "/owned/herdr-core"),
     ));
     let agents = terminal.agents().await.unwrap();
     assert_eq!(agents[0].agent_session.as_ref().unwrap().value, "thread-a");

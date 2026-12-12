@@ -22,7 +22,6 @@ import {
   optionalString,
   parse,
   reference as parseReference,
-  type Reference,
   type SessionHandoffOrigin,
   type SessionRecord,
   string,
@@ -211,18 +210,17 @@ export async function reconcileAgentSessions(
         };
       }
       const reconciled = status ? codexAgentStatus(status, agent.agent_status) : undefined;
-      const source = isHerdrCoreHandle(pane) ? "hc:codex" : "kite:codex";
       return {
         ...agent,
         ...(reconciled ? { agent_status: reconciled } : {}),
-        agent_session: { source, agent: "codex", kind: "id", value: thread },
+        agent_session: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
       };
     }),
   );
 }
 
 /** Preserve native RPC identities/errors and reconcile only successful agent discovery. */
-export async function herdrRequest(binary: string, request: ObjectValue): Promise<ObjectValue> {
+export async function terminalRequest(binary: string, request: ObjectValue): Promise<ObjectValue> {
   const response = await rawTerminalRequest(binary, request);
   if (request.method === "agent.list" && !response.error && response.result) {
     const result = object(response.result);
@@ -247,8 +245,8 @@ export async function herdrRequest(binary: string, request: ObjectValue): Promis
 }
 
 export async function api(binary: string, method: string, params: Json): Promise<ObjectValue> {
-  const result = await herdrRequest(binary, { id: "kite-backend", method, params });
-  if (result.error) throw new Error(`herdr ${JSON.stringify(result.error)}`);
+  const result = await terminalRequest(binary, { id: "kite-backend", method, params });
+  if (result.error) throw new Error(`terminal API: ${JSON.stringify(result.error)}`);
   return object(result.result);
 }
 // Enter the Core shell's resource scope before the foreground client starts.
@@ -259,7 +257,7 @@ export function budgetedCodexCommand(pane: string, binary: string, launch: strin
       "exec-agent",
       "--pane",
       pane,
-      "--herdr",
+      "--terminal-path",
       binary,
       "--",
       ...launch,
@@ -488,35 +486,13 @@ export async function bind(pane: string, binary: string, expected?: string): Pro
   await ready(readRegistry(pane));
   return { thread };
 }
-const CROSS_SOURCE_PREFIX = /^(?:herdr|hc|kite):/;
-
-export function sameCanonicalReference(
-  a: Reference | null | undefined,
-  b: Reference | null | undefined,
-): boolean {
-  if (!a || !b) return false;
-  if (same(a, b)) return true;
-  if (
-    (a.agent === "codex" || a.agent === "claude") &&
-    a.agent === b.agent &&
-    a.kind === "id" &&
-    b.kind === "id" &&
-    a.value === b.value &&
-    CROSS_SOURCE_PREFIX.test(a.source) &&
-    CROSS_SOURCE_PREFIX.test(b.source)
-  ) {
-    return true;
-  }
-  return false;
-}
-
 export function sameReference(agent: ObjectValue, record: SessionRecord): boolean {
   if (!record.reference || record.reference.agent !== record.provider) return false;
   const raw = agent.agent_session;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   try {
     const agentRef = parseReference(raw);
-    return sameCanonicalReference(agentRef, record.reference);
+    return same(agentRef, record.reference);
   } catch {
     return false;
   }
@@ -925,7 +901,7 @@ export async function sessionOpen(
         // Persist the provider identity before attaching the Codex frontend.
         const thread = await createOwnedThread(pane, record.cwd ?? home(), record.title);
         reference = {
-          source: "hc:codex",
+          source: "kite:codex",
           agent: "codex",
           kind: "id",
           value: thread,
@@ -953,10 +929,10 @@ export async function sessionOpen(
               : "";
         check(/^[a-zA-Z0-9_-]+$/.test(value), "invalid Claude session ID");
         args = ["--resume", value];
-        reference = { source: "hc:claude", agent: "claude", kind: "id", value };
+        reference = { source: "kite:claude", agent: "claude", kind: "id", value };
       } else {
         const value = crypto.randomUUID();
-        reference = { source: "hc:claude", agent: "claude", kind: "id", value };
+        reference = { source: "kite:claude", agent: "claude", kind: "id", value };
         args = ["--session-id", value];
       }
     }
@@ -1005,10 +981,7 @@ export async function sessionOpen(
       if (current) {
         if (current.agent_session) {
           const parsedRef = parseReference(current.agent_session);
-          check(
-            sameCanonicalReference(reference, parsedRef),
-            "Core returned a different provider thread",
-          );
+          check(same(reference, parsedRef), "Core returned a different provider thread");
           const currentRuntime = runtimeAttachmentFromAgent(current, pane, parsedRef?.value);
           await patchSession(id, {
             reference,

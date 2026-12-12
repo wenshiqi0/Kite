@@ -1,7 +1,7 @@
 //! Bounded reads of the selected provider session, through the existing SSH connection.
 use crate::{Block, Item, parse_history};
-use kite_herdr::api::AgentSession;
 use kite_ssh::Session;
+use kite_terminal::api::AgentSession;
 use std::{sync::Arc, time::Duration};
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -33,43 +33,20 @@ pub struct History {
 }
 
 pub fn key(reference: &AgentSession) -> String {
-    // Keep the cache and settings key stable when a native thread moves.
-    let source = if reference.kind == "id"
-        && matches!(reference.agent.as_str(), "codex" | "claude")
-        && is_portable_source(&reference.source)
-    {
-        format!("herdr:{}", reference.agent)
-    } else {
-        reference.source.clone()
+    // Keep the original on-disk namespace for the history and settings keys.
+    let source = match (
+        reference.source.as_str(),
+        reference.agent.as_str(),
+        reference.kind.as_str(),
+    ) {
+        ("kite:codex", "codex", "id") => "herdr:codex",
+        ("kite:claude", "claude", "id") => "herdr:claude",
+        _ => &reference.source,
     };
     crate::fingerprint(&format!(
         "{}:{}:{}:{}",
         source, reference.agent, reference.kind, reference.value
     ))
-}
-
-fn is_portable_source(source: &str) -> bool {
-    source.starts_with("herdr:") || source.starts_with("hc:") || source.starts_with("kite:")
-}
-
-/// Cross-source provider reference matching for runtime-decoupled sessions.
-///
-/// Exact equality always matches. For native `id`-kind Codex and Claude
-/// sessions across `herdr:*`, `hc:*`, and `kite:*` sources, matching compares
-/// `(agent, kind, value)` so existing `record.id` and `history::key` values
-/// stay intact across terminal runtime changes.
-pub fn references_match(a: &AgentSession, b: &AgentSession) -> bool {
-    if a == b {
-        return true;
-    }
-    matches!(a.agent.as_str(), "codex" | "claude")
-        && a.agent == b.agent
-        && a.kind == "id"
-        && b.kind == "id"
-        && !a.value.is_empty()
-        && a.value == b.value
-        && is_portable_source(&a.source)
-        && is_portable_source(&b.source)
 }
 
 pub async fn read(
@@ -536,7 +513,7 @@ mod tests {
     #[test]
     fn pending_source_is_distinct_from_failed_transport_or_invalid_output() {
         let reference = AgentSession {
-            source: "herdr:codex".into(),
+            source: "kite:codex".into(),
             agent: "codex".into(),
             kind: "id".into(),
             value: "thread".into(),
@@ -675,63 +652,24 @@ mod transport_tests {
     }
 
     #[test]
-    fn cross_source_matching_bridges_herdr_hc_and_kite_without_changing_history_keys() {
-        let herdr_codex = AgentSession {
-            source: "herdr:codex".into(),
-            agent: "codex".into(),
-            kind: "id".into(),
-            value: "thread-42".into(),
-        };
-        let hc_codex = AgentSession {
-            source: "hc:codex".into(),
-            ..herdr_codex.clone()
-        };
-        let kite_codex = AgentSession {
-            source: "kite:codex".into(),
-            ..herdr_codex.clone()
-        };
-        let herdr_claude = AgentSession {
-            source: "herdr:claude".into(),
-            agent: "claude".into(),
-            kind: "id".into(),
-            value: "thread-42".into(),
-        };
-        let hc_claude = AgentSession {
-            source: "hc:claude".into(),
-            ..herdr_claude.clone()
-        };
-        let path_ref = AgentSession {
-            kind: "path".into(),
-            ..herdr_codex.clone()
-        };
-        let path_hc = AgentSession {
-            source: "hc:codex".into(),
-            ..path_ref.clone()
-        };
-        let harness = AgentSession {
-            source: "kite:harness".into(),
-            agent: "antigravity".into(),
-            kind: "id".into(),
-            value: "thread-42".into(),
-        };
-        let harness_other = AgentSession {
-            source: "hc:antigravity".into(),
-            ..harness.clone()
-        };
-
-        assert_eq!(key(&herdr_codex), key(&hc_codex));
-        assert_eq!(key(&herdr_codex), key(&kite_codex));
-        assert_eq!(key(&herdr_claude), key(&hc_claude));
-        assert!(references_match(&herdr_codex, &hc_codex));
-        assert!(references_match(&herdr_codex, &kite_codex));
-        assert!(references_match(&hc_codex, &kite_codex));
-        assert!(references_match(&herdr_claude, &hc_claude));
-        assert!(!references_match(&herdr_codex, &herdr_claude));
-        assert!(!references_match(&path_ref, &path_hc));
-        assert!(!references_match(&harness, &harness_other));
-        assert_eq!(
-            key(&herdr_codex),
-            crate::fingerprint("herdr:codex:codex:id:thread-42")
-        );
+    fn cached_native_threads_keep_their_history_keys() {
+        for (agent, expected_key) in [
+            ("codex", "herdr:codex:codex:id:thread-42"),
+            ("claude", "herdr:claude:claude:id:thread-42"),
+        ] {
+            let read = |source: &str, kind: &str| -> AgentSession {
+                serde_json::from_value(serde_json::json!({
+                    "source": source, "agent": agent, "kind": kind, "value": "thread-42"
+                }))
+                .unwrap()
+            };
+            let canonical = read(&format!("kite:{agent}"), "id");
+            for source in [format!("herdr:{agent}"), format!("hc:{agent}")] {
+                assert_eq!(read(&source, "id"), canonical);
+                assert_eq!(read(&source, "path").source, source);
+            }
+            assert_eq!(key(&canonical), crate::fingerprint(expected_key));
+            assert_eq!(read("kite:harness", "id").source, "kite:harness");
+        }
     }
 }

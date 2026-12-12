@@ -1,8 +1,8 @@
 import Foundation
 import Observation
 
-struct HerdrConnectionViewData: Equatable {
-    let herdrPath: String
+struct TerminalConnectionViewData: Equatable {
+    let terminalPath: String
     let capability: String
     let version: String?
     let hostKeyFingerprint: String
@@ -10,7 +10,7 @@ struct HerdrConnectionViewData: Equatable {
 enum CheckState: Equatable {
     case idle
     case running
-    case passed(HerdrConnectionViewData)
+    case passed(TerminalConnectionViewData)
     case confirmHostKey(HostKeyConfirmation)
     case failed(message: String, hostKeyChanged: Bool)
 }
@@ -39,14 +39,14 @@ final class HostCheckModel {
             switch failure.kind {
             case .authentication: message = localized("error_auth_rejected", [failure.username])
             case .hostKeyChanged: message = localized("error_host_key_changed", [failure.trustedFingerprint, failure.presentedFingerprint])
-            case .herdrMissing: message = localized("error_herdr_not_found")
+            case .terminalMissing: message = localized("error_terminal_not_found")
             default: message = localized("error_action")
             }
             return .failed(message: message, hostKeyChanged: failure.kind == .hostKeyChanged)
         }
         if snapshot.connection == .connected {
-            return .passed(HerdrConnectionViewData(herdrPath: snapshot.herdrPath ?? "", capability: snapshot.capability ?? "",
-                version: snapshot.herdrVersion, hostKeyFingerprint: snapshot.hostKeyFingerprint ?? ""))
+            return .passed(TerminalConnectionViewData(terminalPath: snapshot.terminalPath ?? "", capability: snapshot.capability ?? "",
+                version: snapshot.terminalVersion, hostKeyFingerprint: snapshot.hostKeyFingerprint ?? ""))
         }
         return .idle
     }
@@ -55,7 +55,7 @@ final class HostCheckModel {
             try await engine.initialize()
             if let snapshot = engine.snapshot,
                let h = snapshot.hosts.first(where: { $0.id == snapshot.selectedHost }) ?? snapshot.hosts.first {
-                form = HostForm(id: h.id, host: h.host, port: String(h.port), username: h.username, herdrPath: h.herdrPath ?? "")
+                form = HostForm(id: h.id, host: h.host, port: String(h.port), username: h.username, terminalPath: h.terminalPath ?? "")
             }
         } catch { engine.nativeError = String(describing: error) }
     }
@@ -69,13 +69,13 @@ final class HostCheckModel {
         localFailure = nil
         engine.command { [weak self] core in
             let id = try await core.saveHost(host: HostRecord(id: f.id, host: f.host, port: port, username: f.username,
-                herdrPath: f.herdrPath.isEmpty ? nil : f.herdrPath, streamHost: nil, sunshinePort: 47989))
+                terminalPath: f.terminalPath.isEmpty ? nil : f.terminalPath, streamHost: nil, sunshinePort: 47989))
             self?.form.id = id
             try await core.connect(hostId: id)
         }
     }
     func choose(_ host: HostRecord) {
-        form = HostForm(id: host.id, host: host.host, port: String(host.port), username: host.username, herdrPath: host.herdrPath ?? "")
+        form = HostForm(id: host.id, host: host.host, port: String(host.port), username: host.username, terminalPath: host.terminalPath ?? "")
         engine.command { try await $0.selectHost(hostId: host.id) }
     }
     func newHost() { form = HostForm() }

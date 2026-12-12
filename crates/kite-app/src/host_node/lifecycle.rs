@@ -40,8 +40,8 @@ fn backend_command(node: &Node, action: &str) -> Result<Command> {
     let mut command = Command::new(&node.config.bun);
     command
         .arg(&node.config.backend)
-        .args([action, "--herdr"])
-        .arg(effective_herdr_arg(&config))
+        .args([action, "--terminal-path"])
+        .arg(effective_terminal_path(&config))
         .envs(&config.environment)
         .env("KITE_HOST_BACKEND_PATH", &node.config.backend);
     Ok(command)

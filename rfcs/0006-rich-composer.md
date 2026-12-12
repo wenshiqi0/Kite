@@ -2,9 +2,9 @@
 
 > 状态：已实现（Android Alpha 6） · 2026-10-30
 
-用户确认保留聊天历史、手机密钥、主机信任及配对；后端与 APK 同步升级，不维护旧聊天入口。herdr 0.9.5 仍负责 pane、终端和会话发现。Codex 聊天改用同一会话所有者的 app-server v2，不通过终端文本模拟模型设置或图片输入。
+用户确认保留聊天历史、手机密钥、主机信任及配对；后端与 APK 同步升级，不维护旧聊天入口。终端与会话发现由终端桥接提供，现行接口见 [RFC 0041](0041-runtime-identity-and-herdr-core.md)。Codex 聊天改用同一会话所有者的 app-server v2，不通过终端文本模拟模型设置或图片输入。
 
-- 每个 Kite Codex pane 使用独立、持久、仅当前用户可访问的 Unix app-server socket。herdr 的 Codex TUI 与手机通过 SSH 连接同一服务器。不得同时用两个 app-server 恢复同一 thread，不改全局 Codex daemon 或认证配置。
+- 每个 Kite Codex pane 使用独立、持久、仅当前用户可访问的 Unix app-server socket。主机终端中的 Codex 与手机通过 SSH 连接同一服务器。不得同时用两个 app-server 恢复同一 thread，不改全局 Codex daemon 或认证配置。
 - `backend/kite_codex.py` 是 Linux 主机辅助程序，依赖 Python 3 和 Codex 0.164.0。由 Rust 安装到用户目录；新 pane 启动前准备服务器。旧会话只在空闲且身份校验成功时由显式升级命令迁移，继续使用原 thread UUID。
 - `kite-agent` 实现有界 JSONL RPC、模型目录、turn/start 和附件传输；`kite-app` 编排和持久化选择，`kite-ffi` 只映射类型。模型及可用思考强度来自 `model/list`，实际 turn 显式传 model/effort。
 - 原生层选择文件并复制到私有缓存，只传路径和元数据；Rust 校验大小、流式上传、校验 SHA-256 后原子提交。单文件最多 25 MiB，每条最多 5 个。上传失败保留草稿，可移除或重试；不自动重放结果未知的消息发送。

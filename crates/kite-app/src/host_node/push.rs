@@ -1151,7 +1151,7 @@ mod tests {
                         host: "wen-h255.ts.net".into(),
                         port: 22,
                         username: "kite".into(),
-                        herdr_path: None,
+                        terminal_path: None,
                         stream_host: None,
                         sunshine_port: 47989,
                     }),

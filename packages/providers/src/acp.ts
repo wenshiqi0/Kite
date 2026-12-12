@@ -56,7 +56,7 @@ export interface AcpRepository {
 export interface KiteAcpOptions {
   machine: string;
   workspaces: string[];
-  herdr: string;
+  terminalPath: string;
   defaultProvider: ChatProvider;
   newSessionProviders?: readonly ChatProvider[];
   repository?: AcpRepository;
@@ -351,7 +351,7 @@ export class KiteAcp implements AcpConnection {
       };
     const backend = await (this.options.backend
       ? this.options.backend(record, event, request)
-      : connectBackend(record, this.options.herdr, event, request));
+      : connectBackend(record, this.options.terminalPath, event, request));
     if (this.closed) {
       backend.close();
       throw new Error("ACP connection closed");

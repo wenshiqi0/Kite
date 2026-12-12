@@ -70,9 +70,9 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
         state.conversationContext = "h1/s1"
         state.hosts = [
             HostRecord(id: "h1", host: "studio.local", port: 22, username: "dev",
-                       herdrPath: nil, streamHost: nil, sunshinePort: 47989),
+                       terminalPath: nil, streamHost: nil, sunshinePort: 47989),
             HostRecord(id: "h2", host: "mini.local", port: 22, username: "dev",
-                       herdrPath: nil, streamHost: nil, sunshinePort: 47989)
+                       terminalPath: nil, streamHost: nil, sunshinePort: 47989)
         ]
         state.sessions = [
             SessionInfo(id: "s1", provider: "codex", title: "Deploy staging", preview: "", cwd: "/work",

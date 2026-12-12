@@ -291,7 +291,7 @@ function normalizeHcTerminal(entry: ObjectValue): ObjectValue | undefined {
     ).trim();
     if (sid) {
       agentSession = {
-        source: `hc:${agent}`,
+        source: `kite:${agent}`,
         agent,
         kind: "id",
         value: sid,
@@ -379,12 +379,12 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
     return { id, result: { type: "agent_list", agents } };
   }
 
-  if (["agent.read", "pane.read", "agent.prompt", "agent.send_keys"].includes(method)) {
-    const terminal = hcRawId(string(params.target ?? params.pane_id));
+  if (["agent.read", "agent.prompt", "agent.send_keys"].includes(method)) {
+    const terminal = hcRawId(string(params.target));
     if (method.endsWith(".read")) {
       const read = await hcRequest(binary, "terminal.read", {
         terminal,
-        lines: method === "agent.read" ? 120 : 80,
+        lines: 120,
       });
       return { id, result: { read: { text: string(read.text) } } };
     }

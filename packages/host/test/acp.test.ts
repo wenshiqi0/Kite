@@ -143,7 +143,7 @@ function callerFixture(root: string) {
           title: "Owned Codex fixture",
           provider: codex.provider,
           reference: {
-            source: "herdr:codex",
+            source: "kite:codex",
             agent: codex.provider,
             kind: "id",
             value: codexThread,
@@ -312,7 +312,7 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
           id: ids.codex,
           title: "Codex Parent",
           provider: "codex",
-          reference: { source: "herdr:codex", agent: "codex", kind: "id", value: codexThread },
+          reference: { source: "kite:codex", agent: "codex", kind: "id", value: codexThread },
         },
         {
           id: ids.agyTurbo,
@@ -1035,7 +1035,7 @@ test("ACP serve validates auth modes and defaults to auto loopback + best-effort
       dir,
       "--provider",
       "ply",
-      "--herdr",
+      "--terminal-path",
       join(dir, "no-herdr"),
     ],
     {

@@ -356,7 +356,7 @@ test("sessionHandoffBrief extracts public text from Claude JSONL while stripping
         provider: "claude",
         title: "Claude audit",
         cwd: root,
-        reference: { source: "herdr:claude", agent: "claude", kind: "id", value: claudeUuid },
+        reference: { source: "kite:claude", agent: "claude", kind: "id", value: claudeUuid },
       },
     ],
   });

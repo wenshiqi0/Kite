@@ -25,7 +25,8 @@ pub struct Host {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub herdr_path: Option<String>,
+    #[serde(alias = "herdr_path")]
+    pub terminal_path: Option<String>,
     pub stream_host: Option<String>,
     pub sunshine_port: u16,
 }
@@ -255,7 +256,7 @@ mod tests {
             host: "Example.LOCAL".into(),
             port: 22,
             username: "kite".into(),
-            herdr_path: None,
+            terminal_path: None,
             stream_host: None,
             sunshine_port: 47989,
         }
@@ -304,9 +305,12 @@ mod tests {
     #[test]
     fn loads_existing_store_and_preserves_trusted_keys_and_device_id_across_commit() {
         let dir = tempfile::tempdir().unwrap();
+        let mut legacy_host = serde_json::to_value(host()).unwrap();
+        legacy_host.as_object_mut().unwrap().remove("terminal_path");
+        legacy_host["herdr_path"] = serde_json::json!("/owned/herdr-core");
         let existing_json = serde_json::json!({
             "version": 1,
-            "hosts": [host()],
+            "hosts": [legacy_host],
             "selected_host": "legacy-1",
             "trusted_keys": {
                 "example.local:22": "ssh-ed25519 AAAA legacy"
@@ -325,6 +329,10 @@ mod tests {
 
         let mut store = Store::open(dir.path()).unwrap();
         assert_eq!(store.data().hosts.len(), 1);
+        assert_eq!(
+            store.data().hosts[0].terminal_path.as_deref(),
+            Some("/owned/herdr-core")
+        );
         assert_eq!(store.data().selected_host.as_deref(), Some("legacy-1"));
         assert_eq!(
             store
@@ -344,7 +352,7 @@ mod tests {
             host: "192.168.1.50".into(),
             port: 22,
             username: "kite".into(),
-            herdr_path: None,
+            terminal_path: None,
             stream_host: None,
             sunshine_port: 47989,
         });
@@ -352,6 +360,10 @@ mod tests {
 
         let reopened = Store::open(dir.path()).unwrap();
         assert_eq!(reopened.data().hosts.len(), 2);
+        assert_eq!(
+            reopened.data().hosts[0].terminal_path.as_deref(),
+            Some("/owned/herdr-core")
+        );
         assert_eq!(
             reopened
                 .data()

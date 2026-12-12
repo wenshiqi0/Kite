@@ -32,7 +32,7 @@ final class HostAliasTests: XCTestCase {
         XCTAssertTrue(deviceKey.fingerprint.hasPrefix("SHA256:"))
         let model = ClientModel(defaults: defaults, core: core)
         let draft = HostRecord(id: "", host: "192.0.2.45", port: 2222, username: "fixture",
-                               herdrPath: "/opt/fixture/herdr", streamHost: "198.51.100.4", sunshinePort: 48200)
+                               terminalPath: "/opt/fixture/herdr", streamHost: "198.51.100.4", sunshinePort: 48200)
 
         let added = await model.save(draft, alias: "  Studio Mac \n")
         XCTAssertTrue(added)

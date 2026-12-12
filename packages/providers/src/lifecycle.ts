@@ -70,7 +70,6 @@ import {
   ownerLock,
   readRegistry,
   registryPath,
-  sameCanonicalReference,
   sameReference,
 } from "./codex";
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
@@ -761,10 +760,7 @@ export async function sessionArchiveRelease(
           const peers = catalog.sessions.filter((row) => row.id !== id);
           const activePeers = peers.filter((row) => !row.archived);
           if (
-            activePeers.some(
-              (row) =>
-                current.reference && sameCanonicalReference(current.reference, row.reference),
-            )
+            activePeers.some((row) => current.reference && same(current.reference, row.reference))
           )
             return;
           const shared = activePeers.filter(

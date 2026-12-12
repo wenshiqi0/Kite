@@ -133,7 +133,7 @@ impl server::Handler for Peer {
             self.catalog_write_channels.insert(channel);
             return Ok(());
         }
-        if command.contains("herdr-api") {
+        if command.contains("terminal-api") {
             self.pending.insert(channel, vec![]);
             return Ok(());
         }
@@ -161,29 +161,29 @@ impl server::Handler for Peer {
             match self.mode {
                 PeerMode::CoreBridge => json!({
                     "api": 1,
-                    "backendProtocol": 5,
+                    "backendProtocol": 6,
                     "harnessApi": 2,
                     "worktreeApi": 1,
-                    "terminalBackend": "herdr_core", "terminalBridgeApi":1
+                    "terminalBackend": "herdr_core", "terminalBridgeApi":2
                 })
                 .to_string(),
                 PeerMode::HerdrCore | PeerMode::SessionHandoff => json!({
                     "api": 1,
-                    "backendProtocol": 5,
+                    "backendProtocol": 6,
                     "harnessApi": 2,
                     "worktreeApi": 1,
-                    "terminalBackend": "herdr_core"
+                    "terminalBackend": "herdr_core", "terminalBridgeApi": 2
                 })
                 .to_string(),
                 PeerMode::NoHerdr => json!({
                     "api": 1,
-                    "backendProtocol": 5,
+                    "backendProtocol": 6,
                     "harnessApi": 2,
                     "worktreeApi": 1,
-                    "terminalBackend": "none",
-                    "configurationApi": 1,
+                    "terminalBackend": "none", "terminalBridgeApi": 2,
+                    "configurationApi": 2,
                     "configuration": {
-                        "herdr": { "executable": null },
+                        "terminal": { "executable": null },
                         "sunshine": null
                     }
                 })
@@ -191,114 +191,6 @@ impl server::Handler for Peer {
             }
         } else if command == "/bin/sh -s" {
             "path=/owned/herdr-core\ncapability=herdr-core-cli-v1\nversion=hc 0.1.23\n".into()
-        } else if command.contains("'/owned/herdr-core' --version") {
-            "hc 0.1.23\n".into()
-        } else if command.contains("'/owned/herdr-core' ls --json") {
-            // Exact real `herdr-core 0.1.23` `ls --json` output: omits `labels`,
-            // `foreground`, and object `status`, and reports shell `agent: "bash"`.
-            let mut terminals = vec![
-                json!({
-                    "address": "t1",
-                    "name": "hc_codex",
-                    "agent": "bash",
-                    "state": "live",
-                    "cwd": "/tmp",
-                    "turn": 3
-                }),
-                json!({
-                    "address": "t2",
-                    "name": "plain_shell",
-                    "agent": "bash",
-                    "state": "live",
-                    "cwd": "/tmp",
-                    "turn": 0
-                }),
-            ];
-            if self.opened_handoff {
-                terminals.push(json!({
-                    "address": "t9",
-                    "name": "hc_claude",
-                    "agent": "bash",
-                    "state": "live",
-                    "cwd": "/home/fixture/Kite",
-                    "turn": 1
-                }));
-            }
-            json!({
-                "hidden_finished": 0,
-                "terminals": terminals
-            })
-            .to_string()
-        } else if command.contains("'/owned/herdr-core' get 't1' --json") {
-            json!({
-                "address": "t1",
-                "name": "hc_codex",
-                "title": "Codex",
-                "cwd": "/tmp",
-                "pid": 1001,
-                "argv": ["/bin/bash"],
-                "foreground": {
-                    "pid": 1002,
-                    "name": "codex",
-                    "argv": ["codex", "resume", "hc-thread-1"],
-                    "cwd": "/home/fixture/Kite"
-                },
-                "labels": {
-                    "kite_agent": "codex",
-                    "kite_session_id": "hc-thread-1"
-                },
-                "state": "live",
-                "status": {
-                    "app": "codex",
-                    "state": "blocked"
-                },
-                "turn": 3
-            })
-            .to_string()
-        } else if command.contains("'/owned/herdr-core' get 't2' --json") {
-            json!({
-                "address": "t2",
-                "name": "plain_shell",
-                "title": "bash",
-                "cwd": "/tmp",
-                "pid": 1003,
-                "argv": ["/bin/bash"],
-                "foreground": null,
-                "labels": {},
-                "state": "live",
-                "status": null,
-                "turn": 0
-            })
-            .to_string()
-        } else if command.contains("'/owned/herdr-core' get 't9' --json") {
-            json!({
-                "address": "t9",
-                "name": "hc_claude",
-                "title": "Claude",
-                "cwd": "/home/fixture/Kite",
-                "pid": 1009,
-                "argv": ["/bin/bash"],
-                "foreground": {
-                    "pid": 1010,
-                    "name": "claude",
-                    "argv": ["claude", "--resume", "claude-handoff-1"],
-                    "cwd": "/home/fixture/Kite"
-                },
-                "labels": {
-                    "kite_agent": "claude",
-                    "kite_session_id": "claude-handoff-1"
-                },
-                "state": "live",
-                "status": {
-                    "app": "claude",
-                    "state": "idle"
-                },
-                "turn": 1
-            })
-            .to_string()
-        } else if command.contains("'/owned/herdr-core' send ") {
-            lock(&self.prompt_sends).push(command.clone());
-            String::new()
         } else if command.contains("session-handoff-brief") {
             json!({
                 "session_id": "a".repeat(32),
@@ -322,7 +214,7 @@ impl server::Handler for Peer {
         } else if command.contains("session-open") && self.mode == PeerMode::SessionHandoff {
             self.opened_handoff = true;
             let reference = json!({
-                "source": "hc:claude",
+                "source": "kite:claude",
                 "agent": "claude",
                 "kind": "id",
                 "value": "claude-handoff-1"
@@ -619,8 +511,40 @@ impl server::Handler for Peer {
         let method = request["method"].as_str().unwrap();
         lock(&self.seen).push(method.into());
         let result = match method {
-            "ping" => json!({"type":"pong","version":"fixture"}),
-            "agent.list" => json!({"type":"agent_list","agents":[]}),
+            "agent.list" => {
+                let mut agents = Vec::new();
+                if matches!(self.mode, PeerMode::HerdrCore | PeerMode::SessionHandoff) {
+                    agents.extend([
+                        json!({
+                            "terminal_id":"hc:t1", "pane_id":"hc:t1", "tab_id":"hc:t1", "workspace_id":"hc",
+                            "name":"hc_codex", "agent":"codex", "title":"Codex", "cwd":"/home/fixture/Kite",
+                            "agent_status":"blocked", "revision":3, "interactive_ready":true,
+                            "agent_session":{"source":"kite:codex", "agent":"codex", "kind":"id", "value":"hc-thread-1"}
+                        }),
+                        json!({
+                            "terminal_id":"hc:t2", "pane_id":"hc:t2", "tab_id":"hc:t2", "workspace_id":"hc",
+                            "name":"plain_shell", "cwd":"/tmp", "agent_status":"idle", "revision":0
+                        }),
+                    ]);
+                }
+                if self.opened_handoff {
+                    agents.push(json!({
+                        "terminal_id":"hc:t9", "pane_id":"hc:t9", "tab_id":"hc:t9", "workspace_id":"hc",
+                        "name":"hc_claude", "agent":"claude", "title":"Claude", "cwd":"/home/fixture/Kite",
+                        "agent_status":"idle", "revision":1, "interactive_ready":true,
+                        "agent_session":{"source":"kite:claude", "agent":"claude", "kind":"id", "value":"claude-handoff-1"}
+                    }));
+                }
+                json!({"type":"agent_list","agents":agents})
+            }
+            "agent.read" if self.mode == PeerMode::SessionHandoff => {
+                json!({"read":{"text":""}})
+            }
+            "agent.prompt" if self.mode == PeerMode::SessionHandoff => {
+                assert_eq!(request["params"]["target"], "hc:t9");
+                lock(&self.prompt_sends).push(request["params"]["text"].as_str().unwrap().into());
+                json!({"type":"ok"})
+            }
             method => panic!("recovery sent unexpected RPC {method}"),
         };
         finish(
@@ -727,7 +651,7 @@ impl Fixture {
                     host: "127.0.0.1".into(),
                     port,
                     username: "fixture".into(),
-                    herdr_path: match mode {
+                    terminal_path: match mode {
                         PeerMode::CoreBridge => Some("/owned/herdr-core".into()),
                         PeerMode::HerdrCore | PeerMode::NoHerdr | PeerMode::SessionHandoff => None,
                     },
@@ -1199,8 +1123,8 @@ async fn herdr_free_host_connects_cleanly_runs_harness_worktrees_and_persists_gi
 
     let snapshot = f.core.snapshot();
     assert_eq!(snapshot.terminal_backend, TerminalBackendKind::None);
-    assert!(snapshot.herdr_path.is_none());
-    assert!(snapshot.herdr_version.is_none());
+    assert!(snapshot.terminal_path.is_none());
+    assert!(snapshot.terminal_version.is_none());
     assert!(snapshot.failure.is_none());
     assert_eq!(snapshot.providers.len(), 1);
     assert_eq!(snapshot.providers[0].id, "antigravity");
@@ -1209,8 +1133,8 @@ async fn herdr_free_host_connects_cleanly_runs_harness_worktrees_and_persists_gi
     assert!(
         lock(&f.seen)
             .iter()
-            .any(|cmd| cmd.contains("session-facts --herdr 'none'")),
-        "Herdr-free host should pass --herdr 'none' to session-facts"
+            .any(|cmd| cmd.contains("session-facts --terminal-path 'none'")),
+        "Herdr-free host should pass --terminal-path 'none' to session-facts"
     );
 
     let session = snapshot
@@ -1295,7 +1219,7 @@ async fn herdr_free_host_connects_cleanly_runs_harness_worktrees_and_persists_gi
 }
 
 #[tokio::test]
-async fn herdr_core_host_probes_hc_and_normalizes_t1_terminals() {
+async fn core_host_discovers_terminals_through_the_node() {
     let f = Fixture::with_mode(false, PeerMode::HerdrCore).await;
     f.core.restore_connection().await.unwrap();
     until(|| {
@@ -1306,8 +1230,8 @@ async fn herdr_core_host_probes_hc_and_normalizes_t1_terminals() {
 
     let snapshot = f.core.snapshot();
     assert_eq!(snapshot.terminal_backend, TerminalBackendKind::HerdrCore);
-    assert_eq!(snapshot.herdr_path.as_deref(), Some("/owned/herdr-core"));
-    assert_eq!(snapshot.herdr_version.as_deref(), Some("hc 0.1.23"));
+    assert_eq!(snapshot.terminal_path.as_deref(), Some("/owned/herdr-core"));
+    assert_eq!(snapshot.terminal_version.as_deref(), Some("hc 0.1.23"));
     assert_eq!(snapshot.agents.len(), 2);
     assert_eq!(snapshot.agents[0].terminal_id, "hc:t1");
     assert_eq!(snapshot.agents[0].pane_id, "hc:t1");
@@ -1322,7 +1246,7 @@ async fn herdr_core_host_probes_hc_and_normalizes_t1_terminals() {
             .agent_session
             .as_ref()
             .map(|r| (r.source.as_str(), r.value.as_str())),
-        Some(("hc:codex", "hc-thread-1"))
+        Some(("kite:codex", "hc-thread-1"))
     );
     // Plain bash shell stays untagged (`agent = None`, `agent_status = "idle"`).
     assert_eq!(snapshot.agents[1].terminal_id, "hc:t2");
@@ -1435,7 +1359,7 @@ async fn cross_host_session_handoff_prepares_drafts_and_sends_once_when_explicit
             host: "127.0.0.1".into(),
             port: src_port,
             username: "fixture".into(),
-            herdr_path: None,
+            terminal_path: None,
             stream_host: None,
             sunshine_port: 47989,
         })
@@ -1447,7 +1371,7 @@ async fn cross_host_session_handoff_prepares_drafts_and_sends_once_when_explicit
             host: "127.0.0.1".into(),
             port: dst_port,
             username: "fixture".into(),
-            herdr_path: None,
+            terminal_path: None,
             stream_host: None,
             sunshine_port: 47989,
         })

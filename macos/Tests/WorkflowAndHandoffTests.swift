@@ -32,9 +32,9 @@ private final class Wave3CoreFixture: KiteCore, @unchecked Sendable {
         state.conversationContext = "h1/s1"
         state.hosts = [
             HostRecord(id: "h1", host: "wen-h255.ts.net", port: 22, username: "dev",
-                       herdrPath: nil, streamHost: nil, sunshinePort: 47989),
+                       terminalPath: nil, streamHost: nil, sunshinePort: 47989),
             HostRecord(id: "h2", host: "wen-mini.ts.net", port: 22, username: "dev",
-                       herdrPath: nil, streamHost: nil, sunshinePort: 47989)
+                       terminalPath: nil, streamHost: nil, sunshinePort: 47989)
         ]
         let child = SubagentInfo(
             id: "delegated/h2/child-1",

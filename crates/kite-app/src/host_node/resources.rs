@@ -114,8 +114,8 @@ async fn platform(node: &Node, action: &str, input: Option<Value>) -> Result<Vec
         .arg(helper)
         .arg("resources")
         .arg(action)
-        .args(["--herdr"])
-        .arg(effective_herdr_arg(&config))
+        .args(["--terminal-path"])
+        .arg(effective_terminal_path(&config))
         .envs(&config.environment)
         .env("KITE_HOST_BACKEND_PATH", &node.config.backend);
     if let Some(input) = input {

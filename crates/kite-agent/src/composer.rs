@@ -29,6 +29,7 @@ use skills::{Skill, SkillDraft};
 const DEADLINE: Duration = Duration::from_secs(25);
 const MAX_LINE: usize = 2 * 1024 * 1024;
 pub const MAX_FILE: u64 = 25 * 1024 * 1024;
+pub const BACKEND_PROTOCOL: u64 = 6;
 pub const BACKEND_SOURCE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/host.js"));
 pub const SPEED_SETTING: &str = "service_tier";
 const STANDARD_SPEED: &str = "default";
@@ -75,19 +76,23 @@ pub async fn require_node(ssh: &Session) -> Result<Value, Error> {
         ));
     }
     let info: Value = serde_json::from_slice(&output.stdout)?;
-    if info["api"] != 1 || info["backendProtocol"] != 5 || info["harnessApi"] != 2 {
+    if info["api"] != 1 || info["backendProtocol"] != BACKEND_PROTOCOL || info["harnessApi"] != 2 {
         return Err(Error::NodeUnavailable("host node protocol mismatch"));
     }
     Ok(info)
 }
 
-pub async fn launch_args(ssh: &Session, pane: &str, herdr: &str) -> Result<Vec<String>, Error> {
+pub async fn launch_args(
+    ssh: &Session,
+    pane: &str,
+    terminal_path: &str,
+) -> Result<Vec<String>, Error> {
     let out = ssh
         .exec(
             &helper_command(&format!(
-                "ensure --pane {} --herdr {}",
+                "ensure --pane {} --terminal-path {}",
                 quote(pane),
-                quote(herdr)
+                quote(terminal_path)
             )),
             &[],
         )

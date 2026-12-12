@@ -32,26 +32,26 @@ Kite 已有工程、主机桥接和会话规范，当前分别适配 Codex、Cla
 
 ## 2. 当前服务端边界与事实来源
 
-调用链是：原生客户端 → Rust Core → SSH → Kite Node → Herdr / 主机适配器 → provider。职责如下：
+调用链是：原生客户端 → Rust Core → SSH → Kite Node → 主机适配器 → Herdr Core 或 provider。职责如下：
 
 | 层 | 已有合同与源码 |
 | --- | --- |
 | 主机入口 | [RFC 0014](../../rfcs/0014-linux-host-node.md)：SSH 认证、私有 Unix socket、已知动作；[Node 实现](../../crates/kite-app/src/host_node/mod.rs) 负责配置、参数验证与版本 |
 | 桥接传输 | [bridge.rs](../../crates/kite-app/src/host_node/bridge.rs) / [wire.rs](../../crates/kite-app/src/host_node/wire.rs)：保留 stdin/stdout/stderr 和退出码的有界帧，不负责理解 provider 语义 |
-| 终端与 agent | [Herdr API 客户端](../../crates/kite-herdr/src/api.rs)：`agent.list`、`agent.start`、`agent.prompt`、`agent.read`、`agent.send_keys` 及 pane/workspace 身份 |
+| 终端与 agent | [Kite 终端客户端](../../crates/kite-terminal/src/api.rs)：`agent.list`、`agent.start`、`agent.prompt`、`agent.read`、`agent.send_keys` 及 pane/workspace 身份 |
 | 主机机制 | [codex.ts](../../packages/providers/src/codex.ts)：会话索引原子写入、恢复锁、进程/socket 注册、Codex owner、附件与历史投影；不是通用 provider 插件系统 |
 | 会话领域 | [sessions.rs](../../crates/kite-agent/src/sessions.rs)：provider、持久引用、归档、目录修订与合并；[RFC 0007](../../rfcs/0007-sessions-and-interactions.md) 规定生命周期 |
 | 统一消息与运行状态 | [消息模型和解析](../../crates/kite-agent/src/lib.rs)、[history.rs](../../crates/kite-agent/src/history.rs)、[interaction.rs](../../crates/kite-agent/src/interaction.rs)；[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md) 规定完整会话和展示边界 |
 | 结构化聊天 | [composer.rs](../../crates/kite-agent/src/composer.rs) 与 [Core](../../crates/kite-app/src/core.rs)：当前直接使用 Codex app-server 语义，不能将其方法原样假设为所有 harness 的协议 |
 
-Node API、主机适配器协议、Herdr API、provider 协议是不同的版本边界。以各自实现和对应版本的 Schema 为准，不用某一个版本号替代全部兼容性判断。Herdr 的上游 Schema 定位见 [架构 RFC §4](../../rfcs/0001-architecture.md#4-herdr-集成)。
+Node、主机适配器和 provider 分别公布自身的协议版本。终端请求经 `kite-node terminal-api` 交给主机适配器，再由适配器调用 Herdr Core。接口以 [终端后端](../../packages/providers/src/terminal-backend.ts) 和 [RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md) 为准。
 
 模型、思考强度、输入模态必须从各自后端读取，并经同一 Core/FFI 合同驱动客户端；不能把适配器缺口写成 harness 原生不支持。DSH 和 Ply 的原生协议与环境变量见 [DSH](dsh.md) / [Ply](ply.md)。现有 Codex / Claude 路径如下：
 
 | 能力 | Codex | Claude |
 | --- | --- | --- |
 | 会话引用、创建与恢复入口 | 已有；复用持久 app-server owner | 已有 provider 分支和 `--resume` 路径 |
-| 普通消息提交 | 结构化聊天通道 | Herdr `agent.prompt` |
+| 普通消息提交 | 结构化聊天通道 | Kite 终端桥接的 `agent.prompt` |
 | 历史与工具消息解析 | Codex 日志投影与解析 | Claude JSONL 解析；当前远端读取为有界尾部，不等同于 Codex 完整历史能力 |
 | 模型、思考强度、附件、显式 Skill、额度 | 已有 Codex 专用路径 | 未提供同等的结构化后端路径 |
 
@@ -109,7 +109,7 @@ Node API、主机适配器协议、Herdr API、provider 协议是不同的版本
 
 | 改动 | 读取与检查 |
 | --- | --- |
-| 新增会话 provider | `sessions.rs` 的 `observe` / `create`、TypeScript `sessionOpen`、Herdr 对 provider kind 的真实支持、客户端会话选择入口 |
+| 新增会话 provider | `sessions.rs` 的 `observe` / `create`、TypeScript `sessionOpen`、终端后端对 provider kind 的实际支持、客户端会话选择入口 |
 | 共享目录与客户端数据 | Rust provider 注册信息、主机探测、Core `Snapshot`、FFI `CoreSnapshot` / `AgentInfo` / `SessionInfo`；现有 `harness-scan` 发布可用项，客户端使用 `CoreSnapshot.providers` |
 | 历史与工具过程 | `history.rs` 的 provider/kind 校验与路径定位、`parse_history`、主机投影、Core 会话同步与缓存；不要只增加一处白名单 |
 | 结构化输入与交互 | `composer.rs`、`interaction.rs`、Core 的 provider 分支；按能力接入附件、Skill、额度和通知，不沿用 Codex 的假设 |
@@ -141,4 +141,4 @@ Rust 应用层编排和验证；主机适配器只承接平台机制。继续沿
 | 断线、初始化失败、归档与恢复 | 缓存历史可读，状态与重试明确；不因重连自动重发消息 | 恢复同一引用，保留唯一 owner 与原始历史 |
 | 未知或当前不可用的 provider | 保留历史和原 ID；不误标 Codex，不启用未经验证的操作 | 未知能力不默认当作支持 |
 
-按修改模块选用 [测试入口](../testing.md)：`cargo test -p kite-herdr -p kite-agent --locked`、`cargo test -p kite-app --features host-node --locked`、`bun run check`；客户端展示与真实模型验证另记。只修改本文或索引时，检查链接、源码对应关系和按需加载边界即可，不因此运行模型或打包 APK。
+按修改模块选用 [测试入口](../testing.md)：`cargo test -p kite-terminal -p kite-agent --locked`、`cargo test -p kite-app --features host-node --locked`、`bun run check`；客户端展示与真实模型验证另记。只修改本文或索引时，检查链接、源码对应关系和按需加载边界即可，不因此运行模型或打包 APK。

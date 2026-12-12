@@ -1,7 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sha256 } from "@kite/runtime";
 import {
   catalogRead,
   catalogRoot,
@@ -196,7 +197,7 @@ test("herdr-core 0.1.23 adapter uses ls/get/run/send(--)/label and normalizes ad
     revision: 7,
     cwd: "/ws/demo",
     agent_session: {
-      source: "hc:codex",
+      source: "kite:codex",
       agent: "codex",
       kind: "id",
       value: "11111111-2222-3333-4444-555555555555",
@@ -300,81 +301,34 @@ test("herdr-core 0.1.23 adapter uses ls/get/run/send(--)/label and normalizes ad
   expect(calls.some((c) => c[0] === "keys")).toBe(false);
 });
 
-test("catalog preserves runtime attachment across legacy CAS writes and fences cross-source deletion", async () => {
+test("catalog writes round-trip current attachments and honor saved deletion markers", async () => {
   const prevHome = process.env.HOME;
-  const fakeHome = mkdtempSync(join(root, "catalog-home-"));
-  process.env.HOME = fakeHome;
+  process.env.HOME = mkdtempSync(join(root, "catalog-home-"));
   try {
     const thread = "22222222-3333-4444-5555-666666666666";
     const id = "b".repeat(32);
-    const first = await catalogWrite({
-      revision: 0,
-      sessions: [
-        {
-          id,
-          provider: "codex",
-          title: "Decoupled session",
-          cwd: "/ws/demo",
-          archived: false,
-          reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
-          runtime: { backend: "herdr_core", handle: "t1", workspace_id: "hc", owner_id: thread },
-        },
-      ],
+    const reference = { source: "kite:codex", agent: "codex", kind: "id", value: thread };
+    const runtime = { backend: "herdr_core", handle: "t1", workspace_id: "hc", owner_id: thread };
+    const record = { id, provider: "codex" as const, title: "Saved session", reference, runtime };
+    await catalogWrite({ revision: 0, sessions: [record] });
+    const catalog = await catalogRead();
+    await catalogWrite({
+      revision: catalog.revision,
+      sessions: [{ ...catalog.sessions[0], id, provider: "codex", title: "Renamed" }],
     });
-    expect("conflict" in first).toBe(false);
+    expect((await catalogRead()).sessions[0]).toMatchObject({ title: "Renamed", runtime });
 
-    // Legacy client omitting `runtime` must preserve previous `runtime`
-    const second = await catalogWrite({
-      revision: 1,
-      sessions: [
-        {
-          id,
-          provider: "codex",
-          title: "Renamed by legacy client",
-          cwd: "/ws/demo",
-          archived: false,
-          reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
-        },
-      ],
-    });
-    expect("conflict" in second).toBe(false);
-    const loaded = await catalogRead();
-    expect(loaded.sessions[0]?.runtime).toEqual({
-      backend: "herdr_core",
-      handle: "t1",
-      workspace_id: "hc",
-      owner_id: thread,
-    });
+    const rediscovered = { ...record, id: "c".repeat(32) };
+    const oldMarkers = join(catalogRoot(), "deleted-sessions");
+    mkdirSync(oldMarkers);
+    const oldKey = sha256(JSON.stringify(["herdr:codex", "codex", "id", thread]));
+    writeFileSync(join(oldMarkers, `ref-${oldKey}`), "{}");
+    expect(sessionDeleted(rediscovered)).toBe(true);
+    expect((await catalogRead()).sessions).toHaveLength(0);
+    rmSync(join(oldMarkers, `ref-${oldKey}`));
 
-    // Deleting a herdr:codex session also fences hc:codex and kite:codex rediscovery
-    markSessionDeleted({
-      id,
-      provider: "codex",
-      title: "Decoupled session",
-      cwd: "/ws/demo",
-      archived: false,
-      reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
-    });
-    expect(
-      sessionDeleted({
-        id: "c".repeat(32),
-        provider: "codex",
-        title: "Rediscovered under hc",
-        cwd: "/ws/demo",
-        archived: false,
-        reference: { source: "hc:codex", agent: "codex", kind: "id", value: thread },
-      }),
-    ).toBe(true);
-    expect(
-      sessionDeleted({
-        id: "d".repeat(32),
-        provider: "codex",
-        title: "Rediscovered direct",
-        cwd: "/ws/demo",
-        archived: false,
-        reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
-      }),
-    ).toBe(true);
+    markSessionDeleted(record);
+    expect(sessionDeleted(rediscovered)).toBe(true);
   } finally {
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;
@@ -455,7 +409,7 @@ console.log(JSON.stringify({id:msg.method==="terminal.send"?-1:msg.id,jsonrpc:"2
   expect(agents[0]).toMatchObject({ agent: null, agent_session: null });
   expect(agents[69]).toMatchObject({
     pane_id: "hc:t69",
-    agent_session: { source: "hc:codex", value: "test69" },
+    agent_session: { source: "kite:codex", value: "test69" },
   });
   expect((await req("agent.read", { target: "hc:t69" })).result).toMatchObject({
     read: { text: "visible" },
@@ -500,6 +454,7 @@ test("detached archives retain their thread and reattach by native identity on C
       kind: "id",
       value: "11111111-2222-3333-4444-555555555555",
     };
+    const canonical = { ...ref, source: "kite:codex" };
     const record = {
       id: "a".repeat(32),
       provider: "codex",
@@ -529,9 +484,14 @@ test("detached archives retain their thread and reattach by native identity on C
       expect(row).toMatchObject({ pane_id: "", terminal_id: "", workspace_id: "", archived: true });
       expect(row.runtime).toBeUndefined();
     }
-    expect(saved.sessions[0]?.reference).toEqual(ref);
+    expect(saved.sessions[0]?.reference).toEqual(canonical);
     expect(JSON.parse(readFileSync(file, "utf8")).sessions[0]).toEqual(record);
     await catalogWrite(saved);
+    expect(JSON.parse(readFileSync(file, "utf8")).sessions[0]).toMatchObject({
+      id: record.id,
+      archived: true,
+      reference: canonical,
+    });
     await expect(sessionOpen(owned.id, binary)).rejects.toThrow(
       "release the original backend owner",
     );
@@ -543,14 +503,14 @@ test("detached archives retain their thread and reattach by native identity on C
     expect(current.sessions[0]).toMatchObject({
       id: record.id,
       archived: false,
-      reference: ref,
+      reference: canonical,
       pane_id: "hc:t1",
       runtime: { backend: "herdr_core", handle: "t1" },
     });
     expect(current.sessions[1]).toMatchObject({
       id: missing.id,
       archived: true,
-      reference: missing.reference,
+      reference: { ...missing.reference, source: "kite:codex" },
     });
     expect(readFileSync(logFile, "utf8")).not.toContain('"run"');
     await expect(
@@ -567,12 +527,12 @@ test("detached archives retain their thread and reattach by native identity on C
   }
 });
 
-test("a connected client with a stale pane may rename but cannot undo a Core migration", async () => {
+test("catalog writes reject retired attachments and keep the existing Core binding", async () => {
   const before = process.env.HOME;
   process.env.HOME = mkdtempSync(join(root, "cutover-"));
   try {
     const id = "b".repeat(32);
-    const ref = { agent: "codex", source: "herdr:codex", kind: "id", value: crypto.randomUUID() };
+    const ref = { agent: "codex", source: "kite:codex", kind: "id", value: crypto.randomUUID() };
     const record = {
       id,
       provider: "codex",
@@ -595,8 +555,10 @@ test("a connected client with a stale pane may rename but cannot undo a Core mig
       runtime: { backend: "retired", handle: "w1:p1" },
     };
     const { revision } = await catalogRead();
-    await catalogWrite({ revision, sessions: [stale] });
-    expect((await catalogRead()).sessions).toMatchObject([{ ...record, title: "Renamed" }]);
+    await expect(catalogWrite({ revision, sessions: [stale] })).rejects.toThrow(
+      "unsupported session attachment",
+    );
+    expect((await catalogRead()).sessions).toMatchObject([record]);
   } finally {
     if (before === undefined) delete process.env.HOME;
     else process.env.HOME = before;

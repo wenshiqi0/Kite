@@ -1,6 +1,6 @@
 [package]
-name = "kite-herdr"
-description = "herdr integration for kite over SSH"
+name = "kite-terminal"
+description = "Kite Node terminal client and Herdr Core discovery"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

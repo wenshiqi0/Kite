@@ -20,7 +20,7 @@
 
 ## 2. Docker Linux 纯服务端部署（RFC 0028）
 
-- 作为用户级 Linux 安装之外的独立交付路径，Docker 镜像为**纯服务端**：只包含 `kite-node`、Herdr、Sunshine、Bun 以及用于桌面采集的 systemd、Xorg/Xfce、音频、输入法与中文字体；不构建或安装 `kite-desktop` 面板、托盘或客户端。
+- 作为用户级 Linux 安装之外的独立交付路径，Docker 镜像为**纯服务端**：只包含 `kite-node`、Herdr Core、Sunshine、Bun 以及用于桌面采集的 systemd、Xorg/Xfce、音频、输入法与中文字体；不构建或安装 `kite-desktop` 面板、托盘或客户端。
 - 容器外客户端继续使用同一 SSH / Node / 媒体接口及真实 cgroup v2 agent 预算。
 - 每台专用 Linux 服务器仅运行一个完整桌面容器实例；镜像不包含任何用户凭据，home 与 SSH 身份独立持久化。
 - 容器替换属于维护重启，不得宣称为 Node 的原位无缝热交接。容器脚本位于 `deploy/docker/`，部署命令归 `@kite/linux-host`。
@@ -82,5 +82,5 @@
 
 - **白名单工作区根路径**：`kite-setup workspaces {status|add <DIR>|remove <DIR>}` 管理私有 `~/.config/kite/workspaces.json`（非符号链接常规文件、严格 `0600` 权限、最多 32 个绝对路径，拒绝 `..` 与控制字符）；该文件不存在时兼容只读回退 `~/.config/systemd/user/kite-acp.service` 的 `--workspace` 参数，不得在无白名单时扫描整个 `$HOME` 或 `/`。
 - **受保护 Git Worktree API**：`kite-node worktrees {list|create|remove}` 与对应私有 IPC 仅操作白名单根路径下的 Git 仓库，执行 `realpath` + `within()` 越界校验、`lstat` 悬空符号链接拒绝、`git check-ref-format --branch` 分支名校验与每仓库 `flock` 串行化；严禁删除主仓库根目录（`isMain`）或存在未归档活跃会话的工作树，脏工作树默认 fail-closed 拒绝删除（仅在显式 `force: true` 时允许）。
-- **只读会话交接摘要 API（`handoffApi: 1`）**：`kite-node session-handoff-brief --session <id> [--herdr <path|none>]` 与对应私有 IPC 只读采集目标会话的结构化交接摘要（响应硬限 `<= 64 KiB`、15s 超时），返回 `session_id`、`title`、`provider`、`cwd`、`git_workspace`、有界 `git_status_summary`（`<= 2 KiB`）与 `git_diff_stat`（`<= 2 KiB`，严格过滤 `.env*` / 私钥文件且不含原始 patch）、脱敏公开 `recent_summary`（`<= 8 KiB`，不含工具 dump、推理过程或凭据）与可编辑 `suggested_prompt`；绝不启动或恢复模型轮次。
-- **节点能力与终端后端通告**：`kite-node version` 与 `status` 显式暴露 `worktreeApi: 1`、`handoffApi: 1`、`terminalBackends: ["herdr_core", "none"]` 与实时探测的 `terminalBackend`。无 Herdr 主机允许配置 `configuration.herdr.executable: null` 并正常运行受管 harness / 直连 Codex；启用 `herdr_core` 时优先探测并规范校验可信 `PATH` 内的 `herdr-core` / `hc` 可执行文件（核验 `--version` 匹配 `hc [0-9]*` 或 `herdr-core [0-9]*`），禁止 `--herdr` 传入任意非受信任路径。
+- **只读会话交接摘要 API（`handoffApi: 1`）**：`kite-node session-handoff-brief --session <id> [--terminal-path <path|none>]` 与对应私有 IPC 只读采集目标会话的结构化交接摘要（响应硬限 `<= 64 KiB`、15s 超时），返回 `session_id`、`title`、`provider`、`cwd`、`git_workspace`、有界 `git_status_summary`（`<= 2 KiB`）与 `git_diff_stat`（`<= 2 KiB`，严格过滤 `.env*` / 私钥文件且不含原始 patch）、脱敏公开 `recent_summary`（`<= 8 KiB`，不含工具 dump、推理过程或凭据）与可编辑 `suggested_prompt`；绝不启动或恢复模型轮次。
+- **节点能力与终端后端通告**：`kite-node version` 与 `status` 显式暴露 `worktreeApi: 1`、`handoffApi: 1`、`terminalBackends: ["herdr_core", "none"]` 与实时探测的 `terminalBackend`。无 Herdr 主机允许配置 `configuration.terminal.executable: null` 并正常运行受管 harness / 直连 Codex；启用 `herdr_core` 时优先探测并规范校验可信 `PATH` 内的 `herdr-core` / `hc` 可执行文件（核验 `--version` 匹配 `hc [0-9]*` 或 `herdr-core [0-9]*`），禁止 `--terminal-path` 传入任意非受信任路径。

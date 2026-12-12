@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const DEADLINE: Duration = Duration::from_secs(15);
+const MAX_PROMPT_BYTES: usize = 65536;
 const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -53,11 +54,45 @@ pub struct Subagent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "SavedAgentSession")]
 pub struct AgentSession {
     pub source: String,
     pub agent: String,
     pub kind: String,
     pub value: String,
+}
+
+// The client can load cached conversations before reconnecting to the host.
+#[derive(Deserialize)]
+struct SavedAgentSession {
+    source: String,
+    agent: String,
+    kind: String,
+    value: String,
+}
+
+impl From<SavedAgentSession> for AgentSession {
+    fn from(saved: SavedAgentSession) -> Self {
+        let SavedAgentSession {
+            mut source,
+            agent,
+            kind,
+            value,
+        } = saved;
+        if kind == "id"
+            && matches!(agent.as_str(), "codex" | "claude")
+            && (source.strip_prefix("herdr:") == Some(agent.as_str())
+                || source.strip_prefix("hc:") == Some(agent.as_str()))
+        {
+            source = format!("kite:{agent}");
+        }
+        Self {
+            source,
+            agent,
+            kind,
+            value,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -68,11 +103,11 @@ pub enum ApiError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[error("herdr request timed out")]
+    #[error("terminal request timed out")]
     Timeout,
-    #[error("herdr returned {code}: {details}")]
+    #[error("terminal API returned {code}: {details}")]
     Remote { code: String, details: String },
-    #[error("unexpected herdr response: {0}")]
+    #[error("unexpected terminal API response: {0}")]
     Protocol(&'static str),
 }
 
@@ -83,11 +118,13 @@ pub struct Api {
 }
 
 impl Api {
-    pub fn new(session: Arc<Session>, herdr_path: &str) -> Self {
-        let quoted = format!("'{}'", herdr_path.replace('\'', "'\\''"));
+    pub fn new(session: Arc<Session>, terminal_path: &str) -> Self {
+        let quoted = format!("'{}'", terminal_path.replace('\'', "'\\''"));
         Self {
             session,
-            command: format!("\"$HOME/.local/bin/kite-node\" herdr-api --herdr {quoted}"),
+            command: format!(
+                "\"$HOME/.local/bin/kite-node\" terminal-api --terminal-path {quoted}"
+            ),
             sequence: AtomicU64::new(1),
         }
     }
@@ -161,15 +198,8 @@ impl Api {
     }
 
     pub async fn read_agent(&self, target: &str) -> Result<String, ApiError> {
-        let value = self.request("agent.read", json!({"target":target,"source":"visible","format":"text","lines":120,"strip_ansi":true})).await?;
-        value["read"]["text"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or(ApiError::Protocol("missing pane text"))
-    }
-
-    pub async fn read_pane(&self, pane: &str) -> Result<String, ApiError> {
-        let value = self.request("pane.read", json!({"pane_id":pane,"source":"visible","format":"text","lines":80,"strip_ansi":true})).await?;
+        let target = format!("hc:{}", crate::normalize_handle(target)?);
+        let value = self.request("agent.read", json!({"target":target})).await?;
         value["read"]["text"]
             .as_str()
             .map(str::to_owned)
@@ -177,12 +207,16 @@ impl Api {
     }
 
     pub async fn prompt_agent(&self, target: &str, text: &str) -> Result<(), ApiError> {
+        let target = format!("hc:{}", crate::normalize_handle(target)?);
+        validate_prompt(text)?;
         self.request("agent.prompt", json!({"target":target,"text":text}))
             .await?;
         Ok(())
     }
 
     pub async fn send_keys(&self, target: &str, keys: &[String]) -> Result<(), ApiError> {
+        let target = format!("hc:{}", crate::normalize_handle(target)?);
+        validate_keys(keys)?;
         self.request("agent.send_keys", json!({"target":target,"keys":keys}))
             .await?;
         Ok(())
@@ -198,7 +232,7 @@ impl Api {
 ///
 #[derive(Clone)]
 pub enum TerminalClient {
-    HerdrCore(Arc<crate::hc::HcClient>),
+    HerdrCore(Arc<Api>),
     None,
 }
 
@@ -212,38 +246,31 @@ impl TerminalClient {
 
     pub fn api(&self) -> Option<&Arc<Api>> {
         match self {
-            Self::HerdrCore(hc) => hc.bridge.as_ref(),
+            Self::HerdrCore(api) => Some(api),
             Self::None => None,
         }
     }
 
     pub async fn agents(&self) -> Result<Vec<Agent>, ApiError> {
         match self {
-            Self::HerdrCore(hc) => hc.agents().await,
+            Self::HerdrCore(api) => api.agents().await,
             Self::None => Ok(Vec::new()),
         }
     }
 
     pub async fn read_agent(&self, target: &str) -> Result<String, ApiError> {
         match self {
-            Self::HerdrCore(hc) => hc.read_agent(target).await,
+            Self::HerdrCore(api) => api.read_agent(target).await,
             Self::None => Err(ApiError::Remote {
                 code: "terminal_backend_unavailable".into(),
-                details: "host connected in Herdr-free mode".into(),
+                details: "host connected without a terminal".into(),
             }),
-        }
-    }
-
-    pub async fn read_pane(&self, pane: &str) -> Result<String, ApiError> {
-        match self {
-            Self::HerdrCore(hc) => hc.read_pane(pane).await,
-            Self::None => Ok(String::new()),
         }
     }
 
     pub async fn prompt_agent(&self, target: &str, text: &str) -> Result<(), ApiError> {
         match self {
-            Self::HerdrCore(hc) => hc.prompt_agent(target, text).await,
+            Self::HerdrCore(api) => api.prompt_agent(target, text).await,
             Self::None => Err(ApiError::Remote {
                 code: "terminal_backend_unavailable".into(),
                 details: "terminal prompting requires Herdr Core".into(),
@@ -253,13 +280,41 @@ impl TerminalClient {
 
     pub async fn send_keys(&self, target: &str, keys: &[String]) -> Result<(), ApiError> {
         match self {
-            Self::HerdrCore(hc) => hc.send_keys(target, keys).await,
+            Self::HerdrCore(api) => api.send_keys(target, keys).await,
             Self::None => Err(ApiError::Remote {
                 code: "terminal_backend_unavailable".into(),
                 details: "terminal key input requires Herdr Core".into(),
             }),
         }
     }
+}
+
+fn validate_prompt(text: &str) -> Result<(), ApiError> {
+    if text.len() > MAX_PROMPT_BYTES {
+        return Err(ApiError::Protocol("hc prompt too large"));
+    }
+    if text.contains('\0') {
+        return Err(ApiError::Protocol("hc prompt contains NUL byte"));
+    }
+    Ok(())
+}
+
+fn validate_keys(keys: &[String]) -> Result<(), ApiError> {
+    if keys.is_empty() || keys.len() > 16 {
+        return Err(ApiError::Protocol("invalid hc key sequence"));
+    }
+    for key in keys {
+        if key.is_empty()
+            || key.len() > 32
+            || key.starts_with('-')
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
+        {
+            return Err(ApiError::Protocol("invalid hc key name"));
+        }
+    }
+    Ok(())
 }
 
 async fn read_response(reader: impl AsyncRead + Unpin, id: &str) -> Result<Value, ApiError> {

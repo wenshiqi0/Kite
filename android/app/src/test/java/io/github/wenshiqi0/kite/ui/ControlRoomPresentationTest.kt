@@ -66,12 +66,12 @@ class ControlRoomPresentationTest {
         assertEquals(R.string.backend_herdr_core, terminalBackendLabel(TerminalBackendKind.HERDR_CORE))
         assertEquals(R.string.backend_harness_only, terminalBackendLabel(TerminalBackendKind.NONE))
 
-        assertTrue(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.NONE, FailureKind.HERDR_MISSING))
-        assertTrue(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.NONE, FailureKind.HERDR_UNSUPPORTED))
-        assertTrue(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.NONE, FailureKind.HERDR_API))
+        assertTrue(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.NONE, FailureKind.TERMINAL_MISSING))
+        assertTrue(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.NONE, FailureKind.TERMINAL_UNSUPPORTED))
+        assertTrue(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.NONE, FailureKind.TERMINAL_API))
         assertFalse(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.NONE, FailureKind.AUTHENTICATION))
-        assertFalse(shouldSuppressHerdrFailure(connected = false, TerminalBackendKind.NONE, FailureKind.HERDR_MISSING))
-        assertFalse(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.HERDR_CORE, FailureKind.HERDR_MISSING))
+        assertFalse(shouldSuppressHerdrFailure(connected = false, TerminalBackendKind.NONE, FailureKind.TERMINAL_MISSING))
+        assertFalse(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.HERDR_CORE, FailureKind.TERMINAL_MISSING))
     }
 
     @Test

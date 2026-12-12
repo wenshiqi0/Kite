@@ -29,7 +29,7 @@ function record(archived = false): SessionRecord {
     terminal_id: "owned-terminal",
     workspace_id: "",
     agent_name: "",
-    reference: { source: "herdr:codex", agent: "codex", kind: "id", value: crypto.randomUUID() },
+    reference: { source: "kite:codex", agent: "codex", kind: "id", value: crypto.randomUUID() },
   };
 }
 function adapter(terminate: (record: SessionRecord) => Promise<void>): SessionTerminator {
@@ -157,7 +157,7 @@ test("session identity is rechecked after waiting for its owner lease", async ()
   });
   a.ownerLock = () => {
     void patchSession(r.id, {
-      reference: { source: "herdr:codex", agent: "codex", kind: "id", value: crypto.randomUUID() },
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: crypto.randomUUID() },
     });
     return join(root, "owner.lock");
   };

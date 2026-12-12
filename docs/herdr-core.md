@@ -1,6 +1,6 @@
 # Herdr Core 主机切换与回退
 
-适用于包含 `terminalBridgeApi=1` 的 Kite Node 和同版安装器。默认安装 Herdr Core。显式选择无终端模式的主机会保留该选择。
+适用于通告 `backendProtocol=6`、`terminalBridgeApi=2` 的 Kite Node。客户端、Node 和安装器使用同版构建。默认安装 Herdr Core，显式选择无终端模式的主机会保留该选择。主机配置的 `herdr` 键供 Node 热交接期间的两代进程读取，状态接口通过 `configuration.terminal.executable` 公布有效路径。
 
 ## 选择后端
 
@@ -9,7 +9,7 @@
 | 已部署主机常规更新 | `kite-setup host --terminal-backend auto` |
 | Linux x86_64 上使用 Core 0.1.23 | `kite-setup host --terminal-backend hc` |
 | 只使用可脱离终端运行的 Provider | `kite-setup host --terminal-backend none` |
-| Mac 主机选择已安装的 Core | `kite-node host install --herdr /absolute/path/to/herdr-core` |
+| Mac 主机选择已安装的 Core | `kite-node host install --terminal-path /absolute/path/to/herdr-core` |
 | Docker 构建时选择 Core | `KITE_TERMINAL_BACKEND=hc docker compose -f deploy/docker/compose.yaml build host` |
 
 测试版本需要同一提交构建的安装包和安装器，使用已有的 `--archive`、`--sums-file` 入口。搭配原主机的工作区、ACP、Sunshine 和技能选项。只做 Node 升级时可使用匹配安装包内的 `bun install.js --enable --terminal-backend hc --terminal-path /absolute/path/to/herdr-core`。单独安装时指定已核实的可执行路径。
@@ -21,8 +21,8 @@ Linux 引导器固定校验归档与二进制的 SHA-256。在 `~/.local/lib/kit
 1. 用 `kite status --refresh` 核对机器、Node ID、原后端路径和服务归属。保存私有配置副本、安装包版本、原二进制指向和 systemd 覆盖文件。备份权限限定当前用户。
 2. 核对 `kite sessions`、`kite resources`、ACP 子任务、未完成的提问和审批。等待旧终端、受管进程及子任务空闲并正常释放。禁止强杀外部终端。无法确认归属时保留原运行环境。
 3. 切换配置并执行 Node 热交接。独立的 ACP 服务在启动时读取后端，确认其没有活跃工作后单独刷新。重连客户端以重新探测能力。
-4. 检查 `kite status --refresh` 返回 `terminalBackend=herdr_core`、`terminalBridgeApi=1`、`coreEventsConnected=true`、`health=ready`。检查通知扫描、归档扫描时间和 Linux 内存预算。单独确认经过认证的 ACP 连接。
-5. 用一次性会话验证新建、反复打开、原线程恢复、归档和删除。核对旧记录 ID、原生引用和归档标记。主机读取目录时忽略已失效的终端绑定，保留原生线程引用，下次保存目录时写入清理结果。主机端拒绝旧连接把已迁移的会话指回旧窗格，重连客户端后即可刷新终端地址。切换时若检测到旧 Codex owner 仍然在线，先回到原后端核实并正常释放。
+4. 检查 `kite status --refresh` 返回 `terminalBackend=herdr_core`、`terminalBridgeApi=2`、`coreEventsConnected=true`、`health=ready`。检查通知扫描、归档扫描时间和 Linux 内存预算。单独确认经过认证的 ACP 连接。
+5. 用一次性会话验证新建、反复打开、原线程恢复、归档和删除。核对会话 ID、原生线程 ID 和归档标记。主机读取保存的目录时将原生引用统一为 `kite:codex` 或 `kite:claude`，清理已失效的终端绑定，下次保存目录时写入结果。遇到仍有旧进程登记的会话，先核实并正常释放原进程。
 6. 对需要人工接管的终端，在主机交互 shell 或分配了 PTY 的 SSH 连接里运行 `kite terminal observe hc:t1` 只读观察，或 `kite terminal attach hc:t1` 接管。用 Ctrl+反斜杠退出。终端地址来自实际运行时，示例中的 t1 不能作为持久身份。进程级暂停需要支持 Node 桥接的新版客户端。
 
 ## Linux 资源保护复查
@@ -41,7 +41,7 @@ Core 重启后，Node 自动重新订阅。收到事件、快照或漏报提示�
 
 ```sh
 bun run check
-cargo test --release --locked -p kite-agent -p kite-herdr -p kite-app -p kite-setup --features kite-app/host-node
+cargo test --release --locked -p kite-agent -p kite-terminal -p kite-app -p kite-setup --features kite-app/host-node
 bun packages/providers/test/qa/herdr-core.ts /absolute/path/to/raw/herdr-core
 ```
 

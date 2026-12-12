@@ -2,7 +2,7 @@ import AppKit
 import Observation
 
 struct LocalHostReport: Decodable {
-    struct Dependencies: Decodable { let herdr: String?; let bun: String?; let sunshine: String? }
+    struct Dependencies: Decodable { let terminal: String?; let bun: String?; let sunshine: String? }
     struct Node: Decodable {
         struct Service: Decodable, Identifiable { var id: String { unit }; let name: String; let unit: String; let active: Bool; let ownership: String; let error: String? }
         let nodeId: String; let machine: String; let version: String; let health: String; let pid: Int; let services: [Service]
@@ -14,7 +14,7 @@ struct LocalHostReport: Decodable {
     let sshAvailable: Bool
     let dependencies: Dependencies
     let hostApplication: String?
-    let herdrRunning: Bool
+    let terminalRunning: Bool
     let desktopAvailable: Bool
     let chatAvailable: Bool
     let node: Node?

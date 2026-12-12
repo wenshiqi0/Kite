@@ -76,9 +76,9 @@ internal fun HostEditorScreen(viewModel: HostCheckViewModel, onBack: () -> Unit)
                             val detailText = if (
                                 hostBackend == TerminalBackendKind.HERDR_CORE &&
                                 state.selectedHost == viewModel.form.id &&
-                                !state.herdrVersion.isNullOrBlank()
+                                !state.terminalVersion.isNullOrBlank()
                             ) {
-                                stringResource(R.string.herdr_connected_version, state.herdrVersion.orEmpty())
+                                stringResource(R.string.terminal_connected_version, state.terminalVersion.orEmpty())
                             } else {
                                 stringResource(terminalBackendDetailLabel(hostBackend))
                             }
@@ -160,9 +160,9 @@ internal fun FailureCard(failure: FailureInfo, onForget: (() -> Unit)?) {
         FailureKind.HOST_NODE -> stringResource(R.string.error_host_node)
         FailureKind.AUTHENTICATION -> stringResource(R.string.error_auth_rejected, failure.username)
         FailureKind.HOST_KEY_CHANGED -> stringResource(R.string.error_host_key_changed, failure.trustedFingerprint, failure.presentedFingerprint)
-        FailureKind.HERDR_MISSING -> stringResource(R.string.error_herdr_not_found)
-        FailureKind.HERDR_UNSUPPORTED -> stringResource(R.string.error_herdr_capability)
-        FailureKind.HERDR_API -> stringResource(R.string.error_herdr_api)
+        FailureKind.TERMINAL_MISSING -> stringResource(R.string.error_terminal_not_found)
+        FailureKind.TERMINAL_UNSUPPORTED -> stringResource(R.string.error_terminal_capability)
+        FailureKind.TERMINAL_API -> stringResource(R.string.error_terminal_api)
         FailureKind.STORAGE, FailureKind.INVALID_KEY -> stringResource(R.string.error_secure_storage)
         FailureKind.STREAM -> stringResource(R.string.error_desktop)
         FailureKind.CONNECTION -> stringResource(when {
@@ -203,8 +203,8 @@ internal fun DiagnosticCard(details: String, dismiss: () -> Unit) {
     ConnectionStatus.DISCONNECTED -> R.string.workspace_connect_host
     ConnectionStatus.RECONNECTING -> R.string.connection_reconnecting
     ConnectionStatus.CONNECTING -> when (state.connectionStep) {
-        ConnectionStep.HERDR_DISCOVERY -> R.string.connection_discovery
-        ConnectionStep.HERDR_API -> R.string.connection_api
+        ConnectionStep.TERMINAL_DISCOVERY -> R.string.connection_discovery
+        ConnectionStep.TERMINAL_API -> R.string.connection_api
         ConnectionStep.AGENT -> R.string.connection_agent
         else -> R.string.connection_ssh
     }
@@ -214,7 +214,7 @@ internal fun connectionDiagnostics(state: CoreSnapshot): String = buildString {
     val host = state.hosts.find { it.id == state.selectedHost }
     append("host=${host?.username}@${host?.host}:${host?.port}\n")
     append("connection=${state.connection} step=${state.connectionStep}\n")
-    append("device=${state.deviceId} key=${state.deviceKey?.fingerprint}\nbackend=${state.terminalBackend} herdr=${state.herdrVersion} path=${state.herdrPath}\n")
+    append("device=${state.deviceId} key=${state.deviceKey?.fingerprint}\nbackend=${state.terminalBackend} terminal=${state.terminalVersion} path=${state.terminalPath}\n")
     append("agents=${state.agents.size} selected=${state.selectedAgent}\n")
     state.agents.find { it.id == state.selectedAgent }?.let { append("agent=${it.status} starting=${it.launchPending} managed_ready=${it.managedReady}\n") }
     state.failure?.let { append("error=${it.kind}: ${it.details}") }

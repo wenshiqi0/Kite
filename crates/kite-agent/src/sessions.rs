@@ -3,8 +3,8 @@ use crate::{
     composer::{self, Error},
     history,
 };
-use kite_herdr::api::{Agent, AgentSession};
 use kite_ssh::Session;
+use kite_terminal::api::{Agent, AgentSession};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -198,7 +198,7 @@ impl Record {
         self.reference
             .as_ref()
             .zip(agent.agent_session.as_ref())
-            .is_some_and(|(a, b)| a.agent == self.provider && history::references_match(a, b))
+            .is_some_and(|(a, b)| a.agent == self.provider && a == b)
             || (self.reference.is_none()
                 && !self.terminal_id.is_empty()
                 && self.terminal_id == agent.terminal_id)
@@ -330,11 +330,7 @@ impl<'a> Repository<'a> {
                     records.push(record);
                     records.last_mut().expect("record inserted")
                 };
-                if record
-                    .reference
-                    .as_ref()
-                    .is_none_or(|old| !history::references_match(old, reference))
-                {
+                if record.reference.as_ref().is_none_or(|old| old != reference) {
                     record.reference = Some(reference.clone());
                 }
                 record.terminal_id = agent.terminal_id.clone();
@@ -366,14 +362,18 @@ impl<'a> Repository<'a> {
         .await
         .map(|(c, ())| c)
     }
-    pub async fn archive_and_release(&self, id: &str, herdr: &str) -> Result<Catalog, Error> {
+    pub async fn archive_and_release(
+        &self,
+        id: &str,
+        terminal_path: &str,
+    ) -> Result<Catalog, Error> {
         let output = self
             .ssh
             .exec(
                 &composer::helper_command(&format!(
-                    "session-archive-release --id {} --herdr {}",
+                    "session-archive-release --id {} --terminal-path {}",
                     composer::quote(id),
-                    composer::quote(herdr),
+                    composer::quote(terminal_path),
                 )),
                 &[],
             )
@@ -385,14 +385,14 @@ impl<'a> Repository<'a> {
         }
         Ok(serde_json::from_slice(&output.stdout)?)
     }
-    pub async fn delete(&self, id: &str, herdr: &str) -> Result<Catalog, Error> {
+    pub async fn delete(&self, id: &str, terminal_path: &str) -> Result<Catalog, Error> {
         let output = self
             .ssh
             .exec(
                 &composer::helper_command(&format!(
-                    "session-delete --id {} --herdr {}",
+                    "session-delete --id {} --terminal-path {}",
                     composer::quote(id),
-                    composer::quote(herdr),
+                    composer::quote(terminal_path),
                 )),
                 &[],
             )
@@ -483,15 +483,15 @@ impl<'a> Repository<'a> {
         .await
         .map(|(c, ())| c)
     }
-    pub async fn resume(&self, id: &str, herdr: &str) -> Result<Agent, Error> {
+    pub async fn resume(&self, id: &str, terminal_path: &str) -> Result<Agent, Error> {
         // Provider initialization has its own deadline. Let its error arrive over SSH.
         let result = self
             .ssh
             .exec_with_timeout(
                 &composer::helper_command(&format!(
-                    "session-open --id {} --herdr {}",
+                    "session-open --id {} --terminal-path {}",
                     composer::quote(id),
-                    composer::quote(herdr)
+                    composer::quote(terminal_path)
                 )),
                 &[],
                 Duration::from_secs(90),
@@ -552,7 +552,7 @@ mod tests {
     fn unavailable_runtime_does_not_hide_history_or_mask_malformed_known_attachments() {
         let mut wire = serde_json::json!({
             "id":"saved", "provider":"codex", "created_ms":1, "updated_ms":2,
-            "reference":{"source":"herdr:codex","agent":"codex","kind":"id","value":"original"},
+            "reference":{"source":"kite:codex","agent":"codex","kind":"id","value":"original"},
             "runtime":{"backend":"retired","handle":"unused"},
             "archived":true
         });
@@ -566,7 +566,7 @@ mod tests {
     #[test]
     fn provider_is_part_of_session_identity_and_drafts_are_not_provider_history() {
         let a = AgentSession {
-            source: "herdr:codex".into(),
+            source: "kite:codex".into(),
             agent: "codex".into(),
             kind: "id".into(),
             value: "same".into(),
@@ -582,7 +582,7 @@ mod tests {
     fn runtime_and_git_workspace_round_trip_and_cross_source_match_preserves_record_id() {
         let mut record = Record::draft(
             history::key(&AgentSession {
-                source: "herdr:codex".into(),
+                source: "kite:codex".into(),
                 agent: "codex".into(),
                 kind: "id".into(),
                 value: "thr-77".into(),
@@ -594,7 +594,7 @@ mod tests {
         );
         let original_id = record.id.clone();
         record.reference = Some(AgentSession {
-            source: "herdr:codex".into(),
+            source: "kite:codex".into(),
             agent: "codex".into(),
             kind: "id".into(),
             value: "thr-77".into(),
@@ -629,7 +629,7 @@ mod tests {
             "pane_id": "t1",
             "revision": 2,
             "agent_session": {
-                "source": "hc:codex",
+                "source": "kite:codex",
                 "agent": "codex",
                 "kind": "id",
                 "value": "thr-77"
@@ -658,7 +658,7 @@ mod tests {
             "pane_id": "t2",
             "revision": 2,
             "agent_session": {
-                "source": "hc:claude",
+                "source": "kite:claude",
                 "agent": "claude",
                 "kind": "id",
                 "value": "thr-77"

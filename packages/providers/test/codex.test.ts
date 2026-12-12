@@ -6,12 +6,11 @@ import type { ObjectValue, SessionRecord } from "@kite/protocol";
 import {
   budgetedCodexCommand,
   codexAgentStatus,
-  herdrRequest,
   paneKey,
   reconcileAgentSessions,
   reportSessionBinding,
-  sameCanonicalReference,
   sameReference,
+  terminalRequest,
 } from "../src/codex";
 
 const root = mkdtempSync(join(tmpdir(), "kite-codex-binding-"));
@@ -59,7 +58,7 @@ function agent(thread: string, pane = "hc:parent"): ObjectValue {
     agent: "codex",
     agent_status: "working",
     interactive_ready: true,
-    agent_session: { source: "hc:codex", agent: "codex", kind: "id", value: thread },
+    agent_session: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
   };
 }
 
@@ -111,7 +110,7 @@ test("external Codex terminals and other providers retain native discovery", asy
 
 test("unsupported methods preserve the caller ID without changing Core labels", async () => {
   const { binary, state } = coreFixture(false);
-  const reply = await herdrRequest(binary, { id: "phone-request-17", method: "invalid.method" });
+  const reply = await terminalRequest(binary, { id: "phone-request-17", method: "invalid.method" });
   expect(reply).toMatchObject({ id: "phone-request-17", error: { code: "unsupported_method" } });
   expect(JSON.parse(readFileSync(state, "utf8")).kite_session_id).toBe("stale");
 });
@@ -194,13 +193,13 @@ test("owner handles are validated independently of the native thread source", as
     title: "Cross runtime",
     cwd: "/ws/demo",
     archived: false,
-    reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+    reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
   };
   expect(
     sameReference(
       {
         pane_id: "hc:t1",
-        agent_session: { source: "hc:codex", agent: "codex", kind: "id", value: thread },
+        agent_session: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
       },
       codexRecord,
     ),
@@ -217,24 +216,35 @@ test("owner handles are validated independently of the native thread source", as
 
   // Managed harnesses remain strictly bound to kite:harness
   expect(
-    sameCanonicalReference(
-      { source: "kite:harness", agent: "antigravity", kind: "id", value: thread },
-      { source: "hc:antigravity", agent: "antigravity", kind: "id", value: thread },
+    sameReference(
+      {
+        agent_session: {
+          source: "hc:antigravity",
+          agent: "antigravity",
+          kind: "id",
+          value: thread,
+        },
+      },
+      {
+        ...codexRecord,
+        provider: "antigravity",
+        reference: { source: "kite:harness", agent: "antigravity", kind: "id", value: thread },
+      },
     ),
   ).toBe(false);
 
-  // Reconciling an hc: pane preserves hc:codex source prefix
+  // Reconciling a Core terminal keeps the native thread source
   const hcAgent: ObjectValue = {
     terminal_id: "hc:t1",
     pane_id: "hc:t1",
     agent: "codex",
     agent_status: "working",
     interactive_ready: true,
-    agent_session: { source: "hc:codex", agent: "codex", kind: "id", value: "stale-thread" },
+    agent_session: { source: "kite:codex", agent: "codex", kind: "id", value: "stale-thread" },
   };
   const [reconciled] = await reconcileAgentSessions([hcAgent], async () => [thread]);
   expect(reconciled?.agent_session).toEqual({
-    source: "hc:codex",
+    source: "kite:codex",
     agent: "codex",
     kind: "id",
     value: thread,
@@ -252,7 +262,7 @@ test("Core launches the owner with its PTY shell, direct Codex remains shell-fre
       "exec-agent",
       "--pane",
       pane,
-      "--herdr",
+      "--terminal-path",
       bin,
       "--",
       ...launch,

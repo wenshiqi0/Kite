@@ -15,7 +15,7 @@
 | --- | --- | --- | --- |
 | [0001](0001-architecture.md) | kite 架构设计 | 已采纳 | 总体分层与三通道基线 |
 | [0002](0002-ios.md) | iOS 支持，以及 iPhone 与 iPad 的区分适配 | 已采纳 | 按 size class 适配 |
-| [0003](0003-persistent-desktop.md) | 持久 herdr 会话与 Android 远程桌面 | 已实现 | 持久 Core 与 Moonlight 串流 |
+| [0003](0003-persistent-desktop.md) | 持久终端会话与 Android 远程桌面 | 已实现 | 持久 Core 与 Moonlight 串流 |
 | [0004](0004-chat-desktop-workspace.md) | 聊天主界面与浮窗、分屏、全屏、系统画中画 | 已实现 | Android Alpha 2 |
 | [0005](0005-mobile-operation-and-session-entry.md) | 手机操作视口、横屏与会话入口 | 已实现 | Android Alpha 5 |
 | [0006](0006-rich-composer.md) | 模型、思考强度与附件输入 | 已实现 | Android Alpha 6（含后续速度与额度） |
@@ -55,7 +55,7 @@
 | [0038](0038-ssh-key-fallback-connectivity.md) | 客户端双模 SSH 连接（`kite-auth` 免密钥优先与 SSH Ed25519 密钥/主机指纹兜底） | 已采纳 | 保留 Tailscale SSH 免密钥直连，对非 Tailscale 或标准 `sshd` 主机恢复 Ed25519 公钥与严格主机指纹校验 |
 | [0039](0039-shared-memory-v2.md) | 共享记忆 v2（结构化契约、跨 Provider 注入、本地 CJK 混合检索与 Dream 整理） | 已实现 | 升级 Outline `knowledge` MCP v2（`list_index`/`search`/`read`/`submit`/`deprecate`）、纯 Rust 本地 CJK BM25+RRF 混合检索、`dream` 离线整理及全 provider 条件注入与有界索引 |
 | [0040](0040-project-workspaces-and-display-slots.md) | 项目级 Git Worktree 工作区与命名多 Display Slot 架构 | 已采纳，实施中 | Layer A（`~/.config/kite/workspaces.json`、`kite-setup workspaces`、`kite-node worktrees`、`git_workspace` 与多端项目分组/选择器）已实现；Layer B（命名多 Display Slot）为规划草案 |
-| [0041](0041-runtime-identity-and-herdr-core.md) | 会话身份与终端解耦及 Herdr Core 迁移 | 已实施 | Core 默认后端、无终端模式、原线程恢复和旧目录兼容 |
+| [0041](0041-runtime-identity-and-herdr-core.md) | 会话身份与终端解耦及 Herdr Core 迁移 | 已实施 | Core 终端桥接、无终端模式、原生线程身份与恢复 |
 
 ---
 

@@ -11,12 +11,12 @@ data class HostForm(
     val host: String = "",
     val port: String = "22",
     val username: String = "",
-    val herdrPath: String = "",
+    val terminalPath: String = "",
     val streamHost: String = "",
     val sunshinePort: String = "47989",
 )
 
-fun HostRecord.toForm() = HostForm(id, host, port.toString(), username, herdrPath.orEmpty(), streamHost.orEmpty(), sunshinePort.toString())
+fun HostRecord.toForm() = HostForm(id, host, port.toString(), username, terminalPath.orEmpty(), streamHost.orEmpty(), sunshinePort.toString())
 
 /** Read-only M1 import. Rust's atomic marker makes retries idempotent. */
 class HostStore(context: Context) {
@@ -29,7 +29,7 @@ class HostStore(context: Context) {
             port = prefs.getString("port", "22").orEmpty().trim().toUShortOrNull()
                 ?: throw IllegalStateException("invalid legacy SSH port"),
             username = username,
-            herdrPath = prefs.getString("herdr_path", "").orEmpty().ifBlank { null },
+            terminalPath = prefs.getString("herdr_path", "").orEmpty().ifBlank { null },
             streamHost = null, sunshinePort = 47989u,
         )
         val keys = prefs.all.filterKeys { it.startsWith("host_key:") }.map { (key, value) ->

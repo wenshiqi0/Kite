@@ -131,7 +131,7 @@
    - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p kite-ffi --features windows-client --all-targets -- -D warnings`、`bun run check`；
    - `crates/kite-store` 回归测试验证加载含 `trusted_keys` 与 `device_id` 的既有 `hosts.json` 以及缺少 `trusted_keys` 的 `0.2.20`–`0.2.24` 文件后执行 `commit` 均无损保留全部字段；
    - `crates/kite-ffi`（UniFFI 与 `--features windows-client`）单测验证 `device_key`、`device_id`、`pending_host_key`、`host_key_fingerprint`、`AwaitingTrust`、`HostKeyChanged`、`trust_host` 与 `forget_host` 跨端契约。
-2. **进程内协议与夹具验收（`crates/kite-ssh`、`crates/kite-app`、`crates/kite-herdr`、`crates/kite-agent`）**：
+2. **进程内协议与夹具验收（`crates/kite-ssh`、`crates/kite-app`、`crates/kite-terminal`、`crates/kite-agent`）**：
    - 命中 `kite-auth` 的对端经 `authenticate_none` 免密钥直连成功（无预设 `trusted_host_key` 也通过）；
    - 命中 `kite-auth` 但服务端拒绝 `authenticate_none` 时，先触发 `UnknownHostKey` / `HostKeyChanged` 严格拦截，仅在显式信任匹配公钥后通过 `authenticate_publickey` 成功；
    - 未命中 `kite-auth` 的对端（如默认 `AuthRegistry::default()` 下的 `127.0.0.1`）在默认双模入口不报 `UnauthorizedPeer`，而在握手阶段严格执行主机公钥校验并经 `ssh-ed25519` 认证成功；

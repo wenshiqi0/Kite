@@ -206,12 +206,17 @@ export interface Catalog {
 }
 export function reference(value: unknown): Reference {
   const r = object(value);
-  return {
-    source: string(r.source),
-    agent: string(r.agent),
-    kind: string(r.kind),
-    value: string(r.value),
-  };
+  const agent = string(r.agent);
+  const kind = string(r.kind);
+  let source = string(r.source);
+  if (
+    kind === "id" &&
+    (agent === "codex" || agent === "claude") &&
+    (source === `herdr:${agent}` || source === `hc:${agent}`)
+  ) {
+    source = `kite:${agent}`;
+  }
+  return { source, agent, kind, value: string(r.value) };
 }
 export function session(value: unknown): SessionRecord {
   const row = object(value),

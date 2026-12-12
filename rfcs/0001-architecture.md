@@ -1,39 +1,39 @@
 # RFC 0001：kite 架构设计
 
 > 编号：0001 · 状态：已采纳 · 创建：2026-10-28
-> 范围：技术栈、系统架构、herdr 与 Sunshine 集成、交互设计（含桌面的几种呈现方式和状态行规则）
+> 范围：技术栈、系统架构、终端与 Sunshine 集成、交互设计（含桌面的几种呈现方式和状态行规则）
 > 由本 RFC 产生的硬性规则已汇总进 [SPEC.md](../SPEC.md)。
 
 ## 1. 目标
 
-kite 是 [herdr](https://github.com/herdrdev/herdr) 的原生移动客户端。在手机上用 Termius 这类 SSH 客户端跑 herdr，显示效果和交互都很差；kite 把 herdr 的能力重新做成原生界面。
+Kite 最初为手机设计原生界面，用于跟进远端 Agent 对话并操作主机桌面。当前终端后端是 [Herdr Core](https://herdr.dev/core/)。
 
 - **先做 Android**，之后是 iOS 和更多系统。
 - **主交互是每个 agent 的聊天面板。**
 - **远程桌面**：agent 在主机的可视桌面上做 computer use 时，可以随时观看，也可以全屏手动操作。画面由主机上的 [Sunshine](https://github.com/LizardByte/Sunshine) 采集。
 
-现有的第三方 herdr 客户端（Whip、Herdr Mobile、Sherpr、Heeler）能处理终端和对话，但都看不到主机桌面。这是 kite 的主要差异点。
+早期设计将结构化对话与远程桌面放在同一工作区。
 
 **不做的事：**
 
-- 不在手机上运行 agent，也不替代 herdr。
+- Agent 在配置的执行主机上运行。
 - 不对公网暴露任何端口，不提供 kite 自己的中转服务（iOS 推送方案另议，见第 10 节）。
 
 ## 2. 技术栈总览
 
 | 层 | 选型 | 说明 |
 |---|---|---|
-| 共享内核 | Rust | SSH、herdr 协议、对话记录解析、Moonlight 协议、应用状态，所有平台共用 |
+| 共享内核 | Rust | SSH、Node 终端桥接、对话记录解析、Moonlight 协议、应用状态，所有平台共用 |
 | SSH | russh | 纯 Rust，基于 tokio，移动端不依赖 OpenSSL |
-| herdr 协议 | 复用 herdr 源码中的协议类型 | herdr 是 Apache-2.0，复制类型定义可保证 bincode 编码逐字节一致 |
+| 终端 | Herdr Core | Kite Node 转发终端请求 |
 | Moonlight 协议 | moonlight-common-c，Rust 通过 FFI 调用 | 已定，见 5.1 |
-| 许可证 | GPL-3.0 | kite 不做商业付费；与 moonlight-common-c（GPL-3.0）和 herdr（Apache-2.0）都兼容 |
+| 许可证 | GPL-3.0 | kite 不做商业付费；与 moonlight-common-c（GPL-3.0）和 Herdr Core（Apache-2.0）都兼容 |
 | 绑定 | UniFFI（状态和指令）+ 手写 JNI（视频帧和高频输入） | UniFFI 同时生成 Kotlin 和 Swift |
 | Android 界面 | Kotlin + Jetpack Compose | 终端用自定义 View；视频用 SurfaceView / TextureView + MediaCodec |
 | iOS 界面（后续） | Swift + SwiftUI | 终端用 CoreText / Metal；视频用 VideoToolbox |
-| 主机侧 | herdr（已有）+ Sunshine | 除此之外不要求主机安装任何东西 |
+| 主机侧 | Kite Node、Bun、Herdr Core、Sunshine | 按所需功能配置终端与媒体组件 |
 
-原则：**SSH 和所有逻辑都在 Rust 内核里，渲染和交互用各平台的原生语言。** herdr 服务端已经用 ghostty-vt 完成了终端模拟，客户端只需把单元格画出来，所以各平台原生渲染的成本不高。
+**Rust 内核管理 SSH 和领域状态，各平台以原生代码渲染界面并处理交互。**
 
 ## 3. 系统架构
 
@@ -50,7 +50,7 @@ kite 是 [herdr](https://github.com/herdrdev/herdr) 的原生移动客户端。�
 │ kite 内核（Rust，crates/）                                          │
 │  kite-ffi     唯一对外的库：UniFFI 导出、JNI / C ABI 媒体通道           │
 │  kite-app     多主机运行时、视图模型、命令                             │
-│  kite-herdr   JSON API 客户端 + 客户端协议，维护每个 pane 的单元格       │
+│  kite-terminal  Herdr Core 探测与 Node 终端客户端                   │
 │  kite-agent   定位、增量读取、解析对话记录；推导状态行                  │
 │  kite-stream  Sunshine 配对、Moonlight 会话、视频帧和输入               │
 │  kite-ssh     连接、主机密钥校验、跳板机、多路通道、端口转发            │
@@ -59,8 +59,7 @@ kite 是 [herdr](https://github.com/herdrdev/herdr) 的原生移动客户端。�
        │ SSH（TCP，一条连接多路复用）                   │ 私有网络（UDP）
        ▼                                             ▼
   主机                                           主机
-  · herdr remote-api-bridge（JSON API）           · Sunshine 视频、音频、控制流
-  · herdr remote-client-bridge（客户端协议）
+  · Kite Node 终端桥接                            · Sunshine 视频、音频、控制流
   · 对话记录文件（增量读取）
   · Sunshine 配对和 Web API（端口转发）
   · 剪贴板命令
@@ -70,7 +69,7 @@ kite 是 [herdr](https://github.com/herdrdev/herdr) 的原生移动客户端。�
 
 | 流量 | 走哪条路 | 原因 |
 |---|---|---|
-| herdr JSON API、客户端协议 | SSH 执行桥接命令 | herdr 自带 SSH 桥，主机不用开端口 |
+| Kite Node 终端 API | SSH 执行桥接命令 | Node 使用主机侧私有套接字 |
 | 对话记录 | SSH 执行命令或 SFTP | 文件在主机本地 |
 | Sunshine 配对、Web API | SSH 端口转发到主机本机端口 | 都是 TCP |
 | 剪贴板同步 | SSH 执行命令 | Moonlight 协议没有剪贴板同步 |
@@ -83,10 +82,10 @@ kite 是 [herdr](https://github.com/herdrdev/herdr) 的原生移动客户端。�
 
 crate 的分层、职责和依赖规则以 [SPEC.md](../SPEC.md) 第 3 节为准，这里只说明各自做什么：
 
-- **kite-ssh**：基于 russh。生成 ed25519 密钥；严格校验主机密钥；支持跳板机；保活和断线重连。用到两种通道：执行命令（herdr 桥接、读文件、剪贴板）和端口转发（Sunshine 的 TCP 端口）。
+- **kite-ssh**：基于 russh。生成 ed25519 密钥；严格校验主机密钥；支持跳板机；保活和断线重连。用到两种通道：执行命令（Node 桥接、读文件、剪贴板）和端口转发（Sunshine 的 TCP 端口）。
 - **kite-store**：本地持久化主机配置、已信任的主机密钥和对话缓存。私钥明文不进这里，由原生的安全存储保管。
-- **kite-herdr**：管理两条桥接。JSON API 负责 agent 列表、事件订阅、发消息、读屏、发按键；客户端协议负责帧编解码、结构快照、每个 pane 的单元格（接收全量和增量更新），以及语义化输入。
-- **kite-agent**：通过 herdr 定位对话记录文件，经 SSH 增量读取，按 agent 类型解析成统一的消息格式；推导状态行（见 6.4）。
+- **kite-terminal** 探测主机的 Herdr Core，通过 Node 读取 agent 列表、文本和进程信息，并提交终端输入。
+- **kite-agent**：通过 Provider 原生引用定位对话记录，经 SSH 增量读取，按 agent 类型解析成统一的消息格式；推导状态行（见 6.4）。
 - **kite-stream**：Sunshine 配对（客户端证书）、启动和恢复会话、Moonlight 协议、把 H.264 / HEVC 帧交给平台解码器、发送输入、暂停和恢复串流。
 - **kite-app**：编排上面这些 crate。聚合多台主机的应用状态，带版本号推送给界面；持有整个进程唯一的 tokio 运行时。
 - **kite-ffi**：唯一编译成动态库的 crate，只做类型映射：UniFFI 导出、错误映射、媒体通道和平台日志，不含业务逻辑。
@@ -121,57 +120,9 @@ crate 的分层、职责和依赖规则以 [SPEC.md](../SPEC.md) 第 3 节为准
 - 外接鼠标用 GCMouse。
 - iOS 切到后台后保不住 SSH 连接，后台通知需要另做推送（见第 10 节）。
 
-## 4. herdr 集成
+## 4. Herdr 集成
 
-以下内容基于 herdr v0.9.5 的源码（commit `2713feb`，2026-10-27）。
-
-### 4.1 SSH 桥接
-
-| 命令 | 作用 |
-|---|---|
-| `herdr remote-api-bridge` | 把 stdio 接到主机上的 herdr API socket（JSON API）。`--check` 会输出 `herdr-api-bridge-v1`，可用来探测主机是否装了 herdr |
-| `herdr remote-client-bridge` | 把 stdio 接到 herdr 的客户端 socket（二进制客户端协议）。服务端没运行时会自动启动它；要求服务端的 endpoint protocol generation 为 1 |
-
-### 4.2 JSON API
-
-接口定义见 herdr 仓库的 `docs/next/api/herdr-api.schema.json`（protocol 22）。kite 用到的方法：
-
-| 用途 | 方法 |
-|---|---|
-| agent 列表和状态 | `agent.list`、`agent.get`、`events.subscribe`（如 `pane.agent_status_changed` 事件） |
-| 发消息 | `agent.prompt` |
-| 卡住时读屏和回答 | `agent.read`（`source: visible`）、`agent.send_keys` |
-| 启动 agent | `agent.start` |
-| 工作区结构 | `workspace.list`、`tab.list`、`pane.list`、`session.snapshot` |
-
-agent 信息里 kite 关心的字段：
-
-- `agent_status`：idle、working、blocked、done、unknown。
-- `agent_session`：`kind` 为 `path` 或 `id`，`value` 是会话文件路径或会话 ID。
-- `terminal_title`、`cwd`、`completion_seq`。
-
-`agent.explain` 是用来排查 herdr 状态检测的（解释它为什么判定 agent 在工作或卡住），不适合给用户看。
-
-JSON API 在 socket 上如何分隔消息，实现时以源码为准。
-
-### 4.3 客户端协议（用于终端兜底视图）
-
-- 帧格式：`[u32 小端长度][bincode 负载]`，bincode 用 standard 配置。单帧上限 2 MB，带 Kitty 图形时 32 MB。
-- `ClientMessage` 和 `ServerMessage` 的变体顺序在 endpoint generation 1 中冻结。新能力通过 `EndpointControl { kind, data }` 扩展（`data` 是 JSON），不认识的 `kind` 一律忽略。
-- 编解码器：`shell.snapshot.v1`、`shell.surface.v1`、`shell.input.semantic.v1`、`shell.blob.v1`。可协商的能力包括 `surface_reuse`、`surface_delta`、`surface_scroll`、`health_check` 等。
-- 服务端下发：`ClientShellSnapshot`（workspace、tab、pane、agent 的结构化快照），以及 `PaneSurface` 和 `PaneSurfacePatch`（已经渲染好的单元格和增量）。
-- 客户端发送：`ClientShellPaneInput { pane_id, events }`，事件包括按键、`TextCommit`、鼠标和 `Paste`。
-- 实现方式：从 herdr 源码（`src/protocol/wire.rs`、`src/protocol/endpoint.rs` 等）复制协议类型，保证编码一致。握手细节以 `src/client/handshake.rs` 为准。
-
-### 4.4 聊天面板的数据来源
-
-herdr 本身没有聊天面板，kite 按下面的步骤组装：
-
-1. 通过 `agent.list` 和 `events.subscribe` 拿到每个 agent、它的状态和 `agent_session`。
-2. `kind` 为 `path` 时直接得到对话记录文件路径（例如 Claude Code 通过 hook 上报的 transcript 路径）；为 `id` 时，按各 agent 的约定目录查找。
-3. 经 SSH 按字节偏移增量读取 JSONL 文件。
-4. 按 agent 类型解析成统一的消息格式：用户消息、回复、工具调用及结果、截图、diff。先支持 Claude Code 和 Codex。文件格式会随 agent 版本变化，解析要容忍不认识的字段。
-5. 发消息用 `agent.prompt`。权限确认的提示显示在终端界面上，不一定写进对话记录，所以用 `agent.read` 读当前屏幕、解析出选项，再用 `agent.send_keys` 回答。
+现行终端协议、会话身份及安装方式见 [RFC 0041](0041-runtime-identity-and-herdr-core.md) 和 [Herdr Core 主机指南](../docs/herdr-core.md)。终端状态和输入通过 Kite Node 转发，会话历史通过 Provider 适配器读取。
 
 ## 5. 远程桌面（Sunshine）
 
@@ -231,7 +182,7 @@ kite 以 GPL-3.0 发布，所以可以直接使用现成的 GPL 实现。
 - **顶部**：当前 agent 的名称和状态，可切换 agent。所有主机上的全部 agent 放在侧边栏，按状态排序，blocked 排最前。
 - **中间**：消息列表，包括回复（Markdown）、工具调用（默认折叠）、diff 和截图。
 - **底部**：原生输入框，支持中文输入法、语音、粘贴和附件。agent 卡住时，输入框上方出现确认按钮。
-- **兜底**：一键切到原始终端视图（herdr 客户端协议）。
+- **兜底**：用户可显式打开终端诊断。
 
 ### 6.2 桌面的四种呈现方式
 
@@ -259,7 +210,7 @@ kite 以 GPL-3.0 发布，所以可以直接使用现成的 GPL 实现。
 |---|---|---|
 | 布局 | 浮窗 / 分屏 / 全屏 / 画中画 | 用户手势、旋转手机、离开 App |
 | 输入 | 只看（默认）/ 接管 | 只能由用户点"接管"或"结束接管"切换 |
-| agent 状态 | 以 herdr 报告的实际状态为准 | 由 agent 自己决定；只有用户点"暂停 agent"才会打断它 |
+| agent 状态 | 以主机确认的 Agent 状态为准 | 由 agent 自己决定；只有用户点"暂停 agent"才会打断它 |
 
 - 进入全屏既不会接管，也不会暂停 agent。
 - 只看时，手势只用来在本地缩放和平移，不会发到远程桌面。
@@ -273,10 +224,10 @@ kite 以 GPL-3.0 发布，所以可以直接使用现成的 GPL 实现。
 
 | 优先级 | 来源 | 示例 |
 |---|---|---|
-| 1 | herdr 报告 agent 卡住（blocked） | "等你确认：允许执行 psql 删除命令？"，黄色显示。点一下就地弹出允许 / 拒绝，不用退出全屏 |
+| 1 | 主机发现 agent 等待输入（blocked） | "等你确认：允许执行 psql 删除命令？"，黄色显示。点一下就地弹出允许 / 拒绝，不用退出全屏 |
 | 2 | 对话记录里最新一次工具调用，套模板转成一句话 | computer 类调用写成"点击「登录」""输入文字""滚动页面"；Bash 写成"运行 npm test"；编辑文件写成"修改 src/login.ts" |
 | 3 | agent 最新一条回复的第一句 | "页面已打开，正在填写测试账号" |
-| 4 | herdr 拿到的终端标题，加上状态 | Claude Code 会把当前任务的主题写进终端标题 |
+| 4 | 主机拿到的终端标题，加上状态 | Claude Code 会把当前任务的主题写进终端标题 |
 
 agent 做完时显示"已完成：……"，用绿色。
 
@@ -304,8 +255,8 @@ agent 做完时显示"已完成：……"，用绿色。
 | 虚拟光标、后台操作 | Codex：每个 agent 线程有自己的光标，通过辅助功能树操作 App，不抢前台 | 互相独立，人可以同时操作 | 不提示冲突；只有两边操作同一个 App 时才提示 |
 | 直接操作真实桌面 | Claude Code（macOS）：用辅助功能权限点击和输入，工作时会隐藏其他 App；在任何地方按 Esc 都会让它停下 | 共用系统光标和键盘 | 接管时提示"agent 正在操作真实桌面"，并提醒：快捷键栏里的 Esc 会让它停下 |
 
-- kite 根据 herdr 报告的 agent 类型，以及对话记录里正在调用的工具，判断属于哪一种。
-- "暂停 agent"按钮仍然保留，但只在用户主动点时才生效：通过 herdr 的 `agent.send_keys` 往 agent 的终端发 Esc，打断它当前这一轮。
+- kite 根据主机确认的 agent 类型，以及对话记录里正在调用的工具，判断属于哪一种。
+- "暂停 agent"按钮仍然保留，但只在用户主动点时才生效：用户可通过会话控件主动中断当前轮次。
 - 结束接管时，可以选择往聊天里发一句话（例如"我手动处理完了，继续"），发送前可以修改。
 
 ### 6.6 自动行为
@@ -318,7 +269,7 @@ agent 做完时显示"已完成：……"，用绿色。
 
 - **SSH**：严格校验主机密钥。遇到未知密钥，要用户确认指纹后才保存；密钥变了直接拒绝，直到用户手动删掉旧记录。
 - **私钥**：不离开设备，用 Android Keystore 保护。
-- **herdr**：不暴露任何端口，全部经 SSH 访问。
+- **终端桥接**经 SSH 访问主机 Node。
 - **Sunshine**：端口只在私有网络内可达；Web UI 的账号密码保存在本地加密存储里。
 - **不收集遥测**，没有 kite 自己的中转服务（iOS 推送方案确定之前）。
 
@@ -331,7 +282,7 @@ kite/
 ├── crates/
 │   ├── kite-ssh/
 │   ├── kite-store/       M2
-│   ├── kite-herdr/
+│   ├── kite-terminal/
 │   ├── kite-agent/       M2
 │   ├── kite-stream/      M3
 │   ├── kite-app/
@@ -348,12 +299,12 @@ kite/
 
 | 里程碑 | 内容 | 完成标准 |
 |---|---|---|
-| M1 骨架 | Rust workspace、UniFFI、Android 空壳；加入 GPL-3.0 的 LICENSE；russh 连接、生成密钥、校验主机密钥 | 手机能连上主机，执行 `herdr remote-api-bridge --check` 成功 |
+| M1 骨架 | Rust workspace、UniFFI、Android 空壳；加入 GPL-3.0 的 LICENSE；russh 连接、生成密钥、校验主机密钥 | 手机能连上主机并核对终端能力 |
 | M2 聊天面板 | agent 列表和状态订阅；读取并解析对话记录（Claude Code、Codex）；发消息；卡住时的确认按钮；状态行；前台服务和通知 | 不打开终端，也能和 agent 来回对话、处理确认 |
 | M3 分屏观看 | Sunshine 配对；私有网络串流；MediaCodec 解码；上下分屏；只看 | 分屏里能实时看到主机桌面 |
 | M4 全屏操控 | 横屏全屏；接管和输入；快捷键栏；剪贴板；冲突提示 | 能完整地手动操作远程桌面 |
 | M5 浮窗和画中画 | 浮窗、边缘收起、画中画、自动弹出和收起 | 四种呈现方式能自由切换，且不重连 |
-| M6 终端兜底 | herdr 客户端协议、终端视图 | 聊天面板处理不了的内容能在终端里处理 |
+| M6 终端兜底 | 终端诊断视图 | 聊天面板处理不了的内容能在终端里处理 |
 | M7 iOS | Swift 界面接入同一个内核 | 已提前：iOS 的 M1 由 RFC 0002 完成，之后每个里程碑尽量两个平台同时交付 |
 
 ## 10. 待定事项
@@ -363,15 +314,15 @@ kite/
 3. **Sunshine 配对**：能否完全通过 SSH 自动完成（用 Web API 提交 PIN）。
 4. **坐标换算**：computer use 工具调用里的坐标能否换算成实际屏幕坐标，"跟随 agent"依赖这一点。
 5. **Sunshine 输入支持**：各系统上对 UTF-8 文字输入和触控事件的支持程度。
-6. **Codex 的 computer use 能否在 herdr 里用**：公开资料显示它以插件形式提供在 Codex 桌面 App 里，`codex exec` 触发不了；herdr 里跑的 Codex CLI 能否使用、对话记录里怎么体现，要实测。
+6. **Codex CLI 的桌面操作能力**以独立验收为准。
 7. **agent 的虚拟光标会不会被 Sunshine 采集到**：会的话，观看时能同时看到 agent 和人的光标。
-8. **herdr 协议细节**：JSON API 的消息分隔方式、客户端协议的握手，实现时以源码为准。
+
 9. **Android 前台服务**：Android 14+ 用哪种前台服务类型，以及上架 Google Play 时的用途说明。
 10. **iOS 后台通知**：用主机侧 hook 推送，还是自建中转。
 
 ## 11. 参考
 
-- herdr：<https://github.com/herdrdev/herdr>
+- Herdr Core：<https://herdr.dev/core/>
 - Sunshine：<https://github.com/LizardByte/Sunshine>，文档 <https://docs.lizardbyte.dev/projects/sunshine>
 - moonlight-common-c：<https://github.com/moonlight-stream/moonlight-common-c>
 - moonlight-common-rust：<https://github.com/MrCreativ3001/moonlight-common-rust>

@@ -89,7 +89,7 @@ async fn command(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     c.args(args).env("PATH", search_path()?);
     bounded_output_with_timeout(c, Duration::from_secs(8)).await
 }
-async fn herdr_running(path: &Path) -> bool {
+async fn terminal_running(path: &Path) -> bool {
     is_herdr_core_name(path)
         && command(path, &["server", "status", "--json"])
             .await
@@ -116,9 +116,9 @@ pub(super) async fn sunshine_ready() -> bool {
 async fn inspect() -> Result<Value> {
     let socket = default_path(".local/state/kite/node/host.sock")?;
     let node = rpc(&socket, NodeRequest::new("status")).await.ok();
-    let herdr = node
+    let terminal_path = node
         .as_ref()
-        .and_then(|n| n["configuration"]["herdr"]["executable"].as_str())
+        .and_then(|n| n["configuration"]["terminal"]["executable"].as_str())
         .map(PathBuf::from)
         .filter(|p| is_herdr_core_name(p))
         .or_else(|| find("herdr-core"))
@@ -140,13 +140,13 @@ async fn inspect() -> Result<Value> {
         Duration::from_millis(300),
     )
     .is_ok();
-    let herdr_active = match &herdr {
-        Some(path) => herdr_running(path).await,
+    let terminal_active = match &terminal_path {
+        Some(path) => terminal_running(path).await,
         None => false,
     };
     let desktop = sunshine_ready().await;
     Ok(
-        json!({"configured":default_path(".config/kite/node.json")?.is_file(),"hostname":hostname,"username":username.trim(),"sshPort":22,"sshAvailable":ssh,"dependencies":{"herdr":herdr,"bun":bun,"sunshine":sunshine()},"hostApplication":default_path(".local/lib/kite/macos/Kite Host.app")?,"herdrRunning":herdr_active,"desktopAvailable":desktop,"chatAvailable":node.is_some() && herdr_active,"node":node,"resourceLimitsAvailable":false}),
+        json!({"configured":default_path(".config/kite/node.json")?.is_file(),"hostname":hostname,"username":username.trim(),"sshPort":22,"sshAvailable":ssh,"dependencies":{"terminal":terminal_path,"bun":bun,"sunshine":sunshine()},"hostApplication":default_path(".local/lib/kite/macos/Kite Host.app")?,"terminalRunning":terminal_active,"desktopAvailable":desktop,"chatAvailable":node.is_some() && terminal_active,"node":node,"resourceLimitsAvailable":false}),
     )
 }
 fn xml(value: &str) -> String {
@@ -177,12 +177,12 @@ fn plist(label: &str, argv: &[String], path: &str, log: &Path, keep_alive: bool)
 }
 async fn install(args: &[String], restart: bool) -> Result<Value> {
     if !args.len().is_multiple_of(2) {
-        return Err(Error::Config("host install accepts --herdr PATH"));
+        return Err(Error::Config("host install accepts --terminal-path PATH"));
     }
-    let mut herdr = fs::read(default_path(".config/kite/node.json")?)
+    let mut terminal_path = fs::read(default_path(".config/kite/node.json")?)
         .ok()
         .and_then(|v| serde_json::from_slice::<Config>(&v).ok())
-        .map(|c| c.herdr)
+        .map(|c| c.terminal_path)
         .filter(|p| p.is_file())
         .filter(|p| is_herdr_core_name(p))
         .or_else(|| find("herdr-core"))
@@ -190,18 +190,22 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
     let bun = find("bun");
     for pair in args.as_chunks::<2>().0 {
         match pair[0].as_str() {
-            "--herdr" => herdr = Some(pair[1].clone().into()),
-            _ => return Err(Error::Config("host install accepts only --herdr PATH")),
+            "--terminal-path" => terminal_path = Some(pair[1].clone().into()),
+            _ => {
+                return Err(Error::Config(
+                    "host install accepts only --terminal-path PATH",
+                ));
+            }
         }
     }
-    let herdr = fs::canonicalize(herdr.ok_or(Error::Config(
+    let terminal_path = fs::canonicalize(terminal_path.ok_or(Error::Config(
         "install Herdr Core from https://herdr.dev/core/ first",
     ))?)?;
     let bun = fs::canonicalize(bun.ok_or(Error::Config("bundled Bun runtime is missing"))?)?;
-    if !executable(&herdr)
+    if !executable(&terminal_path)
         || !executable(&bun)
-        || !is_herdr_core_name(&herdr)
-        || !is_verified_herdr_core(&herdr)
+        || !is_herdr_core_name(&terminal_path)
+        || !is_verified_herdr_core(&terminal_path)
     {
         return Err(Error::Config("Herdr Core or Bun is unavailable"));
     }
@@ -364,7 +368,7 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
         machine,
         socket,
         backend: generation.join("host.js"),
-        herdr,
+        terminal_path,
         bun: installed_bin.join("bun"),
         systemctl: "/usr/bin/false".into(),
         launchctl: Some("/bin/launchctl".into()),
@@ -557,7 +561,7 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             }
             _ => {
                 return Err(Error::Config(
-                    "host expects inspect, install [--herdr PATH], enable, disable or sunshine",
+                    "host expects inspect, install [--terminal-path PATH], enable, disable or sunshine",
                 ));
             }
         };

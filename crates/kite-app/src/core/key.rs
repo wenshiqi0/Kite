@@ -1,7 +1,7 @@
 //! One identity for everything scoped to a conversation (RFC 0027). Other keys
 //! derive from here; the derivations of persisted keys must stay byte-identical.
 use kite_agent::{fingerprint, history};
-use kite_herdr::api::{Agent, AgentSession};
+use kite_terminal::api::{Agent, AgentSession};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

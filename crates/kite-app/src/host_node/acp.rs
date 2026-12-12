@@ -98,11 +98,11 @@ pub(super) fn cli(args: &[String]) -> Result<i32> {
         .args(args)
         .env("KITE_HOST_BACKEND_PATH", &adapter);
     if let Some(config) = config {
-        let terminal = super::effective_herdr_arg(&config);
+        let terminal = super::effective_terminal_path(&config);
         command
             .envs(config.environment)
             .env("KITE_ACP_MACHINE", config.machine)
-            .env("KITE_ACP_HERDR", terminal);
+            .env("KITE_ACP_TERMINAL_PATH", terminal);
         if args[0] == "serve" {
             command
                 .env("KITE_ACP_NODE", std::env::current_exe()?)

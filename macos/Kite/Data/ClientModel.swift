@@ -911,7 +911,7 @@ final class ClientModel {
     private func failureMessage(_ error: Error) -> String {
         let message: String
         switch error {
-        case KiteError.InvalidState(let details), KiteError.Connection(let details), KiteError.HerdrApi(let details),
+        case KiteError.InvalidState(let details), KiteError.Connection(let details), KiteError.TerminalApi(let details),
              KiteError.Storage(let details), KiteError.Probe(let details), KiteError.InvalidKey(let details):
             message = details
         default:

@@ -24,11 +24,11 @@ import {
   api,
   bind,
   ensure,
-  herdrRequest,
   installResourceHooks,
   proxy,
   readRegistry,
   sessionOpen,
+  terminalRequest,
 } from "@kite/providers/codex";
 import { sessionDelete } from "@kite/providers/deletion";
 import { sessionHandoffBrief } from "@kite/providers/handoff";
@@ -133,7 +133,7 @@ export async function main(argv: string[]): Promise<void> {
     allowPositionals: true,
     options: {
       pane: { type: "string" },
-      herdr: { type: "string" },
+      "terminal-path": { type: "string" },
       thread: { type: "string" },
       file: { type: "string" },
       before: { type: "string" },
@@ -165,7 +165,7 @@ export async function main(argv: string[]): Promise<void> {
     }
     if (resourceAction === "configure") {
       const p = object(parse((await input(65536)).toString()));
-      output(await configure(integer(p.limit_bytes), integer(p.high_bytes), arg("herdr")));
+      output(await configure(integer(p.limit_bytes), integer(p.high_bytes), arg("terminal-path")));
       return;
     }
     check(
@@ -176,7 +176,9 @@ export async function main(argv: string[]): Promise<void> {
     if (resourceAction === "exec-agent") {
       const pane = arg("pane");
       const inspect = async () =>
-        object((await api(arg("herdr"), "pane.process_info", { pane_id: pane })).process_info);
+        object(
+          (await api(arg("terminal-path"), "pane.process_info", { pane_id: pane })).process_info,
+        );
       let p = await inspect();
       if (isHerdrCoreHandle(pane)) {
         // A newly allocated PTY can appear in Core before foreground discovery.
@@ -200,9 +202,9 @@ export async function main(argv: string[]): Promise<void> {
   }
   check(!positionals.length, "unexpected arguments");
   switch (action) {
-    case "herdr-api":
+    case "terminal-api":
       for await (const line of lines(Bun.stdin.stream(), RPC_LIMIT)) {
-        output(await herdrRequest(arg("herdr"), object(parse(line))));
+        output(await terminalRequest(arg("terminal-path"), object(parse(line))));
         break;
       }
       break;
@@ -276,10 +278,10 @@ export async function main(argv: string[]): Promise<void> {
       await proxy(arg("pane"));
       break;
     case "ensure":
-      output(json(await ensure(arg("pane"), arg("herdr"))));
+      output(json(await ensure(arg("pane"), arg("terminal-path"))));
       break;
     case "bind":
-      output(await bind(arg("pane"), arg("herdr")));
+      output(await bind(arg("pane"), arg("terminal-path")));
       break;
     case "identity":
       output(json(readRegistry(arg("pane"))));
@@ -305,7 +307,7 @@ export async function main(argv: string[]): Promise<void> {
       output(
         await sessionOpen(
           arg("id"),
-          arg("herdr"),
+          arg("terminal-path"),
           true,
           typeof values["handoff-json"] === "string"
             ? sessionHandoffOrigin(parse(values["handoff-json"]))
@@ -315,36 +317,38 @@ export async function main(argv: string[]): Promise<void> {
       break;
     case "session-handoff-brief": {
       const id = typeof values.session === "string" ? values.session : arg("id");
-      const herdr = typeof values.herdr === "string" ? values.herdr : "none";
-      output(json(await sessionHandoffBrief(id, herdr)));
+      const terminalPath = values["terminal-path"] ?? "none";
+      output(json(await sessionHandoffBrief(id, terminalPath)));
       break;
     }
     case "session-delete":
-      output(json(await sessionDelete(arg("id"), arg("herdr"))));
+      output(json(await sessionDelete(arg("id"), arg("terminal-path"))));
       break;
     case "session-archive-release":
-      output(json(await sessionArchiveRelease(arg("id"), arg("herdr"))));
+      output(json(await sessionArchiveRelease(arg("id"), arg("terminal-path"))));
       break;
     case "lifecycle-facts":
-      output(await lifecycleFacts(arg("herdr")));
+      output(await lifecycleFacts(arg("terminal-path")));
       break;
     case "lifecycle-maintain":
       output(
         await lifecycleMaintain(
-          arg("herdr"),
+          arg("terminal-path"),
           typeof values.name === "string" ? values.name : undefined,
         ),
       );
       break;
     case "lifecycle-archive":
-      output(await archiveReleasedCodex(arg("herdr")));
+      output(await archiveReleasedCodex(arg("terminal-path")));
       break;
     case "lifecycle-reap":
-      output(await lifecycleReap(object(parse((await input(65536)).toString())), arg("herdr")));
+      output(
+        await lifecycleReap(object(parse((await input(65536)).toString())), arg("terminal-path")),
+      );
       break;
     case "notification-facts":
     case "session-facts":
-      output(await notificationFacts(arg("herdr"), action === "session-facts"));
+      output(await notificationFacts(arg("terminal-path"), action === "session-facts"));
       break;
     default:
       throw new Error("unsupported host action");

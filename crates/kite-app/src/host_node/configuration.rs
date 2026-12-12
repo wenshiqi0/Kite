@@ -140,7 +140,7 @@ impl Config {
             "machineSource":if self.machine.is_empty() {"system-hostname"} else {"configured"},
             "socket":self.socket,
             "desktop":desktop,
-            "herdr":{"executable":self.herdr},
+            "terminal":{"executable":self.terminal_path},
             "sunshine":sunshine,
             "services":self.services,
         }))

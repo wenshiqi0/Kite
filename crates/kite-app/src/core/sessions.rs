@@ -294,8 +294,8 @@ impl AppCore {
         // One batch covers questions in every session, including archived running
         // sessions and sessions which this phone has never opened.
         let command = composer::helper_command(&format!(
-            "session-facts --herdr {}",
-            composer::quote(c.herdr_arg())
+            "session-facts --terminal-path {}",
+            composer::quote(c.terminal_path_arg())
         ));
         let facts =
             match tokio::time::timeout(Duration::from_secs(15), c.ssh.exec(&command, &[])).await {
@@ -903,7 +903,7 @@ impl AppCore {
             }) {
                 return Ok(Some(
                     Repository::new(&c.ssh)
-                        .resume(&record.id, c.herdr_arg())
+                        .resume(&record.id, c.terminal_path_arg())
                         .await?,
                 ));
             }
@@ -1073,7 +1073,10 @@ impl AppCore {
         id: &str,
     ) -> Result<(), AppError> {
         let key = ConversationKey::new(&c.host.id, id);
-        let agent = match Repository::new(&c.ssh).resume(id, c.herdr_arg()).await {
+        let agent = match Repository::new(&c.ssh)
+            .resume(id, c.terminal_path_arg())
+            .await
+        {
             Ok(agent) => agent,
             Err(error) => {
                 self.update_state(|state| {
@@ -1190,7 +1193,7 @@ impl AppCore {
             let before = core.snapshot();
             let record = core.session_record(&c.host.id, &id);
             let catalog = Repository::new(&c.ssh)
-                .archive_and_release(&id, c.herdr_arg())
+                .archive_and_release(&id, c.terminal_path_arg())
                 .await?;
             let shared_active = |record: &Record| {
                 catalog.sessions.iter().any(|other| {
@@ -1200,7 +1203,7 @@ impl AppCore {
                             .reference
                             .as_ref()
                             .zip(other.reference.as_ref())
-                            .is_some_and(|(a, b)| history::references_match(a, b))
+                            .is_some_and(|(a, b)| a == b)
                             || (!record.pane_id.is_empty() && record.pane_id == other.pane_id))
                 })
             };
@@ -1314,7 +1317,7 @@ impl AppCore {
             }
             let before = core.snapshot();
             let catalog = Repository::new(&connection.ssh)
-                .delete(&id, connection.herdr_arg())
+                .delete(&id, connection.terminal_path_arg())
                 .await?;
             let agents: Vec<_> = core
                 .snapshot()
@@ -1551,8 +1554,8 @@ mod tests {
     #[test]
     fn saved_subagent_tree_retains_edges_and_terminal_outcomes_without_stale_running_states() {
         let mut record = Record::draft("parent".into(), "codex".into(), "Parent".into(), None, 1);
-        record.reference = Some(kite_herdr::api::AgentSession {
-            source: "herdr:codex".into(),
+        record.reference = Some(kite_terminal::api::AgentSession {
+            source: "kite:codex".into(),
             agent: "codex".into(),
             kind: "id".into(),
             value: "root-thread".into(),
@@ -1808,7 +1811,7 @@ mod tests {
         let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "terminal_id":"terminal", "agent":"codex", "agent_status":"idle", "workspace_id":"w", "tab_id":"t", "pane_id":"p", "revision":1,
-            "agent_session":{"source":"herdr:codex","agent":"codex","kind":"id","value":"thread"}
+            "agent_session":{"source":"kite:codex","agent":"codex","kind":"id","value":"thread"}
         })).unwrap();
         let mut record = Record::draft("saved".into(), "codex".into(), "topic".into(), None, 1);
         record.reference = agent.agent_session.clone();
@@ -2128,7 +2131,7 @@ mod tests {
                     host: "localhost".into(),
                     port: 22,
                     username: "fixture".into(),
-                    herdr_path: None,
+                    terminal_path: None,
                     stream_host: None,
                     sunshine_port: 47989,
                 }),

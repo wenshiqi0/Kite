@@ -1,7 +1,7 @@
 //! Host-verified provider availability and operation metadata; no native UI rules.
 use crate::composer::{self, Error};
-use kite_herdr::api::Agent;
 use kite_ssh::Session;
+use kite_terminal::api::Agent;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 

@@ -4,7 +4,7 @@ use kite_agent::sessions::Record;
 use kite_agent::subagents::{
     AssociatedSession, AssociatedTask, Subagent, delegated_status, summarize_workflow,
 };
-use kite_herdr::api::AgentSession;
+use kite_terminal::api::AgentSession;
 
 #[derive(Clone, Debug)]
 pub struct SubagentInspection {
@@ -320,7 +320,7 @@ mod tests {
             0,
         );
         record.reference = Some(AgentSession {
-            source: "herdr:codex".into(),
+            source: "kite:codex".into(),
             agent: "codex".into(),
             kind: "id".into(),
             value: "parent-thread".into(),
@@ -345,7 +345,7 @@ mod tests {
         for id in ["child", "grandchild"] {
             let reference = descendant(&record, id).unwrap();
             assert_eq!(reference.value, id);
-            assert_eq!(reference.source, "herdr:codex");
+            assert_eq!(reference.source, "kite:codex");
         }
         assert_eq!(record, before);
     }

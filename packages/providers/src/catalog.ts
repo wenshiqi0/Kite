@@ -14,7 +14,7 @@ import {
   session,
   string,
 } from "@kite/protocol";
-import { atomic, home, locked, privateDir, readJson, sha256 } from "@kite/runtime";
+import { atomic, home, locked, privateDir, readJson, same, sha256 } from "@kite/runtime";
 import { codexThread, setCodexArchived } from "./codex-storage";
 import {
   isRuntimeBackend,
@@ -25,23 +25,22 @@ export const catalogRoot = () => privateDir(join(home(), ".local/share/kite"));
 export const stateDir = () => privateDir(join(home(), ".local/state/kite/codex"));
 export const registryKey = (handle: string) => sha256(handle).slice(0, 20);
 
-function unsupportedAttachment(record: SessionRecord): boolean {
+function unsupportedOwner(record: SessionRecord): boolean {
   return (
-    (!isManagedProvider(record.provider) &&
-      !!record.pane_id &&
-      !isValidOwnerHandle(record.pane_id)) ||
-    (record.runtime != null && !isRuntimeBackend(string(object(record.runtime).backend)))
+    !isManagedProvider(record.provider) && !!record.pane_id && !isValidOwnerHandle(record.pane_id)
   );
 }
 
 function savedSession(row: ObjectValue): SessionRecord {
   const record = session(row);
-  if (!unsupportedAttachment(record)) return record;
+  if (record.runtime != null && !isRuntimeBackend(string(object(record.runtime).backend))) {
+    delete record.runtime;
+  }
+  if (!unsupportedOwner(record)) return record;
   delete record.runtime;
   // Keep the native thread and its metadata. An unresolved registration must
   // still fence reopening and deletion, even though we cannot address its owner.
   const pane = record.pane_id;
-  if (isValidOwnerHandle(pane)) return record;
   if (
     record.provider === "codex" &&
     pane &&
@@ -52,20 +51,27 @@ function savedSession(row: ObjectValue): SessionRecord {
   return record;
 }
 
-function deletionMarkers(record: SessionRecord): string[] {
+function deletionMarkers(record: SessionRecord, includeOriginal = false): string[] {
   check(SESSION_ID.test(record.id), "invalid session ID");
   const names = [`id-${record.id}`];
-  const ref = record.reference;
-  if (ref) {
-    names.push(`ref-${sha256(JSON.stringify([ref.source, ref.agent, ref.kind, ref.value]))}`);
-    if ((ref.agent === "codex" || ref.agent === "claude") && ref.kind === "id") {
-      names.push(`cref-${sha256(JSON.stringify([ref.agent, ref.kind, ref.value]))}`);
+  if (record.reference) {
+    const { source, agent, kind, value } = record.reference;
+    const referenceMarker = (origin: string) =>
+      `ref-${sha256(JSON.stringify([origin, agent, kind, value]))}`;
+    names.push(referenceMarker(source));
+    if ((agent === "codex" || agent === "claude") && kind === "id") {
+      names.push(`cref-${sha256(JSON.stringify([agent, kind, value]))}`);
+      // The original catalog recorded only the source-specific marker.
+      if (includeOriginal && source === `kite:${agent}`)
+        names.push(referenceMarker(`herdr:${agent}`));
     }
   }
-  return names.map((name) => join(catalogRoot(), "deleted-sessions", name));
+  const directory = join(catalogRoot(), "deleted-sessions");
+  return names.map((name) => join(directory, name));
 }
 /** Markers contain no conversation content and fence stale discovery from every client. */
-export const sessionDeleted = (record: SessionRecord) => deletionMarkers(record).some(existsSync);
+export const sessionDeleted = (record: SessionRecord) =>
+  deletionMarkers(record, true).some(existsSync);
 export function markSessionDeleted(record: SessionRecord): void {
   privateDir(join(catalogRoot(), "deleted-sessions"));
   // The reference marker goes first: interrupted writes must also fence rediscovery under a new ID.
@@ -149,29 +155,21 @@ export async function catalogWrite(value: unknown): Promise<Catalog | { conflict
       else delete record.acp_selection;
       if (previous?.handoff) record.handoff = previous.handoff;
       else if (record.handoff === undefined) delete record.handoff;
-      // A stale client may edit display metadata but cannot reattach an unsupported owner.
-      if (unsupportedAttachment(record)) {
-        check(previous, "unsupported session attachment");
-        check(record.provider === previous.provider, "session provider changed");
-        for (const field of [
-          "reference",
-          "runtime",
-          "pane_id",
-          "terminal_id",
-          "workspace_id",
-          "agent_name",
-        ] as const) {
-          if (previous[field] === undefined) delete record[field];
-          else Object.assign(record, { [field]: previous[field] });
-        }
+      // A persisted, unaddressable owner still fences changes until that registration is released.
+      if (unsupportedOwner(record) || (previous && unsupportedOwner(previous))) {
+        check(
+          previous &&
+            record.provider === previous.provider &&
+            same(record.reference, previous.reference) &&
+            (["pane_id", "terminal_id", "workspace_id", "agent_name"] as const).every(
+              (field) => record[field] === previous[field],
+            ),
+          "unsupported session attachment",
+        );
       }
-      if (record.runtime !== undefined && record.runtime !== null) {
-        record.runtime = normalizeRuntimeAttachment(record.runtime);
-      } else if (previous?.runtime !== undefined && previous.runtime !== null) {
-        record.runtime = previous.runtime;
-      } else {
-        delete record.runtime;
-      }
+      const runtime = normalizeRuntimeAttachment(record.runtime);
+      if (runtime) record.runtime = runtime;
+      else delete record.runtime;
     }
     const archived = new Map(current.sessions.filter((r) => r.archived).map((r) => [r.id, r]));
     for (const record of incoming.sessions) {

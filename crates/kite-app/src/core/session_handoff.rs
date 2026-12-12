@@ -218,9 +218,9 @@ impl AppCore {
                 ));
             }
             let command = format!(
-                "\"$HOME/.local/bin/kite-node\" session-handoff-brief --session {} --herdr {}",
+                "\"$HOME/.local/bin/kite-node\" session-handoff-brief --session {} --terminal-path {}",
                 composer::quote(&session_id),
-                composer::quote(connection.herdr_arg()),
+                composer::quote(connection.terminal_path_arg()),
             );
             let output =
                 tokio::time::timeout(Duration::from_secs(30), connection.ssh.exec(&command, &[]))

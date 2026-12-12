@@ -124,10 +124,10 @@ impl server::Handler for Peer {
             return finish(
                 session,
                 channel,
-                json!({"api":1,"backendProtocol":5,"harnessApi":2,"terminalBridgeApi":1,"terminalBackend":"herdr_core"}),
+                json!({"api":1,"backendProtocol":6,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
             );
         }
-        if command.ends_with("session-facts --herdr '/fixture/herdr-core'") {
+        if command.ends_with("session-facts --terminal-path '/fixture/herdr-core'") {
             return finish(session, channel, json!({"facts":[]}));
         }
         if command.ends_with(" resources") {
@@ -158,7 +158,7 @@ impl server::Handler for Peer {
         }
         if let Some(id) = command
             .strip_prefix("\"$HOME/.local/bin/kite-node\" backend session-delete --id '")
-            .and_then(|args| args.strip_suffix("' --herdr '/fixture/herdr-core'"))
+            .and_then(|args| args.strip_suffix("' --terminal-path '/fixture/herdr-core'"))
         {
             return self.delete_session(session, channel, id);
         }
@@ -178,7 +178,7 @@ impl server::Handler for Peer {
         }
         assert!(
             command == "/bin/sh -s"
-                || command.contains("herdr-api")
+                || command.contains("terminal-api")
                 || command.contains("proxy --pane")
                 || command.ends_with("catalog-write"),
             "unexpected command {command}"
@@ -214,7 +214,7 @@ impl server::Handler for Peer {
             let line: Vec<_> = buffer.drain(..=end).collect();
             let request: Value = serde_json::from_slice(&line).unwrap();
             lock(&self.seen).push(request.clone());
-            if command.contains("herdr-api") {
+            if command.contains("terminal-api") {
                 let herdr = self.agent["agent"] == "codex";
                 let result = match request["method"].as_str().unwrap() {
                     "ping" => json!({"type":"pong","version":"fixture"}),
@@ -429,12 +429,12 @@ impl Fixture {
                 host: "127.0.0.1".into(),
                 port,
                 username: "fixture".into(),
-                herdr_path: None,
+                terminal_path: None,
                 stream_host: None,
                 sunshine_port: 47989,
             },
             ssh: ssh.clone(),
-            terminal: TerminalClient::HerdrCore(Arc::new(HcClient::with_node(
+            terminal: TerminalClient::HerdrCore(Arc::new(TerminalApi::new(
                 ssh.clone(),
                 "/fixture/herdr-core",
             ))),
@@ -777,7 +777,7 @@ async fn opening_a_confirmed_thread_connects_the_composer_without_an_inventory_p
     record.reference = fixture.agent.agent_session.clone();
     let reference = record.reference.as_mut().unwrap();
     reference.value = NEW_THREAD.into();
-    reference.source = "hc:codex".into();
+    reference.source = "kite:codex".into();
     *lock(&fixture.opened) = json!({
         "terminal_id":"hc:t42","pane_id":"hc:t42","workspace_id":"hc","tab_id":"hc:t42",
         "agent":"codex","revision":1,"agent_status":"idle","interactive_ready":true,
@@ -1482,7 +1482,7 @@ async fn a_slow_resume_binds_the_returned_pane_until_it_reports_the_same_thread(
     let core = &fixture.core;
     let key = ConversationKey::new("owned-host", "resumed");
     // Another thread than the fixture's own running pane.
-    let reference = kite_herdr::api::AgentSession {
+    let reference = kite_terminal::api::AgentSession {
         source: "kite:harness".into(),
         agent: "ply".into(),
         kind: "id".into(),

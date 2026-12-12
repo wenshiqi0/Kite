@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Controlled herdr + Claude-format data fixture. No model or sample command runs.
+"""Controlled Herdr Core and Claude-format data fixture. No model or sample command runs.
 
 Owns only its reported pane, transcript and event counters. The UI identifies it
 as a product-acceptance fixture. Never execute incoming chat or approval text.
@@ -22,7 +22,7 @@ import uuid
 parser = argparse.ArgumentParser()
 parser.add_argument('--base', required=True)
 parser.add_argument('--history', required=True)
-parser.add_argument('--herdr', required=True)
+parser.add_argument('--terminal-path', required=True)
 parser.add_argument('--seconds', type=int, default=3600)
 a = parser.parse_args()
 # Give the controlled test double the expected foreground process identity.
@@ -59,7 +59,7 @@ def report():
 def display():
     sys.stdout.write('\x1b[2J\x1b[H')
     print('Kite product acceptance fixture (no real model, no commands executed)')
-    print('Claude-compatible transcript and live herdr terminal interaction.\n')
+    print('Claude-compatible transcript and live Core terminal interaction.\n')
     if mode == 'blocked':
         print("Test command: printf 'Kite fixture approval'\nDo you want to proceed?")
         for index,label in enumerate(['Yes', 'No']):
@@ -94,7 +94,7 @@ append('assistant',[{'type':'text','text':'好的，我先启动开发服务器�
 append('user',[{'type':'tool_result','tool_use_id':'fixture-shell','content':'Controlled fixture: no command was executed.'}])
 append('assistant',[{'type':'tool_use','id':'fixture-computer','name':'computer','input':{'action':'查看测试登录页面'}}])
 report()
-subprocess.run([a.herdr, 'label', pane, 'kite_agent=claude', f'kite_session_id={history.stem}', '--json'], check=True, capture_output=True, timeout=10)
+subprocess.run([a.terminal_path, 'label', pane, 'kite_agent=claude', f'kite_session_id={history.stem}', '--json'], check=True, capture_output=True, timeout=10)
 old=termios.tcgetattr(sys.stdin.fileno());tty.setcbreak(sys.stdin.fileno())
 control_stamp=None
 try:

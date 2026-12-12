@@ -12,14 +12,18 @@ use kite_agent::{
     composer::{self, Client as ChatClient, Composer, Selection, Upload},
     fingerprint, history, process, providers,
 };
-pub use kite_herdr::TerminalBackendKind;
-use kite_herdr::{HcClient, TerminalClient, api::Agent, check_terminal_backend};
 use kite_ssh::{AuthRegistry, Session, SshError, Target};
 use kite_store::{Host, PairedServer, Store};
 use kite_stream::{
     MediaSink, StreamConfig,
     control::{Client, Identity, new_device_id, new_pin},
     native::{self, NativeSession},
+};
+pub use kite_terminal::TerminalBackendKind;
+use kite_terminal::{
+    TerminalClient,
+    api::{Agent, Api as TerminalApi},
+    check_terminal_backend,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -150,8 +154,8 @@ pub enum ConnectionPhase {
 pub enum ConnectionStep {
     Idle,
     Ssh,
-    HerdrDiscovery,
-    HerdrApi,
+    TerminalDiscovery,
+    TerminalApi,
     Agent,
     Ready,
 }
@@ -176,9 +180,9 @@ pub enum FailureCode {
     HostNode,
     Authentication,
     HostKeyChanged,
-    HerdrMissing,
-    HerdrUnsupported,
-    HerdrApi,
+    TerminalMissing,
+    TerminalUnsupported,
+    TerminalApi,
     Storage,
     InvalidKey,
     InvalidConfiguration,
@@ -244,8 +248,8 @@ pub struct Snapshot {
     pub connection_step: ConnectionStep,
     pub pending_key: Option<HostKeyPrompt>,
     pub terminal_backend: TerminalBackendKind,
-    pub herdr_version: Option<String>,
-    pub herdr_path: Option<String>,
+    pub terminal_version: Option<String>,
+    pub terminal_path: Option<String>,
     pub capability: Option<String>,
     pub host_key_fingerprint: Option<String>,
     pub host_resources: Option<crate::resources::HostResources>,
@@ -296,8 +300,8 @@ impl Default for Snapshot {
             connection_step: ConnectionStep::Idle,
             pending_key: None,
             terminal_backend: TerminalBackendKind::None,
-            herdr_version: None,
-            herdr_path: None,
+            terminal_version: None,
+            terminal_path: None,
             capability: None,
             host_key_fingerprint: None,
             host_resources: None,
@@ -371,7 +375,7 @@ struct Connected {
     capability: Option<String>,
 }
 impl Connected {
-    fn herdr_arg(&self) -> &str {
+    fn terminal_path_arg(&self) -> &str {
         self.path.as_deref().unwrap_or("none")
     }
 }
@@ -707,8 +711,8 @@ impl AppCore {
             let _guard = core.operations.lock().await;
             host.host = host.host.trim().into();
             host.username = host.username.trim().into();
-            host.herdr_path = host
-                .herdr_path
+            host.terminal_path = host
+                .terminal_path
                 .map(|p| p.trim().to_owned())
                 .filter(|p| !p.is_empty());
             host.stream_host = host
@@ -841,8 +845,8 @@ impl AppCore {
                     s.pending_key = None;
                     s.failure = None;
                     s.terminal_backend = connection.terminal.kind();
-                    s.herdr_version = connection.version.clone();
-                    s.herdr_path = connection.path.clone();
+                    s.terminal_version = connection.version.clone();
+                    s.terminal_path = connection.path.clone();
                     s.capability = connection.capability.clone();
                     s.host_key_fingerprint = Some(connection.ssh.host_key_fingerprint());
                     s.machine = connection.machine.clone().or_else(|| s.machine.clone());
@@ -970,33 +974,28 @@ impl AppCore {
             .await?,
         );
         if self.generation.load(Ordering::SeqCst) == generation {
-            self.update(|s| s.connection_step = ConnectionStep::HerdrDiscovery);
+            self.update(|s| s.connection_step = ConnectionStep::TerminalDiscovery);
         }
         let node = composer::require_node(&ssh).await?;
         let host = configured_host(host, &node)?;
-        let declared_herdr_free = is_declared_herdr_free(&node);
-        let checked = if declared_herdr_free {
-            kite_herdr::TerminalBackendCheck::none()
+        let terminal_disabled = is_terminal_disabled(&node);
+        let checked = if terminal_disabled {
+            kite_terminal::TerminalBackendCheck::none()
         } else {
-            check_terminal_backend(&ssh, host.herdr_path.as_deref()).await?
+            check_terminal_backend(&ssh, host.terminal_path.as_deref()).await?
         };
         let (terminal, version, path, capability) = match checked.kind {
             TerminalBackendKind::HerdrCore => {
                 if self.generation.load(Ordering::SeqCst) == generation {
-                    self.update(|s| s.connection_step = ConnectionStep::HerdrApi);
+                    self.update(|s| s.connection_step = ConnectionStep::TerminalApi);
                 }
                 let path = checked
                     .binary_path
                     .ok_or_else(|| AppError::State("missing herdr-core binary path".into()))?;
-                let hc = Arc::new(if node["terminalBridgeApi"] == 1 {
-                    HcClient::with_node(ssh.clone(), &path)
-                } else {
-                    HcClient::new(ssh.clone(), &path)
-                });
-                let version = hc.ping().await?;
+                let bridge = Arc::new(TerminalApi::new(ssh.clone(), &path));
                 (
-                    TerminalClient::HerdrCore(hc),
-                    Some(version),
+                    TerminalClient::HerdrCore(bridge),
+                    checked.version,
                     Some(path),
                     checked.capability,
                 )
@@ -1038,7 +1037,7 @@ impl AppCore {
                     .create(id.clone(), provider.id.clone(), String::new(), None)
                     .await?;
                 self.install_catalog(&c.host.id, &catalog)?;
-                Some(repository.resume(&id, c.herdr_arg()).await?)
+                Some(repository.resume(&id, c.terminal_path_arg()).await?)
             } else {
                 self.prepare_session_agent(c, &agents).await?
             };
@@ -1200,7 +1199,7 @@ impl AppCore {
                     for (terminal, conversation, workspace, pane) in failed_starts {
                         let output = connection
                             .terminal
-                            .read_pane(&pane)
+                            .read_agent(&pane)
                             .await
                             .unwrap_or_default();
                         if self.generation.load(Ordering::SeqCst) == generation {
@@ -1321,9 +1320,9 @@ impl AppCore {
                 .ssh
                 .exec(
                     &composer::helper_command(&format!(
-                        "bind --pane {} --herdr {}",
+                        "bind --pane {} --terminal-path {}",
                         composer::quote(&agent.pane_id),
-                        composer::quote(c.herdr_arg())
+                        composer::quote(c.terminal_path_arg())
                     )),
                     &[],
                 )
@@ -1982,8 +1981,8 @@ impl AppCore {
             s.pending_key = None;
             s.connection_step = ConnectionStep::Idle;
             s.terminal_backend = TerminalBackendKind::None;
-            s.herdr_version = None;
-            s.herdr_path = None;
+            s.terminal_version = None;
+            s.terminal_path = None;
             s.capability = None;
             s.host_key_fingerprint = None;
             s.host_resources = None;
@@ -3014,26 +3013,27 @@ impl AppCore {
     }
 }
 
-pub(crate) fn is_declared_herdr_free(node: &serde_json::Value) -> bool {
+pub(crate) fn is_terminal_disabled(node: &serde_json::Value) -> bool {
     node["terminalBackend"].as_str() == Some("none")
-        || (node["configurationApi"] == 1 && node["configuration"]["herdr"]["executable"].is_null())
+        || (node["configurationApi"] == 2
+            && node["configuration"]["terminal"]["executable"].is_null())
 }
 
 pub(crate) fn configured_host(host: &Host, node: &serde_json::Value) -> Result<Host, AppError> {
     let mut host = host.clone();
-    if node["configurationApi"] != 1 {
+    if node["configurationApi"] != 2 {
         return Ok(host);
     }
     let configuration = &node["configuration"];
-    let herdr_value = &configuration["herdr"]["executable"];
-    if herdr_value.is_null() {
-        host.herdr_path = None;
+    let terminal_value = &configuration["terminal"]["executable"];
+    if terminal_value.is_null() {
+        host.terminal_path = None;
     } else {
-        let herdr = herdr_value
+        let terminal_path = terminal_value
             .as_str()
             .filter(|path| path.starts_with('/') && !path.chars().any(char::is_control))
-            .ok_or_else(|| AppError::State("invalid host Herdr configuration".into()))?;
-        host.herdr_path = Some(herdr.into());
+            .ok_or_else(|| AppError::State("invalid host terminal configuration".into()))?;
+        host.terminal_path = Some(terminal_path.into());
     }
     let sunshine = &configuration["sunshine"];
     if !sunshine.is_null() {
@@ -3078,12 +3078,14 @@ fn describe(error: &AppError) -> Failure {
             f.username = format!("{host} ({peer_ip})");
         }
         AppError::Ssh(SshError::InvalidKey(_)) => f.code = FailureCode::InvalidKey,
-        AppError::Herdr(kite_herdr::CheckError::NotFound) => f.code = FailureCode::HerdrMissing,
-        AppError::Herdr(kite_herdr::CheckError::Unsupported { .. }) => {
-            f.code = FailureCode::HerdrUnsupported
+        AppError::TerminalProbe(kite_terminal::CheckError::NotFound) => {
+            f.code = FailureCode::TerminalMissing
+        }
+        AppError::TerminalProbe(kite_terminal::CheckError::Unsupported { .. }) => {
+            f.code = FailureCode::TerminalUnsupported
         }
         AppError::Store(_) => f.code = FailureCode::Storage,
-        AppError::Api(_) | AppError::AgentProcess(_) => f.code = FailureCode::HerdrApi,
+        AppError::Api(_) | AppError::AgentProcess(_) => f.code = FailureCode::TerminalApi,
         AppError::Stream(_) => f.code = FailureCode::Stream,
         AppError::State(_) => f.code = FailureCode::InvalidConfiguration,
         _ => {}
@@ -3137,18 +3139,18 @@ mod tests {
             host: "renamed-host".into(),
             port: 22,
             username: "user".into(),
-            herdr_path: Some("/old/herdr".into()),
+            terminal_path: Some("/old/herdr".into()),
             stream_host: Some("former-host".into()),
             sunshine_port: 47989,
         };
-        let status = serde_json::json!({"configurationApi":1,"configuration":{
-            "herdr":{"executable":"/central/herdr-core"},
+        let status = serde_json::json!({"configurationApi":2,"configuration":{
+            "terminal":{"executable":"/central/herdr-core"},
             "sunshine":{"address":null,"port":48123}
         }});
         let host = configured_host(&saved, &status).unwrap();
         assert_eq!(host.host, "renamed-host");
         assert_eq!(host.id, "existing-host");
-        assert_eq!(host.herdr_path.as_deref(), Some("/central/herdr-core"));
+        assert_eq!(host.terminal_path.as_deref(), Some("/central/herdr-core"));
         assert_eq!(host.sunshine_port, 48123);
         assert!(host.stream_host.is_none());
         assert_eq!(
@@ -3156,19 +3158,19 @@ mod tests {
             saved
         );
         let herdr_free = serde_json::json!({
-            "configurationApi": 1,
+            "configurationApi": 2,
             "terminalBackend": "none",
             "configuration": {
-                "herdr": {"executable": null},
+                "terminal": {"executable": null},
                 "sunshine": null
             }
         });
         let free_host = configured_host(&saved, &herdr_free).unwrap();
-        assert!(free_host.herdr_path.is_none());
+        assert!(free_host.terminal_path.is_none());
         let bad_herdr = serde_json::json!({
-            "configurationApi": 1,
+            "configurationApi": 2,
             "configuration": {
-                "herdr": {"executable": "relative/herdr-core"}
+                "terminal": {"executable": "relative/herdr-core"}
             }
         });
         assert!(configured_host(&saved, &bad_herdr).is_err());
@@ -3209,8 +3211,8 @@ mod tests {
             cwd: None,
             revision: 1,
             state_change_seq: 10,
-            agent_session: Some(kite_herdr::api::AgentSession {
-                source: "herdr:claude".into(),
+            agent_session: Some(kite_terminal::api::AgentSession {
+                source: "kite:claude".into(),
                 agent: "claude".into(),
                 kind: "id".into(),
                 value: "session-a".into(),
@@ -3385,7 +3387,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 22,
             username: "kite".into(),
-            herdr_path: None,
+            terminal_path: None,
             stream_host: None,
             sunshine_port: 47989,
         })
@@ -3471,7 +3473,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: listener.local_addr().unwrap().port(),
             username: "kite".into(),
-            herdr_path: None,
+            terminal_path: None,
             stream_host: None,
             sunshine_port: 47989,
         };
@@ -3560,7 +3562,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port,
                 username: "kite".into(),
-                herdr_path: None,
+                terminal_path: None,
                 stream_host: None,
                 sunshine_port: 47989,
             })
@@ -3658,7 +3660,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port,
                 username: "kite".into(),
-                herdr_path: None,
+                terminal_path: None,
                 stream_host: None,
                 sunshine_port: 47989,
             })

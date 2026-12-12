@@ -1204,8 +1204,8 @@ mod tests {
     fn a_new_agent_starts_from_an_empty_runtime_on_the_same_conversation() {
         let (core, _directory) = core(&["a"]);
         let mut record = Record::draft("a".into(), "codex".into(), String::new(), None, 1);
-        record.reference = Some(kite_herdr::api::AgentSession {
-            source: "herdr:codex".into(),
+        record.reference = Some(kite_terminal::api::AgentSession {
+            source: "kite:codex".into(),
             agent: "codex".into(),
             kind: "id".into(),
             value: "thread".into(),
@@ -1222,7 +1222,7 @@ mod tests {
         let agent = |terminal: &str| -> Agent {
             serde_json::from_value(serde_json::json!({
                 "terminal_id":terminal, "agent":"codex", "agent_status":"idle", "workspace_id":"w", "tab_id":"t", "pane_id":"p", "revision":1,
-                "agent_session":{"source":"herdr:codex","agent":"codex","kind":"id","value":"thread"}
+                "agent_session":{"source":"kite:codex","agent":"codex","kind":"id","value":"thread"}
             }))
             .unwrap()
         };
@@ -1258,7 +1258,7 @@ mod tests {
         });
         if let Some(thread) = thread {
             value["agent_session"] = serde_json::json!({
-                "source":"herdr:claude", "agent":"claude", "kind":"id", "value":thread
+                "source":"kite:claude", "agent":"claude", "kind":"id", "value":thread
             });
         }
         serde_json::from_value(value).unwrap()

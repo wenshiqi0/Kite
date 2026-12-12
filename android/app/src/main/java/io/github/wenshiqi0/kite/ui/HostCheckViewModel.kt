@@ -366,7 +366,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             sunshinePort == null || sunshinePort.toInt() !in 6..65514 -> { localError = app.getString(R.string.error_sunshine_port); return null }
         }
         localError = null
-        return HostRecord(f.id,f.host,port,f.username,f.herdrPath.ifBlank{null},f.streamHost.ifBlank{null},sunshinePort)
+        return HostRecord(f.id,f.host,port,f.username,f.terminalPath.ifBlank{null},f.streamHost.ifBlank{null},sunshinePort)
     }
     fun saveHostProfile(){
         val host=validatedHost()?:return

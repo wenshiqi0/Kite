@@ -112,7 +112,7 @@ mod tests {
         let core = AppCore::new(Arc::new(Secrets), Arc::new(Quiet));
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "terminal_id":"same-pane", "agent":"codex", "agent_status":"idle", "workspace_id":"w", "tab_id":"t", "pane_id":"p", "cwd":"/project", "revision":1,
-            "agent_session":{"source":"herdr:codex","agent":"codex","kind":"id","value":"thread-a"}
+            "agent_session":{"source":"kite:codex","agent":"codex","kind":"id","value":"thread-a"}
         })).unwrap();
         let key = AgentKey::new("host-a", &agent);
         let skill = ChatSkill {

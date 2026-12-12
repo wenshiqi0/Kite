@@ -1,5 +1,5 @@
 use super::*;
-use kite_herdr::api::AgentSession;
+use kite_terminal::api::AgentSession;
 use std::collections::HashMap;
 
 pub type ItemRef = Arc<Item>;
@@ -645,7 +645,7 @@ mod tests {
             0,
         );
         record.reference = Some(AgentSession {
-            source: "herdr:codex".into(),
+            source: "kite:codex".into(),
             agent: "codex".into(),
             kind: "id".into(),
             value: "thread".into(),

@@ -7,7 +7,7 @@
 
 | 归 Rust（`crates/*`） | 归原生（Kotlin / Swift / C# / GTK） |
 | --- | --- |
-| 网络与协议：SSH、Herdr JSON API、Moonlight 串流协议、主机 Node IPC | 平台生命周期：Activity / Scene、前台服务、画中画（PiP）、后台策略 |
+| 网络与协议：SSH、Kite Node 终端 API、Moonlight 串流协议、主机 Node IPC | 平台生命周期：Activity / Scene、前台服务、画中画（PiP）、后台策略 |
 | 对话解析、统一 Item/Block 模型与完整消息缓存 | 渲染：Compose / SwiftUI / WPF / GTK、Markdown、富文本与 diff 展示 |
 | 领域状态：主机、连接、agent、聊天消息、状态行与通知游标 | 布局、导航、手势、动画与虚拟渲染窗口 |
 | 本地持久化：主机配置、SSH 主机信任指纹（`trusted_keys`）、Sunshine 配对证书、会话缓存、本机订阅状态与 `device_id` | 输入采集：触控、键盘、输入法、仿真鼠标与指针捕获 |
@@ -114,8 +114,8 @@
 
 ---
 
-## 5. 历史升级与兼容基线（M1 / Herdr）
+## 5. 历史升级与兼容基线（M1）
 
 - M1 的 `SharedPreferences` / `UserDefaults` 仅作只读迁移源，迁移主机记录与 `trusted_keys` 幂等且不覆盖冲突（冲突返回 `ConflictingTrust`）；`SecretStore` 复用既有 `ssh-ed25519` 设备私钥与 `sunshine-identity` 串流凭据不重建；`kite-store` 读取与写回 `hosts.json` 时同时完整保留 `trusted_keys`（兼容 `0.2.20`–`0.2.24` 缺少该字段的文件）与 `device_id`。
 - 跨版本升级时 FFI 库与绑定同次生成，不维护废弃 FFI 入口。
-- 串流与桌面验收必须分别核验真实 Herdr API、持续视频接收、实际解码呈现与输入到达，不能仅以编译通过或数据包计数代替端到端画面与操作证据。
+- 串流与桌面验收必须分别核验真实 Herdr Core 终端连接、持续视频接收、实际解码呈现与输入到达，不能仅以编译通过或数据包计数代替端到端画面与操作证据。

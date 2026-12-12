@@ -128,7 +128,7 @@ test("discovery failures do not detach or retarget the parent, and skip other pr
   const agent = {
     agent: "codex",
     pane_id: "hc:owned",
-    agent_session: { source: "herdr:codex", agent: "codex", kind: "id", value: parent },
+    agent_session: { source: "kite:codex", agent: "codex", kind: "id", value: parent },
   };
   const claude = { ...agent, agent: "claude" };
   const called: string[] = [];

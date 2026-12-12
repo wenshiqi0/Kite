@@ -3,7 +3,7 @@ use super::*;
 
 const MAX_HANDOFF_STDOUT: usize = 64 * 1024;
 const MAX_HANDOFF_STDERR: usize = 4 * 1024;
-const MAX_HERDR_ARG_BYTES: usize = 1024;
+const MAX_TERMINAL_PATH_BYTES: usize = 1024;
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn validate_session_id(raw: &str) -> Result<()> {
@@ -17,13 +17,13 @@ fn validate_session_id(raw: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_herdr_value(raw: &str) -> Result<()> {
+fn validate_terminal_path(raw: &str) -> Result<()> {
     if raw.is_empty()
-        || raw.len() > MAX_HERDR_ARG_BYTES
+        || raw.len() > MAX_TERMINAL_PATH_BYTES
         || raw.starts_with('-')
         || raw.chars().any(char::is_control)
     {
-        return Err(Error::Protocol("invalid herdr argument"));
+        return Err(Error::Protocol("invalid terminal path"));
     }
     Ok(())
 }
@@ -33,7 +33,7 @@ fn validate_brief_params(params: &Value) -> Result<(String, Option<String>)> {
         "session-handoff-brief params must be an object",
     ))?;
     for key in obj.keys() {
-        if !matches!(key.as_str(), "session_id" | "herdr") {
+        if !matches!(key.as_str(), "session_id" | "terminal_path") {
             return Err(Error::Protocol("unknown session-handoff-brief option"));
         }
     }
@@ -42,15 +42,15 @@ fn validate_brief_params(params: &Value) -> Result<(String, Option<String>)> {
         .and_then(Value::as_str)
         .ok_or(Error::Protocol("session-handoff-brief requires session_id"))?;
     validate_session_id(session_id)?;
-    let herdr = match obj.get("herdr") {
+    let terminal_path = match obj.get("terminal_path") {
         None | Some(Value::Null) => None,
         Some(Value::String(value)) => {
-            validate_herdr_value(value)?;
+            validate_terminal_path(value)?;
             Some(value.clone())
         }
-        Some(_) => return Err(Error::Protocol("invalid herdr argument")),
+        Some(_) => return Err(Error::Protocol("invalid terminal path")),
     };
-    Ok((session_id.to_owned(), herdr))
+    Ok((session_id.to_owned(), terminal_path))
 }
 
 fn validate_brief_response(value: &Value, expected_session_id: &str) -> Result<()> {
@@ -77,14 +77,14 @@ fn validate_brief_response(value: &Value, expected_session_id: &str) -> Result<(
 
 pub(super) fn cli(args: &[String]) -> Result<NodeRequest> {
     let mut session_id: Option<String> = None;
-    let mut herdr: Option<String> = None;
+    let mut terminal_path: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--session" => {
                 if session_id.is_some() || index + 1 >= args.len() {
                     return Err(Error::Config(
-                        "session-handoff-brief requires --session ID [--herdr PATH|none]",
+                        "session-handoff-brief requires --session ID [--terminal-path PATH|none]",
                     ));
                 }
                 let value = &args[index + 1];
@@ -92,31 +92,31 @@ pub(super) fn cli(args: &[String]) -> Result<NodeRequest> {
                 session_id = Some(value.clone());
                 index += 2;
             }
-            "--herdr" => {
-                if herdr.is_some() || index + 1 >= args.len() {
+            "--terminal-path" => {
+                if terminal_path.is_some() || index + 1 >= args.len() {
                     return Err(Error::Config(
-                        "session-handoff-brief requires --session ID [--herdr PATH|none]",
+                        "session-handoff-brief requires --session ID [--terminal-path PATH|none]",
                     ));
                 }
                 let value = &args[index + 1];
-                validate_herdr_value(value)?;
-                herdr = Some(value.clone());
+                validate_terminal_path(value)?;
+                terminal_path = Some(value.clone());
                 index += 2;
             }
             _ => {
                 return Err(Error::Config(
-                    "session-handoff-brief requires --session ID [--herdr PATH|none]",
+                    "session-handoff-brief requires --session ID [--terminal-path PATH|none]",
                 ));
             }
         }
     }
     let session_id = session_id.ok_or(Error::Config(
-        "session-handoff-brief requires --session ID [--herdr PATH|none]",
+        "session-handoff-brief requires --session ID [--terminal-path PATH|none]",
     ))?;
     let mut params = serde_json::Map::new();
     params.insert("session_id".into(), json!(session_id));
-    if let Some(herdr) = herdr {
-        params.insert("herdr".into(), json!(herdr));
+    if let Some(terminal_path) = terminal_path {
+        params.insert("terminal_path".into(), json!(terminal_path));
     }
     Ok(NodeRequest {
         method: "session-handoff-brief".into(),
@@ -126,15 +126,15 @@ pub(super) fn cli(args: &[String]) -> Result<NodeRequest> {
 }
 
 pub(super) async fn brief(config: &Config, params: &Value) -> Result<Value> {
-    let (session_id, requested_herdr) = validate_brief_params(params)?;
-    let herdr_arg = match requested_herdr {
+    let (session_id, requested_terminal_path) = validate_brief_params(params)?;
+    let terminal_path_arg = match requested_terminal_path {
         Some(value) => {
-            if !is_allowed_herdr_arg(config, &value) {
+            if !is_allowed_terminal_path(config, &value) {
                 return Err(Error::Protocol("unconfigured terminal binary"));
             }
             value
         }
-        None => effective_herdr_arg(config),
+        None => effective_terminal_path(config),
     };
 
     let mut command = Command::new(&config.bun);
@@ -143,8 +143,8 @@ pub(super) async fn brief(config: &Config, params: &Value) -> Result<Value> {
         .arg("session-handoff-brief")
         .arg("--session")
         .arg(&session_id)
-        .arg("--herdr")
-        .arg(&herdr_arg)
+        .arg("--terminal-path")
+        .arg(&terminal_path_arg)
         .envs(&config.environment)
         .env("KITE_HOST_BACKEND_PATH", &config.backend)
         .stdin(Stdio::null())
@@ -209,21 +209,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_validates_session_id_and_optional_herdr() {
+    fn cli_validates_session_id_and_optional_terminal_path() {
         let sid = "a".repeat(32);
         let req = cli(&["--session".into(), sid.clone()]).unwrap();
         assert_eq!(req.method, "session-handoff-brief");
         assert_eq!(req.params["session_id"], sid);
-        assert!(req.params.get("herdr").is_none());
+        assert!(req.params.get("terminal_path").is_none());
 
-        let with_herdr = cli(&[
+        let with_terminal_path = cli(&[
             "--session".into(),
             sid.clone(),
-            "--herdr".into(),
+            "--terminal-path".into(),
             "none".into(),
         ])
         .unwrap();
-        assert_eq!(with_herdr.params["herdr"], "none");
+        assert_eq!(with_terminal_path.params["terminal_path"], "none");
 
         assert!(cli(&[]).is_err());
         assert!(cli(&["--session".into(), "too-short".into()]).is_err());
@@ -233,7 +233,7 @@ mod tests {
             cli(&[
                 "--session".into(),
                 sid,
-                "--herdr".into(),
+                "--terminal-path".into(),
                 "--injected".into()
             ])
             .is_err()
@@ -262,7 +262,7 @@ mod tests {
             r#"import json, sys
 args = sys.argv[1:]
 sid = args[args.index("--session") + 1]
-herdr = args[args.index("--herdr") + 1]
+terminal_path = args[args.index("--terminal-path") + 1]
 if sid.startswith("f"):
     sys.stdout.write("x" * (65 * 1024))
 else:
@@ -271,7 +271,7 @@ else:
         "title": "Wave 3 Task",
         "provider": "codex",
         "cwd": "/tmp/demo",
-        "recent_summary": f"User: finish handoff ({herdr})",
+        "recent_summary": f"User: finish handoff ({terminal_path})",
         "suggested_prompt": "Continue Wave 3 Task",
         "captured_ms": 1733900000000
     }))
@@ -287,7 +287,7 @@ else:
             cli(&[
                 "--session".into(),
                 sid.clone(),
-                "--herdr".into(),
+                "--terminal-path".into(),
                 "none".into(),
             ])
             .unwrap(),
@@ -303,7 +303,7 @@ else:
             cli(&[
                 "--session".into(),
                 sid.clone(),
-                "--herdr".into(),
+                "--terminal-path".into(),
                 "/bin/ls".into(),
             ])
             .unwrap(),
@@ -370,7 +370,7 @@ print(json.dumps({
             cli(&[
                 "--session".into(),
                 sid.clone(),
-                "--herdr".into(),
+                "--terminal-path".into(),
                 "none".into(),
             ])
             .unwrap(),
@@ -452,7 +452,7 @@ print(json.dumps({
                     "id": parent_id,
                     "provider": "codex",
                     "reference": {
-                        "source": "hc:codex",
+                        "source": "kite:codex",
                         "agent": "codex",
                         "kind": "id",
                         "value": "thr-parent"
@@ -609,7 +609,7 @@ print(json.dumps({
                 host: "wen-h255.ts.net".into(),
                 port: 22,
                 username: "user".into(),
-                herdr_path: None,
+                terminal_path: None,
                 stream_host: None,
                 sunshine_port: 47989,
             })
@@ -621,7 +621,7 @@ print(json.dumps({
                 host: "wen-mini.ts.net".into(),
                 port: 22,
                 username: "user".into(),
-                herdr_path: None,
+                terminal_path: None,
                 stream_host: None,
                 sunshine_port: 47989,
             })

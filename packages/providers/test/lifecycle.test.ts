@@ -163,7 +163,7 @@ test("Codex archives sync only for released sessions and restore the original th
           title: name,
           pane_id,
           archived: true,
-          reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+          reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
         } satisfies SessionRecord,
       };
     };
@@ -657,7 +657,7 @@ esac
       title: "Parent with subagent",
       pane_id: pane,
       archived: true,
-      reference: { source: "herdr:codex", agent: "codex", kind: "id", value: parentThread },
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: parentThread },
     };
     const subFact = await codexLifecycleFact(withSubagent, herdr, []);
     expect(subFact.idle).toBe(true);
@@ -841,7 +841,7 @@ test("notificationFacts covers codex, antigravity, ply, dsh, and claude with acc
       pane_id: "hc:t1",
       terminal_id: "term-codex",
       archived: false,
-      reference: { source: "herdr:codex", agent: "codex", kind: "id", value: codexThreadId },
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: codexThreadId },
     };
 
     // 3) Claude session with unanswered AskUserQuestion in Claude JSONL
@@ -878,7 +878,7 @@ test("notificationFacts covers codex, antigravity, ply, dsh, and claude with acc
       pane_id: "hc:t2",
       terminal_id: "term-claude",
       archived: false,
-      reference: { source: "herdr:claude", agent: "claude", kind: "path", value: claudeFile },
+      reference: { source: "kite:claude", agent: "claude", kind: "path", value: claudeFile },
     };
 
     // Draft session with empty terminal_id must not falsely match an agent

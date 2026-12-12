@@ -183,7 +183,7 @@ sudo tailscale set --ssh
 Enter the host's Tailscale IP (`100.x.y.z`) or MagicDNS name, SSH port (`22`), and username in any Kite client (Android, iOS, macOS, Windows) and connect directly:
 
 - **Keyless priority on `kite-auth` peers**: When the resolved peer IP matches `kite-auth::AuthRegistry` (`TailscaleIdentityProvider` by default: `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, including IPv4-mapped IPv6), `kite-ssh` attempts RFC 4252 `none` userauth first. If accepted (Tailscale SSH), the session opens immediately without copying public keys or prompting for host fingerprints.
-- **Automatic tunnel fallback**: Tailscale SSH disables `direct-tcpip` port forwarding by design; `kite-ssh` (`open_tunnel`) automatically falls back to an authenticated `exec` loopback bridge (`python3` / `bun`) for Herdr and Sunshine control requests—no extra Tailscale or `sshd` configuration is required.
+- **Automatic tunnel fallback**: Tailscale SSH disables `direct-tcpip` port forwarding by design; `kite-ssh` (`open_tunnel`) automatically falls back to an authenticated `exec` loopback bridge (`python3` / `bun`) for Herdr Core and Sunshine control requests—no extra Tailscale or `sshd` configuration is required.
 
 ### Non-Tailscale or standard `sshd` fallback (LAN / `.local` / container / standard OpenSSH)
 
@@ -263,7 +263,7 @@ With the default Sunshine base port, the relevant services are:
 
 | Port | Protocol | Purpose in Kite |
 | --- | --- | --- |
-| 22 | TCP | SSH authentication, herdr and tunneled control |
+| 22 | TCP | SSH authentication and tunneled control |
 | 47984 / 47989 | TCP | Sunshine GameStream control through SSH |
 | 47990 | TCP | Sunshine management UI / PIN confirmation |
 | 48010 | TCP | Direct RTSP session setup |
@@ -297,7 +297,7 @@ Keep Sunshine audio capture enabled (`stream_audio = enabled`, or its default). 
 
 | Symptom | Check |
 | --- | --- |
-| herdr missing | SSH user's PATH or the advanced absolute executable path |
+| Herdr Core missing | SSH user's PATH or the advanced absolute executable path |
 | No agents listed | Check the configured Core launcher and the selected host user |
 | Size discovery fails | Same-user Sunshine, explicit `capture = x11`, correct service display / authority, working `ss` and `xrandr` |
 | Desktop application missing | Sunshine has an application named exactly `Desktop` |

@@ -123,7 +123,16 @@ test("Core resource startup validates the catalog binding and waits for an idle 
       { mode: 0o700 },
     );
   };
-  const args = ["resources", "exec-agent", "--pane", pane, "--herdr", hc, "--", "/bin/false"];
+  const args = [
+    "resources",
+    "exec-agent",
+    "--pane",
+    pane,
+    "--terminal-path",
+    hc,
+    "--",
+    "/bin/false",
+  ];
   make("d".repeat(32), 999998);
   expect((await command(home, args)).stderr.toString()).toContain("not bound");
   expect(existsSync(stamp)).toBe(false);
@@ -143,7 +152,7 @@ describe("catalog and owned upload CLI", () => {
       (await command(home, ["catalog-write"], JSON.stringify({ revision: 0, sessions: [row()] })))
         .code,
     ).toBe(0);
-    const args = ["session-delete", "--id", "a".repeat(32), "--herdr", "unavailable"];
+    const args = ["session-delete", "--id", "a".repeat(32), "--terminal-path", "unavailable"];
     const deleted = await command(home, args);
     expect(deleted.code).toBe(0);
     expect(object(parse(deleted.stdout.toString())).sessions).toEqual([]);
@@ -188,7 +197,13 @@ describe("catalog and owned upload CLI", () => {
         agent_name: "",
       })),
     );
-    const deleted = await command(home, ["session-delete", "--id", id, "--herdr", "unavailable"]);
+    const deleted = await command(home, [
+      "session-delete",
+      "--id",
+      id,
+      "--terminal-path",
+      "unavailable",
+    ]);
     expect(deleted.code, deleted.stderr.toString()).toBe(0);
     expect(object(parse(deleted.stdout.toString())).sessions).toMatchObject(
       [peer].map((r) => ({
@@ -405,12 +420,15 @@ console.log(JSON.stringify({jsonrpc:"2.0",id:request.id,result}));
     );
     chmodSync(herdr, 0o700);
     // SSH clients wait for a response before closing stdin.
-    const bridgeProcess = Bun.spawn([process.execPath, cli, "herdr-api", "--herdr", herdr], {
-      env: env(home, { KITE_HOST_BACKEND_PATH: childAdapter }),
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    const bridgeProcess = Bun.spawn(
+      [process.execPath, cli, "terminal-api", "--terminal-path", herdr],
+      {
+        env: env(home, { KITE_HOST_BACKEND_PATH: childAdapter }),
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
     bridge = bridgeProcess;
     const timer = setTimeout(() => bridgeProcess.kill(), 3000);
     try {
@@ -445,7 +463,7 @@ console.log(JSON.stringify({jsonrpc:"2.0",id:request.id,result}));
     };
     const forwarded = await command(
       home,
-      ["herdr-api", "--herdr", herdr],
+      ["terminal-api", "--terminal-path", herdr],
       `${JSON.stringify(prompt)}\n`,
     );
     expect(object(parse(forwarded.stdout.toString()))).toEqual({
@@ -571,7 +589,7 @@ describe("archived Codex owner reclamation", () => {
           ...row("a".repeat(32), "codex"),
           pane_id: pane,
           archived: true,
-          reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+          reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
         };
       if (mode.history !== false) writeFileSync(history, context);
       const backgroundHistory = join(home, ".codex/sessions", `rollout-owned-${background}.jsonl`);
@@ -654,7 +672,7 @@ if(process.argv[2]==="get"){
           ).code,
         ).toBe(0);
         if (mode.paused) process.kill(foregroundClient.pid, "SIGSTOP");
-        const snapshot = await command(home, ["lifecycle-facts", "--herdr", herdr]);
+        const snapshot = await command(home, ["lifecycle-facts", "--terminal-path", herdr]);
         expect(snapshot.code).toBe(0);
         const fact = array(object(parse(snapshot.stdout.toString())).facts)
           .map(object)
@@ -663,7 +681,7 @@ if(process.argv[2]==="get"){
         if (mode.release) expect(fact).toMatchObject({ idle: true, persisted: true });
         const result = await command(
           home,
-          ["lifecycle-reap", "--herdr", herdr],
+          ["lifecycle-reap", "--terminal-path", herdr],
           JSON.stringify({ ...fact, reason: "archived" }),
         );
         expect(result.code).toBe(0);
@@ -789,7 +807,7 @@ else {
           reference:
             mode === "unbound"
               ? null
-              : { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+              : { source: "kite:codex", agent: "codex", kind: "id", value: thread },
         };
         const peers = reused
           ? [
@@ -797,7 +815,7 @@ else {
                 ...row("b".repeat(32), "codex"),
                 archived: true,
                 pane_id: mode === "detached-alias" ? "hc:other" : pane,
-                reference: { source: "herdr:codex", agent: "codex", kind: "id", value: peerThread },
+                reference: { source: "kite:codex", agent: "codex", kind: "id", value: peerThread },
               },
             ]
           : [];
@@ -810,7 +828,13 @@ else {
             )
           ).code,
         ).toBe(0);
-        const deleted = await command(home, ["session-delete", "--id", saved.id, "--herdr", herdr]);
+        const deleted = await command(home, [
+          "session-delete",
+          "--id",
+          saved.id,
+          "--terminal-path",
+          herdr,
+        ]);
         expect(deleted.code).toBe(rejected ? 1 : 0);
         expect(live(owner.pid, ticks)).toBe(retained);
         expect(live(toolPid, toolTicks)).toBe(retained);
@@ -831,7 +855,7 @@ else {
           const rediscovery = {
             ...saved,
             id: "b".repeat(64),
-            reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+            reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
           };
           const write = await command(
             home,
@@ -881,7 +905,7 @@ for (const provider of ["dsh", "ply"] as const)
           Array.from({ length: 3 }, () =>
             command(
               home,
-              ["session-open", "--id", "a".repeat(32), "--herdr", "unused"],
+              ["session-open", "--id", "a".repeat(32), "--terminal-path", "unused"],
               undefined,
               extra,
             ),
@@ -1048,7 +1072,7 @@ for (const provider of ["dsh", "ply"] as const)
           await sleep(20);
         const restored = await command(
           home,
-          ["session-open", "--id", "a".repeat(32), "--herdr", "unused"],
+          ["session-open", "--id", "a".repeat(32), "--terminal-path", "unused"],
           undefined,
           extra,
         );
@@ -1109,7 +1133,7 @@ test("a native startup timeout reaches the session-open caller", async () => {
   ).toBe(0);
   const opened = await command(
     home,
-    ["session-open", "--id", id, "--herdr", "unavailable"],
+    ["session-open", "--id", id, "--terminal-path", "unavailable"],
     undefined,
     {
       KITE_ENABLE_ANTIGRAVITY: "1",
@@ -1124,7 +1148,13 @@ test("a native startup timeout reaches the session-open caller", async () => {
   expect(opened.stderr.toString()).toContain(
     "Timed out waiting for antigravity during session initialization",
   );
-  const deleted = await command(home, ["session-delete", "--id", id, "--herdr", "unavailable"]);
+  const deleted = await command(home, [
+    "session-delete",
+    "--id",
+    id,
+    "--terminal-path",
+    "unavailable",
+  ]);
   expect(deleted.code, deleted.stderr.toString()).toBe(0);
   expect(object(parse(deleted.stdout.toString())).sessions).toEqual([]);
 }, 25_000);
@@ -1180,7 +1210,7 @@ test("Antigravity discovery stays passive and authenticated opens restore the sa
   );
   expect(created.code).toBe(0);
   const open = (extra = signedIn) =>
-    command(home, ["session-open", "--id", id, "--herdr", "unused"], undefined, extra);
+    command(home, ["session-open", "--id", id, "--terminal-path", "unused"], undefined, extra);
   const unauthenticated = await open({ ...signedIn, KITE_FIXTURE_AGY_SIGNED_IN: "0" });
   expect(unauthenticated.code).not.toBe(0);
   expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual(["initialize", "session/list"]);
@@ -1248,7 +1278,7 @@ test("Antigravity discovery stays passive and authenticated opens restore the sa
     expect(saved.sessionId).toBe(readFileSync(join(home, "agy-fixture-session"), "utf8"));
     const lifecycle = await command(
       home,
-      ["lifecycle-facts", "--herdr", "unused"],
+      ["lifecycle-facts", "--terminal-path", "unused"],
       undefined,
       signedIn,
     );
@@ -1340,7 +1370,7 @@ test("Antigravity Turbo defaults on and preserves context, queued permissions an
     ).code,
   ).toBe(0);
   const open = () =>
-    command(home, ["session-open", "--id", id, "--herdr", "unused"], undefined, configured);
+    command(home, ["session-open", "--id", id, "--terminal-path", "unused"], undefined, configured);
   const opened = await open();
   expect(opened.code, opened.stderr.toString()).toBe(0);
   const reference = object(object(object(parse(opened.stdout.toString())).agent).agent_session);
@@ -1520,7 +1550,7 @@ test("Antigravity exposes read-only quota buckets and unavailable auth states", 
     ).toBe(0);
     const opened = await command(
       home,
-      ["session-open", "--id", id, "--herdr", "unused"],
+      ["session-open", "--id", id, "--terminal-path", "unused"],
       undefined,
       configured,
     );
@@ -1608,7 +1638,7 @@ test("Antigravity exposes skills, tier, diff tool output, effort labels and sess
     ).code,
   ).toBe(0);
   const open = (extra: Record<string, string> = {}) =>
-    command(home, ["session-open", "--id", id, "--herdr", "unused"], undefined, {
+    command(home, ["session-open", "--id", id, "--terminal-path", "unused"], undefined, {
       ...configured,
       ...extra,
     });
@@ -1759,7 +1789,7 @@ test("isolated network ACP resumes one native turn, routes a decision through th
   const parentThread = crypto.randomUUID();
   const caller = {
     ...row("c".repeat(32), "codex"),
-    reference: { source: "herdr:codex", agent: "codex", kind: "id", value: parentThread },
+    reference: { source: "kite:codex", agent: "codex", kind: "id", value: parentThread },
   };
   const delegation = {
     parent: { machine: "caller-machine", sessionId: caller.id, provider: caller.provider },
@@ -1806,7 +1836,7 @@ test("isolated network ACP resumes one native turn, routes a decision through th
       "ply",
       "--token-file",
       tokenFile,
-      "--herdr",
+      "--terminal-path",
       join(home, "no-herdr"),
     ],
     {
@@ -1912,7 +1942,7 @@ test("isolated network ACP resumes one native turn, routes a decision through th
         (
           await command(
             home,
-            ["notification-facts", "--herdr", join(home, "no-herdr")],
+            ["notification-facts", "--terminal-path", join(home, "no-herdr")],
             undefined,
             extra,
           )
@@ -2014,7 +2044,7 @@ test("Antigravity ask_question projects live async questions, controls, and unwr
   ).toBe(0);
   const opened = await command(
     home,
-    ["session-open", "--id", id, "--herdr", "unused"],
+    ["session-open", "--id", id, "--terminal-path", "unused"],
     undefined,
     configured,
   );
@@ -2062,7 +2092,7 @@ test("Antigravity ask_question projects live async questions, controls, and unwr
     const callId = string(asyncEvents[0]?.id);
     const facts = await command(
       home,
-      ["notification-facts", "--herdr", "unused"],
+      ["notification-facts", "--terminal-path", "unused"],
       undefined,
       configured,
     );
