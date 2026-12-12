@@ -26,6 +26,12 @@ Linux 引导器固定校验归档与二进制的 SHA-256。在 `~/.local/lib/kit
 5. 用一次性会话验证新建、反复打开、原线程恢复、归档和删除。核对旧记录 ID、原生引用和归档标记。保留历史记录，按需重新附着。切换时若检测到旧 Codex owner 仍然在线，先回到原后端核实并正常释放。
 6. 对需要人工接管的终端，在主机交互 shell 或分配了 PTY 的 SSH 连接里运行 `kite terminal observe hc:t1` 只读观察，或 `kite terminal attach hc:t1` 接管。用 Ctrl+反斜杠退出。终端地址来自实际运行时，示例中的 t1 不能作为持久身份。进程级暂停需要支持 Node 桥接的新版客户端。
 
+## Linux 资源保护复查
+
+Core 启动的 shell 和 Codex app-server 来自不同父进程。Kite 先核对终端标签、会话记录和前台进程，再把两者放进同一个 `kite-agent-*.scope`。前台 Codex 从 shell 继承该限制。Core 新建 scope 时启用 `Delegate=yes`，用于后续附着新终端。共享上限仍由父级 `kite-agents.slice` 执行。Core 的共享 holder 保持独立运行。
+
+验证时让一次性 Codex 会话跨过一次五分钟的自动复查。核对 shell、前台 Codex 与 app-server 的 `/proc/<pid>/cgroup` 路径一致，且 `~/.local/state/kite/resources/budget.json` 中对应 scope 的 `created_ms` 已更新。复查前后均应确认 `kite resources` 返回 `limit_enforced=true`、`problem=null`，并在内存充足时允许新建会话。核对内核 `memory.max` 与迁移预留之和等于配置预算。迁移前已占用的内存在进程存活期间保留预留，不能手动清除账本。
+
 ## 恢复与回退
 
 Core 重启后，Node 自动重新订阅。收到事件、快照或漏报提示时重新读取当前状态，保留对非终端 Provider 的定时核对。不会重放输入、应答或审批。Kite 自建临时终端随前台程序结束自动移除，机器重启后使用已落盘的 Provider 线程重新打开。运行中进程不能跨系统重启保持。

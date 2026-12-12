@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ObjectValue, SessionRecord } from "@kite/protocol";
 import {
+  budgetedCodexCommand,
   codexAgentStatus,
   herdrRequest,
   paneKey,
@@ -273,4 +274,33 @@ test("Track 2C generalizes paneKey and matches Codex/Claude id sessions across h
     kind: "id",
     value: thread,
   });
+});
+
+test("Core launches the owner with its PTY shell, direct Codex remains shell-free", () => {
+  const launch = ["codex", "app-server", "--listen", "unix:///private/test.sock"];
+  for (const [pane, bin] of [
+    ["hc:t5", "/opt/kite/herdr-core"],
+    ["hc:t9", "/usr/local/bin/hc"],
+    ["w1:p1", "/bin/herdr"],
+  ] as const) {
+    expect(budgetedCodexCommand(pane, bin, launch).slice(2)).toEqual([
+      "resources",
+      "exec-agent",
+      "--pane",
+      pane,
+      "--herdr",
+      bin,
+      "--",
+      ...launch,
+    ]);
+  }
+  const direct = "codex:11111111-2222-3333-4444-555555555555";
+  expect(budgetedCodexCommand(direct, "none", launch).slice(2)).toEqual([
+    "resources",
+    "exec-harness",
+    "--pane",
+    direct,
+    "--",
+    ...launch,
+  ]);
 });

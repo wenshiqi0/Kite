@@ -248,6 +248,29 @@ export async function api(binary: string, method: string, params: Json): Promise
   if (result.error) throw new Error(`herdr ${JSON.stringify(result.error)}`);
   return object(result.result);
 }
+// Provider environment and resource ownership are independent. A Core pane
+// has no HERDR_* hooks but its shell must enter the scope before starting the
+// foreground TUI, so both are covered during the first five-minute interval.
+export function budgetedCodexCommand(pane: string, binary: string, launch: string[]): string[] {
+  const kind = detectTerminalBackend(binary);
+  if (
+    (kind === "herdr_core" && isHerdrCoreHandle(pane)) ||
+    (kind === "herdr_tui" && isHerdrTuiPane(pane))
+  ) {
+    return selfCommand(
+      "resources",
+      "exec-agent",
+      "--pane",
+      pane,
+      "--herdr",
+      binary,
+      "--",
+      ...launch,
+    );
+  }
+  return selfCommand("resources", "exec-harness", "--pane", pane, "--", ...launch);
+}
+
 export async function ensure(
   pane: string,
   binary: string,
@@ -367,20 +390,7 @@ export async function ensure(
       `unix://${socket}`,
     ];
     const command =
-      process.platform === "darwin"
-        ? launch
-        : needsHerdrEnv
-          ? selfCommand(
-              "resources",
-              "exec-agent",
-              "--pane",
-              pane,
-              "--herdr",
-              binary,
-              "--",
-              ...launch,
-            )
-          : selfCommand("resources", "exec-harness", "--pane", pane, "--", ...launch);
+      process.platform === "darwin" ? launch : budgetedCodexCommand(pane, binary, launch);
     let child: Bun.Subprocess;
     try {
       child = Bun.spawn(command, {
@@ -1261,7 +1271,8 @@ export function installResourceHooks(): void {
                 const p = object(
                   (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
                 );
-                shellPid = Number(p.shell_pid);
+                if (!isHerdrCoreHandle(pane) || p.kite_record === record.id)
+                  shellPid = Number(p.shell_pid);
               } catch (error) {
                 if (!(error instanceof Error && error.message.includes("not_found"))) throw error;
               }

@@ -246,7 +246,7 @@ async function group(unit: string): Promise<string | undefined> {
   check(!value.split("/").includes("..") && existsSync(path), "invalid control group");
   return path;
 }
-async function attach(unit: string, items: ProcessFact[]): Promise<void> {
+async function attach(unit: string, items: ProcessFact[], core: boolean): Promise<void> {
   const pids = items.flatMap((p) => {
     try {
       const fresh = proc(p.pid);
@@ -262,14 +262,22 @@ async function attach(unit: string, items: ProcessFact[]): Promise<void> {
       existing.includes(`/${SLICE}/`) && existing.endsWith(`/${unit}`),
       "resource scope identity mismatch",
     );
-    await bus("AttachProcessesToUnit", "ssau", unit, "", pids.length, ...pids);
+    try {
+      await bus("AttachProcessesToUnit", "ssau", unit, "", pids.length, ...pids);
+    } catch {
+      throw new Error(`systemd AttachProcessesToUnit failed for ${unit}`);
+    }
   } else
     await bus(
       "StartTransientUnit",
       "ssa(sv)a(sa(sv))",
       unit,
       "fail",
-      4,
+      // Reattaching a Core terminal to a running owner can introduce a
+      // second shell. systemd requires delegation at scope creation time
+      // to attach it later. The hard ceiling stays on the parent slice.
+      core ? 5 : 4,
+      ...(core ? ["Delegate", "b", "true"] : []),
       "Description",
       "s",
       "Kite managed agent",
@@ -369,6 +377,7 @@ export async function configure(
         owner.bootstrap_pid
           ? items
           : items.filter((p) => !insideBudget(p) || (!stable && oldGroups.has(p.cgroup))),
+        owner.pane.startsWith("hc:"),
       );
       value.units[unit] = {
         pane: owner.pane,

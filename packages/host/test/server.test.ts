@@ -86,6 +86,56 @@ const row = (id = "a".repeat(32), provider = "ply") => ({
   workspace_id: "",
   agent_name: "",
 });
+test("Core resource startup validates the catalog binding and waits for an idle shell before admission", async () => {
+  const home = fresh();
+  const pane = "hc:t5",
+    id = "b".repeat(32);
+  const hc = join(home, "herdr-core");
+  const dir = privateDir(join(home, ".local/bin"));
+  const node = join(dir, "kite-node");
+  const stamp = join(home, "admission-request");
+  const draft = { ...row(id, "codex"), pane_id: pane, terminal_id: pane };
+  expect(
+    (await command(home, ["catalog-write"], JSON.stringify({ revision: 0, sessions: [draft] })))
+      .code,
+  ).toBe(0);
+  writeFileSync(
+    node,
+    '#!/bin/sh\nprintf "%s" "$*" > "$HOME/admission-request"\necho \'{"allowed":false}\'\n',
+    { mode: 0o700 },
+  );
+  const make = (label: string, front: number) => {
+    // Only a verified binding can reach the stub. Never touch the host's actual slice.
+    const base = { state: "live", pid: 999998, labels: { kite_record: label } };
+    const fg = { ...base, foreground: { name: "sh", pid: front } };
+    writeFileSync(
+      hc,
+      [
+        "#!/bin/sh",
+        'test "$1" = get && test "$2" = t5 || exit 1',
+        'if test ! -e "$HOME/seen"; then',
+        '  touch "$HOME/seen"',
+        `  echo '${JSON.stringify(base)}'`,
+        "else",
+        `  echo '${JSON.stringify(fg)}'`,
+        "fi",
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+  };
+  const args = ["resources", "exec-agent", "--pane", pane, "--herdr", hc, "--", "/bin/false"];
+  make("d".repeat(32), 999998);
+  expect((await command(home, args)).stderr.toString()).toContain("not bound");
+  expect(existsSync(stamp)).toBe(false);
+  make(id, 999999);
+  expect((await command(home, args)).stderr.toString()).toContain("not an available shell");
+  expect(existsSync(stamp)).toBe(false);
+  rmSync(join(home, "seen"));
+  make(id, 999998);
+  expect((await command(home, args)).stderr.toString()).toContain("resource admission denied");
+  expect(readFileSync(stamp, "utf8")).toContain("resource-admit --pane hc:t5 --pid");
+});
+
 describe("catalog and owned upload CLI", () => {
   test("the CLI deletes drafts idempotently and fences stale catalog writes", async () => {
     const home = fresh();

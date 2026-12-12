@@ -52,6 +52,7 @@ import {
 } from "@kite/providers/lifecycle";
 import { nativeHistoryFile } from "@kite/providers/native-history";
 import { serveOwner } from "@kite/providers/owner";
+import { isHerdrCoreHandle } from "@kite/providers/terminal-backend";
 import { attachmentRead, readGeneratedImage, upload } from "@kite/providers/uploads";
 import { worktreesAction } from "@kite/providers/worktrees";
 import { exec, input, lines } from "@kite/runtime";
@@ -176,9 +177,24 @@ export async function main(argv: string[]): Promise<void> {
     );
     let shell: number | undefined;
     if (resourceAction === "exec-agent") {
-      const p = object(
-        (await api(arg("herdr"), "pane.process_info", { pane_id: arg("pane") })).process_info,
-      );
+      const pane = arg("pane");
+      const inspect = async () =>
+        object((await api(arg("herdr"), "pane.process_info", { pane_id: pane })).process_info);
+      let p = await inspect();
+      if (isHerdrCoreHandle(pane)) {
+        // A newly allocated PTY can appear in Core before foreground discovery.
+        for (let i = 0; p.foreground_known === false && i < 20; i++) {
+          await Bun.sleep(100);
+          p = await inspect();
+        }
+        check(
+          p.foreground_known === true &&
+            (await catalogRead()).sessions.some(
+              (r) => r.id === p.kite_record && r.pane_id === pane && r.provider === "codex",
+            ),
+          "Core shell is not bound to this Codex session",
+        );
+      }
       check(p.foreground_process_group_id === p.shell_pid, "agent pane is not an available shell");
       shell = integer(p.shell_pid);
     }

@@ -77,7 +77,7 @@ Kite 早期假设所有非受管终端代理（Codex、Claude）都运行在 Her
 | 运行时后端 | Handle 格式 | 资源隔离启动方式（Linux） | `HERDR_*` 环境变量要求 |
 | :--- | :--- | :--- | :--- |
 | `herdr_tui` | `<ws>:p<N>`（如 `w1:p1`） | `resources exec-agent`（绑定 pane shell） | 必填（既有逻辑不变） |
-| `herdr_core` | `hc:<id>`（`[A-Za-z0-9_-]{1,64}`） | `resources exec-harness`（独立 scope） | 不需要 |
+| `herdr_core` | `hc:<id>`（`[A-Za-z0-9_-]{1,64}`） | `resources exec-agent`（核验 `kite_record` 后将终端 shell 和 app-server 一起纳入 scope） | 不需要 |
 | `direct` | `codex:<uuid>` | `resources exec-harness`（独立 scope） | 不需要 |
 | `kite_harness` | `kite-harness-<uuid>` | `budgetCommand` (`exec-harness`) | 不需要 |
 
