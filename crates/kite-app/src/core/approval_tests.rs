@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 const THREAD: &str = "12345678-1234-1234-1234-123456789abc";
+const NEW_THREAD: &str = "24681357-1234-1234-1234-123456789abc";
 type OnTurn = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 #[derive(Default)]
 struct Secrets(Mutex<Option<Vec<u8>>>);
@@ -251,13 +252,20 @@ impl server::Handler for Peer {
                         };
                         let mut fast_only = alternative("fast-only");
                         fast_only["serviceTiers"] = json!([fast]);
+                        fast_only["supportedReasoningEfforts"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"reasoningEffort":"max","description":"Maximum"}));
                         models.extend([fast_only, alternative("standard-only")]);
                     }
                     json!({"data":models,"nextCursor":null})
                 }
-                "thread/loaded/list" => json!({"data":[THREAD]}),
+                "thread/loaded/list" => json!({"data":[THREAD, NEW_THREAD]}),
                 "config/read" => {
                     json!({"config":{"model":"fixture","model_reasoning_effort":"high","session_settings":[{"id":"approval_mode","name":"Tool approval","currentValue":"ask","options":[{"value":"ask","name":"Ask"},{"value":"risk","name":"Risk"},{"value":"bypass","name":"Allow"}]}]}})
+                }
+                "thread/resume" if request["params"]["threadId"] == NEW_THREAD => {
+                    json!({"thread":{"id":NEW_THREAD,"status":{"type":"idle"}}})
                 }
                 "thread/resume" => {
                     send(
@@ -667,11 +675,7 @@ async fn permission_choice_survives_model_changes_and_reaches_next_native_turn()
     fixture.stop().await;
 }
 
-#[tokio::test]
-async fn codex_speed_uses_advertised_tiers_and_applies_to_the_next_message() {
-    let fixture = Fixture::start("codex").await;
-    let core = &fixture.core;
-    let id = fixture.agent.terminal_id.clone();
+fn enable_codex_models(core: &AppCore) {
     core.update(|snapshot| {
         snapshot.providers = vec![providers::Provider {
             id: "codex".into(),
@@ -685,6 +689,157 @@ async fn codex_speed_uses_advertised_tiers_and_applies_to_the_next_message() {
             release: false,
         }];
     });
+}
+
+#[tokio::test]
+async fn new_session_restores_only_the_last_model_and_effort_before_the_first_turn() {
+    let fixture = Fixture::start("codex").await;
+    let core = &fixture.core;
+    enable_codex_models(core);
+    let id = fixture.agent.terminal_id.clone();
+    core.set_chat_setting(id.clone(), "approval_mode".into(), "bypass".into())
+        .await
+        .unwrap();
+    core.set_chat_setting(
+        id.clone(),
+        composer::SPEED_SETTING.into(),
+        "priority".into(),
+    )
+    .await
+    .unwrap();
+    core.set_chat_model(id.clone(), "fast-only".into(), "max".into())
+        .await
+        .unwrap();
+    assert!(
+        core.set_chat_model(id.clone(), "fixture".into(), "unsupported".into())
+            .await
+            .is_err()
+    );
+
+    // Reopen the store, then create a session whose owner starts asynchronously.
+    *lock(&core.store) = Some(Store::open(fixture._directory.path()).unwrap());
+    *lock(&fixture.opened) = json!({"terminal_id":"new","pane_id":"new-pane","workspace_id":"owned",
+        "tab_id":"owned","agent":"codex","agent_status":"working","revision":1,"launch_pending":true});
+    core.create_session("codex".into(), String::new(), "New".into())
+        .await
+        .unwrap();
+    let session = core.snapshot().selected_session.unwrap();
+    core.set_chat_model(id, "standard-only".into(), "high".into())
+        .await
+        .unwrap();
+    let mut agent = fixture.agent.clone();
+    agent.terminal_id = "new".into();
+    agent.pane_id = "new-pane".into();
+    agent.agent_session.as_mut().unwrap().value = NEW_THREAD.into();
+    let mut catalog: kite_agent::sessions::Catalog =
+        serde_json::from_value(lock(&fixture.catalog).clone()).unwrap();
+    catalog.revision += 1;
+    let row = catalog
+        .sessions
+        .iter_mut()
+        .find(|r| r.id == session)
+        .unwrap();
+    row.terminal_id = agent.terminal_id.clone();
+    row.reference = agent.agent_session.clone();
+    *lock(&fixture.catalog) = serde_json::to_value(&catalog).unwrap();
+    core.install_catalog("owned-host", &catalog).unwrap();
+    let conversation = ConversationKey::new("owned-host", session);
+    // The fixture's discovery scan is empty until the new owner reports ready.
+    enable_codex_models(core);
+    core.select(Some(conversation.clone()), |s| {
+        s.agents = vec![agent.clone()]
+    });
+    core.refresh_composer(&fixture.connection, &conversation, &agent, 0)
+        .await;
+    let choice = core.snapshot().composer.selection;
+    assert_eq!(choice.model, "fast-only");
+    assert_eq!(choice.effort, "max");
+    assert!(choice.settings.is_empty());
+    assert!(choice.service_tier.is_none());
+
+    core.prompt_agent(agent.terminal_id, "First turn".into())
+        .await
+        .unwrap();
+    let requests = lock(&fixture.seen).clone();
+    let turn = requests
+        .iter()
+        .find(|r| r["method"] == "turn/start")
+        .unwrap();
+    assert_eq!(turn["params"]["threadId"], NEW_THREAD);
+    assert_eq!(turn["params"]["model"], "fast-only");
+    assert_eq!(turn["params"]["effort"], "max");
+    assert!(turn["params"].get("serviceTier").is_none());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_model_choices_stay_scoped_and_follow_the_live_catalog() {
+    let fixture = Fixture::start("codex").await;
+    let core = &fixture.core;
+    let host = "owned-host";
+    let original = AgentKey::new(host, &fixture.agent);
+    let legacy = Selection {
+        model: "fast-only".into(),
+        effort: "unavailable".into(),
+        settings: BTreeMap::from([("approval_mode".into(), "bypass".into())]),
+        service_tier: Some("priority".into()),
+    };
+    lock(&core.store)
+        .as_ref()
+        .unwrap()
+        .write_document(
+            "chat-settings",
+            &BTreeMap::from([(original.clone(), legacy.clone())]),
+        )
+        .unwrap();
+    let open = |host: &str, provider: &str, session: &str| {
+        core.inherit_session_model(host, provider, session).unwrap();
+        core.chat_selection(
+            &ConversationKey::new(host, session),
+            &AgentKey::for_source(host, session),
+            &fixture.client,
+        )
+        .unwrap()
+    };
+    let inherited = open(host, "codex", "new");
+    assert_eq!(inherited.model, "fast-only");
+    assert_eq!(inherited.effort, "high");
+    assert!(inherited.settings.is_empty() && inherited.service_tier.is_none());
+    assert_eq!(open(host, "ply", "other-provider"), fixture.client.initial);
+    assert_eq!(
+        open("another-host", "codex", "other-host"),
+        fixture.client.initial
+    );
+
+    let mut settings: BTreeMap<AgentKey, Selection> = lock(&core.store)
+        .as_ref()
+        .unwrap()
+        .read_document("chat-settings")
+        .unwrap()
+        .unwrap();
+    assert_eq!(settings[&original], legacy);
+    settings.insert(
+        AgentKey::last_model(host, "codex"),
+        Selection {
+            model: "retired".into(),
+            ..Selection::default()
+        },
+    );
+    lock(&core.store)
+        .as_ref()
+        .unwrap()
+        .write_document("chat-settings", &settings)
+        .unwrap();
+    assert_eq!(open(host, "codex", "retired-model"), fixture.client.initial);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn codex_speed_uses_advertised_tiers_and_applies_to_the_next_message() {
+    let fixture = Fixture::start("codex").await;
+    let core = &fixture.core;
+    let id = fixture.agent.terminal_id.clone();
+    enable_codex_models(core);
     core.update_live(&ConversationKey::new("owned-host", &id), |live| {
         live.composer.ready = true;
         live.composer.settings = fixture.client.displayed_settings(&fixture.client.initial);

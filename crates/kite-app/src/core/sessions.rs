@@ -1452,6 +1452,13 @@ impl AppCore {
                     handoff,
                 )
                 .await?;
+            if providers::managed(&provider)
+                && let Err(error) = core.inherit_session_model(&c.host.id, &provider, &id)
+            {
+                // The host already created the session. Keep opening it even if
+                // the local preference could not be saved.
+                core.report(&error);
+            }
             core.install_catalog(&c.host.id, &catalog)?;
             lock(&core.session_book)
                 .selected

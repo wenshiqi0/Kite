@@ -919,6 +919,33 @@ class WorkspaceRefinementPresentationTest {
         }
     }
 
+    @Test fun modelNameHasItsOwnRowWhenEffortAndSpeedAreAvailable() {
+        val name = "GPT-6.3 Astra (extended context preview)"
+        val model = ChatModelInfo("astra", name, "", listOf("high", "max"), "high", listOf("text"))
+        val speed = SessionSettingInfo("service_tier", "Speed", "default", listOf(SettingChoiceInfo("default", "Standard")))
+        val composer = ComposerInfo(true, false, "", listOf(model), model.model, "max", emptyList(), usage(),
+            SkillDraftInfo(emptyList(), emptyList(), true, false, ""), listOf(speed))
+        val permissions = listOf(
+            SessionSettingInfo("approval_policy", "Approval", "never", listOf(SettingChoiceInfo("never", "Never"))),
+            SessionSettingInfo("sandbox_mode", "Access", "danger-full-access", listOf(SettingChoiceInfo("danger-full-access", "Full"))),
+        )
+        overlay({
+            ModelSettingsDialog(onClose = {}) {
+                HarnessModelChoices(composer, true, selectSpeed = {}) { _, _ -> }
+                SessionPermissionControls(permissions, true) { _, _ -> }
+                AccountUsageAccess(composer.usage) {}
+            }
+        }) {
+            waitFor("Model, reasoning and speed") { find(text = name) != null && find(text = "速度 · 标准") != null }
+            fun rect(label: String) = Rect().also { requireNotNull(find(text = label)).getBoundsInScreen(it) }
+            val modelBounds = rect(name)
+            val effort = rect("最大思考")
+            assertTrue("The long model wraps", modelBounds.height() > effort.height())
+            assertTrue("The model precedes both settings", modelBounds.bottom <= minOf(effort.top, rect("速度 · 标准").top))
+            screenshot("model-settings-long-name.png")
+        }
+    }
+
     @Test fun openModelMenuKeepsItsWindowAndBoundsWhileChatUpdates() {
         assumeTrue(Build.VERSION.SDK_INT >= 29)
         val models = (1..24).map { ChatModelInfo("owned-$it", "Owned model $it", "", emptyList(), "", listOf("text")) }
@@ -1166,14 +1193,21 @@ class WorkspaceRefinementPresentationTest {
         fun textTop(text: String) = Rect().also { requireNotNull(find(text = text)).getBoundsInScreen(it) }.top
         overlay({
             if (open.value) ControlRoomSheet(
-                summary = summary, refreshing = refreshing.value, onRefresh = { refreshing.value = true }, initialTab = tab,
+                summary = summary, refreshing = refreshing.value, onRefresh = { refreshing.value = true },
                 onOpenHost = {}, onConnectHost = {}, onClose = { open.value = false },
             )
         }) {
             val first = hosts.first().hostLabel
             val last = hosts.last().hostLabel
-            waitFor("First row of $tab") { find(text = first) != null }
+            waitFor("Aggregated usage opens by default") { find(text = context.getString(R.string.usage_sources, first)) != null }
             SystemClock.sleep(700)
+            val usageTab = requireNotNull(find(text = context.getString(R.string.control_room_tab_usage)))
+            val fleetTab = requireNotNull(find(text = context.getString(R.string.control_room_tab_fleet)))
+            assertTrue("Usage is first", Rect().also(usageTab::getBoundsInScreen).right <= Rect().also(fleetTab::getBoundsInScreen).left)
+            if (tab == ControlRoomTab.FLEET) {
+                assertTrue(actionNode(fleetTab, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                waitFor("Host cards appear") { find(text = context.getString(R.string.control_room_open_host)) != null }
+            }
             val top = textTop(title)
             val scroll = actionNode(requireNotNull(find(text = first)), AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
             val list = Rect().also(scroll::getBoundsInScreen)

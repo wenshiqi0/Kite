@@ -29,7 +29,10 @@ import io.github.wenshiqi0.kite.core.*
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import java.util.Locale
 
-internal enum class ControlRoomTab { FLEET, USAGE }
+internal enum class ControlRoomTab(val label: Int) {
+    USAGE(R.string.control_room_tab_usage),
+    FLEET(R.string.control_room_tab_fleet),
+}
 
 // Let each list scroll first. A drag past either edge belongs to the list, while
 // direct drags on the header and handle still reach the sheet.
@@ -52,12 +55,11 @@ internal fun ControlRoomSheet(
     summary: ControlRoomSummaryInfo?,
     refreshing: Boolean,
     onRefresh: () -> Unit,
-    initialTab: ControlRoomTab = ControlRoomTab.FLEET,
     onOpenHost: (String) -> Unit,
     onConnectHost: (String) -> Unit,
     onClose: () -> Unit,
 ) {
-    var selectedTab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
+    var selectedTab by rememberSaveable { mutableStateOf(ControlRoomTab.entries.first()) }
     val refreshLabel = stringResource(if (refreshing) R.string.control_room_refreshing else R.string.control_room_refresh)
     val closeLabel = stringResource(R.string.dismiss)
 
@@ -115,10 +117,7 @@ internal fun ControlRoomSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                listOf(
-                    ControlRoomTab.FLEET to R.string.control_room_tab_fleet,
-                    ControlRoomTab.USAGE to R.string.control_room_tab_usage,
-                ).forEach { (tab, labelRes) ->
+                ControlRoomTab.entries.forEach { tab ->
                     val active = selectedTab == tab
                     Surface(
                         onClick = { selectedTab = tab },
@@ -127,7 +126,7 @@ internal fun ControlRoomSheet(
                         border = BorderStroke(1.dp, if (active) KiteColors.Accent else KiteColors.Line),
                     ) {
                         Text(
-                            text = stringResource(labelRes),
+                            text = stringResource(tab.label),
                             fontSize = 12.sp,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                             color = if (active) KiteColors.Accent else KiteColors.Text,

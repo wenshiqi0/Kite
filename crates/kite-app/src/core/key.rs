@@ -73,6 +73,14 @@ impl AgentKey {
     pub(super) fn for_source(host: &str, source: &str) -> Self {
         Self(ConversationKey::new(host, source).context())
     }
+    // Thread keys end in a hexadecimal fingerprint. Separate namespaces let us
+    // commit model preferences and thread settings in one chat-settings write.
+    pub(super) fn last_model(host: &str, provider: &str) -> Self {
+        Self::for_source(host, &format!("last-model/{provider}"))
+    }
+    pub(super) fn draft_model(host: &str, session: &str) -> Self {
+        Self::for_source(host, &format!("draft-model/{session}"))
+    }
 }
 
 /// Provider source of an agent; a pane without one is identified by its terminal.

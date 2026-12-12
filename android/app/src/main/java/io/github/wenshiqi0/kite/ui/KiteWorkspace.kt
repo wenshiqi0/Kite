@@ -127,7 +127,12 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     }
     var modelSettings by remember { mutableStateOf(false) }
     var usageDialog by remember { mutableStateOf(false) }
-    var controlRoomTab by remember { mutableStateOf<ControlRoomTab?>(null) }
+    var controlRoomOpen by remember { mutableStateOf(false) }
+    fun openControlRoom() {
+        controlRoomOpen = true
+        vm.refreshControlRoom()
+        if (drawerActive) scope.launch { drawer.close() }
+    }
     var handoffTarget by remember { mutableStateOf<SessionHandoffTarget?>(null) }
     var noticeCenter by remember { mutableStateOf(false) }
     val videoReference=remember { mutableStateOf<VideoSurface?>(null) }
@@ -230,8 +235,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     LaunchedEffect(imeVisible){if(imeVisible)vm.hideTouchpad()}
     LaunchedEffect(bridgeActive){if(!bridgeActive){videoReference.value?.closeRemoteKeyboard();vm.releaseMouseButtons()}}
     ClipboardBridge(vm,blocked=hideChrome || vm.settingsVisible || drawerActive)
-    LaunchedEffect(hideChrome) { drawer.close(); if (hideChrome) { tools = false; terminal = false; diagnostics = false; arrows = false; newSession = false; gestureHelp = false; usageDialog = false; controlRoomTab = null; handoffTarget = null; noticeCenter = false } }
-    LaunchedEffect(state?.pendingHostKey) { if (state?.pendingHostKey != null) controlRoomTab = null }
+    LaunchedEffect(hideChrome) { drawer.close(); if (hideChrome) { tools = false; terminal = false; diagnostics = false; arrows = false; newSession = false; gestureHelp = false; usageDialog = false; controlRoomOpen = false; handoffTarget = null; noticeCenter = false } }
+    LaunchedEffect(state?.pendingHostKey) { if (state?.pendingHostKey != null) controlRoomOpen = false }
     LaunchedEffect(landscape, vm.inPip) {
         if (vm.inPip) return@LaunchedEffect
         if (landscape && vm.layout == DesktopLayout.Split) { autoFullscreen = true; vm.changeLayout(DesktopLayout.Fullscreen, rotate = false) }
@@ -254,10 +259,10 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     ModalNavigationDrawer(drawerState = drawer, scrimColor = if (hideChrome) Color.Transparent else DrawerDefaults.scrimColor, gesturesEnabled = drawerActive, drawerContent = {
         ModalDrawerSheet(drawerState = drawer, modifier = Modifier.width(310.dp), drawerContainerColor = KiteColors.Surface) {
             SessionDrawer(vm, state, close = { scope.launch { drawer.close() } }, open = { host, id -> vm.openSession(id, host); scope.launch { drawer.close() } }, create = { showNewSession(); scope.launch { drawer.close() } }, manageHosts = { vm.openHostManager(); scope.launch { drawer.close() } },
-                openUsage = { controlRoomTab = ControlRoomTab.USAGE; vm.refreshControlRoom(); scope.launch { drawer.close() } },
+                openUsage = ::openControlRoom,
                 inspectSubagent = { host, parent, child -> inspectedTask = AssociatedTaskTarget(host, parent, child); scope.launch { drawer.close() } },
                 openInbox = { noticeCenter = true; vm.engine.refreshAgentNotifications(); scope.launch { drawer.close() } },
-                openControlRoom = { controlRoomTab = ControlRoomTab.FLEET; vm.refreshControlRoom(); scope.launch { drawer.close() } },
+                openControlRoom = ::openControlRoom,
                 handoffSession = { hostId, session -> handoffTarget = SessionHandoffTarget(hostId, session); scope.launch { drawer.close() } })
         }
     }) {
@@ -304,10 +309,10 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     if (!split) {
                         val controlRoomLabel = stringResource(R.string.control_room_title)
                         IconButton(
-                            onClick = { controlRoomTab = ControlRoomTab.FLEET; vm.refreshControlRoom() },
+                            onClick = ::openControlRoom,
                             modifier = Modifier.semantics { contentDescription = controlRoomLabel },
                         ) {
-                            ProductIcon(Mark.Dashboard, color = if (controlRoomTab != null) Blue else Muted, modifier = Modifier.size(20.dp))
+                            ProductIcon(Mark.Dashboard, color = if (controlRoomOpen) Blue else Muted, modifier = Modifier.size(20.dp))
                         }
                     }
                     val desktopConnected = state?.connection == ConnectionStatus.CONNECTED
@@ -784,25 +789,32 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         }
     }
     if(noticeCenter&&!hideChrome)AgentNotificationCenter(vm,onOpen={id->noticeCenter=false;vm.openAgentNotification(id)},onClose={noticeCenter=false},onOpenTarget={hostId,sessionId->noticeCenter=false;vm.openInboxTarget(hostId,sessionId)})
-    if(modelSettings&&providerInfo?.models==true&&!hideChrome)AlertDialog(onDismissRequest={modelSettings=false},title={Text(stringResource(R.string.chat_model_settings))},text={Column(Modifier.heightIn(max=440.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)){
-        ComposerSettings(vm,state?.agents?.find{it.id==state.selectedAgent},state?.composer,providerInfo?.models == true)
-        if(providerInfo?.usage == true) AccountUsageAccess(state?.composer?.usage, state?.composer?.model){modelSettings=false;usageDialog=true;vm.refreshUsage()}
-    }},confirmButton={TextButton(onClick={modelSettings=false}){Text(stringResource(R.string.dismiss))}})
+    if (modelSettings && state != null && providerInfo?.models == true && !hideChrome) {
+        ModelSettingsDialog(onClose = { modelSettings = false }) {
+            ComposerSettings(vm, agent, state.composer)
+            if (providerInfo.usage) {
+                AccountUsageAccess(state.composer.usage, state.composer.model) {
+                    modelSettings = false
+                    usageDialog = true
+                    vm.refreshUsage()
+                }
+            }
+        }
+    }
     if(usageDialog&&providerInfo?.usage==true&&!hideChrome)AccountUsageDialog(state?.composer?.usage,currentSession?.provider?:state?.agents?.find{it.id==state.selectedAgent}?.agent,state?.connection==ConnectionStatus.CONNECTED&&state.composer.ready,vm::refreshUsage){usageDialog=false}
-    controlRoomTab?.takeIf { !hideChrome }?.let { initialTab ->
+    if (controlRoomOpen && !hideChrome) {
         ControlRoomSheet(
             summary = state?.controlRoom,
             refreshing = vm.refreshingControlRoom,
             onRefresh = vm::refreshControlRoom,
-            initialTab = initialTab,
             onOpenHost = { hostId ->
-                controlRoomTab = null
+                controlRoomOpen = false
                 vm.openMachineSettings(hostId)
             },
             onConnectHost = { hostId ->
                 vm.connectHostById(hostId)
             },
-            onClose = { controlRoomTab = null },
+            onClose = { controlRoomOpen = false },
         )
     }
     if ((terminal || diagnostics) && !hideChrome) AlertDialog(onDismissRequest = { terminal = false; diagnostics = false }, title = { Text(stringResource(if (terminal) R.string.terminal_output else R.string.connection_diagnostics)) }, text = {
