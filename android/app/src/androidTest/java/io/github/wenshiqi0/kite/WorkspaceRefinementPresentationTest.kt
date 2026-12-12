@@ -527,13 +527,31 @@ class WorkspaceRefinementPresentationTest {
         while(current!=null){if(current.actionList.any{it.id==action})return current;current=current.parent}
         error("No actionable ancestor for ${node.contentDescription}: $action")
     }
-    private fun gesture(rect:Rect,dy:Float){
-        val t=SystemClock.uptimeMillis();val start=rect.exactCenterY()-dy/2
-        fun send(action:Int,y:Float){val event=MotionEvent.obtain(t,SystemClock.uptimeMillis(),action,rect.exactCenterX(),y,0);event.source=InputDevice.SOURCE_TOUCHSCREEN;try{assertTrue(test.uiAutomation.injectInputEvent(event,true))}finally{event.recycle()}}
-        send(MotionEvent.ACTION_DOWN,start)
-        for(i in 1..10){SystemClock.sleep(24);send(MotionEvent.ACTION_MOVE,start+dy*i/10)}
-        // Pause before lifting so this checks scroll distance, not an uncontrolled fling.
-        SystemClock.sleep(160);send(MotionEvent.ACTION_UP,start+dy);test.waitForIdleSync();SystemClock.sleep(180)
+    private fun gesture(rect: Rect, dy: Float, fling: Boolean = false) {
+        val down = SystemClock.uptimeMillis()
+        val start = rect.exactCenterY() - dy / 2
+        fun send(action: Int, y: Float) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, rect.exactCenterX(), y, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try {
+                assertTrue(test.uiAutomation.injectInputEvent(event, !fling || action == MotionEvent.ACTION_DOWN))
+            } finally {
+                event.recycle()
+            }
+        }
+        send(MotionEvent.ACTION_DOWN, start)
+        val steps = if (fling) 6 else 10
+        for (step in 1..steps) {
+            SystemClock.sleep(if (fling) 4 else 24)
+            send(MotionEvent.ACTION_MOVE, start + dy * step / steps)
+        }
+        // Lift immediately for a fling, or pause to check only the drag distance.
+        if (!fling) SystemClock.sleep(160)
+        send(MotionEvent.ACTION_UP, start + dy)
+        if (!fling) {
+            test.waitForIdleSync()
+            SystemClock.sleep(180)
+        }
     }
     private fun screenshot(name:String,crop:Rect?=null){
         val full=test.uiAutomation.takeScreenshot();val image=if(crop==null)full else Bitmap.createBitmap(full,crop.left,crop.top,crop.width(),crop.height())
@@ -1118,6 +1136,70 @@ class WorkspaceRefinementPresentationTest {
             waitFor("Model picker quota access"){find(text="套餐余量")!=null}
             assertNotNull(find(text="5小时 73%"));assertNotNull(find(text="7天 52%"))
             screenshot("quota-owned-model-access.png")
+        }
+    }
+
+    @Test fun controlRoomFleetKeepsListFlingsInsideTheSheet() = checkControlRoomScrolling(ControlRoomTab.FLEET)
+
+    @Test fun controlRoomUsageKeepsListFlingsInsideTheSheet() = checkControlRoomScrolling(ControlRoomTab.USAGE)
+
+    private fun checkControlRoomScrolling(tab: ControlRoomTab) {
+        val reading = usage(UsageStatus.UNAVAILABLE).copy(plan = "max")
+        val hosts = List(8) { index ->
+            val name = "scroll-host-$index"
+            ControlRoomHostSummaryInfo(
+                hostId = name, hostLabel = name, address = "$name.example",
+                connection = ConnectionStatus.CONNECTED, terminalBackend = TerminalBackendKind.NONE,
+                activeSessions = 0u, workingSessions = 0u, blockedSessions = 0u, pendingActionCount = 0u,
+                unreadCount = 0u, placementScore = null, telemetry = null,
+                accountUsageStatus = HostAccountUsageStatus.READY,
+                providersUsage = listOf(ProviderAccountUsageInfo("claude", "account-$index", reading)),
+                usageUpdatedMs = reading.updatedMs,
+            )
+        }
+        val count = hosts.size.toUInt()
+        val summary = ControlRoomSummaryInfo(count, count, 0u, 0u, 0u, 0u, null, hosts)
+        val open = androidx.compose.runtime.mutableStateOf(true)
+        val refreshing = androidx.compose.runtime.mutableStateOf(false)
+        val context = test.targetContext
+        val title = context.getString(R.string.control_room_title)
+        fun textTop(text: String) = Rect().also { requireNotNull(find(text = text)).getBoundsInScreen(it) }.top
+        overlay({
+            if (open.value) ControlRoomSheet(
+                summary = summary, refreshing = refreshing.value, onRefresh = { refreshing.value = true }, initialTab = tab,
+                onOpenHost = {}, onConnectHost = {}, onClose = { open.value = false },
+            )
+        }) {
+            val first = hosts.first().hostLabel
+            val last = hosts.last().hostLabel
+            waitFor("First row of $tab") { find(text = first) != null }
+            SystemClock.sleep(700)
+            val top = textTop(title)
+            val scroll = actionNode(requireNotNull(find(text = first)), AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            val list = Rect().also(scroll::getBoundsInScreen)
+            assertNull(find(text = last))
+            val firstTop = textTop(first)
+            val refresh = requireNotNull(find(description = context.getString(R.string.control_room_refresh)))
+            assertTrue(actionNode(refresh, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Refresh indicator") { find(description = context.getString(R.string.control_room_refreshing)) != null }
+            assertEquals("Refresh must keep the first row in place", firstTop, textTop(first))
+            main { refreshing.value = false }
+
+            fun flingTo(dy: Float, expected: String) {
+                gesture(list, dy, fling = true)
+                val positions = List(30) { textTop(title).also { SystemClock.sleep(24) } }
+                assertTrue("$tab sheet moved from $top during a list fling: $positions",
+                    positions.all { kotlin.math.abs(it - top) <= 1 })
+                assertNotNull("Expected $expected at the edge of $tab", find(text = expected))
+            }
+            flingTo(-list.height() * .8f, last)
+            flingTo(-list.height() * .8f, last)
+            flingTo(list.height() * .8f, first)
+            flingTo(list.height() * .8f, first)
+
+            val headerDrag = Rect(list.left, top, list.right, list.bottom)
+            gesture(headerDrag, headerDrag.height().toFloat(), fling = true)
+            waitFor("Dragging the header still dismisses the sheet") { !open.value }
         }
     }
 

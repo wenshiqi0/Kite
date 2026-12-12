@@ -12,12 +12,16 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.wenshiqi0.kite.R
@@ -27,6 +31,17 @@ import java.util.Locale
 
 internal enum class ControlRoomTab { FLEET, USAGE }
 
+// Let each list scroll first. A drag past either edge belongs to the list, while
+// direct drags on the header and handle still reach the sheet.
+private object ControlRoomScrollBoundary : NestedScrollConnection {
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
+        if (source == NestedScrollSource.UserInput) Offset(0f, available.y) else Offset.Zero
+
+    // Passing leftover velocity to Material would start another sheet spring at the anchor.
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity) =
+        Velocity(0f, available.y)
+}
+
 /**
  * First-class multi-host Control Room (总控台) combining fleet health, runtime backends,
  * telemetry/placement scores, active/blocked session counts, and Codex/Antigravity/Claude usage.
@@ -34,34 +49,31 @@ internal enum class ControlRoomTab { FLEET, USAGE }
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ControlRoomSheet(
-    vm: HostCheckViewModel,
+    summary: ControlRoomSummaryInfo?,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
     initialTab: ControlRoomTab = ControlRoomTab.FLEET,
     onOpenHost: (String) -> Unit,
     onConnectHost: (String) -> Unit,
     onClose: () -> Unit,
 ) {
-    val state by vm.engine.state.collectAsState()
-    val summary = state?.controlRoom
     var selectedTab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
-    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.88f).dp
-    val refreshLabel = stringResource(R.string.control_room_refresh)
+    val refreshLabel = stringResource(if (refreshing) R.string.control_room_refreshing else R.string.control_room_refresh)
     val closeLabel = stringResource(R.string.dismiss)
-
-    LaunchedEffect(Unit) {
-        vm.refreshControlRoom()
-    }
 
     ModalBottomSheet(
         onDismissRequest = onClose,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        // Offset-dependent top padding would resize the sheet while it settles.
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom) },
         containerColor = KiteColors.Surface,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = maxSheetHeight)
+                .fillMaxHeight(0.88f)
                 .padding(horizontal = 16.dp)
-                .navigationBarsPadding(),
+                .nestedScroll(ControlRoomScrollBoundary),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
@@ -77,11 +89,11 @@ internal fun ControlRoomSheet(
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(
-                    onClick = vm::refreshControlRoom,
-                    enabled = !vm.refreshingControlRoom,
+                    onClick = onRefresh,
+                    enabled = !refreshing,
                     modifier = Modifier.semantics { contentDescription = refreshLabel },
                 ) {
-                    if (vm.refreshingControlRoom) {
+                    if (refreshing) {
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = KiteColors.Accent)
                     } else {
                         ProductIcon(Mark.Refresh, KiteColors.Text, Modifier.size(18.dp))
@@ -92,16 +104,6 @@ internal fun ControlRoomSheet(
                     modifier = Modifier.semantics { contentDescription = closeLabel },
                 ) {
                     ProductIcon(Mark.Close, modifier = Modifier.size(19.dp))
-                }
-            }
-
-            if (vm.refreshingControlRoom) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    LinearProgressIndicator(modifier = Modifier.weight(1f).height(2.dp), color = KiteColors.Accent)
-                    Text(stringResource(R.string.control_room_refreshing), fontSize = 11.sp, color = KiteColors.Muted)
                 }
             }
 
@@ -146,7 +148,7 @@ internal fun ControlRoomSheet(
                 when (selectedTab) {
                     ControlRoomTab.FLEET -> {
                         LazyColumn(
-                            modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                            modifier = Modifier.fillMaxWidth().weight(1f),
                             contentPadding = PaddingValues(bottom = 16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
@@ -161,7 +163,7 @@ internal fun ControlRoomSheet(
                         }
                     }
                     ControlRoomTab.USAGE -> {
-                        ControlRoomUsageList(summary, Modifier.fillMaxWidth().weight(1f, fill = false))
+                        ControlRoomUsageList(summary, Modifier.fillMaxWidth().weight(1f))
                     }
                 }
             }
