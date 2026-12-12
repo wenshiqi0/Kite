@@ -401,6 +401,10 @@ export class KiteAcp implements AcpConnection {
       return this.control.submit(params, this.disconnect.signal);
     if (method === "_kite/session/status")
       return this.control.status(acpSessionId(params.sessionId));
+    if (method === "_kite/session/answer")
+      return this.control.answer(params, this.disconnect.signal);
+    if (method === "_kite/session/decide")
+      return this.control.decide(params, this.disconnect.signal);
     if (method === "_kite/session/read") return this.control.read(params);
     if (method === "_kite/session/wait_any")
       return this.control.wait(params, this.disconnect.signal);

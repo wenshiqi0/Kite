@@ -8,6 +8,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -152,6 +153,7 @@ internal fun NewSessionDialog(
                         project = project,
                         onProjectChange = onProjectChange,
                         onBusyChange = { worktreeBusy = it },
+                        collapsible = true,
                     )
                 }
 
@@ -195,6 +197,7 @@ internal fun WorktreeSelectorSection(
     project: String,
     onProjectChange: (String) -> Unit,
     onBusyChange: (Boolean) -> Unit = {},
+    collapsible: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
     val currentHost by rememberUpdatedState(selectedHost)
@@ -205,7 +208,9 @@ internal fun WorktreeSelectorSection(
     var inventory by remember(selectedHost) { mutableStateOf<WorktreeInventoryInfo?>(null) }
     var loadingWorktrees by remember(selectedHost) { mutableStateOf(false) }
     var worktreeError by remember(selectedHost) { mutableStateOf<Int?>(null) }
-    var refreshNonce by remember(selectedHost) { mutableIntStateOf(0) }
+    var disclosure by remember(selectedHost, collapsible) {
+        mutableStateOf(WorktreeDisclosure(expanded = !collapsible))
+    }
 
     var createExpanded by remember(selectedHost) { mutableStateOf(false) }
     var createRepoRoot by remember(selectedHost) { mutableStateOf("") }
@@ -220,8 +225,8 @@ internal fun WorktreeSelectorSection(
     val busy = creatingWorktree || removingWorktree
     LaunchedEffect(busy) { currentOnBusyChange(busy) }
 
-    LaunchedEffect(selectedHost, hostConnected, refreshNonce) {
-        if (!hostConnected || selectedHost.isEmpty()) {
+    LaunchedEffect(selectedHost, hostConnected, disclosure.request) {
+        if (!hostConnected || selectedHost.isEmpty() || disclosure.request == 0) {
             inventory = null
             loadingWorktrees = false
             worktreeError = null
@@ -258,17 +263,26 @@ internal fun WorktreeSelectorSection(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                ProductIcon(Mark.Branch, KiteColors.Accent, Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = stringResource(R.string.worktree_section_title),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
+                val label = stringResource(R.string.worktree_section_title)
+                if (collapsible) {
+                    TextButton(
+                        onClick = { disclosure = disclosure.toggle() },
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        ProductIcon(Mark.Chevron, KiteColors.Accent, Modifier.size(16.dp).rotate(if (disclosure.expanded) 0f else -90f))
+                        Spacer(Modifier.width(6.dp))
+                        Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    }
+                } else {
+                    ProductIcon(Mark.Branch, KiteColors.Accent, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                }
+                if (!disclosure.expanded) return@Row
                 val refreshLabel = stringResource(R.string.control_room_refresh)
                 IconButton(
-                    onClick = { refreshNonce++ },
+                    onClick = { disclosure = disclosure.refresh() },
                     enabled = !loadingWorktrees && !busy,
                     modifier = Modifier.size(32.dp).semantics { contentDescription = refreshLabel },
                 ) {
@@ -276,6 +290,7 @@ internal fun WorktreeSelectorSection(
                 }
             }
 
+            if (!disclosure.expanded) return@Column
             if (loadingWorktrees) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -462,7 +477,7 @@ internal fun WorktreeSelectorSection(
                                             branchDraft = ""
                                             baseRefDraft = ""
                                             createExpanded = false
-                                            refreshNonce++
+                                            disclosure = disclosure.refresh()
                                         }
                                     } catch (cancelled: CancellationException) {
                                         throw cancelled
@@ -537,7 +552,7 @@ internal fun WorktreeSelectorSection(
                                 if (currentHost == targetHost) {
                                     if (currentProject.trim() == targetPath) currentOnProjectChange("")
                                     removeCandidate = null
-                                    refreshNonce++
+                                    disclosure = disclosure.refresh()
                                 }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled

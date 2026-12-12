@@ -2,9 +2,34 @@ import AppKit
 import Observation
 import UniformTypeIdentifiers
 
-private final class StateObserver: CoreObserver, @unchecked Sendable {
-    var receive: (@Sendable (CoreSnapshot) -> Void)?
-    func stateChanged(snapshot: CoreSnapshot) { receive?(snapshot) }
+// Snapshots are cumulative. Keep at most one outstanding UI delivery when
+// several hosts publish while the main actor is busy.
+final class StateObserver: CoreObserver, @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: CoreSnapshot?
+    private let receive: @MainActor @Sendable (CoreSnapshot) -> Void
+
+    init(receive: @escaping @MainActor @Sendable (CoreSnapshot) -> Void) {
+        self.receive = receive
+    }
+
+    func stateChanged(snapshot: CoreSnapshot) {
+        let schedule = lock.withLock {
+            if let pending, pending.revision >= snapshot.revision { return false }
+            let first = pending == nil
+            pending = snapshot
+            return first
+        }
+        if schedule {
+            Task { @MainActor in
+                let latest = lock.withLock {
+                    defer { pending = nil }
+                    return pending
+                }
+                if let latest { receive(latest) }
+            }
+        }
+    }
 }
 
 struct Destination: Hashable {
@@ -278,7 +303,7 @@ final class ClientModel {
         if state.agentPause == .paused { return "chat_agent_paused" }
         if state.agentPause != .running { return "chat_agent_checking" }
         if agent.status == "blocked" && state.question == nil && !responseInProgress {
-            return "chat_agent_blocked"
+            return selectedSession?.delegatedChild == true ? "phase_waiting_parent" : "chat_agent_blocked"
         }
         return nil
     }
@@ -358,8 +383,7 @@ final class ClientModel {
             self?.requestNavigation(hostId: hostId, sessionId: sessionId, noticeId: noticeId)
         }
         guard core == nil, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-        let observer = StateObserver()
-        observer.receive = { [weak self] next in Task { @MainActor in self?.accept(next) } }
+        let observer = StateObserver { [weak self] next in self?.accept(next) }
         do { self.core = try KiteCore(secretStore: DeviceKeyStore(), observer: observer) }
         catch { reportNativeError(String(describing: error), source: .initialization) }
         media.attach()
@@ -436,12 +460,13 @@ final class ClientModel {
                 media.input.cancel()
             }
         }
+        let badgeChanged = snapshot?.pendingActionCount != next.pendingActionCount || snapshot?.unreadCount != next.unreadCount
         snapshot = next
         if changed { synchronizeConversation() }
         refreshChatPaneState()
         let enableInput = desktopOperating && NSApp.isActive && windowFocused
         if media.input.enabled != enableInput { media.input.enabled = enableInput }
-        onBadgeChange?(pendingActionCount, unreadCount)
+        if badgeChanged { onBadgeChange?(pendingActionCount, unreadCount) }
         if next.initialized && (lastNotificationRevision != next.notificationRevision
                                 || previousHost != next.selectedHost
                                 || previousSession != next.selectedSession) {
@@ -514,7 +539,9 @@ final class ClientModel {
                     refreshNotifications()
                 }
             }
-            let notices = core.notifications()
+            let notices = await Task.detached(priority: .userInitiated) { core.notifications() }.value
+            // Acknowledgements or navigation during the read require a fresh plan.
+            guard !refreshNotificationsAgain else { return }
             notifications = notices
             let items = notices.map {
                 NotificationDeliveryItem(
@@ -537,14 +564,8 @@ final class ClientModel {
             let byID = Dictionary(uniqueKeysWithValues: notices.map { ($0.id, $0) })
             if !plan.markReadAndAlerted.isEmpty {
                 systemNotifications.removeDelivered(ids: plan.markReadAndAlerted)
-                for id in plan.markReadAndAlerted {
-                    try? await core.acknowledgeNotification(id: id, read: true, alerted: true)
-                }
             }
-            for id in plan.markAlertedOnly {
-                let alreadyRead = byID[id]?.read ?? false
-                try? await core.acknowledgeNotification(id: id, read: alreadyRead, alerted: true)
-            }
+            var alerted = plan.markAlertedOnly
             for id in plan.deliverIDs {
                 guard let notice = byID[id] else { continue }
                 let hostLabel = displayHostLabel(for: notice.hostId, fallback: notice.hostLabel)
@@ -558,12 +579,11 @@ final class ClientModel {
                     threadId: "kite-agent-\(notice.hostId)"
                 )
                 if await systemNotifications.deliver(content) {
-                    try? await core.acknowledgeNotification(id: notice.id, read: false, alerted: true)
+                    alerted.append(notice.id)
                 }
             }
-            if !plan.markReadAndAlerted.isEmpty || !plan.markAlertedOnly.isEmpty || !plan.deliverIDs.isEmpty {
-                notifications = core.notifications()
-                if let latest = try? core.snapshot() { accept(latest) }
+            if !plan.markReadAndAlerted.isEmpty || !alerted.isEmpty {
+                try? await core.acknowledgeNotifications(readIds: plan.markReadAndAlerted, alertedIds: alerted)
             }
         }
     }
@@ -574,8 +594,9 @@ final class ClientModel {
         command(scoped: false) { [weak self] core in
             try await core.markAllNotificationsRead()
             guard let self else { return }
-            self.notifications = core.notifications()
-            if let latest = try? core.snapshot() { self.accept(latest) }
+            if let latest = await Task.detached(priority: .userInitiated, operation: { try? core.snapshot() }).value {
+                self.accept(latest)
+            }
         }
     }
 
@@ -585,11 +606,8 @@ final class ClientModel {
             .filter { $0.hostId == hostId && $0.sessionId == sessionId }
             .map(\.id)
         systemNotifications.removeDelivered(ids: deliveredToClear)
-        command(scoped: false) { [weak self] core in
+        command(scoped: false) { core in
             try await core.markSessionNotificationsRead(hostId: hostId, sessionId: sessionId)
-            guard let self else { return }
-            self.notifications = core.notifications()
-            if let latest = try? core.snapshot() { self.accept(latest) }
         }
     }
 

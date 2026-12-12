@@ -66,10 +66,28 @@ enum WorktreeRemovalPolicy {
     }
 }
 
+// The scan stays attached to the dialog after first expansion, including
+// while a user temporarily folds a still-loading picker.
+enum WorktreeDisclosure {
+    case unopened, expanded, collapsed
+
+    mutating func toggle() { self = self == .expanded ? .collapsed : .expanded }
+
+    func scanHost(_ hostId: String, collapsible: Bool) -> String? {
+        guard !hostId.isEmpty, !collapsible || self != .unopened else { return nil }
+        return hostId
+    }
+}
+
 struct WorktreePickerSection: View {
     let model: ClientModel
     let hostId: String
     @Binding var selectedCwd: String
+
+    var collapsible = false
+    @State private var disclosure = WorktreeDisclosure.unopened
+    private var showingWorktrees: Bool { !collapsible || disclosure == .expanded }
+    private var scanHost: String? { disclosure.scanHost(hostId, collapsible: collapsible) }
 
     @State private var inventory: WorktreeInventoryInfo?
     @State private var loading = false
@@ -89,60 +107,26 @@ struct WorktreePickerSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Label(tr("worktree_section_title"), systemImage: "arrow.triangle.branch")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if loading {
-                    ProgressView().controlSize(.small).accessibilityLabel(tr("worktree_loading"))
-                }
-                if let repos = inventory?.repos, !repos.isEmpty {
-                    Button(tr("worktree_new_button")) {
-                        if createRepoRoot.isEmpty { createRepoRoot = repos.first?.repoRoot ?? "" }
-                        actionError = nil
-                        showCreateForm.toggle()
+                if collapsible {
+                    Button {
+                        disclosure.toggle()
+                    } label: {
+                        Label(tr("worktree_section_title"), systemImage: showingWorktrees ? "chevron.down" : "chevron.right")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.link)
-                    .font(.caption)
+                    .buttonStyle(.plain)
                     .disabled(creating || removingPath != nil)
-                    .accessibilityIdentifier("worktree-new-toggle")
+                    .accessibilityIdentifier("worktree-disclosure")
+                } else {
+                    Label(tr("worktree_section_title"), systemImage: "arrow.triangle.branch")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
                 }
-                Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.borderless)
-                    .help(tr("refresh"))
-                    .accessibilityLabel(tr("refresh"))
-                    .disabled(loading || hostId.isEmpty)
+                if showingWorktrees { actions }
             }
-
-            if loadFailed {
-                Text(tr("worktree_load_failed")).font(.caption).foregroundStyle(Color.orange)
-            } else if let actionError {
-                Text(actionError).font(.caption).foregroundStyle(Color.orange)
-            }
-
-            if showCreateForm, let repos = inventory?.repos, !repos.isEmpty {
-                createWorktreeForm(repos: repos)
-            }
-
-            if let repos = inventory?.repos, !repos.isEmpty {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(repos, id: \.repoRoot) { repo in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(repo.repoName)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                ForEach(repo.worktrees, id: \.path) { worktree in
-                                    worktreeRow(worktree)
-                                }
-                            }
-                        }
-                    }
-                }
-                .frame(maxHeight: 160)
-            } else if !loading && !loadFailed && !hostId.isEmpty {
-                Text(tr("worktree_empty")).font(.caption).foregroundStyle(.secondary)
-            }
+            if showingWorktrees { details }
         }
         .padding(10)
         .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
@@ -155,9 +139,14 @@ struct WorktreePickerSection: View {
                 dirtyRemovalTarget = nil
             }
         }
-        .task(id: hostId) {
-            activeHostId = hostId
-            await load()
+        .onDisappear {
+            activeHostId = ""
+            loadGeneration &+= 1
+        }
+        .task(id: scanHost) {
+            guard let scanHost else { return }
+            activeHostId = scanHost
+            if inventory?.hostId != scanHost { await load() }
         }
         .alert(
             tr("worktree_remove_dirty_title"),
@@ -174,6 +163,60 @@ struct WorktreePickerSection: View {
             }
         } message: { _ in
             Text(tr("worktree_remove_dirty_confirm"))
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        if loading {
+            ProgressView().controlSize(.small).accessibilityLabel(tr("worktree_loading"))
+        }
+        if let repos = inventory?.repos, !repos.isEmpty {
+            Button(tr("worktree_new_button")) {
+                if createRepoRoot.isEmpty { createRepoRoot = repos.first?.repoRoot ?? "" }
+                actionError = nil
+                showCreateForm.toggle()
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+            .disabled(creating || removingPath != nil)
+            .accessibilityIdentifier("worktree-new-toggle")
+        }
+        Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
+            .buttonStyle(.borderless)
+            .help(tr("refresh"))
+            .accessibilityLabel(tr("refresh"))
+            .disabled(loading || hostId.isEmpty)
+    }
+
+    @ViewBuilder private var details: some View {
+        if loadFailed {
+            Text(tr("worktree_load_failed")).font(.caption).foregroundStyle(Color.orange)
+        } else if let actionError {
+            Text(actionError).font(.caption).foregroundStyle(Color.orange)
+        }
+
+        if showCreateForm, let repos = inventory?.repos, !repos.isEmpty {
+            createWorktreeForm(repos: repos)
+        }
+
+        if let repos = inventory?.repos, !repos.isEmpty {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(repos, id: \.repoRoot) { repo in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(repo.repoName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            ForEach(repo.worktrees, id: \.path) { worktree in
+                                worktreeRow(worktree)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 160)
+        } else if !loading && !loadFailed && !hostId.isEmpty {
+            Text(tr("worktree_empty")).font(.caption).foregroundStyle(.secondary)
         }
     }
 

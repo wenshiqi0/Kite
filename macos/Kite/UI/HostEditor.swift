@@ -145,7 +145,8 @@ struct SessionEditor: View {
                 TextField(tr("working_directory"), text: $cwd)
             }.textFieldStyle(.roundedBorder).disabled(saving)
             if !machine.isEmpty {
-                WorktreePickerSection(model: model, hostId: machine, selectedCwd: $cwd)
+                WorktreePickerSection(model: model, hostId: machine, selectedCwd: $cwd, collapsible: true)
+                    .id(machine)
                     .disabled(saving)
             }
             if failed {

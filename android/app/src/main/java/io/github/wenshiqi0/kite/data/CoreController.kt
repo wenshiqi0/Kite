@@ -65,17 +65,25 @@ class CoreController(private val context: Context) {
         refreshingNotices=true
         command{
           try {
-            val notices=withContext(Dispatchers.Default){core.notifications()};notificationInbox.value=notices
-            val latest=notices.distinctBy{it.hostId to it.sessionId}.map{it.id}.toSet()
-            for(notice in notices) {
-                val state=current.value?:break
-                val reading=visible&&!notificationNavigationActive&&state.selectedHost==notice.hostId&&state?.selectedSession==notice.sessionId
-                if(reading&&!notice.read){core.acknowledgeNotification(notice.id,true,true);agentNotifications.cancel(notice.id)}
-                else if(!notice.alerted){
-                    if(notice.read||notice.id !in latest||System.currentTimeMillis()-notice.createdMs>3_600_000)core.acknowledgeNotification(notice.id,notice.read,true)
-                    else presentNotice(notice)
+            val notices = withContext(Dispatchers.Default) { core.notifications() }
+            notificationInbox.value = notices
+            val latest = notices.distinctBy { it.hostId to it.sessionId }.map { it.id }.toSet()
+            val read = mutableListOf<String>()
+            val alerted = mutableListOf<String>()
+            val now = System.currentTimeMillis()
+            for (notice in notices) {
+                val state = current.value ?: break
+                val reading = visible && !notificationNavigationActive &&
+                    state.selectedHost == notice.hostId && state.selectedSession == notice.sessionId
+                if (reading && !notice.read) {
+                    read.add(notice.id)
+                    agentNotifications.cancel(notice.id)
+                } else if (!notice.alerted && (notice.read || notice.id !in latest ||
+                        now - notice.createdMs > 3_600_000 || agentNotifications.deliver(notice))) {
+                    alerted.add(notice.id)
                 }
             }
+            if (read.isNotEmpty() || alerted.isNotEmpty()) core.acknowledgeNotifications(read, alerted)
           } finally { refreshingNotices=false;if(refreshNoticesAgain){refreshNoticesAgain=false;refreshAgentNotifications()} }
         }
     }
@@ -163,15 +171,34 @@ class CoreController(private val context: Context) {
     }
 
     val core = KiteCore(DeviceKeyStore(context), object : CoreObserver {
+        private val lock = Any()
+        private var pending: CoreSnapshot? = null
+
         override fun stateChanged(snapshot: CoreSnapshot) {
+            // FFI callbacks can arrive concurrently. Keep the newest complete
+            // snapshot and post at most one delivery to the main looper.
+            synchronized(lock) {
+                val queued = pending
+                if (queued == null || snapshot.revision > queued.revision) pending = snapshot
+                if (queued != null) return
+            }
             main.post {
+                val snapshot = synchronized(lock) { pending.also { pending = null } } ?: return@post
                 if (lastRevision == null || snapshot.revision > lastRevision!!) {
                     lastRevision = snapshot.revision
                     timeline.prepareContext(snapshot.conversationContext)
                     val previous=current.value
                     current.value = snapshot
                     resourceNotifications.observe(snapshot, visible)
-                    if(snapshot.initialized)systemPush.refresh()
+                    if (snapshot.initialized && (previous?.initialized != true ||
+                            previous.hostConnections.size != snapshot.hostConnections.size ||
+                            previous.hostConnections.indices.any { i ->
+                                val before = previous.hostConnections[i]
+                                val after = snapshot.hostConnections[i]
+                                before.hostId != after.hostId || before.connection != after.connection
+                            })) {
+                        systemPush.refresh()
+                    }
                     if(snapshot.initialized&&(noticeRevision!=snapshot.notificationRevision||previous?.selectedHost!=snapshot.selectedHost||previous?.selectedSession!=snapshot.selectedSession)){noticeRevision=snapshot.notificationRevision;refreshAgentNotifications()}
                     val requested=snapshot.conversationContext to snapshot.conversationRevision
                     if(requestedConversation!=requested){requestedConversation=requested;conversationRequests.trySend(Unit)}

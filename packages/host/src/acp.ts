@@ -307,7 +307,7 @@ const operations = {
   spawn: {
     method: "session/new",
     description:
-      "Create a session under the verified Kite parent or an explicitly supplied parent. Omit peer to choose by capacity; omit provider/model/effort to use Kite's runtime subtask defaults. Children of verified managed sessions default to routing new approvals to the user, retaining strict for a strict parent. Standalone and external callers default to strict.",
+      "Create a session under the verified Kite parent or an explicitly supplied parent. Omit peer to choose by capacity; omit provider/model/effort to use Kite's runtime subtask defaults. The direct parent handles child questions and manual reviews. Strict parents retain strict limits. Standalone and external callers default to strict.",
     schema: schema(["cwd"], {
       peer: {
         ...textField,
@@ -348,9 +348,30 @@ const operations = {
       waitMs: limit(30_000),
     }),
   },
+  answer: {
+    method: "_kite/session/answer",
+    description:
+      "Answer a direct child's pending question. Use pendingInteraction.questionId and one answer per field in order (newline-separated selections for multi-select). Resolve from context when confident. If uncertain, ask in your own session first. Cannot approve tools.",
+    schema: schema(["peer", "sessionId", "questionId", "answers"], {
+      ...targetFields,
+      questionId: textField,
+      answers: items(textField, 12),
+    }),
+  },
+  decide: {
+    method: "_kite/session/decide",
+    description:
+      "Resolve one pending approval from your direct child. Check pendingInteraction.details and choose an offered one-time decision using approvalId. Stay within your authority. If unsure or additional authorization is needed, ask in your own session first and relay the decision.",
+    schema: schema(["peer", "sessionId", "approvalId", "decision"], {
+      ...targetFields,
+      approvalId: textField,
+      decision: choices("accept", "decline"),
+    }),
+  },
   status: {
     method: "_kite/session/status",
-    description: "Query the owner's turn and any pending interaction.",
+    description:
+      "Query the owner's turn and pending interaction. Handle child questions with kite_session_answer and manual reviews with kite_session_decide.",
     schema: schema(["peer", "sessionId"], targetFields),
   },
   read: {
@@ -378,7 +399,8 @@ const operations = {
   },
   wait: {
     method: "_kite/session/wait_any",
-    description: "Wait for any target to become ready or need human input.",
+    description:
+      "Wait for a target to finish or need input. Handle child requests with kite_session_answer or kite_session_decide. Escalate uncertainty in your own session.",
     schema: schema(["targets"], {
       targets: items(
         schema(["peer", "sessionId"], { ...targetFields, since: textField }),
@@ -425,6 +447,11 @@ async function controlPeer(
     );
     const capability = optionalObject(optionalObject(hello._meta).kite);
     check(capability.controlPlaneVersion === 2, "peer does not advertise Kite session control v2");
+    if (method === operations.answer.method || method === operations.decide.method)
+      check(
+        Array.isArray(capability.controlMethods) && capability.controlMethods.includes(method),
+        "peer gateway needs updating to resolve child requests",
+      );
     if (method === ACP_PLACEMENT_METHOD)
       check(
         Array.isArray(capability.controlMethods) && capability.controlMethods.includes(method),
@@ -629,6 +656,31 @@ async function inspectParentAutoPermission(caller: SessionRecord): Promise<boole
   return false;
 }
 
+async function verifiedCaller(managed: string | undefined, codex: string | undefined) {
+  const unresolved = "Could not verify the active Kite parent in the local session catalog.";
+  check(managed === undefined ? UUID.test(codex ?? "") : SESSION_ID.test(managed), unresolved);
+  const { sessions } = await catalogRead();
+  const matches = sessions.filter(
+    (row) =>
+      !row.archived &&
+      row.reference?.kind === "id" &&
+      row.reference.agent === row.provider &&
+      (managed === undefined
+        ? row.provider === "codex" && row.reference.value === codex
+        : isManagedProvider(row.provider) &&
+          row.reference.source === "kite:harness" &&
+          row.id === managed),
+  );
+  const caller = matches[0];
+  check(matches.length === 1 && caller, unresolved);
+  const parent = sessionParent({
+    machine: process.env.KITE_ACP_MACHINE || hostname(),
+    sessionId: caller.id,
+    provider: caller.provider,
+  });
+  return { caller, parent };
+}
+
 async function spawnParent(args: ObjectValue): Promise<SpawnContext> {
   const standalone = args.standalone === undefined ? false : boolean(args.standalone);
   if (standalone) {
@@ -657,27 +709,7 @@ async function spawnParent(args: ObjectValue): Promise<SpawnContext> {
       parentAuto: false,
     };
   }
-  const unresolved = "Could not verify the active Kite parent in the local session catalog.";
-  check(managed === undefined ? UUID.test(codex ?? "") : SESSION_ID.test(managed), unresolved);
-  const { sessions } = await catalogRead();
-  const matches = sessions.filter(
-    (row) =>
-      !row.archived &&
-      row.reference?.kind === "id" &&
-      row.reference.agent === row.provider &&
-      (managed === undefined
-        ? row.provider === "codex" && row.reference.value === codex
-        : isManagedProvider(row.provider) &&
-          row.reference.source === "kite:harness" &&
-          row.id === managed),
-  );
-  const caller = matches[0];
-  check(matches.length === 1 && caller, unresolved);
-  const parent = sessionParent({
-    machine: process.env.KITE_ACP_MACHINE || hostname(),
-    sessionId: caller.id,
-    provider: caller.provider,
-  });
+  const { caller, parent } = await verifiedCaller(managed, codex);
   check(
     !explicit ||
       (explicit.machine === parent.machine &&
@@ -786,6 +818,13 @@ async function sessionControl(
     return controlPeer(target, signal, entry.method, { cursor, _meta: { kite: filters } });
   }
   acpSessionId(params.sessionId);
+  if (action === "answer" || action === "decide") {
+    const { parent } = await verifiedCaller(
+      process.env.KITE_SESSION_ID,
+      process.env.CODEX_THREAD_ID,
+    );
+    return controlPeer(target, signal, entry.method, { ...params, parent: { ...parent } }, 125_000);
+  }
   if (action === "send") {
     const { prompt, attachments, ...fields } = params;
     const text = string(prompt);
@@ -812,7 +851,7 @@ const controlTools = (Object.keys(operations) as Operation[]).map((action) => ({
   inputSchema: operations[action].schema,
   annotations: {
     readOnlyHint: ["status", "read", "list", "wait"].includes(action),
-    idempotentHint: action !== "spawn" && action !== "send",
+    idempotentHint: !["spawn", "send", "answer", "decide"].includes(action),
     openWorldHint: true,
   },
 }));
@@ -855,7 +894,7 @@ async function mcp(catalog: PeerCatalog): Promise<void> {
         serverInfo: { name: "kite-acp", version: "1" },
         capabilities: { tools: {} },
         instructions:
-          "Use kite_session_* for every new remote task, including short tasks. kite_session_spawn binds the active Kite parent automatically. Leave parent unset when working in a Kite session. Set standalone only for an independent session requested by the user. External callers can supply parent. Recover with kite_session_list, submit with kite_session_send, and inspect with kite_session_status, kite_session_wait_any, and kite_session_read. kite_remote_task is reserved for existing automation. If a peer lacks session control v2, report that its gateway needs updating.",
+          "Use kite_session_* for every new remote task, including short tasks. kite_session_spawn binds the active Kite parent automatically. Leave parent unset when working in a Kite session. Set standalone only for an independent session requested by the user. External callers can supply parent. Recover with kite_session_list, submit with kite_session_send, and inspect with kite_session_status, kite_session_wait_any, and kite_session_read. Use kite_session_answer for waiting_question and kite_session_decide for waiting_approval. The direct parent handles both, asks in its own session only when uncertain or missing authority, then relays the result to the child. kite_remote_task is reserved for existing automation. If a peer lacks session control v2, report that its gateway needs updating.",
       };
     }
     check(initialized, "initialize MCP first");
@@ -1008,6 +1047,9 @@ export async function acpMain(argv: string[]): Promise<void> {
         "worktree-isolated": { type: "boolean" },
         attachment: { type: "string", multiple: true },
         "wait-ms": { type: "string" },
+        question: { type: "string" },
+        approval: { type: "string" },
+        decision: { type: "string" },
         turn: { type: "string" },
         "max-bytes": { type: "string" },
         "no-tools": { type: "boolean" },
@@ -1246,6 +1288,14 @@ export async function acpMain(argv: string[]): Promise<void> {
           expectedRevision: values["expected-revision"],
           waitMs: numeric(values["wait-ms"]),
         });
+        break;
+      case "decide":
+        args.approvalId = values.approval;
+        args.decision = values.decision;
+        break;
+      case "answer":
+        args.questionId = values.question;
+        args.answers = array(parse((await input(1024 * 1024)).toString()));
         break;
       case "read":
         Object.assign(args, {

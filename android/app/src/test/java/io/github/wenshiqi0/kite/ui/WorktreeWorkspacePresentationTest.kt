@@ -9,6 +9,22 @@ class WorktreeWorkspacePresentationTest {
     private data class Row(val id: String, val workspace: GitWorkspaceInfo?)
 
     @Test
+    fun newSessionOnlyRequestsInventoryOnFirstExpansionOrRefresh() {
+        val initial = WorktreeDisclosure()
+        assertFalse(initial.expanded)
+        assertEquals(0, initial.request)
+        val shown = initial.toggle()
+        assertTrue(shown.expanded)
+        assertEquals(1, shown.request)
+        val folded = shown.toggle()
+        assertFalse(folded.expanded)
+        assertEquals(shown.request, folded.request)
+        assertEquals(shown, folded.toggle())
+        assertEquals(2, shown.refresh().request)
+        assertEquals(1, WorktreeDisclosure(expanded = true).request)
+    }
+
+    @Test
     fun gitWorkspaceBadgeFormatsRepoAndBranchCleanly() {
         assertEquals(
             "Kite@feat/wave2",

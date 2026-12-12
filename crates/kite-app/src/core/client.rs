@@ -454,7 +454,7 @@ impl ClientCore {
         // History readers can observe the saved host before base initialization
         // publishes its key and readiness. Do not freeze that partial state into
         // a workspace; conversation_since can serve the base snapshot meanwhile.
-        if !self.base.snapshot().initialized {
+        if !lock(&self.base.state).snapshot.initialized {
             return Err(AppError::State("core is not initialized".into()));
         }
         self.base.host(host)?;
@@ -677,34 +677,32 @@ impl ClientCore {
         Ok(())
     }
 
+    // Base notices already have the cached machine / saved host fallback. Only
+    // overlay live names here. Building a whole workspace snapshot for labels
+    // also associates every descendant and sorts every session on the UI path.
+    fn apply_live_labels(&self, notices: &mut [AgentNotice]) {
+        let state = lock(&self.state);
+        for item in notices {
+            if let Some(machine) = state
+                .workspaces
+                .get(&item.host_id)
+                .and_then(|s| s.machine.as_deref())
+                .filter(|m| !m.trim().is_empty())
+            {
+                item.host_label = machine.chars().take(256).collect();
+            }
+        }
+    }
+
     fn enrich_notice(&self, mut notice: AgentNotice) -> AgentNotice {
-        let snapshot = self.snapshot();
-        let machines = lock(&self.base.session_book).machines.clone();
-        notice.host_label = notifications::resolve_host_label(
-            &notice.host_id,
-            &snapshot.host_connections,
-            &snapshot.hosts,
-            &machines,
-        );
+        self.apply_live_labels(std::slice::from_mut(&mut notice));
         notice
     }
 
     pub fn notifications(&self) -> Vec<AgentNotice> {
-        let snapshot = self.snapshot();
-        let machines = lock(&self.base.session_book).machines.clone();
-        self.base
-            .notifications()
-            .into_iter()
-            .map(|mut item| {
-                item.host_label = notifications::resolve_host_label(
-                    &item.host_id,
-                    &snapshot.host_connections,
-                    &snapshot.hosts,
-                    &machines,
-                );
-                item
-            })
-            .collect()
+        let mut notices = self.base.notifications();
+        self.apply_live_labels(&mut notices);
+        notices
     }
     pub fn notification_host(&self, id: &str) -> Result<String, AppError> {
         self.base.notification_host(id)
@@ -743,6 +741,15 @@ impl ClientCore {
         alerted: bool,
     ) -> Result<(), AppError> {
         self.base.acknowledge_notification(id, read, alerted).await
+    }
+    pub async fn acknowledge_notifications(
+        &self,
+        read_ids: Vec<String>,
+        alerted_ids: Vec<String>,
+    ) -> Result<(), AppError> {
+        self.base
+            .acknowledge_notifications(read_ids, alerted_ids)
+            .await
     }
     pub async fn mark_all_notifications_read(&self) -> Result<(), AppError> {
         self.base.mark_all_notifications_read().await
@@ -2341,8 +2348,95 @@ mod tests {
         assert_eq!(all[0].host_label, "beta.ts.net");
         assert_eq!(all[1].host_label, "wen-h255");
 
+        // A stale host can deliver a push before a child appears in its catalog.
+        // Learning the lineage removes the unread entry on this host only.
         client
-            .mark_session_notifications_read("host-a".into(), "sess-a".into())
+            .receive_push(
+                format!("host-a/{}", "3".repeat(64)),
+                crate::AgentNoticeKind::Question,
+                "sess-b".into(),
+                3000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().unread_count, 3);
+        let mut child = kite_agent::sessions::Record::draft(
+            "sess-b".into(),
+            "ply".into(),
+            "Child".into(),
+            None,
+            1,
+        );
+        child.delegation = Some(
+            serde_json::from_value(serde_json::json!({
+                "parent":{"machine":"host-b","sessionId":"sess-b"}, "policy":"auto"
+            }))
+            .unwrap(),
+        );
+        runtime_a
+            .install_catalog(
+                "host-a",
+                &kite_agent::sessions::Catalog {
+                    now_ms: 1,
+                    revision: 1,
+                    sessions: vec![child],
+                },
+            )
+            .unwrap();
+        assert_eq!(client.snapshot().unread_count, 2);
+        assert_eq!(client.notifications()[0].host_id, "host-b");
+        assert!(
+            client
+                .receive_push(
+                    format!("host-a/{}", "4".repeat(64)),
+                    crate::AgentNoticeKind::Completed,
+                    "sess-b".into(),
+                    4000
+                )
+                .await
+                .is_err()
+        );
+
+        assert!(
+            client
+                .receive_push(
+                    format!("host-a/{}", "6".repeat(64)),
+                    crate::AgentNoticeKind::Attention,
+                    "sess-b".into(),
+                    4001
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(client.snapshot().unread_count, 2);
+        // One plan can alert many notices but only mark the ones being viewed read.
+        let incoming = format!("host-b/{}", "5".repeat(64));
+        client
+            .receive_push(
+                incoming.clone(),
+                crate::AgentNoticeKind::Question,
+                "other".into(),
+                5000,
+            )
+            .await
+            .unwrap();
+        let revision = client.snapshot().notification_revision;
+        for _ in 0..2 {
+            client
+                .acknowledge_notifications(vec![id_a.clone()], vec![id_b.clone(), "evicted".into()])
+                .await
+                .unwrap();
+            assert_eq!(client.snapshot().notification_revision, revision + 1);
+            assert_eq!(client.snapshot().unread_count, 2);
+            assert!(
+                client
+                    .notifications()
+                    .iter()
+                    .all(|item| item.alerted == (item.id != incoming))
+            );
+        }
+        client
+            .mark_session_notifications_read("host-b".into(), "other".into())
             .await
             .unwrap();
         assert_eq!(client.snapshot().unread_count, 1);

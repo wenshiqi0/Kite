@@ -799,6 +799,10 @@ async fn approval_of_an_unselected_conversation_waits_and_shows_after_switching_
         Some(Some(request.clone()))
     );
 
+    // An identical poll must not wake every native observer again.
+    core.refresh_session_activity(&fixture.connection, 0).await;
+    assert_eq!(core.snapshot().revision, on_screen.revision);
+
     // Switching back shows it at once, before any refresh reads it again.
     core.select(Some(waiting.clone()), |_| {});
     let back = core.snapshot();

@@ -248,6 +248,14 @@ fn activity_status<'a>(
     }
 }
 
+impl SessionBook {
+    pub(super) fn delegated_child(&self, host: &str, id: &str) -> bool {
+        self.catalogs
+            .get(host)
+            .is_some_and(|rows| rows.iter().any(|r| r.id == id && r.is_delegated_child()))
+    }
+}
+
 impl AppCore {
     pub async fn set_session_sort(self: &Arc<Self>, sort: SessionSort) -> Result<(), AppError> {
         let core = self.clone();
@@ -344,7 +352,7 @@ impl AppCore {
                 None => activity_status(agent, paused, question, runtime.as_ref()),
             };
             states.insert(session.id.clone(), status.to_owned());
-            if !session.archived {
+            if !session.archived && !session.delegated_child {
                 match status {
                     "question" => {
                         let (summary, detail_key) = if let Some(q) = runtime_question.as_ref() {
@@ -441,27 +449,36 @@ impl AppCore {
                 }
             }
             self.route_runtime(routed);
-            self.update_state(|state| {
-                let mut next_details = BTreeMap::new();
-                for (session_id, mut detail) in details {
-                    if let Some(existing) = state.pending_details.get(&session_id)
-                        && existing.kind == detail.kind
-                        && existing.key == detail.key
-                    {
-                        detail.observed_ms = existing.observed_ms;
-                    }
-                    next_details.insert(session_id, detail);
+            let mut state = lock(&self.state);
+            let mut next_details = BTreeMap::new();
+            for (session_id, mut detail) in details {
+                if let Some(existing) = state.pending_details.get(&session_id)
+                    && existing.kind == detail.kind
+                    && existing.key == detail.key
+                {
+                    detail.observed_ms = existing.observed_ms;
                 }
-                state.pending_details = next_details;
-                for session in &mut state.snapshot.sessions {
-                    if let Some(status) = states.get(&session.id) {
-                        session.status = status.clone();
-                    }
-                    if let Some(workspace) = git_updates.get(&session.id) {
-                        session.git_workspace = workspace.clone();
-                    }
+                next_details.insert(session_id, detail);
+            }
+            let mut changed = state.pending_details != next_details;
+            state.pending_details = next_details;
+            for session in &mut state.snapshot.sessions {
+                if let Some(status) = states.remove(&session.id)
+                    && session.status != status
+                {
+                    session.status = status;
+                    changed = true;
                 }
-            });
+                if let Some(workspace) = git_updates.remove(&session.id)
+                    && session.git_workspace != workspace
+                {
+                    session.git_workspace = workspace;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.publish(state);
+            }
         }
     }
 
@@ -649,6 +666,11 @@ impl AppCore {
         }
         let changed = book.catalogs.get(host) != Some(&catalog.sessions)
             || book.revisions.get(host) != Some(&catalog.revision);
+        let discovered_children = changed
+            && catalog
+                .sessions
+                .iter()
+                .any(|r| r.is_delegated_child() && !book.delegated_child(host, &r.id));
         let removed_ids: Vec<_> = book
             .catalogs
             .get(host)
@@ -682,6 +704,9 @@ impl AppCore {
         drop(book);
         if changed {
             self.persist_session_book()?;
+        }
+        if discovered_children {
+            self.prune_child_notices()?;
         }
         Ok(catalog.clone())
     }

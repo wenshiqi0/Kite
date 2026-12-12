@@ -970,6 +970,26 @@ test("notificationFacts covers codex, antigravity, ply, dsh, and claude with acc
     expect(afterReply?.interaction).toBeUndefined();
     expect(afterReply?.controls).toBe("");
     expect(afterReply?.status).toBe("blocked");
+
+    // Delegated worker questions and terminal events stay on the parent path.
+    // A pending approval also belongs to the direct parent.
+    const parent = { machine: "other", sessionId: "parent" };
+    const children = [agyRecord, plyRecord, dshRecord].map((r) => ({
+      ...r,
+      delegation: { parent, policy: "human_in_the_loop" as const },
+    }));
+    // The gateway assigns lineage. Ordinary client catalog writes cannot.
+    saveCatalogUnlocked({ ...(await catalogRead()), sessions: children });
+    const journal = array(object(await notificationFacts(herdr)).facts).map(object);
+    expect(journal).toEqual([]);
+    const sessions = array(object(await notificationFacts(herdr, true)).facts).map(object);
+    expect(sessions.length).toBe(3);
+    expect(object(sessions.find((f) => f.session_id === dshRecord.id)?.interaction).kind).toBe(
+      "approval",
+    );
+    expect(sessions.find((f) => f.session_id === plyRecord.id)?.controls).toContain(
+      "Run ask_question",
+    );
   } finally {
     for (const s of servers) s.close();
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;

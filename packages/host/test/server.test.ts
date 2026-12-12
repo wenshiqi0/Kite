@@ -9,7 +9,6 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -1697,7 +1696,7 @@ async function waitStatus(path: string, status: string): Promise<void> {
   throw new Error(`missing status ${status}: ${readFileSync(join(path, "state.json"), "utf8")}`);
 }
 
-test("isolated network ACP resumes one native turn, journals human approval and preserves future records", async () => {
+test("isolated network ACP resumes one native turn, routes a decision through the immediate parent and preserves future records", async () => {
   const home = fresh(),
     cwd = privateDir(join(home, "project"));
   const catalogFile = join(privateDir(join(home, ".local/share/kite")), "sessions.json");
@@ -1705,8 +1704,15 @@ test("isolated network ACP resumes one native turn, journals human approval and 
     ...row("f".repeat(32), "future_provider"),
     additional: { opaque: [null, 42, "keep"] },
   };
+  // A verified caller outside the serving workspace. No node socket or
+  // notification client is available for this delegated turn.
+  const parentThread = crypto.randomUUID();
+  const caller = {
+    ...row("c".repeat(32), "codex"),
+    reference: { source: "herdr:codex", agent: "codex", kind: "id", value: parentThread },
+  };
   const delegation = {
-    parent: { machine: "caller-machine", sessionId: "caller-session", provider: "claude" },
+    parent: { machine: "caller-machine", sessionId: caller.id, provider: caller.provider },
     policy: "strict",
     label: "existing child",
   };
@@ -1717,21 +1723,9 @@ test("isolated network ACP resumes one native turn, journals human approval and 
   }));
   writeFileSync(
     catalogFile,
-    JSON.stringify({ version: 1, revision: 1, sessions: [...existing, foreign] }),
+    JSON.stringify({ version: 1, revision: 1, sessions: [...existing, foreign, caller] }),
     { mode: 0o600 },
   );
-  const nodeSocket = join(home, "fixture-node.sock");
-  const node = createServer((socket) => {
-    socket.on("error", () => socket.destroy());
-    socket.resume();
-  });
-  await new Promise<void>((resolve, reject) => {
-    node.once("error", reject);
-    node.listen(nodeSocket, resolve);
-  });
-  chmodSync(nodeSocket, 0o600);
-  const config = join(privateDir(join(home, ".config/kite")), "node.json");
-  writeFileSync(config, JSON.stringify({ socket: nodeSocket }), { mode: 0o600 });
   const health = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -1773,7 +1767,7 @@ test("isolated network ACP resumes one native turn, journals human approval and 
     },
   );
   const output = lines(server.stdout, 4096)[Symbol.asyncIterator]();
-  let ownerPid: number | undefined, ownerTicks: string | undefined, native: RpcProcess | undefined;
+  let ownerPid: number | undefined, ownerTicks: string | undefined;
   let legacy: AcpRpc | undefined;
   try {
     const endpoint = object(parse(string((await output.next()).value)));
@@ -1807,7 +1801,7 @@ test("isolated network ACP resumes one native turn, journals human approval and 
       "--parent-machine",
       "caller-machine",
       "--parent-session",
-      "caller-session",
+      caller.id,
       "--label",
       "approval fixture",
       "--model",
@@ -1826,9 +1820,9 @@ test("isolated network ACP resumes one native turn, journals human approval and 
     const overflow = await control("spawn", create);
     expect(overflow.code).toBe(1);
     expect(overflow.stderr.toString()).toContain("quota");
-    expect(
-      array((await result("list", ["--parent-session", "caller-session"])).sessions),
-    ).toHaveLength(16);
+    expect(array((await result("list", ["--parent-session", caller.id])).sessions)).toHaveLength(
+      16,
+    );
     const catalog = object(parse((await command(home, ["catalog-read"])).stdout.toString()));
     const rewrite = array(catalog.sessions).map((value) => {
       const { delegation: _delegation, acp_selection: _selection, ...copy } = object(value);
@@ -1860,7 +1854,7 @@ test("isolated network ACP resumes one native turn, journals human approval and 
       activeTurnId: sent.turnId,
       model,
       effort: "off",
-      pendingInteraction: { command: "df -h\nfree -h", cwd },
+      pendingInteraction: { kind: "approval", details: { command: "df -h\nfree -h", cwd } },
     });
     expect((await result("release", session)).released).toBe(false);
     const facts = object(
@@ -1875,13 +1869,11 @@ test("isolated network ACP resumes one native turn, journals human approval and 
         ).stdout.toString(),
       ),
     );
-    expect(array(facts.facts)).toContainEqual(
-      expect.objectContaining({
-        session_id: id,
-        status: "blocked",
-        interaction: expect.objectContaining({ kind: "approval", command: "df -h\nfree -h", cwd }),
-      }),
-    );
+    expect(
+      array(facts.facts)
+        .map(object)
+        .some((f) => f.session_id === id),
+    ).toBe(false);
     const conflict = await control("spawn", [
       "--cwd",
       cwd,
@@ -1893,17 +1885,23 @@ test("isolated network ACP resumes one native turn, journals human approval and 
     expect(conflict.code).toBe(1);
     expect(conflict.stderr.toString()).toContain("workspace");
 
-    const approval = Promise.withResolvers<string>();
-    native = new RpcProcess(
-      [process.execPath, cli, "proxy", "--pane", `kite-harness-${thread}`],
-      cwd,
-      () => {},
-      (value) => approval.resolve(string(value.id)),
-      env(home, extra),
+    const approval = object(object(array(wait.sessions)[0]).pendingInteraction);
+    const decideArgs = [
+      ...session,
+      "--approval",
+      string(approval.approvalId),
+      "--decision",
+      "accept",
+    ];
+    expect((await control("decide", decideArgs)).code).toBe(1);
+    const decided = await command(
+      home,
+      ["acp", "decide", "--peers", peers, "--peer", "isolated", ...decideArgs],
+      undefined,
+      { ...extra, CODEX_THREAD_ID: parentThread, KITE_ACP_MACHINE: "caller-machine" },
     );
-    await native.call("initialize", {});
-    await native.call("thread/resume", { threadId: thread });
-    native.write({ id: await approval.promise, result: { decision: "accept" } });
+    expect(decided.code, decided.stderr.toString()).toBe(0);
+    expect(object(parse(decided.stdout.toString())).decided).toBe(true);
     await waitStatus(join(home, "harnesses", thread), "done");
     const completed = await result("wait", [...session, "--timeout-ms", "5000"]);
     expect(array(completed.sessions)[0]).toMatchObject({
@@ -1932,7 +1930,6 @@ test("isolated network ACP resumes one native turn, journals human approval and 
     expect((await result("cancel", session)).state).toBe("idle");
   } finally {
     legacy?.close();
-    native?.close();
     server.kill();
     await server.exited;
     await output.return?.(undefined);
@@ -1940,7 +1937,6 @@ test("isolated network ACP resumes one native turn, journals human approval and 
       process.kill(ownerPid, "SIGTERM");
       for (let attempt = 0; attempt < 50 && live(ownerPid, ownerTicks); attempt++) await sleep(20);
     }
-    node.close();
     health.stop(true);
   }
 }, 20_000);

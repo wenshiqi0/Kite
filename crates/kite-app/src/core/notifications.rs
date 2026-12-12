@@ -110,12 +110,26 @@ impl Default for NotificationInbox {
     }
 }
 impl AgentNotice {
+    fn acknowledge(&mut self, read: bool, alerted: bool) -> bool {
+        let changed = (read && !self.read) || (alerted && !self.alerted);
+        self.read |= read;
+        self.alerted |= alerted;
+        changed
+    }
+
     /// The conversation whose runtime this event concerns.
     pub fn conversation(&self) -> ConversationKey {
         ConversationKey::new(&self.host_id, &self.session_id)
     }
 }
 impl NotificationInbox {
+    pub(super) fn prune_children(&mut self, book: &SessionBook) -> bool {
+        let prior = self.items.len();
+        self.items
+            .retain(|item| !book.delegated_child(&item.host_id, &item.session_id));
+        prior != self.items.len()
+    }
+
     pub(super) fn unread_count(&self) -> u32 {
         self.items
             .iter()
@@ -403,24 +417,44 @@ impl AppCore {
             .as_ref()
             .map(|s| s.data().hosts.clone())
             .unwrap_or_default();
-        let mut workspaces = Vec::new();
-        let snapshot = self.snapshot();
-        if snapshot.selected_host.as_deref() == Some(host_id) {
-            workspaces.push(HostConnection {
-                host_id: host_id.into(),
-                machine: snapshot.machine,
-                connection: snapshot.connection,
-                connection_step: snapshot.connection_step,
-                terminal_backend: snapshot.terminal_backend,
-                failure: None,
-                resources: None,
-                sessions: Vec::new(),
-                selected_session: None,
-                providers: Vec::new(),
-                session_sort: snapshot.session_sort,
-            });
+        let state = lock(&self.state);
+        if state.snapshot.selected_host.as_deref() == Some(host_id)
+            && let Some(name) = state
+                .snapshot
+                .machine
+                .as_deref()
+                .filter(|n| !n.trim().is_empty())
+        {
+            return name.chars().take(256).collect();
         }
-        resolve_host_label(host_id, &workspaces, &hosts, &machines)
+        resolve_host_label(host_id, &[], &hosts, &machines)
+    }
+
+    // A cached event or push can precede the first catalog containing its lineage.
+    pub(super) fn prune_child_notices(&self) -> Result<(), AppError> {
+        let book = lock(&self.session_book);
+        let mut inbox = lock(&self.notifications);
+        let mut next = inbox.clone();
+        if !next.prune_children(&book) {
+            return Ok(());
+        }
+        drop(book);
+        self.save_notifications(&next)?;
+        self.unread_notifications
+            .store(next.unread_count(), Ordering::SeqCst);
+        *inbox = next;
+        drop(inbox);
+        self.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
+        Ok(())
+    }
+
+    fn require_user_notice(&self, host: &str, session: &str) -> Result<(), AppError> {
+        if lock(&self.session_book).delegated_child(host, session) {
+            return Err(AppError::State(
+                "notification belongs to the parent session".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn notification_host(&self, id: &str) -> Result<String, AppError> {
@@ -469,6 +503,7 @@ impl AppCore {
             let event = event
                 .filter(|event| event.id == raw && event.valid())
                 .ok_or_else(|| AppError::State("notification expired or unavailable".into()))?;
+            core.require_user_notice(&host, &event.session_id)?;
             let item = AgentNotice {
                 id,
                 host_id: host,
@@ -645,6 +680,7 @@ impl AppCore {
             {
                 return Err(AppError::State("invalid push event metadata".into()));
             }
+            core.require_user_notice(&host, &session_id)?;
             let label = core.host_label(&host);
             let mut inbox = lock(&core.notifications);
             if let Some(mut item) = inbox.items.iter().find(|item| item.id == id).cloned() {
@@ -699,101 +735,102 @@ impl AppCore {
             })
             .collect()
     }
+    // Apply one delivery plan atomically. A burst of old events must not write
+    // the whole inbox and publish a multi-host snapshot once per notice.
+    async fn edit_notices(
+        self: &Arc<Self>,
+        edit: impl FnOnce(&mut [AgentNotice]) -> Result<bool, AppError> + Send + 'static,
+    ) -> Result<(), AppError> {
+        let core = self.clone();
+        dispatch(async move {
+            let mut inbox = lock(&core.notifications);
+            let mut next = inbox.clone();
+            if !edit(&mut next.items)? {
+                return Ok(());
+            }
+            core.save_notifications(&next)?;
+            core.unread_notifications
+                .store(next.unread_count(), Ordering::SeqCst);
+            *inbox = next;
+            drop(inbox);
+            core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn acknowledge_notification(
         self: &Arc<Self>,
         id: String,
         read: bool,
         alerted: bool,
     ) -> Result<(), AppError> {
-        let core = self.clone();
-        dispatch(async move {
-            let mut inbox = lock(&core.notifications);
-            let mut next = inbox.clone();
-            let item = next
-                .items
+        self.edit_notices(move |items| {
+            let item = items
                 .iter_mut()
                 .find(|item| item.id == id)
                 .ok_or_else(|| AppError::State("notification unavailable".into()))?;
-            if (!read || item.read) && (!alerted || item.alerted) {
-                return Ok(());
-            }
-            item.read |= read;
-            item.alerted |= alerted;
-            core.save_notifications(&next)?;
-            let unread = next.unread_count();
-            *inbox = next;
-            drop(inbox);
-            core.unread_notifications.store(unread, Ordering::SeqCst);
-            core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
-            Ok(())
+            Ok(item.acknowledge(read, alerted))
         })
         .await
     }
-    pub async fn mark_all_notifications_read(self: &Arc<Self>) -> Result<(), AppError> {
-        let core = self.clone();
-        dispatch(async move {
-            let mut inbox = lock(&core.notifications);
-            let mut next = inbox.clone();
+
+    pub(super) async fn acknowledge_notifications(
+        self: &Arc<Self>,
+        read_ids: Vec<String>,
+        alerted_ids: Vec<String>,
+    ) -> Result<(), AppError> {
+        if read_ids.len() + alerted_ids.len() > 200 {
+            return Err(AppError::State("notification batch too large".into()));
+        }
+        // Only mutate ids observed by this plan. New arrivals and evicted
+        // notices can race OS delivery, and read/alerted flags are monotonic.
+        let read: BTreeSet<_> = read_ids.into_iter().collect();
+        let alerted: BTreeSet<_> = alerted_ids.into_iter().collect();
+        self.edit_notices(move |items| {
             let mut changed = false;
-            for item in &mut next.items {
-                if !item.read || !item.alerted {
-                    item.read = true;
-                    item.alerted = true;
-                    changed = true;
-                }
+            for item in items {
+                let reading = read.contains(&item.id);
+                changed |= item.acknowledge(reading, reading || alerted.contains(&item.id));
             }
-            if !changed {
-                return Ok(());
-            }
-            core.save_notifications(&next)?;
-            let unread = next.unread_count();
-            *inbox = next;
-            drop(inbox);
-            core.unread_notifications.store(unread, Ordering::SeqCst);
-            core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
-            Ok(())
+            Ok(changed)
         })
         .await
     }
+
+    pub async fn mark_all_notifications_read(self: &Arc<Self>) -> Result<(), AppError> {
+        self.edit_notices(|items| {
+            let mut changed = false;
+            for item in items {
+                changed |= item.acknowledge(true, true);
+            }
+            Ok(changed)
+        })
+        .await
+    }
+
     pub async fn mark_session_notifications_read(
         self: &Arc<Self>,
         host_id: String,
         session_id: String,
     ) -> Result<(), AppError> {
-        let core = self.clone();
-        dispatch(async move {
-            if host_id.is_empty()
-                || host_id.len() > 128
-                || session_id.is_empty()
-                || session_id.len() > 128
-            {
-                return Err(AppError::State(
-                    "invalid notification session target".into(),
-                ));
-            }
-            let mut inbox = lock(&core.notifications);
-            let mut next = inbox.clone();
+        if host_id.is_empty()
+            || host_id.len() > 128
+            || session_id.is_empty()
+            || session_id.len() > 128
+        {
+            return Err(AppError::State(
+                "invalid notification session target".into(),
+            ));
+        }
+        self.edit_notices(move |items| {
             let mut changed = false;
-            for item in &mut next.items {
-                if item.host_id == host_id
-                    && item.session_id == session_id
-                    && (!item.read || !item.alerted)
-                {
-                    item.read = true;
-                    item.alerted = true;
-                    changed = true;
+            for item in items {
+                if item.host_id == host_id && item.session_id == session_id {
+                    changed |= item.acknowledge(true, true);
                 }
             }
-            if !changed {
-                return Ok(());
-            }
-            core.save_notifications(&next)?;
-            let unread = next.unread_count();
-            *inbox = next;
-            drop(inbox);
-            core.unread_notifications.store(unread, Ordering::SeqCst);
-            core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
-            Ok(())
+            Ok(changed)
         })
         .await
     }
@@ -848,7 +885,7 @@ impl AppCore {
                                 .into(),
                         ));
                     }
-                    let page: Page = serde_json::from_slice(&output.stdout)
+                    let mut page: Page = serde_json::from_slice(&output.stdout)
                         .map_err(|_| AppError::State("invalid notification page".into()))?;
                     if !page.valid() {
                         return Err(AppError::State(
@@ -858,8 +895,17 @@ impl AppCore {
                     if core.generation.load(Ordering::SeqCst) != generation {
                         return Ok(Vec::new());
                     }
+                    if page.events.is_empty() && after.as_deref() == Some(&page.cursor) {
+                        return Ok(Vec::new());
+                    }
+                    // Older hosts may replay child notices. Advance the cursor
+                    // even if this page contains no user-facing events.
                     let label = core.host_label(&connection.host.id);
+                    let book = lock(&core.session_book);
+                    page.events
+                        .retain(|e| !book.delegated_child(&connection.host.id, &e.session_id));
                     let mut inbox = lock(&core.notifications);
+                    drop(book);
                     let mut next = inbox.clone();
                     let mut fresh = Vec::new();
                     if next.ingest(&connection.host.id, &label, page) {
@@ -892,7 +938,7 @@ impl AppCore {
                     core.route_notice(&connection, key).await;
                 }
                 if core.generation.load(Ordering::SeqCst) == generation
-                    && core.snapshot().notification_problem != problem
+                    && lock(&core.state).snapshot.notification_problem != problem
                 {
                     core.update(|s| s.notification_problem = problem);
                 }

@@ -3,6 +3,15 @@ package io.github.wenshiqi0.kite.ui
 import io.github.wenshiqi0.kite.core.GitWorkspaceInfo
 import io.github.wenshiqi0.kite.core.WorktreeInfo
 
+/** The request key changes on first expansion or explicit inventory invalidation. */
+internal data class WorktreeDisclosure(
+    val expanded: Boolean = false,
+    val request: Int = if (expanded) 1 else 0,
+) {
+    fun toggle() = copy(expanded = !expanded, request = request.coerceAtLeast(1))
+    fun refresh() = copy(request = request + 1)
+}
+
 /** Pure presentation helpers for Git worktree badges, project session grouping, and safe removal gates. */
 internal data class ProjectSessionGroup<T>(
     val key: String,

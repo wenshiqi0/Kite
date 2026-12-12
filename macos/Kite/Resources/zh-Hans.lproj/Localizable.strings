@@ -162,6 +162,7 @@
 "phase_tool" = "正在使用工具…";
 "phase_responding" = "正在回复…";
 "phase_waiting" = "等待你的处理";
+"phase_waiting_parent" = "等待父任务处理";
 "phase_failed" = "本次响应未完成";
 "response_failure_no_details" = "后端未提供详细错误原因。";
 "response_model_capacity" = "模型服务繁忙";
@@ -466,7 +467,7 @@
 "delegation_policy_inherited_turbo" = "继承 Turbo";
 "delegation_policy_auto" = "全自动";
 "delegation_policy_isolated_auto" = "隔离自动";
-"delegation_policy_hitl" = "人工审批";
+"delegation_policy_hitl" = "父任务审批";
 "delegation_policy_strict" = "严格白名单";
 "workflow_stage_running" = "运行中 %ld";
 "workflow_stage_waiting_approval" = "待审批 %ld";
