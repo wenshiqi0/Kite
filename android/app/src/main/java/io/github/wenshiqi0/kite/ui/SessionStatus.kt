@@ -16,7 +16,8 @@ enum class SessionStatus(@param:StringRes val label: Int) {
     Saved(R.string.session_saved),
     Disconnected(R.string.session_disconnected),
     Unknown(R.string.agent_unknown),
-    Stopped(R.string.task_stopped)
+    Stopped(R.string.task_stopped),
+    Released(R.string.task_released)
 }
 
 fun sessionStatus(status: String, connected: Boolean): SessionStatus = if (!connected) SessionStatus.Disconnected else when (status) {
@@ -29,6 +30,7 @@ fun sessionStatus(status: String, connected: Boolean): SessionStatus = if (!conn
     "idle" -> SessionStatus.Idle
     "failed", "error" -> SessionStatus.Failed
     "saved" -> SessionStatus.Saved
-    "stopped", "released" -> SessionStatus.Stopped
+    "stopped" -> SessionStatus.Stopped
+    "released" -> SessionStatus.Released
     else -> SessionStatus.Unknown
 }

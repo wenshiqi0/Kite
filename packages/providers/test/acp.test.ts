@@ -15,6 +15,7 @@ import { ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
 import { type AcpBackend, type AcpRepository, KiteAcp, kiteAcpConnector } from "../src/acp";
 import { selectModel } from "../src/acp-backend";
 import { acpTurnSettings } from "../src/acp-owner";
+import { catalogRead } from "../src/catalog";
 
 const directories: string[] = [];
 afterEach(() => {
@@ -354,7 +355,13 @@ test("legacy ACP prompts retain the strict approval path with an Antigravity Tur
   await pending;
 });
 
-function controlFixture() {
+function controlFixture(
+  overrides: {
+    discard?: (record: SessionRecord) => Promise<void>;
+    failConnect?: () => Error | undefined;
+    allowRemove?: boolean;
+  } = {},
+) {
   const root = directory();
   const records: SessionRecord[] = [];
   const runs = new Map<string, { turn: string; params: Json; send(message: RpcMessage): void }>();
@@ -367,6 +374,7 @@ function controlFixture() {
     defaultProvider: "codex",
     stateDirectory: root,
     humanAvailable: async () => true,
+    ...(overrides.discard ? { discard: overrides.discard } : {}),
     repository: {
       list: async () => records,
       async create(provider, cwd, title, delegation, selection) {
@@ -383,6 +391,18 @@ function controlFixture() {
         records.push(row);
         return row;
       },
+      async configure(id, selection) {
+        const row = records.find((item) => item.id === id);
+        if (row) row.acp_selection = selection;
+      },
+      ...(overrides.allowRemove === false
+        ? {}
+        : {
+            async remove(id: string) {
+              const index = records.findIndex((item) => item.id === id);
+              if (index >= 0) records.splice(index, 1);
+            },
+          }),
     },
     inspect: async (record) => {
       if (record.archived) return { state: "released" };
@@ -396,6 +416,8 @@ function controlFixture() {
       record.archived = true;
     },
     async backend(record, event) {
+      const connectError = overrides.failConnect?.();
+      if (connectError) throw connectError;
       const thread = `thread-${record.id}`;
       const recordedWrites: RpcMessage[] = [];
       writes.set(record.id, recordedWrites);
@@ -1176,4 +1198,293 @@ test("acpTurnSettings distinguishes auto vs isolated_auto for Antigravity, Ply, 
 
   expect(acpTurnSettings("codex", undefined, "auto")).toBeUndefined();
   expect(() => acpTurnSettings("codex", undefined, "isolated_auto")).toThrow("isolated automatic");
+});
+
+test("selectModel resolves combined model-effort variants and rejects conflicting or unsupported efforts", () => {
+  const agyBackend: AcpBackend = {
+    thread: "t-agy",
+    model: "gemini-4-neon",
+    effort: "xhigh",
+    models: [
+      {
+        model: "gemini-4-neon",
+        defaultReasoningEffort: "xhigh",
+        supportedReasoningEfforts: [
+          { reasoningEffort: "low" },
+          { reasoningEffort: "medium" },
+          { reasoningEffort: "high" },
+          { reasoningEffort: "xhigh" },
+        ],
+      },
+      {
+        model: "gemini-4-carbon",
+        defaultReasoningEffort: "medium",
+        supportedReasoningEfforts: [
+          { reasoningEffort: "low" },
+          { reasoningEffort: "medium" },
+          { reasoningEffort: "high" },
+        ],
+      },
+      {
+        model: "gemini-4-carbon-pro",
+        defaultReasoningEffort: "high",
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      },
+    ],
+    call: async () => ({}),
+    write: () => {},
+    close: () => {},
+  };
+
+  expect(
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-carbon-medium" },
+      {},
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toEqual({
+    model: "gemini-4-carbon",
+    effort: "medium",
+  });
+  expect(
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-carbon-medium", effort: "medium" },
+      {},
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toEqual({
+    model: "gemini-4-carbon",
+    effort: "medium",
+  });
+  expect(() =>
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-carbon-medium", effort: "high" },
+      {},
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toThrow("conflicts with model variant");
+  expect(
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-neon", effort: "xhigh" },
+      { model: "gemini-4-carbon-medium" },
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toEqual({
+    model: "gemini-4-carbon",
+    effort: "medium",
+  });
+  expect(
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-carbon-medium" },
+      { effort: "high" },
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toEqual({
+    model: "gemini-4-carbon",
+    effort: "high",
+  });
+  expect(() =>
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-carbon-xhigh" },
+      {},
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toThrow("model unavailable");
+  // Exact catalog match wins over prefix-splitting.
+  expect(
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-carbon-pro" },
+      {},
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toEqual({
+    model: "gemini-4-carbon-pro",
+    effort: "high",
+  });
+});
+
+test("v2 spawn resolves combined model-effort variants and discards unborn sessions on failure", async () => {
+  const parent = { machine: "mini", sessionId: "b".repeat(32), provider: "antigravity" };
+  const f = controlFixture(),
+    client = await f.client();
+
+  // Combined variant model-effort spawns cleanly and persists normalized selection.
+  const ok = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "antigravity",
+        controlPlaneVersion: 2,
+        model: "fixture-low",
+        delegation: { parent, policy: "human_in_the_loop", label: "review-ok" },
+      },
+    },
+  });
+  const okId = string(ok.sessionId);
+  expect(object(object(ok._meta).kite)).toMatchObject({
+    model: "fixture",
+    effort: "low",
+  });
+  expect(f.records.find((r) => r.id === okId)?.acp_selection).toEqual({
+    model: "fixture",
+    effort: "low",
+  });
+
+  // Invalid model fails cleanly without leaving a ghost/archived subtask record.
+  let modelErr = "";
+  try {
+    await client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "antigravity",
+          controlPlaneVersion: 2,
+          model: "nonexistent-model",
+          delegation: { parent, policy: "human_in_the_loop", label: "review-bad" },
+        },
+      },
+    });
+  } catch (error) {
+    modelErr = error instanceof Error ? error.message : String(error);
+  }
+  expect(modelErr).toBe("model unavailable");
+  expect(f.records.map((r) => r.id)).toEqual([okId]);
+  const listed = await client.call("session/list", {
+    _meta: { kite: { parentSessionId: parent.sessionId, includeArchived: true } },
+  });
+  expect(array(listed.sessions).map((s) => object(s).sessionId)).toEqual([okId]);
+  client.close();
+
+  // Connect failure also removes the unborn record instead of leaving an unarchived ghost.
+  const fConnect = controlFixture({ failConnect: () => new Error("startup exploded") }),
+    connectClient = await fConnect.client();
+  await expect(
+    connectClient.call("session/new", {
+      cwd: fConnect.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "antigravity",
+          controlPlaneVersion: 2,
+          delegation: { parent, policy: "human_in_the_loop", label: "review-crash" },
+        },
+      },
+    }),
+  ).rejects.toThrow(/^startup exploded$/);
+  expect(fConnect.records).toEqual([]);
+  connectClient.close();
+
+  // When discard fails, retain a discoverable archived record and report its session ID.
+  const fKeep = controlFixture({
+      discard: async () => {
+        throw new Error("teardown unverified");
+      },
+    }),
+    keepClient = await fKeep.client();
+  let keepErr = "";
+  try {
+    await keepClient.call("session/new", {
+      cwd: fKeep.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "antigravity",
+          controlPlaneVersion: 2,
+          model: "nonexistent-model",
+          delegation: { parent, policy: "human_in_the_loop", label: "review-keep" },
+        },
+      },
+    });
+  } catch (error) {
+    keepErr = error instanceof Error ? error.message : String(error);
+  }
+  expect(fKeep.records.length).toBe(1);
+  expect(fKeep.records[0]?.archived).toBe(true);
+  expect(keepErr).toBe(`model unavailable; remote session: ${fKeep.records[0]?.id}`);
+  keepClient.close();
+});
+
+test("v2 spawn failure removes the unborn record from the on-disk catalog", async () => {
+  const homeDir = directory();
+  const workspace = directory();
+  const previousHome = process.env.HOME;
+  process.env.HOME = homeDir;
+  try {
+    const connector = kiteAcpConnector({
+      machine: "disk-fixture",
+      herdr: "unused",
+      workspaces: [workspace],
+      defaultProvider: "antigravity",
+      stateDirectory: workspace,
+      humanAvailable: async () => true,
+      async backend(record) {
+        return {
+          thread: `thread-${record.id}`,
+          model: "gemini-4-neon",
+          effort: "xhigh",
+          settings: antigravitySettings,
+          models: [
+            {
+              model: "gemini-4-neon",
+              defaultReasoningEffort: "xhigh",
+              supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }],
+            },
+          ],
+          call: async () => ({}),
+          write: () => {},
+          close: () => {},
+        };
+      },
+    });
+    const outputs = new Map<string | number, RpcMessage>();
+    const agent = connector((message) => {
+      if (typeof message.id === "number") outputs.set(message.id, message);
+    });
+    await agent.receive({ id: 1, method: "initialize", params: { protocolVersion: 1 } });
+    const parent = { machine: "disk-fixture", sessionId: "c".repeat(32), provider: "antigravity" };
+    await agent.receive({
+      id: 2,
+      method: "session/new",
+      params: {
+        cwd: workspace,
+        mcpServers: [],
+        _meta: {
+          kite: {
+            provider: "antigravity",
+            controlPlaneVersion: 2,
+            model: "bogus-model",
+            delegation: { parent, policy: "human_in_the_loop", label: "pr-review-failed" },
+          },
+        },
+      },
+    });
+    expect(outputs.get(2)?.error?.message).toBe("model unavailable");
+    expect((await catalogRead()).sessions).toEqual([]);
+    await agent.receive({
+      id: 3,
+      method: "session/list",
+      params: { _meta: { kite: { parentSessionId: parent.sessionId, includeArchived: true } } },
+    });
+    expect(array(object(outputs.get(3)?.result).sessions)).toEqual([]);
+    agent.close();
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  }
 });

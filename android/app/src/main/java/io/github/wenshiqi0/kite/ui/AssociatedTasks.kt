@@ -106,7 +106,7 @@ internal fun AssociatedTasks(
     val rows = remember(tasks) { tasks.distinctBy { it.id } }
     val stagePills = remember(workflowSummary) { workflowStagePills(workflowSummary) }
     val active = rows.count { (it.connected ?: connected) && it.status in listOf("working", "starting") }
-    val completed = rows.count { sessionStatus(it.status, it.connected ?: connected) == SessionStatus.Completed }
+    val completed = rows.count { sessionStatus(it.status, it.connected ?: connected) in listOf(SessionStatus.Completed, SessionStatus.Released) }
     Column(modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { expanded = !expanded }.padding(horizontal = 8.dp),

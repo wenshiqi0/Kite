@@ -132,6 +132,33 @@ export function applyPreferredBackendDefault(
   return { model: preferred.model, effort };
 }
 
+function resolveVariantSelection(
+  models: ObjectValue[] | undefined,
+  selection: SessionSelection,
+): SessionSelection {
+  if (!selection.model || !models) return selection;
+  if (models.some((row) => row.model === selection.model)) return selection;
+  const candidates = [...models]
+    .filter((row) => typeof row.model === "string" && row.model.length > 0)
+    .sort((a, b) => string(b.model).length - string(a.model).length);
+  for (const row of candidates) {
+    const baseModel = string(row.model);
+    const prefix = `${baseModel}-`;
+    if (!selection.model.startsWith(prefix)) continue;
+    const variantEffort = selection.model.slice(prefix.length);
+    const advertised = Array.isArray(row.supportedReasoningEfforts)
+      ? row.supportedReasoningEfforts.map((entry) => object(entry).reasoningEffort)
+      : [];
+    if (!advertised.includes(variantEffort)) continue;
+    check(
+      selection.effort === undefined || selection.effort === variantEffort,
+      "reasoning effort conflicts with model variant",
+    );
+    return { ...selection, model: baseModel, effort: variantEffort };
+  }
+  return selection;
+}
+
 export function selectModel(
   backend: AcpBackend,
   defaults: SessionSelection,
@@ -145,15 +172,17 @@ export function selectModel(
     backend.effort,
     preferred,
   );
-  const model = requested.model ?? defaults.model ?? base.model;
+  const resolvedDefaults = resolveVariantSelection(backend.models, defaults);
+  const resolvedRequested = resolveVariantSelection(backend.models, requested);
+  const model = resolvedRequested.model ?? resolvedDefaults.model ?? base.model;
   const spec = backend.models?.find((row) => row.model === model);
   check(spec || (!backend.models && model === base.model), "model unavailable");
   const advertised = Array.isArray(spec?.supportedReasoningEfforts)
     ? spec.supportedReasoningEfforts.map((entry) => object(entry).reasoningEffort)
     : undefined;
   const effort =
-    requested.effort ??
-    (model === (defaults.model ?? base.model) ? defaults.effort : undefined) ??
+    resolvedRequested.effort ??
+    (model === (resolvedDefaults.model ?? base.model) ? resolvedDefaults.effort : undefined) ??
     (model === base.model && (!advertised || advertised.includes(base.effort))
       ? base.effort
       : optionalString(spec?.defaultReasoningEffort));
@@ -168,8 +197,8 @@ export function selectModel(
     : [];
   const configuredTier = backend.serviceTier;
   const chosen =
-    requested.serviceTier ??
-    (model === (defaults.model ?? base.model) ? defaults.serviceTier : undefined) ??
+    resolvedRequested.serviceTier ??
+    (model === (resolvedDefaults.model ?? base.model) ? resolvedDefaults.serviceTier : undefined) ??
     (codex &&
     model === backend.model &&
     (configuredTier === "default" || tiers.includes(configuredTier))

@@ -224,6 +224,23 @@ private struct AssociatedTaskRows: View {
     }
 }
 
+internal func associatedTaskStatusKey(status: String, available: Bool, unreliable: Bool) -> String {
+    if !available { return "subagent_disconnected" }
+    if unreliable && ["working", "starting", "blocked", "question"].contains(status) { return "subagent_unknown" }
+    switch status {
+    case "working": return "subagent_running"
+    case "starting": return "subagent_starting"
+    case "question": return "subagent_question"
+    case "blocked": return "subagent_blocked"
+    case "done": return "subagent_completed"
+    case "failed": return "subagent_failed"
+    case "stopped": return "subagent_stopped"
+    case "released": return "subagent_released"
+    case "idle": return "subagent_idle"
+    default: return "subagent_unknown"
+    }
+}
+
 private struct AssociatedTaskStatus: View {
     let status: String
     let available: Bool
@@ -234,19 +251,7 @@ private struct AssociatedTaskStatus: View {
     }
 
     private var statusKey: String {
-        if !available { return "subagent_disconnected" }
-        if unreliable && ["working", "starting", "blocked", "question"].contains(status) { return "subagent_unknown" }
-        switch status {
-        case "working": return "subagent_running"
-        case "starting": return "subagent_starting"
-        case "question": return "subagent_question"
-        case "blocked": return "subagent_blocked"
-        case "done": return "subagent_completed"
-        case "failed": return "subagent_failed"
-        case "stopped", "released": return "subagent_stopped"
-        case "idle": return "subagent_idle"
-        default: return "subagent_unknown"
-        }
+        associatedTaskStatusKey(status: status, available: available, unreliable: unreliable)
     }
 
     private var statusColor: Color {

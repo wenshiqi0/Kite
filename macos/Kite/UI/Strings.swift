@@ -25,7 +25,8 @@ func sessionStatusLabel(_ status: String, connection: ConnectionStatus) -> Strin
     case "idle": "session_idle"
     case "failed", "error": "session_failed"
     case "saved": "session_saved"
-    case "stopped", "released": "session_stopped"
+    case "stopped": "session_stopped"
+    case "released": "session_released"
     default: "session_unknown"
     }
     return tr(key)

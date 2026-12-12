@@ -507,6 +507,7 @@
     <string name="associated_task_history_empty">暂时没有记录</string>
     <string name="associated_tasks_unavailable">暂时无法更新关联任务状态</string>
     <string name="task_stopped">已中断</string>
+    <string name="task_released">已释放</string>
 
     <string name="retry_sync">重试同步</string>
     <string name="model_and_effort_settings">模型与思考强度</string>
