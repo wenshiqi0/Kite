@@ -78,7 +78,7 @@ import { type SessionTerminator, sessionTerminators } from "./deletion";
 import { harnessAgents, harnessDirectory, harnessInfo } from "./harness";
 import { historyFiles, questionRecords } from "./history";
 import { codexSubagents } from "./subagents";
-import { isDirectCodexHandle, isValidOwnerHandle } from "./terminal-backend";
+import { isDirectCodexHandle, isHerdrCoreHandle, isValidOwnerHandle } from "./terminal-backend";
 import { type GitWorkspaceSummary, sessionGitWorkspace } from "./worktrees";
 
 export interface LifecycleFact {
@@ -135,6 +135,15 @@ function scopeHasStoppedProcess(budgetUnit?: string): boolean {
   return false;
 }
 
+function exitedOrPaused(pid: number): boolean {
+  try {
+    return stopped(pid);
+  } catch (error) {
+    // The foreground process can exit between the Core snapshot and /proc.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
+}
 export async function codexLifecycleFact(
   record: SessionRecord,
   binary: string,
@@ -144,7 +153,9 @@ export async function codexLifecycleFact(
   check(pane, "missing pane");
   const owner = readRegistry(pane),
     agents = knownAgents ?? array((await api(binary, "agent.list", {})).agents).map(object),
-    agent = agents.find((a) => a.pane_id === pane);
+    agent = agents.find(
+      (a) => a.pane_id === pane && !(isHerdrCoreHandle(pane) && !a.agent && !a.launch_pending),
+    );
   let paneMissing = false;
   let front: ObjectValue[] = [];
   let shell = false;
@@ -154,7 +165,7 @@ export async function codexLifecycleFact(
     try {
       const p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
       front = array(p.foreground_processes).map(object);
-      shell = p.foreground_process_group_id === p.shell_pid;
+      shell = p.foreground_process_group_id === p.shell_pid && p.foreground_known !== false;
     } catch (error) {
       if (error instanceof Error && error.message.includes("not_found")) {
         paneMissing = true;
@@ -166,6 +177,7 @@ export async function codexLifecycleFact(
   const first = front[0],
     remote =
       !paneMissing &&
+      Boolean(startTicks(Number(first?.pid))) &&
       front.length === 1 &&
       first?.name === "codex" &&
       array(first.argv).includes("--remote") &&
@@ -188,7 +200,7 @@ export async function codexLifecycleFact(
         (sameReference(agent, record) || loaded.length === 0) &&
         ["idle", "done"].includes(String(agent.agent_status)) &&
         remote &&
-        !stopped(Number(first?.pid)),
+        !exitedOrPaused(Number(first?.pid)),
     );
   const statuses: string[] = [],
     histories: Json[] = [],
@@ -499,9 +511,10 @@ export async function archiveReleasedCodex(binary: string): Promise<Json> {
               if (
                 agents.some(
                   (a) =>
-                    sameReference(a, record) ||
-                    (record.pane_id && a.pane_id === record.pane_id) ||
-                    (record.terminal_id && a.terminal_id === record.terminal_id),
+                    !(isHerdrCoreHandle(String(a.pane_id)) && !a.agent && !a.launch_pending) &&
+                    (sameReference(a, record) ||
+                      (record.pane_id && a.pane_id === record.pane_id) ||
+                      (record.terminal_id && a.terminal_id === record.terminal_id)),
                 )
               )
                 return false;
@@ -1387,7 +1400,8 @@ export async function reapOrphanedCodexOwners(
           const info = object(
             (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
           );
-          paneIdleOrGone = info.foreground_process_group_id === info.shell_pid;
+          paneIdleOrGone =
+            info.foreground_known !== false && info.foreground_process_group_id === info.shell_pid;
         } catch (error) {
           if (error instanceof Error && error.message.includes("not_found")) {
             paneIdleOrGone = true;

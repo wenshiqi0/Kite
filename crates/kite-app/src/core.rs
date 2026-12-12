@@ -1007,7 +1007,11 @@ impl AppCore {
                 let path = checked
                     .binary_path
                     .ok_or_else(|| AppError::State("missing herdr-core binary path".into()))?;
-                let hc = Arc::new(HcClient::new(ssh.clone(), &path));
+                let hc = Arc::new(if node["terminalBridgeApi"] == 1 {
+                    HcClient::with_node(ssh.clone(), &path)
+                } else {
+                    HcClient::new(ssh.clone(), &path)
+                });
                 let version = hc.ping().await?;
                 (
                     TerminalClient::HerdrCore(hc),

@@ -116,7 +116,7 @@ if (args[0] === "label") {
   console.log(JSON.stringify({ address: args[1], labels: {} }));
   process.exit(0);
 }
-console.error("unknown hc args: " + JSON.stringify(args));
+console.error("unrecognized subcommand: " + JSON.stringify(args));
 process.exit(2);
 `,
   );
@@ -367,4 +367,56 @@ test("catalog preserves runtime attachment across legacy CAS writes and fences c
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;
   }
+});
+
+test("Core native RPC lists every terminal and never replays lost input", async () => {
+  const dir = mkdtempSync(join(root, "rpc-"));
+  const binary = join(dir, "hc");
+  const log = join(dir, "rpc.log");
+  writeFileSync(
+    binary,
+    `#!${process.execPath}
+import {appendFileSync} from 'node:fs';
+const msg=JSON.parse(await Bun.stdin.text());
+appendFileSync(${JSON.stringify(log)}, JSON.stringify(msg)+"\\n");
+if(process.argv[2]!=="connect")process.exit(3);
+const terminals=Array.from({length:70},(_,i)=>({address:"t"+i,state:"live",agent:"bash",pid:14,foreground:{name:i===69?"codex":"sh",pid:i===69?15:14},labels:{kite_agent:"codex",kite_session_id:"test"+i}}));
+const result=msg.method==="terminal.list"?{terminals}:msg.method==="terminal.read"?{text:"visible"}:{};
+console.log(JSON.stringify({id:msg.method==="terminal.send"?-1:msg.id,jsonrpc:"2.0",result}));
+`,
+    { mode: 0o700 },
+  );
+  const req = (method: string, params: Record<string, string | string[]>) =>
+    rawTerminalRequest(binary, { id: "req", method, params });
+  const list = await req("agent.list", {});
+  expect(list.result).toMatchObject({ type: "agent_list" });
+  const agents = (list.result as { agents: unknown[] }).agents;
+  expect(agents).toHaveLength(70);
+  expect(agents[0]).toMatchObject({ agent: null, agent_session: null });
+  expect(agents[69]).toMatchObject({
+    pane_id: "hc:t69",
+    agent_session: { source: "hc:codex", value: "test69" },
+  });
+  expect((await req("agent.read", { target: "hc:t69" })).result).toMatchObject({
+    read: { text: "visible" },
+  });
+  await req("agent.send_keys", { target: "hc:t69", keys: ["ctrl+c"] });
+  await expect(req("agent.prompt", { target: "hc:t69", text: "--one\n第二行" })).rejects.toThrow(
+    "identity",
+  );
+  await expect(req("agent.prompt", { target: "hc:t69", text: "no\0" })).rejects.toThrow("invalid");
+  await expect(req("agent.send_keys", { target: "hc:t69", keys: ["--bad"] })).rejects.toThrow(
+    "invalid",
+  );
+  const calls = readFileSync(log, "utf8")
+    .trim()
+    .split("\n")
+    .map((s) => JSON.parse(s));
+  expect(calls.map((c) => c.method)).toEqual([
+    "terminal.list",
+    "terminal.read",
+    "terminal.keys",
+    "terminal.send",
+  ]);
+  expect(calls[3].params).toEqual({ terminal: "t69", text: "--one\n第二行", wait: false });
 });

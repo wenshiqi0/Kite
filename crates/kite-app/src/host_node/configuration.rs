@@ -160,6 +160,9 @@ pub(super) fn service_exec(args: &[String]) -> Result<i32> {
         "Herdr" => {
             let mut command = std::process::Command::new(&config.herdr);
             command.arg("server");
+            if super::is_herdr_core_name(&config.herdr) {
+                command.arg("start");
+            }
             command
         }
         "Sunshine" => {

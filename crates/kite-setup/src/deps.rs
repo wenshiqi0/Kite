@@ -66,6 +66,52 @@ pub fn ensure_bun(home: &Path, force_install: bool) -> Result<(PathBuf, String, 
     Ok((target, out.stdout_str().trim().to_string(), true))
 }
 
+/// Use a private launcher so Node, SSH clients and ACP select the same Core.
+/// Do not replace a user's existing hc or change its default session.
+pub fn ensure_core(home: &Path) -> Result<(PathBuf, String, bool)> {
+    const VERSION: &str = "0.1.23";
+    const ARCHIVE: &str = "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d";
+    const BINARY: &str = "10efdba04b80f46be9c13a68fc28f9293084456f778f60c49f1ed0e4e6eedbee";
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(SetupError::Config(
+            "Core bootstrap requires Linux x86_64".into(),
+        ));
+    }
+    let dir = home.join(".local/lib/kite/core").join(VERSION);
+    let binary = dir.join("core-bin");
+    let installed = !crate::sha256_file(&binary).is_ok_and(|hash| hash == BINARY);
+    if installed {
+        let url =
+            format!("https://releases.herdr.dev/core/{VERSION}/herdr-core-linux-x86_64.tar.gz");
+        let bytes = http_get_bytes(&url, None)?;
+        verify_sha256("Herdr Core archive", &bytes, ARCHIVE)?;
+        let staging = dir.join(crate::random_hex(12)?);
+        let result = (|| -> Result<()> {
+            crate::extract_tar_gz(&bytes, &staging, false)?;
+            let bytes = std::fs::read(staging.join("herdr-core"))?;
+            verify_sha256("Herdr Core", &bytes, BINARY)?;
+            atomic_write(&binary, &bytes, 0o700)
+        })();
+        let _ = std::fs::remove_dir_all(staging);
+        result?;
+    }
+    let launcher = dir.join("herdr-core");
+    atomic_write(
+        &launcher,
+        br#"#!/bin/sh
+unset HC_TERMINAL_ID HC_SOCKET HERDR_SOCKET_PATH HERDR_PANE_ID
+export HC_SESSION=kite
+exec "${0%/*}/core-bin" "$@"
+"#,
+        0o700,
+    )?;
+    let version = run_cmd(&launcher.to_string_lossy(), &["--version"], &[], None)?;
+    if version.stdout_str().trim() != format!("hc {VERSION}") {
+        return Err(SetupError::Config("unexpected Core version".into()));
+    }
+    Ok((launcher, VERSION.into(), installed))
+}
+
 pub fn ensure_herdr(home: &Path, force_install: bool) -> Result<(PathBuf, String, bool)> {
     let candidates = [home.join(".local/bin")];
     if !force_install

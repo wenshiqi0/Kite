@@ -8,6 +8,8 @@ This guide covers the current Android Alpha's supported host path: **Linux with 
 
 Agent completion, attention and question notifications use the matching Node event journal. Background system push additionally requires Firebase/Google Play services and private sender configuration; see [Agent notifications](notifications.md).
 
+For the optional Core runtime, see [Herdr Core installation, verification and rollback](herdr-core.md). Use a Node and installer built together.
+
 ## First connection from your phone
 
 For Alpha 17+, install and enable the matching [Linux host package](linux-desktop.md) first. Existing host profiles, device SSH keys, pinned SSH host fingerprints (`trusted_keys`), `device_id`, Sunshine pairing and provider records are retained across upgrades. A missing Node is reported explicitly; the APK does not fall back to an earlier adapter.

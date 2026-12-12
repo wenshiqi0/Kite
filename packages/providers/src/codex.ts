@@ -61,6 +61,7 @@ import {
   detectTerminalBackend,
   isDirectCodexHandle,
   isHerdrCoreHandle,
+  isHerdrTuiPane,
   isValidOwnerHandle,
   rawTerminalRequest,
   runtimeAttachmentFromAgent,
@@ -277,6 +278,9 @@ export async function ensure(
       ...sanitizedProxyEnv(process.env),
       KITE_HOST_BACKEND_PATH: entry(),
     };
+    for (const name of Object.keys(env)) {
+      if (name.startsWith("HERDR_") || name.startsWith("HC_")) delete env[name];
+    }
     delete env.CODEX_THREAD_ID;
     delete env.KITE_SESSION_ID;
     let cwd: string;
@@ -497,10 +501,11 @@ export async function reportSessionBinding(
   binary: string,
   thread: string,
 ): Promise<void> {
-  if (detectTerminalBackend(binary) !== "herdr_tui") return;
+  if (detectTerminalBackend(binary) === "none") return;
+  const source = isHerdrCoreHandle(pane) ? "hc:codex" : "herdr:codex";
   await api(binary, "pane.report_agent_session", {
     pane_id: pane,
-    source: "herdr:codex",
+    source,
     agent: "codex",
     agent_session_id: thread,
     // Herdr's native SessionStart hook orders reports by Unix nanoseconds.
@@ -532,7 +537,7 @@ export async function reportSessionBinding(
       (agent) =>
         agent.pane_id === pane &&
         same(agent.agent_session, {
-          source: "herdr:codex",
+          source,
           agent: "codex",
           kind: "id",
           value: thread,
@@ -774,6 +779,22 @@ export async function sessionOpen(
       "backend is not installed or connected",
     );
     const backendKind = detectTerminalBackend(binary);
+    // An open owner still belongs to its original terminal backend. A cutover
+    // must drain it there; a new pane is never proof the old owner disappeared.
+    const previousPane = record.pane_id;
+    const crossesBackend =
+      previousPane &&
+      ((isHerdrTuiPane(previousPane) && backendKind !== "herdr_tui") ||
+        (isHerdrCoreHandle(previousPane) && backendKind !== "herdr_core") ||
+        (isDirectCodexHandle(previousPane) && backendKind !== "none"));
+    if (crossesBackend && provider === "codex" && existsSync(registryPath(previousPane))) {
+      const previous = object(readJson(registryPath(previousPane)));
+      check(
+        startTicks(Number(previous.pid)) !== previous.start_ticks &&
+          !(await listening(string(previous.socket))),
+        "release the original backend owner before switching terminals",
+      );
+    }
     if (backendKind === "none") {
       check(
         provider === "codex",
@@ -798,6 +819,7 @@ export async function sessionOpen(
       if (ref) {
         check(ref.kind === "id" && UUID.test(ref.value), "invalid Codex session reference");
         if (!codexHistoryFiles(ref.value).length) {
+          check(!crossesBackend, "saved thread unavailable during terminal migration");
           const loaded = array(
             object(await backendRpc(directHandle, "thread/loaded/list", {})).data,
           );
@@ -855,7 +877,17 @@ export async function sessionOpen(
         optionalString(existing.pane_id) || undefined,
         record.reference?.value,
       );
-      if (runtime) await patchSession(id, { runtime });
+      if (runtime)
+        await patchSession(id, {
+          runtime,
+          ...(backendKind === "herdr_core"
+            ? {
+                pane_id: string(existing.pane_id),
+                terminal_id: string(existing.terminal_id),
+                workspace_id: string(existing.workspace_id),
+              }
+            : {}),
+        });
       return opened(existing);
     }
     const pending = agents.find(
@@ -879,7 +911,7 @@ export async function sessionOpen(
       );
       return opened(current);
     }
-    const oldPane = record.pane_id;
+    const oldPane = crossesBackend ? undefined : record.pane_id;
     let owner: Registry | undefined;
     if (provider === "codex" && oldPane && existsSync(registryPath(oldPane))) {
       const saved = object(readJson(registryPath(oldPane)));
@@ -897,6 +929,8 @@ export async function sessionOpen(
         const loaded = array(object(await backendRpc(oldPane, "thread/loaded/list", {})).data);
         if (!loaded.length || (record.reference && loaded.includes(record.reference.value)))
           owner = candidate;
+        else if (backendKind === "herdr_core")
+          throw new Error("existing Core owner has a different thread");
       }
     }
     let reference = record.reference;
@@ -906,6 +940,7 @@ export async function sessionOpen(
         "invalid Codex session reference",
       );
       if (!codexHistoryFiles(reference.value).length) {
+        check(!crossesBackend, "saved thread unavailable during terminal migration");
         if (owner && oldPane)
           check(
             !array(object(await backendRpc(oldPane, "thread/loaded/list", {})).data).includes(
@@ -923,7 +958,11 @@ export async function sessionOpen(
         const p = object(
           (await api(binary, "pane.process_info", { pane_id: oldPane })).process_info,
         );
-        if (p.shell_pid === p.foreground_process_group_id) pane = oldPane;
+        if (
+          p.shell_pid === p.foreground_process_group_id &&
+          (backendKind !== "herdr_core" || (p.kite_record === id && p.foreground_known))
+        )
+          pane = oldPane;
       } catch (error) {
         check(
           error instanceof Error && error.message.includes("not_found"),
@@ -936,6 +975,7 @@ export async function sessionOpen(
       const created = await api(binary, "workspace.create", {
         cwd: record.cwd ?? null,
         label: name,
+        ...(backendKind === "herdr_core" ? { kite_record: id } : {}),
         focus: false,
       });
       pane = string(object(created.root_pane).pane_id);
@@ -951,6 +991,7 @@ export async function sessionOpen(
     if (provider === "codex") {
       let info: Registry;
       if (owner && owner.pane !== pane) {
+        check(!existsSync(registryPath(pane)), "new terminal already has a registered owner");
         atomic(registryPath(pane), { ...owner, pane });
         info = readRegistry(pane);
       } else info = await ensure(pane, binary, record.cwd ?? undefined);
@@ -1001,11 +1042,32 @@ export async function sessionOpen(
               : "";
         check(/^[a-zA-Z0-9_-]+$/.test(value), "invalid Claude session ID");
         args = ["--resume", value];
+        if (backendKind === "herdr_core")
+          reference = { source: "hc:claude", agent: "claude", kind: "id", value };
+      } else if (backendKind === "herdr_core") {
+        const value = crypto.randomUUID();
+        reference = { source: "hc:claude", agent: "claude", kind: "id", value };
+        args = ["--session-id", value];
       }
     }
     let started = object(
-      (await api(binary, "agent.start", { pane_id: pane, name, kind: provider, args })).agent,
+      (
+        await api(binary, "agent.start", {
+          pane_id: pane,
+          name,
+          kind: provider,
+          args,
+          ...(backendKind === "herdr_core" ? { kite_record: id } : {}),
+        })
+      ).agent,
     );
+    if (provider === "claude" && backendKind === "herdr_core" && reference) {
+      await api(binary, "pane.report_agent_session", {
+        pane_id: pane,
+        agent: provider,
+        agent_session_id: reference.value,
+      });
+    }
     const startedRuntime = runtimeAttachmentFromAgent(binary, started, pane, reference?.value);
     await patchSession(id, {
       terminal_id: string(started.terminal_id),
@@ -1019,6 +1081,10 @@ export async function sessionOpen(
         try {
           await bind(pane, binary, reference?.value);
         } catch {
+          if (backendKind === "herdr_core") {
+            await sleep(200);
+            continue;
+          }
           /* TUI may still be bootstrapping */
         }
       const current = array((await api(binary, "agent.list", {})).agents)
@@ -1028,6 +1094,12 @@ export async function sessionOpen(
         started = current;
         if (current.agent_session) {
           const parsedRef = parseReference(current.agent_session);
+          if (backendKind === "herdr_core" && reference) {
+            check(
+              sameCanonicalReference(reference, parsedRef),
+              "Core returned a different provider thread",
+            );
+          }
           const currentRuntime = runtimeAttachmentFromAgent(
             binary,
             current,
@@ -1035,7 +1107,8 @@ export async function sessionOpen(
             parsedRef?.value,
           );
           await patchSession(id, {
-            reference: parsedRef,
+            reference:
+              reference && sameCanonicalReference(reference, parsedRef) ? reference : parsedRef,
             ...(currentRuntime ? { runtime: currentRuntime } : {}),
           });
           if (prepared) await ready(prepared);
@@ -1044,6 +1117,10 @@ export async function sessionOpen(
       }
       await sleep(200);
     }
+    check(
+      backendKind !== "herdr_core",
+      "Core launch was not confirmed; inspect the terminal before retrying",
+    );
     return opened(started);
   });
 }

@@ -272,7 +272,11 @@ pub fn ensure_base_user_units(
 ) -> Result<(PathBuf, PathBuf, bool)> {
     let mut created_any = false;
     let user_herdr = home.join(".config/systemd/user").join(HERDR_UNIT_NAME);
-    let herdr_unit = if user_herdr.exists() {
+    let herdr_unit = if user_herdr.exists()
+        || matches!(
+            herdr_bin.file_name().and_then(|s| s.to_str()),
+            Some("hc" | "herdr-core" | "none")
+        ) {
         user_herdr
     } else if !herdr_bin.starts_with(home)
         && let Some(existing) = systemd_unit_exists(home, HERDR_UNIT_NAME)

@@ -12,7 +12,7 @@ import {
   unlinkSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { array, check, type ObjectValue, object, parse, string } from "@kite/protocol";
 import { atomicBytes, sha256, sleep } from "@kite/runtime";
@@ -29,6 +29,8 @@ export interface InstallOptions {
   enable?: boolean;
   migrateNode?: boolean;
   skillDirs?: string[];
+  terminalBackend?: string;
+  terminalPath?: string;
 }
 export interface InstallDependencies {
   run?: Command;
@@ -126,7 +128,35 @@ export function configuration(
   home: string,
   which = Bun.which,
   environment: NodeJS.ProcessEnv = process.env,
+  mode = "auto",
+  terminalPath?: string,
 ): ObjectValue {
+  check(["auto", "herdr", "hc", "none"].includes(mode), "invalid terminal backend");
+  const configureTerminal = (config: ObjectValue) => {
+    if (mode === "auto") return config;
+    const other = array(config.services)
+      .map(object)
+      .filter((s) => s.name !== "Herdr");
+    if (mode === "none") return { ...config, herdr: "none", services: other };
+    const binary =
+      terminalPath ||
+      (mode === "hc"
+        ? which("herdr-core") || which("hc")
+        : which("herdr") || join(home, ".local/bin/herdr"));
+    check(binary && isAbsolute(binary) && existsSync(binary), "terminal backend is not installed");
+    check(
+      (mode === "hc") === ["hc", "herdr-core"].includes(basename(binary)),
+      "terminal backend path mismatch",
+    );
+    return {
+      ...config,
+      herdr: binary,
+      services:
+        mode === "hc"
+          ? other
+          : [{ name: "Herdr", unit: "herdr.service", external: true }, ...other],
+    };
+  };
   const path = join(home, ".config/kite/node.json"),
     bun = which("bun");
   check(bun, "install Bun 1.3.14 or newer before installing the host");
@@ -135,10 +165,10 @@ export function configuration(
     delete value.python;
     value.bun ??= realpathSync(bun);
     value.backend = join(home, ".local/lib/kite/host.js");
-    return unifyConfiguration(value, home, which);
+    return configureTerminal(unifyConfiguration(value, home, which));
   }
   const herdr = which("herdr") || join(home, ".local/bin/herdr");
-  check(existsSync(herdr), "install Herdr first");
+  if (mode === "auto") check(existsSync(herdr), "install Herdr first");
   const env: Record<string, string> = {
     PATH: `${dirname(bun)}:${home}/.local/bin:${home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin`,
     XDG_RUNTIME_DIR: environment.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.()}`,
@@ -153,23 +183,25 @@ export function configuration(
     const value = environment[key];
     if (typeof value === "string" && value.trim()) env[key] = value;
   }
-  return unifyConfiguration(
-    {
-      node_id: crypto.randomUUID(),
-      machine: "",
-      socket: join(home, ".local/state/kite/node/host.sock"),
-      backend: join(home, ".local/lib/kite/host.js"),
-      herdr,
-      bun: realpathSync(bun),
-      systemctl: which("systemctl") || "/usr/bin/systemctl",
-      environment: env,
-      services: [
-        { name: "Herdr", unit: "herdr.service", external: true },
-        { name: "Sunshine", unit: "app-dev.lizardbyte.app.Sunshine.service", external: true },
-      ],
-    },
-    home,
-    which,
+  return configureTerminal(
+    unifyConfiguration(
+      {
+        node_id: crypto.randomUUID(),
+        machine: "",
+        socket: join(home, ".local/state/kite/node/host.sock"),
+        backend: join(home, ".local/lib/kite/host.js"),
+        herdr,
+        bun: realpathSync(bun),
+        systemctl: which("systemctl") || "/usr/bin/systemctl",
+        environment: env,
+        services: [
+          { name: "Herdr", unit: "herdr.service", external: true },
+          { name: "Sunshine", unit: "app-dev.lizardbyte.app.Sunshine.service", external: true },
+        ],
+      },
+      home,
+      which,
+    ),
   );
 }
 export async function install(
@@ -191,12 +223,22 @@ export async function install(
     object(parse((await run([binary, "version"], { timeout: 5000 })).stdout)).version,
   );
   check(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(version), "invalid release version");
-  const config = configuration(home, dependencies.which || Bun.which, environment),
+  const config = configuration(
+      home,
+      dependencies.which || Bun.which,
+      environment,
+      options.terminalBackend,
+      options.terminalPath,
+    ),
     services = array(config.services).map(object);
   check(
     services.every((s) => /^[A-Za-z0-9@_.][A-Za-z0-9@_.-]*\.service$/.test(string(s.unit))),
     "invalid service unit",
   );
+  if (options.terminalBackend === "hc") {
+    const probe = await run([string(config.herdr), "--version"], { timeout: 4000 });
+    check(/^hc [0-9]+\./.test(probe.stdout.trim()), "invalid Herdr Core installation");
+  }
   const socket = string(config.socket),
     nodeLink = join(home, ".local/bin/kite-node"),
     argv = [nodeLink, "--socket", socket];
@@ -280,6 +322,16 @@ export async function install(
     }
   }
   atomicBytes(configPath, Buffer.from(`${JSON.stringify(config, null, 2)}\n`));
+  if (options.terminalBackend === "hc" || options.terminalBackend === "none") {
+    // Restore the external unit's own ExecStart. A leftover service-exec drop-in
+    // would otherwise run the newly selected backend inside the legacy unit.
+    const dropIn = join(home, ".config/systemd/user/herdr.service.d/50-kite-configuration.conf");
+    if (
+      existsSync(dropIn) &&
+      readFileSync(dropIn, "utf8") === serviceLauncher(nodeLink, configPath, { name: "Herdr" })
+    )
+      unlinkSync(dropIn);
+  }
   for (const service of services) {
     if (service.name === "Sunshine" && !config.sunshine) continue;
     const launcher = serviceLauncher(nodeLink, configPath, service);
@@ -372,6 +424,8 @@ if (import.meta.main) {
       options: {
         binary: { type: "string" },
         "desktop-binary": { type: "string" },
+        "terminal-backend": { type: "string" },
+        "terminal-path": { type: "string" },
         "package-root": { type: "string" },
         enable: { type: "boolean" },
         "migrate-node": { type: "boolean" },
@@ -385,6 +439,8 @@ if (import.meta.main) {
           packageRoot: values["package-root"] || dirname(resolve(process.argv[1] || "")),
           ...(values.binary ? { binary: values.binary } : {}),
           ...(values["desktop-binary"] ? { desktopBinary: values["desktop-binary"] } : {}),
+          ...(values["terminal-backend"] ? { terminalBackend: values["terminal-backend"] } : {}),
+          ...(values["terminal-path"] ? { terminalPath: values["terminal-path"] } : {}),
           enable: values.enable || false,
           migrateNode: values["migrate-node"] || false,
           skillDirs: values["skill-dir"] || [],

@@ -7,7 +7,8 @@ exec runuser -u kite -- env XDG_RUNTIME_DIR=/run/user/1000 \
     DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
     DISPLAY=:0 XAUTHORITY=/run/kite/Xauthority \
     /bin/bash -euc '
-        for unit in kite-node.service herdr.service app-dev.lizardbyte.app.Sunshine.service kite-audio.service kite-desktop-session.service; do
+        if [[ -x /usr/local/bin/herdr ]]; then systemctl --user is-active --quiet herdr.service; fi
+        for unit in kite-node.service app-dev.lizardbyte.app.Sunshine.service kite-audio.service kite-desktop-session.service; do
             systemctl --user is-active --quiet "$unit"
         done
         xdpyinfo >/dev/null

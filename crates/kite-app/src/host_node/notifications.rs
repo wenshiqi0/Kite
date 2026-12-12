@@ -7,6 +7,7 @@ pub(super) struct Journal {
     ledger: Mutex<Ledger>,
     path: PathBuf,
     pub last_scan: AtomicU64,
+    pub core_connected: std::sync::atomic::AtomicBool,
 }
 #[derive(Deserialize)]
 struct Facts {
@@ -55,6 +56,7 @@ impl Journal {
             ledger: Mutex::new(ledger),
             path,
             last_scan: AtomicU64::new(0),
+            core_connected: false.into(),
         })
     }
     pub fn page(&self, after: Option<&str>) -> Result<Page> {
@@ -147,9 +149,103 @@ fn source_to_fact(source: SourceFact) -> Fact {
     }
 }
 
+// A single subscription per Node generation. Events are invalidations only:
+// after a reconnect, gap or missed snapshot we re-read the authoritative
+// inventory and provider state. No input, question or approval is replayed.
+async fn subscribe(node: &std::sync::Weak<Node>, wake: &tokio::sync::Notify) -> Result<()> {
+    let config = node
+        .upgrade()
+        .ok_or(Error::Protocol("node gone"))?
+        .config
+        .current()?;
+    if detect_terminal_backend(&config) != "herdr_core" {
+        return Ok(());
+    }
+    let path = effective_herdr_arg(&config);
+    let mut child = Command::new(&path)
+        .arg("connect")
+        .envs(&config.environment)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or(Error::Protocol("missing core input"))?;
+    let mut output = BufReader::new(
+        child
+            .stdout
+            .take()
+            .ok_or(Error::Protocol("missing core output"))?,
+    );
+    json_line(
+        &mut input,
+        &json!({"jsonrpc":"2.0","id":1,"method":"events.subscribe","params":{}}),
+    )
+    .await?;
+    let first = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_json_bounded(&mut output, 4 * 1024 * 1024),
+    )
+    .await
+    .map_err(|_| Error::Protocol("Core subscription timed out"))??;
+    if first["id"] != 1
+        || !first["result"]["terminals"].is_array()
+        || !first["result"]["seq"].is_u64()
+    {
+        return Err(Error::Protocol("invalid Core snapshot"));
+    }
+    if let Some(n) = node.upgrade() {
+        n.notification_journal()?
+            .core_connected
+            .store(true, Ordering::Relaxed);
+    }
+    wake.notify_one();
+    loop {
+        let message = tokio::time::timeout(
+            Duration::from_secs(60),
+            read_json_bounded(&mut output, 4 * 1024 * 1024),
+        )
+        .await
+        .map_err(|_| Error::Protocol("Core heartbeat timed out"))??;
+        let Some(n) = node.upgrade() else {
+            return Ok(());
+        };
+        if n.draining() || effective_herdr_arg(&n.config.current()?) != path {
+            return Ok(());
+        }
+        match message["method"].as_str() {
+            Some("event" | "missed") => wake.notify_one(),
+            Some("heartbeat") => {}
+            _ => return Err(Error::Protocol("invalid Core event")),
+        }
+    }
+}
+
 pub(super) fn start(node: &Arc<Node>) -> Watch {
     let node = Arc::downgrade(node);
     Watch(tokio::spawn(async move {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let subscriber = node.clone();
+        let events = wake.clone();
+        let _subscription = Watch(tokio::spawn(async move {
+            loop {
+                let _ = subscribe(&subscriber, &events).await;
+                let Some(n) = subscriber.upgrade() else {
+                    return;
+                };
+                if let Some(journal) = &n.notifications {
+                    journal.core_connected.store(false, Ordering::Relaxed);
+                }
+                if n.draining() {
+                    return;
+                }
+                drop(n);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }));
         loop {
             let Some(node) = node.upgrade() else { return };
             let observation = node.observation_gate.read().await;
@@ -183,7 +279,11 @@ pub(super) fn start(node: &Arc<Node>) -> Watch {
             }
             drop(observation);
             drop(node);
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // Harnesses and app-server changes can occur without a PTY event.
+            tokio::select! {
+                _=wake.notified()=>tokio::time::sleep(Duration::from_millis(200)).await,
+                _=tokio::time::sleep(Duration::from_secs(2))=>{}
+            }
         }
     }))
 }

@@ -203,3 +203,39 @@ test("first-time configuration adopts desktop environment and seeded Sunshine se
     settings: { capture: "x11", encoder: "vaapi", port: "47989" },
   });
 });
+
+test("Core, none and TUI selection preserve host identity and external services", () => {
+  const f = fixture();
+  const input = {
+    configuration_version: 1,
+    node_id: "stable",
+    socket: "/private/host",
+    herdr: "/old/herdr",
+    services: [
+      { name: "Herdr", unit: "herdr.service", external: true },
+      { name: "Sunshine", unit: "sunshine.service", external: true },
+    ],
+    environment: {},
+  };
+  writeFileSync(f.config, JSON.stringify(input));
+  const core = join(f.home, ".local/bin/herdr-core");
+  const tui = join(f.home, ".local/bin/herdr");
+  writeFileSync(core, "");
+  writeFileSync(tui, "");
+  const which = (name: string) => (name === "bun" ? process.execPath : null);
+  const next = configuration(f.home, which, {}, "hc", core);
+  expect(next).toMatchObject({ node_id: "stable", herdr: core, services: [input.services[1]] });
+  writeFileSync(f.config, JSON.stringify(next));
+  expect(configuration(f.home, which, {})).toEqual(next);
+  expect(configuration(f.home, which, {}, "none")).toMatchObject({
+    node_id: "stable",
+    herdr: "none",
+    services: [input.services[1]],
+  });
+  expect(configuration(f.home, which, {}, "herdr", tui)).toMatchObject({
+    node_id: "stable",
+    herdr: tui,
+    services: input.services,
+  });
+  expect(() => configuration(f.home, which, {}, "hc", tui)).toThrow("mismatch");
+});

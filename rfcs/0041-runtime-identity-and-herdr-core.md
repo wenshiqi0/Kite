@@ -1,6 +1,6 @@
 # RFC 0041：会话身份与终端运行时解耦及 `herdr-core` 双模兼容
 
-> 编号：0041 · 状态：Phase 1（双模与解耦）已实现 · 创建：2026-12-08
+> 编号：0041 · 状态：Phase 2 主机端试点 · 创建：2026-12-08
 > 相关：[RFC 0032](0032-antigravity-acp.md)、[RFC 0033](0033-cross-provider-async-session-control.md)、[RFC 0034](0034-resource-aware-session-placement.md)
 
 ## 背景
@@ -88,6 +88,8 @@ Kite 早期假设所有非受管终端代理（Codex、Claude）都运行在 Her
 
 ### 4. `herdr-core`（`herdr-core` / `hc`）适配器契约
 
+**当前主机路径**。Node 通告 `terminalBridgeApi=1` 时，客户端统一经 Node 查询经 owner 校正的终端清单、进程信息及读写终端。主机通过 `hc connect` 的 `terminal.list` 获取全量终端，常驻的 `events.subscribe` 订阅驱动通知刷新。已有客户端及旧版主机保留下面的 CLI 路径。
+
 Host 侧 `packages/providers/src/terminal-backend.ts` 与 Core 侧 `crates/kite-herdr` 对齐经实机 `herdr-core 0.1.23` 核验的统一 CLI 契约（优先探测官方安装路径 `herdr-core`，其次 `hc`）：
 
 - 能力探测：`herdr-core --version` / `hc --version`（4 秒超时，匹配 `hc <semver>`）
@@ -114,7 +116,7 @@ Host 侧 `packages/providers/src/terminal-backend.ts` 与 Core 侧 `crates/kite-
 ## 演进与迁移路径
 
 1. **Phase 1（Wave 2，当前已落地）**：双模适配 + `runtime` 附着字段 + 跨源规范匹配与删除围栏 + 无 Herdr 模式可用；对所有既有 `herdr 0.9.5` 主机 100% 向后兼容。
-2. **Phase 2（后续）**：接入 `herdr-core` 原生 PTY 流式附着（替代终端透传对 Herdr TUI 的依赖）与 `kite-setup host --terminal-backend auto|herdr|hc|none` 配置项。
+2. **Phase 2（主机端试点）**。实现 Node 身份核验、原生清单与事件、Kite CLI 的只读观察和交互附着、安装器后端选择。图形客户端内部的完整 PTY 模拟器独立规划。见[切换与回退](../docs/herdr-core.md)。
 3. **Phase 3（长期）**：在 `herdr-core` 稳定普及后将 `herdr_tui` 标记为兼容维护模式，逐步收敛历史 `pane_id` / `workspace_id` 字段读取逻辑至 `runtime`。
 
 ## 备选方案

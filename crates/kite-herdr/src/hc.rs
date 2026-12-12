@@ -32,6 +32,7 @@ enum TerminalDetail {
 pub struct HcClient {
     session: Arc<Session>,
     hc_path: String,
+    pub(crate) bridge: Option<Arc<crate::api::Api>>,
 }
 
 impl HcClient {
@@ -39,6 +40,17 @@ impl HcClient {
         Self {
             session,
             hc_path: hc_path.to_owned(),
+            bridge: None,
+        }
+    }
+
+    /// A capable Node verifies owner/thread identities before returning a terminal.
+    pub fn with_node(session: Arc<Session>, hc_path: &str) -> Self {
+        let bridge = Some(Arc::new(crate::api::Api::new(session.clone(), hc_path)));
+        Self {
+            session,
+            hc_path: hc_path.into(),
+            bridge,
         }
     }
 
@@ -78,6 +90,9 @@ impl HcClient {
     }
 
     pub async fn agents(&self) -> Result<Vec<Agent>, ApiError> {
+        if let Some(api) = &self.bridge {
+            return api.agents().await;
+        }
         let output = self.exec_hc("ls --json", &[]).await?;
         if output.exit_status != Some(0) {
             return Err(ApiError::Remote {
@@ -170,6 +185,9 @@ impl HcClient {
 
     pub async fn read_agent(&self, target: &str) -> Result<String, ApiError> {
         let handle = normalize_handle(target)?;
+        if let Some(api) = &self.bridge {
+            return api.read_agent(&format!("hc:{handle}")).await;
+        }
         let output = self.exec_hc(&format_read_args(handle), &[]).await?;
         if output.exit_status != Some(0) {
             return Err(ApiError::Remote {
@@ -187,6 +205,9 @@ impl HcClient {
     pub async fn prompt_agent(&self, target: &str, text: &str) -> Result<(), ApiError> {
         let handle = normalize_handle(target)?;
         validate_prompt(text)?;
+        if let Some(api) = &self.bridge {
+            return api.prompt_agent(&format!("hc:{handle}"), text).await;
+        }
         // `herdr-core` `send` pastes text and presses Enter; `--` prevents text
         // starting with `-` from being parsed by clap as a flag.
         let output = self.exec_hc(&format_send_args(handle, text), &[]).await?;
@@ -202,6 +223,9 @@ impl HcClient {
     pub async fn send_keys(&self, target: &str, keys: &[String]) -> Result<(), ApiError> {
         let handle = normalize_handle(target)?;
         validate_keys(keys)?;
+        if let Some(api) = &self.bridge {
+            return api.send_keys(&format!("hc:{handle}"), keys).await;
+        }
         let output = self.exec_hc(&format_keys_args(handle, keys), &[]).await?;
         if output.exit_status != Some(0) {
             return Err(ApiError::Remote {

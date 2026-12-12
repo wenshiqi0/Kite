@@ -611,6 +611,35 @@ esac
     expect(emptyFact.idle).toBe(true);
     expect(emptyFact.persisted).toBe(true);
 
+    // Core still lists the shell after the foreground program has exited.
+    // A shell is idle only with confirmed process information.
+    const hc = join(root, "herdr-core");
+    const corePane = "hc:t9";
+    writeFileSync(
+      registryPath(corePane),
+      JSON.stringify({
+        protocol: 1,
+        pane: corePane,
+        socket,
+        pid: child.pid,
+        start_ticks: ticks,
+        last_open_ms: 1000,
+      }),
+    );
+    const coreRecord = { ...emptySubtask, pane_id: corePane };
+    const shellRows = [{ pane_id: corePane, agent: null, launch_pending: false }];
+    for (const known of [true, false]) {
+      const info = {
+        state: "live",
+        pid: 23,
+        ...(known ? { foreground: { name: "sh", pid: 23 } } : {}),
+      };
+      writeFileSync(hc, `#!/bin/sh\necho '${JSON.stringify(info)}'\n`, { mode: 0o700 });
+      const snap = await codexLifecycleFact(coreRecord, hc, shellRows);
+      expect(snap.idle).toBe(known);
+      expect(snap.tui_pid).toBeNull();
+    }
+
     // Case 2: Archived parent with owned native subagent loaded & idle
     loadedThreads = [parentThread, subagentThread];
     threadStatuses = { [parentThread]: "idle", [subagentThread]: "idle" };

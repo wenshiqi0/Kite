@@ -33,9 +33,18 @@ pub struct History {
 }
 
 pub fn key(reference: &AgentSession) -> String {
+    // Keep the original TUI cache and settings key when a native thread moves.
+    let source = if reference.kind == "id"
+        && matches!(reference.agent.as_str(), "codex" | "claude")
+        && is_portable_source(&reference.source)
+    {
+        format!("herdr:{}", reference.agent)
+    } else {
+        reference.source.clone()
+    };
     crate::fingerprint(&format!(
         "{}:{}:{}:{}",
-        reference.source, reference.agent, reference.kind, reference.value
+        source, reference.agent, reference.kind, reference.value
     ))
 }
 
@@ -710,6 +719,9 @@ mod transport_tests {
             ..harness.clone()
         };
 
+        assert_eq!(key(&herdr_codex), key(&hc_codex));
+        assert_eq!(key(&herdr_codex), key(&kite_codex));
+        assert_eq!(key(&herdr_claude), key(&hc_claude));
         assert!(references_match(&herdr_codex, &hc_codex));
         assert!(references_match(&herdr_codex, &kite_codex));
         assert!(references_match(&hc_codex, &kite_codex));

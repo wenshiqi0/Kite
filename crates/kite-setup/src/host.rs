@@ -3,7 +3,7 @@
 
 use crate::{
     Result, SetupError, atomic_write,
-    deps::{ensure_bun, ensure_herdr},
+    deps::{ensure_bun, ensure_core, ensure_herdr},
     expand_tilde, extract_tar_gz, http_get_bytes, parse_sha256sums, random_hex, run_cmd,
     sha256_file,
     sunshine::{
@@ -29,6 +29,7 @@ pub const DEFAULT_ACP_PORT: u16 = 49940;
 
 #[derive(Debug, Clone)]
 pub struct HostSetupOptions {
+    pub terminal_backend: String,
     pub repo: String,
     pub version: Option<String>,
     pub archive: Option<PathBuf>,
@@ -48,6 +49,7 @@ pub struct HostSetupOptions {
 impl Default for HostSetupOptions {
     fn default() -> Self {
         Self {
+            terminal_backend: "auto".into(),
             repo: DEFAULT_GITHUB_REPO.to_string(),
             version: None,
             archive: None,
@@ -354,7 +356,33 @@ fn self_install_setup_binary(home: &Path) -> Result<Option<PathBuf>> {
 pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
     let home = user_home()?;
     let (bun_path, bun_version, bun_installed) = ensure_bun(&home, false)?;
-    let (herdr_path, herdr_version, herdr_installed) = ensure_herdr(&home, false)?;
+    let saved = fs::read(home.join(".config/kite/node.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v["herdr"].as_str().map(PathBuf::from));
+    let mode = match options.terminal_backend.as_str() {
+        "auto" => match saved
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+        {
+            Some("hc" | "herdr-core") => "hc",
+            Some("none") => "none",
+            _ => "herdr",
+        },
+        s @ ("herdr" | "hc" | "none") => s,
+        _ => return Err(SetupError::Config("invalid terminal backend".into())),
+    };
+    let (herdr_path, herdr_version, herdr_installed) = match mode {
+        "hc" if options.terminal_backend == "auto"
+            && saved.as_ref().is_some_and(|p| p.is_file()) =>
+        {
+            (saved.unwrap(), "existing".into(), false)
+        }
+        "hc" => ensure_core(&home)?,
+        "none" => (PathBuf::from("none"), "disabled".into(), false),
+        _ => ensure_herdr(&home, false)?,
+    };
 
     let setup_binary = if options.self_install {
         self_install_setup_binary(&home)?.map(|p| p.to_string_lossy().into_owned())
@@ -364,7 +392,8 @@ pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
 
     let prepared_sunshine = if options.skip_sunshine {
         let herdr_unit = home.join(".config/systemd/user").join(HERDR_UNIT_NAME);
-        if !herdr_unit.exists()
+        if mode == "herdr"
+            && !herdr_unit.exists()
             && !Path::new("/etc/systemd/user")
                 .join(HERDR_UNIT_NAME)
                 .exists()
@@ -416,6 +445,15 @@ pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
         let install_js = staging.join("install.js");
         let install_js_str = install_js.to_string_lossy().into_owned();
         let mut args = vec![install_js_str.as_str(), "--enable"];
+        let terminal_path = herdr_path.to_string_lossy();
+        if options.terminal_backend != "auto" || mode != "herdr" {
+            args.extend([
+                "--terminal-backend",
+                mode,
+                "--terminal-path",
+                terminal_path.as_ref(),
+            ]);
+        }
         if options.migrate_node {
             args.push("--migrate-node");
         }

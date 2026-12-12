@@ -261,6 +261,17 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
             .unwrap_or(default_path(".local/state/kite/node/host.sock")?);
         let command = args.first().map(String::as_str).unwrap_or("status");
         match command {
+            "terminal" if args.len()==3 && matches!(args[1].as_str(), "attach"|"observe") => {
+                use std::os::unix::process::CommandExt;
+                let status=rpc(&socket,NodeRequest::new("status")).await?;
+                if status["terminalBackend"]!="herdr_core" {return Err(Error::Config("terminal attach requires Herdr Core"));}
+                let path=status["configuration"]["herdr"]["executable"].as_str().ok_or(Error::Config("Core unavailable"))?;
+                let target=kite_herdr::hc::normalize_handle(&args[2]).map_err(|_|Error::Config("invalid terminal address"))?;
+                let mut attach=std::process::Command::new(path);
+                attach.arg("attach");
+                if args[1]=="observe"{attach.arg("--observe");}
+                Err(attach.args(["--",target]).exec().into())
+            }
             "version" | "--version" => {
                 println!(
                     "{}",
@@ -901,6 +912,14 @@ impl Node {
                     .or_else(|| host_push.problem.clone());
                 let terminal_backend = detect_terminal_backend(&config);
                 let mut status = json!({"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_tui","herdr_core","none"],"terminalBackend":terminal_backend,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
+                status["terminalBridgeApi"] = 1.into();
+                if terminal_backend == "herdr_core" {
+                    status["coreEventsConnected"] = json!(
+                        self.notifications
+                            .as_ref()
+                            .is_some_and(|journal| journal.core_connected.load(Ordering::Relaxed))
+                    );
+                }
                 status["machine"] = machine.into();
                 status["configurationApi"] = 1.into();
                 let mut public_cfg = config.public_configuration()?;

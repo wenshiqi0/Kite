@@ -10,6 +10,7 @@ import {
   UUID,
 } from "@kite/protocol";
 import { run } from "@kite/runtime";
+import { hcInventory, hcRequest, localForeground } from "./herdr-core";
 
 export type TerminalBackendKind = "herdr_tui" | "herdr_core" | "none";
 export type RuntimeBackendKind = "herdr_tui" | "herdr_core" | "kite_harness" | "direct";
@@ -211,6 +212,18 @@ function normalizeHcStatus(rawStatus: unknown, rawState?: unknown): string {
 }
 
 function inferHcAgent(entry: ObjectValue): "codex" | "claude" | null {
+  // Labels survive program exit and must never turn an idle shell into a live agent.
+  if (
+    entry.foreground &&
+    typeof entry.foreground === "object" &&
+    !Array.isArray(entry.foreground)
+  ) {
+    const fg = object(entry.foreground);
+    const name = optionalString(fg.name).split("/").at(-1) || "";
+    if (["bash", "sh", "fish", "zsh", "dash", "nu"].includes(name)) return null;
+    const current = knownHcProvider(name);
+    if (current) return current;
+  }
   if (entry.status && typeof entry.status === "object" && !Array.isArray(entry.status)) {
     const app = knownHcProvider(optionalString(object(entry.status).app));
     if (app) return app;
@@ -253,15 +266,6 @@ function inferHcAgent(entry: ObjectValue): "codex" | "claude" | null {
   return null;
 }
 
-function parseHcListPayload(raw: unknown): ObjectValue[] {
-  if (Array.isArray(raw)) return raw.map(object);
-  const obj = object(raw);
-  if (Array.isArray(obj.terminals)) return obj.terminals.map(object);
-  if (Array.isArray(obj.sessions)) return obj.sessions.map(object);
-  if (Array.isArray(obj.agents)) return obj.agents.map(object);
-  return [];
-}
-
 function normalizeHcTerminal(entry: ObjectValue): ObjectValue | undefined {
   // Real `herdr-core 0.1.23` (`hc ls --json` / `hc get --json`) uses `"address": "t1"`.
   const rawId = optionalString(
@@ -271,6 +275,7 @@ function normalizeHcTerminal(entry: ObjectValue): ObjectValue | undefined {
   if (!HC_ID.test(id)) return undefined;
   const handle = `hc:${id}`;
   const workspaceId = optionalString(entry.workspace_id || entry.session).trim() || "hc";
+  if (!entry.foreground && entry.state === "live") entry.foreground = localForeground(entry);
   const agent = inferHcAgent(entry);
   const cwd = optionalString(entry.cwd) || null;
   const title = optionalString(entry.title) || null;
@@ -380,51 +385,36 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
       : {};
 
   if (method === "agent.list") {
-    const { code, stdout, stderr } = await run([binary, "ls", "--json"], {
-      timeout: 8000,
-      allowFailure: true,
-    });
-    if (code !== 0) {
-      const detail = parseHcErrorDetail(stdout, stderr);
-      return {
-        id,
-        error: {
-          code: detail.kind || "hc_error",
-          message: detail.message || `hc ls exited ${code}`,
-        },
-      };
-    }
-    const entries = parseHcListPayload(JSON.parse(stdout.toString("utf8") || "{}"));
-    // Real `hc ls --json` omits `labels`, `foreground`, and object `status`; enrich live
-    // terminals with `hc get <addr> --json` (bounded to 64 live entries) so Kite-launched
-    // agents retain provider/session identity and foreground process facts.
-    const enriched = await Promise.all(
-      entries.slice(0, 64).map(async (entry) => {
-        const state = optionalString(entry.state).trim().toLowerCase();
-        const rawId = optionalString(
-          entry.address || entry.id || entry.terminal_id || entry.session_id,
-        ).trim();
-        const cleanId = rawId.startsWith("hc:") ? rawId.slice("hc:".length) : rawId;
-        const alreadyDetailed =
-          entry.labels !== undefined && (entry.foreground !== undefined || state === "finished");
-        if (state === "finished" || alreadyDetailed || !HC_ID.test(cleanId)) return entry;
-        const got = await run([binary, "get", cleanId, "--json"], {
-          timeout: 3000,
-          allowFailure: true,
-        });
-        if (got.code !== 0) return entry;
-        try {
-          const detail = object(JSON.parse(got.stdout.toString("utf8") || "{}") as unknown);
-          return { ...entry, ...detail };
-        } catch {
-          return entry;
-        }
-      }),
-    );
-    const agents = enriched
+    const agents = (await hcInventory(binary))
       .map(normalizeHcTerminal)
       .filter((item): item is ObjectValue => item !== undefined);
-    return { id, result: { agents } };
+    return { id, result: { type: "agent_list", agents } };
+  }
+
+  if (["agent.read", "pane.read", "agent.prompt", "agent.send_keys"].includes(method)) {
+    const terminal = hcRawId(string(params.target ?? params.pane_id));
+    if (method.endsWith(".read")) {
+      const read = await hcRequest(binary, "terminal.read", {
+        terminal,
+        lines: method === "agent.read" ? 120 : 80,
+      });
+      return { id, result: { read: { text: string(read.text) } } };
+    }
+    if (method === "agent.prompt") {
+      const text = string(params.text);
+      check(!text.includes("\0") && Buffer.byteLength(text) <= 65536, "invalid Core prompt");
+      await hcRequest(binary, "terminal.send", { terminal, text, wait: false });
+    } else {
+      const keys = array(params.keys).map(string);
+      check(
+        keys.length > 0 &&
+          keys.length <= 16 &&
+          keys.every((k) => /^[A-Za-z0-9_+][A-Za-z0-9_+-]{0,31}$/.test(k)),
+        "invalid Core keys",
+      );
+      await hcRequest(binary, "terminal.keys", { terminal, keys });
+    }
+    return { id, result: { type: "ok" } };
   }
 
   if (method === "pane.process_info") {
@@ -448,7 +438,9 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
         id,
         error: {
           code: isNotFound ? "not_found" : detail.kind || "hc_error",
-          message: detail.message || `herdr-core terminal ${rawId} not_found`,
+          message:
+            detail.message ||
+            (isNotFound ? "Core terminal not_found" : "Core terminal inspection failed"),
         },
       };
     }
@@ -460,10 +452,11 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
       };
     }
     const shellPid = Number(info.pid ?? info.shell_pid ?? 0);
+    check(Number.isSafeInteger(shellPid) && shellPid > 1, "missing Core terminal PID");
     const fg =
       info.foreground && typeof info.foreground === "object" && !Array.isArray(info.foreground)
         ? object(info.foreground)
-        : undefined;
+        : localForeground(info);
     const fgPid = fg
       ? Number(fg.pid ?? shellPid)
       : Number(info.foreground_process_group_id ?? shellPid);
@@ -484,6 +477,9 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
       result: {
         process_info: {
           shell_pid: shellPid,
+          kite_record: optionalString(object(info.labels ?? {}).kite_record),
+          foreground_known: Boolean(fg || info.foreground_process_group_id),
+
           foreground_process_group_id: fgPid,
           foreground_processes: fgProcs,
           ...(cwd ? { cwd } : {}),
@@ -500,10 +496,19 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
       check(!hasControlChar(cwd), "invalid workspace cwd");
       baseArgv.push("--cwd", cwd);
     }
+    const owner = optionalString(params.kite_record);
+    if (owner) {
+      check(/^[a-f0-9]{32,64}$/.test(owner), "invalid Kite terminal owner");
+      baseArgv.push("--label", `kite_record=${owner}`, "--rm");
+    }
     const namedArgv = [...baseArgv];
     if (label) {
       check(!hasControlChar(label), "invalid workspace label");
       namedArgv.push("--name", normalizeHcName(label));
+    }
+    if (owner) {
+      // A private POSIX shell gives agent.start a known quoting and exit contract.
+      for (const argv of [baseArgv, namedArgv]) argv.push("--", "/bin/sh");
     }
     let result = await run(namedArgv, { timeout: 8000, allowFailure: true });
     if (result.code !== 0 && label) {
@@ -546,7 +551,24 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
     const kind = string(params.kind);
     check(kind === "codex" || kind === "claude", "unsupported herdr-core agent kind");
     const args = array(params.args ?? []).map(string);
-    const line = [kind, ...args].map(shellQuote).join(" ");
+    const owner = optionalString(params.kite_record);
+    if (owner) {
+      let info = await hcRequest(binary, "terminal.get", { terminal: rawId });
+      for (let retry = 0; !info.foreground && retry < 20; retry++) {
+        await Bun.sleep(100);
+        info = await hcRequest(binary, "terminal.get", { terminal: rawId });
+      }
+      const fg = object(info.foreground ?? {});
+      check(
+        object(info.labels ?? {}).kite_record === owner &&
+          info.state === "live" &&
+          info.pid === fg.pid &&
+          Array.isArray(info.argv) &&
+          info.argv[0] === "/bin/sh",
+        "Core terminal ownership or foreground changed",
+      );
+    }
+    const line = [kind, ...args].map(shellQuote).join(" ") + (owner ? "; exit" : "");
     // Real `hc send --json <t> -- <text>` pastes text and presses Enter; `--` shields leading `-`.
     const sent = await run([binary, "send", "--json", rawId, "--", line], {
       timeout: 8000,
@@ -565,6 +587,7 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
     return {
       id,
       result: {
+        type: "agent_started",
         agent: {
           terminal_id: pane,
           pane_id: pane,
@@ -595,7 +618,7 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
     const agent = optionalString(params.agent);
     const sessionId = optionalString(params.agent_session_id);
     if (isHerdrCoreHandle(pane) && (agent === "codex" || agent === "claude") && sessionId) {
-      await run(
+      const written = await run(
         [
           binary,
           "label",
@@ -606,6 +629,7 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
         ],
         { timeout: 5000, allowFailure: true },
       );
+      check(written.code === 0, "Core session label failed");
     }
     return { id, result: { type: "ok" } };
   }

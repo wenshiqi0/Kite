@@ -91,6 +91,13 @@ async fn command(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     bounded_output_with_timeout(c, Duration::from_secs(8)).await
 }
 async fn herdr_running(path: &Path) -> bool {
+    if is_herdr_core_name(path) {
+        return command(path, &["server", "status", "--json"])
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|v| v["pid"].is_u64());
+    }
     command(path, &["status", "server", "--json"])
         .await
         .ok()
@@ -121,7 +128,13 @@ pub(super) async fn sunshine_ready() -> bool {
 async fn inspect() -> Result<Value> {
     let socket = default_path(".local/state/kite/node/host.sock")?;
     let node = rpc(&socket, NodeRequest::new("status")).await.ok();
-    let herdr = find("herdr");
+    let herdr = node
+        .as_ref()
+        .and_then(|n| n["configuration"]["herdr"]["executable"].as_str())
+        .map(PathBuf::from)
+        .or_else(|| find("herdr"))
+        .or_else(|| find("herdr-core"))
+        .or_else(|| find("hc"));
     let bun = find("bun");
     let hostname = command(Path::new("/usr/sbin/scutil"), &["--get", "LocalHostName"])
         .await
@@ -178,7 +191,14 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
     if !args.len().is_multiple_of(2) {
         return Err(Error::Config("host install accepts --herdr PATH"));
     }
-    let mut herdr = find("herdr");
+    let mut herdr = fs::read(default_path(".config/kite/node.json")?)
+        .ok()
+        .and_then(|v| serde_json::from_slice::<Config>(&v).ok())
+        .map(|c| c.herdr)
+        .filter(|p| p.is_file())
+        .or_else(|| find("herdr"))
+        .or_else(|| find("herdr-core"))
+        .or_else(|| find("hc"));
     let bun = find("bun");
     for pair in args.as_chunks::<2>().0 {
         match pair[0].as_str() {
@@ -192,7 +212,11 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
     let bun = fs::canonicalize(bun.ok_or(Error::Config("bundled Bun runtime is missing"))?)?;
     if !executable(&herdr)
         || !executable(&bun)
-        || command(&herdr, &["remote-api-bridge", "--check"]).await? != b"herdr-api-bridge-v1\n"
+        || if is_herdr_core_name(&herdr) {
+            !is_verified_herdr_core(&herdr)
+        } else {
+            command(&herdr, &["remote-api-bridge", "--check"]).await? != b"herdr-api-bridge-v1\n"
+        }
     {
         return Err(Error::Config("Herdr API bridge is unavailable"));
     }
@@ -325,7 +349,8 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
     }
     command(Path::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"), &["-f",installed_app.to_str().ok_or(Error::Config("invalid installed app path"))?]).await?;
     let installed_bin = installed_app.join("Contents/MacOS");
-    let herdr_external = herdr_running(&herdr).await && !loaded(HERDR).await;
+    let core = is_herdr_core_name(&herdr);
+    let herdr_external = core || (herdr_running(&herdr).await && !loaded(HERDR).await);
     let mut environment = existing
         .as_ref()
         .map(|c| c.environment.clone())
@@ -363,11 +388,15 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
         agent_memory_limit_bytes: crate::resources::default_agent_memory_limit(),
         source_path: None,
         push_service_account: existing.and_then(|c| c.push_service_account),
-        services: vec![Service {
-            name: "Herdr".into(),
-            unit: HERDR.into(),
-            external: herdr_external,
-        }],
+        services: if core {
+            vec![]
+        } else {
+            vec![Service {
+                name: "Herdr".into(),
+                unit: HERDR.into(),
+                external: herdr_external,
+            }]
+        },
         environment,
     };
     config.validate()?;
@@ -463,7 +492,9 @@ async fn enable() -> Result<Value> {
         return Err(Error::Config("host is not configured for launchd"));
     }
     for label in [HERDR, NODE] {
-        if label == HERDR && herdr_running(&config.herdr).await {
+        if label == HERDR
+            && (is_herdr_core_name(&config.herdr) || herdr_running(&config.herdr).await)
+        {
             continue;
         }
         command(

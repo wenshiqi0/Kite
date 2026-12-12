@@ -182,6 +182,12 @@ impl server::Handler for ShellHost {
                     assert_eq!(request["params"]["pane_id"], "w9:p2");
                     serde_json::json!({"type":"agent_started","agent":{"terminal_id":"term_900","agent":"codex","agent_status":"idle","workspace_id":"w9","tab_id":"w9:t1","pane_id":"w9:p2","revision":1,"interactive_ready":true}})
                 }
+                "agent.list" => {
+                    serde_json::json!({"type":"agent_list","agents":[{"terminal_id":"hc:t7","pane_id":"hc:t7","workspace_id":"hc","tab_id":"hc:t7","agent":"codex","agent_status":"idle","revision":1,"agent_session":{"source":"hc:codex","agent":"codex","kind":"id","value":"thread-a"}}]})
+                }
+                "pane.process_info" => serde_json::json!({"process_info":{"shell_pid":73}}),
+                "agent.read" => serde_json::json!({"read":{"text":"from the node"}}),
+                "agent.send_keys" | "agent.prompt" => serde_json::json!({"type":"ok"}),
                 method => panic!("unexpected test API method: {method}"),
             };
             session.data(channel, format!("{response}\n").into_bytes())?;
@@ -450,4 +456,47 @@ async fn failed_workspace_creation_is_reported_once_without_agent_launch() {
     let log = std::fs::read_to_string(host.home.path().join("api-requests.jsonl")).unwrap();
     assert_eq!(log.lines().count(), 1);
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn core_node_bridge_keeps_identity_and_validates_input_over_ssh() {
+    let (private, public) = client_key();
+    let host = TestHost::start(false, Some(public)).await;
+    let ssh = Arc::new(
+        Session::connect(&host.target(), &private, Some(&host.host_key_openssh()))
+            .await
+            .unwrap(),
+    );
+    let terminal = kite_herdr::TerminalClient::HerdrCore(Arc::new(
+        kite_herdr::HcClient::with_node(ssh, "/owned/herdr-core"),
+    ));
+    let agents = terminal.agents().await.unwrap();
+    assert_eq!(agents[0].agent_session.as_ref().unwrap().value, "thread-a");
+    assert_eq!(
+        terminal.api().unwrap().process_info("hc:t7").await.unwrap()["process_info"]["shell_pid"],
+        73
+    );
+    assert_eq!(terminal.read_agent("hc:t7").await.unwrap(), "from the node");
+    terminal
+        .prompt_agent("hc:t7", "--one\n第二行")
+        .await
+        .unwrap();
+    terminal
+        .send_keys("hc:t7", &["ctrl+c".into()])
+        .await
+        .unwrap();
+    assert!(
+        terminal
+            .send_keys("hc:t7", &["--bad".into()])
+            .await
+            .is_err()
+    );
+    let log = std::fs::read_to_string(host.home.path().join("api-requests.jsonl")).unwrap();
+    let req: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(req.len(), 5);
+    assert_eq!(req[3]["params"]["text"], "--one\n第二行");
+    assert_eq!(req[4]["params"]["target"], "hc:t7");
 }

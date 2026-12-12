@@ -321,7 +321,13 @@ impl<'a> Repository<'a> {
                     records.push(record);
                     records.last_mut().expect("record inserted")
                 };
-                record.reference = Some(reference.clone());
+                if record
+                    .reference
+                    .as_ref()
+                    .is_none_or(|old| !history::references_match(old, reference))
+                {
+                    record.reference = Some(reference.clone());
+                }
                 record.terminal_id = agent.terminal_id.clone();
                 record.pane_id = agent.pane_id.clone();
                 record.workspace_id = agent.workspace_id.clone();

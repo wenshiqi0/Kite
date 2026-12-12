@@ -228,7 +228,8 @@ impl TerminalClient {
     pub fn api(&self) -> Option<&Arc<Api>> {
         match self {
             Self::HerdrTui(api) => Some(api),
-            Self::HerdrCore(_) | Self::None => None,
+            Self::HerdrCore(hc) => hc.bridge.as_ref(),
+            Self::None => None,
         }
     }
 

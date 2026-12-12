@@ -212,6 +212,7 @@ async function terminateTerminal(
     if (error instanceof Error && error.message.includes("not_found")) return;
     throw error;
   }
+  check(info.foreground_known !== false, "terminal foreground is not confirmed");
   if (info.foreground_process_group_id === info.shell_pid) return;
   const agents = array((await api(binary, "agent.list", {})).agents).map(object);
   check(

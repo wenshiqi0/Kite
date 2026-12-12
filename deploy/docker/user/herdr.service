@@ -1,4 +1,5 @@
 [Unit]
+ConditionFileIsExecutable=/usr/local/bin/herdr
 Description=Persistent Herdr agent runtime
 Requires=kite-container-setup.service
 After=kite-container-setup.service
