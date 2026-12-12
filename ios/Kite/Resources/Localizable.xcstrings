@@ -66,7 +66,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "herdr 路径"
+            "value": "Herdr Core 路径"
           }
         }
       }
@@ -188,7 +188,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "主机上没找到 herdr。确认已经安装，或者在「herdr 路径」里填完整路径。"
+            "value": "主机上没找到 Herdr Core。确认已经安装，或者在「Herdr Core 路径」里填完整路径。"
           }
         }
       }
@@ -198,7 +198,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ 的 herdr 版本太旧，不支持 API 桥接，请在主机上升级 herdr。"
+            "value": "%@ 的 Herdr Core 版本不受支持，请在主机上升级。"
           }
         }
       }
@@ -288,7 +288,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "herdr 路径（可选，留空则自动查找）"
+            "value": "Herdr Core 路径（可选，留空则自动查找）"
           }
         }
       }

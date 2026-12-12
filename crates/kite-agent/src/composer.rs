@@ -352,7 +352,7 @@ impl Client {
                 break;
             }
         }
-        // The attached herdr TUI already owns this thread, including before its first
+        // The attached Codex app-server already owns this thread, including before its first
         // persisted turn. Never resume it through a second owner or require a rollout.
         let loaded = client.request("thread/loaded/list", json!({})).await?;
         if !loaded["data"]

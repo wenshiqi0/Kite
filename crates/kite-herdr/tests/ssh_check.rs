@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kite_herdr::{API_BRIDGE_CAPABILITY, CheckError, check_api_bridge};
+use kite_herdr::{CheckError, HERDR_CORE_CAPABILITY, check_herdr_core};
 use kite_ssh::{AuthRegistry, Session, SshError, Target};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{self, Auth, Msg, Session as ServerSession, VerifiedPublicKey};
@@ -18,15 +18,8 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
-const CURRENT_HERDR: &str = r#"#!/bin/sh
-case "$1" in
-    remote-api-bridge) [ "$2" = --check ] && echo herdr-api-bridge-v1 ;;
-    --version) echo "herdr 0.9.5" ;;
-esac
-"#;
-
-/// A herdr from before the API bridge existed: the check prints nothing.
-const OLD_HERDR: &str = "#!/bin/sh\nexit 2\n";
+const CURRENT_HERDR: &str = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'hc 0.1.23'\n";
+const OLD_HERDR: &str = "#!/bin/sh\necho 'unrelated binary'\n";
 
 struct TestHost {
     port: u16,
@@ -244,35 +237,32 @@ fn client_key() -> (String, PublicKey) {
 async fn finds_herdr_in_the_default_install_location() {
     let (private_key, public_key) = client_key();
     let host = TestHost::start(false, Some(public_key)).await;
-    let herdr = host.install_herdr(".local/bin/herdr", CURRENT_HERDR);
+    let herdr = host.install_herdr(".local/bin/herdr-core", CURRENT_HERDR);
 
     let session = Session::connect(&host.target(), &private_key, Some(&host.host_key_openssh()))
         .await
         .unwrap();
-    let check = check_api_bridge(&session, None).await.unwrap();
+    let check = check_herdr_core(&session, None).await.unwrap();
     session.close().await.unwrap();
 
     assert_eq!(check.herdr_path, herdr.to_str().unwrap());
-    assert_eq!(check.capability, API_BRIDGE_CAPABILITY);
-    assert_eq!(check.version.as_deref(), Some("herdr 0.9.5"));
+    assert_eq!(check.capability, HERDR_CORE_CAPABILITY);
+    assert_eq!(check.version.as_deref(), Some("hc 0.1.23"));
 }
 
 #[tokio::test]
-async fn reports_an_old_herdr_as_unsupported() {
+async fn ignores_a_non_core_binary() {
     let host = TestHost::start(true, None).await;
     let herdr = host.install_herdr("opt/herdr", OLD_HERDR);
 
     let session = Session::connect_keyless(&host.target(), &AuthRegistry::loopback_for_test())
         .await
         .unwrap();
-    let error = check_api_bridge(&session, herdr.to_str())
+    let error = check_herdr_core(&session, herdr.to_str())
         .await
         .unwrap_err();
 
-    assert!(
-        matches!(&error, CheckError::Unsupported { path, .. } if Path::new(path) == herdr),
-        "{error:?}"
-    );
+    assert!(matches!(&error, CheckError::NotFound), "{error:?}");
 }
 
 #[tokio::test]
@@ -283,7 +273,7 @@ async fn reports_a_missing_herdr() {
     let session = Session::connect_keyless(&host.target(), &AuthRegistry::loopback_for_test())
         .await
         .unwrap();
-    let error = check_api_bridge(&session, missing.to_str())
+    let error = check_herdr_core(&session, missing.to_str())
         .await
         .unwrap_err();
 
@@ -392,7 +382,7 @@ async fn reports_rejected_keyless_authentication() {
 async fn creates_an_agent_in_the_public_pane_and_preserves_directory_text() {
     let (private, public) = client_key();
     let host = TestHost::start(false, Some(public)).await;
-    let binary = host.install_herdr(".local/bin/herdr", CURRENT_HERDR);
+    let binary = host.install_herdr(".local/bin/herdr-core", CURRENT_HERDR);
     let session = Arc::new(
         Session::connect(&host.target(), &private, Some(&host.host_key_openssh()))
             .await

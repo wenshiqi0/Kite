@@ -12,7 +12,8 @@ import {
 import { run } from "@kite/runtime";
 import { hcInventory, hcRequest, localForeground } from "./herdr-core";
 
-export type TerminalBackendKind = "herdr_tui" | "herdr_core" | "none";
+export type TerminalBackendKind = "herdr_core" | "none";
+// The old discriminator occurs only in persisted records and old clients’ CAS updates.
 export type RuntimeBackendKind = "herdr_tui" | "herdr_core" | "kite_harness" | "direct";
 
 export interface RuntimeAttachment {
@@ -22,7 +23,7 @@ export interface RuntimeAttachment {
   owner_id?: string;
 }
 
-const HERDR_TUI_PANE = /^[A-Za-z0-9_-]+:p\d+$/;
+const LEGACY_PANE = /^[A-Za-z0-9_-]+:p\d+$/;
 const HERDR_CORE_HANDLE = /^hc:[A-Za-z0-9_-]{1,64}$/;
 const DIRECT_CODEX_HANDLE = /^codex:[0-9a-fA-F-]{36}$/;
 const HC_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -46,11 +47,11 @@ export function detectTerminalBackend(binary: string | null | undefined): Termin
   if (!trimmed || trimmed === "none") return "none";
   const base = basename(trimmed);
   if (base === "hc" || base === "herdr-core") return "herdr_core";
-  return "herdr_tui";
+  return "none";
 }
 
-export function isHerdrTuiPane(handle: string | null | undefined): boolean {
-  return typeof handle === "string" && HERDR_TUI_PANE.test(handle);
+export function isLegacyPane(handle: string | null | undefined): boolean {
+  return typeof handle === "string" && LEGACY_PANE.test(handle);
 }
 
 export function isHerdrCoreHandle(handle: string | null | undefined): boolean {
@@ -65,9 +66,9 @@ export function isDirectCodexHandle(handle: string | null | undefined): boolean 
   );
 }
 
-/** Accept legacy Herdr TUI panes (`w1:p1`), herdr-core handles (`hc:t1`), and direct Codex owners (`codex:<uuid>`). */
+/** Accept legacy pane IDs only for existing registry and catalog lookups. */
 export function isValidOwnerHandle(handle: string | null | undefined): boolean {
-  return isHerdrTuiPane(handle) || isHerdrCoreHandle(handle) || isDirectCodexHandle(handle);
+  return isLegacyPane(handle) || isHerdrCoreHandle(handle) || isDirectCodexHandle(handle);
 }
 
 export function hcRawId(handle: string): string {
@@ -107,7 +108,6 @@ export function normalizeRuntimeAttachment(value: unknown): RuntimeAttachment | 
 }
 
 export function runtimeAttachmentFromAgent(
-  binary: string,
   agent: ObjectValue,
   fallbackHandle?: string,
   ownerId?: string,
@@ -142,15 +142,6 @@ export function runtimeAttachmentFromAgent(
     return {
       backend: "direct",
       handle,
-      ...(ownerId ? { owner_id: ownerId } : {}),
-    };
-  }
-  const kind = detectTerminalBackend(binary);
-  if (kind === "herdr_tui") {
-    return {
-      backend: "herdr_tui",
-      handle,
-      ...(workspaceId ? { workspace_id: workspaceId } : {}),
       ...(ownerId ? { owner_id: ownerId } : {}),
     };
   }
@@ -613,27 +604,6 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
     };
   }
 
-  if (method === "pane.report_agent_session") {
-    const pane = optionalString(params.pane_id);
-    const agent = optionalString(params.agent);
-    const sessionId = optionalString(params.agent_session_id);
-    if (isHerdrCoreHandle(pane) && (agent === "codex" || agent === "claude") && sessionId) {
-      const written = await run(
-        [
-          binary,
-          "label",
-          hcRawId(pane),
-          `kite_agent=${agent}`,
-          `kite_session_id=${sessionId}`,
-          "--json",
-        ],
-        { timeout: 5000, allowFailure: true },
-      );
-      check(written.code === 0, "Core session label failed");
-    }
-    return { id, result: { type: "ok" } };
-  }
-
   return {
     id,
     error: {
@@ -643,7 +613,6 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
   };
 }
 
-/** Low-level terminal bridge transport supporting Herdr TUI, herdr-core (`hc` / `herdr-core`), and Herdr-free (`none`). */
 export async function rawTerminalRequest(
   binary: string,
   request: ObjectValue,
@@ -663,17 +632,5 @@ export async function rawTerminalRequest(
       error: { code: "unavailable", message: "terminal backend disabled (none)" },
     };
   }
-  if (kind === "herdr_core") {
-    return herdrCoreRequest(binary, request);
-  }
-  return object(
-    JSON.parse(
-      (
-        await run([binary, "remote-api-bridge"], {
-          input: `${JSON.stringify(request)}\n`,
-          timeout: 15000,
-        })
-      ).stdout.toString(),
-    ) as unknown,
-  );
+  return herdrCoreRequest(binary, request);
 }

@@ -70,13 +70,13 @@ struct LocalHostView: View {
                     } label: { Label(tr("remote_desktop"), systemImage: "display") }
                     DisclosureGroup(tr("host_components")) {
                         VStack(alignment: .leading, spacing: 8) {
-                            component("Herdr", report.dependencies.herdr)
+                            component("Herdr Core", report.dependencies.herdr)
                             component("Bun", report.dependencies.bun)
                             if let path = report.hostApplication {
                                 Text(tr("host_file_access")).font(.caption).foregroundStyle(.secondary)
                                 Button(tr("host_show_component")) { NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "") }
                             }
-                            if report.dependencies.herdr == nil { Link(tr("host_install_herdr"), destination: URL(string: "https://herdr.dev/tui/docs/install/")!) }
+                            if report.dependencies.herdr == nil { Link(tr("host_install_herdr"), destination: URL(string: "https://herdr.dev/core/")!) }
                             Text(tr("host_platform_limits")).font(.caption).foregroundStyle(.secondary)
                         }.padding(.top, 10)
                     }

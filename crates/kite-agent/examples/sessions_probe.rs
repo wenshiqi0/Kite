@@ -37,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?,
     );
-    let checked = kite_herdr::check_api_bridge(&ssh, None).await?;
+    let checked = kite_herdr::check_herdr_core(&ssh, None).await?;
     let api = Api::new(ssh.clone(), &checked.herdr_path);
     let before = api.agents().await?;
     let agent = before
@@ -133,11 +133,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ) {
         return Err("fixture became active before closing its terminal".into());
     }
-    api.request(
-        "workspace.close",
-        serde_json::json!({"workspace_id":agent.workspace_id,"close_group":false}),
-    )
-    .await?;
+    let address = kite_herdr::hc::normalize_handle(&agent.pane_id)?;
+    let exit = ssh
+        .exec(
+            &format!(
+                "{} kill -- {}",
+                kite_agent::composer::quote(&checked.herdr_path),
+                kite_agent::composer::quote(address)
+            ),
+            &[],
+        )
+        .await?;
+    if exit.exit_status != Some(0)
+        && api
+            .agents()
+            .await?
+            .iter()
+            .any(|a| a.pane_id == agent.pane_id)
+    {
+        return Err("disposable Core terminal did not exit".into());
+    }
     let (one, two) = tokio::join!(
         repo.resume(&record.id, &checked.herdr_path),
         repo.resume(&record.id, &checked.herdr_path)

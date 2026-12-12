@@ -1,4 +1,4 @@
-//! Herdr 0.9.5 NDJSON API, over exec channels of an existing SSH connection.
+//! Kite Node terminal bridge, over exec channels of an existing SSH connection.
 
 use std::sync::{
     Arc,
@@ -113,17 +113,6 @@ impl Api {
         .map_err(|_| ApiError::Timeout)?
     }
 
-    pub async fn ping(&self) -> Result<String, ApiError> {
-        let value = self.request("ping", json!({})).await?;
-        if value["type"] != "pong" {
-            return Err(ApiError::Protocol("expected pong"));
-        }
-        Ok(value["version"]
-            .as_str()
-            .ok_or(ApiError::Protocol("missing version"))?
-            .into())
-    }
-
     pub async fn agents(&self) -> Result<Vec<Agent>, ApiError> {
         let value = self.request("agent.list", json!({})).await?;
         if value["type"] != "agent_list" {
@@ -207,11 +196,8 @@ impl Api {
 
 /// Active terminal backend client for a connected host.
 ///
-/// Supports Herdr TUI (`herdr 0.9.5`), `herdr-core` (`hc`), or Herdr-free
-/// (`None`) hosts where only `kite:harness` providers and host services run.
 #[derive(Clone)]
 pub enum TerminalClient {
-    HerdrTui(Arc<Api>),
     HerdrCore(Arc<crate::hc::HcClient>),
     None,
 }
@@ -219,7 +205,6 @@ pub enum TerminalClient {
 impl TerminalClient {
     pub fn kind(&self) -> crate::TerminalBackendKind {
         match self {
-            Self::HerdrTui(_) => crate::TerminalBackendKind::HerdrTui,
             Self::HerdrCore(_) => crate::TerminalBackendKind::HerdrCore,
             Self::None => crate::TerminalBackendKind::None,
         }
@@ -227,7 +212,6 @@ impl TerminalClient {
 
     pub fn api(&self) -> Option<&Arc<Api>> {
         match self {
-            Self::HerdrTui(api) => Some(api),
             Self::HerdrCore(hc) => hc.bridge.as_ref(),
             Self::None => None,
         }
@@ -235,7 +219,6 @@ impl TerminalClient {
 
     pub async fn agents(&self) -> Result<Vec<Agent>, ApiError> {
         match self {
-            Self::HerdrTui(api) => api.agents().await,
             Self::HerdrCore(hc) => hc.agents().await,
             Self::None => Ok(Vec::new()),
         }
@@ -243,7 +226,6 @@ impl TerminalClient {
 
     pub async fn read_agent(&self, target: &str) -> Result<String, ApiError> {
         match self {
-            Self::HerdrTui(api) => api.read_agent(target).await,
             Self::HerdrCore(hc) => hc.read_agent(target).await,
             Self::None => Err(ApiError::Remote {
                 code: "terminal_backend_unavailable".into(),
@@ -254,7 +236,6 @@ impl TerminalClient {
 
     pub async fn read_pane(&self, pane: &str) -> Result<String, ApiError> {
         match self {
-            Self::HerdrTui(api) => api.read_pane(pane).await,
             Self::HerdrCore(hc) => hc.read_pane(pane).await,
             Self::None => Ok(String::new()),
         }
@@ -262,22 +243,20 @@ impl TerminalClient {
 
     pub async fn prompt_agent(&self, target: &str, text: &str) -> Result<(), ApiError> {
         match self {
-            Self::HerdrTui(api) => api.prompt_agent(target, text).await,
             Self::HerdrCore(hc) => hc.prompt_agent(target, text).await,
             Self::None => Err(ApiError::Remote {
                 code: "terminal_backend_unavailable".into(),
-                details: "terminal prompting requires Herdr TUI or herdr-core".into(),
+                details: "terminal prompting requires Herdr Core".into(),
             }),
         }
     }
 
     pub async fn send_keys(&self, target: &str, keys: &[String]) -> Result<(), ApiError> {
         match self {
-            Self::HerdrTui(api) => api.send_keys(target, keys).await,
             Self::HerdrCore(hc) => hc.send_keys(target, keys).await,
             Self::None => Err(ApiError::Remote {
                 code: "terminal_backend_unavailable".into(),
-                details: "terminal key input requires Herdr TUI or herdr-core".into(),
+                details: "terminal key input requires Herdr Core".into(),
             }),
         }
     }
@@ -312,10 +291,10 @@ mod tests {
 
     #[tokio::test]
     async fn decodes_real_envelope_shape_and_rejects_wrong_correlation() {
-        let bytes = b"{\"id\":\"kite-1\",\"result\":{\"type\":\"pong\",\"version\":\"0.9.5\",\"protocol\":1}}\n";
+        let bytes = b"{\"id\":\"kite-1\",\"result\":{\"type\":\"pong\",\"version\":\"0.1.23\",\"protocol\":1}}\n";
         assert_eq!(
             read_response(&bytes[..], "kite-1").await.unwrap()["version"],
-            "0.9.5"
+            "0.1.23"
         );
         assert!(matches!(
             read_response(&bytes[..], "kite-2").await,

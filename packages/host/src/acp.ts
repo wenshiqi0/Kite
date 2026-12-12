@@ -1130,7 +1130,7 @@ export async function acpMain(argv: string[]): Promise<void> {
     const connector = kiteAcpConnector({
       machine,
       workspaces: values.workspace,
-      herdr: values.herdr || process.env.KITE_ACP_HERDR || "herdr",
+      herdr: values.herdr || process.env.KITE_ACP_HERDR || "none",
       defaultProvider,
       newSessionProviders,
       ...(node && isAbsolute(node) && nodeSocket && isAbsolute(nodeSocket)

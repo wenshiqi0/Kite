@@ -28,9 +28,7 @@
 - 会话列表与操作命令必须显式携带 `host_id` 与 `session_id`，异步执行不得随界面当前选中项漂移目标。
 - 会话排序按主机持久化，默认按创建时间从新到旧，同时支持从旧到新、最近活动和标题；时间相同时以会话 ID 稳定兜底，排序不改变当前选中会话。归档或删除当前选中项后，按操作前顺序选下一条可用会话（末尾选前一条）；操作非选中项不改变当前选中。
 - **跨主机统一收件箱（Inbox）**：Rust `ClientCore` 在快照中统一投影跨全部已连接主机的实时待处理动作（`pending_actions`：`Approval` / `Question`，附带 `host_label`、`session_title`、`provider`、`summary`、`updated_ms`），以及 `pending_action_count` 与耐久通知未读计数 `unread_count`（各耐久 `AgentNotice` 同样动态填充 `host_label`）。带 `delegation.parent` 的子会话保留在父任务的关联视图中，其提问、审批、完成和失败事件均不进入用户收件箱或系统推送。子任务的提问和审批只交给直接父任务，由父任务判断是否继续上报，收到答复后逐级回传。用户在任意会话完成审批、回答问题、中断或主机断线时，对应实时待处理动作必须立即清除；提供 `mark_all_notifications_read` 与 `mark_session_notifications_read(host_id, session_id)` 命令供各端复用。
-- **双模终端后端与无 Herdr 优雅降级（RFC 0041）**：Rust 连接主机时按 `HerdrTui`（既有 `herdr 0.9.5` `remote-api-bridge`）→ `HerdrCore`（`herdr-core` / `hc` JSON CLI，优先探测 `herdr-core` 再回退 `hc` 并核验 `--version`，通过 `ls --json` + `get <t> --json` 补全活跃终端 `foreground`/`labels`/`status`、以及 `read --json --` / `send --json <t> --` / `keys --json <t> --` 适配真实 CLI 语义、严格校验句柄/按键/NUL 字符并隔离 `hc:` 句柄命名空间）→ `None`（无 Herdr 模式）探测 `TerminalBackendKind`。无 Herdr 主机不再阻断 SSH 连接，受管 harness（`antigravity` / `ply` / `dsh`）与直连 Codex `app-server` 完整可用，仅对依赖终端的入口如实呈现不可用状态；重连时自动重新检测后端变化。
-
-当主机通告 `terminalBridgeApi=1` 时，Core 的清单、进程、读取、文本和按键请求统一经 Node 转发。主机使用 Core 原生 `terminal.list` 和 `events.subscribe`，由 owner 与 Provider 原生线程对齐身份。旧主机沿用 SSH CLI 路径。详见[主机切换与回退](../herdr-core.md)。
+- **终端后端（RFC 0041）**。Kite 使用 Herdr Core。显式选择无终端模式时，主机通告 `none`，支持独立 harness 和直连 Codex。旧窗格标识用于恢复已存记录，客户端重连时从主机读取当前后端。当主机通告 `terminalBridgeApi=1` 时，Core 的清单、进程、读取、文本和按键请求统一经 Node 转发。主机使用 Core 原生 `terminal.list` 和 `events.subscribe`，由 owner 与 Provider 原生线程对齐身份。旧主机沿用 SSH CLI 路径。详见[主机切换与回退](../herdr-core.md)。
 
 ### 2.2 自动重连与恢复边界
 

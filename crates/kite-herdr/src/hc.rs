@@ -1,7 +1,7 @@
 //! herdr-core (`hc`) CLI JSON adapter over an existing SSH connection.
 //!
 //! Normalizes `herdr-core` terminal addresses (e.g. `t1`) into Kite's shared
-//! [`Agent`] DTO without modifying Herdr TUI (`herdr 0.9.5`) behavior.
+//! [`Agent`] DTO.
 
 use std::sync::Arc;
 use std::time::Duration;

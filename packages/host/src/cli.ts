@@ -17,7 +17,6 @@ import {
   RPC_LIMIT,
   sessionHandoffOrigin,
   string,
-  UUID,
 } from "@kite/protocol";
 import { readHostAccountUsage } from "@kite/providers/account-usage";
 import { catalogRead, catalogWrite } from "@kite/providers/catalog";
@@ -27,11 +26,9 @@ import {
   ensure,
   herdrRequest,
   installResourceHooks,
-  noteSessionOpen,
   proxy,
   readRegistry,
   sessionOpen,
-  upgrade,
 } from "@kite/providers/codex";
 import { sessionDelete } from "@kite/providers/deletion";
 import { sessionHandoffBrief } from "@kite/providers/handoff";
@@ -55,7 +52,7 @@ import { serveOwner } from "@kite/providers/owner";
 import { isHerdrCoreHandle } from "@kite/providers/terminal-backend";
 import { attachmentRead, readGeneratedImage, upload } from "@kite/providers/uploads";
 import { worktreesAction } from "@kite/providers/worktrees";
-import { exec, input, lines } from "@kite/runtime";
+import { input, lines } from "@kite/runtime";
 import { RpcTimeoutError } from "@kite/runtime/rpc";
 import { acpMain } from "./acp";
 export async function main(argv: string[]): Promise<void> {
@@ -206,7 +203,7 @@ export async function main(argv: string[]): Promise<void> {
     case "herdr-api":
       for await (const line of lines(Bun.stdin.stream(), RPC_LIMIT)) {
         output(await herdrRequest(arg("herdr"), object(parse(line))));
-        break; // Herdr's bridge handles one request per connection.
+        break;
       }
       break;
     case "catalog-read":
@@ -349,24 +346,6 @@ export async function main(argv: string[]): Promise<void> {
     case "session-facts":
       output(await notificationFacts(arg("herdr"), action === "session-facts"));
       break;
-    case "upgrade":
-      output(await upgrade(arg("pane"), arg("herdr")));
-      break;
-    case "tui": {
-      const info = await ensure(arg("pane"), arg("herdr"));
-      await noteSessionOpen(arg("pane"));
-      check(UUID.test(arg("thread")), "invalid thread ID");
-      exec([
-        "codex",
-        "--remote",
-        `unix://${info.socket}`,
-        "-c",
-        "check_for_update_on_startup=false",
-        "resume",
-        arg("thread"),
-      ]);
-      break;
-    }
     default:
       throw new Error("unsupported host action");
   }

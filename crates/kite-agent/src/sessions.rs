@@ -71,7 +71,9 @@ pub struct SessionHandoffOrigin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeBackend {
-    HerdrTui,
+    /// Kept solely to round-trip saved session catalogs during migration.
+    #[serde(rename = "herdr_tui")]
+    LegacyPane,
     HerdrCore,
     KiteHarness,
     Direct,
@@ -116,10 +118,6 @@ fn runtime_from_agent(agent: &Agent, previous: Option<&RuntimeAttachment>) -> Ru
         || agent.terminal_id.starts_with("hc:")
     {
         RuntimeBackend::HerdrCore
-    } else if raw_handle.starts_with("codex:") {
-        RuntimeBackend::Direct
-    } else if source.starts_with("herdr:") || raw_handle.contains(":p") {
-        RuntimeBackend::HerdrTui
     } else {
         RuntimeBackend::Direct
     };

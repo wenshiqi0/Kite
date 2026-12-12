@@ -45,7 +45,7 @@
 
 ## 3. 兼容面与分级验收基线
 
-- **重构兼容面**：不默认叠加旧接口兼容壳。FFI 绑定与库始终同次构建，不保留废弃 FFI 入口；上游 `herdr 0.9.5` 协议、已保存的主机配置与主机信任指纹（`hosts.json` 中的 `trusted_keys` 与 `device_id`）、`SecretStore` 中的设备 SSH 私钥（`ssh-ed25519`）与 Sunshine 串流凭据（`sunshine-identity`）、provider 原始历史文件与既有用户数据格式必须安全保留或幂等迁移。
+- **重构兼容面**：不默认叠加旧接口兼容壳。FFI 绑定与库始终同次构建，不保留废弃 FFI 入口；已保存的主机配置与主机信任指纹（`hosts.json` 中的 `trusted_keys` 与 `device_id`）、`SecretStore` 中的设备 SSH 私钥（`ssh-ed25519`）与 Sunshine 串流凭据（`sunshine-identity`）、provider 原始历史文件与既有用户数据格式必须安全保留或幂等迁移。
 - **分级证据纪律**：验收记录必须严格区分以下四类不同层级的证据，**不得互相替代**：
   1. **静态与离线检查**：类型检查、lint、依赖边界检查、Rust/Bun 单测。
   2. **协议与夹具验收**：进程内 SSH/模型/ACP 夹具回归。

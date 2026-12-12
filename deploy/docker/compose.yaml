@@ -7,7 +7,7 @@ services:
       args:
         SOURCE_COMMIT: ${KITE_SOURCE_COMMIT:-unknown}
         EXTRA_APT_PACKAGES: ${KITE_EXTRA_APT_PACKAGES:-}
-        KITE_TERMINAL_BACKEND: ${KITE_TERMINAL_BACKEND:-herdr}
+        KITE_TERMINAL_BACKEND: ${KITE_TERMINAL_BACKEND:-hc}
         INSTALL_CODEX: ${KITE_INSTALL_CODEX:-0}
     hostname: ${KITE_HOSTNAME:-kite-docker}
     # Full systemd/cgroup v2 and Sunshine virtual input require a rootful Linux host.

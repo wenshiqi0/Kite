@@ -22,7 +22,7 @@
     <string name="host_address">地址</string>
     <string name="host_port">端口</string>
     <string name="host_username">用户名</string>
-    <string name="host_herdr_path">herdr 路径（可选）</string>
+    <string name="host_herdr_path">Herdr Core 路径（可选）</string>
 
     <string name="host_key_title">第一次连接这台主机</string>
     <string name="host_key_body">%1$s 的主机密钥指纹：</string>
@@ -35,12 +35,12 @@
     <string name="error_port_invalid">端口要在 1 到 65535 之间。</string>
     <string name="error_host_key_changed">主机密钥和之前信任的不一致（之前 %1$s，现在 %2$s）。可能是主机重装过，也可能有人在中间拦截。确认安全后再忘记旧密钥。</string>
     <string name="error_auth_rejected">无法登录 %1$s。Tailscale SSH 主机请确认已接入同一认证网络并启用 Tailscale SSH；局域网/IP 或标准 sshd 主机请把本机公钥加到 %1$s 的 ~/.ssh/authorized_keys 后重试。</string>
-    <string name="error_herdr_not_found">主机上没找到 herdr。确认已经安装，或者在「herdr 路径」里填完整路径。</string>
+    <string name="error_herdr_not_found">主机上没找到 Herdr Core。确认已经安装，或者在「Herdr Core 路径」里填完整路径。</string>
     <string name="core_initializing">正在读取设备密钥与主机记录…</string>
     <string name="connect_herdr">连接主机</string>
     <string name="disconnect">断开连接</string>
     <string name="connection_active">已连接 herdr</string>
-    <string name="herdr_connected_version">herdr %1$s · SSH 会话保持中</string>
+    <string name="herdr_connected_version">Herdr Core %1$s · SSH 会话保持中</string>
     <string name="connection_channel">主机连接</string>
     <string name="connection_notification_title">Kite 主机连接</string>
     <string name="connection_notification_text">SSH 会话保持中，点此返回 Kite。</string>
@@ -86,7 +86,7 @@
     <string name="error_action">操作未完成，请查看详情。</string>
     <string name="error_connection_generic">主机连接失败。</string>
     <string name="error_secure_storage">无法读取设备安全存储。</string>
-    <string name="error_herdr_capability">主机上的 herdr 不支持 API 桥接。</string>
+    <string name="error_herdr_capability">主机上的 Herdr Core 版本不受支持。</string>
     <string name="error_herdr_api">herdr API 暂时不可用。</string>
     <string name="error_desktop">远程桌面连接失败。</string>
     <string name="host_settings">主机设置</string>
@@ -567,11 +567,9 @@
     <string name="save">保存</string>
     <string name="save_and_connect">保存并连接</string>
     <string name="connection_active_host">主机已连接</string>
-    <string name="backend_herdr_tui">Herdr TUI</string>
     <string name="backend_herdr_core">herdr-core</string>
     <string name="backend_harness_only">独立 Harness</string>
     <string name="host_backend_label">运行后端：%1$s</string>
-    <string name="host_backend_herdr_tui_detail">Herdr TUI · SSH 会话保持中</string>
     <string name="host_backend_herdr_core_detail">herdr-core · SSH 会话保持中</string>
     <string name="host_backend_harness_only_detail">独立 Harness 模式 · SSH 会话保持中（无需 Herdr）</string>
     <string name="host_available_providers">可用智能体：%1$s</string>

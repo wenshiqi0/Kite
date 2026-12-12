@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, openSync, rmSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 import {
   admit,
@@ -54,14 +54,16 @@ import {
 import { catalogRead, catalogRoot, patchSession, sessionLock, stateDir } from "./catalog";
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
 import { harnessDirectory, harnessInfo, openHarness } from "./harness";
+import { hcRequest } from "./herdr-core";
 import { codexConfigOverrides, kiteSystemPrompt } from "./kite-context";
 import { sanitizedProxyEnv } from "./native/acp";
 import { attachSubagents, codexSubagents } from "./subagents";
 import {
   detectTerminalBackend,
+  hcRawId,
   isDirectCodexHandle,
   isHerdrCoreHandle,
-  isHerdrTuiPane,
+  isLegacyPane,
   isValidOwnerHandle,
   rawTerminalRequest,
   runtimeAttachmentFromAgent,
@@ -102,10 +104,6 @@ export function readRegistry(pane: string): Registry {
     ...(row.budget_unit === undefined ? {} : { budget_unit: string(row.budget_unit) }),
   };
 }
-async function rawHerdrRequest(binary: string, request: ObjectValue): Promise<ObjectValue> {
-  return rawTerminalRequest(binary, request);
-}
-
 export function codexAgentStatus(status: ObjectValue, current: unknown): string | undefined {
   const type = optionalString(status.type);
   if (type === "active") {
@@ -220,7 +218,7 @@ export async function reconcileAgentSessions(
 
 /** Preserve native RPC identities/errors and reconcile only successful agent discovery. */
 export async function herdrRequest(binary: string, request: ObjectValue): Promise<ObjectValue> {
-  const response = await rawHerdrRequest(binary, request);
+  const response = await rawTerminalRequest(binary, request);
   if (request.method === "agent.list" && !response.error && response.result) {
     const result = object(response.result);
     return {
@@ -252,11 +250,7 @@ export async function api(binary: string, method: string, params: Json): Promise
 // has no HERDR_* hooks but its shell must enter the scope before starting the
 // foreground TUI, so both are covered during the first five-minute interval.
 export function budgetedCodexCommand(pane: string, binary: string, launch: string[]): string[] {
-  const kind = detectTerminalBackend(binary);
-  if (
-    (kind === "herdr_core" && isHerdrCoreHandle(pane)) ||
-    (kind === "herdr_tui" && isHerdrTuiPane(pane))
-  ) {
+  if (detectTerminalBackend(binary) === "herdr_core" && isHerdrCoreHandle(pane)) {
     return selfCommand(
       "resources",
       "exec-agent",
@@ -276,6 +270,7 @@ export async function ensure(
   binary: string,
   explicitCwd?: string,
 ): Promise<Registry> {
+  check(!isLegacyPane(pane), "reopen the saved session using its Kite ID");
   try {
     return readRegistry(pane);
   } catch {
@@ -295,8 +290,6 @@ export async function ensure(
       `Codex 0.${minimum}.0 or newer is required`,
     );
     const backendKind = detectTerminalBackend(binary);
-    const needsHerdrEnv =
-      backendKind === "herdr_tui" && !isHerdrCoreHandle(pane) && !isDirectCodexHandle(pane);
     const env: NodeJS.ProcessEnv = {
       ...sanitizedProxyEnv(process.env),
       KITE_HOST_BACKEND_PATH: entry(),
@@ -306,71 +299,34 @@ export async function ensure(
     }
     delete env.CODEX_THREAD_ID;
     delete env.KITE_SESSION_ID;
-    let cwd: string;
-    if (needsHerdrEnv) {
-      const processInfo = object(
+    let resolvedCwd =
+      explicitCwd && isAbsolute(explicitCwd) && existsSync(explicitCwd) ? explicitCwd : undefined;
+    if (!resolvedCwd && backendKind === "herdr_core" && isHerdrCoreHandle(pane)) {
+      try {
+        const info = object(
           (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
-        ),
-        shell = Number(processInfo.shell_pid),
-        context = processContext(shell);
-      cwd = context.cwd;
-      if (process.platform === "darwin") {
-        // SIP-protected shells can omit their environment from KERN_PROCARGS2.
-        // Derive hook context from the verified pane API and configured server.
-        const server = object(
-          JSON.parse(
-            (
-              await run([binary, "status", "server", "--json"], { timeout: 5000 })
-            ).stdout.toString(),
-          ) as unknown,
         );
-        const socket = string(server.socket);
-        check(
-          server.running === true &&
-            server.compatible === true &&
-            isAbsolute(socket) &&
-            lstatSync(socket).isSocket() &&
-            lstatSync(socket).uid === process.getuid?.(),
-          "Herdr server identity unavailable",
-        );
-        env.HERDR_PANE_ID = pane;
-        env.HERDR_SOCKET_PATH = socket;
-      } else {
-        for (const [name, value] of Object.entries(context.environment)) {
-          if (name.startsWith("HERDR_")) env[name] = value;
+        const reportedCwd = optionalString(info.cwd);
+        if (reportedCwd && isAbsolute(reportedCwd) && existsSync(reportedCwd)) {
+          resolvedCwd = reportedCwd;
+        } else if (Number(info.shell_pid) > 1) {
+          resolvedCwd = processContext(Number(info.shell_pid)).cwd;
         }
+      } catch {
+        /* fallback to catalog cwd or home */
       }
-      check(env.HERDR_PANE_ID === pane && env.HERDR_SOCKET_PATH, "pane environment unavailable");
-    } else {
-      let resolvedCwd =
-        explicitCwd && isAbsolute(explicitCwd) && existsSync(explicitCwd) ? explicitCwd : undefined;
-      if (!resolvedCwd && backendKind === "herdr_core" && isHerdrCoreHandle(pane)) {
-        try {
-          const info = object(
-            (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
-          );
-          const reportedCwd = optionalString(info.cwd);
-          if (reportedCwd && isAbsolute(reportedCwd) && existsSync(reportedCwd)) {
-            resolvedCwd = reportedCwd;
-          } else if (Number(info.shell_pid) > 1) {
-            resolvedCwd = processContext(Number(info.shell_pid)).cwd;
-          }
-        } catch {
-          /* fallback to catalog cwd or home */
-        }
-      }
-      if (!resolvedCwd) {
-        try {
-          const found = (await catalogRead()).sessions.find((r) => r.pane_id === pane);
-          if (found?.cwd && isAbsolute(found.cwd) && existsSync(found.cwd)) {
-            resolvedCwd = found.cwd;
-          }
-        } catch {
-          /* fallback to home */
-        }
-      }
-      cwd = resolvedCwd ?? home();
     }
+    if (!resolvedCwd) {
+      try {
+        const found = (await catalogRead()).sessions.find((r) => r.pane_id === pane);
+        if (found?.cwd && isAbsolute(found.cwd) && existsSync(found.cwd)) {
+          resolvedCwd = found.cwd;
+        }
+      } catch {
+        /* fallback to home */
+      }
+    }
+    const cwd = resolvedCwd ?? home();
     const runtime = `/run/user/${process.getuid?.()}`,
       root = privateDir(join(existsSync(runtime) ? runtime : stateDir(), "kite")),
       socket = join(root, `codex-${paneKey(pane)}.sock`);
@@ -458,16 +414,6 @@ async function withBackendRpc<T>(
     rpc.close();
   }
 }
-async function codexMinorVersion(): Promise<[number, number] | null> {
-  try {
-    const version = (await run(["codex", "--version"], { timeout: 10000 })).stdout.toString(),
-      match = /(\d+)\.(\d+)\.(\d+)/.exec(version);
-    return match ? [Number(match[1]), Number(match[2])] : null;
-  } catch {
-    return null;
-  }
-}
-
 async function createOwnedThread(pane: string, cwd: string, title: string): Promise<string> {
   return withBackendRpc(pane, 25_000, async (rpc) => {
     try {
@@ -510,50 +456,22 @@ export async function reportSessionBinding(
   pane: string,
   binary: string,
   thread: string,
+  agent: "codex" | "claude" = "codex",
 ): Promise<void> {
-  if (detectTerminalBackend(binary) === "none") return;
-  const source = isHerdrCoreHandle(pane) ? "hc:codex" : "herdr:codex";
-  await api(binary, "pane.report_agent_session", {
-    pane_id: pane,
-    source,
-    agent: "codex",
-    agent_session_id: thread,
-    // Herdr's native SessionStart hook orders reports by Unix nanoseconds.
-    seq: Date.now() * 1_000_000,
-    session_start_source: "resume",
-    // Herdr persists only a bare command name, never an interpreter path.
-    resume_argv: [
-      "kite-node",
-      "backend",
-      "tui",
-      "--pane",
-      pane,
-      "--herdr",
-      binary,
-      "--thread",
-      thread,
-    ],
-  });
-  // Verify what Herdr actually applied, without reconciliation masking a rejected report.
-  const response = await rawHerdrRequest(binary, {
-    id: "kite-binding",
-    method: "agent.list",
-    params: {},
-  });
-  check(!response.error, "Herdr session binding verification failed");
-  const agents = array(object(response.result).agents).map(object);
+  if (isDirectCodexHandle(pane)) return;
   check(
-    agents.some(
-      (agent) =>
-        agent.pane_id === pane &&
-        same(agent.agent_session, {
-          source,
-          agent: "codex",
-          kind: "id",
-          value: thread,
-        }),
-    ),
-    "Herdr did not apply the verified Codex session binding",
+    detectTerminalBackend(binary) === "herdr_core" && thread.length > 0,
+    "missing Core session identity",
+  );
+  const terminal = hcRawId(pane);
+  const labels = { kite_agent: agent, kite_session_id: thread };
+  const result = await hcRequest(binary, "terminal.label", { terminal, labels });
+  const applied = object(result.labels);
+  check(
+    result.address === terminal &&
+      applied.kite_agent === agent &&
+      applied.kite_session_id === thread,
+    "Core did not apply the verified session binding",
   );
 }
 export async function bind(pane: string, binary: string, expected?: string): Promise<Json> {
@@ -769,7 +687,6 @@ export async function sessionOpen(
       const managed = await openHarness(record);
       const managedRef = parseReference(managed.agent_session);
       const runtime = runtimeAttachmentFromAgent(
-        binary,
         managed,
         string(managed.pane_id),
         managedRef?.value,
@@ -794,7 +711,7 @@ export async function sessionOpen(
     const previousPane = record.pane_id;
     const crossesBackend =
       previousPane &&
-      ((isHerdrTuiPane(previousPane) && backendKind !== "herdr_tui") ||
+      (isLegacyPane(previousPane) ||
         (isHerdrCoreHandle(previousPane) && backendKind !== "herdr_core") ||
         (isDirectCodexHandle(previousPane) && backendKind !== "none"));
     if (crossesBackend && provider === "codex" && existsSync(registryPath(previousPane))) {
@@ -882,7 +799,6 @@ export async function sessionOpen(
     if (existing) {
       if (provider === "codex") await noteSessionOpen(string(existing.pane_id));
       const runtime = runtimeAttachmentFromAgent(
-        binary,
         existing,
         optionalString(existing.pane_id) || undefined,
         record.reference?.value,
@@ -890,13 +806,9 @@ export async function sessionOpen(
       if (runtime)
         await patchSession(id, {
           runtime,
-          ...(backendKind === "herdr_core"
-            ? {
-                pane_id: string(existing.pane_id),
-                terminal_id: string(existing.terminal_id),
-                workspace_id: string(existing.workspace_id),
-              }
-            : {}),
+          pane_id: string(existing.pane_id),
+          terminal_id: string(existing.terminal_id),
+          workspace_id: string(existing.workspace_id),
         });
       return opened(existing);
     }
@@ -939,8 +851,7 @@ export async function sessionOpen(
         const loaded = array(object(await backendRpc(oldPane, "thread/loaded/list", {})).data);
         if (!loaded.length || (record.reference && loaded.includes(record.reference.value)))
           owner = candidate;
-        else if (backendKind === "herdr_core")
-          throw new Error("existing Core owner has a different thread");
+        else throw new Error("existing Core owner has a different thread");
       }
     }
     let reference = record.reference;
@@ -970,7 +881,8 @@ export async function sessionOpen(
         );
         if (
           p.shell_pid === p.foreground_process_group_id &&
-          (backendKind !== "herdr_core" || (p.kite_record === id && p.foreground_known))
+          p.kite_record === id &&
+          p.foreground_known
         )
           pane = oldPane;
       } catch (error) {
@@ -985,7 +897,7 @@ export async function sessionOpen(
       const created = await api(binary, "workspace.create", {
         cwd: record.cwd ?? null,
         label: name,
-        ...(backendKind === "herdr_core" ? { kite_record: id } : {}),
+        kite_record: id,
         focus: false,
       });
       pane = string(object(created.root_pane).pane_id);
@@ -1007,19 +919,11 @@ export async function sessionOpen(
       } else info = await ensure(pane, binary, record.cwd ?? undefined);
       await noteSessionOpen(pane);
       await reserveExisting(info);
-      const version = !reference ? await codexMinorVersion() : null;
-      const precreate =
-        !reference &&
-        (process.platform === "darwin" ||
-          backendKind === "herdr_core" ||
-          (version !== null && (version[0] > 0 || version[1] >= 166)));
-      if (precreate) {
-        // Codex 0.166+ TUI can open on its home screen without a loaded thread
-        // or fail bootstrap if workspace routing discovery is still warming up.
-        // Pre-warm and persist the Kite-owned thread before attaching the TUI.
+      if (!reference) {
+        // Persist the provider identity before attaching the Codex frontend.
         const thread = await createOwnedThread(pane, record.cwd ?? home(), record.title);
         reference = {
-          source: backendKind === "herdr_core" ? "hc:codex" : "herdr:codex",
+          source: "hc:codex",
           agent: "codex",
           kind: "id",
           value: thread,
@@ -1037,7 +941,8 @@ export async function sessionOpen(
         `unix://${info.socket}`,
         "-c",
         "check_for_update_on_startup=false",
-        ...(reference ? ["resume", reference.value] : []),
+        "resume",
+        reference.value,
       ];
     } else {
       const p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
@@ -1052,33 +957,26 @@ export async function sessionOpen(
               : "";
         check(/^[a-zA-Z0-9_-]+$/.test(value), "invalid Claude session ID");
         args = ["--resume", value];
-        if (backendKind === "herdr_core")
-          reference = { source: "hc:claude", agent: "claude", kind: "id", value };
-      } else if (backendKind === "herdr_core") {
+        reference = { source: "hc:claude", agent: "claude", kind: "id", value };
+      } else {
         const value = crypto.randomUUID();
         reference = { source: "hc:claude", agent: "claude", kind: "id", value };
         args = ["--session-id", value];
       }
     }
-    let started = object(
+    const started = object(
       (
         await api(binary, "agent.start", {
           pane_id: pane,
           name,
           kind: provider,
           args,
-          ...(backendKind === "herdr_core" ? { kite_record: id } : {}),
+          kite_record: id,
         })
       ).agent,
     );
-    if (provider === "claude" && backendKind === "herdr_core" && reference) {
-      await api(binary, "pane.report_agent_session", {
-        pane_id: pane,
-        agent: provider,
-        agent_session_id: reference.value,
-      });
-    }
-    const startedRuntime = runtimeAttachmentFromAgent(binary, started, pane, reference?.value);
+    if (provider === "claude") await reportSessionBinding(pane, binary, reference.value, "claude");
+    const startedRuntime = runtimeAttachmentFromAgent(started, pane, reference?.value);
     await patchSession(id, {
       terminal_id: string(started.terminal_id),
       pane_id: pane,
@@ -1091,34 +989,22 @@ export async function sessionOpen(
         try {
           await bind(pane, binary, reference?.value);
         } catch {
-          if (backendKind === "herdr_core") {
-            await sleep(200);
-            continue;
-          }
-          /* TUI may still be bootstrapping */
+          await sleep(200);
+          continue;
         }
       const current = array((await api(binary, "agent.list", {})).agents)
         .map(object)
         .find((a) => a.terminal_id === started.terminal_id);
       if (current) {
-        started = current;
         if (current.agent_session) {
           const parsedRef = parseReference(current.agent_session);
-          if (backendKind === "herdr_core" && reference) {
-            check(
-              sameCanonicalReference(reference, parsedRef),
-              "Core returned a different provider thread",
-            );
-          }
-          const currentRuntime = runtimeAttachmentFromAgent(
-            binary,
-            current,
-            pane,
-            parsedRef?.value,
+          check(
+            sameCanonicalReference(reference, parsedRef),
+            "Core returned a different provider thread",
           );
+          const currentRuntime = runtimeAttachmentFromAgent(current, pane, parsedRef?.value);
           await patchSession(id, {
-            reference:
-              reference && sameCanonicalReference(reference, parsedRef) ? reference : parsedRef,
+            reference,
             ...(currentRuntime ? { runtime: currentRuntime } : {}),
           });
           if (prepared) await ready(prepared);
@@ -1127,79 +1013,10 @@ export async function sessionOpen(
       }
       await sleep(200);
     }
-    check(
-      backendKind !== "herdr_core",
-      "Core launch was not confirmed; inspect the terminal before retrying",
-    );
-    return opened(started);
+    throw new Error("Core launch was not confirmed; inspect the terminal before retrying");
   });
 }
-export async function upgrade(pane: string, binary: string): Promise<Json> {
-  const agent = array((await api(binary, "agent.list", {})).agents)
-    .map(object)
-    .find((a) => a.pane_id === pane);
-  check(
-    agent && agent.agent === "codex" && ["idle", "done"].includes(String(agent.agent_status)),
-    "only an idle Codex pane can be upgraded",
-  );
-  const thread = object(agent.agent_session);
-  check(
-    thread.kind === "id" && UUID.test(string(thread.value)),
-    "persisted Codex thread ID required",
-  );
-  const info = await ensure(pane, binary),
-    p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info),
-    front = array(p.foreground_processes).map(object);
-  check(
-    front.length === 1 &&
-      front[0]?.name === "codex" &&
-      array(front[0]?.argv).includes("--no-daemon"),
-    "expected one idle in-process Codex TUI",
-  );
-  const pid = Number(front[0]?.pid),
-    ticks = startTicks(pid);
-  const fresh = array((await api(binary, "agent.list", {})).agents)
-    .map(object)
-    .find((a) => a.pane_id === pane);
-  check(
-    fresh &&
-      ["idle", "done"].includes(String(fresh.agent_status)) &&
-      JSON.stringify(fresh.agent_session) === JSON.stringify(thread) &&
-      startTicks(pid) === ticks,
-    "session became active; upgrade cancelled",
-  );
-  process.kill(pid, "SIGTERM");
-  for (let i = 0; i < 100 && startTicks(pid); i++) await sleep(100);
-  check(!startTicks(pid), "old session did not stop");
-  await sleep(500);
-  await api(binary, "agent.start", {
-    pane_id: pane,
-    name: agent.name,
-    kind: "codex",
-    args: [
-      "--remote",
-      `unix://${info.socket}`,
-      "-c",
-      "check_for_update_on_startup=false",
-      "resume",
-      string(thread.value),
-    ],
-  });
-  for (let i = 0; i < 100; i++) {
-    try {
-      await bind(pane, binary, string(thread.value));
-    } catch {
-      /* wait for native TUI */
-    }
-    const current = array((await api(binary, "agent.list", {})).agents)
-      .map(object)
-      .find((a) => a.pane_id === pane);
-    if (current?.interactive_ready && object(current.agent_session).value === thread.value)
-      return { thread: thread.value, pane, protocol: 1 };
-    await sleep(200);
-  }
-  throw new Error("TUI resume not confirmed; inspect pane, do not create another thread");
-}
+
 export function installResourceHooks(): void {
   setResourceHooks({
     catalog: async () => (await catalogRead()).sessions,

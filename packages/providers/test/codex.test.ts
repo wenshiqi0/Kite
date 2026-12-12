@@ -17,64 +17,39 @@ import {
 const root = mkdtempSync(join(tmpdir(), "kite-codex-binding-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-function herdrFixture(ignore: boolean): { binary: string; state: string } {
-  const name = crypto.randomUUID(),
-    binary = join(root, `${name}.ts`),
-    state = join(root, `${name}.json`);
-  writeFileSync(
-    state,
-    JSON.stringify({ thread: "validation-thread", seq: (Date.now() - 1000) * 1_000_000 }),
-  );
+function coreFixture(ignore: boolean): { binary: string; state: string } {
+  const dir = mkdtempSync(join(root, "bind-"));
+  const binary = join(dir, "herdr-core");
+  const state = join(dir, "labels.json");
+  writeFileSync(state, JSON.stringify({ kite_agent: "codex", kite_session_id: "stale" }));
   writeFileSync(
     binary,
     `#!${process.execPath}
-import { readFileSync, writeFileSync } from "node:fs";
-const state = ${JSON.stringify(state)};
-const request = JSON.parse(await Bun.stdin.text());
-const current = JSON.parse(readFileSync(state, "utf8"));
-let result;
-if (request.method === "pane.report_agent_session") {
-  const p = request.params;
-  if (!p.resume_argv?.length || p.resume_argv[0].includes("/")) {
-    console.log(JSON.stringify({ id: request.id, error: { code: "invalid_resume_argv", message: "resume_argv must start with a plain command name" } }));
-    process.exit(0);
-  }
-  // Match Herdr's sequence and same-owner session replacement guards.
-  if (!${ignore} && p.seq > current.seq && p.session_start_source === "resume") {
-    writeFileSync(state, JSON.stringify({ thread: p.agent_session_id, seq: p.seq, resume: p.resume_argv }));
-  }
-  result = { type: "ok" };
-} else if (request.method === "agent.list") {
-  result = { agents: [{ pane_id: "owned:p1", agent_session: {
-    source: "herdr:codex", agent: "codex", kind: "id", value: current.thread,
-  } }] };
-} else {
-  throw new Error("unexpected mutation: " + request.method);
-}
-console.log(JSON.stringify({ id: request.id, result }));
-`,
+import {readFileSync,writeFileSync} from "node:fs";
+const request=JSON.parse(await Bun.stdin.text());
+if(request.method!=="terminal.label")throw new Error("unexpected mutation");
+const file=${JSON.stringify(state)};
+if(!${ignore})writeFileSync(file,JSON.stringify(request.params.labels));
+console.log(JSON.stringify({id:request.id,jsonrpc:"2.0",result:{address:request.params.terminal,labels:JSON.parse(readFileSync(file,"utf8"))}}));`,
   );
   chmodSync(binary, 0o700);
   return { binary, state };
 }
 
-test("reconciles a stale Herdr thread after a sequenced native SessionStart report", async () => {
-  const { binary, state } = herdrFixture(false);
-  await reportSessionBinding("owned:p1", binary, "original-thread");
-  expect(JSON.parse(readFileSync(state, "utf8")).thread).toBe("original-thread");
-  expect(JSON.parse(readFileSync(state, "utf8")).resume.slice(0, 3)).toEqual([
-    "kite-node",
-    "backend",
-    "tui",
-  ]);
+test("Core applies and verifies the provider binding", async () => {
+  const { binary, state } = coreFixture(false);
+  await reportSessionBinding("hc:t1", binary, "original-thread");
+  expect(JSON.parse(readFileSync(state, "utf8"))).toEqual({
+    kite_agent: "codex",
+    kite_session_id: "original-thread",
+  });
 });
-
-test("does not treat an acknowledged but unapplied session report as a successful binding", async () => {
-  const { binary, state } = herdrFixture(true);
-  await expect(reportSessionBinding("owned:p1", binary, "original-thread")).rejects.toThrow(
+test("rejects stale terminal labels after binding", async () => {
+  const { binary, state } = coreFixture(true);
+  await expect(reportSessionBinding("hc:t1", binary, "original-thread")).rejects.toThrow(
     "did not apply",
   );
-  expect(JSON.parse(readFileSync(state, "utf8")).thread).toBe("validation-thread");
+  expect(JSON.parse(readFileSync(state, "utf8")).kite_session_id).toBe("stale");
 });
 
 function agent(thread: string, pane = "parent:p1"): ObjectValue {
@@ -134,21 +109,11 @@ test("external Codex terminals and other providers retain native discovery", asy
   expect(inspected).toEqual(["parent:p1"]);
 });
 
-test("forwarded native errors retain the original request identity and leave state intact", async () => {
-  const { binary, state } = herdrFixture(false);
-  const response = await herdrRequest(binary, {
-    id: "phone-request-17",
-    method: "pane.report_agent_session",
-    params: { pane_id: "owned:p1", agent_session_id: "wrong-thread" },
-  });
-  expect(response).toEqual({
-    id: "phone-request-17",
-    error: {
-      code: "invalid_resume_argv",
-      message: "resume_argv must start with a plain command name",
-    },
-  });
-  expect(JSON.parse(readFileSync(state, "utf8")).thread).toBe("validation-thread");
+test("unsupported methods preserve the caller ID without changing Core labels", async () => {
+  const { binary, state } = coreFixture(false);
+  const reply = await herdrRequest(binary, { id: "phone-request-17", method: "invalid.method" });
+  expect(reply).toMatchObject({ id: "phone-request-17", error: { code: "unsupported_method" } });
+  expect(JSON.parse(readFileSync(state, "utf8")).kite_session_id).toBe("stale");
 });
 
 test("codexAgentStatus maps authoritative app-server thread status accurately", () => {
@@ -281,7 +246,6 @@ test("Core launches the owner with its PTY shell, direct Codex remains shell-fre
   for (const [pane, bin] of [
     ["hc:t5", "/opt/kite/herdr-core"],
     ["hc:t9", "/usr/local/bin/hc"],
-    ["w1:p1", "/bin/herdr"],
   ] as const) {
     expect(budgetedCodexCommand(pane, bin, launch).slice(2)).toEqual([
       "resources",

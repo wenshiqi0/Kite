@@ -29,7 +29,7 @@ a = parser.parse_args()
 ctypes.CDLL(None).prctl(15, b'claude', 0, 0, 0)
 base, history = Path(a.base), Path(a.history)
 base.mkdir(parents=True, exist_ok=True); history.parent.mkdir(parents=True, exist_ok=True)
-pane = os.environ['HERDR_PANE_ID']
+pane = os.environ['HC_TERMINAL_ID']
 seq = int(time.time() * 1000)
 running = True
 mode = 'working'
@@ -41,15 +41,6 @@ started = time.monotonic()
 state = {'pid': os.getpid(), 'pane_id': pane, 'messages': 0, 'approved': 0, 'rejected': 0, 'ticks': 0, 'alive': True, 'mode': mode}
 (base/'agent.pid').write_text(str(os.getpid()))
 
-def api(method, params):
-    global seq
-    seq += 1
-    value = {'id': 'kite-fixture-'+str(seq), 'method': method, 'params': params}
-    r = subprocess.run([a.herdr, 'remote-api-bridge'], input=json.dumps(value)+'\n', text=True, capture_output=True, timeout=10)
-    response = json.loads(r.stdout)
-    if 'error' in response: raise RuntimeError(response['error'])
-    return response['result']
-
 def append(kind, content):
     with history.open('a') as f:
         f.write(json.dumps({'type':kind, 'uuid':str(uuid.uuid4()), 'message':{'role':kind, 'content':content}}, ensure_ascii=False)+'\n')
@@ -59,8 +50,10 @@ def save():
 
 def report():
     state['mode'] = mode
-    api('pane.report_agent', {'pane_id':pane, 'source':'herdr:claude', 'agent':'claude', 'state':mode,
-                             'seq':seq+1, 'agent_session_id':history.stem})
+    global seq
+    seq += 1
+    sys.stdout.write(f'\x1b]7501;state={mode}:app=claude\x1b\\')
+    sys.stdout.flush()
     save()
 
 def display():
@@ -101,7 +94,7 @@ append('assistant',[{'type':'text','text':'好的，我先启动开发服务器�
 append('user',[{'type':'tool_result','tool_use_id':'fixture-shell','content':'Controlled fixture: no command was executed.'}])
 append('assistant',[{'type':'tool_use','id':'fixture-computer','name':'computer','input':{'action':'查看测试登录页面'}}])
 report()
-api('agent.rename', {'target':pane, 'name':'kite-product-fixture'})
+subprocess.run([a.herdr, 'label', pane, 'kite_agent=claude', f'kite_session_id={history.stem}', '--json'], check=True, capture_output=True, timeout=10)
 old=termios.tcgetattr(sys.stdin.fileno());tty.setcbreak(sys.stdin.fileno())
 control_stamp=None
 try:
@@ -148,5 +141,3 @@ try:
 finally:
     state['alive']=False;save()
     termios.tcsetattr(sys.stdin.fileno(),termios.TCSADRAIN,old)
-    try:api('pane.release_agent',{'pane_id':pane,'source':'herdr:claude','agent':'claude','seq':seq+1})
-    except Exception:pass

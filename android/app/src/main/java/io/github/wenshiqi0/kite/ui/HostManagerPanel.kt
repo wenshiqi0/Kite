@@ -80,7 +80,7 @@ fun HostSetupScreen(vm: HostCheckViewModel, onBack: () -> Unit) {
             ClipboardSyncSetting(vm)
             TextButton(onClick = { settings = false; keyVisible = true }) { Text(stringResource(R.string.device_key_title)) }
             val selectedConnected = state?.connection == ConnectionStatus.CONNECTED
-            val selectedBackend = state?.terminalBackend ?: TerminalBackendKind.HERDR_TUI
+            val selectedBackend = state?.terminalBackend ?: TerminalBackendKind.HERDR_CORE
             state?.failure?.takeIf {
                 !shouldSuppressHerdrFailure(selectedConnected, selectedBackend, it.kind)
             }?.let { failure ->

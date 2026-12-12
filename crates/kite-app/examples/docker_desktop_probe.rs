@@ -94,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ssh = Arc::new(
         kite_ssh::Session::connect_with_auth(&target, &auth, &private, trusted.as_deref()).await?,
     );
-    let api = kite_herdr::api::Api::new(ssh.clone(), &check.bridge.herdr_path);
+    let api = kite_herdr::HcClient::with_node(ssh.clone(), &check.bridge.herdr_path);
     println!("herdr_version={}", api.ping().await?);
     println!("agent_count={}", api.agents().await?.len());
     let client = Client::new(

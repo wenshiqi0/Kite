@@ -1,6 +1,6 @@
 [Unit]
 Description=Prepare persistent Kite server configuration
-Before=herdr.service app-dev.lizardbyte.app.Sunshine.service kite-node.service kite-desktop-session.service
+Before=app-dev.lizardbyte.app.Sunshine.service kite-node.service kite-desktop-session.service
 
 [Service]
 Type=oneshot

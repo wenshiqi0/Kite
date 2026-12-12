@@ -52,7 +52,7 @@ fn finish(
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PeerMode {
-    HerdrTui,
+    CoreBridge,
     HerdrCore,
     NoHerdr,
     SessionHandoff,
@@ -105,7 +105,7 @@ impl server::Handler for Peer {
         let command = String::from_utf8_lossy(data).to_string();
         lock(&self.seen).push(command.clone());
         let forbidden: &[&str] = match self.mode {
-            PeerMode::HerdrTui => &[
+            PeerMode::CoreBridge => &[
                 "session-open",
                 "catalog-write",
                 "agent.start",
@@ -128,7 +128,7 @@ impl server::Handler for Peer {
         if command.contains("catalog-read") && self.blocked_catalog.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if command.contains("catalog-write") && self.mode != PeerMode::HerdrTui {
+        if command.contains("catalog-write") && self.mode != PeerMode::CoreBridge {
             self.pending.insert(channel, vec![]);
             self.catalog_write_channels.insert(channel);
             return Ok(());
@@ -152,19 +152,19 @@ impl server::Handler for Peer {
             self.worktree_remove_channels.insert(channel);
             return Ok(());
         }
-        if command == "/bin/sh -s" && self.mode != PeerMode::HerdrTui {
+        if command == "/bin/sh -s" && self.mode != PeerMode::CoreBridge {
             self.pending.insert(channel, vec![]);
             self.probe_channels.insert(channel);
             return Ok(());
         }
         let output = if command.ends_with("api-version") {
             match self.mode {
-                PeerMode::HerdrTui => json!({
+                PeerMode::CoreBridge => json!({
                     "api": 1,
                     "backendProtocol": 5,
                     "harnessApi": 2,
                     "worktreeApi": 1,
-                    "terminalBackend": "herdr_tui"
+                    "terminalBackend": "herdr_core", "terminalBridgeApi":1
                 })
                 .to_string(),
                 PeerMode::HerdrCore | PeerMode::SessionHandoff => json!({
@@ -190,7 +190,7 @@ impl server::Handler for Peer {
                 .to_string(),
             }
         } else if command == "/bin/sh -s" {
-            "path=/owned/herdr\ncapability=herdr-api-bridge-v1\nversion=fixture\n".into()
+            "path=/owned/herdr-core\ncapability=herdr-core-cli-v1\nversion=hc 0.1.23\n".into()
         } else if command.contains("'/owned/herdr-core' --version") {
             "hc 0.1.23\n".into()
         } else if command.contains("'/owned/herdr-core' ls --json") {
@@ -643,7 +643,7 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) async fn new(reject_auth: bool) -> Self {
-        Self::with_mode(reject_auth, PeerMode::HerdrTui).await
+        Self::with_mode(reject_auth, PeerMode::CoreBridge).await
     }
     async fn with_mode(reject_auth: bool, mode: PeerMode) -> Self {
         let key = kite_ssh::generate_ed25519("owned-recovery").unwrap();
@@ -728,7 +728,7 @@ impl Fixture {
                     port,
                     username: "fixture".into(),
                     herdr_path: match mode {
-                        PeerMode::HerdrTui => Some("/owned/herdr".into()),
+                        PeerMode::CoreBridge => Some("/owned/herdr-core".into()),
                         PeerMode::HerdrCore | PeerMode::NoHerdr | PeerMode::SessionHandoff => None,
                     },
                     stream_host: None,

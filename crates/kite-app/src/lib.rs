@@ -52,7 +52,7 @@ pub mod keys {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSpec {
     pub target: Target,
-    /// Absolute path of herdr on the host; `None` searches the usual places.
+    /// Absolute path of Herdr Core on the host; `None` searches the usual places.
     pub herdr_path: Option<String>,
 }
 
@@ -85,7 +85,7 @@ pub enum AppError {
 
 /// Connects to the host using [`AuthRegistry::default`] (keyless-first with
 /// strict host-key and `ssh-ed25519` fallback) and runs
-/// `herdr remote-api-bridge --check` there. The connection is closed afterwards.
+/// the Herdr Core version probe there. The connection is closed afterwards.
 pub async fn check_host(
     host: &HostSpec,
     private_key_openssh: &str,
@@ -101,7 +101,7 @@ pub async fn check_host(
 }
 
 /// Connects to the host using an explicit [`AuthRegistry`] and runs
-/// `herdr remote-api-bridge --check` there. The connection is closed afterwards.
+/// the Herdr Core version probe there. The connection is closed afterwards.
 pub async fn check_host_with_auth(
     host: &HostSpec,
     auth: &AuthRegistry,
@@ -112,7 +112,7 @@ pub async fn check_host_with_auth(
         Session::connect_with_auth(&host.target, auth, private_key_openssh, trusted_host_key)
             .await?;
     let host_key_fingerprint = session.host_key_fingerprint();
-    let result = kite_herdr::check_api_bridge(&session, host.herdr_path.as_deref()).await;
+    let result = kite_herdr::check_herdr_core(&session, host.herdr_path.as_deref()).await;
     if let Err(error) = session.close().await {
         log::warn!("closing SSH session failed: {error}");
     }

@@ -275,7 +275,7 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
             "version" | "--version" => {
                 println!(
                     "{}",
-                    json!({"version":version(),"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_tui","herdr_core","none"],"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"resourceApi":if cfg!(target_os = "linux") {1} else {0}})
+                    json!({"version":version(),"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"resourceApi":if cfg!(target_os = "linux") {1} else {0}})
                 );
                 Ok(0)
             }
@@ -911,7 +911,7 @@ impl Node {
                     .clone()
                     .or_else(|| host_push.problem.clone());
                 let terminal_backend = detect_terminal_backend(&config);
-                let mut status = json!({"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_tui","herdr_core","none"],"terminalBackend":terminal_backend,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
+                let mut status = json!({"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"terminalBackend":terminal_backend,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
                 status["terminalBridgeApi"] = 1.into();
                 if terminal_backend == "herdr_core" {
                     status["coreEventsConnected"] = json!(
@@ -1015,21 +1015,7 @@ impl Node {
 
     async fn inspect_services(&self, config: &Config) -> Vec<Value> {
         if let Some(control) = &config.launchctl {
-            let values = launchd::inspect(control, &config.services).await;
-            #[cfg(target_os = "macos")]
-            {
-                let mut result = Vec::with_capacity(values.len());
-                for (service, value) in config.services.iter().zip(values) {
-                    result.push(if service.name == "Herdr" && service.external {
-                        macos::herdr_state(&config.herdr, service).await
-                    } else {
-                        value
-                    });
-                }
-                return result;
-            }
-            #[cfg(not(target_os = "macos"))]
-            return values;
+            return launchd::inspect(control, &config.services).await;
         }
         if config.services.is_empty() {
             return vec![];
@@ -1229,9 +1215,6 @@ pub(super) fn detect_terminal_backend(config: &Config) -> &'static str {
             "none"
         };
     }
-    if is_executable_file(&config.herdr) {
-        return "herdr_tui";
-    }
     if resolve_trusted_hc(config).is_some() {
         return "herdr_core";
     }
@@ -1240,7 +1223,6 @@ pub(super) fn detect_terminal_backend(config: &Config) -> &'static str {
 
 pub(super) fn effective_herdr_arg(config: &Config) -> String {
     match detect_terminal_backend(config) {
-        "herdr_tui" => config.herdr.to_string_lossy().into_owned(),
         "herdr_core" => resolve_trusted_hc(config)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "none".into()),
@@ -1255,12 +1237,6 @@ fn is_allowed_herdr_arg(config: &Config, arg: &str) -> bool {
     let Ok(requested) = fs::canonicalize(arg) else {
         return false;
     };
-    if config.herdr.is_absolute()
-        && let Ok(configured) = fs::canonicalize(&config.herdr)
-        && requested == configured
-    {
-        return true;
-    }
     trusted_hc_candidates(config).contains(&requested)
 }
 
@@ -1277,11 +1253,9 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
             Some(
                 "ensure"
                     | "proxy"
-                    | "upgrade"
                     | "upload"
                     | "bind"
                     | "identity"
-                    | "tui"
                     | "history"
                     | "catalog-read"
                     | "catalog-write"
@@ -1543,16 +1517,16 @@ mod tests {
                 "--id".into(),
                 "a".repeat(32),
                 "--herdr".into(),
-                "/bin/sh".into(),
+                "none".into(),
             ],
             vec![
                 "session-archive-release".into(),
                 "--id".into(),
                 "a".repeat(32),
                 "--herdr".into(),
-                "/bin/sh".into(),
+                "none".into(),
             ],
-            vec!["session-facts".into(), "--herdr".into(), "/bin/sh".into()],
+            vec!["session-facts".into(), "--herdr".into(), "none".into()],
             vec!["image-read".into(), "--id".into(), "a".repeat(64)],
             vec!["attachment-read".into(), "--id".into(), "b".repeat(32)],
         ] {
@@ -1636,7 +1610,7 @@ mod tests {
     async fn status_health_tracks_a_stopped_service_and_its_recovery() {
         let root = tempfile::tempdir().unwrap();
         let mut c = config(root.path());
-        c.services = ["Herdr", "Sunshine"]
+        c.services = ["Worker", "Sunshine"]
             .into_iter()
             .map(|name| Service {
                 name: name.into(),
@@ -1647,7 +1621,7 @@ mod tests {
         c.systemctl = root.path().join("systemctl");
         fs::write(
             &c.systemctl,
-            b"#!/usr/bin/python3\nimport sys\nfrom pathlib import Path\nroot = Path(__file__).parent\nwith (root/'calls').open('a') as calls: calls.write('probe\\n')\nfor unit in sys.argv[3:]:\n if unit.startswith('--'): continue\n active = unit == 'Herdr.service' or (root/'recovered').exists()\n print('Id=' + unit)\n print('ActiveState=' + ('active' if active else 'inactive'))\n print('MainPID=' + ('123' if active else '0'))\n print()\n",
+            b"#!/usr/bin/python3\nimport sys\nfrom pathlib import Path\nroot = Path(__file__).parent\nwith (root/'calls').open('a') as calls: calls.write('probe\\n')\nfor unit in sys.argv[3:]:\n if unit.startswith('--'): continue\n active = unit == 'Worker.service' or (root/'recovered').exists()\n print('Id=' + unit)\n print('ActiveState=' + ('active' if active else 'inactive'))\n print('MainPID=' + ('123' if active else '0'))\n print()\n",
         )
         .unwrap();
         fs::set_permissions(&c.systemctl, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1975,10 +1949,7 @@ mod tests {
         let status = rpc(&path, NodeRequest::new("status")).await.unwrap();
         assert_eq!(status["worktreeApi"], 1);
         assert_eq!(status["terminalBackend"], "none");
-        assert_eq!(
-            status["terminalBackends"],
-            json!(["herdr_tui", "herdr_core", "none"])
-        );
+        assert_eq!(status["terminalBackends"], json!(["herdr_core", "none"]));
         assert!(status["configuration"]["herdr"]["executable"].is_null());
         // Cross-boundary check: Core parses live Herdr-free status cleanly.
         let saved_host = kite_store::Host {

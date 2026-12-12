@@ -60,14 +60,12 @@ pub struct HostRecord {
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub enum TerminalBackendKind {
-    HerdrTui,
     HerdrCore,
     None,
 }
 impl From<kite_app::TerminalBackendKind> for TerminalBackendKind {
     fn from(value: kite_app::TerminalBackendKind) -> Self {
         match value {
-            kite_app::TerminalBackendKind::HerdrTui => Self::HerdrTui,
             kite_app::TerminalBackendKind::HerdrCore => Self::HerdrCore,
             kite_app::TerminalBackendKind::None => Self::None,
         }

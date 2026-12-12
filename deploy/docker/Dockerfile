@@ -3,9 +3,7 @@ FROM ubuntu:24.04 AS runtime
 ARG TARGETARCH
 ARG BUN_VERSION=1.3.14
 ARG BUN_SHA256=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f
-ARG KITE_TERMINAL_BACKEND=herdr
-ARG HERDR_VERSION=0.9.5
-ARG HERDR_SHA256=14d9e8bc8b4a9e0118d77c32266f76d461f09b40342eb23752960bd89f59929d
+ARG KITE_TERMINAL_BACKEND=hc
 ARG SUNSHINE_VERSION=2026.914.233613
 ARG SUNSHINE_SHA256=c38e9c705f650f8705f61702717e99bec34044c5028fcb8f23a08fe041292c21
 ARG INSTALL_CODEX=0
@@ -13,7 +11,7 @@ ARG CODEX_VERSION=0.164.0
 ARG EXTRA_APT_PACKAGES=""
 ENV container=docker LANG=C.UTF-8 LC_ALL=C.UTF-8
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN case "$KITE_TERMINAL_BACKEND" in herdr|hc|none) echo "$KITE_TERMINAL_BACKEND" >/etc/kite-terminal-backend ;; *) exit 2 ;; esac
+RUN case "$KITE_TERMINAL_BACKEND" in hc|none) echo "$KITE_TERMINAL_BACKEND" >/etc/kite-terminal-backend ;; *) exit 2 ;; esac
 RUN test "$TARGETARCH" = amd64 && \
     apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates curl unzip systemd systemd-sysv dbus-user-session dbus-x11 libpam-systemd \
@@ -30,9 +28,7 @@ RUN test "$TARGETARCH" = amd64 && \
       curl -fSL --retry 3 https://releases.herdr.dev/core/0.1.23/herdr-core-linux-x86_64.tar.gz -o /tmp/hc.tar.gz && \
       echo "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d  /tmp/hc.tar.gz" | sha256sum -c - && \
       tar -C /usr/local/bin -xzf /tmp/hc.tar.gz herdr-core && rm /tmp/hc.tar.gz; \
-    elif [ "$KITE_TERMINAL_BACKEND" = herdr ]; then \
-    curl -fSL --retry 3 "https://github.com/herdrdev/herdr/releases/download/v${HERDR_VERSION}/herdr-linux-x86_64" -o /usr/local/bin/herdr && \
-    echo "$HERDR_SHA256  /usr/local/bin/herdr" | sha256sum -c - && chmod 755 /usr/local/bin/herdr; fi && \
+    fi && \
     curl -fSL --retry 3 "https://github.com/LizardByte/Sunshine/releases/download/v${SUNSHINE_VERSION}/sunshine_${SUNSHINE_VERSION}-1%2Bubuntu24.04_amd64.deb" -o /tmp/sunshine.deb && \
     echo "$SUNSHINE_SHA256  /tmp/sunshine.deb" | sha256sum -c - && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /tmp/sunshine.deb && \

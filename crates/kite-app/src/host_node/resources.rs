@@ -64,14 +64,6 @@ fn valid_resource_pane(pane: &str) -> bool {
     if pane.len() > 96 {
         return false;
     }
-    let herdr_tui = pane.split_once(":p").is_some_and(|(prefix, suffix)| {
-        !prefix.is_empty()
-            && !suffix.is_empty()
-            && prefix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-            && suffix.bytes().all(|b| b.is_ascii_digit())
-    });
     let harness = pane.strip_prefix("kite-harness-").is_some_and(is_uuid);
     let herdr_core = pane.strip_prefix("hc:").is_some_and(|id| {
         !id.is_empty()
@@ -81,7 +73,7 @@ fn valid_resource_pane(pane: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
     });
     let direct_codex = pane.strip_prefix("codex:").is_some_and(is_uuid);
-    herdr_tui || harness || herdr_core || direct_codex
+    harness || herdr_core || direct_codex
 }
 
 fn identity(pid: u32) -> Option<String> {
@@ -570,8 +562,8 @@ mod tests {
             .spawn()
             .unwrap();
         let (first, second) = tokio::join!(
-            node.resources.admit(&node, "w1:p1", a.id()),
-            node.resources.admit(&node, "w1:p2", b.id())
+            node.resources.admit(&node, "hc:t1", a.id()),
+            node.resources.admit(&node, "hc:t2", b.id())
         );
         let first = first.unwrap();
         let second = second.unwrap();

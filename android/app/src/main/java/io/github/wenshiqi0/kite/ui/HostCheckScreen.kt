@@ -74,7 +74,7 @@ internal fun HostEditorScreen(viewModel: HostCheckViewModel, onBack: () -> Unit)
                                 style = MaterialTheme.typography.bodySmall,
                             )
                             val detailText = if (
-                                hostBackend == TerminalBackendKind.HERDR_TUI &&
+                                hostBackend == TerminalBackendKind.HERDR_CORE &&
                                 state.selectedHost == viewModel.form.id &&
                                 !state.herdrVersion.isNullOrBlank()
                             ) {

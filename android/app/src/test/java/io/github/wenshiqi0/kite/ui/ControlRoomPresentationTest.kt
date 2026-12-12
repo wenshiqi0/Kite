@@ -23,7 +23,7 @@ class ControlRoomPresentationTest {
         id: String,
         label: String = id,
         connection: ConnectionStatus = ConnectionStatus.CONNECTED,
-        backend: TerminalBackendKind = TerminalBackendKind.HERDR_TUI,
+        backend: TerminalBackendKind = TerminalBackendKind.HERDR_CORE,
         working: UInt = 0u,
         blocked: UInt = 0u,
         pending: UInt = 0u,
@@ -63,7 +63,6 @@ class ControlRoomPresentationTest {
 
     @Test
     fun terminalBackendsMapToLocalizedLabelsAndSuppressHerdrErrorsOnlyOnConnectedHarnessHosts() {
-        assertEquals(R.string.backend_herdr_tui, terminalBackendLabel(TerminalBackendKind.HERDR_TUI))
         assertEquals(R.string.backend_herdr_core, terminalBackendLabel(TerminalBackendKind.HERDR_CORE))
         assertEquals(R.string.backend_harness_only, terminalBackendLabel(TerminalBackendKind.NONE))
 
@@ -72,7 +71,7 @@ class ControlRoomPresentationTest {
         assertTrue(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.NONE, FailureKind.HERDR_API))
         assertFalse(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.NONE, FailureKind.AUTHENTICATION))
         assertFalse(shouldSuppressHerdrFailure(connected = false, TerminalBackendKind.NONE, FailureKind.HERDR_MISSING))
-        assertFalse(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.HERDR_TUI, FailureKind.HERDR_MISSING))
+        assertFalse(shouldSuppressHerdrFailure(connected = true, TerminalBackendKind.HERDR_CORE, FailureKind.HERDR_MISSING))
     }
 
     @Test

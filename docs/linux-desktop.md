@@ -6,16 +6,16 @@ Kite's Linux desktop host includes a persistent Rust **Kite Node** and a native 
 
 For a server without an existing desktop, the [Docker deployment](docker-host.md) supplies a complete X11 desktop and the required host software as an additional installation method.
 
-Download either the standalone `kite-setup-<version>-linux-x86_64` bootstrapper (zero Bun/Python prerequisite; automatically installs/verifies Bun 1.3.14+, Herdr 0.9.5+, and Sunshine v2026.914.233613, seeds `herdr.service` & `app-dev.lizardbyte.app.Sunshine.service` plus X11/VA-API config and zero-browser `admin-credentials.json` auto-PIN pairing, fetches & verifies `kite-host` against `SHA256SUMS`, performs live Node handover, and configures `kite-acp.service` + keyless `peers.json`) or the `kite-host-<version>-linux-x86_64.tar.gz` archive from [Releases](https://github.com/wenshiqi0/Kite/releases). Linux X11 is the current supported capture path.
+The standalone Linux x86_64 setup tool installs Bun, Herdr Core and Sunshine, verifies the host package and sets up the user services. The host archive also supports machines that already have Bun and Core installed. Use the package and installer from the same revision. See [Core migration](herdr-core.md) and [Releases](https://github.com/wenshiqi0/Kite/releases). Set `VERSION` to the version of the downloaded package.
 
 ```sh
 # Option A (Recommended): single-binary self-bootstrap & live upgrade (including Sunshine & uinput rules)
-chmod +x kite-setup-0.2.22-linux-x86_64
-./kite-setup-0.2.22-linux-x86_64 host --enable-tailscale-ssh --setup-sunshine-input
+chmod +x "kite-setup-${VERSION}-linux-x86_64"
+./kite-setup-${VERSION}-linux-x86_64 host --enable-tailscale-ssh --setup-sunshine-input
 
-# Option B: manual archive extraction when Bun & Herdr are already installed
-tar -xzf kite-host-0.2.22-linux-x86_64.tar.gz
-cd kite-host-0.2.22-linux-x86_64
+# Option B: manual archive extraction when Bun & Herdr Core are already installed
+tar -xzf kite-host-${VERSION}-linux-x86_64.tar.gz
+cd kite-host-${VERSION}-linux-x86_64
 bun install.js --enable
 ~/.local/bin/kite-node status
 ~/.local/bin/kite-desktop
@@ -23,9 +23,9 @@ bun install.js --enable
 
 Install as the desktop/SSH user without sudo. The standalone `install.js` and all Linux distribution/QA tooling use Bun; no Python interpreter is required by the Linux host package. The installer checks the binary against `host-manifest.json`, installs a desktop-menu entry and enables `kite-node.service`. Private configuration is at `~/.config/kite/node.json`. Its Unix socket defaults to `~/.local/state/kite/node/host.sock`, mode 0600 in a private directory. Client access prefers `kite-auth` keyless Tailscale SSH (`sudo tailscale set --ssh` with `"action": "accept"` in tailnet ACL `ssh` rules, where `kite-ssh` automatically bridges loopback tunnels over `exec` when `direct-tcpip` is disabled) and automatically falls back to standard `sshd` (`ssh-ed25519` public key in `~/.ssh/authorized_keys` with strict host-fingerprint verification) for LAN, `.local`, or non-Tailscale-SSH hosts; no public API port or provider credentials are added.
 
-Default service references are `herdr.service` and `app-dev.lizardbyte.app.Sunshine.service`. The installer adopts existing Sunshine settings once into `node.json` and installs service launchers that read this shared file directly. Herdr receives its executable and desktop environment from this file. Sunshine receives its options as native command arguments with an empty base configuration. `kite status --refresh` shows the effective shared configuration and probes the configured desktop and stream endpoint. Existing phone identities and Sunshine pairing files retain their paths. For custom unit/executable names, edit the corresponding configuration fields and restart only `kite-node.service`. **Start host services** starts configured inactive services; the panel does not stop external services. **Close panel** only closes the GUI.
+The installer configures the Sunshine user service. Kite Node starts Herdr Core on demand through the configured executable. Sunshine receives its options as native command arguments with an empty base configuration. `kite status --refresh` shows the effective shared configuration and probes the configured desktop and stream endpoint. Existing phone identities and Sunshine pairing files retain their paths. For custom unit/executable names, edit the corresponding configuration fields and restart only `kite-node.service`. **Start host services** starts configured inactive services; the panel does not stop external services. **Close panel** only closes the GUI.
 
-Alpha 17+ requires the live node. There is no automatic Python-direct fallback. Keep the same host address/port, SSH trust records, device key, and Sunshine pairing: same-tailnet Tailscale SSH hosts connect keylessly out of the box, while LAN or standard `sshd` hosts authenticate with Kite's device SSH public key and first-time host-fingerprint verification. Node installs `~/.local/lib/kite/host.js` and continues using the existing session catalogue, provider references, histories, owner registry and recovery leases. Earlier adapter files are left unchanged. Production sessions are not migrated to herdr-core.
+Alpha 17+ requires the live node. There is no automatic Python-direct fallback. Keep the same host address/port, SSH trust records, device key, and Sunshine pairing: same-tailnet Tailscale SSH hosts connect keylessly out of the box, while LAN or standard `sshd` hosts authenticate with Kite's device SSH public key and first-time host-fingerprint verification. Node installs `~/.local/lib/kite/host.js` and continues using the existing session catalogue, provider references, histories, owner registry and recovery leases. Earlier adapter files are left unchanged. Saved provider IDs are used to resume earlier sessions on Core.
 
 Host agent notifications and optional private FCM sender configuration are documented in [Agent notifications](notifications.md).
 
@@ -76,7 +76,7 @@ flowchart LR
     MCP[MCP stdio client] --> Node
     Node --> Adapter[Host adapter]
     Adapter --> Codex[Existing Codex app-server owner]
-    Node --> Herdr[Herdr API]
+    Node --> Herdr[Herdr Core]
     Phone -->|Moonlight media and input| Sunshine
     Node -. service status and startup .-> Sunshine
 ```

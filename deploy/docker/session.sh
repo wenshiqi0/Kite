@@ -37,9 +37,9 @@ EOF
     xrandr --output DUMMY0 --mode "${KITE_DESKTOP_MODE:-1920x1080}"
     bun /opt/kite-host/container.js
     systemctl --user daemon-reload
-    systemctl --user enable kite-node.socket kite-node.service herdr.service \
+    systemctl --user enable kite-node.socket kite-node.service \
         app-dev.lizardbyte.app.Sunshine.service kite-audio.service kite-desktop-session.service
-    systemctl --user start --no-block kite-node.socket kite-node.service herdr.service \
+    systemctl --user start --no-block kite-node.socket kite-node.service \
         app-dev.lizardbyte.app.Sunshine.service kite-audio.service kite-desktop-session.service
     ;;
 audio)

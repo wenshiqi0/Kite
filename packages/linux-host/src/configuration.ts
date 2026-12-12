@@ -98,8 +98,16 @@ export function serviceLauncher(
   config: string,
   service: ObjectValue,
 ): string | undefined {
-  const name = string(service.name);
-  if (name !== "Herdr" && name !== "Sunshine") return undefined;
+  if (service.name !== "Sunshine") return undefined;
+  return launcher(node, config, "Sunshine");
+}
+
+// Match only the exact old installer-owned override before unlinking it.
+export function legacyHerdrLauncher(node: string, config: string): string {
+  return launcher(node, config, "Herdr");
+}
+
+function launcher(node: string, config: string, name: "Sunshine" | "Herdr"): string {
   const quote = (value: string) => {
     check(!/[\r\n\0]/.test(value), "invalid service path");
     return `"${value

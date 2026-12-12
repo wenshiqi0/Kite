@@ -342,7 +342,7 @@ describe("catalog and owned upload CLI", () => {
 
 test("discovery keeps the parent owner when a separate Codex child reports its inherited pane", async () => {
   const home = fresh(),
-    pane = "owned:p1",
+    pane = "hc:t1",
     parent = crypto.randomUUID(),
     childThread = crypto.randomUUID();
   const socket = join(home, "discovery.sock"),
@@ -379,7 +379,7 @@ test("discovery keeps the parent owner when a separate Codex child reports its i
         socket,
       }),
     );
-    const herdr = join(home, "herdr.ts"),
+    const herdr = join(home, "herdr-core"),
       nativeRequests = join(home, "native-requests"),
       unexpectedProxy = join(home, "unexpected-proxy"),
       childAdapter = join(home, "child-adapter.ts");
@@ -397,12 +397,10 @@ import {appendFileSync} from "node:fs";
 const request = JSON.parse(await Bun.stdin.text());
 appendFileSync(${JSON.stringify(nativeRequests)}, JSON.stringify(request)+"\\n");
 let result;
-if(request.method === "agent.list") result={type:"agent_list",agents:[{
-  agent:"codex",terminal_id:"parent-terminal",pane_id:${JSON.stringify(pane)},agent_status:"working",interactive_ready:true,
-  agent_session:{source:"herdr:codex",agent:"codex",kind:"id",value:${JSON.stringify(childThread)}}}]};
-else if(request.method === "agent.prompt") result={type:"agent_prompted",marker:request.params.prompt};
+if(request.method==="terminal.list")result={terminals:[{address:"t1",agent:"codex",agent_status:"working",interactive_ready:true,labels:{kite_session_id:${JSON.stringify(childThread)}}}]};
+else if(request.method==="terminal.send" && request.params.text==="owned marker")result={};
 else throw new Error("unexpected mutation");
-console.log(JSON.stringify({id:request.id,result}));
+console.log(JSON.stringify({jsonrpc:"2.0",id:request.id,result}));
 `,
     );
     chmodSync(herdr, 0o700);
@@ -426,7 +424,7 @@ console.log(JSON.stringify({id:request.id,result}));
       expect(response.id).toBe(23);
       expect(object(agent.agent_session).value).toBe(parent);
       expect(agent.agent_status).toBe("idle");
-      expect(agent.terminal_id).toBe("parent-terminal");
+      expect(agent.terminal_id).toBe(pane);
       expect(agent.interactive_ready).toBe(true);
       expect(agent.subagents_error).toBe(false);
       expect(array(agent.subagents)).toHaveLength(1);
@@ -443,7 +441,7 @@ console.log(JSON.stringify({id:request.id,result}));
     const prompt = {
       id: "owned-followup",
       method: "agent.prompt",
-      params: { prompt: "owned marker" },
+      params: { target: pane, text: "owned marker" },
     };
     const forwarded = await command(
       home,
@@ -452,14 +450,14 @@ console.log(JSON.stringify({id:request.id,result}));
     );
     expect(object(parse(forwarded.stdout.toString()))).toEqual({
       id: prompt.id,
-      result: { type: "agent_prompted", marker: "owned marker" },
+      result: { type: "ok" },
     });
     expect(
       readFileSync(nativeRequests, "utf8")
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line).method),
-    ).toEqual(["agent.list", "agent.prompt"]);
+    ).toEqual(["terminal.list", "terminal.send"]);
     expect(readFileSync(requests, "utf8").trim().split("\n")).toEqual([
       "initialize",
       "thread/loaded/list",
@@ -559,7 +557,7 @@ describe("archived Codex owner reclamation", () => {
   for (const mode of cases)
     test(`${mode.release ? "releases" : "retains"} ${mode.name}`, async () => {
       const home = fresh(),
-        pane = "owned:p1",
+        pane = "hc:t1",
         socket = join(home, "lifecycle.sock"),
         state = join(home, "native-state.json"),
         thread = crypto.randomUUID(),
@@ -617,27 +615,24 @@ describe("archived Codex owner reclamation", () => {
           registry,
           JSON.stringify({ protocol: 1, pane, pid: owner.pid, start_ticks: ownerTicks, socket }),
         );
-        const herdr = join(home, "herdr.ts");
+        const herdr = join(home, "herdr-core");
         writeFileSync(
           herdr,
           `#!${process.execPath}
 import { readFileSync } from "node:fs";
-const request = JSON.parse(await Bun.stdin.text());
 let alive = false;
 try { alive = !/\\) [ZX] /.test(readFileSync("/proc/${tui.pid}/stat", "utf8")); } catch {}
-let result;
-if (request.method === "agent.list") result = { agents: alive ? [{
-  agent: "codex", pane_id: ${JSON.stringify(pane)}, agent_status: ${JSON.stringify(mode.agentStatus ?? "done")},
-  ${mode.ready === undefined ? "" : `interactive_ready: ${mode.ready},`}
-  agent_session: ${JSON.stringify(record.reference)}
-}] : [] };
-else if (request.method === "pane.process_info") result = { process_info: {
-  shell_pid: 424242, foreground_process_group_id: alive ? ${tui.pid} : 424242,
-  foreground_processes: alive ? [{ pid: ${tui.pid}, name: ${JSON.stringify(mode.foreign ? "bash" : "codex")},
-    argv: ["codex", "--remote", ${JSON.stringify(`unix://${socket}`)}] }] : []
-} };
-else throw new Error("unexpected mutation: " + request.method);
-console.log(JSON.stringify({ id: request.id, result }));
+if(process.argv[2]==="get"){
+  const foreground=alive?{pid:${tui.pid},name:${JSON.stringify(mode.foreign ? "bash" : "codex")},argv:["codex","--remote",${JSON.stringify(`unix://${socket}`)}]}:{pid:424242,name:"sh"};
+  console.log(JSON.stringify({address:"t1",pid:424242,foreground}));
+} else {
+  const req=JSON.parse(await Bun.stdin.text());
+  if(req.method!=="terminal.list")throw new Error("unexpected mutation");
+  const terminal={address:"t1",agent:"codex",agent_status:${JSON.stringify(mode.agentStatus ?? "done")},
+    ${mode.ready === undefined ? "" : `interactive_ready: ${mode.ready},`}
+    agent_session:${JSON.stringify(record.reference)}};
+  console.log(JSON.stringify({jsonrpc:"2.0",id:req.id,result:{terminals:alive?[terminal]:[]}}));
+}
 `,
         );
         chmodSync(herdr, 0o700);
@@ -726,7 +721,7 @@ describe("explicit owner termination", () => {
         socket = join(path, "backend.sock"),
         thread = crypto.randomUUID(),
         peerThread = crypto.randomUUID(),
-        pane = "owned:p1";
+        pane = "hc:t1";
       const owner = Bun.spawn(
         [
           process.execPath,
@@ -774,13 +769,17 @@ describe("explicit owner termination", () => {
               socket,
             }),
           );
-        const herdr = join(home, "herdr.ts");
+        const herdr = join(home, "herdr-core");
         writeFileSync(
           herdr,
-          `#!${process.execPath}\nconst r=JSON.parse(await Bun.stdin.text());let result;
-if(r.method==="pane.process_info") result={process_info:{shell_pid:123,foreground_process_group_id:${mode === "foreign-terminal" ? owner.pid : 123},foreground_processes:${JSON.stringify(mode === "foreign-terminal" ? [{ pid: owner.pid, name: "unrelated" }] : [])}}};
-else if(r.method==="agent.list") result={agents:[{pane_id:"owned:p1",agent_session:{source:"herdr:codex",agent:"codex",kind:"id",value:${JSON.stringify(thread)}}}]};
-else throw new Error("unexpected mutation");console.log(JSON.stringify({id:r.id,result}));\n`,
+          `#!${process.execPath}
+if(process.argv[2]==="get")console.log(JSON.stringify({address:"t1",pid:123,foreground:{pid:${mode === "foreign-terminal" ? owner.pid : 123},name:"unrelated"}}));
+else {
+ const r=JSON.parse(await Bun.stdin.text());
+ if(r.method!=="terminal.list")throw new Error("unexpected mutation");
+ console.log(JSON.stringify({jsonrpc:"2.0",id:r.id,result:{terminals:[{address:"t1",agent:"codex",labels:{kite_session_id:${JSON.stringify(thread)}}}]}}));
+}
+`,
         );
         chmodSync(herdr, 0o700);
         const saved = {

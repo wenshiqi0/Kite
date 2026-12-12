@@ -263,12 +263,10 @@ internal fun TerminalBackendBadge(
     val bg = when (backend) {
         TerminalBackendKind.NONE -> KiteColors.AccentSurface
         TerminalBackendKind.HERDR_CORE -> KiteColors.Hover
-        TerminalBackendKind.HERDR_TUI -> KiteColors.Surface
     }
     val fg = when (backend) {
         TerminalBackendKind.NONE -> KiteColors.Accent
         TerminalBackendKind.HERDR_CORE -> KiteColors.Success
-        TerminalBackendKind.HERDR_TUI -> KiteColors.Muted
     }
     Surface(
         color = bg,

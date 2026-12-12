@@ -112,7 +112,7 @@ try {
   await exec(
     "if command -v kite-desktop >/dev/null; then exit 1; fi; test ! -e /opt/kite-host/kite-desktop; test ! -e /home/kite/.config/autostart/io.github.wenshiqi0.Kite.desktop",
   );
-  await command([...ssh, "/usr/local/bin/herdr", "agent", "list"]);
+  await command([...ssh, "/usr/local/bin/herdr-core", "ls", "--json"]);
   const desktop = object(parse(await exec("/home/kite/.local/bin/kite desktop status")));
   check(desktop.available, "X11 desktop is unavailable");
   const shot = object(parse(await exec("/home/kite/.local/bin/kite desktop screenshot")));

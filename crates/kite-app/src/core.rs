@@ -13,11 +13,7 @@ use kite_agent::{
     fingerprint, history, process, providers,
 };
 pub use kite_herdr::TerminalBackendKind;
-use kite_herdr::{
-    HcClient, TerminalClient,
-    api::{Agent, Api},
-    check_terminal_backend,
-};
+use kite_herdr::{HcClient, TerminalClient, api::Agent, check_terminal_backend};
 use kite_ssh::{AuthRegistry, Session, SshError, Target};
 use kite_store::{Host, PairedServer, Store};
 use kite_stream::{
@@ -984,22 +980,6 @@ impl AppCore {
             check_terminal_backend(&ssh, host.herdr_path.as_deref()).await?
         };
         let (terminal, version, path, capability) = match checked.kind {
-            TerminalBackendKind::HerdrTui => {
-                if self.generation.load(Ordering::SeqCst) == generation {
-                    self.update(|s| s.connection_step = ConnectionStep::HerdrApi);
-                }
-                let path = checked
-                    .binary_path
-                    .ok_or_else(|| AppError::State("missing herdr binary path".into()))?;
-                let api = Arc::new(Api::new(ssh.clone(), &path));
-                let version = api.ping().await?;
-                (
-                    TerminalClient::HerdrTui(api),
-                    Some(version),
-                    Some(path),
-                    checked.capability,
-                )
-            }
             TerminalBackendKind::HerdrCore => {
                 if self.generation.load(Ordering::SeqCst) == generation {
                     self.update(|s| s.connection_step = ConnectionStep::HerdrApi);

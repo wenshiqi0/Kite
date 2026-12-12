@@ -37,7 +37,7 @@ USAGE:
         --acp-port <PORT>          ACP gateway port (default: 49940)
         --sunshine-port <PORT>     Sunshine base port (default: 47989)
         --setup-sunshine-input     Install /dev/uinput & /dev/uhid udev rules + render/input groups
-        --terminal-backend <MODE>  auto (preserve), herdr, hc or none
+        --terminal-backend <MODE>  auto (Core by default), hc or none
         --skip-sunshine            Skip Sunshine remote-desktop host setup
         --migrate-node             Stop pre-liveUpgrade node during one-time migration
         --skip-acp                 Skip provisioning/restarting kite-acp.service

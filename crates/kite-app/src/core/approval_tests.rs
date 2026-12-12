@@ -113,6 +113,10 @@ impl server::Handler for Peer {
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8(data.to_vec()).unwrap();
         session.channel_success(channel)?;
+        if command.ends_with("--version") {
+            session.data(channel, b"hc 0.1.23\n".to_vec())?;
+            return close_exec(session, channel, 0);
+        }
         if command == "true" {
             return close_exec(session, channel, 0);
         }
@@ -120,10 +124,10 @@ impl server::Handler for Peer {
             return finish(
                 session,
                 channel,
-                json!({"api":1,"backendProtocol":5,"harnessApi":2}),
+                json!({"api":1,"backendProtocol":5,"harnessApi":2,"terminalBridgeApi":1,"terminalBackend":"herdr_core"}),
             );
         }
-        if command.ends_with("session-facts --herdr 'fixture-herdr'") {
+        if command.ends_with("session-facts --herdr '/fixture/herdr-core'") {
             return finish(session, channel, json!({"facts":[]}));
         }
         if command.ends_with(" resources") {
@@ -154,7 +158,7 @@ impl server::Handler for Peer {
         }
         if let Some(id) = command
             .strip_prefix("\"$HOME/.local/bin/kite-node\" backend session-delete --id '")
-            .and_then(|args| args.strip_suffix("' --herdr 'fixture-herdr'"))
+            .and_then(|args| args.strip_suffix("' --herdr '/fixture/herdr-core'"))
         {
             return self.delete_session(session, channel, id);
         }
@@ -192,7 +196,8 @@ impl server::Handler for Peer {
         if command == "/bin/sh -s" {
             session.data(
                 channel,
-                b"path=fixture-herdr\ncapability=herdr-api-bridge-v1\nversion=fixture\n".to_vec(),
+                b"path=/fixture/herdr-core\ncapability=herdr-core-cli-v1\nversion=fixture\n"
+                    .to_vec(),
             )?;
             return close_exec(session, channel, 0);
         }
@@ -405,9 +410,12 @@ impl Fixture {
                 sunshine_port: 47989,
             },
             ssh: ssh.clone(),
-            terminal: TerminalClient::HerdrTui(Arc::new(Api::new(ssh.clone(), "fixture-herdr"))),
+            terminal: TerminalClient::HerdrCore(Arc::new(HcClient::with_node(
+                ssh.clone(),
+                "/fixture/herdr-core",
+            ))),
             version: Some("fixture".into()),
-            path: Some("fixture-herdr".into()),
+            path: Some("/fixture/herdr-core".into()),
             capability: None,
         });
         core.chat_clients

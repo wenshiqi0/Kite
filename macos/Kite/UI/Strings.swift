@@ -149,7 +149,6 @@ func formatDesktopHandoffDraft(
 
 func terminalBackendLabel(_ backend: TerminalBackendKind) -> String {
     switch backend {
-    case .herdrTui: tr("terminal_backend_herdr_tui")
     case .herdrCore: tr("terminal_backend_herdr_core")
     case .none: tr("terminal_backend_none")
     }
@@ -157,7 +156,6 @@ func terminalBackendLabel(_ backend: TerminalBackendKind) -> String {
 
 func terminalBackendColor(_ backend: TerminalBackendKind) -> Color {
     switch backend {
-    case .herdrTui: .cyan
     case .herdrCore: .green
     case .none: .mint
     }

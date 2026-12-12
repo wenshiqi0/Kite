@@ -1,6 +1,6 @@
 # Kite
 
-A native workspace for local and remote coding agents, built around [herdr](https://github.com/herdrdev/herdr). Follow conversations, open a machine's desktop, and operate it when needed.
+A native workspace for local and remote coding agents, built around [Herdr Core](https://herdr.dev/core/). Follow conversations, open a machine's desktop, and operate it when needed.
 
 [Download the latest release](https://github.com/wenshiqi0/Kite/releases/latest) · [Set up your host](docs/backend-setup.md) · [Linux desktop host](docs/linux-desktop.md)
 
@@ -30,7 +30,7 @@ A native workspace for local and remote coding agents, built around [herdr](http
 ## Get started
 
 1. Install the client package for your device (Android APK, Apple Silicon Mac DMG, or Windows x64 ZIP) from [Releases](https://github.com/wenshiqi0/Kite/releases/latest).
-2. Enable the matching [Linux desktop host](docs/linux-desktop.md) or [Mac local host](docs/macos-host.md) with Herdr, Sunshine, and either Tailscale SSH (`sudo tailscale set --ssh` with `"action": "accept"` in your tailnet ACL `ssh` rules) or standard SSH (`sshd`). Its native panel can close while the background node and agents continue.
+2. Enable the matching [Linux desktop host](docs/linux-desktop.md) or [Mac local host](docs/macos-host.md) with Herdr Core, Sunshine, and either Tailscale SSH (`sudo tailscale set --ssh` with `"action": "accept"` in your tailnet ACL `ssh` rules) or standard SSH (`sshd`). Its native panel can close while the background node and agents continue.
 3. Add your host address, SSH username, and port in Kite and connect. Same-tailnet Tailscale SSH hosts connect keylessly out of the box—no SSH key distribution or host-fingerprint prompts are needed. For LAN IP, `.local`, container/mapped ports, or standard `sshd` hosts, copy Kite's device SSH public key into the host's `~/.ssh/authorized_keys` and verify the host fingerprint on first connection. Kite reconnects to the host agent automatically, preparing a default Codex session when needed. Additional project sessions are optional.
 4. Open the desktop and pair with Sunshine when prompted. Use the fullscreen orientation button even when phone auto-rotation is off.
 

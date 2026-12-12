@@ -168,18 +168,20 @@ async fn main() {
     let launcher = root.join("owned-bun");
     fs::write(&launcher,format!("#!/bin/sh\nexport HOME={}\nunset CODEX_HOME CLAUDE_CONFIG_DIR DISPLAY XAUTHORITY\nexport KITE_ENABLE_DSH=0 KITE_ENABLE_PLY=0\nif test \"$2\" = catalog-read; then sleep 0.4; fi\nexec {} \"$@\"\n",kite_agent::composer::quote(root.to_str().unwrap()),kite_agent::composer::quote(&bun))).unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-    let herdr = root.join("owned-herdr");
-    fs::write(&herdr,r#"#!/usr/bin/python3
+    let herdr = root.join("herdr-core");
+    fs::write(
+        &herdr,
+        r#"#!/usr/bin/python3
 import json,sys
-if '--check' in sys.argv:print('herdr-api-bridge-v1');sys.exit(0)
-if '--version' in sys.argv:print('herdr owned-history-fixture');sys.exit(0)
-req=json.loads(sys.stdin.readline());method=req.get('method')
-if method=='ping':result={'type':'pong','version':'owned-history-fixture'}
-elif method=='agent.list':result={'agents':[]}
-elif method=='workspace.list':result={'workspaces':[]}
-else:print(json.dumps({'id':req.get('id'),'error':{'code':'owned-read-only','message':method}}));sys.exit(0)
-print(json.dumps({'id':req.get('id'),'result':result}))
-"#).unwrap();
+if '--version' in sys.argv:print('hc 0.1.23');sys.exit(0)
+if 'ls' in sys.argv:print('{"terminals":[]}');sys.exit(0)
+req=json.loads(sys.stdin.readline())
+if req.get("method") not in ("events.subscribe","terminal.list"):sys.exit(1)
+print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"terminals":[],"seq":0}}),flush=True)
+if req["method"]=="events.subscribe":sys.stdin.read()
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&herdr, fs::Permissions::from_mode(0o700)).unwrap();
     let mut sessions = vec![];
     for index in 0..2 {

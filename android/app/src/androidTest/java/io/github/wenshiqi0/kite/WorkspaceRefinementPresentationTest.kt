@@ -464,8 +464,8 @@ class WorkspaceRefinementPresentationTest {
             val snapshot = state?.copy(
                 hosts = listOf(first, second),
                 hostConnections = listOf(
-                    HostConnectionInfo(first.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_TUI, null, listOf(worker, newest, oldest), null, emptyList(), ordering),
-                    HostConnectionInfo(second.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_TUI, null, listOf(parent), null, emptyList(), ordering),
+                    HostConnectionInfo(first.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(worker, newest, oldest), null, emptyList(), ordering),
+                    HostConnectionInfo(second.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(parent), null, emptyList(), ordering),
                 ),
                 workspaceSessionSort = ordering,
                 workspaceSessionOrder = listOf(

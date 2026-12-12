@@ -96,7 +96,7 @@ EOF
     chmod 644 /run/kite/session.env
     cp /run/kite/session.env /etc/environment
     chmod 644 /etc/environment
-    for unit in kite-container-setup herdr app-dev.lizardbyte.app.Sunshine kite-audio kite-desktop-session kite-node; do
+    for unit in kite-container-setup app-dev.lizardbyte.app.Sunshine kite-audio kite-desktop-session kite-node; do
         install -d -m 755 "/etc/systemd/user/${unit}.service.d"
         printf '[Service]\nEnvironmentFile=/run/kite/session.env\n' > "/etc/systemd/user/${unit}.service.d/container.conf"
         chmod 644 "/etc/systemd/user/${unit}.service.d/container.conf"

@@ -1,8 +1,8 @@
 [Unit]
 Description=Kite server node
 Requires=kite-node.socket kite-container-setup.service
-After=kite-node.socket kite-container-setup.service herdr.service app-dev.lizardbyte.app.Sunshine.service
-Wants=herdr.service app-dev.lizardbyte.app.Sunshine.service
+After=kite-node.socket kite-container-setup.service app-dev.lizardbyte.app.Sunshine.service
+Wants=app-dev.lizardbyte.app.Sunshine.service
 
 [Service]
 EnvironmentFile=-%h/.config/kite/harness.env

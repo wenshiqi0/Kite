@@ -14,7 +14,7 @@ import {
 } from "@kite/protocol";
 import { atomic, home, locked, privateDir, readJson, sha256 } from "@kite/runtime";
 import { codexThread, setCodexArchived } from "./codex-storage";
-import { normalizeRuntimeAttachment } from "./terminal-backend";
+import { isHerdrCoreHandle, isLegacyPane, normalizeRuntimeAttachment } from "./terminal-backend";
 export const catalogRoot = () => privateDir(join(home(), ".local/share/kite"));
 export const stateDir = () => privateDir(join(home(), ".local/state/kite/codex"));
 function deletionMarkers(record: SessionRecord): string[] {
@@ -114,6 +114,28 @@ export async function catalogWrite(value: unknown): Promise<Catalog | { conflict
       else delete record.acp_selection;
       if (previous?.handoff) record.handoff = previous.handoff;
       else if (record.handoff === undefined) delete record.handoff;
+      // An already connected client can reread the latest revision while
+      // still observing its old pane. A name or archive edit may proceed,
+      // but only a host session operation may replace a migrated attachment.
+      if (
+        previous &&
+        isHerdrCoreHandle(previous.pane_id) &&
+        (isLegacyPane(record.pane_id) ||
+          normalizeRuntimeAttachment(record.runtime)?.backend === "herdr_tui")
+      ) {
+        check(record.provider === previous.provider, "session provider changed");
+        for (const field of [
+          "reference",
+          "runtime",
+          "pane_id",
+          "terminal_id",
+          "workspace_id",
+          "agent_name",
+        ] as const) {
+          if (previous[field] === undefined) delete record[field];
+          else Object.assign(record, { [field]: previous[field] });
+        }
+      }
       if (record.runtime !== undefined && record.runtime !== null) {
         record.runtime = normalizeRuntimeAttachment(record.runtime);
       } else if (previous?.runtime !== undefined && previous.runtime !== null) {

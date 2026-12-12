@@ -6,8 +6,8 @@ import { join, resolve } from "node:path";
 import { check, type ObjectValue, object, parse } from "@kite/protocol";
 import { atomicBytes } from "@kite/runtime";
 
-export function prepareContainer(home = homedir(), mode = "herdr"): ObjectValue {
-  check(["hc", "none", "herdr"].includes(mode), "unknown terminal backend");
+export function prepareContainer(home = homedir(), mode = "hc"): ObjectValue {
+  check(["hc", "none"].includes(mode), "unknown terminal backend");
   home = resolve(home);
   const configPath = join(home, ".config/kite/node.json");
   let config: ObjectValue;
@@ -29,17 +29,11 @@ export function prepareContainer(home = homedir(), mode = "herdr"): ObjectValue 
     ...config,
     socket: join(home, ".local/state/kite/node/host.sock"),
     backend: join(home, ".local/lib/kite/host.js"),
-    herdr:
-      mode === "hc"
-        ? "/usr/local/bin/herdr-core"
-        : mode === "none"
-          ? "none"
-          : "/usr/local/bin/herdr",
+    herdr: mode === "hc" ? "/usr/local/bin/herdr-core" : "none",
     bun: "/usr/local/bin/bun",
     systemctl: "/usr/bin/systemctl",
     environment,
     services: [
-      ...(mode === "herdr" ? [{ name: "Herdr", unit: "herdr.service", external: true }] : []),
       { name: "Sunshine", unit: "app-dev.lizardbyte.app.Sunshine.service", external: true },
     ],
   };

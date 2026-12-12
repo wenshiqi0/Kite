@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?,
     );
-    let checked = kite_herdr::check_api_bridge(&ssh, None).await?;
+    let checked = kite_herdr::check_herdr_core(&ssh, None).await?;
     let api = Api::new(ssh.clone(), &checked.herdr_path);
     let agent = api
         .agents()

@@ -150,21 +150,13 @@ impl Config {
 pub(super) fn service_exec(args: &[String]) -> Result<i32> {
     if args.len() != 3 || args[1] != "--config" {
         return Err(Error::Config(
-            "service-exec requires Herdr|Sunshine --config PATH",
+            "service-exec requires Sunshine --config PATH",
         ));
     }
     let mut config: Config = serde_json::from_slice(&fs::read(&args[2])?)?;
     config.source_path = Some(fs::canonicalize(&args[2])?);
     config.validate()?;
     let mut command = match args[0].as_str() {
-        "Herdr" => {
-            let mut command = std::process::Command::new(&config.herdr);
-            command.arg("server");
-            if super::is_herdr_core_name(&config.herdr) {
-                command.arg("start");
-            }
-            command
-        }
         "Sunshine" => {
             let sunshine = config
                 .sunshine
@@ -188,13 +180,9 @@ pub(super) fn service_exec(args: &[String]) -> Result<i32> {
     for key in DESKTOP_ENVIRONMENT {
         command.env_remove(key);
     }
-    if args[0] == "Herdr" {
-        command.envs(&config.environment);
-    } else {
-        for (key, value) in &config.environment {
-            if DESKTOP_ENVIRONMENT.contains(&key.as_str()) || key == "PATH" {
-                command.env(key, value);
-            }
+    for (key, value) in &config.environment {
+        if DESKTOP_ENVIRONMENT.contains(&key.as_str()) || key == "PATH" {
+            command.env(key, value);
         }
     }
     Err(command.exec().into())

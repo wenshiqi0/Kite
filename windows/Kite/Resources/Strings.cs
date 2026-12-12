@@ -73,12 +73,11 @@ internal static class Strings
     public const string UsageStaleHint = "下方为上次查询的额度。";
     public const string UsageFailedHint = "额度读取失败";
 
-    public const string TerminalBackendHerdrTui = "Herdr TUI";
     public const string TerminalBackendHerdrCore = "herdr-core";
     public const string TerminalBackendNone = "独立 Harness";
     public const string TerminalBackendNoneHint = "无 Herdr 运行模式：独立 Harness、远程桌面、Worktree 与通知正常可用。";
     public const string RuntimeBackendPrefix = "运行后端：";
-    public const string HerdrOptionalHint = "未安装 Herdr 或 herdr-core 时，仍可使用 Antigravity / Ply / DSH 等独立 Harness 连接。";
+    public const string HerdrOptionalHint = "未安装 Herdr Core 时，仍可使用 Antigravity / Ply / DSH 等独立 Harness 连接。";
     public const string ControlRoomUpdatedPrefix = "查询时间 · ";
 
     public const string GroupByProject = "按项目分组";
@@ -170,7 +169,6 @@ internal static class Strings
 
     public static string TerminalBackendLabel(string backend) => backend switch
     {
-        "HerdrTui" => TerminalBackendHerdrTui,
         "HerdrCore" => TerminalBackendHerdrCore,
         "None" => TerminalBackendNone,
         _ => TerminalBackendNone,

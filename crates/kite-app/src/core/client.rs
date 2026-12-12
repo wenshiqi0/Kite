@@ -2510,7 +2510,7 @@ mod tests {
         assert_eq!(summary.connected_hosts, 1);
 
         let online_card = summary.hosts.iter().find(|h| h.host_id == "host").unwrap();
-        assert_eq!(online_card.terminal_backend, TerminalBackendKind::HerdrTui);
+        assert_eq!(online_card.terminal_backend, TerminalBackendKind::HerdrCore);
         assert_eq!(
             online_card.account_usage_status,
             HostAccountUsageStatus::Ready

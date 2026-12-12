@@ -90,7 +90,7 @@ private final class Wave3CoreFixture: KiteCore, @unchecked Sendable {
             HostConnectionInfo(
                 hostId: "h1",
                 connection: .connected,
-                terminalBackend: .herdrTui,
+                terminalBackend: .herdrCore,
                 resources: nil,
                 sessions: [sourceSession],
                 selectedSession: "s1",

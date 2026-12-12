@@ -200,7 +200,6 @@ using (var doc = JsonDocument.Parse("""
     Check(room.Hosts.Count == 2, "control room hosts count");
     Check(Strings.TerminalBackendLabel(room.Hosts[0].TerminalBackend) == Strings.TerminalBackendNone, "herdr-free backend label");
     Check(Strings.TerminalBackendLabel(room.Hosts[1].TerminalBackend) == Strings.TerminalBackendHerdrCore, "herdr-core backend label");
-    Check(Strings.TerminalBackendLabel("HerdrTui") == Strings.TerminalBackendHerdrTui, "herdr-tui backend label");
     Check(room.Hosts[0].ProvidersUsage[0].Provider == "claude" && room.Hosts[0].ProvidersUsage[0].AccountLabel == "work-max", "claude account label");
     Check(Strings.ProviderUsageName("claude") == "Claude" && Strings.ProviderUsageName("codex") == "Codex", "provider display names");
     string telemetryLine = room.Hosts[0].Telemetry!.FormatSummaryLine();

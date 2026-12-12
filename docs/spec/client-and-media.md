@@ -40,7 +40,7 @@
 - **回调线程纪律**：Rust 在工作线程触发回调，原生实现必须立即返回，不得阻塞也不得同步回凋 Rust；UI 更新切回主线程。
 - **错误与 panic**：导出函数返回 `Result<T, KiteError>`；`KiteError` 为稳定错误码枚举，字段不得命名为 `message`（避免与 Kotlin `Throwable.message` 冲突），`details` 仅作次要诊断信息。Release 构建保持 `panic = "unwind"`，禁止用 panic 做正常控制流。
 - **数据边界**：ID 用不透明字符串，时间用 Unix 毫秒（`i64`），小字节数组限 64 KB 内，禁止跨边界传递裸指针。
-- **同次构建**：绑定每次随库生成且不提交，Rust 与原生同版发布，FFI 不保留旧入口兼容层；但上游 `herdr 0.9.5` 协议必须兼容。
+- **同次构建**：绑定每次随库生成且不提交，Rust 与原生同版发布，FFI 不保留旧入口兼容层。
 
 ---
 
@@ -77,7 +77,7 @@
 - 新建会话界面打开时，必须查询 Rust Core 的[默认选机建议](network-acp-and-collaboration.md#13-基于资源的默认选机)。用户可改选执行主机，当前窗口内的选择保持固定，提交时传入该主机及其可用的 provider。无建议时由用户选择。
 - **统一总控台（Control Room）与账户额度**：Rust `ClientCore` 在 `Snapshot.control_room: ControlRoomSummary` 中跨全部已保存主机实时聚合集群 KPI（主机总数/在线数/运行中/待处理/未读）、选机推荐、每台主机的连接与 `terminal_backend` 状态、工况遥测与资源评分，以及缓存的多供应商额度（Codex / Antigravity / Claude，附带脱敏 `account_label`）；提供 `refresh_control_room()` 命令主动刷新全部已连接主机的遥测与额度。断线或瞬时刷新失败时保留最近已知有效供应商读数并标为过期（`stale`），不丢失缓存；同服务的完全相同读数可合并显示来源，不据此推断同一账户，也不相加额度，Claude 仅按套餐与可用状态诚实展示而不编造剩余百分比。总控台入口与侧栏主机管理相邻（Android 为 `ControlRoomSheet`、macOS 为可缩放 `KiteControlRoom` 独立窗口及 `⌘⇧R` 快捷键、Windows 为侧栏总控台对话框）。
 - **多 Agent 协作阶段汇总、权限徽章与跨机/跨 Provider 会话交接**：Rust `ClientCore` 在 `ConversationSession` / `SessionInfo` 与 `SubagentInfo` 中统一投影 `workflow_summary: Option<WorkflowStageSummary>`（运行中 / 待审批 / 待回答 / 已完成 / 失败计数）、`delegation_policy`、`inherited_from_parent`、`role`、`label` 与 `handoff_origin: Option<SessionHandoffOrigin>`；原生端在关联任务区直接渲染阶段计数胶囊、子任务权限徽章（区分继承 Turbo / 全自动 / 人工审批 / 严格白名单 / 隔离自动）与一键“打开并接管子会话”。通过 `prepare_session_handoff(host_id, session_id)`（只读采集 `<= 64 KiB` 交接摘要）与 `execute_session_handoff(request)` 支持跨主机/跨供应商交接（Android 顶部菜单/抽屉、macOS 顶部操作栏/右键/`⌘⇧H`、Windows 顶部操作栏/右键/`Ctrl+Shift+H`），默认安全走**草稿优先（`send_immediately = false`）**仅创建带持久化 `handoff` 来源的新会话并预填草稿，绝不自动发送；仅在用户显式二次确认选择立即发送（`send_immediately = true`）时提交单次轮次且断线绝不重试重放。
-- **项目级 Git Worktree 与无 Herdr 体验（RFC 0040 / 0041）**：侧栏支持持久化的“按项目分组”切换、展示 `repo@branch` 与 linked / 写锁徽章并支持按仓库或分支检索；新建会话与会话交接共享 Worktree 选择器，支持通过 `list_worktrees` / `create_worktree` / `remove_worktree` 选择、创建或受保护删除分支工作树（禁止删除主仓库或存在活跃会话的工作树，脏目录须经显式二次确认后以 `force = true` 删除）。主机详情、菜单与总控台清晰标注 `Herdr TUI` / `herdr-core` / `独立 Harness`（`None`）后端徽章；当主机处于无 Herdr 模式时仅提供平静提示且**不得**弹出 Herdr 缺失报错横幅。
+- **项目级 Git Worktree 与无 Herdr 体验（RFC 0040 / 0041）**：侧栏支持持久化的“按项目分组”切换、展示 `repo@branch` 与 linked / 写锁徽章并支持按仓库或分支检索；新建会话与会话交接共享 Worktree 选择器，支持通过 `list_worktrees` / `create_worktree` / `remove_worktree` 选择、创建或受保护删除分支工作树（禁止删除主仓库或存在活跃会话的工作树，脏目录须经显式二次确认后以 `force = true` 删除）。主机详情、菜单与总控台清晰标注 `herdr-core` / `独立 Harness`（`None`）后端徽章；当主机处于无 Herdr 模式时仅提供平静提示且**不得**弹出 Herdr 缺失报错横幅。
 - ViewModel 只做三件事：映射只读快照为 UI 状态、转发用户操作为 Rust 命令、选择本地化文案；不得在 ViewModel 中写网络、协议或业务规则，不得就地修改 Rust 快照。
 - 自动生成的 FFI 绑定禁止手改；所有可见文案放在平台字符串资源中。
 
@@ -117,5 +117,5 @@
 ## 5. 历史升级与兼容基线（M1 / Herdr）
 
 - M1 的 `SharedPreferences` / `UserDefaults` 仅作只读迁移源，迁移主机记录与 `trusted_keys` 幂等且不覆盖冲突（冲突返回 `ConflictingTrust`）；`SecretStore` 复用既有 `ssh-ed25519` 设备私钥与 `sunshine-identity` 串流凭据不重建；`kite-store` 读取与写回 `hosts.json` 时同时完整保留 `trusted_keys`（兼容 `0.2.20`–`0.2.24` 缺少该字段的文件）与 `device_id`。
-- 上游 `herdr 0.9.5` 协议必须保持兼容；跨版本升级时 FFI 库与绑定同次生成，不维护废弃 FFI 入口。
+- 跨版本升级时 FFI 库与绑定同次生成，不维护废弃 FFI 入口。
 - 串流与桌面验收必须分别核验真实 Herdr API、持续视频接收、实际解码呈现与输入到达，不能仅以编译通过或数据包计数代替端到端画面与操作证据。

@@ -32,7 +32,12 @@ function fixture() {
   writeFileSync(link, "old binary");
   writeFileSync(
     config,
-    JSON.stringify({ socket: "/private/custom.sock", services: [], environment: {} }),
+    JSON.stringify({
+      socket: "/private/custom.sock",
+      herdr: "none",
+      services: [],
+      environment: {},
+    }),
   );
   writeFileSync(autostart, "[Desktop Entry]\nHidden=true\n");
   for (const name of [
@@ -173,7 +178,7 @@ test("first-time configuration adopts desktop environment and seeded Sunshine se
   temporary.push(root);
   const home = join(root, "fresh-home");
   mkdirSync(join(home, ".local/bin"), { recursive: true });
-  writeFileSync(join(home, ".local/bin/herdr"), "#!/bin/sh\n");
+  writeFileSync(join(home, ".local/bin/herdr-core"), "#!/bin/sh\n");
   mkdirSync(join(home, ".config/sunshine"), { recursive: true });
   writeFileSync(
     join(home, ".config/sunshine/sunshine.conf"),
@@ -182,7 +187,11 @@ test("first-time configuration adopts desktop environment and seeded Sunshine se
   const built = configuration(
     home,
     (name) =>
-      name === "bun" ? process.execPath : name === "herdr" ? join(home, ".local/bin/herdr") : null,
+      name === "bun"
+        ? process.execPath
+        : name === "herdr-core"
+          ? join(home, ".local/bin/herdr-core")
+          : null,
     {
       DISPLAY: ":0",
       XAUTHORITY: join(home, ".Xauthority"),
@@ -204,7 +213,7 @@ test("first-time configuration adopts desktop environment and seeded Sunshine se
   });
 });
 
-test("Core, none and TUI selection preserve host identity and external services", () => {
+test("automatic upgrades replace the retired runtime and preserve explicit none", () => {
   const f = fixture();
   const input = {
     configuration_version: 1,
@@ -223,7 +232,7 @@ test("Core, none and TUI selection preserve host identity and external services"
   writeFileSync(core, "");
   writeFileSync(tui, "");
   const which = (name: string) => (name === "bun" ? process.execPath : null);
-  const next = configuration(f.home, which, {}, "hc", core);
+  const next = configuration(f.home, (name) => (name === "herdr-core" ? core : which(name)));
   expect(next).toMatchObject({ node_id: "stable", herdr: core, services: [input.services[1]] });
   writeFileSync(f.config, JSON.stringify(next));
   expect(configuration(f.home, which, {})).toEqual(next);
@@ -232,10 +241,8 @@ test("Core, none and TUI selection preserve host identity and external services"
     herdr: "none",
     services: [input.services[1]],
   });
-  expect(configuration(f.home, which, {}, "herdr", tui)).toMatchObject({
-    node_id: "stable",
-    herdr: tui,
-    services: input.services,
-  });
+  expect(() => configuration(f.home, which, {}, "herdr", tui)).toThrow("invalid terminal backend");
+  writeFileSync(f.config, JSON.stringify({ ...next, herdr: "none" }));
+  expect(configuration(f.home, which, {}).herdr).toBe("none");
   expect(() => configuration(f.home, which, {}, "hc", tui)).toThrow("mismatch");
 });

@@ -196,7 +196,6 @@ private final class Wave2CoreFixture: KiteCore, @unchecked Sendable {
 
 final class ControlRoomAndWorktreeTests: XCTestCase {
     func testTerminalBackendLabelsAndProviderNames() {
-        XCTAssertEqual(terminalBackendLabel(.herdrTui), tr("terminal_backend_herdr_tui"))
         XCTAssertEqual(terminalBackendLabel(.herdrCore), tr("terminal_backend_herdr_core"))
         XCTAssertEqual(terminalBackendLabel(.none), tr("terminal_backend_none"))
         XCTAssertEqual(accountUsageProviderName("codex"), "Codex")

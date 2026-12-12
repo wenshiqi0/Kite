@@ -7,14 +7,12 @@ import io.github.wenshiqi0.kite.core.*
 /** Pure snapshot-to-UI presentation helpers for the Control Room and Herdr-free host states. */
 @StringRes
 internal fun terminalBackendLabel(backend: TerminalBackendKind): Int = when (backend) {
-    TerminalBackendKind.HERDR_TUI -> R.string.backend_herdr_tui
     TerminalBackendKind.HERDR_CORE -> R.string.backend_herdr_core
     TerminalBackendKind.NONE -> R.string.backend_harness_only
 }
 
 @StringRes
 internal fun terminalBackendDetailLabel(backend: TerminalBackendKind): Int = when (backend) {
-    TerminalBackendKind.HERDR_TUI -> R.string.host_backend_herdr_tui_detail
     TerminalBackendKind.HERDR_CORE -> R.string.host_backend_herdr_core_detail
     TerminalBackendKind.NONE -> R.string.host_backend_harness_only_detail
 }

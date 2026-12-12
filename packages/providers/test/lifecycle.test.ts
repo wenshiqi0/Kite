@@ -186,15 +186,16 @@ mv "$CODEX_HOME/$from/"*"-$2.jsonl" "$CODEX_HOME/$to/"
 `,
       { mode: 0o700 },
     );
-    const herdr = join(root, "herdr");
+    const herdr = join(root, "herdr-core");
     const writeAgent = (record: SessionRecord) => {
-      const agent = { agent: "codex", pane_id: record.pane_id, agent_session: record.reference };
+      const agent = { address: "t1", agent: "codex", agent_session: record.reference };
       writeFileSync(
         herdr,
-        `#!/bin/sh\nread -r request\nprintf '%s\\n' '${JSON.stringify({ result: { agents: [agent] } })}'\n`,
+        `#!${process.execPath}
+const req=JSON.parse(await Bun.stdin.text());
+console.log(JSON.stringify({jsonrpc:"2.0",id:req.id,result:{terminals:[${JSON.stringify(agent)}]}}));`,
         { mode: 0o700 },
       );
-      return agent;
     };
     writeAgent(running.record);
     await catalogWrite({
@@ -226,8 +227,10 @@ mv "$CODEX_HOME/$from/"*"-$2.jsonl" "$CODEX_HOME/$to/"
       ),
     });
     expect(await archiveReleasedCodex(herdr)).toEqual({ archived: 1, failed: 0 });
-    const agent = writeAgent(finished.record);
-    expect(await sessionOpen(finished.record.id, herdr)).toEqual(json({ agent }));
+    writeAgent(finished.record);
+    expect(await sessionOpen(finished.record.id, herdr)).toMatchObject({
+      agent: { pane_id: "hc:t1", agent_session: finished.record.reference },
+    });
     expect(existsSync(join(active, finished.file))).toBe(true);
     expect((await catalogRead()).sessions.find((r) => r.id === finished.record.id)).toMatchObject({
       archived: false,
@@ -890,7 +893,7 @@ test("notificationFacts covers codex, antigravity, ply, dsh, and claude with acc
       sessions: [agyRecord, plyRecord, dshRecord, codexRecord, claudeRecord, emptyDraft],
     });
 
-    const herdr = join(root, "herdr-parity");
+    const herdr = join(root, "herdr-core");
     const herdrAgents = [
       {
         agent: "codex",
@@ -917,12 +920,14 @@ test("notificationFacts covers codex, antigravity, ply, dsh, and claude with acc
         agent_session: null,
       },
     ];
+    const terminals = herdrAgents.map((agent, i) => ({ ...agent, address: `t${i + 1}` }));
     writeFileSync(
       herdr,
-      `#!/bin/sh\nread -r req\nprintf '%s\\n' '${JSON.stringify({ id: "kite-backend", result: { agents: herdrAgents } })}'\n`,
+      `#!${process.execPath}
+const req=JSON.parse(await Bun.stdin.text());
+console.log(JSON.stringify({jsonrpc:"2.0",id:req.id,result:{terminals:${JSON.stringify(terminals)}}}));`,
       { mode: 0o700 },
     );
-
     const out = object(await notificationFacts(herdr));
     const facts = array(out.facts).map(object);
     const byId = new Map(facts.map((f) => [string(f.session_id), f]));

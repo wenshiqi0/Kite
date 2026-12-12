@@ -130,7 +130,7 @@ test("detects backend kind (hc and herdr-core) and validates owner handles + run
   expect(detectTerminalBackend(undefined)).toBe("none");
   expect(detectTerminalBackend("/usr/local/bin/hc")).toBe("herdr_core");
   expect(detectTerminalBackend("/home/user/.local/bin/herdr-core")).toBe("herdr_core");
-  expect(detectTerminalBackend("/usr/local/bin/herdr")).toBe("herdr_tui");
+  expect(detectTerminalBackend("/usr/local/bin/herdr")).toBe("none");
 
   expect(isValidOwnerHandle("w1:p1")).toBe(true);
   expect(isValidOwnerHandle("hc:t1")).toBe(true);
@@ -419,4 +419,40 @@ console.log(JSON.stringify({id:msg.method==="terminal.send"?-1:msg.id,jsonrpc:"2
     "terminal.send",
   ]);
   expect(calls[3].params).toEqual({ terminal: "t69", text: "--one\n第二行", wait: false });
+});
+
+test("a connected client with a stale pane may rename but cannot undo a Core migration", async () => {
+  const before = process.env.HOME;
+  process.env.HOME = mkdtempSync(join(root, "cutover-"));
+  try {
+    const id = "b".repeat(32);
+    const ref = { agent: "codex", source: "herdr:codex", kind: "id", value: crypto.randomUUID() };
+    const record = {
+      id,
+      provider: "codex",
+      title: "Migrated",
+      reference: ref,
+      terminal_id: "hc:t1",
+      pane_id: "hc:t1",
+      workspace_id: "hc",
+      agent_name: "migrated",
+      runtime: { backend: "herdr_core", handle: "t1", owner_id: ref.value },
+    };
+    await catalogWrite({ revision: 0, sessions: [record] });
+    const stale = {
+      ...record,
+      pane_id: "w1:p1",
+      terminal_id: "term_1",
+      workspace_id: "w1",
+      agent_name: "stale",
+      title: "Renamed",
+      runtime: { backend: "herdr_tui", handle: "w1:p1" },
+    };
+    const { revision } = await catalogRead();
+    await catalogWrite({ revision, sessions: [stale] });
+    expect((await catalogRead()).sessions).toMatchObject([{ ...record, title: "Renamed" }]);
+  } finally {
+    if (before === undefined) delete process.env.HOME;
+    else process.env.HOME = before;
+  }
 });

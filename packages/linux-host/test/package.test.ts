@@ -95,7 +95,7 @@ test.skipIf(process.platform !== "linux")(
     );
     writeFileSync(join(source, "kite-desktop"), "owned native panel fixture");
     executable(join(bin, "systemctl"), "process.exit(0);");
-    executable(join(bin, "herdr"), "process.exit(0);");
+    executable(join(bin, "herdr-core"), "console.log('hc 0.1.23');");
     await packageHost({
       binary: join(source, "kite-node"),
       output,
