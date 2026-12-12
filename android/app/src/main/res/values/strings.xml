@@ -578,7 +578,7 @@
 
     <string name="control_room_title">总控台</string>
     <string name="control_room_tab_fleet">主机总览</string>
-    <string name="control_room_tab_usage">额度总览</string>
+    <string name="control_room_tab_usage">聚合额度</string>
     <string name="control_room_refresh">刷新</string>
     <string name="control_room_refreshing">正在刷新总控台…</string>
     <string name="control_room_fleet_online">在线主机</string>
