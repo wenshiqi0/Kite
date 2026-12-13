@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 #[cfg(unix)]
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -144,8 +144,11 @@ impl Store {
         let path = self.document_path(name)?;
         let directory = path.parent().expect("document parent");
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(&mut file, value)?;
-        file.flush()?;
+        {
+            let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
+            serde_json::to_writer(&mut writer, value)?;
+            writer.flush()?;
+        }
         file.as_file().sync_all()?;
         file.persist(&path).map_err(|e| e.error)?;
         sync_directory(directory)?;
@@ -166,8 +169,11 @@ impl Store {
     pub fn commit(&mut self, data: Data) -> Result<(), StoreError> {
         let directory = self.path.parent().expect("store always has a parent");
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer_pretty(&mut file, &data)?;
-        file.flush()?;
+        {
+            let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
+            serde_json::to_writer_pretty(&mut writer, &data)?;
+            writer.flush()?;
+        }
         file.as_file().sync_all()?;
         file.persist(&self.path).map_err(|e| e.error)?;
         sync_directory(directory)?;
@@ -431,6 +437,20 @@ mod tests {
             fs::read(dir.path().join("hosts.json")).unwrap(),
             b"{corrupt"
         );
+    }
+
+    #[test]
+    fn buffered_documents_flush_the_final_partial_block_before_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for count in [1000, 2] {
+            let rows = vec!["历史记录".repeat(25); count];
+            store.write_document("history", &rows).unwrap();
+            assert_eq!(
+                fs::read(dir.path().join("history.json")).unwrap(),
+                serde_json::to_vec(&rows).unwrap(),
+            );
+        }
     }
 
     #[test]
