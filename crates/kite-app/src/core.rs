@@ -1353,41 +1353,7 @@ impl AppCore {
         {
             client.reconcile_async(&history.async_input);
         }
-        let runtime = client.as_ref().map(|c| c.runtime());
-        let question = runtime.as_ref().and_then(|r| r.question());
-        let activity = runtime.as_ref().map(|r| r.phase()).unwrap_or_else(|| {
-            if agent.agent_status == "working" {
-                ResponseActivity::Thinking
-            } else if agent.agent_status == "blocked" {
-                ResponseActivity::Waiting
-            } else {
-                ResponseActivity::Idle
-            }
-        });
-        let provider = agent
-            .agent_session
-            .as_ref()
-            .map(|s| s.agent.as_str())
-            .or(agent.agent.as_deref())
-            .unwrap_or_default();
-        let mut approval = text.as_deref().and_then(|screen| {
-            kite_agent::terminal_choices(agent.agent_status == "blocked", provider, screen)
-        });
-        if let Some(a) = &mut approval {
-            a.id = approval_id(&agent, &a.id);
-        }
-        if let Some(rpc) = runtime.as_ref().and_then(|r| r.approval()) {
-            approval = Some(rpc);
-        }
-        if question.is_some() {
-            approval = None;
-        }
         let base = pane_key(&c.host.id, selected);
-        if approval.as_ref().is_some_and(|a| {
-            lock(&self.consumed_approvals).contains(&approval_token(&c.host.id, selected, &a.id))
-        }) {
-            approval = None;
-        }
         // Reconciliation must not remove a recovery token during a pause/resume.
         let (pause, observed_token) = if let Ok(_guard) = self.operations.try_lock() {
             let token = lock(&self.paused_processes).get(&base).cloned();
@@ -1424,6 +1390,44 @@ impl AppCore {
         if self.generation.load(Ordering::SeqCst) != generation || current != Some(true) {
             return;
         }
+        let runtime = client.as_ref().map(|c| c.runtime());
+        let question = runtime.as_ref().and_then(|r| r.question());
+        let activity = runtime.as_ref().map(|r| r.phase()).unwrap_or_else(|| {
+            if agent.agent_status == "working" {
+                ResponseActivity::Thinking
+            } else if agent.agent_status == "blocked" {
+                ResponseActivity::Waiting
+            } else {
+                ResponseActivity::Idle
+            }
+        });
+        let provider = agent
+            .agent_session
+            .as_ref()
+            .map(|s| s.agent.as_str())
+            .or(agent.agent.as_deref())
+            .unwrap_or_default();
+        let mut approval = text.as_deref().and_then(|screen| {
+            kite_agent::terminal_choices(agent.agent_status == "blocked", provider, screen)
+        });
+        if let Some(a) = &mut approval {
+            a.id = approval_id(&agent, &a.id);
+        }
+        if let Some(rpc) = runtime.as_ref().and_then(|r| r.approval()) {
+            approval = Some(rpc);
+        }
+        if question.is_some() {
+            approval = None;
+        }
+        if approval.as_ref().is_some_and(|a| {
+            lock(&self.consumed_approvals).contains(&approval_token(&c.host.id, selected, &a.id))
+        }) {
+            approval = None;
+        }
+        let streamed = runtime
+            .as_ref()
+            .map(|r| r.streamed_messages())
+            .unwrap_or_default();
         self.update_state(|state| {
             if let Some(live) = state.live.get_mut(key) {
                 if let Some(text) = text {
@@ -1436,6 +1440,7 @@ impl AppCore {
                 } else {
                     live.response_activity = activity;
                 }
+                live.apply_streamed(streamed);
                 if lock(&self.paused_processes).get(&base) == observed_token.as_ref() {
                     live.agent_pause = pause;
                 }
@@ -1588,9 +1593,13 @@ impl AppCore {
         });
         let settings = client.displayed_settings(&selected);
         let uploads = lock(&self.uploads).get(&key).cloned().unwrap_or_default();
+        // Mark the subscription before taking the initial snapshot. Events arriving
+        // before the new task is first polled must still wake the watcher.
+        let mut rx = client.subscribe();
+        let last_history = rx.borrow_and_update().1;
         let runtime = client.runtime();
         let failure_item_id = runtime.failure_item_id().map(str::to_owned);
-        let error_details = runtime.error.unwrap_or_default();
+        let error_details = runtime.error.clone().unwrap_or_default();
         if self.generation.load(Ordering::SeqCst) == generation {
             self.update_live(conversation, |live| {
                 if bound(live) {
@@ -1609,6 +1618,27 @@ impl AppCore {
                         usage: client.usage(),
                         ..Composer::default()
                     };
+                    let same_watcher = live.runtime_client_id == Some(client.id())
+                        && live
+                            .runtime_job
+                            .as_ref()
+                            .is_some_and(|job| !job.is_finished());
+                    if !same_watcher {
+                        if let Some(old) = live.runtime_job.take() {
+                            old.abort();
+                        }
+                        live.runtime_client_id = Some(client.id());
+                        live.apply_streamed(runtime.streamed_messages());
+                        live.runtime_job = Some(tokio::spawn(watch_client_runtime(
+                            self.self_weak.clone(),
+                            conversation.clone(),
+                            key.clone(),
+                            client.clone(),
+                            rx,
+                            last_history,
+                            generation,
+                        )));
+                    }
                 }
             });
         }
@@ -2243,6 +2273,7 @@ impl AppCore {
                         live.apply_response(&runtime);
                         live.question = next_question.clone();
                         live.approval = next_approval.clone();
+                        live.apply_streamed(runtime.streamed_messages());
                     }
                     if next_question.is_none() && next_approval.is_none() {
                         state.pending_details.remove(&conversation.conversation);
@@ -3105,6 +3136,52 @@ fn describe(error: &AppError) -> Failure {
         _ => {}
     }
     f
+}
+
+async fn watch_client_runtime(
+    weak: std::sync::Weak<AppCore>,
+    conversation: ConversationKey,
+    agent_key: AgentKey,
+    client: Arc<ChatClient>,
+    mut rx: tokio::sync::watch::Receiver<(u64, u64)>,
+    mut last_history: u64,
+    generation: u64,
+) {
+    while rx.changed().await.is_ok() {
+        if client.phase() == ResponseActivity::Responding && rx.borrow().1 == last_history {
+            tokio::time::sleep(Duration::from_millis(33)).await;
+        }
+        let (_, history_rev) = *rx.borrow_and_update();
+        let Some(core) = weak.upgrade() else {
+            break;
+        };
+        if core.generation.load(Ordering::SeqCst) != generation {
+            break;
+        }
+        let runtime = client.runtime();
+        let history_advanced = history_rev != last_history;
+        last_history = history_rev;
+        let bound = core.update_live(&conversation, |live| {
+            if !live.active_agent().is_some_and(|a| a.key == agent_key)
+                || live.runtime_client_id != Some(client.id())
+            {
+                return false;
+            }
+            live.route(&runtime);
+            if let Some(error) = &runtime.error {
+                live.composer.details.clone_from(error);
+            } else if live.composer.ready {
+                live.composer.details.clear();
+            }
+            if history_advanced {
+                live.history_wake.notify_one();
+            }
+            true
+        });
+        if bound != Some(true) || client.is_closed() {
+            break;
+        }
+    }
 }
 
 fn require_prompt_ready(snapshot: &Snapshot, agent: &Agent) -> Result<(), AppError> {

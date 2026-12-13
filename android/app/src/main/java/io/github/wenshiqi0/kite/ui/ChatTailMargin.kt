@@ -45,3 +45,56 @@ class ChatTailMargin {
     }
     fun reset() { distanceDp = 0f; visible = false }
 }
+
+/** A paused tail shows the return affordance once substantive content is hidden below the fold. */
+internal data class ChatTailSample(
+    val following: Boolean,
+    val scrolling: Boolean,
+    val canForward: Boolean,
+    val measurement: ChatTailMeasurement?,
+)
+
+internal fun shouldShowLatestIndicator(
+    followTail: Boolean,
+    marginVisible: Boolean,
+    tailDistanceDp: Float?,
+    lowerBoundDp: Float = 0f,
+): Boolean = !followTail && (
+    marginVisible ||
+        (tailDistanceDp != null && tailDistanceDp > ChatTailMargin.HIDE_DP) ||
+        (tailDistanceDp == null && lowerBoundDp > ChatTailMargin.HIDE_DP)
+)
+
+/** Keeps an explicit inspection pause at the tail until the user scrolls or jumps back. */
+internal class ChatTailFollowGate {
+    private var wasFollowing = true
+    private var movedAwayWhilePaused = false
+    fun observe(
+        following: Boolean,
+        scrolling: Boolean,
+        canForward: Boolean,
+        measurement: ChatTailMeasurement?,
+        hasEntries: Boolean,
+    ): Boolean {
+        if (following) {
+            wasFollowing = true
+            movedAwayWhilePaused = false
+            return false
+        }
+        if (wasFollowing) {
+            wasFollowing = false
+            movedAwayWhilePaused = false
+        }
+        if (scrolling || canForward) movedAwayWhilePaused = true
+        if (movedAwayWhilePaused && measurement?.canResumeFollow(scrolling, canForward) == true && hasEntries) {
+            wasFollowing = true
+            movedAwayWhilePaused = false
+            return true
+        }
+        return false
+    }
+    fun reset() {
+        wasFollowing = true
+        movedAwayWhilePaused = false
+    }
+}

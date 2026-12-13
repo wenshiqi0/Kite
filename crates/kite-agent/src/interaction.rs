@@ -2,6 +2,7 @@
 use crate::{Approval, Choice, composer::Error, fingerprint};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Activity {
@@ -64,6 +65,34 @@ pub struct Answer {
     pub question_id: String,
     pub value: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamedMessage {
+    pub id: String,
+    pub text: String,
+    pub intermediate: bool,
+    pub turn: u64,
+    pub active: bool,
+}
+const STREAM_MESSAGE_MAX_BYTES: usize = 512 * 1024;
+const STREAM_TOTAL_MAX_BYTES: usize = 2 * 1024 * 1024;
+const STREAM_MESSAGES_LIMIT: usize = 32;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnOutcome {
+    Completed,
+    Interrupted,
+    Failed,
+}
+#[derive(Clone)]
+struct LiveMessage {
+    id: String,
+    text: Arc<String>,
+    intermediate: bool,
+    complete_prefix: bool,
+    analysis: bool,
+    capped: bool,
+    completed: bool,
+    turn: u64,
+}
 #[derive(Clone)]
 struct PendingQuestion {
     raw_id: Option<Value>,
@@ -85,7 +114,14 @@ pub struct RuntimeState {
     questions: Vec<PendingQuestion>,
     approval: Option<PendingApproval>,
     answered_async: Vec<String>,
+    messages: Vec<LiveMessage>,
+    saw_turn_start: bool,
+    current_turn: u64,
+    active_turn_id: Option<String>,
+    last_outcome: Option<TurnOutcome>,
     turn_revision: u64,
+    stream_revision: u64,
+    history_revision: u64,
 }
 pub(crate) fn error_details(value: &Value) -> Option<String> {
     let message = value["message"].as_str()?.trim();
@@ -108,6 +144,207 @@ impl RuntimeState {
     }
     pub fn failure_item_id(&self) -> Option<&str> {
         self.failure_item_id.as_deref()
+    }
+    pub fn stream_revision(&self) -> u64 {
+        self.stream_revision
+    }
+    pub fn history_revision(&self) -> u64 {
+        self.history_revision
+    }
+    pub fn streamed_messages(&self) -> Vec<StreamedMessage> {
+        let turn_active = !matches!(self.activity, Activity::Idle | Activity::Failed);
+        self.messages
+            .iter()
+            .filter(|m| !m.analysis && m.complete_prefix && !m.text.trim().is_empty())
+            .map(|m| StreamedMessage {
+                id: m.id.clone(),
+                text: m.text.as_ref().clone(),
+                intermediate: m.intermediate,
+                turn: m.turn,
+                active: turn_active && !m.completed && m.turn == self.current_turn,
+            })
+            .collect()
+    }
+    fn bump_stream(&mut self) {
+        self.stream_revision = self.stream_revision.wrapping_add(1);
+    }
+    fn bump_history(&mut self) {
+        self.history_revision = self.history_revision.wrapping_add(1);
+        self.bump_stream();
+    }
+    fn message_text(item: &Value) -> String {
+        item["text"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| crate::codex_message_text(&item["content"]))
+    }
+    fn message_intermediate(item: &Value) -> bool {
+        item["phase"] == "commentary" || item["channel"] == "commentary"
+    }
+    fn valid_message_id(id: Option<&str>) -> Option<&str> {
+        id.filter(|s| !s.is_empty() && s.len() <= 256)
+    }
+    fn mark_all_completed(&mut self) {
+        for message in &mut self.messages {
+            message.completed = true;
+        }
+    }
+    fn prune_for_new_turn(&mut self) {
+        self.mark_all_completed();
+        match self.last_outcome {
+            Some(TurnOutcome::Interrupted | TurnOutcome::Failed) => {
+                self.messages.clear();
+            }
+            Some(TurnOutcome::Completed) | None => {
+                // Keep only the immediately preceding turn until persisted history catches up.
+                let keep_turn = self.current_turn;
+                self.messages.retain(|m| m.turn == keep_turn);
+            }
+        }
+    }
+    fn enforce_message_budget(&mut self, protect_id: &str) {
+        while self.messages.len() > STREAM_MESSAGES_LIMIT
+            || self.messages.iter().map(|m| m.text.len()).sum::<usize>() > STREAM_TOTAL_MAX_BYTES
+        {
+            let Some(index) = self.messages.iter().position(|m| m.id != protect_id) else {
+                break;
+            };
+            self.messages.remove(index);
+        }
+    }
+    fn upsert_message(&mut self, id: &str) -> &mut LiveMessage {
+        if let Some(index) = self.messages.iter().position(|m| m.id == id) {
+            return &mut self.messages[index];
+        }
+        let turn = self.current_turn;
+        self.messages.push(LiveMessage {
+            id: id.to_owned(),
+            text: Arc::default(),
+            intermediate: false,
+            complete_prefix: false,
+            analysis: false,
+            capped: false,
+            completed: false,
+            turn,
+        });
+        self.enforce_message_budget(id);
+        let index = self
+            .messages
+            .iter()
+            .position(|m| m.id == id)
+            .expect("inserted message must exist");
+        &mut self.messages[index]
+    }
+    fn ingest_message_start(&mut self, item: &Value) -> bool {
+        let Some(id) = Self::valid_message_id(item["id"].as_str()) else {
+            return false;
+        };
+        let analysis = item["phase"] == "analysis";
+        let intermediate = Self::message_intermediate(item);
+        let text = Self::message_text(item);
+        let mut hit_cap = false;
+        if let Some(entry) = self.messages.iter_mut().find(|m| m.id == id) {
+            entry.analysis = analysis;
+            entry.intermediate = intermediate;
+            entry.completed = false;
+            if analysis {
+                entry.complete_prefix = false;
+                entry.capped = false;
+                entry.text = Arc::default();
+            } else if !text.is_empty() {
+                if text.len() <= STREAM_MESSAGE_MAX_BYTES {
+                    if entry.text.is_empty() || text.len() >= entry.text.len() {
+                        entry.text = Arc::new(text);
+                    }
+                    entry.complete_prefix = true;
+                    entry.capped = false;
+                } else {
+                    if entry.text.is_empty() {
+                        entry.complete_prefix = false;
+                    }
+                    hit_cap = !entry.capped;
+                    entry.capped = true;
+                }
+            } else if !entry.complete_prefix && entry.text.is_empty() {
+                entry.complete_prefix = true;
+                entry.capped = false;
+            }
+            self.enforce_message_budget(id);
+            return hit_cap;
+        }
+        let complete_prefix = !analysis && text.len() <= STREAM_MESSAGE_MAX_BYTES;
+        let capped = !analysis && text.len() > STREAM_MESSAGE_MAX_BYTES;
+        let entry = self.upsert_message(id);
+        entry.analysis = analysis;
+        entry.intermediate = intermediate;
+        entry.complete_prefix = complete_prefix;
+        entry.capped = capped;
+        entry.completed = false;
+        entry.text = if complete_prefix {
+            Arc::new(text)
+        } else {
+            Arc::default()
+        };
+        self.enforce_message_budget(id);
+        capped
+    }
+    fn ingest_message_delta(&mut self, id: Option<&str>, delta: &str) -> bool {
+        let Some(id) = Self::valid_message_id(id) else {
+            return false;
+        };
+        if let Some(entry) = self.messages.iter_mut().find(|m| m.id == id) {
+            if entry.analysis || !entry.complete_prefix || entry.capped || delta.is_empty() {
+                return false;
+            }
+            if entry.text.len() + delta.len() <= STREAM_MESSAGE_MAX_BYTES {
+                Arc::make_mut(&mut entry.text).push_str(delta);
+                self.enforce_message_budget(id);
+                return false;
+            }
+            // Freeze the already-streamed prefix on screen instead of blanking a long reply,
+            // and wake persisted history so the full body can take over.
+            entry.capped = true;
+            return true;
+        }
+        let complete_prefix = self.saw_turn_start && delta.len() <= STREAM_MESSAGE_MAX_BYTES;
+        let capped = self.saw_turn_start && delta.len() > STREAM_MESSAGE_MAX_BYTES;
+        let entry = self.upsert_message(id);
+        entry.complete_prefix = complete_prefix;
+        entry.capped = capped;
+        if complete_prefix {
+            entry.text = Arc::new(delta.to_owned());
+        }
+        self.enforce_message_budget(id);
+        capped
+    }
+    fn ingest_message_complete(&mut self, item: &Value, fallback_id: Option<&str>) {
+        let Some(id) = Self::valid_message_id(item["id"].as_str().or(fallback_id)) else {
+            return;
+        };
+        let analysis = item["phase"] == "analysis";
+        let intermediate = Self::message_intermediate(item);
+        let text = Self::message_text(item);
+        let entry = self.upsert_message(id);
+        entry.analysis = analysis;
+        entry.intermediate = intermediate;
+        entry.completed = true;
+        if analysis {
+            entry.complete_prefix = false;
+            entry.capped = false;
+            entry.text = Arc::default();
+        } else if !text.is_empty() {
+            if text.len() <= STREAM_MESSAGE_MAX_BYTES {
+                entry.text = Arc::new(text);
+                entry.complete_prefix = true;
+                entry.capped = false;
+            } else {
+                if entry.text.is_empty() {
+                    entry.complete_prefix = false;
+                }
+                entry.capped = true;
+            }
+        }
+        self.enforce_message_budget(id);
     }
     pub fn restore_failed_turn(&mut self, revision: u64, turn: &Value) {
         if self.turn_revision == revision
@@ -138,25 +375,40 @@ impl RuntimeState {
         }
     }
     pub fn begin(&mut self) {
+        if matches!(self.activity, Activity::Idle | Activity::Failed) {
+            self.prune_for_new_turn();
+            self.current_turn = self.current_turn.wrapping_add(1);
+            self.active_turn_id = None;
+            self.last_outcome = None;
+        }
         self.turn_revision = self.turn_revision.wrapping_add(1);
+        self.saw_turn_start = true;
         self.activity = Activity::Sending;
         self.error = None;
         self.failure_item_id = None;
+        self.bump_stream();
     }
     pub fn accepted(&mut self) {
         if self.activity == Activity::Sending {
             self.activity = Activity::Thinking;
+            self.bump_stream();
         }
     }
     pub fn failed(&mut self, details: String) {
+        self.mark_all_completed();
+        self.last_outcome = Some(TurnOutcome::Failed);
+        self.active_turn_id = None;
         self.turn_revision = self.turn_revision.wrapping_add(1);
         self.activity = Activity::Failed;
         self.error = Some(details);
         self.failure_item_id = None;
+        self.bump_history();
     }
     pub fn disconnected(&mut self) {
         self.questions.clear();
         self.approval = None;
+        self.messages.clear();
+        self.saw_turn_start = false;
         self.failed("chat connection closed".into());
     }
     pub fn ingest(&mut self, value: &Value, thread: &str) {
@@ -177,6 +429,7 @@ impl RuntimeState {
             {
                 self.approval = None;
             }
+            self.bump_stream();
             return;
         }
         if p["threadId"] != thread {
@@ -193,6 +446,7 @@ impl RuntimeState {
                 pending: vec![pending],
                 answered: vec![],
             });
+            self.bump_history();
             return;
         }
         match method {
@@ -223,6 +477,7 @@ impl RuntimeState {
                 } else if self.questions.len() < 8 {
                     self.questions.push(pending);
                 }
+                self.bump_stream();
             }
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
                 if value.get("id").is_some() =>
@@ -288,18 +543,44 @@ impl RuntimeState {
                     },
                     decisions,
                 });
+                self.bump_stream();
             }
             "turn/started" => {
+                let turn_id = p["turn"]["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let same_open_turn = self.last_outcome.is_none()
+                    && ((self.active_turn_id.is_none()
+                        && !self.messages.iter().any(|m| m.turn == self.current_turn))
+                        || (turn_id.is_some() && self.active_turn_id == turn_id));
+                if !same_open_turn {
+                    self.prune_for_new_turn();
+                    self.current_turn = self.current_turn.wrapping_add(1);
+                    self.last_outcome = None;
+                }
+                if turn_id.is_some() {
+                    self.active_turn_id = turn_id;
+                }
                 self.turn_revision = self.turn_revision.wrapping_add(1);
+                self.saw_turn_start = true;
                 self.activity = Activity::Thinking;
                 self.error = None;
                 self.failure_item_id = None;
+                self.bump_stream();
             }
             "turn/completed" => {
+                self.mark_all_completed();
                 self.turn_revision = self.turn_revision.wrapping_add(1);
                 let turn = p["turn"]["id"].as_str().unwrap_or_default();
-                let terminal_failure =
-                    p["turn"]["status"] == "failed" || p["turn"]["status"] == "interrupted";
+                let status = p["turn"]["status"].as_str();
+                self.last_outcome = Some(match status {
+                    Some("failed") => TurnOutcome::Failed,
+                    Some("interrupted") => TurnOutcome::Interrupted,
+                    _ => TurnOutcome::Completed,
+                });
+                self.active_turn_id = None;
+                let terminal_failure = matches!(status, Some("failed" | "interrupted"));
                 self.questions.retain(|q| {
                     q.raw_id.is_none()
                         || q.turn != turn
@@ -308,7 +589,7 @@ impl RuntimeState {
                 if self.approval.as_ref().is_some_and(|a| a.turn == turn) {
                     self.approval = None;
                 }
-                self.activity = if p["turn"]["status"] == "failed" {
+                self.activity = if status == Some("failed") {
                     Activity::Failed
                 } else {
                     Activity::Idle
@@ -319,24 +600,70 @@ impl RuntimeState {
                 } else {
                     None
                 };
+                self.bump_history();
             }
             "item/started" => match p["item"]["type"].as_str() {
-                Some("reasoning") => self.activity = Activity::Thinking,
+                Some("reasoning") => {
+                    self.activity = Activity::Thinking;
+                    self.bump_stream();
+                }
                 Some(
-                    "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall"
-                    | "webSearch" | "imageView" | "imageGeneration",
-                ) => self.activity = Activity::Tool,
-                Some("agentMessage") => self.activity = Activity::Responding,
+                    "commandExecution"
+                    | "fileChange"
+                    | "mcpToolCall"
+                    | "dynamicToolCall"
+                    | "customToolCall"
+                    | "webSearch"
+                    | "imageView"
+                    | "imageGeneration"
+                    | "collabAgentToolCall",
+                ) => {
+                    self.activity = Activity::Tool;
+                    self.bump_history();
+                }
+                Some("agentMessage") => {
+                    self.activity = if p["item"]["phase"] == "analysis" {
+                        Activity::Thinking
+                    } else {
+                        Activity::Responding
+                    };
+                    if self.ingest_message_start(&p["item"]) {
+                        self.bump_history();
+                    } else {
+                        self.bump_stream();
+                    }
+                }
                 _ => {}
             },
-            "item/agentMessage/delta" => self.activity = Activity::Responding,
+            "item/agentMessage/delta" => {
+                let id = p["itemId"].as_str().or_else(|| p["item"]["id"].as_str());
+                let analysis =
+                    id.is_some_and(|id| self.messages.iter().any(|m| m.id == id && m.analysis));
+                if !analysis {
+                    self.activity = Activity::Responding;
+                    if self.ingest_message_delta(id, p["delta"].as_str().unwrap_or_default()) {
+                        self.bump_history();
+                    } else {
+                        self.bump_stream();
+                    }
+                }
+            }
+            "item/completed" => {
+                if p["item"]["type"] == "agentMessage" {
+                    self.ingest_message_complete(&p["item"], p["itemId"].as_str());
+                }
+                self.bump_history();
+            }
             "thread/status/changed" => {
                 if p["status"]["type"] == "idle" || p["status"]["type"] == "notLoaded" {
+                    self.mark_all_completed();
                     if self.activity != Activity::Failed {
                         self.activity = Activity::Idle;
                     }
+                    self.bump_history();
                 } else if p["status"]["type"] == "active" && self.activity == Activity::Idle {
                     self.activity = Activity::Thinking;
+                    self.bump_stream();
                 }
             }
             "error" if p["willRetry"] != true => {
@@ -345,7 +672,10 @@ impl RuntimeState {
                 );
                 self.failure_item_id = p["turnId"].as_str().and_then(crate::turn_error_item_id);
             }
-            _ if value.get("id").is_some() => self.activity = Activity::Waiting,
+            _ if value.get("id").is_some() => {
+                self.activity = Activity::Waiting;
+                self.bump_stream();
+            }
             _ => {}
         }
     }
@@ -407,6 +737,11 @@ impl RuntimeState {
     }
 
     pub fn reconcile_async(&mut self, history: &crate::async_input::History) {
+        let before: Vec<(String, usize)> = self
+            .questions
+            .iter()
+            .map(|q| (q.prompt.id.clone(), q.prompt.questions.len()))
+            .collect();
         for id in &history.answered {
             if !self.answered_async.contains(id) {
                 self.answered_async.push(id.clone());
@@ -444,6 +779,14 @@ impl RuntimeState {
             } else if self.questions.len() < 8 {
                 self.questions.push(pending);
             }
+        }
+        let after: Vec<(String, usize)> = self
+            .questions
+            .iter()
+            .map(|q| (q.prompt.id.clone(), q.prompt.questions.len()))
+            .collect();
+        if before != after {
+            self.bump_stream();
         }
     }
 
@@ -528,6 +871,7 @@ impl RuntimeState {
         if !matches!(self.activity, Activity::Idle | Activity::Failed) {
             self.activity = Activity::Thinking;
         }
+        self.bump_stream();
     }
 }
 
@@ -784,5 +1128,239 @@ mod tests {
         );
         assert_eq!(state.phase(), Activity::Thinking);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn streamed_agent_messages_accumulate_deltas_exclude_analysis_and_wake_history() {
+        let mut state = RuntimeState::default();
+        state.ingest(
+            &json!({"method":"turn/started","params":{"threadId":"t","turn":{"id":"turn-1"}}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/started","params":{"threadId":"t","turnId":"turn-1","item":{"id":"private","type":"agentMessage","phase":"analysis"}}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"turn-1","itemId":"private","delta":"secret"}}),
+            "t",
+        );
+        assert_eq!(state.phase(), Activity::Thinking);
+        assert!(state.streamed_messages().is_empty());
+
+        state.ingest(
+            &json!({"method":"item/started","params":{"threadId":"t","turnId":"turn-1","item":{"id":"msg-1","type":"agentMessage","phase":"commentary"}}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"turn-1","itemId":"msg-1","delta":"Checking "}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"turn-1","itemId":"msg-1","delta":"X11."}}),
+            "t",
+        );
+        assert_eq!(state.phase(), Activity::Responding);
+        assert_eq!(
+            state.streamed_messages(),
+            vec![StreamedMessage {
+                id: "msg-1".into(),
+                text: "Checking X11.".into(),
+                intermediate: true,
+                turn: 0,
+                active: true,
+            }]
+        );
+        let history_before = state.history_revision();
+        state.ingest(
+            &json!({"method":"item/completed","params":{"threadId":"t","turnId":"turn-1","item":{"id":"msg-1","type":"agentMessage","phase":"commentary","text":"Checking X11."}}}),
+            "t",
+        );
+        assert!(state.history_revision() > history_before);
+        assert!(!state.streamed_messages()[0].active);
+
+        let tool_history_before = state.history_revision();
+        state.ingest(
+            &json!({"method":"item/started","params":{"threadId":"t","turnId":"turn-1","item":{"id":"call-1","type":"commandExecution"}}}),
+            "t",
+        );
+        assert_eq!(state.phase(), Activity::Tool);
+        assert!(state.history_revision() > tool_history_before);
+
+        state.ingest(
+            &json!({"method":"item/started","params":{"threadId":"t","turnId":"turn-1","item":{"id":"msg-2","type":"agentMessage","phase":"final_answer"}}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"turn-1","itemId":"msg-2","delta":"Full answer"}}),
+            "t",
+        );
+        let history_before_complete = state.history_revision();
+        state.ingest(
+            &json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"turn-1","status":"completed"}}}),
+            "t",
+        );
+        assert_eq!(state.phase(), Activity::Idle);
+        assert!(state.history_revision() > history_before_complete);
+        let streamed = state.streamed_messages();
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(streamed[1].text, "Full answer");
+        assert!(!streamed[1].intermediate);
+        assert!(!streamed[1].active);
+    }
+
+    #[test]
+    fn mid_turn_attach_hides_partial_suffix_until_item_completion_provides_full_text() {
+        let mut state = RuntimeState::default();
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","itemId":"msg-mid","delta":"tail without prefix"}}),
+            "t",
+        );
+        assert_eq!(state.phase(), Activity::Responding);
+        assert!(state.streamed_messages().is_empty());
+        state.ingest(
+            &json!({"method":"item/completed","params":{"threadId":"t","item":{"id":"msg-mid","type":"agentMessage","phase":"final_answer","text":"prefix and tail without prefix"}}}),
+            "t",
+        );
+        assert_eq!(
+            state.streamed_messages(),
+            vec![StreamedMessage {
+                id: "msg-mid".into(),
+                text: "prefix and tail without prefix".into(),
+                intermediate: false,
+                turn: 0,
+                active: false,
+            }]
+        );
+        // Subsequent messages started after joining mid-turn stream live immediately.
+        state.ingest(
+            &json!({"method":"item/started","params":{"threadId":"t","item":{"id":"msg-next","type":"agentMessage","phase":"final_answer"}}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","itemId":"msg-next","delta":"live next"}}),
+            "t",
+        );
+        assert_eq!(state.streamed_messages().len(), 2);
+        assert_eq!(state.streamed_messages()[1].text, "live next");
+        assert!(state.streamed_messages()[1].active);
+    }
+
+    #[test]
+    fn empty_first_delta_and_duplicate_item_started_preserve_streaming_prefix() {
+        let mut state = RuntimeState::default();
+        state.begin();
+        state.accepted();
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","itemId":"m-1","delta":""}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","itemId":"m-1","delta":"Hello"}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/started","params":{"threadId":"t","item":{"id":"m-1","type":"agentMessage","text":""}}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","itemId":"m-1","delta":" world"}}),
+            "t",
+        );
+        assert_eq!(state.streamed_messages().len(), 1);
+        assert_eq!(state.streamed_messages()[0].text, "Hello world");
+    }
+
+    #[test]
+    fn interrupted_turn_clears_on_next_turn_while_mid_turn_steer_keeps_active_stream() {
+        let mut state = RuntimeState::default();
+        state.begin();
+        state.accepted();
+        state.ingest(
+            &json!({"method":"turn/started","params":{"threadId":"t","turn":{"id":"turn-1"}}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/started","params":{"threadId":"t","item":{"id":"m-1","type":"agentMessage"}}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","itemId":"m-1","delta":"working"}}),
+            "t",
+        );
+        // Steering while active must not drop the live message.
+        state.begin();
+        state.accepted();
+        assert_eq!(state.streamed_messages().len(), 1);
+        assert_eq!(state.streamed_messages()[0].text, "working");
+
+        state.ingest(
+            &json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"turn-1","status":"interrupted"}}}),
+            "t",
+        );
+        assert_eq!(state.phase(), Activity::Idle);
+        assert_eq!(state.streamed_messages().len(), 1);
+        assert!(!state.streamed_messages()[0].active);
+
+        // Starting the next turn drops aborted/unpersisted prior-turn fragments.
+        state.begin();
+        assert!(state.streamed_messages().is_empty());
+    }
+
+    #[test]
+    fn long_streamed_reply_freezes_prefix_at_cap_and_bounds_total_memory() {
+        let mut state = RuntimeState::default();
+        state.begin();
+        state.accepted();
+        let half = "a".repeat(300 * 1024);
+        state.ingest(
+            &json!({"method":"item/started","params":{"threadId":"t","item":{"id":"long-1","type":"agentMessage"}}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","itemId":"long-1","delta":half}}),
+            "t",
+        );
+        let history_before_cap = state.history_revision();
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","itemId":"long-1","delta":half}}),
+            "t",
+        );
+        assert!(state.history_revision() > history_before_cap);
+        assert_eq!(state.streamed_messages().len(), 1);
+        assert_eq!(state.streamed_messages()[0].text.len(), 300 * 1024);
+
+        // Multiple large messages stay within STREAM_TOTAL_MAX_BYTES while protecting the newest.
+        for i in 0..8 {
+            let id = format!("big-{i}");
+            let body = "b".repeat(400 * 1024);
+            state.ingest(
+                &json!({"method":"item/started","params":{"threadId":"t","item":{"id":id,"type":"agentMessage"}}}),
+                "t",
+            );
+            state.ingest(
+                &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","itemId":id,"delta":body}}),
+                "t",
+            );
+        }
+        let total: usize = state.streamed_messages().iter().map(|m| m.text.len()).sum();
+        assert!(total <= STREAM_TOTAL_MAX_BYTES);
+        assert_eq!(state.streamed_messages().last().unwrap().id, "big-7");
+    }
+
+    #[test]
+    fn disconnect_clears_streamed_messages_and_wakes_history() {
+        let mut state = RuntimeState::default();
+        state.begin();
+        state.accepted();
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","itemId":"m-1","delta":"partial"}}),
+            "t",
+        );
+        let history_before = state.history_revision();
+        state.disconnected();
+        assert_eq!(state.phase(), Activity::Failed);
+        assert!(state.streamed_messages().is_empty());
+        assert!(state.history_revision() > history_before);
     }
 }

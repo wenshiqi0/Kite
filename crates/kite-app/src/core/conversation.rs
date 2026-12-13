@@ -36,8 +36,22 @@ impl Snapshot {
 }
 
 impl LiveSession {
+    #[cfg(test)]
     pub(super) fn replace_conversation(&mut self, mut messages: Vec<ItemRef>, available: bool) {
         kite_agent::resolve_skill_labels(&mut messages, Arc::make_mut);
+        self.base_conversation = Arc::new(messages.clone());
+        self.commit_conversation(messages, available, false);
+    }
+
+    pub(super) fn commit_conversation(
+        &mut self,
+        mut messages: Vec<ItemRef>,
+        available: bool,
+        resolve_skills: bool,
+    ) {
+        if resolve_skills {
+            kite_agent::resolve_skill_labels(&mut messages, Arc::make_mut);
+        }
         let old = self.conversation.as_ref();
         let equal = |a: &ItemRef, b: &ItemRef| Arc::ptr_eq(a, b) || a == b;
         let mut head = 0;
@@ -501,7 +515,7 @@ impl AppCore {
             }
             Some((false, ..)) => {
                 self.update_live(key, |live| {
-                    let shown = live.conversation.clone();
+                    let shown = live.base_conversation.clone();
                     live.transcript.select(&scope, &shown);
                     // An empty transient read never erases the established conversation.
                     if !value.items.is_empty() || shown.is_empty() {

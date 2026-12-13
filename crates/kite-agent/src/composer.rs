@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, WriteHalf},
-    sync::{Mutex as AsyncMutex, oneshot},
+    sync::{Mutex as AsyncMutex, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -200,10 +200,14 @@ struct Rpc {
     sequence: AtomicU64,
     closed: Arc<AtomicBool>,
 }
+static CLIENT_IDS: AtomicU64 = AtomicU64::new(1);
+
 pub struct Client {
+    id: u64,
     rpc: Arc<Rpc>,
     reader: JoinHandle<()>,
     runtime: Arc<Mutex<RuntimeState>>,
+    updates: watch::Sender<(u64, u64)>,
     usage: Arc<Mutex<usage::Tracker>>,
     usage_job: Mutex<Option<JoinHandle<()>>>,
     subscribed: AtomicBool,
@@ -277,8 +281,10 @@ impl Client {
         let replies: Replies = Arc::new(Mutex::new(BTreeMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let runtime = Arc::new(Mutex::new(RuntimeState::default()));
+        let (updates, _) = watch::channel((0, 0));
         let usage = Arc::new(Mutex::new(usage::Tracker::default()));
         let rx_usage = usage.clone();
+        let rx_updates = updates.clone();
         let (rx_replies, rx_closed, rx_runtime, rx_thread) = (
             replies.clone(),
             closed.clone(),
@@ -288,7 +294,19 @@ impl Client {
         let reader = tokio::spawn(async move {
             let mut reader = BufReader::new(reader);
             while let Ok(value) = read_json(&mut reader).await {
-                lock(&rx_runtime).ingest(&value, &rx_thread);
+                let revisions = {
+                    let mut state = lock(&rx_runtime);
+                    state.ingest(&value, &rx_thread);
+                    (state.stream_revision(), state.history_revision())
+                };
+                rx_updates.send_if_modified(|current| {
+                    if *current != revisions {
+                        *current = revisions;
+                        true
+                    } else {
+                        false
+                    }
+                });
                 lock(&rx_usage).ingest(&value, usage::now_ms());
                 if value.get("method").is_none()
                     && let Some(id) = value["id"].as_str()
@@ -302,19 +320,30 @@ impl Client {
                 }
             }
             rx_closed.store(true, Ordering::SeqCst);
-            let mut state = lock(&rx_runtime);
-            if !matches!(
-                state.phase(),
-                crate::interaction::Activity::Idle | crate::interaction::Activity::Failed
-            ) {
-                state.disconnected();
-            }
-            drop(state);
+            let revisions = {
+                let mut state = lock(&rx_runtime);
+                if !matches!(
+                    state.phase(),
+                    crate::interaction::Activity::Idle | crate::interaction::Activity::Failed
+                ) {
+                    state.disconnected();
+                }
+                (state.stream_revision(), state.history_revision())
+            };
+            rx_updates.send_if_modified(|current| {
+                if *current != revisions {
+                    *current = revisions;
+                    true
+                } else {
+                    false
+                }
+            });
             for (_, reply) in std::mem::take(&mut *lock(&rx_replies)) {
                 let _ = reply.send(Err("backend channel closed".into()));
             }
         });
         let mut client = Self {
+            id: CLIENT_IDS.fetch_add(1, Ordering::Relaxed),
             rpc: Arc::new(Rpc {
                 writer,
                 replies,
@@ -323,6 +352,7 @@ impl Client {
             }),
             reader,
             runtime,
+            updates,
             usage,
             usage_job: Mutex::new(None),
             subscribed: AtomicBool::new(false),
@@ -454,8 +484,31 @@ impl Client {
         *selected = proposed;
         Ok(())
     }
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn phase(&self) -> crate::interaction::Activity {
+        lock(&self.runtime).phase()
+    }
     pub fn runtime(&self) -> RuntimeState {
         lock(&self.runtime).clone()
+    }
+    pub fn subscribe(&self) -> watch::Receiver<(u64, u64)> {
+        self.updates.subscribe()
+    }
+    fn notify_runtime(&self) {
+        let revisions = {
+            let state = lock(&self.runtime);
+            (state.stream_revision(), state.history_revision())
+        };
+        self.updates.send_if_modified(|current| {
+            if *current != revisions {
+                *current = revisions;
+                true
+            } else {
+                false
+            }
+        });
     }
     pub fn usage(&self) -> AccountUsage {
         lock(&self.usage).snapshot(usage::now_ms())
@@ -498,6 +551,7 @@ impl Client {
     }
     pub fn reconcile_async(&self, history: &crate::async_input::History) {
         lock(&self.runtime).reconcile_async(history);
+        self.notify_runtime();
     }
     pub fn is_observing(&self) -> bool {
         self.subscribed.load(Ordering::SeqCst)
@@ -529,6 +583,7 @@ impl Client {
                         lock(&self.runtime).restore_failed_turn(revision, turn);
                     }
                 }
+                self.notify_runtime();
                 Ok(Some(value))
             }
             Err(Error::Remote(details)) if details.contains("no rollout found for thread id") => {
@@ -548,12 +603,14 @@ impl Client {
             self.write(reply).await?;
         }
         lock(&self.runtime).answered(id);
+        self.notify_runtime();
         Ok(())
     }
     pub async fn approve(&self, id: &str, choice: u32) -> Result<(), Error> {
         let reply = lock(&self.runtime).approval_reply(id, choice)?;
         self.write(reply).await?;
         lock(&self.runtime).answered(id);
+        self.notify_runtime();
         Ok(())
     }
     pub fn is_closed(&self) -> bool {
@@ -597,6 +654,7 @@ impl Client {
             lock(&self.runtime).answered(&id);
         }
         lock(&self.runtime).begin();
+        self.notify_runtime();
         let mut params = json!({"threadId":self.thread,"input":input,"model":selected.model,"effort":selected.effort});
         if let Some(tier) = selected.service_tier {
             params["serviceTier"] = json!(tier);
@@ -609,9 +667,11 @@ impl Client {
         );
         if let Err(error) = self.request("turn/start", params).await {
             lock(&self.runtime).failed(error.to_string());
+            self.notify_runtime();
             return Err(error);
         }
         lock(&self.runtime).accepted();
+        self.notify_runtime();
         for _ in 0..3 {
             let _ = self.observe_thread().await;
             if self.subscribed.load(Ordering::SeqCst) {

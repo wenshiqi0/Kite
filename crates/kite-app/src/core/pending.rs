@@ -23,55 +23,151 @@ impl LiveSession {
             self.pending.remove(index);
         }
         self.pending.push(pending);
-        self.publish_conversation(self.conversation.as_ref().clone(), true);
+        self.publish_conversation(self.base_conversation.as_ref().clone(), true);
+    }
+
+    pub(super) fn apply_streamed(&mut self, next: Vec<kite_agent::interaction::StreamedMessage>) {
+        if self.streamed == next {
+            return;
+        }
+        self.streamed = next;
+        self.rebuild_conversation(self.available);
     }
 
     /// Keep a bounded acknowledgement receipt so an already prepared history
     /// page cannot resurrect a local row or briefly erase its canonical echo.
     pub(super) fn publish_conversation(&mut self, mut proposed: Vec<ItemRef>, available: bool) {
         proposed.retain(|m| !m.id.starts_with("local-"));
-        let mut messages = proposed;
-        if self.pending.is_empty() {
-            self.replace_conversation(messages, available);
-            return;
-        }
-        let mut acknowledged: BTreeSet<_> = self
-            .pending
-            .iter()
-            .filter_map(|p| p.receipt.as_ref().map(|m| m.id.clone()))
-            .collect();
-        for p in &mut self.pending {
-            if let Some(receipt) = &p.receipt {
-                if let Some(current) = messages.iter_mut().find(|m| m.id == receipt.id) {
-                    inherit_skill_labels(current, receipt);
-                    p.receipt = Some(current.clone());
+        if !self.pending.is_empty() {
+            let mut acknowledged: BTreeSet<_> = self
+                .pending
+                .iter()
+                .filter_map(|p| p.receipt.as_ref().map(|m| m.id.clone()))
+                .collect();
+            for p in &mut self.pending {
+                if let Some(receipt) = &p.receipt {
+                    if let Some(current) = proposed.iter_mut().find(|m| m.id == receipt.id) {
+                        inherit_skill_labels(current, receipt);
+                        p.receipt = Some(current.clone());
+                    }
+                    p.previous
+                        .retain(|id| self.streamed.iter().any(|s| s.id == *id));
+                } else if let Some(echo) = proposed.iter_mut().find(|m| {
+                    m.role == Role::User
+                        && m.same_content(&p.item)
+                        && !p.previous.contains(&m.id)
+                        && !acknowledged.contains(&m.id)
+                }) {
+                    acknowledged.insert(echo.id.clone());
+                    inherit_skill_labels(echo, &p.item);
+                    p.receipt = Some(echo.clone());
+                    p.previous
+                        .retain(|id| self.streamed.iter().any(|s| s.id == *id));
                 }
-            } else if let Some(echo) = messages.iter_mut().find(|m| {
-                m.role == Role::User
-                    && m.same_content(&p.item)
-                    && !p.previous.contains(&m.id)
-                    && !acknowledged.contains(&m.id)
-            }) {
-                acknowledged.insert(echo.id.clone());
-                inherit_skill_labels(echo, &p.item);
-                p.receipt = Some(echo.clone());
-                p.previous.clear();
             }
         }
-        let visible: std::collections::HashSet<_> =
-            messages.iter().map(|m| m.id.as_str()).collect();
-        let missing: Vec<_> = self
-            .pending
-            .iter()
-            .map(|p| {
-                p.receipt
+        kite_agent::resolve_skill_labels(&mut proposed, Arc::make_mut);
+        self.base_conversation = Arc::new(proposed);
+        self.rebuild_conversation(available);
+    }
+
+    pub(super) fn rebuild_conversation(&mut self, available: bool) {
+        let mut messages = self.base_conversation.as_ref().clone();
+        if self.pending.is_empty() && self.streamed.is_empty() {
+            self.commit_conversation(messages, available, false);
+            return;
+        }
+        let can_append_stream = available || !messages.is_empty() || !self.pending.is_empty();
+        let mut max_persisted_turn: Option<u64> = None;
+        let mut unpersisted_streamed = Vec::new();
+        for s in &self.streamed {
+            if let Some(existing) = messages.iter_mut().rev().find(|m| m.id == s.id) {
+                max_persisted_turn =
+                    Some(max_persisted_turn.map_or(s.turn, |turn| turn.max(s.turn)));
+                if existing.role == Role::Assistant
+                    && existing.intermediate == s.intermediate
+                    && let [Block::Text(old)] = existing.blocks.as_slice()
+                    && s.text.len() > old.len()
+                    && s.text.starts_with(old.as_str())
+                {
+                    let mut updated = existing.as_ref().clone();
+                    updated.blocks = vec![Block::Text(s.text.clone())];
+                    *existing = Arc::new(updated);
+                }
+            } else if can_append_stream {
+                unpersisted_streamed.push(s);
+            }
+        }
+        let superseded: std::collections::HashSet<&str> =
+            if self.pending.is_empty() || unpersisted_streamed.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                self.pending
+                    .iter()
+                    .filter(|p| {
+                        !p.previous.is_empty()
+                            && p.receipt
+                                .as_ref()
+                                .is_some_and(|r| messages.iter().rev().any(|m| m.id == r.id))
+                    })
+                    .flat_map(|p| p.previous.iter().map(String::as_str))
+                    .collect()
+            };
+        let mut extra_streamed = Vec::with_capacity(unpersisted_streamed.len());
+        for s in unpersisted_streamed {
+            if max_persisted_turn.is_some_and(|turn| s.turn < turn) {
+                continue;
+            }
+            if !s.active && superseded.contains(s.id.as_str()) {
+                continue;
+            }
+            let mut item = Item::new(
+                s.id.clone(),
+                Role::Assistant,
+                composer::envelope::decode(&s.text),
+            );
+            item.intermediate = s.intermediate;
+            if !item.blocks.is_empty() {
+                extra_streamed.push(Arc::new(item));
+            }
+        }
+        if self.pending.is_empty() {
+            messages.extend(extra_streamed);
+            self.commit_conversation(messages, available, false);
+            return;
+        }
+        let mut slots: Vec<Vec<ItemRef>> = vec![Vec::new(); extra_streamed.len() + 1];
+        {
+            let visible: std::collections::HashSet<&str> =
+                messages.iter().map(|m| m.id.as_str()).collect();
+            for p in &self.pending {
+                let row = p
+                    .receipt
                     .clone()
-                    .unwrap_or_else(|| Arc::new(p.item.clone()))
-            })
-            .filter(|row| !visible.contains(row.id.as_str()))
-            .collect();
-        messages.extend(missing);
-        self.replace_conversation(messages, available);
+                    .unwrap_or_else(|| Arc::new(p.item.clone()));
+                if visible.contains(row.id.as_str()) {
+                    continue;
+                }
+                let slot = if p.receipt.is_none() {
+                    extra_streamed
+                        .iter()
+                        .rposition(|s| p.previous.contains(&s.id))
+                        .map_or(0, |index| index + 1)
+                } else {
+                    0
+                };
+                slots[slot].push(row);
+            }
+        }
+        let mut slot_iter = slots.into_iter();
+        if let Some(before) = slot_iter.next() {
+            messages.extend(before);
+        }
+        for (streamed_item, after) in extra_streamed.into_iter().zip(slot_iter) {
+            messages.push(streamed_item);
+            messages.extend(after);
+        }
+        self.commit_conversation(messages, available || !self.pending.is_empty(), true);
     }
 }
 
@@ -298,5 +394,289 @@ mod tests {
                 .answer,
             "First"
         );
+    }
+    #[test]
+    fn streamed_assistant_messages_keep_causal_order_and_merge_with_persisted_history() {
+        use kite_agent::interaction::StreamedMessage;
+        let (core, _) = core();
+        stage(&core, "local-prompt", &[]);
+        core.update_live(&key(), |live| {
+            live.apply_streamed(vec![StreamedMessage {
+                id: "msg-commentary".into(),
+                text: "Checking desktop settings.".into(),
+                intermediate: true,
+                turn: 1,
+                active: true,
+            }]);
+        });
+        assert_eq!(ids(&core), ["local-prompt", "msg-commentary"]);
+        assert!(core.read_live(&key(), |live| live.base_conversation.is_empty()) == Some(true));
+
+        stage(&core, "local-followup", &["local-prompt", "msg-commentary"]);
+        assert_eq!(
+            ids(&core),
+            ["local-prompt", "msg-commentary", "local-followup"]
+        );
+
+        let mut persisted_commentary = Item::new(
+            "msg-commentary".into(),
+            Role::Assistant,
+            vec![Block::Text("Checking desktop settings.".into())],
+        );
+        persisted_commentary.intermediate = true;
+        let persisted_tool = Item::new(
+            "call-1".into(),
+            Role::Tool,
+            vec![Block::Tool(kite_agent::Tool {
+                name: "exec".into(),
+                arguments: "{}".into(),
+                output: "ok".into(),
+                complete: true,
+                failed: false,
+                computer: false,
+            })],
+        );
+        let persisted_final = Item::new(
+            "msg-final".into(),
+            Role::Assistant,
+            vec![Block::Text("X11 is already configured.".into())],
+        );
+        core.update_live(&key(), |live| {
+            live.apply_streamed(vec![
+                StreamedMessage {
+                    id: "msg-commentary".into(),
+                    text: "Checking desktop settings.".into(),
+                    intermediate: true,
+                    turn: 1,
+                    active: false,
+                },
+                StreamedMessage {
+                    id: "msg-final".into(),
+                    text: "X11 is already configured.".into(),
+                    intermediate: false,
+                    turn: 1,
+                    active: true,
+                },
+            ]);
+        });
+        // Follow-up was sent after msg-commentary and before msg-final.
+        assert_eq!(
+            ids(&core),
+            [
+                "local-prompt",
+                "msg-commentary",
+                "local-followup",
+                "msg-final",
+            ]
+        );
+
+        // Once disk delivers commentary + tool while final is still streaming, tool stays ordered.
+        publish(
+            &core,
+            vec![
+                row("user-1"),
+                Arc::new(persisted_commentary.clone()),
+                Arc::new(persisted_tool.clone()),
+            ],
+        );
+        assert_eq!(
+            ids(&core),
+            [
+                "user-1",
+                "msg-commentary",
+                "call-1",
+                "local-followup",
+                "msg-final",
+            ]
+        );
+
+        // Full disk handoff matches msg-final by stable ID with zero duplicates.
+        publish(
+            &core,
+            vec![
+                row("user-1"),
+                Arc::new(persisted_commentary),
+                Arc::new(persisted_tool),
+                Arc::new(persisted_final),
+            ],
+        );
+        assert_eq!(
+            ids(&core),
+            [
+                "user-1",
+                "msg-commentary",
+                "call-1",
+                "msg-final",
+                "local-followup",
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_sends_and_handoff_preserve_causal_order_and_zero_flicker() {
+        use kite_agent::interaction::StreamedMessage;
+        let (core, _) = core();
+        publish(&core, vec![row("old")]);
+        stage(&core, "local-1", &["old"]);
+        core.update_live(&key(), |live| {
+            live.apply_streamed(vec![StreamedMessage {
+                id: "m-1".into(),
+                text: "First reply".into(),
+                intermediate: false,
+                turn: 1,
+                active: false,
+            }]);
+        });
+        stage(&core, "local-2", &["old", "local-1", "m-1"]);
+        core.update_live(&key(), |live| {
+            live.apply_streamed(vec![
+                StreamedMessage {
+                    id: "m-1".into(),
+                    text: "First reply".into(),
+                    intermediate: false,
+                    turn: 1,
+                    active: false,
+                },
+                StreamedMessage {
+                    id: "m-2".into(),
+                    text: "Second reply".into(),
+                    intermediate: false,
+                    turn: 2,
+                    active: true,
+                },
+            ]);
+        });
+        assert_eq!(ids(&core), ["old", "local-1", "m-1", "local-2", "m-2"]);
+
+        let m1 = Arc::new(Item::new(
+            "m-1".into(),
+            Role::Assistant,
+            vec![Block::Text("First reply".into())],
+        ));
+        let m2 = Arc::new(Item::new(
+            "m-2".into(),
+            Role::Assistant,
+            vec![Block::Text("Second reply".into())],
+        ));
+        publish(&core, vec![row("old"), row("echo-1"), m1.clone()]);
+        assert_eq!(ids(&core), ["old", "echo-1", "m-1", "local-2", "m-2"]);
+
+        // Once m-2 matches persisted history with identical text and echo-2 lands,
+        // the subsequent redundant handoff produces zero revision churn.
+        publish(
+            &core,
+            vec![
+                row("old"),
+                row("echo-1"),
+                m1.clone(),
+                row("echo-2"),
+                m2.clone(),
+            ],
+        );
+        assert_eq!(ids(&core), ["old", "echo-1", "m-1", "echo-2", "m-2"]);
+        let rev = core.snapshot().conversation_revision;
+        core.update_live(&key(), |live| live.apply_streamed(vec![]));
+        assert_eq!(core.snapshot().conversation_revision, rev);
+    }
+
+    #[test]
+    fn capped_stream_and_unpersisted_aborted_turn_merge_without_teleporting() {
+        use kite_agent::interaction::StreamedMessage;
+        let (core, _) = core();
+        publish(&core, vec![row("u-1")]);
+        // Checkpoint prefix on disk is upgraded in place by longer live stream.
+        let checkpoint = Arc::new(Item::new(
+            "m-long".into(),
+            Role::Assistant,
+            vec![Block::Text("prefix ".into())],
+        ));
+        publish(&core, vec![row("u-1"), checkpoint]);
+        let before = core.snapshot().conversation_revision;
+        core.update_live(&key(), |live| {
+            live.apply_streamed(vec![StreamedMessage {
+                id: "m-long".into(),
+                text: "prefix and live tail".into(),
+                intermediate: false,
+                turn: 1,
+                active: true,
+            }]);
+        });
+        assert_eq!(
+            core.snapshot().conversation[1].text(),
+            "prefix and live tail"
+        );
+        let delta = core.conversation_since("host/terminal", before);
+        assert_eq!(delta.edits.len(), 1);
+        assert_eq!(delta.edits[0].at, 1);
+        assert_eq!(delta.edits[0].remove, 1);
+
+        // Full persisted body (longer than a capped stream) wins seamlessly.
+        let full = Arc::new(Item::new(
+            "m-long".into(),
+            Role::Assistant,
+            vec![Block::Text("prefix and live tail plus full ending".into())],
+        ));
+        publish(&core, vec![row("u-1"), full]);
+        assert_eq!(
+            core.snapshot().conversation[1].text(),
+            "prefix and live tail plus full ending"
+        );
+
+        // An inactive unpersisted message from an earlier turn must never teleport after Turn 2.
+        core.update_live(&key(), |live| {
+            live.apply_streamed(vec![StreamedMessage {
+                id: "m-aborted".into(),
+                text: "cancelled partial".into(),
+                intermediate: false,
+                turn: 1,
+                active: false,
+            }]);
+        });
+        stage(&core, "local-u2", &["u-1", "m-long", "m-aborted"]);
+        publish(
+            &core,
+            vec![
+                row("u-1"),
+                Arc::new(Item::new(
+                    "m-long".into(),
+                    Role::Assistant,
+                    vec![Block::Text("prefix and live tail plus full ending".into())],
+                )),
+                row("u-2"),
+            ],
+        );
+        assert_eq!(ids(&core), ["u-1", "m-long", "u-2"]);
+        // Also verify turn-level guard when Turn 2's assistant reply is already persisted.
+        core.update_live(&key(), |live| {
+            live.apply_streamed(vec![
+                StreamedMessage {
+                    id: "m-old-unpersisted".into(),
+                    text: "old".into(),
+                    intermediate: false,
+                    turn: 1,
+                    active: false,
+                },
+                StreamedMessage {
+                    id: "m-turn2".into(),
+                    text: "turn 2 reply".into(),
+                    intermediate: false,
+                    turn: 2,
+                    active: false,
+                },
+            ]);
+        });
+        publish(
+            &core,
+            vec![
+                row("u-1"),
+                row("u-2"),
+                Arc::new(Item::new(
+                    "m-turn2".into(),
+                    Role::Assistant,
+                    vec![Block::Text("turn 2 reply".into())],
+                )),
+            ],
+        );
+        assert_eq!(ids(&core), ["u-1", "u-2", "m-turn2"]);
     }
 }

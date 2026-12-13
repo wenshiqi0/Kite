@@ -172,18 +172,20 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val streamingId=timeline.messages.lastOrNull{it.role==ItemRole.ASSISTANT}?.id
     val chatScroll = key(conversationContext) { rememberLazyListState(cacheWindow = ChatHistoryCacheWindow) }
     var followTail by remember(conversationContext){mutableStateOf(true)}
+    var touchingHistory by remember(conversationContext){mutableStateOf(false)}
     val tailMargin=remember(conversationContext){ChatTailMargin()}
+    val followGate=remember(conversationContext){ChatTailFollowGate()}
     var latestVisible by remember(conversationContext){mutableStateOf(false)}
     val historyScroll=remember(conversationContext,inputDensity.density){object:NestedScrollConnection{
         override fun onPostScroll(consumed:Offset,available:Offset,source:NestedScrollSource):Offset{
             if(consumed.y>0)followTail=false
-            if(!followTail){tailMargin.scrolled(consumed.y/inputDensity.density);latestVisible=tailMargin.visible}
+            if(!followTail){tailMargin.scrolled(consumed.y/inputDensity.density);if(tailMargin.visible)latestVisible=true}
             return Offset.Zero
         }
     }}
     val draggingHistory by chatScroll.interactionSource.collectIsDraggedAsState()
     fun pauseHistory(){followTail=false}
-    fun jumpToLatest(){tailMargin.reset();latestVisible=false;followTail=true}
+    fun jumpToLatest(){tailMargin.reset();followGate.reset();latestVisible=false;followTail=true}
     LaunchedEffect(draggingHistory){if(draggingHistory)followTail=false}
     LaunchedEffect(conversationContext,chatScroll,inputDensity.density){
         snapshotFlow{
@@ -194,17 +196,17 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     layout.viewportEndOffset/inputDensity.density,
                     layout.afterContentPadding/inputDensity.density)
             }
-            Triple(chatScroll.isScrollInProgress,chatScroll.canScrollForward,measurement)
-        }.collectLatest{(scrolling,canForward,measurement)->
+            ChatTailSample(followTail,chatScroll.isScrollInProgress,chatScroll.canScrollForward,measurement)
+        }.collectLatest{(following,scrolling,canForward,measurement)->
             if(measurement!=null)tailMargin.observe(measurement)
-            if(measurement?.canResumeFollow(scrolling,canForward)==true&&entries.isNotEmpty()){
+            if(followGate.observe(following,scrolling,canForward,measurement,entries.isNotEmpty())){
                 followTail=true;tailMargin.reset()
             }
-            latestVisible=tailMargin.visible
+            latestVisible=shouldShowLatestIndicator(followTail,tailMargin.visible,measurement?.tailDistanceDp,measurement?.lowerBoundDp?:0f)
         }
     }
-    LaunchedEffect(vm.sending,vm.answeringQuestion){if(vm.sending||vm.answeringQuestion)followTail=true}
-    ChatTailFollow(chatScroll, conversationContext) { followTail && !vm.inPip && !vm.pipTransition && entries.isNotEmpty() }
+    LaunchedEffect(vm.sending,vm.answeringQuestion){if(vm.sending||vm.answeringQuestion)jumpToLatest()}
+    ChatTailFollow(chatScroll, conversationContext) { followTail && !touchingHistory && !vm.inPip && !vm.pipTransition && entries.isNotEmpty() }
     val attachments = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         vm.externalActivity = false
         updatePip()
@@ -421,7 +423,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 }
                 if (state == null || !state.initialized) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Blue)
                 state?.let { WorkspaceConnectionNotice(it, {diagnostics=true}, {vm.openMachineSettings()}, vm::disconnect) }
-                ChatViewport(chatScroll,conversationContext,{followTail && !vm.inPip && !vm.pipTransition},Modifier.weight(1f).fillMaxWidth()){
+                ChatViewport(chatScroll,conversationContext,{followTail && !touchingHistory && !vm.inPip && !vm.pipTransition},Modifier.weight(1f).fillMaxWidth()){
                 if (showInitialization) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
                     val details = state?.failure?.takeIf { it.kind == FailureKind.AGENT_START }?.details
                         ?: state?.composer?.details
@@ -436,8 +438,12 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 LazyColumn(Modifier.fillMaxSize().nestedScroll(historyScroll).semantics { contentDescription=chatHistoryLabel }.pointerInput(conversationContext) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed=false,pass=PointerEventPass.Initial)
-                        followTail=false
-                        do {val event=awaitPointerEvent(PointerEventPass.Initial)}while(event.changes.any{it.pressed})
+                        touchingHistory=true
+                        try {
+                            do {val event=awaitPointerEvent(PointerEventPass.Initial)}while(event.changes.any{it.pressed})
+                        } finally {
+                            touchingHistory=false
+                        }
                     }
                 }, state = chatScroll, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(CHAT_ROW_SPACING_DP.dp)) {
                     if (state?.failure?.kind == FailureKind.AGENT_START) item {

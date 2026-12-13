@@ -963,7 +963,7 @@ impl AppCore {
             return Ok(());
         }
         let Some((conversation, available)) =
-            self.read_live(key, |live| (live.conversation.clone(), live.available))
+            self.read_live(key, |live| (live.base_conversation.clone(), live.available))
         else {
             return Ok(());
         };
@@ -1018,6 +1018,7 @@ impl AppCore {
                 live.history_status.loading = true;
             }
             let key = key.clone();
+            let wake = live.history_wake.clone();
             live.source_job = Some(tokio::spawn(async move {
                 loop {
                     let Some(core) = weak.upgrade() else {
@@ -1039,7 +1040,10 @@ impl AppCore {
                         core.report(&error);
                     }
                     drop(core);
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                        _ = wake.notified() => {},
+                    }
                 }
             }));
         });

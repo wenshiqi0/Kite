@@ -61,13 +61,18 @@ pub(super) struct LiveSession {
     pub(super) transcript: conversation::Transcript,
     pub(super) sync_job: Option<JoinHandle<()>>,
     pub(super) source_job: Option<JoinHandle<()>>,
+    pub(super) runtime_job: Option<JoinHandle<()>>,
+    pub(super) runtime_client_id: Option<u64>,
+    pub(super) history_wake: Arc<Notify>,
     pub(super) pending: Vec<PendingItem>,
+    pub(super) streamed: Vec<kite_agent::interaction::StreamedMessage>,
     pub(super) composer: Composer,
     pub(super) approval: Option<Approval>,
     pub(super) question: Option<QuestionPrompt>,
     pub(super) response_activity: ResponseActivity,
     pub(super) agent_pause: AgentPause,
     pub(super) agent_output: String,
+    pub(super) base_conversation: SharedItems,
     pub(super) conversation: SharedItems,
     pub(super) journal: Arc<VecDeque<ConversationEdit>>,
     pub(super) revision: u64,
@@ -87,13 +92,18 @@ impl LiveSession {
             transcript: conversation::Transcript::default(),
             sync_job: None,
             source_job: None,
+            runtime_job: None,
+            runtime_client_id: None,
+            history_wake: Arc::new(Notify::new()),
             pending: Vec::new(),
+            streamed: Vec::new(),
             composer: Composer::default(),
             approval: None,
             question: None,
             response_activity: ResponseActivity::Idle,
             agent_pause: AgentPause::Running,
             agent_output: String::new(),
+            base_conversation: conversation.clone(),
             conversation,
             journal: Arc::new(VecDeque::new()),
             revision,
@@ -116,6 +126,10 @@ impl LiveSession {
         if let Some(job) = self.source_job.take() {
             job.abort();
         }
+        if let Some(job) = self.runtime_job.take() {
+            job.abort();
+        }
+        self.runtime_client_id = None;
         self.transcript.cancel_sync();
         // A renamed backfill has a new owner key, even when its last page is unchanged.
         self.history_status = self.transcript.status();
@@ -123,13 +137,13 @@ impl LiveSession {
     /// Catalog discovery and notification routing can both open the saved key.
     /// Keep its cache and pending receipts when adopting the pane's whole runtime.
     fn absorb(&mut self, saved: &mut Self) {
-        let mut merged = saved.conversation.as_ref().clone();
+        let mut merged = saved.base_conversation.as_ref().clone();
         let mut positions: BTreeMap<_, _> = merged
             .iter()
             .enumerate()
             .map(|(i, item)| (item.id.clone(), i))
             .collect();
-        for incoming in self.conversation.iter() {
+        for incoming in self.base_conversation.iter() {
             if let Some(&i) = positions.get(&incoming.id) {
                 if merged[i] != *incoming {
                     merged[i] = Arc::new(history::merge_item(&merged[i], incoming));
@@ -141,6 +155,9 @@ impl LiveSession {
         }
         for pending in std::mem::take(&mut saved.pending) {
             self.stage_pending(pending);
+        }
+        if self.streamed.is_empty() && !saved.streamed.is_empty() {
+            self.streamed = std::mem::take(&mut saved.streamed);
         }
         if !self.composer.ready && saved.composer.ready {
             self.composer = saved.composer.clone();
@@ -180,6 +197,10 @@ impl LiveSession {
     }
     /// What an agent left behind does not apply to the one serving the conversation next.
     fn bind(&mut self, agent: Option<AgentBinding>, paused_token: bool) {
+        if let Some(job) = self.runtime_job.take() {
+            job.abort();
+        }
+        self.runtime_client_id = None;
         self.agent = agent;
         self.composer = Composer::default();
         self.approval = None;
@@ -191,11 +212,19 @@ impl LiveSession {
         } else {
             AgentPause::Running
         };
+        if !self.streamed.is_empty() {
+            self.streamed.clear();
+            self.rebuild_conversation(self.available);
+        }
     }
-    fn route(&mut self, runtime: &RuntimeState) {
+    pub(super) fn route(&mut self, runtime: &RuntimeState) {
         self.approval = runtime.approval();
         self.question = runtime.question();
+        if self.question.is_some() {
+            self.approval = None;
+        }
         self.apply_response(runtime);
+        self.apply_streamed(runtime.streamed_messages());
     }
     pub(super) fn apply_response(&mut self, runtime: &RuntimeState) {
         self.response_activity = runtime.phase();
@@ -211,6 +240,9 @@ impl Drop for LiveSession {
             job.abort();
         }
         if let Some(job) = self.source_job.take() {
+            job.abort();
+        }
+        if let Some(job) = self.runtime_job.take() {
             job.abort();
         }
     }
@@ -887,9 +919,10 @@ impl AppCore {
             return;
         }
         for (key, live) in &sessions {
-            if !live.conversation.is_empty()
+            if !live.base_conversation.is_empty()
                 && self.session_record(&key.host, &key.conversation).is_some()
-                && let Err(error) = self.cache_conversation(key, &live.conversation, live.available)
+                && let Err(error) =
+                    self.cache_conversation(key, &live.base_conversation, live.available)
             {
                 self.report(&error);
             }
@@ -904,7 +937,7 @@ impl AppCore {
             .live
             .sessions
             .iter()
-            .map(|(key, live)| (key.clone(), live.conversation.clone(), live.available))
+            .map(|(key, live)| (key.clone(), live.base_conversation.clone(), live.available))
             .collect();
         for (key, messages, available) in histories {
             if !messages.is_empty() && self.session_record(&key.host, &key.conversation).is_some() {
