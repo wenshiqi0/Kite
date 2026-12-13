@@ -1272,6 +1272,8 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     | "attachment-read"
                     | "harness-scan"
                     | "harness-history"
+                    | "antigravity-swarm"
+                    | "antigravity-swarm-member"
             )
         ) {
             return Err(Error::Protocol("backend action denied"));

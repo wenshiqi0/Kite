@@ -85,6 +85,7 @@ mod permissions;
 mod recovery_tests;
 mod skills;
 mod subagent_history;
+mod swarm;
 use crate::{QuestionAnswer, QuestionPrompt, ResponseActivity};
 pub use key::ConversationKey;
 use key::{AgentKey, agent_source, approval_token, pane_key};
@@ -97,6 +98,10 @@ pub use notifications::{
 };
 use sessions::SessionBook;
 pub use subagent_history::SubagentInspection;
+pub use swarm::{
+    SwarmAlert, SwarmChannel, SwarmCounts, SwarmEdge, SwarmGoal, SwarmMember, SwarmMessage,
+    SwarmPhase, SwarmSnapshot, SwarmStatus, SwarmTask, SwarmThread,
+};
 
 #[derive(Clone, Debug)]
 pub struct ConversationSession {

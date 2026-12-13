@@ -33,6 +33,8 @@ import io.github.wenshiqi0.kite.core.SessionHandoffBriefInfo
 import io.github.wenshiqi0.kite.core.SessionHandoffResultInfo
 import io.github.wenshiqi0.kite.core.WorktreeInfo
 import io.github.wenshiqi0.kite.core.WorktreeInventoryInfo
+import io.github.wenshiqi0.kite.core.SwarmSnapshotInfo
+import io.github.wenshiqi0.kite.core.SwarmStatusInfo
 import io.github.wenshiqi0.kite.media.DesktopInput
 import io.github.wenshiqi0.kite.media.PointerMotion
 import io.github.wenshiqi0.kite.core.ClipboardPlatformInfo
@@ -158,6 +160,21 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     private var foreground = true
     var localError by mutableStateOf<String?>(null)
         private set
+    var swarmPanelOpen by mutableStateOf(false)
+        private set
+    var swarmSnapshot by mutableStateOf<SwarmSnapshotInfo?>(null)
+        private set
+    var swarmLoading by mutableStateOf(false)
+        private set
+    var swarmLoadingEarlier by mutableStateOf(false)
+        private set
+    var swarmError by mutableStateOf<String?>(null)
+        private set
+    private var swarmContextKey: String? = null
+    private var swarmEtag: String? = null
+    private var swarmPollInFlightCount = 0
+    private var swarmPollGen = 0L
+    private var swarmAppliedGen = 0L
 
     init {
         viewModelScope.launch {
@@ -872,5 +889,100 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         DesktopInput.key(target, key, false, modifiers)
         if (ctrl) DesktopInput.key(target, 162, false, 0)
         releaseModifiers()
+    }
+
+    fun updateSwarmPanelOpen(open: Boolean) {
+        swarmPanelOpen = open
+    }
+
+    fun resetSwarmContext(contextKey: String?, closePanel: Boolean = false) {
+        if (swarmContextKey != contextKey) {
+            swarmContextKey = contextKey
+            swarmSnapshot = null
+            swarmEtag = null
+            swarmError = null
+            swarmLoading = false
+            swarmLoadingEarlier = false
+            swarmPollInFlightCount = 0
+            swarmAppliedGen = ++swarmPollGen
+        }
+        if (closePanel) swarmPanelOpen = false
+    }
+
+    suspend fun pollSwarm(hostId: String, sessionId: String, forceFull: Boolean = false) {
+        val key = "$hostId/$sessionId"
+        if (swarmContextKey != key) {
+            resetSwarmContext(key, closePanel = false)
+        }
+        if (swarmPollInFlightCount > 0 && !forceFull) return
+        val gen = ++swarmPollGen
+        swarmPollInFlightCount++
+        if (forceFull) swarmError = null
+        if ((swarmSnapshot == null && swarmError == null) || forceFull) swarmLoading = true
+        try {
+            val tag = if (forceFull || swarmSnapshot == null) null else swarmEtag
+            val next = engine.core.antigravitySwarm(hostId, sessionId, tag, null)
+            if (swarmContextKey != key || gen < swarmAppliedGen) return
+            swarmAppliedGen = gen
+            swarmError = null
+            when (next.status) {
+                SwarmStatusInfo.UNCHANGED -> {
+                    swarmEtag = next.etag.ifBlank { swarmEtag }
+                }
+                SwarmStatusInfo.READY -> {
+                    swarmEtag = next.etag.ifBlank { null }
+                    val prev = swarmSnapshot
+                    swarmSnapshot = if (
+                        prev != null &&
+                        prev.status == SwarmStatusInfo.READY &&
+                        prev.swarmId == next.swarmId &&
+                        prev.messagesOffset < next.messagesOffset
+                    ) {
+                        mergeEarlierSwarmMessages(next, prev)
+                    } else {
+                        next
+                    }
+                }
+                SwarmStatusInfo.EMPTY, SwarmStatusInfo.UNAVAILABLE -> {
+                    swarmEtag = next.etag.ifBlank { null }
+                    swarmSnapshot = next
+                }
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (swarmContextKey == key && gen >= swarmAppliedGen) {
+                swarmError = error.message ?: error.javaClass.simpleName
+            }
+        } finally {
+            if (swarmContextKey == key) {
+                swarmPollInFlightCount = (swarmPollInFlightCount - 1).coerceAtLeast(0)
+                if (swarmPollInFlightCount == 0) swarmLoading = false
+            }
+        }
+    }
+
+    fun loadEarlierSwarmMessages(hostId: String, sessionId: String) {
+        val current = swarmSnapshot ?: return
+        if (swarmLoadingEarlier || current.status != SwarmStatusInfo.READY || current.messagesOffset == 0u) return
+        val key = "$hostId/$sessionId"
+        swarmLoadingEarlier = true
+        viewModelScope.launch {
+            try {
+                val older = engine.core.antigravitySwarm(hostId, sessionId, null, current.messagesOffset)
+                if (swarmContextKey == key && older.status == SwarmStatusInfo.READY) {
+                    val latest = swarmSnapshot
+                    if (latest != null && latest.swarmId == older.swarmId) {
+                        swarmSnapshot = mergeEarlierSwarmMessages(latest, older)
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (swarmContextKey == key) swarmError = error.message ?: error.javaClass.simpleName
+            } finally {
+                if (swarmContextKey == key) swarmLoadingEarlier = false
+            }
+        }
     }
 }
