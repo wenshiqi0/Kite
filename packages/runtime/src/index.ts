@@ -29,7 +29,7 @@ export function privateDir(path: string): string {
   mkdirSync(path, { recursive: true, mode: 0o700 });
   const info = lstatSync(path);
   check(info.isDirectory() && info.uid === process.getuid?.(), "invalid private directory");
-  chmodSync(path, 0o700);
+  if ((info.mode & 0o7777) !== 0o700) chmodSync(path, 0o700);
   return path;
 }
 export function atomic(path: string, value: unknown): void {
@@ -39,12 +39,12 @@ export function atomicBytes(path: string, data: Uint8Array): void {
   const tmp = `${path}.${randomUUID()}.pending`;
   const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try {
-    writeFileSync(fd, data);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
+    try {
+      writeFileSync(fd, data);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmp, path);
     const dir = openSync(dirname(path), constants.O_RDONLY);
     try {
@@ -71,7 +71,7 @@ export function readJson(path: string, limit = 1024 * 1024, privateFile = false)
     closeSync(fd);
   }
 }
-const libc = () =>
+const loadLibc = () =>
   dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
     flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
     getpgid: { args: [FFIType.i32], returns: FFIType.i32 },
@@ -79,18 +79,24 @@ const libc = () =>
     execvp: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
     openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
   });
+// Bun compiles FFI bindings on dlopen. Keep one handle per runtime, including
+// while multiple independent locks are held. File descriptors remain per call.
+let library: ReturnType<typeof loadLibc> | undefined;
+function libc() {
+  library ??= loadLibc();
+  return library;
+}
+
 export function tryLock(path: string): (() => void) | undefined {
-  const fd = openSync(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
   const lib = libc();
+  const fd = openSync(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
   if (lib.symbols.flock(fd, 2 | 4) !== 0) {
     closeSync(fd);
-    lib.close();
     return undefined;
   }
   return () => {
     lib.symbols.flock(fd, 8);
     closeSync(fd);
-    lib.close();
   };
 }
 export async function locked<T>(
@@ -112,20 +118,10 @@ export async function locked<T>(
   }
 }
 export function pgid(pid: number): number {
-  const lib = libc();
-  try {
-    return lib.symbols.getpgid(pid);
-  } finally {
-    lib.close();
-  }
+  return libc().symbols.getpgid(pid);
 }
 export function clockTicks(): number {
-  const lib = libc();
-  try {
-    return Number(lib.symbols.sysconf(2));
-  } finally {
-    lib.close();
-  }
+  return Number(libc().symbols.sysconf(2));
 }
 export function exec(command: string[], env?: NodeJS.ProcessEnv): never {
   check(command.length > 0, "command required");
@@ -215,7 +211,6 @@ export function readOwnedAt(directory: number, name: string, limit: number): Buf
     ptr(path),
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
-  lib.close();
   check(fd >= 0, "owned file unavailable");
   try {
     const info = fstatSync(fd);

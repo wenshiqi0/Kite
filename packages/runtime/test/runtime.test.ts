@@ -1,5 +1,13 @@
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -7,6 +15,7 @@ import {
   bounded,
   live,
   locked,
+  privateDir,
   processContext,
   run,
   startTicks,
@@ -109,3 +118,13 @@ test.skipIf(process.platform !== "darwin")(
     }
   },
 );
+
+test("privateDir repairs loose permissions and leaves a private directory untouched", () => {
+  const dir = privateDir(join(root, "private"));
+  chmodSync(dir, 0o755);
+  privateDir(dir);
+  const before = statSync(dir, { bigint: true });
+  expect(Number(before.mode) & 0o7777).toBe(0o700);
+  privateDir(dir);
+  expect(statSync(dir, { bigint: true }).ctimeNs).toBe(before.ctimeNs);
+});
