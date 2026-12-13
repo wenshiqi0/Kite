@@ -38,6 +38,7 @@ import {
 import { api, backendRpc, ownerLock, readRegistry, registryPath, sameReference } from "./codex";
 import { codexThread } from "./codex-storage";
 import { harnessDirectory, harnessInfo, newHarnessThread } from "./harness";
+import { sessionForUpdate } from "./retired-owner";
 import { detectTerminalBackend, isDirectCodexHandle } from "./terminal-backend";
 
 export interface SessionTerminator {
@@ -391,7 +392,7 @@ export async function sessionDelete(
   adapters: Partial<Record<Provider, SessionTerminator>> = sessionTerminators(binary),
 ): Promise<Catalog> {
   return locked(sessionLock(id), async () => {
-    const saved = (await catalogRead()).sessions.find((r) => r.id === id);
+    const saved = await sessionForUpdate(id);
     if (!saved) return catalogRead();
     const record = deletionTarget(saved);
     const adapter = adapters[record.provider];

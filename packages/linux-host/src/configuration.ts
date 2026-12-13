@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { array, check, type ObjectValue, object, string } from "@kite/protocol";
 
@@ -93,12 +93,7 @@ export function unifyConfiguration(
   return configuration;
 }
 
-export function serviceLauncher(
-  node: string,
-  config: string,
-  service: ObjectValue,
-): string | undefined {
-  if (service.name !== "Sunshine") return undefined;
+function serviceCommand(node: string, config: string, name: "Sunshine" | "Herdr"): string {
   const quote = (value: string) => {
     check(!/[\r\n\0]/.test(value), "invalid service path");
     return `"${value
@@ -107,11 +102,25 @@ export function serviceLauncher(
       .replaceAll("\\", "\\\\")
       .replaceAll('"', '\\"')}"`;
   };
-  return [
-    "[Service]",
-    "ExecStart=",
-    `ExecStart=${quote(node)} service-exec Sunshine --config ${quote(config)}`,
-    "ExecStartPre=",
-    "",
-  ].join("\n");
+  return `[Service]\nExecStart=\nExecStart=${quote(node)} service-exec ${name} --config ${quote(config)}\n`;
+}
+
+export function serviceLauncher(
+  node: string,
+  config: string,
+  service: ObjectValue,
+): string | undefined {
+  if (service.name !== "Sunshine") return undefined;
+  return `${serviceCommand(node, config, "Sunshine")}ExecStartPre=\n`;
+}
+
+/** Only the exact override written by the old installer belongs to Kite. */
+export function removeRetiredServiceOverride(home: string, node: string, config: string): void {
+  const directory = join(home, ".config/systemd/user/herdr.service.d");
+  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return;
+  const path = join(directory, "50-kite-configuration.conf");
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info?.isFile()) return;
+  const expected = Buffer.from(serviceCommand(node, config, "Herdr"));
+  if (info.size === expected.length && readFileSync(path).equals(expected)) unlinkSync(path);
 }

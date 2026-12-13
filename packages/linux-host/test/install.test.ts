@@ -2,10 +2,12 @@ import { afterEach, expect, test } from "bun:test";
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,6 +53,66 @@ function fixture() {
   copyFileSync(resolve("skills/kite/SKILL.md"), join(assets, "skills/kite/SKILL.md"));
   return { root, home, assets, link, config, autostart };
 }
+test("direct upgrades and retries remove only the former installer-owned Herdr override", async () => {
+  const f = fixture();
+  const dropIn = join(f.home, ".config/systemd/user/herdr.service.d/50-kite-configuration.conf");
+  const adjacent = join(dirname(dropIn), "60-personal.conf");
+  const original = `[Service]\nExecStart=\nExecStart="${f.link}" service-exec Herdr --config "${f.config}"\n`;
+  const core = join(f.home, ".local/bin/herdr-core");
+  mkdirSync(dirname(dropIn), { recursive: true });
+  writeFileSync(core, "");
+  writeFileSync(dropIn, original);
+  writeFileSync(adjacent, "personal");
+  writeFileSync(
+    f.config,
+    JSON.stringify({
+      socket: "/private/custom.sock",
+      herdr: "/old/bin/herdr",
+      environment: {},
+      services: [{ name: "Herdr", unit: "herdr.service", external: true }],
+    }),
+  );
+  const calls: string[][] = [];
+  let interrupt = true;
+  const run: Command = async (argv) => {
+    calls.push(argv);
+    if (interrupt && argv.includes("daemon-reload")) throw new Error("reload interrupted");
+    const stdout = argv.includes("--version") ? "hc 0.1.23" : '{"version":"test-alpha.1"}';
+    return { code: 0, stdout, stderr: "" };
+  };
+  const upgrade = () =>
+    install(
+      { home: f.home, packageRoot: f.assets, terminalPath: core },
+      { run, which: () => process.execPath },
+    );
+  await expect(upgrade()).rejects.toThrow("reload interrupted");
+  expect(existsSync(dropIn)).toBe(false);
+  interrupt = false;
+  await upgrade();
+  expect(existsSync(dropIn)).toBe(false);
+  expect(readFileSync(adjacent, "utf8")).toBe("personal");
+  expect(
+    readFileSync(join(f.home, ".config/systemd/user/kite-node.service"), "utf8"),
+  ).not.toContain("herdr.service");
+  expect(calls.filter((args) => args.includes("daemon-reload"))).toHaveLength(2);
+  expect(calls.some((args) => args.includes("herdr.service"))).toBe(false);
+
+  // Hosts already switched to Core may still have the original file.
+  writeFileSync(dropIn, original);
+  await upgrade();
+  expect(existsSync(dropIn)).toBe(false);
+  const edited = `${original}Environment=USER_SETTING=1\n`;
+  writeFileSync(dropIn, edited);
+  await upgrade();
+  expect(readFileSync(dropIn, "utf8")).toBe(edited);
+  rmSync(dropIn);
+  writeFileSync(adjacent, original);
+  symlinkSync(adjacent, dropIn);
+  await upgrade();
+  expect(lstatSync(dropIn).isSymbolicLink()).toBe(true);
+  expect(readFileSync(adjacent, "utf8")).toBe(original);
+});
+
 test("an interrupted installation retries against the running binary and keeps user preferences", async () => {
   const f = fixture(),
     calls: string[][] = [];

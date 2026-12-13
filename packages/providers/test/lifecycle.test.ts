@@ -1,19 +1,33 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { array, json, object, type SessionRecord, string } from "@kite/protocol";
-import { privateDir, same, startTicks } from "@kite/runtime";
+import { privateDir, same, startTicks, tryLock } from "@kite/runtime";
 import { writeDelegatedInteraction } from "../src/acp-state";
 import {
   catalogRead,
+  catalogRoot,
   catalogWrite,
   markSessionDeleted,
+  registryKey,
   saveCatalogUnlocked,
+  sessionDeleted,
   stateDir,
 } from "../src/catalog";
 import { paneKey, registryPath, sessionOpen } from "../src/codex";
+import { sessionDelete } from "../src/deletion";
 import { harnessDirectory } from "../src/harness";
 import {
   archiveReleasedCodex,
@@ -474,6 +488,154 @@ test("cascadeArchivedLocalChildren stops local archived or deleted parents' desc
   expect(released).toContain(orphanOfDeleted.id);
   expect(released).not.toContain(remoteChild.id);
   expect(released).not.toContain(activeChild.id);
+});
+
+function retiredSession() {
+  const pane = "legacy:p1";
+  const saved = {
+    id: "f".repeat(32),
+    title: "Migrating",
+    provider: "codex" as const,
+    archived: true,
+    reference: { source: "herdr:codex", agent: "codex", kind: "id", value: crypto.randomUUID() },
+    pane_id: pane,
+    terminal_id: "obsolete",
+    workspace_id: "legacy",
+    agent_name: "old",
+    runtime: { backend: "herdr_tui", handle: pane },
+  };
+  const file = join(stateDir(), `${registryKey(pane)}.json`);
+  const owner = {
+    protocol: 1,
+    pane,
+    pid: 999_999_999,
+    start_ticks: "1",
+    socket: join(root, "gone.sock"),
+  };
+  writeFileSync(file, JSON.stringify(owner));
+  writeFileSync(
+    join(catalogRoot(), "sessions.json"),
+    JSON.stringify({ version: 1, revision: 5, sessions: [saved] }),
+  );
+  return { saved, owner, file };
+}
+
+test("maintenance detaches only a proven dead retired registration and preserves the archive", async () => {
+  const { saved, owner, file } = retiredSession();
+  const lock = tryLock(join(stateDir(), `${registryKey(owner.pane)}.lock`));
+  expect(lock).toBeDefined();
+  try {
+    expect((await reapOrphanedCodexOwners("none")).pruned_registries).toBe(0);
+    expect(existsSync(file)).toBe(true);
+  } finally {
+    lock?.();
+  }
+  expect((await reapOrphanedCodexOwners("none")).pruned_registries).toBe(1);
+  expect(existsSync(file)).toBe(false);
+  const current = await catalogRead();
+  expect(current.sessions).toMatchObject([
+    {
+      id: saved.id,
+      archived: true,
+      title: saved.title,
+      pane_id: "",
+      terminal_id: "",
+      workspace_id: "",
+      agent_name: "",
+      reference: { ...saved.reference, source: "kite:codex" },
+    },
+  ]);
+  expect(current.sessions[0]?.runtime).toBeUndefined();
+  await catalogWrite(current);
+  expect((await reapOrphanedCodexOwners("none")).pruned_registries).toBe(0);
+  expect((await catalogRead()).sessions).toEqual(current.sessions);
+});
+
+test("explicit deletion handles a stale retired owner before the next maintenance cycle", async () => {
+  const { saved, file } = retiredSession();
+  expect((await sessionDelete(saved.id, "none")).sessions).toEqual([]);
+  expect(existsSync(file)).toBe(false);
+  expect(sessionDeleted(saved)).toBe(true);
+  expect((await sessionDelete(saved.id, "none")).sessions).toEqual([]);
+});
+
+test("retired registration cleanup rechecks a replaced owner after waiting for its lock", async () => {
+  const { saved, owner, file } = retiredSession();
+  const release = tryLock(join(stateDir(), `${registryKey(owner.pane)}.lock`));
+  if (!release) throw new Error("fixture failed to acquire owner lock");
+  const pending = sessionDelete(saved.id, "none");
+  try {
+    await Bun.sleep(40);
+    writeFileSync(
+      file,
+      JSON.stringify({ ...owner, pid: process.pid, start_ticks: startTicks(process.pid) }),
+    );
+  } finally {
+    release();
+  }
+  await expect(pending).rejects.toThrow("release the original backend owner");
+  expect((await catalogRead()).sessions[0]?.pane_id).toBe(owner.pane);
+  expect(existsSync(file)).toBe(true);
+});
+
+test("a closed Unix socket permits cleanup but a broken registration symlink stays fenced", async () => {
+  const { saved, owner, file } = retiredSession();
+  const socket = join(root, "old.sock");
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socket, resolve);
+  });
+  try {
+    chmodSync(socket, 0o600);
+    renameSync(socket, owner.socket);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  expect(lstatSync(owner.socket).isSocket()).toBe(true);
+  expect((await reapOrphanedCodexOwners("none")).pruned_registries).toBe(1);
+  expect(existsSync(file)).toBe(false);
+  expect(lstatSync(owner.socket).isSocket()).toBe(true);
+  symlinkSync(join(root, "missing-registration"), file);
+  await expect(sessionDelete(saved.id, "none")).rejects.toThrow("registration");
+  expect(lstatSync(file).isSymbolicLink()).toBe(true);
+  expect((await catalogRead()).sessions[0]?.pane_id).toBe(owner.pane);
+});
+
+test("live, listening and unverifiable retired owners fence both opening and deletion", async () => {
+  const { saved, owner, file } = retiredSession();
+  const socket = join(root, "live.sock");
+  const server = createServer((client) => client.end());
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socket, resolve);
+  });
+  try {
+    chmodSync(socket, 0o600);
+    const other = join(root, "other.sock");
+    writeFileSync(other, "not a socket");
+    for (const registration of [
+      { ...owner, pid: process.pid, start_ticks: startTicks(process.pid) },
+      { ...owner, socket },
+      { ...owner, socket: other },
+      { ...owner, pane: "w1:p99" },
+      { ...owner, start_ticks: "" },
+      { ...owner, protocol: 99 },
+      {},
+    ]) {
+      const json = JSON.stringify(registration);
+      writeFileSync(file, json);
+      expect((await reapOrphanedCodexOwners("none")).pruned_registries).toBe(0);
+      await expect(sessionOpen(saved.id, "none")).rejects.toThrow(/owner|registration/);
+      await expect(sessionDelete(saved.id, "none")).rejects.toThrow(/owner|registration/);
+      expect(readFileSync(file, "utf8")).toBe(json);
+      expect((await catalogRead()).sessions[0]?.pane_id).toBe(owner.pane);
+      expect(sessionDeleted(saved)).toBe(false);
+    }
+    expect(readFileSync(other, "utf8")).toBe("not a socket");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test("reapOrphanedCodexOwners prunes dead v1 registries and broken socket symlinks while preserving malformed files", async () => {

@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import {
   type Catalog,
@@ -44,7 +44,7 @@ function savedSession(row: ObjectValue): SessionRecord {
   if (
     record.provider === "codex" &&
     pane &&
-    existsSync(join(stateDir(), `${registryKey(pane)}.json`))
+    lstatSync(join(stateDir(), `${registryKey(pane)}.json`), { throwIfNoEntry: false })
   )
     return record;
   record.pane_id = record.terminal_id = record.workspace_id = record.agent_name = "";

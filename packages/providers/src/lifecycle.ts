@@ -59,6 +59,7 @@ import {
   catalogRead,
   catalogRoot,
   catalogUnlocked,
+  registryKey,
   saveCatalogUnlocked,
   sessionLock,
   stateDir,
@@ -76,6 +77,7 @@ import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storag
 import { type SessionTerminator, sessionTerminators } from "./deletion";
 import { harnessAgents, harnessDirectory, harnessInfo } from "./harness";
 import { historyFiles, questionRecords } from "./history";
+import { pruneRetiredOwner, sessionForUpdate } from "./retired-owner";
 import { codexSubagents } from "./subagents";
 import { isDirectCodexHandle, isHerdrCoreHandle, isValidOwnerHandle } from "./terminal-backend";
 import { type GitWorkspaceSummary, sessionGitWorkspace } from "./worktrees";
@@ -574,7 +576,7 @@ export async function lifecycleReap(
 /** Explicit release uses the same provider lifecycle proof and lock order as reclamation. */
 export async function releaseRemoteSession(id: string, binary: string): Promise<void> {
   await locked(sessionLock(id), async () => {
-    const record = (await catalogRead()).sessions.find((row) => row.id === id);
+    const record = await sessionForUpdate(id);
     check(record, "remote session unavailable");
     const adapter = lifecycleAdapters(binary)[record.provider];
     check(adapter, "unsupported lifecycle provider");
@@ -634,7 +636,7 @@ export async function sessionArchiveRelease(
   options: ForceArchiveOptions = {},
 ): Promise<Catalog> {
   return locked(sessionLock(id), async () => {
-    const initial = (await catalogRead()).sessions.find((row) => row.id === id);
+    const initial = await sessionForUpdate(id);
     if (!initial) return catalogRead();
     await locked(join(catalogRoot(), "sessions.lock"), () => {
       const catalog = catalogUnlocked();
@@ -1347,7 +1349,7 @@ export async function reapOrphanedCodexOwners(
       typeof parsed.pid !== "number" ||
       typeof parsed.start_ticks !== "string" ||
       typeof parsed.socket !== "string" ||
-      !isValidOwnerHandle(parsed.pane)
+      file !== `${registryKey(parsed.pane)}.json`
     ) {
       continue;
     }
@@ -1355,6 +1357,15 @@ export async function reapOrphanedCodexOwners(
     const pid = parsed.pid;
     const ticks = parsed.start_ticks;
     const socket = parsed.socket;
+    if (!isValidOwnerHandle(pane)) {
+      referencedSockets.add(socket);
+      try {
+        if (await pruneRetiredOwner(pane, "maintenance")) result.pruned_registries++;
+      } catch {
+        result.failed++;
+      }
+      continue;
+    }
     const unlock = tryLock(ownerLock(pane));
     if (!unlock) {
       referencedSockets.add(socket);

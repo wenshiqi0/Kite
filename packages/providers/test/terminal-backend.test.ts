@@ -1,8 +1,16 @@
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sha256 } from "@kite/runtime";
+import { sha256, startTicks } from "@kite/runtime";
 import {
   catalogRead,
   catalogRoot,
@@ -433,6 +441,77 @@ console.log(JSON.stringify({id:msg.method==="terminal.send"?-1:msg.id,jsonrpc:"2
     "terminal.send",
   ]);
   expect(calls[3].params).toEqual({ terminal: "t69", text: "--one\n第二行", wait: false });
+});
+
+test("concurrent opens of a retired pane reuse its native thread after the owner exits", async () => {
+  const env = {
+    HOME: process.env.HOME,
+    CODEX_HOME: process.env.CODEX_HOME,
+    PATH: process.env.PATH,
+  };
+  const home = mkdtempSync(join(root, "retired-"));
+  process.env.HOME = home;
+  process.env.CODEX_HOME = join(home, ".codex");
+  process.env.PATH = home;
+  try {
+    const { binary, logFile } = makeHcFixture();
+    writeFileSync(join(home, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const pane = "w1:p1";
+    const id = "f".repeat(32);
+    const thread = "11111111-2222-3333-4444-555555555555";
+    const reference = { source: "herdr:codex", agent: "codex", kind: "id", value: thread };
+    const registry = join(stateDir(), `${registryKey(pane)}.json`);
+    const child = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], { stdin: "pipe" });
+    const ticks = startTicks(child.pid);
+    child.stdin.end();
+    await child.exited;
+    expect(ticks).toBeDefined();
+    writeFileSync(
+      registry,
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        pid: child.pid,
+        start_ticks: ticks,
+        socket: join(home, "gone.sock"),
+      }),
+    );
+    const record = {
+      id,
+      title: "Original",
+      provider: "codex",
+      reference,
+      archived: true,
+      pane_id: pane,
+      runtime: { backend: "herdr_tui", handle: pane },
+    };
+    writeFileSync(
+      join(catalogRoot(), "sessions.json"),
+      JSON.stringify({ version: 1, revision: 4, sessions: [record] }),
+    );
+    expect((await catalogRead()).sessions[0]?.pane_id).toBe(pane);
+    const replies = await Promise.all([sessionOpen(id, binary), sessionOpen(id, binary)]);
+    for (const reply of replies)
+      expect(reply).toMatchObject({
+        agent: { pane_id: "hc:t1", agent_session: { value: thread } },
+      });
+    expect(existsSync(registry)).toBe(false);
+    expect((await catalogRead()).sessions).toMatchObject([
+      {
+        id,
+        title: "Original",
+        archived: false,
+        reference: { ...reference, source: "kite:codex" },
+        runtime: { backend: "herdr_core", handle: "t1" },
+      },
+    ]);
+    expect(readFileSync(logFile, "utf8")).not.toContain('"run"');
+  } finally {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });
 
 test("detached archives retain their thread and reattach by native identity on Core", async () => {

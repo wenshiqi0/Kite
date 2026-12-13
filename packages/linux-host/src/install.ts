@@ -17,7 +17,7 @@ import { parseArgs } from "node:util";
 import { array, check, type ObjectValue, object, parse, string } from "@kite/protocol";
 import { atomicBytes, sha256, sleep } from "@kite/runtime";
 import { type Command, command } from "./command";
-import { serviceLauncher, unifyConfiguration } from "./configuration";
+import { removeRetiredServiceOverride, serviceLauncher, unifyConfiguration } from "./configuration";
 
 export const APP_ID = "io.github.wenshiqi0.Kite.Host";
 export const digest = (path: string): string => sha256(readFileSync(path));
@@ -320,6 +320,7 @@ export async function install(
     }
   }
   atomicBytes(configPath, Buffer.from(`${JSON.stringify(config, null, 2)}\n`));
+  removeRetiredServiceOverride(home, nodeLink, configPath);
   for (const service of services) {
     if (service.name === "Sunshine" && !config.sunshine) continue;
     const launcher = serviceLauncher(nodeLink, configPath, service);

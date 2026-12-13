@@ -63,6 +63,7 @@ import { harnessDirectory, harnessInfo, openHarness } from "./harness";
 import { hcRequest } from "./herdr-core";
 import { codexConfigOverrides, kiteSystemPrompt } from "./kite-context";
 import { sanitizedProxyEnv } from "./native/acp";
+import { sessionForUpdate } from "./retired-owner";
 import { attachSubagents, codexSubagents } from "./subagents";
 import {
   detectTerminalBackend,
@@ -646,7 +647,7 @@ export async function sessionOpen(
   handoff?: SessionHandoffOrigin,
 ): Promise<Json> {
   return locked(sessionLock(id), async () => {
-    const found = (await catalogRead()).sessions.find((r) => r.id === id);
+    const found = await sessionForUpdate(id);
     check(found, "session not found");
     check(allowArchived || !found.archived, "remote session is archived");
     let record: SessionRecord =
