@@ -2,10 +2,10 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { object, parse } from "@kite/protocol";
+import { dirname, join } from "node:path";
+import { object, parse, string } from "@kite/protocol";
 import { sha256 } from "@kite/runtime";
-import { historyProjection } from "../src/history";
+import { cursorPosition, historyProjection } from "../src/history";
 import { nativeHistoryFile, nativeRecords } from "../src/native-history";
 
 let root = "",
@@ -164,4 +164,25 @@ test("native public tool DTOs preserve their output, errors and image content", 
     expect(rows).toHaveLength(2);
     expect(object(rows[1]?.payload).type).toBe("function_call_output");
   }
+});
+
+test("an index larger than one MiB keeps the inode and earlier paging cursors on unchanged reads", async () => {
+  db.transaction(() => {
+    for (let i = 0; i < 8000; i++)
+      item(crypto.randomUUID(), "agentMessage", i, { text: "x".repeat(64), phase: "final_answer" });
+  })();
+  const file = string(await nativeHistoryFile(thread));
+  expect(statSync(join(dirname(file), "projection.json")).size).toBeGreaterThan(1024 * 1024);
+  const before = statSync(file);
+  const page = display(await historyProjection(file))[0];
+  expect(page?.has_older).toBe(true);
+  const cursor = string(page?.start);
+  const pos = cursorPosition(cursor, before);
+  await nativeHistoryFile(thread);
+  expect(statSync(file).ino).toBe(before.ino);
+  expect(cursorPosition(cursor, statSync(file))).toBe(pos);
+  item("final", "agentMessage", 8001, { text: "after", phase: "final_answer" });
+  await nativeHistoryFile(thread);
+  expect(statSync(file).ino).toBe(before.ino);
+  expect(cursorPosition(cursor, statSync(file))).toBe(pos);
 });
