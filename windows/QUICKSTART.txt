@@ -3,7 +3,7 @@ Kite Windows 客户端 · Alpha
 1. 将整个 ZIP 解压到一个文件夹，运行 Kite.exe。请保留同目录的 DLL 和运行时文件。
 2. 选择连接方式（客户端自动适配）：
    - Tailscale SSH 免密钥直连（推荐）：确保本机与目标主机已登录同一 Tailscale 网络（ACL ssh 规则设为 "action": "accept"），且主机已执行 sudo tailscale set --ssh（无需配置公钥或 openssh-server）。
-   - 局域网 / 非 Tailscale / 标准 sshd 主机：在客户端复制设备 SSH 公钥加入目标主机的 ~/.ssh/authorized_keys。
+   - 局域网 / 非 Tailscale / 标准 sshd 主机：在客户端复制设备 SSH 公钥加入目标 SSH 服务为登录账号配置的授权文件。OpenSSH 默认使用 ~/.ssh/authorized_keys。Dropbear 启动时若指定了 -D，请使用该目录下的 authorized_keys。
 3. 在“＋ 主机”中填写主机地址、SSH 用户名和端口，然后连接；连接非 Tailscale 或标准 sshd 主机时请在首次连接核对 SSH 主机指纹。
 4. 在侧栏选择会话或新建会话，聊天、上传附件并处理审批和提问。
 5. 点击“远程桌面”观看目标桌面；配对后选择“进入操作”发送键鼠。

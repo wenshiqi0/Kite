@@ -33,7 +33,7 @@ For identities created by an earlier ad hoc build, the explicit `install-keychai
 Kite supports two SSH connection modes automatically:
 
 - **Tailscale SSH (keyless, recommended)**: When both this Mac and the remote host are signed in to the same Tailscale network with Tailscale SSH enabled (`sudo tailscale set --ssh`) and `"action": "accept"` in tailnet ACL `ssh` rules, enter the host's Tailscale IP or MagicDNS name, SSH username, and port (`22`) and connect directly. Kite authenticates keylessly via `kite-auth` and automatically bridges loopback control tunnels—no `~/.ssh/authorized_keys` edit or manual host-fingerprint prompt is required.
-- **Non-Tailscale or standard `sshd` fallback**: For LAN IPs, `.local` hostnames, public/mapped ports, Docker containers, or hosts running standard `sshd` without Tailscale SSH (even on a Tailscale IP), copy this Mac's device SSH public key from Kite's host editor or Settings into the host's `~/.ssh/authorized_keys`, then connect and verify the server's SSH host fingerprint on first connection. Changed host keys are blocked automatically until explicitly reset.
+- **Non-Tailscale or standard `sshd` fallback**: For LAN IPs, `.local` hostnames, public/mapped ports, Docker containers, or hosts running standard `sshd` without Tailscale SSH (even on a Tailscale IP), copy this Mac's device SSH public key from Kite's host editor or Settings into the [authorization file used by that SSH service](agent/host.md#ssh-device-authorization), then connect and verify the server's SSH host fingerprint on first connection. Changed host keys are blocked automatically until explicitly reset.
 
 The editor's advanced settings accept an explicit Herdr path, separate stream address and Sunshine base port.
 

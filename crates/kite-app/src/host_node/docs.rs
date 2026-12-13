@@ -25,7 +25,7 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         id: "host",
-        summary: "Node and external service health",
+        summary: "Host health and SSH device authorization",
         body: include_str!("../../../../docs/agent/host.md"),
     },
     Topic {
