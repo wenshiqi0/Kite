@@ -21,6 +21,7 @@ import { within } from "./acp-backend";
 import { type TurnResult, tailText } from "./acp-state";
 import { codexHistoryFiles, codexThread } from "./codex-storage";
 import { harnessDirectory } from "./harness";
+import { historyRows } from "./managed-history";
 
 const HISTORY_LIMIT = 4 * 1024 * 1024;
 
@@ -71,30 +72,28 @@ export function historyTurn(record: SessionRecord, requested?: string): TurnResu
   const lines = data.split("\n");
   lines.pop(); // Ignore a partially appended line.
   if (offset) lines.shift();
-  let current: string | undefined,
-    result: TurnResult | undefined,
-    reply = "";
+  const managed = record.reference?.source === "kite:harness";
+  // In a clipped managed log, the first complete terminal owns the preceding
+  // suffix even if its task_started marker was evicted by legacy snapshots.
+  let clipped = managed && offset > 0;
+  let current: string | undefined, result: TurnResult | undefined;
+  const reply: string[] = [];
   const tools = new Map<string, ObjectValue>();
-  for (const line of lines) {
-    let entry: ObjectValue;
-    try {
-      entry = optionalObject(parse(line));
-    } catch {
-      continue;
-    }
+  for (const entry of historyRows(lines, managed)) {
     const payload = optionalObject(entry.payload);
     if (entry.type === "event_msg") {
       const id = optionalString(payload.turn_id);
       if (!id) continue;
       if (payload.type === "task_started") {
         current = id;
-        reply = "";
+        clipped = false;
+        reply.length = 0;
         tools.clear();
-      } else if (
-        (payload.type === "task_complete" || payload.type === "task_aborted") &&
-        (!requested || requested === id)
-      ) {
-        const matching = current === id;
+      } else if (payload.type === "task_complete" || payload.type === "task_aborted") {
+        const matching = current === id || clipped;
+        clipped = false;
+        current = undefined;
+        if (requested && requested !== id) continue;
         const final = optionalString(payload.last_agent_message);
         const status =
           payload.type === "task_aborted"
@@ -104,7 +103,7 @@ export function historyTurn(record: SessionRecord, requested?: string): TurnResu
               : "completed";
         result = {
           turnId: id,
-          reply: final || (matching ? reply : ""),
+          reply: final || (matching ? reply.join("") : ""),
           tools: matching ? [...tools.values()] : [],
           stopReason:
             status === "failed" ? "failed" : status === "interrupted" ? "cancelled" : "end_turn",
@@ -115,7 +114,10 @@ export function historyTurn(record: SessionRecord, requested?: string): TurnResu
       }
       continue;
     }
-    if (entry.type !== "response_item" || !current || (requested && current !== requested))
+    if (
+      entry.type !== "response_item" ||
+      (!clipped && (!current || (requested && current !== requested)))
+    )
       continue;
     if (
       payload.type === "message" &&
@@ -124,7 +126,7 @@ export function historyTurn(record: SessionRecord, requested?: string): TurnResu
       payload.phase !== "analysis"
     ) {
       const text = publicText(payload.content);
-      reply = tailText(reply + text, HISTORY_LIMIT);
+      reply.push(text);
     } else if (payload.type === "function_call" && typeof payload.call_id === "string") {
       let name = optionalString(payload.name);
       try {

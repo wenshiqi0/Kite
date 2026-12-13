@@ -6,6 +6,9 @@ import { atomic, atomicBytes, home, locked, privateDir, readJson, sha256 } from 
 import { optionalObject } from "@kite/runtime/socket";
 import { stateDir } from "./catalog";
 
+// The per-item hash index can outgrow the generic 1 MiB JSON reader. Above
+// this bound retain a stamp only, so unchanged reads never replace the inode.
+const INDEX_LIMIT = 16 * 1024 * 1024;
 const PUBLIC_TYPES = [
   "userMessage",
   "agentMessage",
@@ -169,13 +172,16 @@ export async function nativeHistoryFile(thread: string): Promise<string | null> 
       let previous: Stored | undefined;
       if (existsSync(metadata) && existsSync(file)) {
         try {
-          const value = object(readJson(metadata));
+          const value = object(readJson(metadata, INDEX_LIMIT));
+          const size = statSync(file).size;
+          if (value.stampOnly === true && value.signature === signature && value.bytes === size)
+            return file;
           if (
             typeof value.signature === "string" &&
             Array.isArray(value.order) &&
             value.hashes &&
             typeof value.hashes === "object" &&
-            value.bytes === statSync(file).size
+            value.bytes === size
           )
             previous = value as unknown as Stored;
         } catch {
@@ -252,7 +258,10 @@ export async function nativeHistoryFile(thread: string): Promise<string | null> 
           closeSync(fd);
         }
       }
-      atomic(metadata, { signature, hashes, order, bytes: statSync(file).size });
+      const bytes = statSync(file).size;
+      const index = Buffer.from(JSON.stringify({ signature, hashes, order, bytes }));
+      if (index.length <= INDEX_LIMIT) atomicBytes(metadata, index);
+      else atomic(metadata, { stampOnly: true, signature, bytes });
       return file;
     } finally {
       db.close();

@@ -256,7 +256,7 @@ export class Dsh implements NativeAdapter {
       this.options.event({
         type: "assistant/message",
         seq: id,
-        data: { message: { content } },
+        data: { message: { content }, delta: optionalString(optionalObject(u.content).text) },
       });
     } else if (u.sessionUpdate === "tool_call") {
       const id = string(u.toolCallId);

@@ -14,10 +14,8 @@ import {
   isManagedProvider,
   type Json,
   type ObjectValue,
-  object,
   optionalString,
   type Provider,
-  parse,
   SESSION_ID,
   type SessionRecord,
   UUID,
@@ -27,6 +25,7 @@ import { optionalObject } from "@kite/runtime/socket";
 import { catalogRead } from "./catalog";
 import { codexHistoryFiles } from "./codex-storage";
 import { harnessDirectory } from "./harness";
+import { historyRows } from "./managed-history";
 import { nativeHistoryFile } from "./native-history";
 import { type GitWorkspaceSummary, sessionGitWorkspace } from "./worktrees";
 
@@ -242,17 +241,11 @@ interface PublicTurn {
   text: string;
 }
 
-function parsePublicTurn(line: string): PublicTurn | undefined {
-  let row: ObjectValue;
-  try {
-    row = object(parse(line));
-  } catch {
-    return undefined;
-  }
+function parsePublicTurn(row: ObjectValue): PublicTurn | undefined {
   if (row.type === "response_item") {
     const payload = optionalObject(row.payload);
     if (payload.type !== "message") return undefined;
-    if (payload.phase === "analysis") return undefined;
+    if (payload.phase === "analysis" || payload.channel === "analysis") return undefined;
     const role = payload.role;
     if (role !== "user" && role !== "assistant") return undefined;
     const text = scrubHandoffText(extractPublicText(payload.content));
@@ -266,7 +259,7 @@ function parsePublicTurn(line: string): PublicTurn | undefined {
   return undefined;
 }
 
-function readRecentSummaryFromHistory(file: string): string {
+function readRecentSummaryFromHistory(file: string, managed: boolean): string {
   let fd: number | undefined;
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -282,12 +275,12 @@ function readRecentSummaryFromHistory(file: string): string {
     if (!raw.endsWith("\n")) lines.pop();
 
     const turns: PublicTurn[] = [];
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      const turn = parsePublicTurn(line);
+    for (const row of historyRows(lines, managed)) {
+      const turn = parsePublicTurn(row);
       if (!turn) continue;
       const previous = turns.at(-1);
-      if (previous && previous.role === turn.role && previous.text === turn.text) continue;
+      if (!managed && previous && previous.role === turn.role && previous.text === turn.text)
+        continue;
       turns.push({
         role: turn.role,
         text: truncateUtf8(turn.text, MAX_TURN_BYTES, "…"),
@@ -411,7 +404,9 @@ export async function sessionHandoffBrief(
   }
 
   const historyFile = await resolveHistoryFile(record);
-  let recentSummary = historyFile ? readRecentSummaryFromHistory(historyFile) : "";
+  let recentSummary = historyFile
+    ? readRecentSummaryFromHistory(historyFile, isManagedProvider(record.provider))
+    : "";
   if (!recentSummary && typeof record.preview === "string" && record.preview.trim()) {
     recentSummary = truncateUtf8(scrubHandoffText(record.preview), MAX_RECENT_SUMMARY_BYTES);
   }
