@@ -1,5 +1,6 @@
 package io.github.wenshiqi0.kite.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -25,7 +26,7 @@ import kotlinx.coroutines.CancellationException
 
 internal data class AssociatedTaskTarget(val host: String, val parent: String, val task: SubagentInfo)
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun AssociatedTaskInspector(
     task: SubagentInfo,
@@ -49,7 +50,7 @@ internal fun AssociatedTaskInspector(
         finally { loading = false }
     }
     val entries = remember(history) { chatEntries(history?.items.orEmpty()) }
-    val scroll = rememberLazyListState()
+    val scroll = rememberLazyListState(cacheWindow = ChatHistoryCacheWindow)
     var positioned by remember { mutableStateOf(false) }
     LaunchedEffect(history) {
         if (!positioned && entries.isNotEmpty()) {

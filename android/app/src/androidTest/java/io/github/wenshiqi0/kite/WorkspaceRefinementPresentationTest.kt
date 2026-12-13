@@ -14,10 +14,13 @@ import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -1044,6 +1047,72 @@ class WorkspaceRefinementPresentationTest {
         }
     }
 
+    @OptIn(ExperimentalFoundationApi::class)
+    @Test fun reversingChatScrollKeepsShortReplyAndNextToolVisible() {
+        val density = test.targetContext.resources.displayMetrics.density
+        lateinit var list: LazyListState
+        lateinit var scope: CoroutineScope
+        val chat = Rect()
+        fun reply(id: String, text: String) =
+            ItemInfo(id, ItemRole.ASSISTANT, listOf(BlockInfo.Text(text)), true, null)
+        val tool = ToolInfo("exec", "检查本地文件", "exec", "{}", "ok", true, false, false)
+        val entries = chatEntries(listOf(
+            reply("long", "较长的准备工作。\n\n".repeat(20)),
+            reply("middle", "检查进度。\n\n".repeat(26)),
+            reply("short", "检查完成。"),
+            ItemInfo("call", ItemRole.TOOL, listOf(BlockInfo.Tool(tool)), false, null),
+            reply("end", "下一条消息。\n\n".repeat(7)),
+        ))
+        overlay({
+            list = rememberLazyListState(
+                cacheWindow = ChatHistoryCacheWindow,
+                initialFirstVisibleItemIndex = 1,
+                initialFirstVisibleItemScrollOffset = (220 * density).toInt(),
+            )
+            scope = rememberCoroutineScope()
+            LazyColumn(
+                modifier = Modifier.safeDrawingPadding().padding(8.dp).width(320.dp).height(380.dp)
+                    .onGloballyPositioned {
+                        val pos = it.positionOnScreen()
+                        chat.set(pos.x.toInt(), pos.y.toInt(), pos.x.toInt() + it.size.width, pos.y.toInt() + it.size.height)
+                    },
+                state = list,
+            ) {
+                items(entries, key = { it.key }, contentType = { if (it is ChatEntry.Work) "work" else "item" }) { entry ->
+                    // Keep the direction change inside the middle row at every display density.
+                    Box(if (entry.key == "message:middle") Modifier.height(1000.dp) else Modifier) {
+                        ChatEntryContent(entry) { _, _ -> }
+                    }
+                }
+            }
+        }) {
+            // Scroll towards the long reply, reverse before it appears, then reveal the short
+            // reply. Leave idle frames between movements for any queued premeasurement to run.
+            for (delta in listOf(-20, 100, 520)) {
+                runBlocking { scope.launch { list.scrollBy(delta * density) }.join() }
+                SystemClock.sleep(180)
+            }
+            val visible = list.layoutInfo.visibleItemsInfo
+            val short = visible.single { it.key == "message:short" }
+            assertTrue(
+                "One line inherited the offscreen reply's height: ${short.size}",
+                short.size in 1..(90 * density).toInt(),
+            )
+            val card = visible.single { it.key == "work:call" }
+            val screen = test.uiAutomation.takeScreenshot()
+            try {
+                for (row in listOf(short, card)) {
+                    val pixels = IntArray(chat.width() * row.size)
+                    screen.getPixels(pixels, 0, chat.width(), chat.left, chat.top + row.offset, chat.width(), row.size)
+                    assertTrue("Blank row ${row.key}", pixels.any { android.graphics.Color.red(it) > 160 })
+                }
+            } finally {
+                screen.recycle()
+            }
+        }
+    }
+
+    @OptIn(ExperimentalFoundationApi::class)
     @Test fun scrollingBackToATableShowsEveryCellWithoutTapping() {
         lateinit var list: LazyListState
         lateinit var scope: CoroutineScope
@@ -1051,7 +1120,7 @@ class WorkspaceRefinementPresentationTest {
         val table = "| 模式 | 输入 | 画面 |\n| --- | --- | --- |\n| 只看 | 缩放 | 原图 |\n| 操作 | 点击 | 放大 |"
         val longReply = "明细\n\n$table" + (1..30).joinToString("") { "\n| $it | 多行内容需要换行 | 已完成 |" }
         overlay({
-            list = rememberLazyListState()
+            list = rememberLazyListState(cacheWindow = ChatHistoryCacheWindow)
             scope = rememberCoroutineScope()
             LazyColumn(Modifier.safeDrawingPadding().padding(12.dp).width(310.dp).height(320.dp), state = list) {
                 items(40, key = { it }, contentType = { "item" }) { index ->
@@ -1110,6 +1179,7 @@ class WorkspaceRefinementPresentationTest {
         }
     }
 
+    @OptIn(ExperimentalFoundationApi::class)
     @Test fun scrollingMarkdownReusesNativeTextViews() {
         lateinit var list: LazyListState
         lateinit var scope: CoroutineScope
@@ -1121,7 +1191,7 @@ class WorkspaceRefinementPresentationTest {
         }
         overlay({
             nativeRoot = androidx.compose.ui.platform.LocalView.current
-            list = rememberLazyListState()
+            list = rememberLazyListState(cacheWindow = ChatHistoryCacheWindow)
             scope = rememberCoroutineScope()
             LazyColumn(Modifier.fillMaxWidth().height(240.dp), state = list) {
                 items(48, key = { "recycled-$it" }, contentType = { "markdown" }) { index ->

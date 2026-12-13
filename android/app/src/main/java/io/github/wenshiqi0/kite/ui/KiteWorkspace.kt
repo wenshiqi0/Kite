@@ -64,7 +64,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import kotlin.math.roundToInt
@@ -171,8 +170,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val showInitialization = (initializingSession || initializationFailed) && (vm.creatingAgent || entries.isEmpty())
     val conversationContext=timeline.context
     val streamingId=timeline.messages.lastOrNull{it.role==ItemRole.ASSISTANT}?.id
-    val cacheWindow=remember{LazyLayoutCacheWindow(1f,.5f)}
-    val chatScroll=key(conversationContext){rememberLazyListState(cacheWindow=cacheWindow)}
+    val chatScroll = key(conversationContext) { rememberLazyListState(cacheWindow = ChatHistoryCacheWindow) }
     var followTail by remember(conversationContext){mutableStateOf(true)}
     val tailMargin=remember(conversationContext){ChatTailMargin()}
     var latestVisible by remember(conversationContext){mutableStateOf(false)}

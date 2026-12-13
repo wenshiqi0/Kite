@@ -1,8 +1,10 @@
 package io.github.wenshiqi0.kite.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -10,6 +12,11 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
+
+// On a direction change Compose can reuse a prefetched, never-placed AndroidView
+// with the previous message's measured height. Cache only rows already displayed.
+@OptIn(ExperimentalFoundationApi::class)
+internal val ChatHistoryCacheWindow = LazyLayoutCacheWindow(aheadFraction = 0f, behindFraction = .5f)
 
 /** Resolve viewport resizing and its tail anchor before drawing either change. */
 @Composable
