@@ -2,6 +2,7 @@ import SwiftUI
 
 struct WorkspaceView: View {
     static let sheetWidth: CGFloat = 400
+    static let actionTint = NSColor(srgbRed: 0.25, green: 0.78, blue: 0.77, alpha: 1)
 
     @Bindable var model: ClientModel
     let openDesktop: () -> Void
@@ -50,7 +51,7 @@ struct WorkspaceView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
-        .tint(Color(red: 0.25, green: 0.78, blue: 0.77))
+        .tint(Color(nsColor: Self.actionTint))
         .sheet(item: $editor) { draft in HostEditor(model: model, draft: draft) }
         .sheet(isPresented: $creatingSession) {
             SessionEditor(model: model) { showingConversation = true }
@@ -100,10 +101,10 @@ struct WorkspaceView: View {
             Text(tr("sessions")).font(.title3.weight(.semibold))
             Spacer()
             inboxButton
-            Button { creatingSession = true } label: { Image(systemName: "square.and.pencil").font(.title3) }
+            Button { creatingSession = true } label: { Image(systemName: "square.and.pencil").font(.title3).iconHitArea() }
                 .buttonStyle(.borderless).help(tr("new_session")).accessibilityLabel(tr("new_session"))
                 .disabled(!canCreateSession)
-        }.padding(16)
+        }.padding(.leading, 16).padding(.trailing, 12).padding(.vertical, 10)
     }
 
     private var inboxButton: some View {
@@ -145,11 +146,13 @@ struct WorkspaceView: View {
     private var conversationHeader: some View {
         let desktopStatus = model.snapshot?.desktop.status ?? .idle
         let desktopStreaming = desktopStatus == .streaming
-        return HStack(spacing: 10) {
+        return HStack(spacing: 6) {
             Button {
                 showingConversation = false
                 opening = nil
-            } label: { Image(systemName: "chevron.left").font(.body.weight(.semibold)).frame(width: 24, height: 28) }
+            } label: {
+                Image(systemName: "chevron.left").font(.body.weight(.semibold)).iconHitArea()
+            }
                 .buttonStyle(.plain).help(tr("back_to_sessions")).accessibilityLabel(tr("back_to_sessions"))
             VStack(alignment: .leading, spacing: 3) {
                 Text(opening == nil ? (model.selectedSession?.title.isEmpty == false ? model.selectedSession!.title : tr("untitled_session")) : tr("opening_session"))
@@ -176,14 +179,14 @@ struct WorkspaceView: View {
                 let parent = WorkspaceSessionKey(hostId: hostID, sessionId: sessionID)
                 if AssociatedTasks(parent: parent, in: state)?.hasContent == true {
                     Button { taskSelection = AssociatedTaskSelection(parent: parent) } label: {
-                        Image(systemName: "arrow.triangle.branch").font(.title3)
+                        Image(systemName: "arrow.triangle.branch").font(.title3).iconHitArea()
                     }
                     .buttonStyle(.borderless).help(tr("associated_tasks_title"))
                     .accessibilityLabel(tr("associated_tasks_title"))
                     .accessibilityIdentifier("chat-associated-tasks")
                 }
                 Button { handoffTarget = SessionHandoffTarget(source: parent) } label: {
-                    Image(systemName: "arrow.right.arrow.left.circle").font(.title3)
+                    Image(systemName: "arrow.right.arrow.left.circle").font(.title3).iconHitArea()
                 }
                 .buttonStyle(.borderless)
                 .help(tr("session_handoff_shortcut"))
@@ -197,7 +200,9 @@ struct WorkspaceView: View {
                 let action = tr(paused ? "resume_agent" : "pause_agent")
                 Button {
                     model.command { try await $0.setAgentPaused(hostId: state.selectedHost ?? "", agentId: agent, paused: !paused) }
-                } label: { Image(systemName: paused ? "play.circle" : "pause.circle").font(.title3) }
+                } label: {
+                    Image(systemName: paused ? "play.circle" : "pause.circle").font(.title3).iconHitArea()
+                }
                     .buttonStyle(.borderless).help(action).accessibilityLabel(action)
             }
             Button(action: openDesktop) {
@@ -209,7 +214,7 @@ struct WorkspaceView: View {
                             .frame(width: 7, height: 7)
                             .offset(x: 3, y: -2)
                     }
-                }
+                }.iconHitArea()
             }
             .buttonStyle(.borderless)
             .help(tr(desktopStreaming ? "focus_desktop_shortcut" : "open_desktop_shortcut"))
@@ -246,10 +251,14 @@ struct WorkspaceView: View {
                 TextField(tr("search_sessions"), text: $sessionSearch).textFieldStyle(.plain)
                     .accessibilityLabel(tr("search_sessions"))
                 if !sessionSearch.isEmpty {
-                    Button { sessionSearch = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                    Button { sessionSearch = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).iconHitArea()
+                    }
                         .buttonStyle(.plain).accessibilityLabel(tr("clear_search"))
                 }
-            }.padding(10).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 9))
+            }.padding(.leading, 10).padding(.trailing, 3).padding(.vertical, 2)
+                .frame(minHeight: IconControl.hitSize + 4)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 9))
                 .padding(.horizontal, 16).padding(.top, 12)
             HStack {
                 Picker(tr("sessions"), selection: $model.showArchived) {
@@ -269,10 +278,10 @@ struct WorkspaceView: View {
                     sortOption("sort_oldest", order: .oldest)
                     sortOption("sort_activity", order: .recentActivity)
                     sortOption("sort_title", order: .title)
-                } label: { Image(systemName: "line.3.horizontal.decrease") }
+                } label: { IconMenuLabel.sessionSort }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .help(tr("session_sort")).accessibilityLabel(tr("session_sort"))
-            }.padding(.horizontal, 16).padding(.vertical, 12)
+            }.padding(.leading, 16).padding(.trailing, 12).padding(.vertical, 6)
             if model.pendingActionCount > 0 {
                 Button { showingInbox = true } label: {
                     HStack(spacing: 8) {
@@ -520,31 +529,31 @@ struct WorkspaceView: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 4) {
             WorkspaceHostMenu(model: model) { editor = $0 }
-                .frame(width: 19, height: 15)
+                .frame(width: IconControl.hitSize, height: IconControl.hitSize)
             Button {
                 if let openControlRoom { openControlRoom() }
                 else { showingWorkspaceUsage = true }
-            } label: { Image(systemName: "gauge.with.dots.needle.67percent") }
+            } label: { Image(systemName: "gauge.with.dots.needle.67percent").iconHitArea() }
                 .buttonStyle(.plain).help(tr("control_room_title")).accessibilityLabel(tr("control_room_title"))
                 .accessibilityIdentifier("workspace-control-room")
             Spacer(minLength: 0)
             ClientDiagnosticsButton(model: model)
-            Button(action: openDesktop) { Image(systemName: "display") }
+            Button(action: openDesktop) { Image(systemName: "display").iconHitArea() }
                 .buttonStyle(.plain).help(tr("open_desktop_shortcut")).accessibilityLabel(tr("open_desktop"))
                 .disabled(!model.connected || model.busy)
-            Button(action: openSettings) { Image(systemName: "gearshape") }
+            Button(action: openSettings) { Image(systemName: "gearshape").iconHitArea() }
                 .buttonStyle(.plain).help(tr("settings")).accessibilityLabel(tr("settings"))
             Menu {
                 Button(tr("local_host"), action: openLocalHost)
                 Divider()
                 Text(tr("menu_bar_hint"))
                 Button(tr("quit_kite")) { NSApp.terminate(nil) }.keyboardShortcut("q")
-            } label: { Image(systemName: "ellipsis.circle") }
+            } label: { IconMenuLabel.moreActions }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .help(tr("more_actions")).accessibilityLabel(tr("more_actions"))
-        }.font(.callout).padding(.horizontal, 18).padding(.vertical, 14)
+        }.font(.callout).padding(.horizontal, 12).padding(.vertical, 6)
     }
 
     private func sortOption(_ key: String, order: SessionSortOrder) -> some View {
