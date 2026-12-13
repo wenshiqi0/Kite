@@ -487,7 +487,18 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     }
                     state?.approval?.let { approval -> item { ApprovalCard(approval, state.agentPause == AgentPauseStatus.RUNNING) { state.selectedAgent?.let { id -> vm.respond(id, approval.id, it) } } } }
                     state?.question?.let { question -> item(key = "question:${question.id}") { ModelQuestionCard(vm, question, state.connection == ConnectionStatus.CONNECTED && state.agentPause == AgentPauseStatus.RUNNING) } }
-                    if (state?.connection == ConnectionStatus.CONNECTED && presentationPhase != ResponsePhase.IDLE) item(key = "response-feedback") { ResponseFeedback(presentationPhase, vm.sending, waitingForApproval = state.question == null && state.approval != null, waitingForParent = currentSession?.delegatedChild == true, details = state.composer.details) }
+                    if (state?.connection == ConnectionStatus.CONNECTED &&
+                        showResponseFeedback(presentationPhase, state.composer.failureItemId, timeline.messages)
+                    ) {
+                        item(key = "response-feedback") {
+                            ResponseFeedback(
+                                presentationPhase, vm.sending,
+                                waitingForApproval = state.question == null && state.approval != null,
+                                waitingForParent = currentSession?.delegatedChild == true,
+                                details = state.composer.details,
+                            )
+                        }
+                    }
                     if (agent?.status == "blocked" && state?.approval == null && state?.question == null && !responseInProgress) item {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (providerInfo?.terminal == true) {

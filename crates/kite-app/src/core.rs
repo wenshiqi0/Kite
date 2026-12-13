@@ -1431,7 +1431,11 @@ impl AppCore {
                 }
                 live.approval = approval.clone();
                 live.question = question.clone();
-                live.response_activity = activity;
+                if let Some(runtime) = &runtime {
+                    live.apply_response(runtime);
+                } else {
+                    live.response_activity = activity;
+                }
                 if lock(&self.paused_processes).get(&base) == observed_token.as_ref() {
                     live.agent_pause = pause;
                 }
@@ -1584,13 +1588,16 @@ impl AppCore {
         });
         let settings = client.displayed_settings(&selected);
         let uploads = lock(&self.uploads).get(&key).cloned().unwrap_or_default();
-        let error_details = client.runtime().error.unwrap_or_default();
+        let runtime = client.runtime();
+        let failure_item_id = runtime.failure_item_id().map(str::to_owned);
+        let error_details = runtime.error.unwrap_or_default();
         if self.generation.load(Ordering::SeqCst) == generation {
             self.update_live(conversation, |live| {
                 if bound(live) {
                     live.composer = Composer {
                         ready: true,
                         details: error_details,
+                        failure_item_id,
                         models: client.models.clone(),
                         selection: selected,
                         settings,
@@ -2088,6 +2095,7 @@ impl AppCore {
             let blocks = composer::prompt_blocks(&text, &attachments, &skills);
             core.update_live(&conversation, |live| {
                 live.response_activity = ResponseActivity::Sending;
+                live.composer.failure_item_id = None;
             });
             if !core
                 .snapshot()
@@ -2123,19 +2131,24 @@ impl AppCore {
                     .await
                     .map_err(AppError::from)
             };
-            let activity = core
+            let runtime = core
                 .chat_clients
                 .lock()
                 .await
                 .get(&key)
-                .map(|c| c.runtime().phase())
-                .unwrap_or(if result.is_ok() {
-                    ResponseActivity::Thinking
-                } else {
-                    ResponseActivity::Failed
-                });
+                .map(|c| c.runtime());
             let conversation = core.agent_conversation(&c.host.id, &agent);
-            core.update_live(&conversation, |live| live.response_activity = activity);
+            core.update_live(&conversation, |live| {
+                if let Some(runtime) = &runtime {
+                    live.apply_response(runtime);
+                } else {
+                    live.response_activity = if result.is_ok() {
+                        ResponseActivity::Thinking
+                    } else {
+                        ResponseActivity::Failed
+                    };
+                }
+            });
             if core.generation.load(Ordering::SeqCst) != generation {
                 return Err(AppError::State(
                     "host changed during prompt submission".into(),
@@ -2227,7 +2240,7 @@ impl AppCore {
                     if let Some(live) = state.live.get_mut(&conversation)
                         && live.agent.as_ref().is_some_and(|a| a.terminal == id)
                     {
-                        live.response_activity = runtime.phase();
+                        live.apply_response(&runtime);
                         live.question = next_question.clone();
                         live.approval = next_approval.clone();
                     }
@@ -2340,11 +2353,12 @@ impl AppCore {
                     .ok_or_else(|| AppError::State("approval connection expired".into()))?;
                 client.approve(&request, choice).await?;
                 let conversation = core.agent_conversation(&c.host.id, &agent);
-                let next_phase = client.runtime().phase();
+                let runtime = client.runtime();
+                let next_phase = runtime.phase();
                 core.update_state(|state| {
                     if let Some(live) = state.live.get_mut(&conversation) {
                         live.approval = None;
-                        live.response_activity = next_phase;
+                        live.apply_response(&runtime);
                     }
                     if state
                         .pending_details
@@ -2477,7 +2491,7 @@ impl AppCore {
                 let next_phase = runtime.phase();
                 if let Some(live) = state.live.get_mut(&conversation) {
                     live.question = next_question.clone();
-                    live.response_activity = next_phase;
+                    live.apply_response(&runtime);
                     live.stage_pending(PendingItem {
                         item,
                         previous,

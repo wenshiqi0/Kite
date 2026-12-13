@@ -1053,6 +1053,8 @@ pub struct ComposerInfo {
     pub usage: AccountUsageInfo,
     pub skills: SkillDraftInfo,
     pub settings: Vec<SessionSettingInfo>,
+    #[uniffi(default = None)]
+    pub failure_item_id: Option<String>,
 }
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(
@@ -1080,6 +1082,7 @@ impl From<kite_app::Composer> for ComposerInfo {
             ready: c.ready,
             loading: c.loading,
             details: c.details,
+            failure_item_id: c.failure_item_id,
             usage: c.usage.into(),
             skills: c.skills.into(),
             settings: c
