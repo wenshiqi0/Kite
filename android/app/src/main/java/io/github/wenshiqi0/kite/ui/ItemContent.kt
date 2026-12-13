@@ -36,7 +36,7 @@ internal fun ItemContent(
                         else {
                             val markdown = inlineFileMarkdown(run.blocks)
                             if (files.isNotEmpty()) attachment(files, markdown)
-                            else if (markdown.isNotBlank()) MarkdownMessage(markdown, streaming = streaming)
+                            else if (markdown.isNotBlank()) MarkdownMessage(markdown, streaming = streaming, onInspect = inspect)
                         }
                     }
                     is BlockInfo.SkillSelection -> MessageSkillTags(

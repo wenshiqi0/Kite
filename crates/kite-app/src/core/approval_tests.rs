@@ -314,6 +314,14 @@ impl server::Handler for Peer {
                     )?;
                     json!({})
                 }
+                "fixture/notify" => {
+                    send(session, channel, request["params"].clone())?;
+                    json!({})
+                }
+                "fixture/close" => {
+                    send(session, channel, json!({"id":request["id"],"result":{}}))?;
+                    return close_exec(session, channel, 0);
+                }
                 "turn/interrupt" => {
                     assert_eq!(
                         request["params"],
@@ -1534,5 +1542,150 @@ async fn a_slow_resume_binds_the_returned_pane_until_it_reports_the_same_thread(
     assert_eq!(bound.selected_agent.as_deref(), Some("slow"));
     assert_eq!(bound.response_activity, ResponseActivity::Sending);
     assert_eq!(bound.agent_output, "starting up");
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn realtime_stream_watcher_publishes_deltas_wakes_history_and_recovers_after_disconnect() {
+    let fixture = Fixture::start("codex").await;
+    let core = &fixture.core;
+    let key = ConversationKey::new("owned-host", &fixture.agent.terminal_id);
+    core.update_live(&key, |live| {
+        live.publish_conversation(
+            vec![Arc::new(Item::new(
+                "u-1".into(),
+                Role::User,
+                vec![Block::Text("hello".into())],
+            ))],
+            true,
+        );
+    });
+    core.refresh_composer(&fixture.connection, &key, &fixture.agent, 0)
+        .await;
+    let first_client_id = fixture.client.id();
+    assert_eq!(
+        core.read_live(&key, |live| live.runtime_client_id),
+        Some(Some(first_client_id))
+    );
+
+    let wake = core
+        .read_live(&key, |live| live.history_wake.clone())
+        .unwrap();
+    fixture
+        .client
+        .request("fixture/resolved", json!({}))
+        .await
+        .unwrap();
+    for event in [
+        json!({"method":"turn/started","params":{"threadId":THREAD,"turn":{"id":"turn-live"}}}),
+        json!({"method":"item/started","params":{"threadId":THREAD,"turnId":"turn-live","item":{"id":"msg-live","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":THREAD,"turnId":"turn-live","itemId":"msg-live","delta":"Streaming "}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":THREAD,"turnId":"turn-live","itemId":"msg-live","delta":"live!"}}),
+    ] {
+        fixture
+            .client
+            .request("fixture/notify", event)
+            .await
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snapshot = core.snapshot();
+        if snapshot
+            .conversation
+            .iter()
+            .any(|m| m.id == "msg-live" && m.text() == "Streaming live!")
+        {
+            assert_eq!(snapshot.response_activity, ResponseActivity::Responding);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "streamed delta was not published"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        core.read_live(&key, |live| live.base_conversation.len()),
+        Some(1)
+    );
+
+    // item/completed wakes history_wake immediately for disk handoff.
+    let notified = wake.notified();
+    tokio::pin!(notified);
+    fixture
+        .client
+        .request(
+            "fixture/notify",
+            json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":"turn-live","item":{"id":"msg-live","type":"agentMessage","phase":"final_answer","text":"Streaming live!"}}}),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), notified)
+        .await
+        .expect("item/completed must wake history_wake");
+
+    // Closing the proxy mid-turn clears ephemeral stream and reports failure.
+    fixture
+        .client
+        .request("fixture/close", json!({}))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snapshot = core.snapshot();
+        if snapshot.response_activity == ResponseActivity::Failed
+            && snapshot.conversation.len() == 1
+        {
+            assert!(snapshot.composer.details.contains("chat connection closed"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "disconnect was not observed");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Reconnecting binds a fresh ChatClient and resumes realtime streaming.
+    core.refresh_composer(&fixture.connection, &key, &fixture.agent, 0)
+        .await;
+    let reconnected = core
+        .chat_clients
+        .lock()
+        .await
+        .get(&AgentKey::new("owned-host", &fixture.agent))
+        .cloned()
+        .expect("reconnected chat client");
+    assert_ne!(reconnected.id(), first_client_id);
+    assert_eq!(
+        core.read_live(&key, |live| live.runtime_client_id),
+        Some(Some(reconnected.id()))
+    );
+    reconnected
+        .request("fixture/resolved", json!({}))
+        .await
+        .unwrap();
+    for event in [
+        json!({"method":"turn/started","params":{"threadId":THREAD,"turn":{"id":"turn-next"}}}),
+        json!({"method":"item/started","params":{"threadId":THREAD,"turnId":"turn-next","item":{"id":"msg-recovered","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":THREAD,"turnId":"turn-next","itemId":"msg-recovered","delta":"Back online"}}),
+    ] {
+        reconnected.request("fixture/notify", event).await.unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snapshot = core.snapshot();
+        if snapshot
+            .conversation
+            .iter()
+            .any(|m| m.id == "msg-recovered" && m.text() == "Back online")
+        {
+            assert!(snapshot.composer.details.is_empty());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reconnected stream did not arrive"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     fixture.stop().await;
 }

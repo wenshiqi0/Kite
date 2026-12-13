@@ -436,7 +436,7 @@ fn codex_text_parts(v: &Value) -> Vec<&str> {
     text
 }
 
-fn codex_message_text(v: &Value) -> String {
+pub(crate) fn codex_message_text(v: &Value) -> String {
     codex_text_parts(v).join("\n")
 }
 

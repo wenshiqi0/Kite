@@ -61,13 +61,14 @@ import org.commonmark.node.Paragraph
 
 /** Presentation only: original Markdown remains in the shared message history. */
 @Composable
-fun MarkdownMessage(text: String, modifier: Modifier = Modifier, color: Color = KiteColors.Text, size: Float = 16f, streaming: Boolean = false, attachments: List<AttachmentInfo> = emptyList(), onAttachmentClick: (AttachmentInfo) -> Unit = {}) {
+fun MarkdownMessage(text: String, modifier: Modifier = Modifier, color: Color = KiteColors.Text, size: Float = 16f, streaming: Boolean = false, attachments: List<AttachmentInfo> = emptyList(), onInspect: () -> Unit = {}, onAttachmentClick: (AttachmentInfo) -> Unit = {}) {
     AndroidView(
         factory = { MarkdownTextView(it) },
         onReset = { it.resetForReuse() },
         update = {
             if (it.currentTextColor != color.toArgb()) it.setTextColor(color.toArgb())
             it.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+            it.onInspect = onInspect
             it.bind(text, streaming, attachments, onAttachmentClick)
         },
         modifier = modifier,
@@ -109,6 +110,7 @@ class MarkdownTextView(context: Context) : TextView(context) {
     private var streaming = false
     private var attachments = emptyList<AttachmentInfo>()
     private var onAttachmentClick: (AttachmentInfo) -> Unit = {}
+    internal var onInspect: (() -> Unit)? = null
     init {
         setPadding(0, 0, 0, 0)
         includeFontPadding = false
@@ -117,8 +119,13 @@ class MarkdownTextView(context: Context) : TextView(context) {
         setTextColor(0xFFE5E9EE.toInt())
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
     }
+    override fun onSelectionChanged(selStart: Int, selEnd: Int) {
+        super.onSelectionChanged(selStart, selEnd)
+        if (selStart >= 0 && selEnd > selStart) onInspect?.invoke()
+    }
     /** Keep the measured view reusable without carrying selection or actions to another row. */
     internal fun resetForReuse() {
+        onInspect = null
         clearFocus()
         (text as? Spannable)?.let { Selection.removeSelection(it) }
         scrollTo(0, 0)

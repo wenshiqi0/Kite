@@ -65,4 +65,33 @@ class ChatTailMarginTest {
         margin.observe(invalid);assertTrue(margin.visible)
         margin.reset();assertFalse(margin.visible);assertEquals(0f,margin.distanceDp,0f)
     }
+    @Test fun pausedFollowShowsLatestOnceSubstantiveReplyOverflowsBelowFold() {
+        assertFalse(shouldShowLatestIndicator(true, false, 150f))
+        assertFalse(shouldShowLatestIndicator(false, false, 96f))
+        assertTrue(shouldShowLatestIndicator(false, false, 140f))
+        assertTrue(shouldShowLatestIndicator(false, true, null))
+        assertFalse(shouldShowLatestIndicator(false, false, null, 36f))
+        assertTrue(shouldShowLatestIndicator(false, false, null, 140f))
+    }
+    @Test fun inspectionPauseAtTailStaysPausedUntilUserScrollsOrJumpsBack() {
+        val gate = ChatTailFollowGate()
+        val atTail = chatTailMeasurement(101, 102, 590f, 600f, 10f)
+        val overflow = chatTailMeasurement(101, 102, 740f, 600f, 10f)
+        assertFalse(gate.observe(true, false, false, atTail, true))
+        // Pausing for text selection at the bottom must not immediately auto-resume.
+        assertFalse(gate.observe(false, false, false, atTail, true))
+        assertFalse(gate.observe(false, false, false, atTail, true))
+        // Streaming grows below the fold while paused.
+        assertFalse(gate.observe(false, false, true, overflow, true))
+        assertTrue(shouldShowLatestIndicator(false, false, overflow.tailDistanceDp, overflow.lowerBoundDp))
+        // Manually scrolling all the way back to the bottom resumes tail following.
+        assertFalse(gate.observe(false, true, true, overflow, true))
+        assertTrue(gate.observe(false, false, false, atTail, true))
+    }
+    @Test fun draggingAtBottomResumesFollowAfterRelease() {
+        val gate = ChatTailFollowGate()
+        val atTail = chatTailMeasurement(101, 102, 590f, 600f, 10f)
+        assertFalse(gate.observe(false, true, false, atTail, true))
+        assertTrue(gate.observe(false, false, false, atTail, true))
+    }
 }
