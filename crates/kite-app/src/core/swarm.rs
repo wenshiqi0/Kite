@@ -913,4 +913,22 @@ mod tests {
         assert!(!valid_member_name("../secret"));
         assert!(!valid_member_name(""));
     }
+
+    #[test]
+    fn accepts_deadline_bearing_etag_and_enforces_snapshot_size_cap() {
+        let timed_etag = "a1b2c3d4e5f60718293a4b5c:1700000600000";
+        assert!(valid_etag(timed_etag));
+        assert!(!valid_etag(""));
+        assert!(!valid_etag("bad tag with spaces"));
+        assert!(!valid_etag("tag;rm -rf /"));
+        assert!(!valid_etag(&"a".repeat(129)));
+
+        let raw_unchanged = format!(r#"{{"status":"unchanged","etag":"{timed_etag}"}}"#);
+        let unchanged = parse_swarm_snapshot(raw_unchanged.as_bytes()).unwrap();
+        assert_eq!(unchanged.status, SwarmStatus::Unchanged);
+        assert_eq!(unchanged.etag, timed_etag);
+
+        let oversized = vec![b' '; MAX_SWARM_BYTES + 1];
+        assert!(parse_swarm_snapshot(&oversized).is_err());
+    }
 }

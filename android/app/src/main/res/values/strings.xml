@@ -685,6 +685,7 @@
     <string name="swarm_empty_watching">正在实时监听当前会话的 Swarm 状态…</string>
     <string name="swarm_unavailable_title">主机暂不支持 Swarm 面板</string>
     <string name="swarm_unavailable_body">当前连接的主机尚未包含新版 kite-node 的 Swarm 读取能力，升级主机服务后即可查看。</string>
+    <string name="swarm_load_failed_title">无法读取 Swarm 状态</string>
     <string name="swarm_disconnected_hint">连接主机后即可实时查看 Swarm 状态。</string>
     <string name="swarm_meta_counts">%1$d 运行中 · %2$d 等待</string>
     <string name="swarm_meta_counts_with_killed">%1$d 运行中 · %2$d 等待 · %3$d 已停止</string>

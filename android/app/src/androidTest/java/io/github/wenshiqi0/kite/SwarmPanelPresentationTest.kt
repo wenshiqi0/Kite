@@ -7,11 +7,14 @@ import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.test.platform.app.InstrumentationRegistry
@@ -29,11 +32,15 @@ import io.github.wenshiqi0.kite.core.SwarmSnapshotInfo
 import io.github.wenshiqi0.kite.core.SwarmStatusInfo
 import io.github.wenshiqi0.kite.core.SwarmTaskInfo
 import io.github.wenshiqi0.kite.core.SwarmThreadInfo
+import io.github.wenshiqi0.kite.core.ToolInfo
 import io.github.wenshiqi0.kite.ui.AntigravitySwarmPanel
 import io.github.wenshiqi0.kite.ui.HarnessOrchestrationContainer
 import io.github.wenshiqi0.kite.ui.SwarmMemberInspector
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import io.github.wenshiqi0.kite.ui.theme.KiteTheme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -190,6 +197,91 @@ class SwarmPanelPresentationTest {
             click(text = "parser")
             waitFor("Member readonly transcript visible") { find(text = "Tokenizer tests are passing.") != null }
             assertNotNull(find(text = "Swarm 成员只读记录"))
+        }
+    }
+
+    @Test
+    fun initialReadFailureStopsSpinnerShowsErrorAndAllowsRetry() {
+        val snapshot = mutableStateOf<SwarmSnapshotInfo?>(null)
+        val loading = mutableStateOf(false)
+        val error = mutableStateOf<String?>("swarm request timed out")
+        var retryCount = 0
+        overlay({
+            AntigravitySwarmPanel(
+                snapshot = snapshot.value,
+                connected = true,
+                loading = loading.value,
+                loadingEarlier = false,
+                error = error.value,
+                splitMode = false,
+                onClose = {},
+                onRefresh = {
+                    retryCount++
+                    error.value = null
+                    snapshot.value = sampleSnapshot()
+                },
+                onLoadEarlier = {},
+                onInspectMember = {},
+            )
+        }) {
+            waitFor("First read failure message and retry button visible") {
+                find(text = "无法读取 Swarm 状态") != null &&
+                    find(text = "swarm request timed out") != null &&
+                    find(text = "重试") != null &&
+                    find(description = "刷新 Swarm") != null
+            }
+            click(text = "重试")
+            waitFor("Retry recovers to ready Swarm panel") {
+                retryCount == 1 && find(text = "Parser Rewrite Swarm") != null && find(text = "蜂巢视图") != null
+            }
+        }
+    }
+
+    @Test
+    fun memberInspectorReverseScrollKeepsShortReplyAndToolVisible() {
+        lateinit var list: LazyListState
+        lateinit var scope: CoroutineScope
+        val density = test.targetContext.resources.displayMetrics.density
+        fun reply(id: String, text: String) =
+            ItemInfo(id, ItemRole.ASSISTANT, listOf(BlockInfo.Text(text)), true, null)
+        val tool = ToolInfo("exec", "检查本地文件", "exec", "{}", "ok", true, false, false)
+        val records = SubagentInspectionInfo(
+            items = listOf(
+                reply("long", "较长的准备工作。\n\n".repeat(20)),
+                reply("middle", "检查进度。\n\n".repeat(26)),
+                reply("short", "检查完成。"),
+                ItemInfo("call", ItemRole.TOOL, listOf(BlockInfo.Tool(tool)), false, null),
+                reply("end", "下一条消息。\n\n".repeat(14)),
+            ),
+            hasOlder = false,
+        )
+        val member = sampleSnapshot().members.first()
+        overlay({
+            scope = rememberCoroutineScope()
+            SwarmMemberInspector(
+                member = member,
+                connected = true,
+                load = { records },
+                dismiss = {},
+                onListState = { list = it },
+            )
+        }) {
+            waitFor("Initial tail positioning") {
+                list.layoutInfo.visibleItemsInfo.any { it.index == 4 }
+            }
+            SystemClock.sleep(300)
+            fun act(op: suspend () -> Unit) {
+                runBlocking { scope.launch { op() }.join() }
+                SystemClock.sleep(200)
+            }
+            act { list.scrollToItem(1, (220 * density).toInt()) }
+            act { list.scrollBy(-20 * density) }
+            act { list.scrollBy(100 * density) }
+            val mid = list.layoutInfo.visibleItemsInfo.single { it.index == 1 }
+            val target = mid.offset + mid.size - list.layoutInfo.viewportEndOffset + 190 * density
+            act { list.scrollBy(target) }
+            val short = list.layoutInfo.visibleItemsInfo.single { it.index == 2 }
+            assertTrue("Short reply height stayed single-line: ${short.size}", short.size in 1..(90 * density).toInt())
         }
     }
 

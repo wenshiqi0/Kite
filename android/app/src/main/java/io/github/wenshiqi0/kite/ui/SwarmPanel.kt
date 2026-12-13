@@ -3,6 +3,7 @@ package io.github.wenshiqi0.kite.ui
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -50,6 +52,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -140,14 +143,43 @@ internal fun mergeEarlierSwarmMessages(
     current: SwarmSnapshotInfo,
     olderPage: SwarmSnapshotInfo,
 ): SwarmSnapshotInfo {
-    val bySeq = LinkedHashMap<UInt, SwarmMessageInfo>()
+    if (olderPage.messages.isEmpty() || current.messages.isEmpty()) return current
+    val currentOffset = current.messagesOffset.toLong()
+    val olderOffset = olderPage.messagesOffset.toLong()
+    if (olderOffset >= currentOffset) return current
+    val olderEnd = olderOffset + olderPage.messages.size.toLong()
+    // Disjoint windows (e.g., a burst larger than one page between polls) must not be
+    // stitched together across a missing middle range; keep the contiguous tail so
+    // "Load earlier" paginates through every intermediate message without loss.
+    if (olderEnd < currentOffset) return current
+
+    val prefixCount = (currentOffset - olderOffset).toInt()
+    val prefix = olderPage.messages.take(prefixCount)
+    if (prefix.isEmpty()) return current
+
+    if (prefix.last().seq < current.messages.first().seq) {
+        val merged = ArrayList<SwarmMessageInfo>(prefix.size + current.messages.size)
+        merged.addAll(prefix)
+        merged.addAll(current.messages)
+        val mergedEnd = olderPage.messagesOffset + merged.size.toUInt()
+        return current.copy(
+            messages = merged,
+            messagesOffset = olderPage.messagesOffset,
+            totalMessages = maxOf(current.totalMessages, mergedEnd),
+        )
+    }
+
+    val bySeq = LinkedHashMap<UInt, SwarmMessageInfo>(olderPage.messages.size + current.messages.size)
     for (m in olderPage.messages) bySeq[m.seq] = m
     for (m in current.messages) bySeq[m.seq] = m
     val merged = bySeq.values.sortedBy { it.seq }
+    val expectedSize = (currentOffset + current.messages.size.toLong() - olderOffset).toInt()
+    if (merged.size != expectedSize) return current
+    val mergedEnd = olderPage.messagesOffset + merged.size.toUInt()
     return current.copy(
         messages = merged,
-        messagesOffset = minOf(current.messagesOffset, olderPage.messagesOffset),
-        totalMessages = maxOf(current.totalMessages, olderPage.totalMessages),
+        messagesOffset = olderPage.messagesOffset,
+        totalMessages = maxOf(current.totalMessages, mergedEnd),
     )
 }
 
@@ -178,6 +210,7 @@ internal fun AntigravitySwarmPanel(
         SwarmPanelHeader(
             snapshot = snapshot,
             loading = loading,
+            error = error,
             splitMode = splitMode,
             onClose = onClose,
             onRefresh = onRefresh,
@@ -195,11 +228,35 @@ internal fun AntigravitySwarmPanel(
         }
 
         if (snapshot == null) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    SwarmBeeSprite("coordinator", BeeVisualState.Working, width = 48.dp)
-                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = KiteColors.Accent)
+            if (error != null) {
+                SwarmCenteredState(
+                    title = stringResource(R.string.swarm_load_failed_title),
+                    body = error,
+                    watching = false,
+                    splitMode = splitMode,
+                    onBack = onClose,
+                    primaryActionLabel = stringResource(R.string.retry),
+                    onPrimaryAction = onRefresh,
+                    primaryActionEnabled = !loading,
+                )
+            } else if (loading) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        SwarmBeeSprite("coordinator", BeeVisualState.Working, width = 48.dp)
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = KiteColors.Accent)
+                    }
                 }
+            } else {
+                SwarmCenteredState(
+                    title = stringResource(R.string.swarm_panel_title),
+                    body = stringResource(R.string.swarm_empty_watching),
+                    watching = false,
+                    splitMode = splitMode,
+                    onBack = onClose,
+                    primaryActionLabel = stringResource(R.string.retry),
+                    onPrimaryAction = onRefresh,
+                    primaryActionEnabled = true,
+                )
             }
             return@Column
         }
@@ -216,10 +273,21 @@ internal fun AntigravitySwarmPanel(
                 return@Column
             }
             SwarmStatusInfo.EMPTY -> {
+                if (error != null) {
+                    Text(
+                        text = error,
+                        color = KiteColors.Warning,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(KiteColors.WarningSurface)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
                 SwarmCenteredState(
                     title = stringResource(R.string.swarm_empty_title),
                     body = stringResource(R.string.swarm_empty_body),
-                    watching = true,
+                    watching = error == null,
                     splitMode = splitMode,
                     onBack = onClose,
                 )
@@ -278,6 +346,7 @@ internal fun AntigravitySwarmPanel(
 private fun SwarmPanelHeader(
     snapshot: SwarmSnapshotInfo?,
     loading: Boolean,
+    error: String?,
     splitMode: Boolean,
     onClose: () -> Unit,
     onRefresh: () -> Unit,
@@ -322,7 +391,7 @@ private fun SwarmPanelHeader(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    SwarmLiveBadge(ready = ready, finished = finished)
+                    SwarmLiveBadge(ready = ready, finished = finished, failed = snapshot == null && error != null)
                 }
                 if (readySnap != null) {
                     val countsText = if (killed > 0) {
@@ -366,8 +435,9 @@ private fun SwarmPanelHeader(
 }
 
 @Composable
-private fun SwarmLiveBadge(ready: Boolean, finished: Boolean) {
+private fun SwarmLiveBadge(ready: Boolean, finished: Boolean, failed: Boolean = false) {
     val (dotColor, textRes) = when {
+        failed -> KiteColors.Warning to R.string.swarm_member_status_issue
         !ready -> KiteColors.Accent to R.string.swarm_watching
         finished -> KiteColors.Muted to R.string.swarm_finished
         else -> KiteColors.Success to R.string.swarm_live
@@ -392,6 +462,9 @@ private fun SwarmCenteredState(
     watching: Boolean,
     splitMode: Boolean,
     onBack: () -> Unit,
+    primaryActionLabel: String? = null,
+    onPrimaryAction: (() -> Unit)? = null,
+    primaryActionEnabled: Boolean = true,
 ) {
     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
         Surface(
@@ -417,7 +490,18 @@ private fun SwarmCenteredState(
                         Text(stringResource(R.string.swarm_empty_watching), fontSize = 12.sp, color = KiteColors.Success)
                     }
                 }
-                if (!splitMode) {
+                if (primaryActionLabel != null && onPrimaryAction != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onPrimaryAction, enabled = primaryActionEnabled) {
+                            Text(primaryActionLabel)
+                        }
+                        if (!splitMode) {
+                            TextButton(onClick = onBack) {
+                                Text(stringResource(R.string.swarm_close_panel))
+                            }
+                        }
+                    }
+                } else if (!splitMode) {
                     Button(onClick = onBack) {
                         Text(stringResource(R.string.swarm_close_panel))
                     }
@@ -851,7 +935,7 @@ private fun SwarmTaskRow(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun SwarmBoardTab(
     snapshot: SwarmSnapshotInfo,
@@ -872,7 +956,7 @@ private fun SwarmBoardTab(
     val filtered = remember(snapshot.messages, query, selectedMember, selectedChannel) {
         filterSwarmMessages(snapshot.messages, query, selectedMember, selectedChannel)
     }
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(cacheWindow = ChatHistoryCacheWindow)
     val scope = rememberCoroutineScope()
     var initializedScroll by remember(snapshot.swarmId) { mutableStateOf(false) }
 
@@ -1015,7 +1099,12 @@ private fun SwarmBoardTab(
         }
         HorizontalDivider(color = KiteColors.Line, thickness = 0.5.dp)
 
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        ChatViewport(
+            state = listState,
+            context = snapshot.swarmId,
+            following = { initializedScroll && !listState.canScrollForward && filtered.isNotEmpty() },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) {
             if (filtered.isEmpty()) {
                 Column(
                     modifier = Modifier.align(Alignment.Center).padding(24.dp),
@@ -1050,7 +1139,11 @@ private fun SwarmBoardTab(
                         }
                     }
 
-                    itemsIndexed(filtered, key = { _, msg -> msg.seq.toLong() }) { index, msg ->
+                    itemsIndexed(
+                        filtered,
+                        key = { _, msg -> msg.seq.toLong() },
+                        contentType = { _, msg -> if (msg.isControl) "control" else "message" },
+                    ) { index, msg ->
                         val prev = filtered.getOrNull(index - 1)
                         val grouped = shouldGroupBoardMessages(prev, msg)
                         val isUnreadStart = firstUnreadSeq != null && msg.seq.toInt() == firstUnreadSeq
@@ -1518,13 +1611,14 @@ private fun SwarmMemberCard(
 /**
  * Read-only transcript inspector bottom sheet for an Antigravity Swarm member.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun SwarmMemberInspector(
     member: SwarmMemberInfo,
     connected: Boolean,
     load: suspend () -> SubagentInspectionInfo,
     dismiss: () -> Unit,
+    onListState: ((LazyListState) -> Unit)? = null,
 ) {
     var history by remember { mutableStateOf<SubagentInspectionInfo?>(null) }
     var loading by remember { mutableStateOf(false) }
@@ -1552,7 +1646,10 @@ internal fun SwarmMemberInspector(
     }
 
     val entries = remember(history) { chatEntries(history?.items.orEmpty()) }
-    val scroll = rememberLazyListState()
+    val scroll = rememberLazyListState(cacheWindow = ChatHistoryCacheWindow)
+    if (onListState != null) {
+        SideEffect { onListState(scroll) }
+    }
     var positioned by remember { mutableStateOf(false) }
     LaunchedEffect(history) {
         if (!positioned && entries.isNotEmpty()) {
@@ -1642,19 +1739,29 @@ internal fun SwarmMemberInspector(
                     Text(stringResource(R.string.associated_task_history_empty), color = KiteColors.Muted, fontSize = 13.sp)
                 }
                 val historyDesc = stringResource(R.string.swarm_member_inspect_title)
-                LazyColumn(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .semantics { contentDescription = historyDesc },
+                ChatViewport(
                     state = scroll,
-                    contentPadding = PaddingValues(vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    context = member.conversationId.ifBlank { member.name },
+                    following = { positioned && !scroll.canScrollForward && entries.isNotEmpty() },
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) {
-                    items(entries, key = { it.key }) { entry ->
-                        ChatEntryContent(entry, working = connected && member.status == "working", desktopEnabled = false) { files, markdown ->
-                            if (markdown != null) MarkdownMessage(markdown)
-                            else files.forEach { file -> Text(file.name, fontSize = 13.sp, color = KiteColors.Muted) }
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .semantics { contentDescription = historyDesc },
+                        state = scroll,
+                        contentPadding = PaddingValues(vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(
+                            entries,
+                            key = { it.key },
+                            contentType = { if (it is ChatEntry.Work) "work" else "item" },
+                        ) { entry ->
+                            ChatEntryContent(entry, working = connected && member.status == "working", desktopEnabled = false) { files, markdown ->
+                                if (markdown != null) MarkdownMessage(markdown)
+                                else files.forEach { file -> Text(file.name, fontSize = 13.sp, color = KiteColors.Muted) }
+                            }
                         }
                     }
                 }

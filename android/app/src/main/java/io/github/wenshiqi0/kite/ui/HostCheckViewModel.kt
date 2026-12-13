@@ -172,7 +172,9 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         private set
     private var swarmContextKey: String? = null
     private var swarmEtag: String? = null
-    private var swarmPollInFlight = false
+    private var swarmPollInFlightCount = 0
+    private var swarmPollGen = 0L
+    private var swarmAppliedGen = 0L
 
     init {
         viewModelScope.launch {
@@ -901,6 +903,8 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             swarmError = null
             swarmLoading = false
             swarmLoadingEarlier = false
+            swarmPollInFlightCount = 0
+            swarmAppliedGen = ++swarmPollGen
         }
         if (closePanel) swarmPanelOpen = false
     }
@@ -910,13 +914,16 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         if (swarmContextKey != key) {
             resetSwarmContext(key, closePanel = false)
         }
-        if (swarmPollInFlight && !forceFull) return
-        swarmPollInFlight = true
-        if (swarmSnapshot == null || forceFull) swarmLoading = true
+        if (swarmPollInFlightCount > 0 && !forceFull) return
+        val gen = ++swarmPollGen
+        swarmPollInFlightCount++
+        if (forceFull) swarmError = null
+        if ((swarmSnapshot == null && swarmError == null) || forceFull) swarmLoading = true
         try {
-            val tag = if (forceFull) null else swarmEtag
+            val tag = if (forceFull || swarmSnapshot == null) null else swarmEtag
             val next = engine.core.antigravitySwarm(hostId, sessionId, tag, null)
-            if (swarmContextKey != key) return
+            if (swarmContextKey != key || gen < swarmAppliedGen) return
+            swarmAppliedGen = gen
             swarmError = null
             when (next.status) {
                 SwarmStatusInfo.UNCHANGED -> {
@@ -944,12 +951,14 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            if (swarmContextKey == key) {
+            if (swarmContextKey == key && gen >= swarmAppliedGen) {
                 swarmError = error.message ?: error.javaClass.simpleName
             }
         } finally {
-            swarmPollInFlight = false
-            if (swarmContextKey == key) swarmLoading = false
+            if (swarmContextKey == key) {
+                swarmPollInFlightCount = (swarmPollInFlightCount - 1).coerceAtLeast(0)
+                if (swarmPollInFlightCount == 0) swarmLoading = false
+            }
         }
     }
 

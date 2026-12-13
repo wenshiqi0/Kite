@@ -128,4 +128,91 @@ class SwarmPresentationTest {
         assertEquals(listOf(1u, 2u, 3u, 4u), merged.messages.map { it.seq })
         assertEquals(0u, merged.messagesOffset)
     }
+
+    @Test
+    fun mergeEarlierPreservesFullPaginationAfter300MessageBurst() {
+        fun rangeSnap(startSeq: Int, endSeq: Int, total: Int) = emptySnap(
+            messages = (startSeq..endSeq).map { seq -> msg(seq, "parser", "post-$seq") },
+            offset = startSeq - 1,
+            total = total,
+        )
+
+        // Poll 1: [1..200], then 300 new messages arrive -> Poll 2 returns tail [301..500].
+        val prev = rangeSnap(1, 200, total = 200)
+        val next = rangeSnap(301, 500, total = 500)
+        val afterBurst = mergeEarlierSwarmMessages(current = next, olderPage = prev)
+        assertEquals(300u, afterBurst.messagesOffset)
+        assertEquals(200, afterBurst.messages.size)
+        assertEquals(500u, afterBurst.totalMessages)
+        assertEquals(afterBurst.totalMessages, afterBurst.messagesOffset + afterBurst.messages.size.toUInt())
+        assertEquals(301u, afterBurst.messages.first().seq)
+        assertEquals(500u, afterBurst.messages.last().seq)
+
+        // Loading earlier from offset 300 -> [101..300], then offset 100 -> [1..100] restores all 500 messages.
+        val pageMid = rangeSnap(101, 300, total = 500)
+        val afterMid = mergeEarlierSwarmMessages(current = afterBurst, olderPage = pageMid)
+        assertEquals(100u, afterMid.messagesOffset)
+        assertEquals(400, afterMid.messages.size)
+        assertEquals((101..500).map { it.toUInt() }, afterMid.messages.map { it.seq })
+
+        val pageStart = rangeSnap(1, 100, total = 500)
+        val complete = mergeEarlierSwarmMessages(current = afterMid, olderPage = pageStart)
+        assertEquals(0u, complete.messagesOffset)
+        assertEquals(500, complete.messages.size)
+        assertEquals((1..500).map { it.toUInt() }, complete.messages.map { it.seq })
+    }
+
+    @Test
+    fun mergeEarlierHandlesOverlappingExactBoundaryVariablePagesAndEmptyOlder() {
+        fun rangeSnap(startSeq: Int, endSeq: Int, total: Int) = emptySnap(
+            messages = (startSeq..endSeq).map { seq -> msg(seq, "parser", "post-$seq") },
+            offset = startSeq - 1,
+            total = total,
+        )
+
+        // Overlapping poll (+150 messages): keeps earlier messages seamlessly.
+        val overlap = mergeEarlierSwarmMessages(
+            current = rangeSnap(151, 350, total = 350),
+            olderPage = rangeSnap(1, 200, total = 200),
+        )
+        assertEquals(0u, overlap.messagesOffset)
+        assertEquals((1..350).map { it.toUInt() }, overlap.messages.map { it.seq })
+
+        // Exact boundary (+200 messages): contiguous touch merges cleanly.
+        val exact = mergeEarlierSwarmMessages(
+            current = rangeSnap(201, 400, total = 400),
+            olderPage = rangeSnap(1, 200, total = 200),
+        )
+        assertEquals(0u, exact.messagesOffset)
+        assertEquals((1..400).map { it.toUInt() }, exact.messages.map { it.seq })
+
+        // Variable byte-bounded pages (e.g., 900-message >8 MiB board in 147-message pages).
+        var state = rangeSnap(754, 900, total = 900)
+        var cursor = state.messagesOffset.toInt()
+        while (cursor > 0) {
+            val start = (cursor - 147).coerceAtLeast(0)
+            val older = rangeSnap(start + 1, cursor, total = 900)
+            state = mergeEarlierSwarmMessages(current = state, olderPage = older)
+            assertEquals(start.toUInt(), state.messagesOffset)
+            cursor = state.messagesOffset.toInt()
+        }
+        assertEquals(900, state.messages.size)
+        assertEquals((1..900).map { it.toUInt() }, state.messages.map { it.seq })
+
+        // Empty older page must not reset messagesOffset to 0.
+        val unchanged = mergeEarlierSwarmMessages(
+            current = rangeSnap(301, 500, total = 500),
+            olderPage = emptySnap(emptyList(), offset = 0, total = 500),
+        )
+        assertEquals(300u, unchanged.messagesOffset)
+        assertEquals(200, unchanged.messages.size)
+
+        // Stale older page arriving after a concurrent burst must not create a hole.
+        val stale = mergeEarlierSwarmMessages(
+            current = rangeSnap(601, 800, total = 800),
+            olderPage = rangeSnap(101, 300, total = 500),
+        )
+        assertEquals(600u, stale.messagesOffset)
+        assertEquals(200, stale.messages.size)
+    }
 }

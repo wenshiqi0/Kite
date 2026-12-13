@@ -34,7 +34,16 @@ const MESSAGE_ENVELOPE_RE =
 const MAIN_CHANNEL = "main";
 const DEFAULT_TAIL = 200;
 const MAX_TAIL = 400;
-const MAX_BOARD_BYTES = 8 * 1024 * 1024;
+const BOARD_CHUNK_BYTES = 64 * 1024;
+const MAX_BOARD_LINE_BYTES = 1024 * 1024;
+const MAX_BOARD_MESSAGE_TEXT = 256 * 1024;
+const MAX_BOARD_PAGE_BYTES = 1_500_000;
+const MAX_SNAPSHOT_BYTES = 1_900_000;
+const MAX_SNAPSHOT_MEMBERS = 256;
+const MAX_SNAPSHOT_THREADS = 64;
+const MAX_SNAPSHOT_ALERTS = 64;
+const MAX_SNAPSHOT_CHANNELS = 64;
+const MAX_SNAPSHOT_EDGES = 512;
 const MAX_JSON_BYTES = 512 * 1024;
 const MAX_VIEW_BYTES = 64 * 1024;
 const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
@@ -42,6 +51,7 @@ const MEMBER_TRANSCRIPT_BYTES = 1024 * 1024;
 const MAX_MEMBER_ITEMS = 120;
 const STUCK_MS = 10 * 60 * 1000;
 const STEP_ERROR_SETTLE_MS = 60 * 1000;
+const ETAG_VERSION = "v2";
 
 const BOARD_ACTIVITY: Record<string, string> = {
   swarm_wait: "Waiting for posts",
@@ -849,21 +859,127 @@ function emptySnapshot(conversationId: string): SwarmSnapshot {
   };
 }
 
-function parseBoard(text: string | null): RawBoardRow[] {
-  if (!text) return [];
-  const rows: RawBoardRow[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line) as unknown;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        rows.push(parsed as RawBoardRow);
+interface MemberPostSummary {
+  seq: number;
+  time: string;
+  time_ms: number;
+  mentions: string[];
+  is_broadcast: boolean;
+  is_done: boolean;
+  hasAsk: boolean;
+  note: string;
+}
+
+interface MonitorStallSummary {
+  seq: number;
+  agent: string;
+  title: string;
+}
+
+interface BoardWindowEntry {
+  index: number;
+  msg: SwarmMessage;
+  jsonBytes: number;
+}
+
+function matchesEtag(clientEtag: string | undefined, fileHash: string, nowMs: number): boolean {
+  if (!clientEtag) return false;
+  if (clientEtag === fileHash) return true;
+  const sepIdx = clientEtag.indexOf(":");
+  if (sepIdx <= 0 || clientEtag.indexOf(":", sepIdx + 1) >= 0) return false;
+  if (clientEtag.slice(0, sepIdx) !== fileHash) return false;
+  const expiresStr = clientEtag.slice(sepIdx + 1);
+  if (!/^\d+$/.test(expiresStr)) return false;
+  const expiresMs = Number(expiresStr);
+  return Number.isSafeInteger(expiresMs) && nowMs < expiresMs;
+}
+
+function streamBoardLines(path: string, onLine: (line: string) => void): void {
+  let fd = -1;
+  try {
+    fd = openSync(path, "r");
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size <= 0) return;
+    const fileSize = info.size;
+    const chunk = Buffer.allocUnsafe(Math.min(BOARD_CHUNK_BYTES, fileSize));
+    let pos = 0;
+    let lineParts: Buffer[] = [];
+    let lineBytes = 0;
+    let lineOversized = false;
+
+    while (pos < fileSize) {
+      const toRead = Math.min(chunk.length, fileSize - pos);
+      const n = readSync(fd, chunk, 0, toRead, pos);
+      if (n <= 0) break;
+      pos += n;
+      const view = chunk.subarray(0, n);
+
+      let start = 0;
+      while (start < n) {
+        const nl = view.indexOf(0x0a, start);
+        const end = nl >= 0 ? nl : n;
+        const segLen = end - start;
+        if (nl >= 0) {
+          if (!lineOversized && lineBytes + segLen <= MAX_BOARD_LINE_BYTES) {
+            const line =
+              lineParts.length === 0
+                ? view.toString("utf8", start, end)
+                : Buffer.concat([...lineParts, view.subarray(start, end)]).toString("utf8");
+            onLine(line);
+          }
+          lineParts = [];
+          lineBytes = 0;
+          lineOversized = false;
+          start = nl + 1;
+        } else {
+          if (!lineOversized) {
+            if (lineBytes + segLen > MAX_BOARD_LINE_BYTES) {
+              lineOversized = true;
+              lineParts = [];
+            } else if (segLen > 0) {
+              lineParts.push(Buffer.from(view.subarray(start, end)));
+              lineBytes += segLen;
+            }
+          }
+          start = n;
+        }
       }
-    } catch {
-      /* ignore torn final line */
+    }
+
+    if (!lineOversized && lineParts.length > 0) {
+      onLine(Buffer.concat(lineParts).toString("utf8"));
+    }
+  } catch {
+    /* ignore unreadable or vanished board file */
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore close errors */
+      }
     }
   }
-  return rows;
+}
+
+function fitSingleMessageToBudget(msg: SwarmMessage, maxBytes: number): SwarmMessage {
+  const limit = Math.max(512, maxBytes);
+  if (Buffer.byteLength(JSON.stringify(msg)) <= limit) return msg;
+  let lo = 0;
+  let hi = msg.text.length;
+  let best = "";
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const candidateText = mid < msg.text.length ? `${msg.text.slice(0, mid).trimEnd()}…` : msg.text;
+    const size = Buffer.byteLength(JSON.stringify({ ...msg, text: candidateText }));
+    if (size <= limit) {
+      best = candidateText;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return { ...msg, text: best };
 }
 
 export function readAntigravitySwarm(
@@ -889,9 +1005,13 @@ export function readAntigravitySwarm(
 
   const tailLimit = Math.max(1, Math.min(MAX_TAIL, options.tail ?? DEFAULT_TAIL));
   const beforeCursor = options.before;
+  const nowMs = options.nowMs ?? Date.now();
 
-  // Build deterministic ETag from file metadata + member transcript metadata.
+  // Build deterministic file fingerprint from metadata + member transcript metadata.
+  // Time-dependent alert deadlines are encoded in the ETag suffix (fileHash:expiresMs)
+  // so unchanged-file polls still fire stuck and tool-error transitions on schedule.
   const stampParts: string[] = [
+    ETAG_VERSION,
     swarmId,
     currentMember,
     String(beforeCursor ?? ""),
@@ -909,21 +1029,17 @@ export function readAntigravitySwarm(
     const s = trPath ? statOf(trPath) : { mtime: 0, size: -1, ino: 0 };
     stampParts.push(`${name}:${s.mtime}:${s.size}:${s.ino}`);
   }
-  const etag = sha256(stampParts.join("|")).slice(0, 24);
-  if (options.etag && options.etag === etag && beforeCursor === undefined) {
+  const fileHash = sha256(stampParts.join("|")).slice(0, 24);
+  if (beforeCursor === undefined && matchesEtag(options.etag, fileHash, nowMs)) {
     return {
       ...emptySnapshot(conversationId),
       status: "unchanged",
-      etag,
+      etag: options.etag ?? fileHash,
       swarm_id: swarmId,
       current_member: currentMember,
     };
   }
 
-  const nowMs = options.nowMs ?? Date.now();
-  const rawBoard = withinBrain(appData, boardFile, true)
-    ? parseBoard(readBoundedText(boardFile, MAX_BOARD_BYTES))
-    : [];
   const planObj = withinBrain(appData, planFile, true)
     ? parseJsonObject(readBoundedText(planFile, MAX_JSON_BYTES))
     : null;
@@ -931,7 +1047,7 @@ export function readAntigravitySwarm(
     ? parseJsonObject(readBoundedText(viewFile, MAX_VIEW_BYTES))
     : null;
 
-  // Build channel registry & message list.
+  // Build channel registry & bounded message page by streaming board.jsonl in fixed chunks.
   const channelRegistry = new Map<
     string,
     { name: string; topic: string; archived: boolean; count: number }
@@ -939,108 +1055,165 @@ export function readAntigravitySwarm(
   channelRegistry.set(MAIN_CHANNEL, { name: MAIN_CHANNEL, topic: "", archived: false, count: 0 });
 
   const postCountByMember = new Map<string, number>();
-  const lastPostByMember = new Map<string, SwarmMessage>();
-  const lastDoneByMember = new Map<string, SwarmMessage>();
+  const lastPostByMember = new Map<string, MemberPostSummary>();
+  const lastDoneByMember = new Map<string, string>();
   const edgeMap = new Map<string, SwarmEdge>();
-  let lastMonitorPost: SwarmMessage | null = null;
-  let lastTeamPost: SwarmMessage | null = null;
+  let lastTeamPostSeq = 0;
+  const monitorState: { post: MonitorStallSummary | null } = { post: null };
 
-  const allMessages: SwarmMessage[] = [];
-  for (const row of rawBoard) {
-    const seq = typeof row.seq === "number" ? Math.trunc(row.seq) : allMessages.length + 1;
-    const agent = typeof row.agent === "string" ? row.agent : "";
-    const text = typeof row.text === "string" ? row.text : "";
-    const time = typeof row.time === "string" ? row.time : "";
-    const timeMs = boardTimeMs(time);
-    const channel =
-      typeof row.channel === "string" && row.channel.trim() ? row.channel.trim() : MAIN_CHANNEL;
-    const control =
-      row.control && typeof row.control === "object" && !Array.isArray(row.control)
-        ? row.control
-        : null;
-    if (control) {
-      const chName = typeof control.channel === "string" ? control.channel.trim() : "";
-      if (control.op === "create" && chName && !channelRegistry.has(chName)) {
-        channelRegistry.set(chName, {
-          name: chName,
-          topic: typeof control.topic === "string" ? control.topic : "",
-          archived: false,
-          count: 0,
-        });
-      } else if (control.op === "archive" && chName) {
-        const existing = channelRegistry.get(chName) ?? {
-          name: chName,
-          topic: "",
-          archived: true,
-          count: 0,
-        };
-        existing.archived = true;
-        channelRegistry.set(chName, existing);
+  const hasBefore = beforeCursor !== undefined && Number.isFinite(beforeCursor);
+  const beforeLimit = hasBefore ? Math.max(0, Math.trunc(beforeCursor)) : Number.POSITIVE_INFINITY;
+  let pageWindow: BoardWindowEntry[] = [];
+  let pageHead = 0;
+  let pageBytes = 0;
+  let totalMessages = 0;
+  let headSeq = 0;
+  let lastMessageTimeMs = 0;
+
+  if (withinBrain(appData, boardFile, true)) {
+    streamBoardLines(boardFile, (line) => {
+      if (!line.trim()) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line) as unknown;
+      } catch {
+        return; /* ignore torn final line */
       }
-    }
-    const chEntry = channelRegistry.get(channel) ?? {
-      name: channel,
-      topic: "",
-      archived: false,
-      count: 0,
-    };
-    if (!control) chEntry.count++;
-    channelRegistry.set(channel, chEntry);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const row = parsed as RawBoardRow;
 
-    const { mentions, all } = control
-      ? { mentions: [] as string[], all: false }
-      : mentionsOf(text, memberNames);
-    const isDone =
-      !control &&
-      DONE_PREFIX_RE.test(text.replace(/^((?:@[#A-Za-z0-9_-]+[\s,:–—-]*)+)/, "").trim());
+      const idx = totalMessages++;
+      const seq = typeof row.seq === "number" ? Math.trunc(row.seq) : idx + 1;
+      const agent = typeof row.agent === "string" ? row.agent : "";
+      const rawText = typeof row.text === "string" ? row.text : "";
+      const time = typeof row.time === "string" ? row.time : "";
+      const timeMs = boardTimeMs(time);
+      const channel =
+        typeof row.channel === "string" && row.channel.trim() ? row.channel.trim() : MAIN_CHANNEL;
+      const control =
+        row.control && typeof row.control === "object" && !Array.isArray(row.control)
+          ? row.control
+          : null;
 
-    const msg: SwarmMessage = {
-      seq,
-      agent,
-      text,
-      time,
-      time_ms: timeMs,
-      channel,
-      mentions: mentions.filter((m) => m !== agent),
-      is_broadcast: all,
-      is_done: isDone,
-      is_control: Boolean(control),
-    };
-    allMessages.push(msg);
+      headSeq = seq;
+      lastMessageTimeMs = timeMs;
 
-    if (!control && agent) {
-      postCountByMember.set(agent, (postCountByMember.get(agent) ?? 0) + 1);
-      lastPostByMember.set(agent, msg);
-      if (isDone) lastDoneByMember.set(agent, msg);
+      if (control) {
+        const chName = typeof control.channel === "string" ? control.channel.trim() : "";
+        if (control.op === "create" && chName && !channelRegistry.has(chName)) {
+          channelRegistry.set(chName, {
+            name: chName,
+            topic: typeof control.topic === "string" ? control.topic : "",
+            archived: false,
+            count: 0,
+          });
+        } else if (control.op === "archive" && chName) {
+          const existing = channelRegistry.get(chName) ?? {
+            name: chName,
+            topic: "",
+            archived: true,
+            count: 0,
+          };
+          existing.archived = true;
+          channelRegistry.set(chName, existing);
+        }
+      }
+      const chEntry = channelRegistry.get(channel) ?? {
+        name: channel,
+        topic: "",
+        archived: false,
+        count: 0,
+      };
+      if (!control) chEntry.count++;
+      channelRegistry.set(channel, chEntry);
 
-      const memberMeta = membersMap[agent];
-      const sysRole = memberMeta ? isSystemRole(agent, memberMeta) : ROLE_WORKER_RE.test(agent);
-      if (sysRole && /^monitor(?:-\d+)?$/.test(agent) && STALL_TAG_RE.test(text)) {
-        lastMonitorPost = msg;
-      } else if (!sysRole) {
-        lastTeamPost = msg;
-        const targets = new Set<string>(msg.mentions);
-        if (all) {
-          for (const other of memberNames) {
-            if (other !== agent && !isSystemRole(other, membersMap[other] ?? {})) {
-              targets.add(other);
+      const { mentions: rawMentions, all } = control
+        ? { mentions: [] as string[], all: false }
+        : mentionsOf(rawText, memberNames);
+      const mentions = rawMentions.filter((m) => m !== agent);
+      const isDone =
+        !control &&
+        DONE_PREFIX_RE.test(rawText.replace(/^((?:@[#A-Za-z0-9_-]+[\s,:–—-]*)+)/, "").trim());
+
+      if (!control && agent) {
+        const note = cleanNote(rawText);
+        postCountByMember.set(agent, (postCountByMember.get(agent) ?? 0) + 1);
+        lastPostByMember.set(agent, {
+          seq,
+          time,
+          time_ms: timeMs,
+          mentions,
+          is_broadcast: all,
+          is_done: isDone,
+          hasAsk: ASK_RE.test(rawText),
+          note,
+        });
+        if (isDone) lastDoneByMember.set(agent, note);
+
+        const memberMeta = membersMap[agent];
+        const sysRole = memberMeta ? isSystemRole(agent, memberMeta) : ROLE_WORKER_RE.test(agent);
+        if (sysRole && /^monitor(?:-\d+)?$/.test(agent) && STALL_TAG_RE.test(rawText)) {
+          monitorState.post = {
+            seq,
+            agent,
+            title: oneLine(rawText.replace(STALL_TAG_RE, ""), 160),
+          };
+        } else if (!sysRole) {
+          lastTeamPostSeq = seq;
+          const targets = new Set<string>(mentions);
+          if (all) {
+            for (const other of memberNames) {
+              if (other !== agent && !isSystemRole(other, membersMap[other] ?? {})) {
+                targets.add(other);
+              }
             }
           }
-        }
-        for (const to of targets) {
-          if (to === agent) continue;
-          const key = `${agent}->${to}`;
-          const edge = edgeMap.get(key) ?? { from: agent, to, count: 0, direct: 0, via_all: 0 };
-          edge.count++;
-          if (msg.mentions.includes(to)) edge.direct++;
-          else edge.via_all++;
-          edgeMap.set(key, edge);
+          for (const to of targets) {
+            if (to === agent) continue;
+            const key = `${agent}->${to}`;
+            const edge = edgeMap.get(key) ?? { from: agent, to, count: 0, direct: 0, via_all: 0 };
+            edge.count++;
+            if (mentions.includes(to)) edge.direct++;
+            else edge.via_all++;
+            edgeMap.set(key, edge);
+          }
         }
       }
-    }
-  }
 
-  const headSeq = allMessages.length > 0 ? (allMessages[allMessages.length - 1]?.seq ?? 0) : 0;
+      if (idx < beforeLimit) {
+        const text =
+          rawText.length > MAX_BOARD_MESSAGE_TEXT
+            ? `${rawText.slice(0, MAX_BOARD_MESSAGE_TEXT - 1).trimEnd()}…`
+            : rawText;
+        const msg: SwarmMessage = {
+          seq,
+          agent,
+          text,
+          time,
+          time_ms: timeMs,
+          channel,
+          mentions,
+          is_broadcast: all,
+          is_done: isDone,
+          is_control: Boolean(control),
+        };
+        const jsonBytes = Buffer.byteLength(JSON.stringify(msg)) + 1;
+        pageWindow.push({ index: idx, msg, jsonBytes });
+        pageBytes += jsonBytes;
+        while (
+          pageWindow.length - pageHead > tailLimit ||
+          (pageWindow.length - pageHead > 1 && pageBytes > MAX_BOARD_PAGE_BYTES)
+        ) {
+          const dropped = pageWindow[pageHead++];
+          if (dropped) pageBytes -= dropped.jsonBytes;
+        }
+        if (pageHead > 256 && pageHead * 2 >= pageWindow.length) {
+          pageWindow = pageWindow.slice(pageHead);
+          pageHead = 0;
+        }
+      }
+    });
+  }
 
   // Plan tasks lookup for task_title on each member.
   const planTasks: Record<string, string> = {};
@@ -1076,6 +1249,12 @@ export function readAntigravitySwarm(
   let activeCount = 0;
   let waitingCount = 0;
   let killedCount = 0;
+  let nextDeadlineMs = 0;
+  const considerDeadline = (ms: number) => {
+    if (ms > nowMs && (nextDeadlineMs === 0 || ms < nextDeadlineMs)) {
+      nextDeadlineMs = ms;
+    }
+  };
 
   for (const name of memberNames) {
     const m = membersMap[name] ?? {};
@@ -1109,9 +1288,22 @@ export function readAntigravitySwarm(
       if (isModelErr || isToolErr) {
         issueKind = QUOTA_RE.test(tr.lastError) ? "quota" : "error";
         issueDetail = tr.lastError || `${tr.lastType || "step"} failed`;
-      } else if (baseStatus === "working" && ageMs >= STUCK_MS) {
-        issueKind = "stuck";
-        issueDetail = `No progress for ${Math.floor(ageMs / 60000)}m`;
+      } else {
+        if (tr.mtimeMs > 0 && tr.lastStatus === "ERROR") {
+          considerDeadline(tr.mtimeMs + STEP_ERROR_SETTLE_MS);
+        }
+        if (baseStatus === "working") {
+          if (ageMs >= STUCK_MS) {
+            issueKind = "stuck";
+            const stuckMins = Math.floor(ageMs / 60000);
+            issueDetail = `No progress for ${stuckMins}m`;
+            if (tr.mtimeMs > 0) {
+              considerDeadline(tr.mtimeMs + (stuckMins + 1) * 60000);
+            }
+          } else if (tr.mtimeMs > 0) {
+            considerDeadline(tr.mtimeMs + STUCK_MS);
+          }
+        }
       }
     }
 
@@ -1154,7 +1346,7 @@ export function readAntigravitySwarm(
       !sysRole &&
       lastPost &&
       lastPost.mentions.length > 0 &&
-      ASK_RE.test(lastPost.text)
+      lastPost.hasAsk
     ) {
       const target = lastPost.mentions[0] ?? null;
       const targetLast = target ? lastPostByMember.get(target) : undefined;
@@ -1213,17 +1405,18 @@ export function readAntigravitySwarm(
   });
 
   // Stall alert from monitor when no non-system member is actively working.
+  const lastMonitorPost = monitorState.post;
   if (
     !finished &&
     activeCount === 0 &&
     lastMonitorPost &&
-    (!lastTeamPost || lastMonitorPost.seq >= lastTeamPost.seq)
+    (lastTeamPostSeq === 0 || lastMonitorPost.seq >= lastTeamPostSeq)
   ) {
     alerts.push({
       id: `sys-stall-${lastMonitorPost.seq}`,
       kind: "stall",
       severity: "med",
-      title: oneLine(lastMonitorPost.text.replace(STALL_TAG_RE, ""), 160),
+      title: lastMonitorPost.title,
       detail: `Reported by @${lastMonitorPost.agent} (#${lastMonitorPost.seq})`,
       member: lastMonitorPost.agent,
       seq: lastMonitorPost.seq,
@@ -1316,37 +1509,48 @@ export function readAntigravitySwarm(
     totalTasks += t.total_count;
   }
 
-  // Slice messages window (tail or before offset).
-  const totalMessages = allMessages.length;
-  let end = totalMessages;
-  if (beforeCursor !== undefined && Number.isFinite(beforeCursor)) {
-    end = Math.max(0, Math.min(totalMessages, Math.trunc(beforeCursor)));
-  }
-  const start = Math.max(0, end - tailLimit);
-  const visibleMessages = allMessages.slice(start, end);
+  // Bound structural arrays to stay within the Rust bridge limits.
+  const boundedMembers =
+    members.length > MAX_SNAPSHOT_MEMBERS ? members.slice(0, MAX_SNAPSHOT_MEMBERS) : members;
+  const boundedThreads =
+    threads.length > MAX_SNAPSHOT_THREADS ? threads.slice(0, MAX_SNAPSHOT_THREADS) : threads;
+  const boundedAlerts =
+    alerts.length > MAX_SNAPSHOT_ALERTS ? alerts.slice(0, MAX_SNAPSHOT_ALERTS) : alerts;
 
   const currentMemberObj = memberByName.get(currentMember);
   const unreadAfterSeq = currentMemberObj?.last_read_seq ?? 0;
 
   const updatedMs = Math.max(
     ...members.map((m) => m.updated_ms),
-    allMessages.length > 0 ? (allMessages[allMessages.length - 1]?.time_ms ?? 0) : 0,
+    lastMessageTimeMs,
     statOf(membersFile).mtime,
     statOf(boardFile).mtime,
     statOf(planFile).mtime,
   );
 
-  const channels: SwarmChannel[] = [...channelRegistry.values()].map((c) => ({
+  const rawChannels: SwarmChannel[] = [...channelRegistry.values()].map((c) => ({
     name: c.name,
     topic: c.topic,
     archived: c.archived,
     message_count: c.count,
   }));
+  const channels =
+    rawChannels.length > MAX_SNAPSHOT_CHANNELS
+      ? rawChannels.slice(0, MAX_SNAPSHOT_CHANNELS)
+      : rawChannels;
+
+  const rawEdges = [...edgeMap.values()];
+  const edges =
+    rawEdges.length > MAX_SNAPSHOT_EDGES
+      ? rawEdges.sort((a, b) => b.count - a.count).slice(0, MAX_SNAPSHOT_EDGES)
+      : rawEdges;
 
   const title =
     (typeof roster.title === "string" && roster.title.trim()) || goal?.title || "Untitled swarm";
+  const etag = nextDeadlineMs > 0 ? `${fileHash}:${Math.trunc(nextDeadlineMs)}` : fileHash;
+  const endIndex = hasBefore ? Math.min(totalMessages, beforeLimit) : totalMessages;
 
-  return {
+  const baseSnapshot: SwarmSnapshot = {
     status: "ready",
     etag,
     swarm_id: swarmId,
@@ -1367,14 +1571,44 @@ export function readAntigravitySwarm(
       total_tasks: totalTasks,
     },
     channels,
-    members,
-    threads,
-    alerts,
-    messages: visibleMessages,
-    messages_offset: start,
+    members: boundedMembers,
+    threads: boundedThreads,
+    alerts: boundedAlerts,
+    messages: [],
+    messages_offset: endIndex,
     total_messages: totalMessages,
     unread_after_seq: unreadAfterSeq,
-    edges: [...edgeMap.values()],
+    edges,
+  };
+
+  // Fit visible message page inside the Rust MAX_SWARM_BYTES wire cap while preserving
+  // exact contiguous pagination (messages_offset + messages.length === endIndex).
+  const envelopeBytes = Buffer.byteLength(JSON.stringify(baseSnapshot));
+  const messageBudget = Math.max(0, MAX_SNAPSHOT_BYTES - envelopeBytes);
+  let visibleEntries = pageWindow.slice(pageHead);
+  let trimStart = 0;
+  let keptBytes = pageBytes;
+  while (visibleEntries.length - trimStart > 1 && keptBytes > messageBudget) {
+    const dropped = visibleEntries[trimStart++];
+    if (dropped) keptBytes -= dropped.jsonBytes;
+  }
+  if (trimStart > 0) {
+    visibleEntries = visibleEntries.slice(trimStart);
+  }
+  if (visibleEntries.length === 1 && keptBytes > messageBudget) {
+    const only = visibleEntries[0];
+    if (only) {
+      visibleEntries = [{ ...only, msg: fitSingleMessageToBudget(only.msg, messageBudget) }];
+    }
+  }
+  const visibleMessages = visibleEntries.map((entry) => entry.msg);
+  const messagesOffset =
+    visibleEntries.length > 0 ? (visibleEntries[0]?.index ?? endIndex) : endIndex;
+
+  return {
+    ...baseSnapshot,
+    messages: visibleMessages,
+    messages_offset: messagesOffset,
   };
 }
 
@@ -1384,8 +1618,8 @@ function buildThreads(
   planTasks: Record<string, string>,
   members: SwarmMember[],
   memberByName: Map<string, SwarmMember>,
-  lastDoneByMember: Map<string, SwarmMessage>,
-  lastPostByMember: Map<string, SwarmMessage>,
+  lastDoneByMember: Map<string, string>,
+  lastPostByMember: Map<string, MemberPostSummary>,
   finished: boolean,
 ): SwarmThread[] {
   const workers = members.filter((m) => !m.system_role && m.name !== "coordinator");
@@ -1520,7 +1754,7 @@ function buildThreads(
           title: planTasks[owner] || owner,
           owner,
           state: workerTaskState(owner),
-          note: donePost ? cleanNote(donePost.text) : lastPost ? cleanNote(lastPost.text) : "",
+          note: donePost ?? lastPost?.note ?? "",
           live_activity: m?.status === "working" && m.activity ? m.activity : null,
         };
       });
@@ -1545,7 +1779,7 @@ function buildThreads(
           title: planTasks[w.name] || w.name,
           owner: w.name,
           state: workerTaskState(w.name),
-          note: donePost ? cleanNote(donePost.text) : lastPost ? cleanNote(lastPost.text) : "",
+          note: donePost ?? lastPost?.note ?? "",
           live_activity: w.status === "working" && w.activity ? w.activity : null,
         };
       });
@@ -1601,7 +1835,7 @@ function buildThreads(
         title: planTasks[w.name] || w.name,
         owner: w.name,
         state: g.id === "_done" ? "done" : workerTaskState(w.name),
-        note: donePost ? cleanNote(donePost.text) : lastPost ? cleanNote(lastPost.text) : "",
+        note: donePost ?? lastPost?.note ?? "",
         live_activity: w.status === "working" && w.activity ? w.activity : null,
       };
     });
