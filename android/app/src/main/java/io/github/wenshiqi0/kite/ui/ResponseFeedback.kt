@@ -24,11 +24,23 @@ fun TurnFailureMessage(details: String) {
 }
 
 @Composable
-fun ResponseFeedback(phase: ResponsePhase, sending: Boolean, waitingForApproval: Boolean = false, details: String = "") {
+fun ResponseFeedback(phase: ResponsePhase, sending: Boolean, waitingForApproval: Boolean = false, details: String = "", waitingForParent: Boolean = false) {
     val current = if (sending && phase == ResponsePhase.IDLE) ResponsePhase.SENDING else phase
     val failure = responseFailureDetails(current, details)
     val capacity = failure?.let(::responseIsModelCapacity) == true
-    val label = when (current) { ResponsePhase.SENDING -> R.string.response_sending; ResponsePhase.THINKING -> R.string.response_thinking; ResponsePhase.TOOL -> R.string.response_tools; ResponsePhase.RESPONDING -> R.string.response_replying; ResponsePhase.FAILED -> R.string.response_failed; ResponsePhase.WAITING -> if (waitingForApproval) R.string.response_waiting_approval else R.string.response_waiting_answer; else -> return }
+    val label = when (current) {
+        ResponsePhase.SENDING -> R.string.response_sending
+        ResponsePhase.THINKING -> R.string.response_thinking
+        ResponsePhase.TOOL -> R.string.response_tools
+        ResponsePhase.RESPONDING -> R.string.response_replying
+        ResponsePhase.FAILED -> R.string.response_failed
+        ResponsePhase.WAITING -> when {
+            waitingForParent -> R.string.response_waiting_parent
+            waitingForApproval -> R.string.response_waiting_approval
+            else -> R.string.response_waiting_answer
+        }
+        else -> return
+    }
     Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (current != ResponsePhase.FAILED && current != ResponsePhase.WAITING) {

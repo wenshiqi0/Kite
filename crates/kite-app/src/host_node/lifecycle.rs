@@ -15,7 +15,7 @@ struct Fact {
     persisted: bool,
     activity: String,
     last_activity_ms: u64,
-    tui_pid: Option<u32>,
+    foreground_pid: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -40,8 +40,8 @@ fn backend_command(node: &Node, action: &str) -> Result<Command> {
     let mut command = Command::new(&node.config.bun);
     command
         .arg(&node.config.backend)
-        .args([action, "--herdr"])
-        .arg(&config.herdr)
+        .args([action, "--terminal-path"])
+        .arg(effective_terminal_path(&config))
         .envs(&config.environment)
         .env("KITE_HOST_BACKEND_PATH", &node.config.backend);
     Ok(command)
@@ -219,7 +219,7 @@ mod tests {
     fn fact() -> Fact {
         Fact {
             session_id: "session".into(),
-            pane: "w1:p1".into(),
+            pane: "hc:t1".into(),
             owner: json!({"pid": 42, "start_ticks": "7"}),
             reference: json!({"value": "original-thread"}),
             archived: false,
@@ -227,7 +227,7 @@ mod tests {
             persisted: true,
             activity: "history-version".into(),
             last_activity_ms: 1000,
-            tui_pid: Some(43),
+            foreground_pid: Some(43),
         }
     }
 

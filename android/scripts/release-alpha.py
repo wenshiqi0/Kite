@@ -364,7 +364,7 @@ def main():
             "signingSchemes": [1, 2], "android16VerifiedScheme": 2,
             "applicationPayloadMatchesPrimary": True, "zipAlignmentKiB": 16}
         manifest["linuxHostNode"] = {"asset": linux_host.name, "bytes": linux_host.stat().st_size,
-            "sha256": digest(linux_host), "target": "x86_64-unknown-linux-gnu", "nodeApi": 1, "backendProtocol": 5}
+            "sha256": digest(linux_host), "target": "x86_64-unknown-linux-gnu", "nodeApi": 1, "backendProtocol": 6}
         if has_linux_setup:
             manifest["linuxSetup"] = {"asset": linux_setup.name, "bytes": linux_setup.stat().st_size,
                 "sha256": digest(linux_setup), "target": "x86_64-unknown-linux-gnu"}

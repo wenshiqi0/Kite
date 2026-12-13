@@ -45,9 +45,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-Herdr JSON API shape is implemented against herdrdev/herdr v0.9.5
-(commit 2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01), Apache-2.0.
-No Herdr server binary is bundled.
+Herdr Core (herdrdev/herdr-core, Apache-2.0) provides the terminal runtime.
+The Linux setup tool and container image install it separately.
 
 OpenSSL is built from the openssl-src version recorded in Cargo.lock,
 under Apache-2.0. Other Rust/JVM dependency versions and their source

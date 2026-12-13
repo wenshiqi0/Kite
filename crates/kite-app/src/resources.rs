@@ -130,7 +130,7 @@ impl HostResources {
     }
 
     /// Lower scores are preferred. Admission remains the responsibility of the host.
-    pub(crate) fn placement_score(&self) -> Option<u32> {
+    pub fn placement_score(&self) -> Option<u32> {
         let pressure = match self.memory_pressure {
             MemoryPressure::Normal => 0,
             MemoryPressure::Warning => 3_000,

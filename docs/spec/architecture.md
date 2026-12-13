@@ -53,7 +53,7 @@ target/                  构建输出（不提交）
         │
 应用层   kite-app          多主机运行时、视图模型快照、命令编排与 host_node 运行时
         │
-领域层   kite-herdr   kite-agent   kite-stream
+领域层   kite-terminal   kite-agent   kite-stream
         │
 基础层   kite-auth    kite-ssh     kite-store
 ```
@@ -65,14 +65,14 @@ target/                  构建输出（不提交）
 | `kite-auth` | 基础 | 可插拔客户端网络/传输身份提供方契约（`SshIdentityProvider` / `AuthRegistry`），默认内置并启用 Tailscale WireGuard 身份（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`），另提供 `AuthRegistry::empty()` 与专供离线进程内测试的 `LoopbackTestProvider`（`AuthRegistry::loopback_for_test()`），将认证厂商规则与 `kite-ssh` 解耦 |
 | `kite-ssh` | 基础 | 双模 SSH 传输层（免密钥优先 + 密钥与严格主机指纹兜底）：委托 `kite-auth::AuthRegistry`（默认 `TailscaleIdentityProvider`）对命中预认证网络的对端优先尝试 RFC 4252 `none` 免密钥认证（成功时免公钥分发与指纹确认）；当对端未命中 `kite-auth`（局域网 IP、`.local`、公网/映射端口等）或服务端拒绝 `none` 认证（如 Tailscale IP 上运行标准 `sshd`）时，自动回退至客户端 `ssh-ed25519` 公钥认证并在发起公钥签名或放行连接前强制严格校验服务端主机公钥指纹（未知返回 `UnknownHostKey`、变更返回 `HostKeyChanged`）；保留纯免密钥入口 `connect_keyless`（未授权对端握手前返回 `UnauthorizedPeer`），并提供命令执行、保活与本地端口隧道（`direct-tcpip` 优先，被拒时自动回退受控 `exec` 桥接） |
 | `kite-store` | 基础 | 本地持久化（`hosts.json`）：主机配置（`hosts`）、SSH 主机公钥指纹固定（`trusted_keys`，含 `#[serde(default)]` 兼容与旧版幂等导入）、Sunshine 配对证书（`paired_servers`）、会话与对话缓存、排序/权限设置、本机订阅状态及持久 `device_id`；升级与写回时同时完整保留 `trusted_keys` 与 `device_id`（数据目录由原生层注入） |
-| `kite-herdr` | 领域 | 查找 herdr 并校验桥接、JSON API 客户端（agent 列表、事件、发消息、读屏、发按键）与 pane 模型 |
+| `kite-terminal` | 领域 | Herdr Core 探测、Kite Node 终端客户端及会话与终端模型 |
 | `kite-agent` | 领域 | 对话历史定位与解析、统一 Item/Block 与 Thread 模型、结构化聊天与有界附件传输、模型/额度/Skill/通知与状态行 `ActivityLine` 推导 |
 | `kite-stream` | 领域 | Sunshine 配对与会话管理、通过 `moonlight-common-c` 接收视频/音频帧并输出至 `MediaSink`、串流输入编码 |
 | `kite-app` | 应用 | 编排领域 crate：多主机独立工作区、连接与重连生命周期、带 revision 的快照与增量推送、唯一 tokio 运行时；可选 `host-node` 特性承载主机节点与 MCP/ACP CLI |
 | `kite-ffi` | 边界 | 唯一对外客户端库：UniFFI 导出、Windows 进程内 C ABI、Android JNI 与 Apple/Windows C 媒体通道、平台日志初始化；**不得包含业务逻辑** |
 | `kite-node` | 可执行入口 | Linux/macOS 主机节点可执行入口，调用 `kite-app::host_node`，只负责参数与退出码 |
 | `kite-desktop` | 原生桌面展示 | Linux GTK 主机控制面板与托盘展示层，仅调用 `kite-node` 结构化 CLI，不引入 provider 或服务策略 |
-| `kite-setup` | 运维自举 | 零 Bun/Python 前置依赖的独立单文件部署器：自动拉取校验 Bun / Herdr / Sunshine 与 GitHub Release `kite-host` 归档包、自动配置 X11/VA-API/uinput 与免浏览器 PIN 配对凭据、执行 `kite-node` 热升级、纳管 `kite-acp.service` 与 Tailscale 免密钥 `peers.json`，并内置可选自托管 Outline 知识库栈（Docker + Tailscale HTTPS + 知识幂等导入 + 原生 `knowledge` MCP v2：`list_index` / `search` / `read` / `submit` / `deprecate`、纯 Rust 本地 CJK BM25+RRF 混合检索缓存、写前重复拦截与 `dream` 离线整理，见 [RFC 0039](../../rfcs/0039-shared-memory-v2.md)） |
+| `kite-setup` | 运维自举 | 零 Bun/Python 前置依赖的独立单文件部署器：自动拉取校验 Bun / Herdr Core / Sunshine 与 GitHub Release `kite-host` 归档包、自动配置 X11/VA-API/uinput 与免浏览器 PIN 配对凭据、执行 `kite-node` 热升级、纳管 `kite-acp.service` 与 Tailscale 免密钥 `peers.json`，并内置可选自托管 Outline 知识库栈（Docker + Tailscale HTTPS + 知识幂等导入 + 原生 `knowledge` MCP v2：`list_index` / `search` / `read` / `submit` / `deprecate`、纯 Rust 本地 CJK BM25+RRF 混合检索缓存、写前重复拦截、`dream` 离线整理与 `auto-dream` 跨机增量会话抽取/定时归并，见 [RFC 0039](../../rfcs/0039-shared-memory-v2.md)） |
 | `uniffi-bindgen` | 构建工具 | 从编译产物生成 Kotlin / Swift 绑定（每次构建生成，不提交仓库） |
 
 ### 2.3 允许的内部依赖
@@ -82,10 +82,10 @@ target/                  构建输出（不提交）
 | `kite-auth` | 无 |
 | `kite-ssh` | `kite-auth` |
 | `kite-store` | 无 |
-| `kite-herdr` | `kite-ssh` |
-| `kite-agent` | `kite-ssh`、`kite-herdr` |
+| `kite-terminal` | `kite-ssh` |
+| `kite-agent` | `kite-ssh`、`kite-terminal` |
 | `kite-stream` | `kite-ssh` |
-| `kite-app` | `kite-auth`、`kite-ssh`、`kite-store`、`kite-herdr`、`kite-agent`、`kite-stream` |
+| `kite-app` | `kite-auth`、`kite-ssh`、`kite-store`、`kite-terminal`、`kite-agent`、`kite-stream` |
 | `kite-ffi` | 仅 `kite-app` |
 | `kite-node` | 仅 `kite-app`（`features = ["host-node"]`） |
 | `kite-desktop` | 无内部依赖 |
@@ -105,7 +105,7 @@ target/                  构建输出（不提交）
 - **超时**：所有网络、SSH 和 IPC 操作必须带明确超时。
 - **日志**：使用 `log` 宏；不得记录私钥（`ssh-ed25519`、`sunshine-identity`）、token、口令或对话内容（允许记录主机地址、主机公钥指纹与 `device_id`）；`info` 级别只记录状态变化。
 - **文案**：Rust 中不得包含面向用户的 UI 文案；`Display` 仅用于英文诊断日志。
-- **测试**：基础层与领域层测试不得依赖外网或真实远端主机；SSH 测试使用进程内测试服务端（参照 [ssh_check.rs](../../crates/kite-herdr/tests/ssh_check.rs)）。
+- **测试**：基础层与领域层测试不得依赖外网或真实远端主机；SSH 测试使用进程内测试服务端（参照 [ssh_check.rs](../../crates/kite-terminal/tests/ssh_check.rs)）。
 
 ---
 

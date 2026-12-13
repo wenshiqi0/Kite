@@ -83,7 +83,7 @@ const state: Record<string, unknown> = {
     "NOTIFY_SOCKET",
     "LISTEN_FDS",
     "CODEX_THREAD_ID",
-    "HERDR_ENV",
+    "HC_SESSION",
   ].some((key) => key in process.env),
 };
 api.gtk_window_set_title(window, ptr(text("Kite owned desktop API validation")));

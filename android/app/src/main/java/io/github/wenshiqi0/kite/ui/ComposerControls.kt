@@ -16,6 +16,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -23,6 +24,22 @@ import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.*
 
 private const val SPEED_SETTING = "service_tier"
+
+@Composable
+internal fun ModelSettingsDialog(onClose: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(stringResource(R.string.chat_model_settings)) },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                content = content,
+            )
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.dismiss)) } },
+    )
+}
 
 @Composable
 fun ComposerSettings(vm: HostCheckViewModel, agent: AgentInfo?, composer: ComposerInfo?, supported: Boolean = composer != null) {
@@ -52,38 +69,73 @@ fun HarnessModelChoices(composer: ComposerInfo, enabled: Boolean, selectSpeed: (
     val speed = composer.settings.find { it.id == SPEED_SETTING }
     var models by remember(composer.model) { mutableStateOf(false) }
     var efforts by remember(composer.model) { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f, fill = false)) {
-            TextButton(onClick = { models = true }, enabled = enabled, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
-                Text(model?.name ?: composer.model, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                ProductIcon(Mark.Chevron, modifier = Modifier.padding(start = 4.dp).size(13.dp))
+    Column(Modifier.fillMaxWidth()) {
+        Box {
+            OutlinedButton(
+                onClick = { models = true },
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = KiteColors.Surface,
+                    contentColor = KiteColors.Text,
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = model?.name?.takeIf { it.isNotBlank() } ?: composer.model,
+                    modifier = Modifier.weight(1f),
+                    fontSize = 16.sp,
+                    lineHeight = 22.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                ProductIcon(Mark.Chevron, modifier = Modifier.padding(start = 8.dp).size(16.dp))
             }
             DropdownMenu(models, { models = false }) {
                 composer.models.forEach { option ->
-                    DropdownMenuItem(text = { Text(option.name, fontSize = 14.sp) }, trailingIcon = { if (option.model == composer.model) ProductIcon(Mark.Check, modifier = Modifier.size(17.dp)) }, onClick = {
-                        models = false
-                        select(option.model, composer.effort.takeIf { it in option.efforts } ?: option.defaultEffort)
-                    })
+                    DropdownMenuItem(
+                        text = { Text(option.name.ifBlank { option.model }, fontSize = 14.sp) },
+                        trailingIcon = {
+                            if (option.model == composer.model) ProductIcon(Mark.Check, modifier = Modifier.size(17.dp))
+                        },
+                        onClick = {
+                            models = false
+                            select(option.model, composer.effort.takeIf { it in option.efforts } ?: option.defaultEffort)
+                        },
+                    )
                 }
             }
         }
-        if (!model?.efforts.isNullOrEmpty()) {
-            Text("·", color = KiteColors.Line, modifier = Modifier.padding(horizontal = 2.dp))
-            Box {
-                TextButton(onClick = { efforts = true }, enabled = enabled, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
-                    Text(effortLabel(composer.effort), fontSize = 12.sp)
-                    ProductIcon(Mark.Chevron, modifier = Modifier.padding(start = 4.dp).size(13.dp))
-                }
-                DropdownMenu(efforts, { efforts = false }) {
-                    model?.efforts?.forEach { effort ->
-                        DropdownMenuItem(text = { Text(effortLabel(effort)) }, trailingIcon = { if (effort == composer.effort) ProductIcon(Mark.Check, modifier = Modifier.size(17.dp)) }, onClick = { efforts = false; select(composer.model, effort) })
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (model != null && model.efforts.isNotEmpty()) {
+                Box {
+                    TextButton(
+                        onClick = { efforts = true },
+                        enabled = enabled,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text(effortLabel(composer.effort), fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
+                        ProductIcon(Mark.Chevron, modifier = Modifier.padding(start = 4.dp).size(13.dp))
+                    }
+                    DropdownMenu(efforts, { efforts = false }) {
+                        model.efforts.forEach { effort ->
+                            DropdownMenuItem(
+                                text = { Text(effortLabel(effort)) },
+                                trailingIcon = {
+                                    if (effort == composer.effort) ProductIcon(Mark.Check, modifier = Modifier.size(17.dp))
+                                },
+                                onClick = {
+                                    efforts = false
+                                    select(composer.model, effort)
+                                },
+                            )
+                        }
                     }
                 }
             }
-        }
-        if (speed != null) {
-            Text("·", color = KiteColors.Line, modifier = Modifier.padding(horizontal = 2.dp))
-            ModelSpeedMenu(composer.model, speed, enabled, selectSpeed)
+            if (speed != null) {
+                ModelSpeedMenu(composer.model, speed, enabled, selectSpeed)
+            }
         }
     }
 }
@@ -94,7 +146,11 @@ private fun ModelSpeedMenu(model: String, speed: SessionSettingInfo, enabled: Bo
     val current = speed.options.firstOrNull { it.value == speed.currentValue }
     Box {
         TextButton(onClick = { expanded = true }, enabled = enabled, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
-            Text(stringResource(R.string.composer_speed, speedLabel(speed.currentValue, current?.name ?: speed.name)), fontSize = 12.sp)
+            Text(
+                stringResource(R.string.composer_speed, speedLabel(speed.currentValue, current?.name ?: speed.name)),
+                fontSize = 13.sp,
+                modifier = Modifier.weight(1f, fill = false),
+            )
             ProductIcon(Mark.Chevron, modifier = Modifier.padding(start = 4.dp).size(13.dp))
         }
         DropdownMenu(expanded, { expanded = false }) {

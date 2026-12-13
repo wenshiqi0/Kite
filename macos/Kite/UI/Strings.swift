@@ -25,7 +25,8 @@ func sessionStatusLabel(_ status: String, connection: ConnectionStatus) -> Strin
     case "idle": "session_idle"
     case "failed", "error": "session_failed"
     case "saved": "session_saved"
-    case "stopped", "released": "session_stopped"
+    case "stopped": "session_stopped"
+    case "released": "session_released"
     default: "session_unknown"
     }
     return tr(key)
@@ -42,4 +43,194 @@ func sessionStatusColor(_ status: String, connection: ConnectionStatus) -> Color
     case "failed", "error": return .red
     default: return .gray
     }
+}
+
+func noticeKindLabel(_ kind: AgentNoticeKind) -> String {
+    switch kind {
+    case .completed: tr("notice_completed")
+    case .attention: tr("notice_attention")
+    case .question: tr("notice_question")
+    case .failed: tr("notice_failed")
+    }
+}
+
+func noticeKindSymbol(_ kind: AgentNoticeKind) -> String {
+    switch kind {
+    case .completed: "checkmark.circle.fill"
+    case .attention: "hand.raised.fill"
+    case .question: "questionmark.bubble.fill"
+    case .failed: "exclamationmark.triangle.fill"
+    }
+}
+
+func noticeKindColor(_ kind: AgentNoticeKind) -> Color {
+    switch kind {
+    case .completed: .green
+    case .attention, .question: .orange
+    case .failed: .red
+    }
+}
+
+func pendingActionKindLabel(_ kind: InboxPendingActionKind) -> String {
+    switch kind {
+    case .approval: tr("inbox_pending_approval")
+    case .question: tr("inbox_pending_question")
+    }
+}
+
+func pendingActionKindSymbol(_ kind: InboxPendingActionKind) -> String {
+    switch kind {
+    case .approval: "hand.raised.fill"
+    case .question: "questionmark.bubble.fill"
+    }
+}
+
+func desktopAgentStatusLabel(
+    sessionStatus: String?,
+    connection: ConnectionStatus,
+    hasApproval: Bool,
+    hasQuestion: Bool,
+    responsePhase: ResponsePhase
+) -> String {
+    guard connection == .connected else { return connectionLabel(connection) }
+    if hasApproval || sessionStatus == "blocked" { return tr("desktop_agent_status_approval") }
+    if hasQuestion || sessionStatus == "question" { return tr("desktop_agent_status_question") }
+    if sessionStatus == "working" || [.sending, .thinking, .tool, .responding].contains(responsePhase) {
+        return tr("desktop_agent_status_working")
+    }
+    if sessionStatus == "done" || sessionStatus == "completed" { return tr("desktop_agent_status_completed") }
+    if let sessionStatus, !sessionStatus.isEmpty {
+        return sessionStatusLabel(sessionStatus, connection: connection)
+    }
+    return tr("session_idle")
+}
+
+func desktopAgentStatusColor(
+    sessionStatus: String?,
+    connection: ConnectionStatus,
+    hasApproval: Bool,
+    hasQuestion: Bool,
+    responsePhase: ResponsePhase
+) -> Color {
+    guard connection == .connected else {
+        return connection == .failed ? .red : connection == .disconnected ? .gray : .orange
+    }
+    if hasApproval || hasQuestion || sessionStatus == "blocked" || sessionStatus == "question" { return .orange }
+    if sessionStatus == "working" || [.sending, .thinking, .tool, .responding].contains(responsePhase) { return .cyan }
+    if sessionStatus == "done" || sessionStatus == "completed" { return .green }
+    if sessionStatus == "failed" || sessionStatus == "error" { return .red }
+    return .gray
+}
+
+func formatDesktopHandoffDraft(
+    existingDraft: String,
+    activeWindowTitle: String?,
+    display: String?,
+    width: UInt32?,
+    height: UInt32?,
+    screenshotAttached: Bool
+) -> String {
+    var lines: [String] = [tr("desktop_handoff_draft_header")]
+    if let window = activeWindowTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !window.isEmpty {
+        lines.append(String(format: tr("desktop_handoff_draft_window"), window))
+    }
+    if let display = display?.trimmingCharacters(in: .whitespacesAndNewlines), !display.isEmpty {
+        lines.append(String(format: tr("desktop_handoff_draft_display"), display))
+    }
+    if let width, let height, width > 0, height > 0 {
+        lines.append(String(format: tr("desktop_handoff_draft_resolution"), Int(width), Int(height)))
+    }
+    lines.append(tr(screenshotAttached ? "desktop_handoff_draft_screenshot_attached" : "desktop_handoff_draft_no_screenshot"))
+    let block = lines.joined(separator: "\n")
+    let trimmed = existingDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return block }
+    return existingDraft + "\n\n" + block
+}
+
+func terminalBackendLabel(_ backend: TerminalBackendKind) -> String {
+    switch backend {
+    case .herdrCore: tr("terminal_backend_herdr_core")
+    case .none: tr("terminal_backend_none")
+    }
+}
+
+func terminalBackendColor(_ backend: TerminalBackendKind) -> Color {
+    switch backend {
+    case .herdrCore: .green
+    case .none: .mint
+    }
+}
+
+func memoryPressureLabel(_ pressure: HostMemoryPressure) -> String {
+    switch pressure {
+    case .normal: tr("control_room_pressure_normal")
+    case .warning: tr("control_room_pressure_warning")
+    case .critical: tr("control_room_pressure_critical")
+    case .unknown: tr("control_room_pressure_unknown")
+    }
+}
+
+func memoryPressureColor(_ pressure: HostMemoryPressure) -> Color {
+    switch pressure {
+    case .normal: .green
+    case .warning: .orange
+    case .critical: .red
+    case .unknown: .secondary
+    }
+}
+
+func accountUsageProviderName(_ id: String) -> String {
+    switch id.lowercased() {
+    case "codex": "Codex"
+    case "claude": "Claude"
+    case "antigravity": "Antigravity"
+    default: providerLabel(id)
+    }
+}
+
+func delegationPolicyLabel(_ policy: String?, inheritedFromParent: Bool) -> String? {
+    guard let raw = policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+        return nil
+    }
+    switch raw {
+    case "auto":
+        return tr(inheritedFromParent ? "delegation_policy_inherited_turbo" : "delegation_policy_auto")
+    case "isolated_auto":
+        return tr("delegation_policy_isolated_auto")
+    case "human_in_the_loop":
+        return tr("delegation_policy_hitl")
+    case "strict":
+        return tr("delegation_policy_strict")
+    default:
+        return nil
+    }
+}
+
+func delegationPolicyColor(_ policy: String?, inheritedFromParent: Bool) -> Color {
+    guard let raw = policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+        return .secondary
+    }
+    switch raw {
+    case "auto":
+        return inheritedFromParent ? .orange : .orange
+    case "isolated_auto":
+        return .mint
+    case "human_in_the_loop":
+        return .cyan
+    case "strict":
+        return .secondary
+    default:
+        return .secondary
+    }
+}
+
+func formatHandoffOriginBadge(machine: String?, provider: String) -> String {
+    let source = [
+        machine?.trimmingCharacters(in: .whitespacesAndNewlines),
+        provider.isEmpty ? nil : providerLabel(provider)
+    ]
+    .compactMap { $0 }
+    .filter { !$0.isEmpty }
+    .joined(separator: " · ")
+    return String(format: tr("session_handoff_origin_badge"), source.isEmpty ? tr("untitled_session") : source)
 }

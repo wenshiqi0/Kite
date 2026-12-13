@@ -51,7 +51,6 @@ import io.noties.markwon.core.spans.EmphasisSpan
 import io.noties.markwon.core.spans.CodeSpan
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TableAwareMovementMethod
-import io.noties.markwon.ext.tables.TablePlugin
 import io.noties.markwon.ext.tasklist.TaskListPlugin
 import io.noties.markwon.movement.MovementMethodPlugin
 import io.github.wenshiqi0.kite.core.AttachmentInfo
@@ -103,6 +102,8 @@ fun markdownLabel(context: Context, source: String): AnnotatedString {
 
 class MarkdownTextView(context: Context) : TextView(context) {
     private val markdown = MarkdownRenderer.get(context)
+    private var tableRows = emptyArray<MarkdownTableRow>()
+    private var widthLimit = 0
     private var source: String? = null
     private var renderedSource: String? = null
     private var streaming = false
@@ -139,11 +140,34 @@ class MarkdownTextView(context: Context) : TextView(context) {
         // The response phase can change while the visible Markdown stays identical.
         // Retain the selectable text and its layout across those updates.
         if (renderedSource == rendered) return
-        markdown.setMarkdown(this, rendered)
+        val parsed = markdown.toMarkdown(rendered)
+        tableRows = parsed.getSpans(0, parsed.length, MarkdownTableRow::class.java)
+        // setText can immediately lay out the new spans. Use the previous constraint,
+        // since the last message in this recycled view may have been a single word.
+        if (tableRows.isNotEmpty() && widthLimit > 0) measureTables()
+        markdown.setParsedMarkdown(this, parsed)
         renderedSource = rendered
         (text as? Spanned)?.let { body ->
             body.getSpans(0, body.length, CompactCodeSpan::class.java).forEach { it.drawCompactBackground = true }
         }
+    }
+
+    private fun measureTables() {
+        val available = widthLimit - compoundPaddingLeft - compoundPaddingRight
+        for (row in tableRows) row.measure(available, paint)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        widthLimit = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) {
+            resources.displayMetrics.widthPixels
+        } else MeasureSpec.getSize(widthMeasureSpec)
+        if (tableRows.isEmpty()) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            return
+        }
+        // A table needs the bubble's width even if its only other content is a short title.
+        measureTables()
+        super.onMeasure(MeasureSpec.makeMeasureSpec(widthLimit, MeasureSpec.EXACTLY), heightMeasureSpec)
     }
 
     internal fun openAttachment(index: Int) {
@@ -243,13 +267,7 @@ object MarkdownRenderer {
     private fun create(context: Context): Markwon = Markwon.builder(context)
         .usePlugin(StrikethroughPlugin.create())
         .usePlugin(TaskListPlugin.create(0xFF9BBEF5.toInt(), 0xFF9AA4B1.toInt(), 0xFF102039.toInt()))
-        .usePlugin(TablePlugin.create { it
-            .tableBorderColor(0xFF343B44.toInt())
-            .tableCellPadding((8 * context.resources.displayMetrics.density).toInt())
-            .tableHeaderRowBackgroundColor(0xFF2C3138.toInt())
-            .tableEvenRowBackgroundColor(0xFF191C20.toInt())
-            .tableOddRowBackgroundColor(0xFF23272D.toInt())
-        })
+        .usePlugin(MarkdownTablePlugin(context))
         .usePlugin(MovementMethodPlugin.create(TableAwareMovementMethod.create()))
         .usePlugin(object : AbstractMarkwonPlugin() {
             override fun configureSpansFactory(builder: MarkwonSpansFactory.Builder) {

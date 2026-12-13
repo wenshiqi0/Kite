@@ -28,7 +28,9 @@ Bun.serve({
       const request = object(parse(String(body)));
       if (request.id === undefined) return;
       check(
-        ["initialize", "thread/loaded/list", "thread/read"].includes(String(request.method)),
+        ["initialize", "thread/loaded/list", "thread/read", "thread/list"].includes(
+          String(request.method),
+        ),
         "unexpected mutation",
       );
       const thread = object(request.params ?? {}).threadId;
@@ -49,7 +51,9 @@ Bun.serve({
                       },
                     },
                   }
-                : { data: threads },
+                : request.method === "thread/list"
+                  ? { data: [], nextCursor: null }
+                  : { data: threads },
         }),
       );
     },

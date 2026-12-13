@@ -13,6 +13,7 @@ import {
 } from "@kite/protocol";
 import { ACP_READ_LIMIT } from "@kite/protocol/acp";
 import { atomic, live, privateDir, readJson, startTicks } from "@kite/runtime";
+import { type FollowUps, readFollowUps } from "./acp-questions";
 import { catalogRoot, sessionDeleted } from "./catalog";
 
 export const acpStateDir = () => privateDir(join(catalogRoot(), "acp"));
@@ -26,6 +27,7 @@ export type TurnResult = {
   truncated: boolean;
   updatedAt: string;
   selection?: SessionSelection;
+  followUps?: FollowUps;
 };
 const RECENT_TURNS = 8;
 
@@ -55,7 +57,7 @@ export function boundedTurn(
   maxBytes: number,
   includeTools: boolean,
 ) {
-  const { tools, reply, selection: _selection, ...meta } = turn;
+  const { tools, reply, selection: _selection, followUps: _forms, ...meta } = turn;
   const result = {
     sessionId,
     ...meta,
@@ -114,14 +116,21 @@ export function recentTurns(record: SessionRecord, directory?: string): TurnResu
       updatedAt: row.updatedAt,
       tools: array(row.tools).map(object),
       ...(row.selection === undefined ? {} : { selection: sessionSelection(row.selection) }),
+      ...(row.followUps === undefined ? {} : { followUps: readFollowUps(row.followUps) }),
     };
   });
 }
 export function saveTurn(record: SessionRecord, turn: TurnResult, directory?: string): void {
   if (directory === undefined && sessionDeleted(record)) return;
-  const { sessionId: _, ...bounded } = boundedTurn(record.id, turn, ACP_READ_LIMIT, true);
+  const reserve = turn.followUps ? wireBytes(turn.followUps) + 128 : 0;
+  const { sessionId: _, ...bounded } = boundedTurn(record.id, turn, ACP_READ_LIMIT - reserve, true);
   atomic(fileFor(record.id, "-turns.json", directory), [
-    { ...bounded, selection: turn.selection, tools: bounded.tools ?? [] },
+    {
+      ...bounded,
+      selection: turn.selection,
+      followUps: turn.followUps,
+      tools: bounded.tools ?? [],
+    },
     ...recentTurns(record, directory)
       .filter((entry) => entry.turnId !== turn.turnId)
       .slice(0, RECENT_TURNS - 1),

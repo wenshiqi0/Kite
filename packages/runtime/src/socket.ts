@@ -21,20 +21,24 @@ export function requirePrivateSocket(path: string): void {
   );
 }
 export async function listening(path: string): Promise<boolean> {
+  return (await probeSocket(path)) === "open";
+}
+/** Destructive cleanup needs positive evidence of closure, even if a probe times out. */
+export async function probeSocket(path: string): Promise<"open" | "closed" | "unknown"> {
   return new Promise((resolve) => {
     const s = createConnection(path);
     const timer = setTimeout(() => {
       s.destroy();
-      resolve(false);
+      resolve("unknown");
     }, 500);
     s.once("connect", () => {
       clearTimeout(timer);
       s.destroy();
-      resolve(true);
+      resolve("open");
     });
-    s.once("error", () => {
+    s.once("error", (error: NodeJS.ErrnoException) => {
       clearTimeout(timer);
-      resolve(false);
+      resolve(error.code === "ENOENT" || error.code === "ECONNREFUSED" ? "closed" : "unknown");
     });
   });
 }

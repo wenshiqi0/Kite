@@ -16,9 +16,9 @@ export class Ply extends AcpAdapter {
   constructor(options: NativeOptions, promptTimeout = 3_600_000) {
     super(options, promptTimeout);
   }
-  async initialize(): Promise<this> {
+  async initialize(checkModels?: () => Promise<void>): Promise<this> {
     try {
-      const hello = await this.handshake("ply");
+      const [hello] = await Promise.all([this.handshake("ply"), checkModels?.()]);
       const caps = optionalObject(hello.agentCapabilities);
       const metadata = object(object(hello._meta).ply);
       this.models = array(metadata.models).map((value) => {
@@ -48,13 +48,21 @@ export class Ply extends AcpAdapter {
           "Ply session predates ACP; start a new ACP session",
         );
         const meta = acpSystemPromptMeta(caps, { cwd: this.options.cwd });
+        // Ply 0.1.0 rejects any external server with -32602 on both new
+        // and load. Negotiate before sending the non-idempotent request.
+        const mcp = optionalObject(caps.mcpCapabilities);
+        const rejectsExternal =
+          optionalObject(hello.agentInfo).version === "0.1.0" &&
+          mcp.http === false &&
+          mcp.sse === false &&
+          mcp.stdio !== true;
         const value = object(
           await this.rpc.call(
             saved ? "session/load" : "session/new",
             json({
               ...(saved ? { sessionId: saved } : {}),
               cwd: this.options.cwd,
-              mcpServers: kiteMcpServers(),
+              mcpServers: rejectsExternal ? [] : kiteMcpServers(),
               ...(meta ? { _meta: meta } : {}),
             }),
           ),

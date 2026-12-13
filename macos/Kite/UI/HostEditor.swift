@@ -7,14 +7,14 @@ struct HostDraft: Identifiable {
     var address = ""
     var port = "22"
     var username = NSUserName()
-    var herdr = ""
+    var terminalPath = ""
     var streamHost = ""
     var sunshinePort = "47989"
     init() {}
     init(_ host: HostRecord, alias: String?) {
         self.alias = alias ?? ""
         hostID = host.id; address = host.host; port = String(host.port); username = host.username
-        herdr = host.herdrPath ?? ""; streamHost = host.streamHost ?? ""; sunshinePort = String(host.sunshinePort)
+        terminalPath = host.terminalPath ?? ""; streamHost = host.streamHost ?? ""; sunshinePort = String(host.sunshinePort)
     }
 }
 
@@ -33,7 +33,8 @@ struct HostEditor: View {
                 TextField(tr("ssh_port"), text: $draft.port)
                 TextField(tr("ssh_username"), text: $draft.username)
                 DisclosureGroup(tr("advanced")) {
-                    TextField(tr("herdr_path"), text: $draft.herdr)
+                    TextField(tr("terminal_path"), text: $draft.terminalPath)
+                    Text(tr("terminal_optional_hint")).font(.caption).foregroundStyle(.secondary)
                     TextField(tr("stream_address"), text: $draft.streamHost)
                     TextField(tr("sunshine_port"), text: $draft.sunshinePort)
                 }
@@ -48,7 +49,7 @@ struct HostEditor: View {
         guard !address.isEmpty, !username.isEmpty, let port = UInt16(draft.port), port > 0,
               let sunshine = UInt16(draft.sunshinePort), sunshine > 0 else { validation = tr("invalid_host"); return }
         let record = HostRecord(id: draft.hostID, host: address, port: port, username: username,
-            herdrPath: draft.herdr.isEmpty ? nil : draft.herdr, streamHost: draft.streamHost.isEmpty ? nil : draft.streamHost, sunshinePort: sunshine)
+            terminalPath: draft.terminalPath.isEmpty ? nil : draft.terminalPath, streamHost: draft.streamHost.isEmpty ? nil : draft.streamHost, sunshinePort: sunshine)
         let alias = draft.alias
         validation = nil
         saving = true
@@ -143,6 +144,11 @@ struct SessionEditor: View {
                 TextField(tr("session_title"), text: $title)
                 TextField(tr("working_directory"), text: $cwd)
             }.textFieldStyle(.roundedBorder).disabled(saving)
+            if !machine.isEmpty {
+                WorktreePickerSection(model: model, hostId: machine, selectedCwd: $cwd, collapsible: true)
+                    .id(machine)
+                    .disabled(saving)
+            }
             if failed {
                 Text(model.nativeError ?? tr("action_failed")).font(.caption).foregroundStyle(.orange).lineLimit(3)
             }
@@ -176,7 +182,7 @@ struct SessionEditor: View {
 }
 
 struct SettingsView: View {
-    static let windowSize = NSSize(width: 420, height: 420)
+    static let windowSize = NSSize(width: 420, height: 500)
 
     @Bindable var model: ClientModel
     var body: some View {
@@ -185,6 +191,10 @@ struct SettingsView: View {
                 Toggle(tr("clipboard_sync"), isOn: $model.clipboardEnabled)
                 Text(tr("clipboard_hint")).font(.caption).foregroundStyle(.secondary)
                 Toggle(tr("mute"), isOn: $model.muted)
+            }
+            Section(tr("notifications_settings")) {
+                Toggle(tr("notifications_enabled"), isOn: $model.notificationsEnabled)
+                Text(tr("notifications_hint")).font(.caption).foregroundStyle(.secondary)
             }
             Section(tr("device_identity")) {
                 Text(tr("identity_hint")).foregroundStyle(.secondary)

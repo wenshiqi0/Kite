@@ -58,7 +58,7 @@
 2. **三档权限策略校验**：
    - CLI/MCP 默认路由：本机核实的普通父会话采用 `human_in_the_loop`，已受 `strict` 限制的父派发会话保持该限制；外部父引用和独立会话以及原始 ACP 未指定策略的请求保持 `strict`。不凭血缘推断或传递自动权限档位。
    - `strict`：严格沿用 `allowCommands` 精确字符串匹配且 `raw.cwd === session.cwd`。
-   - `human_in_the_loop`：仅当主机启用通知链路或本地人类客户端可接管时生效；挂起请求保留原始 `nativeId` 与完整命令参数供客户端审批卡展示，不得自动降级为 `accept`。
+   - `human_in_the_loop` 在带 `delegation.parent` 的会话中由直接父任务逐项决定，不要求子任务所在主机有真人客户端。网关保留原始请求 ID，父任务检查完整参数后使用 `_kite/session/decide` 回传一次性决定。问题通过 `_kite/session/answer` 单独答复。父任务存疑或缺少授权时在自己的会话提问，再逐级回传。仅独立会话的人工交互依赖主机通知链路。
    - `isolated_auto`：必须同时满足“显式声明 `worktreeIsolated: true` + 服务端校验无其他活跃会话共享该 `cwd` + 目标 provider 自身支持并允许该权限档位”，任一条件不满足必须拒绝 `spawn`/`send`，不得静默回退到无限制权限。
 3. **写锁与并发防踩踏**：
    - 同一 `cwd` 上存在 `writeLock: true` 且状态为 `working` / `waiting_approval` / `waiting_question` 的会话时，拒绝新的 `writeLock: true` 会话（除非调用方显式指定不同 worktree 路径）。
@@ -84,12 +84,12 @@
   - `release` 拒绝释放运行中会话（除非 `forceCancel: true`），空闲会话确认落盘后释放 owner 且保留历史；
   - 超过每父会话 16 个子会话配额、越界路径、`read` 超字节上限均被正确拦截或截断。
 
-### 阶段 P1：血缘、人工审批冒泡与客户端收纳
+### 阶段 P1：血缘、父任务决策与客户端收纳
 
 - **Rust 单测**（`cargo test`）：`SessionDelegation` 序列化兼容旧目录、`AssociatedTask` 合并 Codex 原生后代与跨供应商派生会话、离线主机不误标为运行中、点击通知仅导航不自动审批。
 - **真实跨供应商联调验收**（本机 `wen-h255` 与/或 `wen-mini`，真实启用两个不同 provider，如 Antigravity ↔ Codex 或 Codex ↔ Ply）：
   - 主会话派生子会话执行真实代码/测试任务，途中主会话模拟断线/重置上下文后，通过 `list` + `status` + `read` 恢复并验收真实工具退出码；
-  - 触发一次 `human_in_the_loop` 审批，验证通知送达客户端、人类批准后远端继续完成、主 Agent 通过 `wait_any` 感知完成；
+  - 触发一次子任务审批，验证直接父任务通过 `wait_any` 收到请求且用户端无子任务通知。父任务通过 `decide` 回传决定后验证远端继续执行。
   - 结束后调用 `release`，确认目标主机子会话 owner 进程退出、内存回落且会话历史仍可在 Kite 查看。
 
 ### 阶段 P2：隔离协作与对称扩展

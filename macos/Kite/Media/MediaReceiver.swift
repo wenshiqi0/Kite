@@ -236,8 +236,10 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard canSendRemoteKeys else { return super.performKeyEquivalent(with: event) }
-        // A local escape hatch always stays available.
-        if event.modifierFlags.contains([.command, .option]), event.keyCode == 13 {
+        // Local escape hatches (Cmd+Opt+W or Cmd+Shift+D) always stay available.
+        let leaveByWatch = event.modifierFlags.contains([.command, .option]) && event.keyCode == 13
+        let leaveByDesktopToggle = event.modifierFlags.contains([.command, .shift]) && event.keyCode == 2
+        if leaveByWatch || leaveByDesktopToggle {
             resetInput(); receiver.leaveOperation?(); return true
         }
         keyDown(with: event); return true

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, type StatsFs, statfsSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 import { type ObjectValue, RUNTIME_DEFAULTS } from "@kite/protocol";
 import { home } from "@kite/runtime";
@@ -25,21 +25,22 @@ const CODEX_DEFAULT_DESC = [
 
 const MAX_INDEX_ENTRIES = 20;
 const MAX_INDEX_BYTES = 3072;
+const LOW_DISK_GIB = 20;
 
 export const KITE_SHARED_MEMORY_PROMPT = [
-  "- Shared memory (`knowledge` MCP when available): Consult `list_index` or `search` before exploring recurring project conventions/pitfalls, and `read` before relying on or editing an entry.",
-  "- Shared memory write rules: Persist only durable, verified conclusions classified as `decision`, `pitfall`, `convention`, `environment`, `reference`, or time-bounded `project_state`, with a concrete `trigger`, concise `summary`, and verifiable `sources` (repo-relative path, portable `~/...`, commit, URL, or command/artifact evidence — never temp or `/Users/`/`/home/` paths) plus repo-relative `code_refs` when tied to code.",
-  "- Shared memory exclusions: Never record facts derivable from current source files or git history, raw debugging transcripts, unverified guesses, or placeholder sources such as `conversation` / `user`.",
-  "- Shared memory hygiene: Before creating a new entry, check `list_index` / `search`; prefer `read` + updating with `expected_revision`, or `supersedes` / `deprecate` over creating duplicate or conflicting entries.",
+  "- If `knowledge` MCP is available, use `list_index` or `search` before investigating recurring project conventions or pitfalls and before creating entries. `read` before relying on or editing an entry.",
+  "- Save only durable, verified conclusions as `decision`, `pitfall`, `convention`, `environment`, `reference` or time-bounded `project_state`. Prefer updates with `expected_revision`, `supersedes` or `deprecate` to duplicates.",
+  "- Give a concrete `trigger`, brief `summary`, verifiable `sources` (repo-relative path, `~/...`, commit, URL, command or artifact) and repo-relative `code_refs` for code. Exclude temporary paths, `/Users/`, `/home/` and placeholders like `conversation` or `user`.",
+  "- Never record facts derivable from source or git history, raw debug logs or guesses.",
 ].join("\n");
 
 export const KITE_SYSTEM_PROMPT = [
-  "You are running inside a Kite-managed session on this host.",
-  `- Subtasks and delegation: When the user asks to spawn, delegate, or run a subtask or child session, always use Kite session control v2 (\`kite acp spawn/send/status/wait/read/release\` or the \`kite_session_*\` MCP tools) rather than harness-local isolated subagents. Kite binds the active parent session automatically via \`KITE_SESSION_ID\` / \`CODEX_THREAD_ID\`. Subtasks default to \`${SUBTASK_DEFAULT_DESC}\` when omitted; \`codex\` defaults to \`${CODEX_DEFAULT_DESC}\`.`,
-  "- Host and desktop operations: Use Kite (`kite docs`, `kite status`, `kite sessions`, `kite desktop`, or the `kite_*` MCP tools) for host queries and configured Linux X11 desktop control.",
+  "You are in a Kite-managed session.",
+  "- Use `kite status`, `kite sessions`, `kite desktop` or `kite_*` MCP for host queries and Linux X11 control. Consult `kite docs desktop` or `kite docs collaboration` as needed.",
+  `- Delegate requested subtasks only via Kite v2 (\`kite acp\` or \`kite_session_*\`). Never launch harness-local subagents. Kite binds the parent via \`KITE_SESSION_ID\` or \`CODEX_THREAD_ID\`. Defaults are \`${SUBTASK_DEFAULT_DESC}\` for subtasks and \`${CODEX_DEFAULT_DESC}\` for Codex.`,
+  "- Monitor child wait/status. Only the immediate parent answers (`kite_session_answer`) or reviews (`kite_session_decide`). If unsure or unauthorized, ask in your own session first and relay the decision.",
+  "- Only the root asks the user. Prefer the provider's structured user-question tool for clarifications.",
   KITE_SHARED_MEMORY_PROMPT,
-  "- Clarifying questions: When asking the user to choose between options or clarify ambiguous requirements before acting, prefer the provider's structured user-question tool over plain-text option lists when available.",
-  "- Read `kite docs collaboration` or `kite docs desktop` on demand when detailed Kite CLI/MCP usage is needed.",
 ].join("\n");
 
 export interface AcpMcpServer {
@@ -55,6 +56,7 @@ export interface KitePromptOptions {
   homeDir?: string | undefined;
   exists?: ((path: string) => boolean) | undefined;
   readText?: ((path: string) => string | null) | undefined;
+  statfs?: ((path: string) => Pick<StatsFs, "blocks" | "bsize" | "bavail">) | undefined;
 }
 
 interface CachedKnowledgeEntry {
@@ -255,10 +257,27 @@ export function renderProjectMemoryIndex(options?: KitePromptOptions): string | 
   return lines.join("\n");
 }
 
-export function kiteSystemPrompt(options?: KitePromptOptions): string {
+function workspaceDiskWarning({ cwd, statfs = statfsSync }: KitePromptOptions): string | null {
+  if (!cwd) return null;
+  try {
+    // bavail excludes blocks reserved for privileged processes.
+    const { blocks, bsize, bavail } = statfs(cwd);
+    if (![blocks, bsize, bavail].every(Number.isSafeInteger)) return null;
+    if (blocks <= 0 || bsize <= 0 || bavail < 0 || bavail > blocks) return null;
+    return bavail * bsize <= LOW_DISK_GIB * 2 ** 30
+      ? `- WARNING — The workspace disk has ${LOW_DISK_GIB} GiB or less available.`
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function kiteSystemPrompt(options: KitePromptOptions = {}): string {
   const indexBlock = renderProjectMemoryIndex(options);
-  if (!indexBlock) return KITE_SYSTEM_PROMPT;
-  return `${KITE_SYSTEM_PROMPT}\n\n${indexBlock}`;
+  const prompt = indexBlock ? `${KITE_SYSTEM_PROMPT}\n\n${indexBlock}` : KITE_SYSTEM_PROMPT;
+  // Only a fixed warning may follow the cacheable instructions and memory index.
+  const warning = workspaceDiskWarning(options);
+  return warning ? `${prompt}\n${warning}` : prompt;
 }
 
 export function antigravitySystemPromptAppendSupported(capabilities: ObjectValue): boolean {
@@ -284,9 +303,9 @@ export function acpSystemPromptMeta(
   capabilities: ObjectValue,
   options?: KitePromptOptions,
 ): ObjectValue | undefined {
-  const meta = optionalObject(capabilities._meta);
-  const sp = optionalObject(meta.systemPrompt);
-  if (sp.append !== true && meta.systemPrompt !== true) return undefined;
+  const support = optionalObject(capabilities._meta).systemPrompt;
+  const append = typeof support === "boolean" ? support : optionalObject(support).append;
+  if (append !== true) return undefined;
   return {
     systemPrompt: {
       mode: "append",

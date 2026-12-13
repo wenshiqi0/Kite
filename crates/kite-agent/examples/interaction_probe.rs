@@ -4,8 +4,8 @@ use kite_agent::{
     history,
     interaction::{Activity, Answer},
 };
-use kite_herdr::api::Api;
 use kite_ssh::{Session, Target};
+use kite_terminal::api::Api;
 use std::{sync::Arc, time::Duration};
 
 #[tokio::main]
@@ -41,8 +41,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?,
     );
-    let checked = kite_herdr::check_api_bridge(&ssh, None).await?;
-    let api = Api::new(ssh.clone(), &checked.herdr_path);
+    let checked = kite_terminal::check_herdr_core(&ssh, None).await?;
+    let api = Api::new(ssh.clone(), &checked.terminal_path);
     let agent = api
         .agents()
         .await?

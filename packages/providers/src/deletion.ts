@@ -36,23 +36,16 @@ import {
   sessionLock,
 } from "./catalog";
 import { api, backendRpc, ownerLock, readRegistry, registryPath, sameReference } from "./codex";
+import { codexThread } from "./codex-storage";
 import { harnessDirectory, harnessInfo, newHarnessThread } from "./harness";
+import { sessionForUpdate } from "./retired-owner";
+import { detectTerminalBackend, isDirectCodexHandle } from "./terminal-backend";
 
 export interface SessionTerminator {
   ownerLock(record: SessionRecord): string;
   sharesOwner(record: SessionRecord, other: SessionRecord): boolean;
   isDetached?(record: SessionRecord, peers: SessionRecord[]): Promise<boolean>;
   terminate(record: SessionRecord, peers: SessionRecord[]): Promise<Reference | undefined>;
-}
-function codexThread(record: SessionRecord): string | undefined {
-  const ref = record.reference;
-  return record.provider === "codex" &&
-    ref?.source === "herdr:codex" &&
-    ref.agent === "codex" &&
-    ref.kind === "id" &&
-    UUID.test(ref.value)
-    ? ref.value
-    : undefined;
 }
 async function detachedCodex(record: SessionRecord, peers: SessionRecord[]): Promise<boolean> {
   const thread = codexThread(record);
@@ -204,7 +197,7 @@ async function terminateTerminal(
   owner?: OwnerIdentity,
 ): Promise<void> {
   const pane = record.pane_id;
-  if (!pane) return;
+  if (!pane || detectTerminalBackend(binary) === "none" || isDirectCodexHandle(pane)) return;
   let info: ObjectValue;
   try {
     info = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
@@ -212,6 +205,7 @@ async function terminateTerminal(
     if (error instanceof Error && error.message.includes("not_found")) return;
     throw error;
   }
+  check(info.foreground_known !== false, "terminal foreground is not confirmed");
   if (info.foreground_process_group_id === info.shell_pid) return;
   const agents = array((await api(binary, "agent.list", {})).agents).map(object);
   check(
@@ -292,7 +286,7 @@ export function sessionTerminators(binary: string): Record<Provider, SessionTerm
         check(ownedByRecord, "session backend is shared or its thread changed");
         if (!record.reference && loaded.length === 1)
           reference = {
-            source: "herdr:codex",
+            source: "kite:codex",
             agent: "codex",
             kind: "id",
             value: string(loaded[0]),
@@ -398,7 +392,7 @@ export async function sessionDelete(
   adapters: Partial<Record<Provider, SessionTerminator>> = sessionTerminators(binary),
 ): Promise<Catalog> {
   return locked(sessionLock(id), async () => {
-    const saved = (await catalogRead()).sessions.find((r) => r.id === id);
+    const saved = await sessionForUpdate(id);
     if (!saved) return catalogRead();
     const record = deletionTarget(saved);
     const adapter = adapters[record.provider];

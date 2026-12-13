@@ -18,19 +18,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var workspace: WorkspaceStatusItem?
     private var desktopWindow: NSWindowController?
     private weak var workspaceBeforeDesktop: NSWindow?
+    private var controlRoomWindow: NSWindowController?
     private var hostWindow: NSWindowController?
     private var settingsWindow: NSWindowController?
+    private var windowKeyObserver: NSObjectProtocol?
     private var terminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         installMainMenu()
-        workspace = WorkspaceStatusItem(content: WorkspaceView(
+        let statusItem = WorkspaceStatusItem(content: WorkspaceView(
             model: model,
             openDesktop: { [weak self] in self?.showDesktop() },
             openLocalHost: { [weak self] in self?.showLocalHost() },
-            openSettings: { [weak self] in self?.showSettings() }
+            openSettings: { [weak self] in self?.showSettings() },
+            openDesktopOperate: { [weak self] in self?.showDesktopAndToggleOperate() },
+            openControlRoom: { [weak self] in self?.showControlRoom() }
         ))
+        workspace = statusItem
+        model.onBadgeChange = { [weak statusItem] pending, unread in
+            statusItem?.updateBadge(pendingCount: pending, unreadCount: unread)
+        }
+        model.onRequestFocusWorkspace = { [weak self] in
+            self?.focusWorkspace()
+        }
+        model.isWorkspaceSessionVisible = { [weak self] hostId, sessionId in
+            guard let self,
+                  self.workspace?.isWorkspaceFocused == true,
+                  self.model.isViewingConversation else { return false }
+            return self.model.snapshot?.selectedHost == hostId
+                && self.model.snapshot?.selectedSession == sessionId
+        }
+        windowKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard (note.object as? NSWindow)?.identifier == WorkspaceStatusItem.windowID else { return }
+                self?.model.workspaceVisibilityChanged()
+            }
+        }
         // These tasks belong to the app, so hiding the menu bar panel cannot
         // cancel initialization, connection recovery or clipboard monitoring.
         startup = Task {
@@ -49,7 +77,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func showDesktop() {
         if desktopWindow == nil {
             desktopWindow = makeWindow(title: tr("remote_desktop"), name: "KiteDesktop", size: NSSize(width: 1100, height: 740),
-                                       content: DesktopWindow(model: model).preferredColorScheme(.dark))
+                                       content: DesktopWindow(model: model, returnToChat: { [weak self] in
+                                           self?.focusChatFromDesktop()
+                                       }).preferredColorScheme(.dark))
             desktopWindow?.window?.delegate = self
         }
         if desktopWindow?.window?.isKeyWindow != true {
@@ -58,6 +88,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         show(desktopWindow)
         model.startDesktop()
+    }
+
+    func showDesktopAndToggleOperate() {
+        let alreadyFocused = desktopWindow?.window?.isKeyWindow == true && desktopWindow?.window?.isVisible == true
+        if !alreadyFocused {
+            showDesktop()
+        }
+        guard model.snapshot?.desktop.status == .streaming else { return }
+        if desktopWindow?.window?.isKeyWindow == true {
+            model.gainedFocus()
+        }
+        model.takeover(!model.desktopOperating)
+    }
+
+    func focusWorkspace() {
+        workspace?.showWorkspace()
+    }
+
+    func focusChatFromDesktop() {
+        model.takeover(false)
+        workspace?.showWorkspace()
+    }
+
+    @objc func toggleDesktopShortcut() {
+        if desktopWindow?.window?.isKeyWindow == true && desktopWindow?.window?.isVisible == true {
+            if model.snapshot?.desktop.status == .streaming {
+                model.takeover(!model.desktopOperating)
+            } else {
+                focusChatFromDesktop()
+            }
+        } else {
+            showDesktop()
+        }
     }
 
     func windowDidBecomeKey(_ notification: Notification) { model.gainedFocus() }
@@ -75,6 +138,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                   NSApp.isActive, NSApp.keyWindow == nil, NSApp.modalWindow == nil else { return }
             workspace.makeKey()
         }
+    }
+
+    @objc func showControlRoom() {
+        if controlRoomWindow == nil {
+            controlRoomWindow = makeWindow(title: tr("control_room_title"), name: "KiteControlRoom", size: NSSize(width: 700, height: 620),
+                                           content: ControlRoomView(model: model, showsCloseButton: false).preferredColorScheme(.dark))
+        }
+        show(controlRoomWindow)
     }
 
     @objc func showLocalHost() {
@@ -125,6 +196,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         let app = addMenu("Kite")
+        let controlRoom = app.addItem(withTitle: tr("control_room_title"), action: #selector(showControlRoom), keyEquivalent: "r")
+        controlRoom.target = self
+        controlRoom.keyEquivalentModifierMask = [.command, .shift]
         app.addItem(withTitle: tr("settings"), action: #selector(showSettings), keyEquivalent: ",").target = self
         app.addItem(withTitle: tr("local_host"), action: #selector(showLocalHost), keyEquivalent: "").target = self
         app.addItem(.separator())
@@ -142,6 +216,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         let connection = addMenu(tr("connection"))
         connection.addItem(withTitle: tr("disconnect"), action: #selector(disconnect), keyEquivalent: "").target = self
+        let desktop = connection.addItem(withTitle: tr("open_desktop"), action: #selector(toggleDesktopShortcut), keyEquivalent: "d")
+        desktop.target = self
+        desktop.keyEquivalentModifierMask = [.command, .shift]
+        let handoff = connection.addItem(withTitle: tr("session_handoff_action"), action: #selector(triggerSessionHandoff), keyEquivalent: "h")
+        handoff.target = self
+        handoff.keyEquivalentModifierMask = [.command, .shift]
         let watch = connection.addItem(withTitle: tr("watch"), action: #selector(watchDesktop), keyEquivalent: "w")
         watch.target = self
         watch.keyEquivalentModifierMask = [.command, .option]
@@ -150,9 +230,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func disconnect() { model.disconnect() }
     @objc private func watchDesktop() { model.takeover(false) }
+    @objc private func triggerSessionHandoff() { model.requestSessionHandoff() }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        item.action != #selector(disconnect) || model.connected || model.recovering
+        if item.action == #selector(disconnect) {
+            return model.connected || model.recovering
+        }
+        if item.action == #selector(toggleDesktopShortcut) {
+            return model.connected || desktopWindow?.window?.isVisible == true
+        }
+        if item.action == #selector(triggerSessionHandoff) {
+            return model.connected && model.selectedHost != nil && model.selectedSession != nil && !model.busy
+        }
+        return true
     }
 
     func applicationDidResignActive(_ notification: Notification) { model.lostFocus() }
@@ -160,6 +250,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
         terminating = true
+        if let windowKeyObserver {
+            NotificationCenter.default.removeObserver(windowKeyObserver)
+            self.windowKeyObserver = nil
+        }
         clipboard?.cancel()
         Task {
             await startup?.value

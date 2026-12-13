@@ -3,13 +3,12 @@
 
 use crate::{
     Result, SetupError, atomic_write,
-    deps::{ensure_bun, ensure_herdr},
+    deps::{ensure_bun, ensure_core},
     expand_tilde, extract_tar_gz, http_get_bytes, parse_sha256sums, random_hex, run_cmd,
     sha256_file,
     sunshine::{
-        DEFAULT_SUNSHINE_PORT, HERDR_UNIT_NAME, SunshineReport, SunshineSetupOptions,
+        DEFAULT_SUNSHINE_PORT, SunshineReport, SunshineSetupOptions,
         finalize_sunshine_after_host_install, prepare_sunshine_before_host_install,
-        render_herdr_unit,
     },
     tailscale::{TailscaleInspection, derive_short_alias, ensure_tailscale_ssh, inspect_tailscale},
     user_home, verify_sha256,
@@ -29,6 +28,7 @@ pub const DEFAULT_ACP_PORT: u16 = 49940;
 
 #[derive(Debug, Clone)]
 pub struct HostSetupOptions {
+    pub terminal_backend: String,
     pub repo: String,
     pub version: Option<String>,
     pub archive: Option<PathBuf>,
@@ -48,6 +48,7 @@ pub struct HostSetupOptions {
 impl Default for HostSetupOptions {
     fn default() -> Self {
         Self {
+            terminal_backend: "auto".into(),
             repo: DEFAULT_GITHUB_REPO.to_string(),
             version: None,
             archive: None,
@@ -75,9 +76,9 @@ pub struct HostSetupReport {
     pub bun_path: String,
     pub bun_version: String,
     pub bun_installed: bool,
-    pub herdr_path: String,
-    pub herdr_version: String,
-    pub herdr_installed: bool,
+    pub terminal_path: String,
+    pub terminal_version: String,
+    pub terminal_installed: bool,
     pub setup_binary: Option<String>,
     pub node_health: String,
     pub sunshine: Option<SunshineReport>,
@@ -354,7 +355,41 @@ fn self_install_setup_binary(home: &Path) -> Result<Option<PathBuf>> {
 pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
     let home = user_home()?;
     let (bun_path, bun_version, bun_installed) = ensure_bun(&home, false)?;
-    let (herdr_path, herdr_version, herdr_installed) = ensure_herdr(&home, false)?;
+    let saved = fs::read(home.join(".config/kite/node.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v["herdr"].as_str().map(PathBuf::from));
+    let configured = saved.as_deref().filter(|path| {
+        path.is_absolute()
+            && path.is_file()
+            && matches!(
+                path.file_name().and_then(|s| s.to_str()),
+                Some("hc" | "herdr-core")
+            )
+    });
+    let mode = match options.terminal_backend.as_str() {
+        "auto"
+            if saved
+                .as_ref()
+                .is_some_and(|p| p.as_os_str() == "none" || p.as_os_str().is_empty()) =>
+        {
+            "none"
+        }
+        "auto" | "hc" => "hc",
+        "none" => "none",
+        _ => {
+            return Err(SetupError::Config(
+                "terminal backend must be auto, hc or none".into(),
+            ));
+        }
+    };
+    let (terminal_path, terminal_version, terminal_installed) = match (mode, configured) {
+        ("none", _) => (PathBuf::from("none"), "disabled".into(), false),
+        (_, Some(path)) if options.terminal_backend == "auto" => {
+            (path.to_owned(), "existing".into(), false)
+        }
+        _ => ensure_core(&home)?,
+    };
 
     let setup_binary = if options.self_install {
         self_install_setup_binary(&home)?.map(|p| p.to_string_lossy().into_owned())
@@ -363,26 +398,10 @@ pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
     };
 
     let prepared_sunshine = if options.skip_sunshine {
-        let herdr_unit = home.join(".config/systemd/user").join(HERDR_UNIT_NAME);
-        if !herdr_unit.exists()
-            && !Path::new("/etc/systemd/user")
-                .join(HERDR_UNIT_NAME)
-                .exists()
-            && !Path::new("/usr/lib/systemd/user")
-                .join(HERDR_UNIT_NAME)
-                .exists()
-        {
-            atomic_write(
-                &herdr_unit,
-                render_herdr_unit(&herdr_path).as_bytes(),
-                0o644,
-            )?;
-        }
         None
     } else {
         Some(prepare_sunshine_before_host_install(
             &home,
-            &herdr_path,
             &SunshineSetupOptions {
                 force_install: false,
                 setup_input_rules: options.setup_sunshine_input,
@@ -416,6 +435,13 @@ pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
         let install_js = staging.join("install.js");
         let install_js_str = install_js.to_string_lossy().into_owned();
         let mut args = vec![install_js_str.as_str(), "--enable"];
+        let terminal_path = terminal_path.to_string_lossy();
+        args.extend([
+            "--terminal-backend",
+            mode,
+            "--terminal-path",
+            terminal_path.as_ref(),
+        ]);
         if options.migrate_node {
             args.push("--migrate-node");
         }
@@ -501,7 +527,7 @@ pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
             });
         if no_x11_display && only_sunshine_inactive {
             return Err(SetupError::Config(
-                "kite-node and Herdr are installed and active, but Sunshine could not start because no active X11 desktop session (`DISPLAY`) was detected; log in to your X11 desktop and re-run `kite-setup host`, or pass `--skip-sunshine` on a headless server".into(),
+                "kite-node is installed and active, but Sunshine could not start because no active X11 desktop session (`DISPLAY`) was detected; log in to your X11 desktop and re-run `kite-setup host`, or pass `--skip-sunshine` on a headless server".into(),
             ));
         }
         return Err(SetupError::Config(format!(
@@ -587,9 +613,9 @@ pub fn setup_host(options: &HostSetupOptions) -> Result<HostSetupReport> {
         bun_path: bun_path.to_string_lossy().into_owned(),
         bun_version,
         bun_installed,
-        herdr_path: herdr_path.to_string_lossy().into_owned(),
-        herdr_version,
-        herdr_installed,
+        terminal_path: terminal_path.to_string_lossy().into_owned(),
+        terminal_version,
+        terminal_installed,
         setup_binary,
         node_health,
         sunshine,

@@ -31,6 +31,7 @@ import {
   startTicks,
 } from "@kite/runtime";
 import { listening, nativeModelId, requestJson } from "@kite/runtime/socket";
+import { historyRows } from "./managed-history";
 import { connectNative } from "./native";
 export const HARNESS_STARTUP_TIMEOUT_EXIT = 124;
 export const harnessRoot = () => {
@@ -158,10 +159,14 @@ async function modelIds(
   return ids;
 }
 export async function connectHarness(provider: ManagedProvider, options: NativeOptions) {
-  const available =
-    provider === "antigravity" ? undefined : await modelIds(provider, options.model);
-  const native = await connectNative(provider, options);
+  // Validate the route alongside the local CLI handshake. Neither a new
+  // session nor a resume is allowed to race the model availability check.
+  let catalog: Set<string> | undefined;
+  const native = await connectNative(provider, options, async () => {
+    if (provider !== "antigravity") catalog = await modelIds(provider, options.model);
+  });
   try {
+    const available = catalog;
     if (available) {
       native.models = native.models.filter((r) => available.has(nativeModelId(r.model)));
       check(
@@ -258,6 +263,12 @@ export function harnessAgent(info: HarnessInfo, state: ObjectValue): ObjectValue
     launch_pending: false,
     interactive_ready: true,
     agent_session: { source: "kite:harness", agent: info.provider, kind: "id", value: info.thread },
+    runtime: {
+      backend: "kite_harness",
+      handle: terminal,
+      workspace_id: terminal,
+      owner_id: info.thread,
+    },
   };
 }
 export async function harnessAgents(records: SessionRecord[]): Promise<ObjectValue[]> {
@@ -267,7 +278,9 @@ export async function harnessAgents(records: SessionRecord[]): Promise<ObjectVal
     if (ref?.source !== "kite:harness") continue;
     try {
       const path = harnessDirectory(ref.value);
-      if (!(await listening(join(path, "owner.sock")))) continue;
+      const socket = join(path, "owner.sock");
+      // Passive inventory only. Lifecycle actions still require a definitive socket probe.
+      if (!existsSync(socket) || !(await listening(socket))) continue;
       result.push(
         harnessAgent(
           harnessInfo(readJson(join(path, "session.json"))),
@@ -351,7 +364,8 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
   });
   closeSync(log);
   child.unref();
-  for (let i = 0; i < 300; i++) {
+  const deadline = performance.now() + 30_000;
+  while (performance.now() < deadline) {
     if (child.exitCode === HARNESS_STARTUP_TIMEOUT_EXIT) break;
     check(
       child.exitCode === null && child.signalCode === null,
@@ -370,7 +384,7 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
       }
       return harnessAgent(info, object(readJson(join(path, "state.json"))));
     }
-    await sleep(100);
+    await sleep(40);
   }
   throw new Error(
     `Timed out waiting for ${record.provider} during session initialization. Check the host's network and proxy.`,
@@ -381,12 +395,7 @@ export function migrationContext(path: string): string | undefined {
   if (!existsSync(file)) return undefined;
   const raw = readFileSync(file);
   check(raw.length <= 2 * 1024 * 1024, "migration context exceeds limit");
-  const previous = raw
-    .toString()
-    .trim()
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => object(parse(line)).payload);
+  const previous = historyRows(raw.toString().split("\n"), true, true).map((row) => row.payload);
   const result = JSON.stringify(previous);
   check(Buffer.byteLength(result) <= 512 * 1024, "migration context exceeds limit");
   return result;

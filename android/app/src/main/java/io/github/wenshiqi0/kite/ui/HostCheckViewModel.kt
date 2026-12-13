@@ -22,10 +22,17 @@ import io.github.wenshiqi0.kite.core.AgentPauseStatus
 import io.github.wenshiqi0.kite.data.HostForm
 import io.github.wenshiqi0.kite.data.toForm
 import io.github.wenshiqi0.kite.data.cacheAttachment
+import io.github.wenshiqi0.kite.data.cacheAttachmentBytes
 import io.github.wenshiqi0.kite.core.UploadInfo
 import io.github.wenshiqi0.kite.core.QuestionInfo
 import io.github.wenshiqi0.kite.core.SessionInfo
 import io.github.wenshiqi0.kite.core.QuestionAnswerInfo
+import io.github.wenshiqi0.kite.core.CreateWorktreeRequestInfo
+import io.github.wenshiqi0.kite.core.ExecuteSessionHandoffRequestInfo
+import io.github.wenshiqi0.kite.core.SessionHandoffBriefInfo
+import io.github.wenshiqi0.kite.core.SessionHandoffResultInfo
+import io.github.wenshiqi0.kite.core.WorktreeInfo
+import io.github.wenshiqi0.kite.core.WorktreeInventoryInfo
 import io.github.wenshiqi0.kite.core.SwarmSnapshotInfo
 import io.github.wenshiqi0.kite.core.SwarmStatusInfo
 import io.github.wenshiqi0.kite.media.DesktopInput
@@ -62,6 +69,8 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         private set
     var updatingMemoryLimit by mutableStateOf(false)
         private set
+    var refreshingControlRoom by mutableStateOf(false)
+        private set
     var externalActivity by mutableStateOf(false)
     var inPip by mutableStateOf(false)
         private set
@@ -69,6 +78,8 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         private set
     var draft by mutableStateOf("")
     var copyingAttachments by mutableStateOf(false)
+        private set
+    var handoffInProgress by mutableStateOf(false)
         private set
     val sending: Boolean get() = engine.state.value?.selectedAgent?.let { "${engine.state.value?.selectedHost}/$it" in sendingAgents } ?: false
     val interrupting: Boolean get() = engine.state.value?.selectedAgent?.let { "${engine.state.value?.selectedHost}/$it" in interruptingAgents } ?: false
@@ -111,8 +122,15 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     var answeringQuestion by mutableStateOf(false)
         private set
     private val questionDrafts = androidx.compose.runtime.mutableStateMapOf<String, androidx.compose.runtime.snapshots.SnapshotStateMap<String, String>>()
-    var creatingAgent by mutableStateOf(false)
-        private set
+    private var newSessionTarget by mutableStateOf<NewSessionTarget?>(null)
+    val creatingAgent get() = newSessionTarget != null
+
+    fun canEditStartingDraft(host: String?, id: String?, provider: String?): Boolean {
+        val target = newSessionTarget
+        return if (target != null) target.ownsDraft(host, id, provider, draftAgent)
+        else host != null && id != null && draftAgent == "$host/$id"
+    }
+
     private var pendingConnectHost: String? = null
     private var lastConnection: ConnectionStatus? = null
     private var lastHost: String? = null
@@ -128,10 +146,11 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     private var autoDocked = false
     private var lastStatus: String? = null
     private var autoDesktop = true
+    private var pendingTakeoverOnStream = false
     private val seenComputerCalls = mutableSetOf<String>()
     var target by mutableLongStateOf(0L)
         private set
-    private var draftAgent: String? = null
+    private var draftAgent by mutableStateOf<String?>(null)
     private val agentDrafts = mutableMapOf<String, String>()
     private val sendingAgents = androidx.compose.runtime.mutableStateListOf<String>()
     private val interruptingAgents = androidx.compose.runtime.mutableStateListOf<String>()
@@ -169,19 +188,38 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                 if (state != null) {
                     if (lastHost != null && state.selectedHost != lastHost) {
                         layout = DesktopLayout.Closed;orientationRequest = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                        videoSuspended = false;fitVideo();hideTouchpad()
+                        videoSuspended = false;pendingTakeoverOnStream = false;fitVideo();hideTouchpad()
                     }
                     lastHost = state.selectedHost
                     if (lastConnection == ConnectionStatus.CONNECTED && state.connection == ConnectionStatus.RECONNECTING) {
+                        pendingTakeoverOnStream = false
                         releaseMouseButtons()
+                        releaseModifiers()
+                        hideTouchpad()
                         videoSuspended = showDesktop
                     }
                     if (lastConnection == ConnectionStatus.CONNECTED && state.connection != ConnectionStatus.CONNECTED && state.connection != ConnectionStatus.RECONNECTING) {
+                        pendingTakeoverOnStream = false
                         if (showDesktop) closeDesktop()
                     }
-                    if (lastConnection == ConnectionStatus.RECONNECTING && state.connection == ConnectionStatus.CONNECTED && videoSuspended && foreground && target != 0L && showDesktop) {
+                    if (lastConnection == ConnectionStatus.RECONNECTING && state.connection != ConnectionStatus.RECONNECTING && state.connection != ConnectionStatus.CONNECTED) {
+                        pendingTakeoverOnStream = false
                         videoSuspended = false
-                        retryDesktop()
+                        if (showDesktop) closeDesktop()
+                    }
+                    if (lastConnection == ConnectionStatus.RECONNECTING && state.connection == ConnectionStatus.CONNECTED) {
+                        pendingTakeoverOnStream = false
+                        val fallbackRetry = shouldFallbackRetryDesktopOnReconnect(
+                            previousConnection = lastConnection,
+                            currentConnection = state.connection,
+                            videoSuspended = videoSuspended,
+                            foreground = foreground,
+                            target = target,
+                            showDesktop = showDesktop,
+                            desktopStatus = state.desktop.status,
+                        )
+                        videoSuspended = false
+                        if (fallbackRetry) retryDesktop()
                     }
 
                     lastConnection = state.connection
@@ -198,6 +236,10 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                         if (agentDrafts.size > 32) agentDrafts.remove(agentDrafts.keys.first())
                     }
                     if (!state.desktop.takeover) { ctrlHeld = false; metaHeld = false; hideTouchpad();releaseMouseButtons() }
+                    if (shouldArmPendingTakeover(pendingTakeoverOnStream, state.connection, state.desktop.status, layout, foreground)) {
+                        pendingTakeoverOnStream = false
+                        takeOver(true)
+                    }
                     val status = state.agents.find { it.id == state.selectedAgent }?.status
                     if ((status == "blocked" && lastStatus != "blocked" || state.question != null) && layout == DesktopLayout.Floating) {
                         layout = DesktopLayout.Docked; autoDocked = true
@@ -250,6 +292,64 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
     }
+    fun markAllNotificationsRead() { engine.markAllNotificationsRead() }
+    fun openInboxTarget(hostId: String, sessionId: String) {
+        notificationRoute?.cancel()
+        val serial = ++noticeRouteSerial
+        engine.notificationNavigationActive = true
+        notificationRoute = viewModelScope.launch {
+            try {
+                withTimeout(180_000) {
+                    val initial = engine.state.filterNotNull().first { it.initialized }
+                    initial.hosts.find { it.id == hostId }?.let { form = it.toForm() }
+                    if (showDesktop && initial.selectedHost != hostId) closeDesktop()
+                    else if (layout == DesktopLayout.Fullscreen) returnToChat(false)
+                    autoDesktop = false
+                    val hostConnected = initial.hostConnections.any {
+                        it.hostId == hostId && it.connection == ConnectionStatus.CONNECTED
+                    }
+                    if (!hostConnected) {
+                        engine.ensureForeground()
+                        engine.core.connect(hostId)
+                        val connected = engine.state.filterNotNull().first {
+                            it.hostConnections.any { hc ->
+                                hc.hostId == hostId && hc.connection in listOf(
+                                    ConnectionStatus.CONNECTED,
+                                    ConnectionStatus.FAILED,
+                                    ConnectionStatus.AWAITING_TRUST,
+                                )
+                            }
+                        }
+                        val hostState = connected.hostConnections.firstOrNull { it.hostId == hostId }?.connection
+                        if (hostState == ConnectionStatus.AWAITING_TRUST) {
+                            engine.core.selectHost(hostId)
+                            settingsVisible = false
+                            hostEditorVisible = false
+                            return@withTimeout
+                        }
+                        check(hostState == ConnectionStatus.CONNECTED) {
+                            getApplication<Application>().getString(R.string.notice_connect_failed)
+                        }
+                    }
+                    engine.core.openWorkspaceSession(hostId, sessionId)
+                    engine.markSessionNotificationsRead(hostId, sessionId)
+                    settingsVisible = false
+                    hostEditorVisible = false
+                }
+            } catch (e: TimeoutCancellationException) {
+                localError = getApplication<Application>().getString(R.string.notice_open_failed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                localError = getApplication<Application>().getString(R.string.notice_open_failed) + "\n" + (e.message ?: e.javaClass.simpleName)
+            } finally {
+                if (noticeRouteSerial == serial) {
+                    engine.notificationNavigationActive = false
+                    engine.refreshAgentNotifications()
+                }
+            }
+        }
+    }
     fun openHostManager() {
         hostEditorVisible = false
         settingsVisible = true
@@ -281,7 +381,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             sunshinePort == null || sunshinePort.toInt() !in 6..65514 -> { localError = app.getString(R.string.error_sunshine_port); return null }
         }
         localError = null
-        return HostRecord(f.id,f.host,port,f.username,f.herdrPath.ifBlank{null},f.streamHost.ifBlank{null},sunshinePort)
+        return HostRecord(f.id,f.host,port,f.username,f.terminalPath.ifBlank{null},f.streamHost.ifBlank{null},sunshinePort)
     }
     fun saveHostProfile(){
         val host=validatedHost()?:return
@@ -297,6 +397,37 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             engine.core.connect(host.id)
             if(engine.state.value?.selectedHost==host.id&&engine.state.value?.connection==ConnectionStatus.CONNECTED){settingsVisible=false;hostEditorVisible=false;pendingConnectHost=null}
         }
+    }
+    fun connectHostById(hostId: String) {
+        engine.state.value?.hosts?.find { it.id == hostId }?.let(::connectSaved)
+    }
+    fun refreshControlRoom() {
+        if (refreshingControlRoom) return
+        refreshingControlRoom = true
+        engine.command {
+            try { engine.core.refreshControlRoom() }
+            finally { refreshingControlRoom = false }
+        }
+    }
+    suspend fun listWorktrees(hostId: String): WorktreeInventoryInfo =
+        engine.core.listWorktrees(hostId)
+    suspend fun createWorktree(hostId: String, request: CreateWorktreeRequestInfo): WorktreeInfo =
+        engine.core.createWorktree(hostId, request)
+    suspend fun removeWorktree(hostId: String, path: String, force: Boolean) {
+        engine.core.removeWorktree(hostId, path, force)
+    }
+    suspend fun prepareSessionHandoff(hostId: String, sessionId: String): SessionHandoffBriefInfo =
+        engine.core.prepareSessionHandoff(hostId, sessionId)
+    suspend fun executeSessionHandoff(request: ExecuteSessionHandoffRequestInfo): SessionHandoffResultInfo {
+        val result = engine.core.executeSessionHandoff(request)
+        if (!result.sent && result.initialDraft.isNotBlank()) {
+            val targetKey = "${result.hostId}/${result.sessionId}"
+            agentDrafts[targetKey] = result.initialDraft
+            if (draftAgent == targetKey) {
+                draft = result.initialDraft
+            }
+        }
+        return result
     }
     fun openHostDesktop(host: String) = engine.command {
         engine.core.selectHost(host)
@@ -327,12 +458,21 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     fun createSession(provider: String, cwd: String, title: String, hostId: String? = engine.state.value?.selectedHost) {
         val host=hostId?:return
         if (creatingAgent || sessionBusy) return
-        if (!canStartResourceAgent(engine.state.value?.hostConnections?.find { it.hostId == host }?.resources)) {
+        val workspace = engine.state.value?.hostConnections?.find { it.hostId == host } ?: return
+        if (!canStartResourceAgent(workspace.resources)) {
             localError = getApplication<Application>().getString(R.string.resource_new_sessions_paused)
             return
         }
-        creatingAgent = true; sessionBusy = true
-        engine.command { try { engine.core.createSession(host, provider, cwd, title) } finally { creatingAgent = false; sessionBusy = false } }
+        newSessionTarget = NewSessionTarget(host, provider, workspace.sessions.mapTo(mutableSetOf()) { it.id })
+        sessionBusy = true
+        engine.command {
+            try {
+                engine.core.createSession(host, provider, cwd, title)
+            } finally {
+                newSessionTarget = null
+                sessionBusy = false
+            }
+        }
     }
     fun openSession(id: String, hostId: String? = engine.state.value?.selectedHost) {
         val host=hostId?:return
@@ -510,7 +650,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     fun approve(pin: String) { val host=engine.state.value?.selectedHost?:return; engine.command { engine.core.approvePairing(host,pin) } }
     fun takeOver(enabled: Boolean) {
         val host=engine.state.value?.selectedHost?:return
-        if(!enabled){flushRemoteText?.invoke();hideTouchpad();releaseMouseButtons();releaseModifiers()}
+        if(!enabled){pendingTakeoverOnStream = false;flushRemoteText?.invoke();hideTouchpad();releaseMouseButtons();releaseModifiers()}
         engine.command { engine.core.setTakeover(host,enabled) }
     }
     fun openDesktop() {
@@ -518,6 +658,106 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         settingsVisible = false
         hostEditorVisible = false
         changeLayout(DesktopLayout.Floating)
+    }
+    fun takeOverDesktop() {
+        val state = engine.state.value ?: return
+        if (state.connection != ConnectionStatus.CONNECTED) return
+        autoDesktop = true
+        settingsVisible = false
+        hostEditorVisible = false
+        changeLayout(DesktopLayout.Fullscreen)
+        if (state.desktop.status == DesktopStatus.STREAMING) {
+            pendingTakeoverOnStream = false
+            takeOver(true)
+        } else {
+            pendingTakeoverOnStream = true
+        }
+    }
+    fun handoffDesktopToAgent(landscape: Boolean) {
+        if (handoffInProgress) return
+        val state = engine.state.value ?: return
+        val host = state.selectedHost ?: return
+        val sessionId = state.selectedSession
+        val agentId = state.selectedAgent
+        val providerId = state.agents.find { it.id == agentId }?.agent
+        val canAttachImage = agentId != null &&
+            state.providers.any { it.id == providerId && it.attachments } &&
+            state.composer.ready
+        fun sameTarget(): Boolean {
+            val current = engine.state.value ?: return false
+            return current.selectedHost == host &&
+                current.selectedSession == sessionId &&
+                current.selectedAgent == agentId
+        }
+        pendingTakeoverOnStream = false
+        exitTakeover()
+        handoffInProgress = true
+        viewModelScope.launch {
+            try {
+                val app = getApplication<Application>()
+                val handoff = if (state.connection == ConnectionStatus.CONNECTED) {
+                    try {
+                        engine.core.captureDesktopHandoff(host)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                if (!sameTarget()) return@launch
+                var attachedScreenshot = false
+                val png = handoff?.takeIf { it.available }?.screenshotPng?.takeIf { it.isNotEmpty() }
+                if (png != null && agentId != null && canAttachImage) {
+                    var cachedFile: java.io.File? = null
+                    try {
+                        val cached = cacheAttachmentBytes(
+                            context = app,
+                            bytes = png,
+                            name = "desktop-handoff-${handoff.capturedMs}.png",
+                            mime = "image/png",
+                        )
+                        cachedFile = java.io.File(cached.path)
+                        if (!sameTarget()) {
+                            cachedFile.delete()
+                            return@launch
+                        }
+                        engine.core.uploadAttachment(host, agentId, cached.path, cached.name, cached.mime, null)
+                        attachedScreenshot = true
+                    } catch (e: CancellationException) {
+                        cachedFile?.delete()
+                        throw e
+                    } catch (_: Exception) {
+                        cachedFile?.delete()
+                    }
+                }
+                if (!sameTarget()) return@launch
+                if (handoff != null) {
+                    val activeWindow = handoff.takeIf { it.available }?.activeWindowTitle
+                    draft = buildHandoffDraft(
+                        existingDraft = draft,
+                        activeWindowTitle = activeWindow,
+                        hintWithWindow = { title ->
+                            app.getString(
+                                if (attachedScreenshot) R.string.handoff_draft_with_window else R.string.handoff_draft_no_screenshot_with_window,
+                                title,
+                            )
+                        },
+                        genericHint = app.getString(
+                            if (attachedScreenshot) R.string.handoff_draft_generic else R.string.handoff_draft_no_screenshot,
+                        ),
+                    )
+                } else {
+                    localError = app.getString(R.string.handoff_failed)
+                }
+                returnToChat(landscape)
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                handoffInProgress = false
+            }
+        }
     }
     fun changeLayout(value: DesktopLayout, rotate: Boolean = true) {
         if (value == DesktopLayout.Closed) { closeDesktop(); return }
@@ -537,9 +777,10 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         changeLayout(if (landscape && beforeFullscreen == DesktopLayout.Split) DesktopLayout.Floating else beforeFullscreen)
     }
     fun rotateDesktop(landscape: Boolean) { orientationRequest = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }
-    fun closeDesktop() { val host=engine.state.value?.selectedHost?:return; orientationRequest = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED; autoDesktop = false; exitTakeover(); layout = DesktopLayout.Closed; fitVideo(); engine.command { engine.core.stopDesktop(host) } }
+    fun closeDesktop() { val host=engine.state.value?.selectedHost?:return; orientationRequest = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED; autoDesktop = false; pendingTakeoverOnStream = false; exitTakeover(); layout = DesktopLayout.Closed; fitVideo(); engine.command { engine.core.stopDesktop(host) } }
     fun fitVideo() { zoom = 1f; panMode = false }
     fun exitTakeover() {
+        pendingTakeoverOnStream = false
         flushRemoteText?.invoke()
         hideTouchpad()
         releaseMouseButtons()
@@ -562,7 +803,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         val id = target
         if (id != 0L && engine.state.value?.connection == ConnectionStatus.CONNECTED) engine.command { engine.core.startDesktop(host,id.toULong()) }
     }
-    fun onBackground(keepVideo: Boolean = false) { val host=engine.state.value?.selectedHost?:return; releaseMouseButtons(); foreground = false; if (showDesktop && !keepVideo) { videoSuspended = true; exitTakeover(); engine.command { engine.core.stopDesktop(host) } } }
+    fun onBackground(keepVideo: Boolean = false) { val host=engine.state.value?.selectedHost?:return; pendingTakeoverOnStream = false; releaseMouseButtons(); foreground = false; if (showDesktop && !keepVideo) { videoSuspended = true; exitTakeover(); engine.command { engine.core.stopDesktop(host) } } }
     fun onForeground() { foreground = true; if (engine.state.value?.connection == ConnectionStatus.CONNECTED && showDesktop && target != 0L && (videoSuspended || engine.state.value?.desktop?.status == DesktopStatus.IDLE)) { videoSuspended = false; retryDesktop() } }
     fun modifier(ctrl: Boolean) {
         flushRemoteText?.invoke()

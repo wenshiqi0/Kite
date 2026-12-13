@@ -39,9 +39,9 @@ final class MenuBarTests: XCTestCase {
         var state = try core.snapshot()
         state.initialized = true
         let host = HostRecord(id: "fixture", host: "before.fixture", port: 22, username: "fixture",
-                              herdrPath: nil, streamHost: nil, sunshinePort: 47989)
+                              terminalPath: nil, streamHost: nil, sunshinePort: 47989)
         let other = HostRecord(id: "second-fixture", host: "other.fixture", port: 22, username: "fixture",
-                               herdrPath: nil, streamHost: nil, sunshinePort: 47989)
+                               terminalPath: nil, streamHost: nil, sunshinePort: 47989)
         state.hosts = [host, other]
         model.accept(state)
         let status = WorkspaceStatusItem(content: WorkspaceView(
@@ -67,7 +67,7 @@ final class MenuBarTests: XCTestCase {
         state.revision += 1
         state.hosts[0].host = "after.fixture"
         state.hosts.swapAt(0, 1)
-        state.hostConnections = [HostConnectionInfo(hostId: host.id, connection: .connected, resources: nil, sessions: [],
+        state.hostConnections = [HostConnectionInfo(hostId: host.id, connection: .connected, terminalBackend: .herdrCore, resources: nil, sessions: [],
                                                    selectedSession: nil, providers: [], sessionSort: .recentActivity)]
         let updated = state
         let updatedWhileTracking = expectation(description: "Model revision accepted during native menu tracking")
@@ -142,7 +142,7 @@ final class MenuBarTests: XCTestCase {
     @MainActor
     func testEditMachineKeepsKeyboardFocusThroughTrustAndStatusItemReactivation() async throws {
         let host = HostRecord(id: "edit-fixture", host: "edit.local", port: 2222, username: "fixture",
-                              herdrPath: nil, streamHost: nil, sunshinePort: 47989)
+                              terminalPath: nil, streamHost: nil, sunshinePort: 47989)
         try await exerciseMachineEditor(HostDraft(host, alias: "Editing fixture"))
     }
 
@@ -336,7 +336,7 @@ final class MenuBarTests: XCTestCase {
         state.pendingHostKey = nil
         state.selectedHost = "fixture"
         state.hosts = [HostRecord(id: "fixture", host: "studio.local", port: 22, username: "fixture",
-                                  herdrPath: nil, streamHost: nil, sunshinePort: 47989)]
+                                  terminalPath: nil, streamHost: nil, sunshinePort: 47989)]
         state.failure = hostKeyChanged
         model.accept(state)
         await fulfillment(of: [dismissing], timeout: 3)
@@ -557,8 +557,8 @@ final class MenuBarTests: XCTestCase {
         var state = try core.snapshot()
         state.revision += 1
         state.initialized = true
-        let host = HostRecord(id: "fixture-host", host: "studio.local", port: 22, username: "fixture", herdrPath: nil, streamHost: nil, sunshinePort: 47989)
-        let other = HostRecord(id: "fixture-offline", host: "offline.local", port: 22, username: "fixture", herdrPath: nil, streamHost: nil, sunshinePort: 47989)
+        let host = HostRecord(id: "fixture-host", host: "studio.local", port: 22, username: "fixture", terminalPath: nil, streamHost: nil, sunshinePort: 47989)
+        let other = HostRecord(id: "fixture-offline", host: "offline.local", port: 22, username: "fixture", terminalPath: nil, streamHost: nil, sunshinePort: 47989)
         let active = SessionInfo(id: "shared-id", provider: "codex", title: "状态栏交互优化：很长的会话标题也应保持列表整齐", preview: "已完成会话列表与聊天导航，接下来检查桌面窗口和状态栏常驻体验。", cwd: nil, archived: false, updatedMs: 1_796_025_600_000, agentId: "fixture-agent", status: "working", recorded: true, subagents: [], subagentsError: false, delegatedChild: false)
         var offline = active
         offline.title = "另一台机器上的会话"
@@ -566,8 +566,8 @@ final class MenuBarTests: XCTestCase {
         offline.status = "question"
         state.hosts = [host, other]
         state.hostConnections = [
-            HostConnectionInfo(hostId: host.id, connection: .connected, resources: nil, sessions: [active], selectedSession: active.id, providers: [], sessionSort: .recentActivity),
-            HostConnectionInfo(hostId: other.id, connection: .disconnected, resources: nil, sessions: [offline], selectedSession: nil, providers: [], sessionSort: .recentActivity)
+            HostConnectionInfo(hostId: host.id, connection: .connected, terminalBackend: .herdrCore, resources: nil, sessions: [active], selectedSession: active.id, providers: [], sessionSort: .recentActivity),
+            HostConnectionInfo(hostId: other.id, connection: .disconnected, terminalBackend: .none, resources: nil, sessions: [offline], selectedSession: nil, providers: [], sessionSort: .recentActivity)
         ]
         state.workspaceSessionOrder = [WorkspaceSessionKey(hostId: host.id, sessionId: active.id), WorkspaceSessionKey(hostId: other.id, sessionId: offline.id)]
         state.selectedHost = host.id

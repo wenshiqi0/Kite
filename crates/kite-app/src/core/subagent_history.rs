@@ -1,8 +1,10 @@
 //! Read-only inspection of a recorded descendant, without selecting or resuming it.
 use super::*;
 use kite_agent::sessions::Record;
-use kite_agent::subagents::{AssociatedSession, AssociatedTask, Subagent, delegated_status};
-use kite_herdr::api::AgentSession;
+use kite_agent::subagents::{
+    AssociatedSession, AssociatedTask, Subagent, delegated_status, summarize_workflow,
+};
+use kite_terminal::api::AgentSession;
 
 #[derive(Clone, Debug)]
 pub struct SubagentInspection {
@@ -173,6 +175,10 @@ pub(super) fn associate(workspaces: &mut [HostConnection], hosts: &[Host]) {
                     updated_ms: child.updated_ms,
                 },
                 session: Some(target),
+                delegation_policy: Some(delegation.policy.as_wire().to_owned()),
+                inherited_from_parent: delegation.inherited_from_parent.unwrap_or(false),
+                role: delegation.role.clone(),
+                label: delegation.label.clone(),
             };
             links.push((host, row, root, task));
         }
@@ -193,6 +199,11 @@ pub(super) fn associate(workspaces: &mut [HostConnection], hosts: &[Host]) {
             {
                 ancestor.push(task);
             }
+        }
+    }
+    for workspace in workspaces.iter_mut() {
+        for record in &mut workspace.sessions {
+            record.workflow_summary = summarize_workflow(&record.associated_tasks);
         }
     }
 }
@@ -309,7 +320,7 @@ mod tests {
             0,
         );
         record.reference = Some(AgentSession {
-            source: "herdr:codex".into(),
+            source: "kite:codex".into(),
             agent: "codex".into(),
             kind: "id".into(),
             value: "parent-thread".into(),
@@ -334,7 +345,7 @@ mod tests {
         for id in ["child", "grandchild"] {
             let reference = descendant(&record, id).unwrap();
             assert_eq!(reference.value, id);
-            assert_eq!(reference.source, "herdr:codex");
+            assert_eq!(reference.source, "kite:codex");
         }
         assert_eq!(record, before);
     }
@@ -378,12 +389,14 @@ mod tests {
             policy: DelegationPolicy::HumanInTheLoop,
             worktree_isolated: None,
             write_lock: Some(true),
+            inherited_from_parent: Some(true),
         });
         let workspace = |host: &str, machine: &str, record: Record, connection| HostConnection {
             host_id: host.into(),
             machine: Some(machine.into()),
             connection,
             connection_step: ConnectionStep::Idle,
+            terminal_backend: TerminalBackendKind::HerdrCore,
             failure: None,
             resources: None,
             sessions: sessions::views(&[record], &[], SessionSort::Newest),
@@ -414,11 +427,26 @@ mod tests {
         let task = &activities[2];
         assert_eq!(task.activity.status, "offline");
         assert_eq!(task.activity.name, "Review change");
+        assert_eq!(task.delegation_policy.as_deref(), Some("human_in_the_loop"));
+        assert!(task.inherited_from_parent);
+        assert_eq!(task.role.as_deref(), Some("reviewer"));
+        assert_eq!(task.label.as_deref(), Some("Review change"));
         let target = task.session.as_ref().unwrap();
         assert_eq!(target.host_id, "saved-child");
         assert_eq!(target.session_id, "remote");
         assert_eq!(target.provider, "ply");
         assert!(!target.connected);
+        assert_eq!(
+            workspaces[0].sessions[0].workflow_summary,
+            Some(WorkflowStageSummary {
+                total: 3,
+                running: 0,
+                waiting_approval: 0,
+                waiting_question: 0,
+                completed: 2,
+                failed: 0,
+            })
+        );
         workspaces[1].connection = ConnectionPhase::Connected;
         workspaces[1].sessions[0].status = "question".into();
         associate(&mut workspaces, &[]);
@@ -427,6 +455,17 @@ mod tests {
                 .activity
                 .status,
             "question"
+        );
+        assert_eq!(
+            workspaces[0].sessions[0].workflow_summary,
+            Some(WorkflowStageSummary {
+                total: 3,
+                running: 0,
+                waiting_approval: 0,
+                waiting_question: 1,
+                completed: 2,
+                failed: 0,
+            })
         );
     }
 
@@ -448,6 +487,7 @@ mod tests {
             policy: DelegationPolicy::HumanInTheLoop,
             worktree_isolated: None,
             write_lock: None,
+            inherited_from_parent: None,
         });
         let mut grandchild = Record::draft(
             "grandchild".into(),
@@ -467,6 +507,7 @@ mod tests {
             policy: DelegationPolicy::Strict,
             worktree_isolated: None,
             write_lock: None,
+            inherited_from_parent: Some(true),
         });
         let mut orphan = Record::draft("orphan".into(), "dsh".into(), "Orphan".into(), None, 4);
         orphan.delegation = Some(SessionDelegation {
@@ -480,12 +521,14 @@ mod tests {
             policy: DelegationPolicy::Strict,
             worktree_isolated: None,
             write_lock: None,
+            inherited_from_parent: None,
         });
         let workspace = |host: &str, records: Vec<Record>| HostConnection {
             host_id: host.into(),
             machine: Some(host.into()),
             connection: ConnectionPhase::Connected,
             connection_step: ConnectionStep::Idle,
+            terminal_backend: TerminalBackendKind::HerdrCore,
             failure: None,
             resources: None,
             sessions: sessions::views(&records, &[], SessionSort::Newest),

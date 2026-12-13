@@ -15,15 +15,15 @@ pub(super) fn retryable(error: &AppError) -> bool {
     match error {
         AppError::Ssh(error)
         | AppError::Composer(composer::Error::Ssh(error))
-        | AppError::Herdr(kite_herdr::CheckError::Ssh(error))
-        | AppError::Api(kite_herdr::api::ApiError::Ssh(error)) => matches!(
+        | AppError::TerminalProbe(kite_terminal::CheckError::Ssh(error))
+        | AppError::Api(kite_terminal::api::ApiError::Ssh(error)) => matches!(
             error,
             SshError::Io(_) | SshError::Timeout(_) | SshError::Protocol(_)
         ),
-        AppError::Herdr(kite_herdr::CheckError::Timeout)
-        | AppError::Api(kite_herdr::api::ApiError::Timeout | kite_herdr::api::ApiError::Io(_)) => {
-            true
-        }
+        AppError::TerminalProbe(kite_terminal::CheckError::Timeout)
+        | AppError::Api(
+            kite_terminal::api::ApiError::Timeout | kite_terminal::api::ApiError::Io(_),
+        ) => true,
         AppError::Composer(composer::Error::NodeUnavailable(_)) => true,
         _ => false,
     }
@@ -136,7 +136,10 @@ impl AppCore {
                 job.abort();
             }
         }
-        self.update_state(|state| state.live.suspend_sync());
+        self.update_state(|state| {
+            state.live.suspend_sync();
+            state.pending_details.clear();
+        });
         let core = self.clone();
         let host = host.to_owned();
         let job = tokio::spawn(async move {
@@ -203,8 +206,8 @@ mod tests {
             assert!(!retryable(&AppError::Ssh(error)));
         }
         assert!(retryable(&AppError::Ssh(SshError::Timeout("connecting"))));
-        assert!(!retryable(&AppError::Herdr(
-            kite_herdr::CheckError::NotFound
+        assert!(!retryable(&AppError::TerminalProbe(
+            kite_terminal::CheckError::NotFound
         )));
     }
 }

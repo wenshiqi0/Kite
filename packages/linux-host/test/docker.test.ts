@@ -24,6 +24,14 @@ test("container setup installs only server commands and preserves node identity 
     writeFileSync(config, JSON.stringify({ ...first, agent_memory_limit_bytes: 1073741824 }));
     const second = prepareContainer(home);
     expect(second.node_id).toBe(first.node_id);
+    const core = prepareContainer(home, "hc");
+    expect(core).toMatchObject({
+      node_id: first.node_id,
+      herdr: "/usr/local/bin/herdr-core",
+      services: [{ name: "Sunshine" }],
+    });
+    expect(prepareContainer(home, "none")).toMatchObject({ node_id: first.node_id, herdr: "none" });
+    expect(() => prepareContainer(home, "invalid")).toThrow("unknown terminal backend");
     expect(second.agent_memory_limit_bytes).toBe(1073741824);
     writeFileSync(config, "broken retained configuration");
     expect(() => prepareContainer(home)).toThrow();

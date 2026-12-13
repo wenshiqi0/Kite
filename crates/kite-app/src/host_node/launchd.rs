@@ -79,8 +79,8 @@ mod tests {
     #[test]
     fn loaded_is_not_running_and_pid_is_required() {
         let service = Service {
-            name: "Herdr".into(),
-            unit: "io.github.wenshiqi0.kite.herdr".into(),
+            name: "Worker".into(),
+            unit: "io.github.wenshiqi0.kite.worker".into(),
             external: false,
         };
         assert_eq!(

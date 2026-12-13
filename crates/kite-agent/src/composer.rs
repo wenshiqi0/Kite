@@ -29,6 +29,7 @@ use skills::{Skill, SkillDraft};
 const DEADLINE: Duration = Duration::from_secs(25);
 const MAX_LINE: usize = 2 * 1024 * 1024;
 pub const MAX_FILE: u64 = 25 * 1024 * 1024;
+pub const BACKEND_PROTOCOL: u64 = 6;
 pub const BACKEND_SOURCE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/host.js"));
 pub const SPEED_SETTING: &str = "service_tier";
 const STANDARD_SPEED: &str = "default";
@@ -75,19 +76,23 @@ pub async fn require_node(ssh: &Session) -> Result<Value, Error> {
         ));
     }
     let info: Value = serde_json::from_slice(&output.stdout)?;
-    if info["api"] != 1 || info["backendProtocol"] != 5 || info["harnessApi"] != 2 {
+    if info["api"] != 1 || info["backendProtocol"] != BACKEND_PROTOCOL || info["harnessApi"] != 2 {
         return Err(Error::NodeUnavailable("host node protocol mismatch"));
     }
     Ok(info)
 }
 
-pub async fn launch_args(ssh: &Session, pane: &str, herdr: &str) -> Result<Vec<String>, Error> {
+pub async fn launch_args(
+    ssh: &Session,
+    pane: &str,
+    terminal_path: &str,
+) -> Result<Vec<String>, Error> {
     let out = ssh
         .exec(
             &helper_command(&format!(
-                "ensure --pane {} --herdr {}",
+                "ensure --pane {} --terminal-path {}",
                 quote(pane),
-                quote(herdr)
+                quote(terminal_path)
             )),
             &[],
         )
@@ -335,35 +340,20 @@ impl Client {
             )
             .await?;
         client.write(json!({"method":"initialized"})).await?;
-        let mut cursor: Option<String> = None;
-        for _ in 0..8 {
-            let page = client
-                .request(
-                    "model/list",
-                    json!({"limit":100,"cursor":cursor,"includeHidden":false}),
-                )
-                .await?;
-            let models: Vec<Model> = serde_json::from_value(page["data"].clone())?;
-            client
-                .models
-                .extend(models.into_iter().filter(|m| !m.hidden));
-            cursor = page["nextCursor"].as_str().map(str::to_owned);
-            if cursor.is_none() {
-                break;
-            }
-        }
-        // The attached herdr TUI already owns this thread, including before its first
-        // persisted turn. Never resume it through a second owner or require a rollout.
-        let loaded = client.request("thread/loaded/list", json!({})).await?;
+        // These reads use distinct RPC IDs and have no data dependencies. Keep
+        // thread/resume behind the owner check even on a high-latency SSH link.
+        let (models, loaded, configuration) = tokio::try_join!(
+            client.list_models(),
+            client.request("thread/loaded/list", json!({})),
+            client.request("config/read", json!({"includeLayers":false})),
+        )?;
+        client.models = models;
         if !loaded["data"]
             .as_array()
             .is_some_and(|ids| ids.iter().any(|id| id == thread))
         {
             return Err(Error::Invalid("pane thread is not loaded in its owner"));
         }
-        let configuration = client
-            .request("config/read", json!({"includeLayers":false}))
-            .await?;
         client.initial = Selection {
             model: configuration["config"]["model"]
                 .as_str()
@@ -393,6 +383,26 @@ impl Client {
             .map(str::to_owned);
         Ok(client)
     }
+    async fn list_models(&self) -> Result<Vec<Model>, Error> {
+        let mut result = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..8 {
+            let page = self
+                .request(
+                    "model/list",
+                    json!({"limit":100,"cursor":cursor,"includeHidden":false}),
+                )
+                .await?;
+            let models: Vec<Model> = serde_json::from_value(page["data"].clone())?;
+            result.extend(models.into_iter().filter(|m| !m.hidden));
+            cursor = page["nextCursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(result)
+    }
+
     fn speed_setting(&self, selected: &Selection) -> Option<SessionSetting> {
         let model = self.models.iter().find(|m| m.model == selected.model)?;
         let mut options = vec![settings::SettingChoice {

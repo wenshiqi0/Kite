@@ -230,6 +230,14 @@ impl LiveSessions {
             live.question = None;
         }
     }
+    pub(super) fn reset_sync_for_reconnect(&mut self) {
+        for live in self.sessions.values_mut() {
+            live.transcript.reset_retry();
+            live.history = None;
+            live.history_status.failed = false;
+            live.history_status.details.clear();
+        }
+    }
     pub(super) fn get(&self, key: &ConversationKey) -> Option<&LiveSession> {
         self.sessions.get(key)
     }
@@ -353,6 +361,10 @@ impl LiveSessions {
         }
         for live in self.sessions.values_mut() {
             live.cancel_sync();
+            live.transcript.reset_retry();
+            live.history = None;
+            live.history_status.failed = false;
+            live.history_status.details.clear();
             live.launching = None;
             live.bind(None, false);
         }
@@ -369,6 +381,56 @@ impl LiveSessions {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingActionDetail {
+    pub(super) kind: InboxPendingActionKind,
+    pub(super) summary: String,
+    pub(super) key: String,
+    pub(super) observed_ms: i64,
+}
+
+pub(super) fn sanitize_summary(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    cleaned.trim().chars().take(240).collect()
+}
+
+pub(super) fn approval_summary(approval: &Approval) -> String {
+    approval
+        .command
+        .as_deref()
+        .or(approval.explanation.as_deref())
+        .or(Some(approval.prompt.as_str()))
+        .map(sanitize_summary)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+pub(super) fn question_summary(question: &QuestionPrompt) -> String {
+    question
+        .questions
+        .first()
+        .and_then(|field| {
+            let text = sanitize_summary(&field.question);
+            if !text.is_empty() {
+                Some(text)
+            } else {
+                let header = sanitize_summary(&field.header);
+                (!header.is_empty()).then_some(header)
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn live_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
 /// Everything one publication covers: the snapshot is only ever a projection of
 /// the global fields plus the selected session.
 #[derive(Default)]
@@ -376,19 +438,185 @@ pub(super) struct CoreState {
     pub(super) snapshot: Snapshot,
     pub(super) selected: Option<ConversationKey>,
     pub(super) live: LiveSessions,
+    pub(super) pending_details: BTreeMap<String, PendingActionDetail>,
 }
 impl CoreState {
+    fn project_pending_actions(&mut self) {
+        let s = &mut self.snapshot;
+        if s.connection != ConnectionPhase::Connected {
+            s.pending_actions.clear();
+            s.pending_action_count = 0;
+            return;
+        }
+        let Some(host_id) = s.selected_host.clone().filter(|id| !id.is_empty()) else {
+            s.pending_actions.clear();
+            s.pending_action_count = 0;
+            return;
+        };
+        let host_label = s
+            .machine
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                s.hosts
+                    .iter()
+                    .find(|host| host.id == host_id)
+                    .map(|host| host.host.clone())
+                    .filter(|name| !name.trim().is_empty())
+            })
+            .unwrap_or_else(|| host_id.clone());
+        let mut actions = Vec::new();
+        // Only live sessions with a request can contribute to the fallback.
+        // Index that bounded set instead of allocating keys for every saved row
+        // on every streaming update.
+        let mut remaining: BTreeMap<_, _> = self
+            .live
+            .sessions
+            .iter()
+            .filter(|(key, live)| {
+                key.host == host_id && (live.approval.is_some() || live.question.is_some())
+            })
+            .map(|(key, live)| (key.conversation.as_str(), (key, live)))
+            .collect();
+        for session in &s.sessions {
+            // Consume catalog entries before filtering so a hidden child cannot
+            // come back through the live-only fallback.
+            let live_session = remaining.remove(session.id.as_str()).map(|(_, live)| live);
+            if session.archived
+                || session.delegated_child
+                || (live_session.is_none()
+                    && !matches!(session.status.as_str(), "question" | "blocked"))
+            {
+                continue;
+            }
+            let detail = self.pending_details.get(&session.id);
+            let resolved = if let Some(question) = live_session.and_then(|l| l.question.as_ref()) {
+                Some((
+                    InboxPendingActionKind::Question,
+                    question_summary(question),
+                    detail
+                        .filter(|d| d.kind == InboxPendingActionKind::Question)
+                        .map(|d| d.observed_ms),
+                ))
+            } else if let Some(approval) = live_session.and_then(|l| l.approval.as_ref()) {
+                Some((
+                    InboxPendingActionKind::Approval,
+                    approval_summary(approval),
+                    detail
+                        .filter(|d| d.kind == InboxPendingActionKind::Approval)
+                        .map(|d| d.observed_ms),
+                ))
+            } else if session.status == "question" {
+                let matching = detail.filter(|d| d.kind == InboxPendingActionKind::Question);
+                Some((
+                    InboxPendingActionKind::Question,
+                    matching.map(|d| d.summary.clone()).unwrap_or_default(),
+                    matching.map(|d| d.observed_ms),
+                ))
+            } else if session.status == "blocked" {
+                let matching = detail.filter(|d| d.kind == InboxPendingActionKind::Approval);
+                Some((
+                    InboxPendingActionKind::Approval,
+                    matching.map(|d| d.summary.clone()).unwrap_or_default(),
+                    matching.map(|d| d.observed_ms),
+                ))
+            } else {
+                None
+            };
+            let Some((kind, summary, observed_ms)) = resolved else {
+                continue;
+            };
+            let updated_ms = observed_ms
+                .map(|ms| ms.max(session.updated_ms))
+                .unwrap_or_else(|| {
+                    if session.updated_ms > 0 {
+                        session.updated_ms
+                    } else {
+                        live_now_ms()
+                    }
+                });
+            let session_title = if session.title.trim().is_empty() {
+                session.id.clone()
+            } else {
+                session.title.clone()
+            };
+            actions.push(InboxPendingAction {
+                host_id: host_id.clone(),
+                host_label: host_label.clone(),
+                session_id: session.id.clone(),
+                session_title,
+                provider: session.provider.clone(),
+                kind,
+                summary,
+                updated_ms,
+            });
+        }
+        for (key, live_session) in remaining.into_values() {
+            let (kind, summary) = if let Some(question) = live_session.question.as_ref() {
+                (InboxPendingActionKind::Question, question_summary(question))
+            } else if let Some(approval) = live_session.approval.as_ref() {
+                (InboxPendingActionKind::Approval, approval_summary(approval))
+            } else {
+                continue;
+            };
+            let agent = live_session
+                .agent
+                .as_ref()
+                .and_then(|bound| s.agents.iter().find(|a| a.terminal_id == bound.terminal));
+            let provider = agent
+                .and_then(|a| {
+                    a.agent_session
+                        .as_ref()
+                        .map(|sess| sess.agent.clone())
+                        .or_else(|| a.agent.clone())
+                })
+                .unwrap_or_default();
+            let session_title = agent
+                .and_then(|a| a.title.clone().or_else(|| a.name.clone()))
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| key.conversation.clone());
+            let updated_ms = self
+                .pending_details
+                .get(&key.conversation)
+                .filter(|d| d.kind == kind && d.observed_ms > 0)
+                .map(|d| d.observed_ms)
+                .unwrap_or_else(live_now_ms);
+            actions.push(InboxPendingAction {
+                host_id: host_id.clone(),
+                host_label: host_label.clone(),
+                session_id: key.conversation.clone(),
+                session_title,
+                provider,
+                kind,
+                summary,
+                updated_ms,
+            });
+        }
+        actions.sort_by(|a, b| {
+            b.updated_ms
+                .cmp(&a.updated_ms)
+                .then_with(|| a.host_id.cmp(&b.host_id))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        s.pending_action_count = actions.len().min(u32::MAX as usize) as u32;
+        s.pending_actions = actions;
+    }
+
     fn project(&mut self) {
         let Self {
             snapshot: s,
             selected,
             live,
+            ..
         } = self;
         s.context = match selected {
             Some(key) => key.context(),
             None => ConversationKey::unselected_context(s.selected_host.as_deref()),
         };
-        if let Some(session) = selected.as_ref().and_then(|key| live.get(key)) {
+        if let Some((key, session)) = selected
+            .as_ref()
+            .and_then(|key| live.get(key).map(|s| (key, s)))
+        {
             s.selected_agent = session.agent.as_ref().map(|a| a.terminal.clone());
             s.agent_output.clone_from(&session.agent_output);
             s.conversation = session.conversation.clone();
@@ -396,8 +624,19 @@ impl CoreState {
             s.conversation_revision = session.revision;
             s.conversation_available = session.available;
             s.history_status.clone_from(&session.history_status);
-            s.approval.clone_from(&session.approval);
-            s.question.clone_from(&session.question);
+            // Opening a child for inspection does not transfer its parent's
+            // responsibility. Retain runtime facts, but expose no user cards.
+            if (session.approval.is_some() || session.question.is_some())
+                && s.sessions
+                    .iter()
+                    .any(|row| row.id == key.conversation && row.delegated_child)
+            {
+                s.approval = None;
+                s.question = None;
+            } else {
+                s.approval.clone_from(&session.approval);
+                s.question.clone_from(&session.question);
+            }
             s.response_activity = session.response_activity;
             s.agent_pause = session.agent_pause;
             s.composer.clone_from(&session.composer);
@@ -420,6 +659,7 @@ impl CoreState {
             s.agent_pause = AgentPause::Running;
             s.composer = Composer::default();
         }
+        self.project_pending_actions();
     }
 }
 
@@ -469,8 +709,9 @@ impl AppCore {
         }
         Ok(())
     }
-    fn publish(&self, mut state: std::sync::MutexGuard<'_, CoreState>) {
+    pub(super) fn publish(&self, mut state: std::sync::MutexGuard<'_, CoreState>) {
         self.reconcile(&mut state);
+        state.snapshot.unread_count = self.unread_notifications.load(Ordering::SeqCst);
         state.snapshot.revision = state.snapshot.revision.saturating_add(1);
         let snapshot = state.snapshot.clone();
         drop(state);
@@ -605,6 +846,7 @@ impl AppCore {
         }
         let evicted = {
             let mut state = lock(&self.state);
+            let before_pending = state.snapshot.pending_actions.clone();
             let mut runtimes = Vec::with_capacity(routed.len());
             for (key, runtime, seed) in routed {
                 state.live.open(&key, seed);
@@ -621,10 +863,11 @@ impl AppCore {
                     live.route(&runtime);
                 }
             }
+            state.project_pending_actions();
+            let pending_changed = state.snapshot.pending_actions != before_pending;
             let selected = state.selected.clone();
             let evicted = state.live.evict(selected.as_ref());
-            // Nothing routed here is on screen, but this reconcile may have changed it.
-            if changed {
+            if changed || pending_changed {
                 self.publish(state);
             }
             evicted
@@ -733,6 +976,59 @@ mod tests {
     }
     fn show(core: &AppCore, id: &str) {
         core.select(Some(key(id)), |_| {});
+    }
+
+    #[test]
+    fn child_questions_and_approvals_stay_with_parent_even_when_inspecting_child() {
+        let mut child = Record::draft("worker".into(), "codex".into(), "Worker".into(), None, 1);
+        child.delegation = Some(
+            serde_json::from_value(serde_json::json!({
+                "parent": {"machine":"other", "sessionId":"parent"}, "policy":"human_in_the_loop"
+            }))
+            .unwrap(),
+        );
+        let mut state = CoreState::default();
+        state.snapshot.selected_host = Some("host".into());
+        state.snapshot.connection = ConnectionPhase::Connected;
+        state.snapshot.sessions = sessions::views(&[child], &[], state.snapshot.session_sort);
+        state.snapshot.sessions[0].status = "question".into();
+        state.selected = Some(key("worker"));
+        state.live.open(&key("worker"), None).question = Some(QuestionPrompt {
+            id: "form".into(),
+            questions: vec![],
+            blocking: true,
+        });
+        state.project();
+        assert!(state.snapshot.question.is_none());
+        assert!(state.live.get(&key("worker")).unwrap().question.is_some());
+        assert!(state.snapshot.pending_actions.is_empty());
+        state.snapshot.sessions[0].status = "blocked".into();
+        state.project();
+        assert_eq!(state.snapshot.pending_action_count, 0);
+        state.live.open(&key("worker"), None).approval = Some(approval("requires-parent"));
+        state.pending_details.insert(
+            "worker".into(),
+            PendingActionDetail {
+                kind: InboxPendingActionKind::Approval,
+                summary: "check".into(),
+                key: "fi:1".into(),
+                observed_ms: 1,
+            },
+        );
+        state.project();
+        assert!(state.snapshot.approval.is_none());
+        assert!(state.live.get(&key("worker")).unwrap().approval.is_some());
+        assert_eq!(state.snapshot.pending_action_count, 0);
+        // A standalone session can have a policy without having a parent.
+        let row = &mut state.snapshot.sessions[0];
+        row.delegation.as_mut().unwrap().parent = None;
+        row.delegated_child = false;
+        state.live.open(&key("worker"), None).approval = None;
+        state.project();
+        assert_eq!(
+            state.snapshot.pending_actions[0].kind,
+            InboxPendingActionKind::Question
+        );
     }
 
     #[test]
@@ -908,8 +1204,8 @@ mod tests {
     fn a_new_agent_starts_from_an_empty_runtime_on_the_same_conversation() {
         let (core, _directory) = core(&["a"]);
         let mut record = Record::draft("a".into(), "codex".into(), String::new(), None, 1);
-        record.reference = Some(kite_herdr::api::AgentSession {
-            source: "herdr:codex".into(),
+        record.reference = Some(kite_terminal::api::AgentSession {
+            source: "kite:codex".into(),
             agent: "codex".into(),
             kind: "id".into(),
             value: "thread".into(),
@@ -926,7 +1222,7 @@ mod tests {
         let agent = |terminal: &str| -> Agent {
             serde_json::from_value(serde_json::json!({
                 "terminal_id":terminal, "agent":"codex", "agent_status":"idle", "workspace_id":"w", "tab_id":"t", "pane_id":"p", "revision":1,
-                "agent_session":{"source":"herdr:codex","agent":"codex","kind":"id","value":"thread"}
+                "agent_session":{"source":"kite:codex","agent":"codex","kind":"id","value":"thread"}
             }))
             .unwrap()
         };
@@ -962,7 +1258,7 @@ mod tests {
         });
         if let Some(thread) = thread {
             value["agent_session"] = serde_json::json!({
-                "source":"herdr:claude", "agent":"claude", "kind":"id", "value":thread
+                "source":"kite:claude", "agent":"claude", "kind":"id", "value":thread
             });
         }
         serde_json::from_value(value).unwrap()

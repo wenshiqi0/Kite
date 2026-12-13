@@ -2,12 +2,12 @@
 
 - [macOS client](macos.md): native workspace, LAN host names, desktop input, build and validation scope.
 
-- [Host setup](backend-setup.md): SSH, herdr, Sunshine, pairing and troubleshooting.
+- [Host setup](backend-setup.md): SSH, Herdr Core, Sunshine, pairing and troubleshooting.
 - [Desktop client and host](desktop.md): dual roles, connections to other machines and independent local-service lifetime; current delivery and pending client acceptance.
 - [Linux desktop host](linux-desktop.md): install Kite Node, its native panel and taskbar status, reuse services and expose MCP queries.
 - [Docker server deployment](docker-host.md): complete desktop image, remote deployment, persistent identity and operation.
 - [Plan allowance](account-usage.md): view real Codex account windows and reset times from the left-hand model picker.
-- [Implementation status and next stages](implementation-plan.md): delivered Android features, herdr-core evaluation, desktop nodes and multi-machine MCP.
+- [Implementation status and next stages](implementation-plan.md): delivered Android features, Herdr Core rollout, desktop nodes and multi-machine MCP.
 - [Development](development.md): source layout, Android / iOS builds and generated bindings.
 - [Testing](testing.md): offline checks, integration fixtures and acceptance boundaries.
 - [Alpha releases](releases.md): CI, stable signing, version tags and GitHub prereleases.

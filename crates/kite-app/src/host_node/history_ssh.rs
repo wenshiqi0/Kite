@@ -3,8 +3,8 @@
 #![cfg(target_os = "linux")]
 use super::*;
 use kite_agent::{Role, composer, history};
-use kite_herdr::api::AgentSession;
 use kite_ssh::{AuthRegistry, Session as Ssh, Target};
+use kite_terminal::api::AgentSession;
 use russh::{
     Channel, ChannelId,
     keys::{PrivateKey, ssh_key::private::Ed25519Keypair},
@@ -257,7 +257,7 @@ while True:
         .unwrap();
         (
             AgentSession {
-                source: format!("herdr:{provider}"),
+                source: format!("kite:{provider}"),
                 agent: provider.into(),
                 kind: "id".into(),
                 value: "owned-thread".into(),
@@ -276,7 +276,7 @@ async fn native_paginated_history_with_no_rollout_reaches_the_real_client_and_up
         .await;
     assert!(!fixture.root.path().join(".codex/sessions").exists());
     let reference = AgentSession {
-        source: "herdr:codex".into(),
+        source: "kite:codex".into(),
         agent: "codex".into(),
         kind: "id".into(),
         value: "12345678-1234-1234-1234-123456789abc".into(),

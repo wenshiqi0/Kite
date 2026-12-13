@@ -4,8 +4,10 @@
 pub mod deps;
 pub mod host;
 pub mod outline;
+pub mod push;
 pub mod sunshine;
 pub mod tailscale;
+pub mod workspaces;
 
 use flate2::read::{DeflateDecoder, GzDecoder};
 use serde_json::Value;

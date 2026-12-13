@@ -27,6 +27,7 @@ mod bridge;
 mod configuration;
 mod desktop;
 mod docs;
+mod handoff;
 mod launchd;
 mod lifecycle;
 #[cfg(target_os = "macos")]
@@ -37,8 +38,11 @@ mod push;
 mod resources;
 mod upgrade;
 mod wire;
+mod worktrees;
 pub type Result<T> = std::result::Result<T, Error>;
 pub const API: u64 = 1;
+// The standalone version probe and generation handshake use the same contract.
+const HANDOVER_BACKEND_PROTOCOL: u64 = 5;
 const LIMIT: usize = 16 * 1024;
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(4);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -82,7 +86,9 @@ pub struct Config {
     pub machine: String,
     pub socket: PathBuf,
     pub backend: PathBuf,
-    pub herdr: PathBuf,
+    // Keep the on-disk key readable by both generations during a live handover.
+    #[serde(default, rename = "herdr")]
+    pub terminal_path: PathBuf,
     pub bun: PathBuf,
     pub systemctl: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,7 +117,9 @@ impl Config {
             || self.machine.chars().any(char::is_control)
             || !self.socket.is_absolute()
             || !self.backend.is_absolute()
-            || !self.herdr.is_absolute()
+            || (!self.terminal_path.as_os_str().is_empty()
+                && self.terminal_path.as_os_str() != "none"
+                && !self.terminal_path.is_absolute())
             || !self.bun.is_absolute()
             || !self.systemctl.is_absolute()
             || self
@@ -240,7 +248,7 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
         }
         Some("--help" | "-h") => {
             println!(
-                "Kite host CLI\n  kite docs [TOPIC ...]    Concise agent guides (offline)\n  kite desktop ACTION     Configured host desktop\n  kite status | sessions [release-archived] | notifications | ensure all\n  kite mcp                Standard stdio MCP\n  --socket PATH           Select the private Node listener"
+                "Kite host CLI\n  kite docs [TOPIC ...]    Concise agent guides (offline)\n  kite desktop ACTION     Configured host desktop\n  kite worktrees ACTION   List, create, or remove Git worktrees\n  kite status | sessions [release-archived] | notifications | ensure all\n  kite mcp                Standard stdio MCP\n  --socket PATH           Select the private Node listener"
             );
             return Ok(0);
         }
@@ -256,10 +264,21 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
             .unwrap_or(default_path(".local/state/kite/node/host.sock")?);
         let command = args.first().map(String::as_str).unwrap_or("status");
         match command {
+            "terminal" if args.len()==3 && matches!(args[1].as_str(), "attach"|"observe") => {
+                use std::os::unix::process::CommandExt;
+                let status=rpc(&socket,NodeRequest::new("status")).await?;
+                if status["terminalBackend"]!="herdr_core" {return Err(Error::Config("terminal attach requires Herdr Core"));}
+                let path=status["configuration"]["terminal"]["executable"].as_str().ok_or(Error::Config("Core unavailable"))?;
+                let target=kite_terminal::normalize_handle(&args[2]).map_err(|_|Error::Config("invalid terminal address"))?;
+                let mut attach=std::process::Command::new(path);
+                attach.arg("attach");
+                if args[1]=="observe"{attach.arg("--observe");}
+                Err(attach.args(["--",target]).exec().into())
+            }
             "version" | "--version" => {
                 println!(
                     "{}",
-                    json!({"version":version(),"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"resourceApi":if cfg!(target_os = "linux") {1} else {0}})
+                    json!({"version":version(),"api":API,"backendProtocol":HANDOVER_BACKEND_PROTOCOL,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"resourceApi":if cfg!(target_os = "linux") {1} else {0}})
                 );
                 Ok(0)
             }
@@ -315,6 +334,16 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
                 println!("{}", rpc(&socket, NodeRequest::new("account-usage")).await?);
                 Ok(0)
             }
+            "worktrees" => {
+                let request = worktrees::cli(&args[1..]).await?;
+                println!("{}", rpc(&socket, request).await?);
+                Ok(0)
+            }
+            "session-handoff-brief" => {
+                let request = handoff::cli(&args[1..])?;
+                println!("{}", rpc(&socket, request).await?);
+                Ok(0)
+            }
             "resource-limit" => {
                 if args.len()!=3 || args[1]!="--bytes" { return Err(Error::Config("resource-limit requires --bytes N")); }
                 let limit=args[2].parse::<u64>().map_err(|_|Error::Config("invalid memory limit"))?;
@@ -365,11 +394,11 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
                 )
                 .await
             }
-            "herdr-api" => {
+            "terminal-api" => {
                 bridge::client(
                     &socket,
                     NodeRequest {
-                        method: "herdr-api".into(),
+                        method: "terminal-api".into(),
                         args: args[1..].to_vec(),
                         params: json!({}),
                     },
@@ -394,7 +423,18 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
                 mcp::serve(&socket).await?;
                 Ok(0)
             }
+            "desktop-handoff" => {
+                if args.len() != 1 {
+                    return Err(Error::Config("desktop-handoff accepts no arguments"));
+                }
+                println!("{}", rpc(&socket, NodeRequest::new("desktop-handoff")).await?);
+                Ok(0)
+            }
             "desktop" => {
+                if args.len() == 2 && args[1] == "handoff" {
+                    println!("{}", rpc(&socket, NodeRequest::new("desktop-handoff")).await?);
+                    return Ok(0);
+                }
                 let cli=desktop::cli(&args[1..])?;
                 let mut request=NodeRequest::new("desktop");request.params=serde_json::to_value(&cli.request)?;
                 let mut value=rpc(&socket,request).await?;
@@ -699,7 +739,7 @@ impl Node {
             .map_err(|_| Error::Protocol("request header timed out"))??;
         let request: NodeRequest = serde_json::from_value(value)?;
         self.requests.fetch_add(1, Ordering::Relaxed);
-        if request.method == "backend" || request.method == "herdr-api" {
+        if request.method == "backend" || request.method == "terminal-api" {
             let command = self.command(&request);
             match command {
                 Ok(command) => {
@@ -736,8 +776,8 @@ impl Node {
         validate_args(&config, request)?;
         let mut command = Command::new(&self.config.bun);
         command.arg(&self.config.backend);
-        if request.method == "herdr-api" {
-            command.arg("herdr-api");
+        if request.method == "terminal-api" {
+            command.arg("terminal-api");
         }
         command.args(&request.args);
         command.envs(&config.environment);
@@ -787,6 +827,12 @@ impl Node {
             "account-usage" => Ok(serde_json::to_value(
                 self.account_usage.read(account_usage::fetch(self)).await?,
             )?),
+            "worktrees-list" => worktrees::list(&self.config.current()?, &request.params).await,
+            "worktrees-create" => worktrees::create(&self.config.current()?, &request.params).await,
+            "worktrees-remove" => worktrees::remove(&self.config.current()?, &request.params).await,
+            "session-handoff-brief" => {
+                handoff::brief(&self.config.current()?, &request.params).await
+            }
             "resource-limit" => Ok(serde_json::to_value(
                 self.resources
                     .set_limit(
@@ -815,6 +861,7 @@ impl Node {
                     )
                     .await
             }
+            "desktop-handoff" => desktop::handoff(&self.config.current()?).await,
             "desktop" => {
                 desktop::execute(
                     &self.config.current()?,
@@ -823,11 +870,16 @@ impl Node {
                 .await
             }
             "upgrade" => upgrade::handover(self, request).await,
-            "push-register" => self.push_registry()?.register(
-                &request.params,
-                self.notification_journal()?.page(None)?.cursor,
-                self.config.push_service_account.is_some(),
-            ),
+            "push-register" => {
+                let config = self.config.current()?;
+                let host_push = push::HostPushConfig::load(&config);
+                self.push_registry()?.register(
+                    &request.params,
+                    self.notification_journal()?.page(None)?.cursor,
+                    config.push_service_account.is_some(),
+                    &host_push,
+                )
+            }
             "notification-get" => Ok(serde_json::to_value(
                 self.notification_journal()?
                     .event(request.params["id"].as_str().unwrap_or_default())?,
@@ -856,10 +908,31 @@ impl Node {
                 } else {
                     "degraded"
                 };
-                let mut status = json!({"api":API,"backendProtocol":5,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(self.config.push_service_account.is_some())),"pushProblem":self.push_problem,"services":services});
+                let host_push = push::HostPushConfig::load(&config);
+                let push_problem = self
+                    .push_problem
+                    .clone()
+                    .or_else(|| host_push.problem.clone());
+                let terminal_backend = detect_terminal_backend(&config);
+                let mut status = json!({"api":API,"backendProtocol":kite_agent::composer::BACKEND_PROTOCOL,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"terminalBackend":terminal_backend,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
+                status["terminalBridgeApi"] = 2.into();
+                if terminal_backend == "herdr_core" {
+                    status["coreEventsConnected"] = json!(
+                        self.notifications
+                            .as_ref()
+                            .is_some_and(|journal| journal.core_connected.load(Ordering::Relaxed))
+                    );
+                }
                 status["machine"] = machine.into();
-                status["configurationApi"] = 1.into();
-                status["configuration"] = config.public_configuration()?;
+                status["configurationApi"] = 2.into();
+                let mut public_cfg = config.public_configuration()?;
+                if terminal_backend == "none" {
+                    public_cfg["terminal"]["executable"] = Value::Null;
+                } else if terminal_backend == "herdr_core" {
+                    public_cfg["terminal"]["executable"] =
+                        Value::String(effective_terminal_path(&config));
+                }
+                status["configuration"] = public_cfg;
                 status["desktop"] = integration["desktop"].clone();
                 status["sunshine"] = integration["sunshine"].clone();
                 status["telemetry"] = self.resources.telemetry_summary().await;
@@ -946,21 +1019,7 @@ impl Node {
 
     async fn inspect_services(&self, config: &Config) -> Vec<Value> {
         if let Some(control) = &config.launchctl {
-            let values = launchd::inspect(control, &config.services).await;
-            #[cfg(target_os = "macos")]
-            {
-                let mut result = Vec::with_capacity(values.len());
-                for (service, value) in config.services.iter().zip(values) {
-                    result.push(if service.name == "Herdr" && service.external {
-                        macos::herdr_state(&config.herdr, service).await
-                    } else {
-                        value
-                    });
-                }
-                return result;
-            }
-            #[cfg(not(target_os = "macos"))]
-            return values;
+            return launchd::inspect(control, &config.services).await;
         }
         if config.services.is_empty() {
             return vec![];
@@ -1030,6 +1089,161 @@ impl Node {
 fn service_state(service: &Service) -> Value {
     json!({"name":service.name,"unit":service.unit,"active":false,"pid":0,"ownership":if service.external{"external"}else{"kite"}})
 }
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+fn is_herdr_core_name(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("herdr-core" | "hc")
+    )
+}
+
+fn matches_herdr_core_version(first_line: &str) -> bool {
+    let trimmed = first_line.trim();
+    for prefix in ["hc ", "herdr-core ", "herdr_core "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verify that a candidate `hc` / `herdr-core` binary is genuinely herdr-core (and not
+/// an unrelated `hc` such as `herbstluftwm`), caching by `(canonical_path, len, mtime)`.
+fn is_verified_herdr_core(canon: &Path) -> bool {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex as StdMutex, OnceLock},
+        time::UNIX_EPOCH,
+    };
+    type CacheKey = (PathBuf, u64, u128);
+    static CACHE: OnceLock<StdMutex<HashMap<CacheKey, bool>>> = OnceLock::new();
+
+    let Ok(meta) = fs::metadata(canon) else {
+        return false;
+    };
+    if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
+        return false;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (canon.to_path_buf(), meta.len(), mtime);
+    let cache = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(&key)
+    {
+        return cached;
+    }
+    let verified = std::process::Command::new(canon)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(matches_herdr_core_version)
+        })
+        .unwrap_or(false);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(key, verified);
+    }
+    verified
+}
+
+fn trusted_hc_candidates(config: &Config) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut push_unique = |path: &Path| {
+        if is_executable_file(path)
+            && let Ok(canon) = fs::canonicalize(path)
+            && !found.contains(&canon)
+            && is_verified_herdr_core(&canon)
+        {
+            found.push(canon);
+        }
+    };
+    if config.terminal_path.is_absolute() && is_herdr_core_name(&config.terminal_path) {
+        push_unique(&config.terminal_path);
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path_var) = config.environment.get("PATH") {
+        dirs.extend(std::env::split_paths(path_var));
+    } else if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".cargo/bin"));
+    }
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from("/usr/bin"));
+    // Official herdr-core installer places `herdr-core` first, symlinking `hc` only if free.
+    for binary_name in ["herdr-core", "hc"] {
+        for dir in &dirs {
+            push_unique(&dir.join(binary_name));
+        }
+    }
+    found
+}
+
+fn resolve_trusted_hc(config: &Config) -> Option<PathBuf> {
+    trusted_hc_candidates(config).into_iter().next()
+}
+
+pub(super) fn detect_terminal_backend(config: &Config) -> &'static str {
+    if config.terminal_path.as_os_str().is_empty() || config.terminal_path.as_os_str() == "none" {
+        return "none";
+    }
+    if is_herdr_core_name(&config.terminal_path) {
+        return if fs::canonicalize(&config.terminal_path)
+            .ok()
+            .is_some_and(|canon| is_verified_herdr_core(&canon))
+        {
+            "herdr_core"
+        } else {
+            "none"
+        };
+    }
+    if resolve_trusted_hc(config).is_some() {
+        return "herdr_core";
+    }
+    "none"
+}
+
+pub(super) fn effective_terminal_path(config: &Config) -> String {
+    match detect_terminal_backend(config) {
+        "herdr_core" => resolve_trusted_hc(config)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "none".into()),
+        _ => "none".into(),
+    }
+}
+
+fn is_allowed_terminal_path(config: &Config, arg: &str) -> bool {
+    if arg.is_empty() || arg == "none" {
+        return true;
+    }
+    let Ok(requested) = fs::canonicalize(arg) else {
+        return false;
+    };
+    trusted_hc_candidates(config).contains(&requested)
+}
+
 fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
     if request.args.len() > 32
         || request.args.iter().map(String::len).sum::<usize>() > 8192
@@ -1043,17 +1257,16 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
             Some(
                 "ensure"
                     | "proxy"
-                    | "upgrade"
                     | "upload"
                     | "bind"
                     | "identity"
-                    | "tui"
                     | "history"
                     | "catalog-read"
                     | "catalog-write"
                     | "session-open"
                     | "session-delete"
                     | "session-archive-release"
+                    | "session-handoff-brief"
                     | "session-facts"
                     | "image-read"
                     | "attachment-read"
@@ -1075,12 +1288,14 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
             if !matches!(
                 flag,
                 "--pane"
-                    | "--herdr"
+                    | "--terminal-path"
                     | "--thread"
                     | "--file"
                     | "--before"
                     | "--after"
                     | "--id"
+                    | "--session"
+                    | "--handoff-json"
                     | "--name"
                     | "--size"
                     | "--sha256"
@@ -1095,19 +1310,28 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
             {
                 return Err(Error::Protocol("invalid history provider"));
             }
-            if flag == "--herdr"
-                && fs::canonicalize(&request.args[i + 1])? != fs::canonicalize(&config.herdr)?
+            if flag == "--session"
+                && request.args.first().map(String::as_str) != Some("session-handoff-brief")
             {
-                return Err(Error::Protocol("unconfigured herdr binary"));
+                return Err(Error::Protocol("backend option denied"));
+            }
+            if flag == "--handoff-json"
+                && request.args.first().map(String::as_str) != Some("session-open")
+            {
+                return Err(Error::Protocol("backend option denied"));
+            }
+            if flag == "--terminal-path" && !is_allowed_terminal_path(config, &request.args[i + 1])
+            {
+                return Err(Error::Protocol("unconfigured terminal binary"));
             }
             i += 2;
         }
-    } else if request.method == "herdr-api" {
+    } else if request.method == "terminal-api" {
         if request.args.len() != 2
-            || request.args[0] != "--herdr"
-            || fs::canonicalize(&request.args[1])? != fs::canonicalize(&config.herdr)?
+            || request.args[0] != "--terminal-path"
+            || !is_allowed_terminal_path(config, &request.args[1])
         {
-            return Err(Error::Protocol("unconfigured herdr binary"));
+            return Err(Error::Protocol("unconfigured terminal binary"));
         }
     } else {
         return Err(Error::Protocol("invalid bridge method"));
@@ -1210,7 +1434,7 @@ mod tests {
             machine: "fixture".into(),
             socket: root.join("node/host.sock"),
             backend: root.join("adapter.py"),
-            herdr: PathBuf::from("/bin/sh"),
+            terminal_path: PathBuf::from("/bin/sh"),
             bun: PathBuf::from("/usr/bin/python3"),
             systemctl: PathBuf::from("/usr/bin/false"),
             launchctl: None,
@@ -1229,7 +1453,7 @@ mod tests {
         for args in [
             vec!["shell"],
             vec!["history", "--exec", "bad"],
-            vec!["proxy", "--herdr", "/bin/ls"],
+            vec!["proxy", "--terminal-path", "/bin/ls"],
         ] {
             let request = NodeRequest {
                 method: "backend".into(),
@@ -1299,17 +1523,21 @@ mod tests {
                 "session-delete".into(),
                 "--id".into(),
                 "a".repeat(32),
-                "--herdr".into(),
-                "/bin/sh".into(),
+                "--terminal-path".into(),
+                "none".into(),
             ],
             vec![
                 "session-archive-release".into(),
                 "--id".into(),
                 "a".repeat(32),
-                "--herdr".into(),
-                "/bin/sh".into(),
+                "--terminal-path".into(),
+                "none".into(),
             ],
-            vec!["session-facts".into(), "--herdr".into(), "/bin/sh".into()],
+            vec![
+                "session-facts".into(),
+                "--terminal-path".into(),
+                "none".into(),
+            ],
             vec!["image-read".into(), "--id".into(), "a".repeat(64)],
             vec!["attachment-read".into(), "--id".into(), "b".repeat(32)],
         ] {
@@ -1393,7 +1621,7 @@ mod tests {
     async fn status_health_tracks_a_stopped_service_and_its_recovery() {
         let root = tempfile::tempdir().unwrap();
         let mut c = config(root.path());
-        c.services = ["Herdr", "Sunshine"]
+        c.services = ["Worker", "Sunshine"]
             .into_iter()
             .map(|name| Service {
                 name: name.into(),
@@ -1404,7 +1632,7 @@ mod tests {
         c.systemctl = root.path().join("systemctl");
         fs::write(
             &c.systemctl,
-            b"#!/usr/bin/python3\nimport sys\nfrom pathlib import Path\nroot = Path(__file__).parent\nwith (root/'calls').open('a') as calls: calls.write('probe\\n')\nfor unit in sys.argv[3:]:\n if unit.startswith('--'): continue\n active = unit == 'Herdr.service' or (root/'recovered').exists()\n print('Id=' + unit)\n print('ActiveState=' + ('active' if active else 'inactive'))\n print('MainPID=' + ('123' if active else '0'))\n print()\n",
+            b"#!/usr/bin/python3\nimport sys\nfrom pathlib import Path\nroot = Path(__file__).parent\nwith (root/'calls').open('a') as calls: calls.write('probe\\n')\nfor unit in sys.argv[3:]:\n if unit.startswith('--'): continue\n active = unit == 'Worker.service' or (root/'recovered').exists()\n print('Id=' + unit)\n print('ActiveState=' + ('active' if active else 'inactive'))\n print('MainPID=' + ('123' if active else '0'))\n print()\n",
         )
         .unwrap();
         fs::set_permissions(&c.systemctl, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1561,5 +1789,270 @@ mod tests {
         assert_eq!(recovered["api"], API);
         second.abort();
         let _ = second.await;
+    }
+
+    #[tokio::test]
+    async fn desktop_handoff_and_zero_gms_push_work_over_the_real_node_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(root.path());
+        let path = c.socket.clone();
+        let task = tokio::spawn(serve(c));
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Desktop handoff gracefully reports unavailable when DISPLAY is unset
+        let handoff = rpc(&path, NodeRequest::new("desktop-handoff"))
+            .await
+            .unwrap();
+        assert_eq!(handoff["available"], false);
+        assert_eq!(handoff["reason"], "display_not_configured");
+        assert_eq!(handoff["backend"], "x11");
+        assert!(handoff["captured_ms"].as_i64().is_some_and(|v| v > 0));
+
+        // Register zero-GMS ntfy channel over Tailscale HTTP without FCM service account
+        let mut reg = NodeRequest::new("push-register");
+        reg.params = json!({
+            "device_id": "android-1",
+            "host_id": "host-1",
+            "channel": "ntfy",
+            "endpoint": "http://100.68.139.34:8080/private-kite-topic"
+        });
+        let registered = rpc(&path, reg).await.unwrap();
+        assert_eq!(registered["configured"], true);
+        assert_eq!(registered["registered"], true);
+        assert_eq!(registered["channel"], "ntfy");
+        assert_eq!(registered["privacy_mode"], "generic");
+
+        // Status reflects channel counts and never leaks endpoint/topic
+        let status = rpc(&path, NodeRequest::new("status")).await.unwrap();
+        assert_eq!(status["desktopHandoffApi"], 1);
+        assert_eq!(status["push"]["configured"], true);
+        assert_eq!(status["push"]["fcm_configured"], false);
+        assert_eq!(status["push"]["self_hosted_enabled"], true);
+        assert_eq!(status["push"]["channels"]["ntfy"], 1);
+        assert_eq!(status["push"]["devices"], 1);
+        assert!(!status.to_string().contains("private-kite-topic"));
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn herdr_free_and_hc_bridge_arguments_work_and_status_exposes_wave2_capabilities() {
+        let root = tempfile::tempdir().unwrap();
+        let mut c = config(root.path());
+        c.terminal_path = PathBuf::from("none");
+        c.validate().unwrap();
+        assert_eq!(detect_terminal_backend(&c), "none");
+        assert_eq!(effective_terminal_path(&c), "none");
+
+        // Herdr-free bridge accepts `--terminal-path none` and `--terminal-path ""` while still blocking untrusted paths
+        for terminal_path_arg in ["none", ""] {
+            validate_args(
+                &c,
+                &NodeRequest {
+                    method: "backend".into(),
+                    args: vec![
+                        "session-facts".into(),
+                        "--terminal-path".into(),
+                        terminal_path_arg.into(),
+                    ],
+                    params: json!({}),
+                },
+            )
+            .unwrap();
+        }
+        assert!(
+            validate_args(
+                &c,
+                &NodeRequest {
+                    method: "backend".into(),
+                    args: vec![
+                        "session-facts".into(),
+                        "--terminal-path".into(),
+                        "/bin/ls".into()
+                    ],
+                    params: json!({}),
+                },
+            )
+            .is_err()
+        );
+
+        // Trusted `hc` in configured PATH is accepted while untrusted `hc` outside PATH is rejected
+        let trusted_bin = root.path().join("trusted-bin");
+        let untrusted_bin = root.path().join("untrusted-bin");
+        fs::create_dir_all(&trusted_bin).unwrap();
+        fs::create_dir_all(&untrusted_bin).unwrap();
+        let trusted_hc = trusted_bin.join("hc");
+        let untrusted_hc = untrusted_bin.join("hc");
+        fs::write(&trusted_hc, "#!/bin/sh\necho 'hc 0.1.23'\n").unwrap();
+        fs::write(&untrusted_hc, "#!/bin/sh\necho 'hc 0.1.23'\n").unwrap();
+        fs::set_permissions(&trusted_hc, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&untrusted_hc, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Non-herdr-core `hc` (e.g. herbstluftwm) must NOT be misclassified as herdr_core!
+        let foreign_bin = root.path().join("foreign-bin");
+        fs::create_dir_all(&foreign_bin).unwrap();
+        let foreign_hc = foreign_bin.join("hc");
+        fs::write(&foreign_hc, "#!/bin/sh\necho 'herbstclient 0.9.5'\n").unwrap();
+        fs::set_permissions(&foreign_hc, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut foreign_cfg = config(root.path());
+        foreign_cfg.terminal_path = root.path().join("missing-herdr");
+        foreign_cfg
+            .environment
+            .insert("PATH".into(), foreign_bin.to_string_lossy().into_owned());
+        assert_eq!(detect_terminal_backend(&foreign_cfg), "none");
+        assert!(
+            validate_args(
+                &foreign_cfg,
+                &NodeRequest {
+                    method: "backend".into(),
+                    args: vec![
+                        "session-facts".into(),
+                        "--terminal-path".into(),
+                        foreign_hc.to_string_lossy().into_owned(),
+                    ],
+                    params: json!({}),
+                },
+            )
+            .is_err()
+        );
+
+        let mut hc_cfg = config(root.path());
+        hc_cfg.terminal_path = root.path().join("missing-herdr");
+        hc_cfg
+            .environment
+            .insert("PATH".into(), trusted_bin.to_string_lossy().into_owned());
+        assert_eq!(detect_terminal_backend(&hc_cfg), "herdr_core");
+        validate_args(
+            &hc_cfg,
+            &NodeRequest {
+                method: "backend".into(),
+                args: vec![
+                    "session-facts".into(),
+                    "--terminal-path".into(),
+                    trusted_hc.to_string_lossy().into_owned(),
+                ],
+                params: json!({}),
+            },
+        )
+        .unwrap();
+        assert!(
+            validate_args(
+                &hc_cfg,
+                &NodeRequest {
+                    method: "backend".into(),
+                    args: vec![
+                        "session-facts".into(),
+                        "--terminal-path".into(),
+                        untrusted_hc.to_string_lossy().into_owned(),
+                    ],
+                    params: json!({}),
+                },
+            )
+            .is_err()
+        );
+
+        // Live node socket exposes worktreeApi=1, terminalBackend="none", terminal.executable=null
+        let path = c.socket.clone();
+        let task = tokio::spawn(serve(c));
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let status = rpc(&path, NodeRequest::new("status")).await.unwrap();
+        assert_eq!(status["worktreeApi"], 1);
+        assert_eq!(status["terminalBackend"], "none");
+        assert_eq!(status["terminalBackends"], json!(["herdr_core", "none"]));
+        assert_eq!(
+            status["backendProtocol"],
+            kite_agent::composer::BACKEND_PROTOCOL
+        );
+        assert_eq!(status["terminalBridgeApi"], 2);
+        assert_eq!(status["configurationApi"], 2);
+        assert!(status["configuration"]["terminal"]["executable"].is_null());
+        // Cross-boundary check: Core parses live Herdr-free status cleanly.
+        let saved_host = kite_store::Host {
+            id: "host-1".into(),
+            host: "127.0.0.1".into(),
+            port: 22,
+            username: "user".into(),
+            terminal_path: Some("/old/herdr".into()),
+            stream_host: None,
+            sunshine_port: 47989,
+        };
+        let free_host = crate::core::configured_host(&saved_host, &status).unwrap();
+        assert!(free_host.terminal_path.is_none());
+        assert!(crate::core::is_terminal_disabled(&status));
+
+        task.abort();
+        let _ = task.await;
+
+        // Live node socket with PATH-detected herdr_core advertises resolved hc path
+        let hc_sock = root.path().join("hc-node/host.sock");
+        hc_cfg.socket = hc_sock.clone();
+        let hc_task = tokio::spawn(serve(hc_cfg.clone()));
+        for _ in 0..100 {
+            if hc_sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let hc_status = rpc(&hc_sock, NodeRequest::new("status")).await.unwrap();
+        assert_eq!(hc_status["terminalBackend"], "herdr_core");
+        let advertised = hc_status["configuration"]["terminal"]["executable"]
+            .as_str()
+            .expect("herdr_core should advertise resolved hc path");
+        assert_eq!(
+            PathBuf::from(advertised),
+            fs::canonicalize(&trusted_hc).unwrap()
+        );
+        // Cross-boundary check: Core parses live herdr_core status cleanly.
+        let core_hc_host = crate::core::configured_host(&saved_host, &hc_status).unwrap();
+        assert_eq!(core_hc_host.terminal_path.as_deref(), Some(advertised));
+        assert!(!crate::core::is_terminal_disabled(&hc_status));
+        validate_args(
+            &hc_cfg,
+            &NodeRequest {
+                method: "backend".into(),
+                args: vec![
+                    "session-facts".into(),
+                    "--terminal-path".into(),
+                    advertised.to_string(),
+                ],
+                params: json!({}),
+            },
+        )
+        .unwrap();
+        hc_task.abort();
+        let _ = hc_task.await;
+
+        // Official `herdr-core` binary name is also recognized and preferred over `hc`
+        let herdr_core_bin = trusted_bin.join("herdr-core");
+        fs::write(&herdr_core_bin, "#!/bin/sh\necho 'hc 0.1.23'\n").unwrap();
+        fs::set_permissions(&herdr_core_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(detect_terminal_backend(&hc_cfg), "herdr_core");
+        assert_eq!(
+            PathBuf::from(effective_terminal_path(&hc_cfg)),
+            fs::canonicalize(&herdr_core_bin).unwrap()
+        );
+        validate_args(
+            &hc_cfg,
+            &NodeRequest {
+                method: "backend".into(),
+                args: vec![
+                    "session-facts".into(),
+                    "--terminal-path".into(),
+                    herdr_core_bin.to_string_lossy().into_owned(),
+                ],
+                params: json!({}),
+            },
+        )
+        .unwrap();
     }
 }

@@ -12,8 +12,8 @@
 
 | 路径 | 实施内容 | 不足时的处理 |
 | --- | --- | --- |
-| Herdr 管理的 TUI | 验证所用 Herdr 版本真实接受 `agent.start.kind=acme`，能发现稳定 `agent_session`、接收 `agent.prompt` 并读取状态；补 Kite 的历史/能力适配 | Herdr 不支持该 kind 时，先实现上游集成或另立主机 owner 路径；只修改 Kite 白名单不能使它可用 |
-| provider 自有结构化服务 | 在主机管理明确归属的进程/socket，将其协议适配到 Kite 消息、运行状态和操作；TUI 与 Kite 若共享一个会话，应连接同一 owner | 不要求 provider 实现 Codex 的 `thread/*`、`turn/*`；无等价能力时明确声明限制 |
+| Herdr Core 托管的终端程序 | 验证 Core 可以启动并识别目标进程，补齐原生线程标识、历史、提示提交和状态读取 | 必须能区分活跃程序和退出后留下的空闲 shell |
+| provider 自有结构化服务 | 在主机管理明确归属的进程/socket，将其协议适配到 Kite 消息、运行状态和操作；终端程序与 Kite 若共享一个会话，应连接同一 owner | 不要求 provider 实现 Codex 的 `thread/*`、`turn/*`；无等价能力时明确声明限制 |
 
 只有进程和终端输入、没有可关联的会话与历史时，最多声明终端接入；不能把它列为结构化聊天已完成。新增外部协议或核心依赖按既有 RFC 规则评估。
 
@@ -25,7 +25,7 @@
 
 1. 在 Rust 的共享 provider 定义和主机探测中注册 `acme`、它的静态能力和原生品牌资源标识。主机探测只返回安装/连接/版本等事实，Core 得到当前主机的目录与可用操作；不靠 Kotlin 名单决定服务端是否接受该 provider。
 2. 更新 [Repository::create / observe](../../crates/kite-agent/src/sessions.rs)：现有过滤通过 `providers::registered` 接受 Codex、Claude 和 Kite 管理的 DSH；新增 provider 时同步注册和来源校验；保留 `Record.provider`、`reference` 和已有目录 CAS 行为。`Record::matches` 继续按原始引用或明确的待启动 terminal 身份关联，不能只比 cwd 或标题。
-3. 为 [session_open](../../packages/providers/src/codex.ts) 实现 `acme` 的安装检查、创建/恢复参数与 owner 机制。该函数先分派 DSH 的 SDK owner，legacy 白名单只接受 Codex/Claude，`else` 是 Claude 的恢复逻辑；新增值必须显式分派，不能直接落入 Claude 分支。使用原有单会话锁、已有 owner 检查和响应丢失后的状态查询。
+3. 为 [session_open](../../packages/providers/src/codex.ts) 实现 `acme` 的安装检查、创建/恢复参数与 owner 机制。该函数先分派 DSH 的 SDK owner，终端分支接受 Codex 和 Claude，`else` 是 Claude 的恢复逻辑；新增值必须显式分派，不能直接落入 Claude 分支。使用原有单会话锁、已有 owner 检查和响应丢失后的状态查询。
 4. 返回真实 `Agent` / `AgentSession`。确认 `source`、`agent`、`kind`、`value` 的来源与有效性；原始 provider ID 不得被替换为 Codex，也不能把 pane ID 当作 provider 会话 ID。
 5. 在 [Core::create_session](../../crates/kite-app/src/core/sessions.rs) 更新 provider 校验及激活策略。当前 Codex 与 DSH 在创建后自动 `activate_session`，Claude 是待连接记录；新 provider 必须明确“创建即连接”还是“仅存草稿”。完整可用的新会话默认应完成实际激活，若仅支持草稿则界面明确提供连接入口。
 6. 分别验证 `open_session` 的历史查看与 `resume_session` 的实际恢复。查看记录不自动发送 prompt；归档不删除原始历史、不结束 agent。
@@ -43,9 +43,16 @@
 | 附件、模型、Skill、额度 | [core/skills.rs](../../crates/kite-app/src/core/skills.rs)、[usage.rs](../../crates/kite-agent/src/usage.rs) 及 composer/Core 对应命令 | 仅实现声明支持的能力；文件和工件引用限定目标主机/会话，设置及用量也按该范围隔离 |
 | 通知 | [core/notifications.rs](../../crates/kite-app/src/core/notifications.rs)、[Node notifications](../../crates/kite-app/src/host_node/notifications.rs) | 将该 provider 的真实完成/待处理事实接入已有日志与去重，不能沿用仅对 Codex 成立的控制记录解析 |
 
-纯文本路径可使用经过验证的 Herdr `agent.prompt`。结构化路径需为 `acme` 实现自己的连接、就绪、提交和响应映射，再供 Core 调用；不能因为它不是 Codex 就默认它能安全走终端输入。
+纯文本路径可使用经过验证的 Kite 终端桥接 `agent.prompt`。结构化路径需为 `acme` 实现自己的连接、就绪、提交和响应映射，再供 Core 调用；不能因为它不是 Codex 就默认它能安全走终端输入。
 
 审批、阻塞问题、异步问题都保留原始请求身份。没有相应结构化协议时，明确不支持或提供已经验收的终端操作入口，不能从普通回复文字构造授权卡。发送失败保留草稿；结果未知时先恢复事实，不能自动重发。
+
+### 受管 Owner 的流式历史
+
+- 适配器在同一消息内使用稳定的 `seq`，在 `data.message.content` 提供截至当前的有序内容，在 `data.delta` 提供本次新增文本。Owner 立即发出实时增量，文本累计 64 KiB 或计时器到达 500 ms 时在 `history.jsonl` 追加 `kite_stream` 检查点。后续检查点只保存新增文本，第一条的 `prefix` 保存末尾文本之前的内容块。
+- 新消息、工具、审批、追加用户输入以及完成、失败、取消等边界会收束待写消息。普通 `response_item` 仍是完整记录。读取时只合并文件末尾尚未收束的连续检查点，按原消息 ID 投影给客户端。检查点不作为新的消息、工具或审批发送。进程意外退出时，最后一次成功落盘之后的增量可能丢失。
+- [历史读回与交接](../../packages/providers/src/managed-history.ts)在轮次内按消息 ID 覆盖旧版本的渐进快照。不要按文本相等合并不同消息。读取有界尾部时保留截断标记，未观察到完成事件时不能推断已完成。旧日志按需读取，不做原地重写。
+- 变更这一格式时运行 [受管历史测试](../../packages/providers/test/managed-history.test.ts)、[分页测试](../../packages/providers/test/history.test.ts)和 [Owner 协议夹具](../../packages/host/test/server.test.ts)。检查工具顺序、跨页读取、异常退出和磁盘写入失败，禁止自动重放模型请求或审批。
 
 ## 4. Core 编排与状态发布
 
@@ -53,7 +60,7 @@
 
 - `ensure_agent` 的当前缺省是 Codex；新增一个 provider 不应悄悄改变已有用户的缺省。自动准备与用户显式选择必须使用相同的 provider 校验和生命周期逻辑。
 - `refresh_composer` 当前连接 `providers::managed` 的 Codex/DSH `id` 引用；新增 provider 的文本就绪、模型目录和附件能力不能依赖这段 Codex 握手全部成功。
-- `prompt_agent` 当前分为 managed provider 的规范化提交与 legacy agent 的 Herdr 文本提交。将注册 provider 路由到经验证的实现，按实际能力检查文本、附件和 Skill，再提交到当前会话。
+- `prompt_agent` 当前分为 受管 Provider 的结构化提交与 Core 终端的文本提交。将注册 provider 路由到经验证的实现，按实际能力检查文本、附件和 Skill，再提交到当前会话。
 - 创建/切换会话先重置上条会话的 composer、问题、审批和阶段；异步发布核对 host、session/reference 与连接代次。草稿与设置按会话保存，不能用上一个 provider 的 ready 状态解锁本次发送。
 - 发布[客户端数据合同](harness-client.md#2-先补齐-rust-到客户端的数据合同)所需的目录、可用性、就绪、可用操作、历史与运行状态；同一份事实用于命令校验。客户端禁用按钮不是服务端校验的替代品。
 

@@ -240,7 +240,7 @@ impl RuntimeState {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join("\n");
-                // File-change requests lacking a concrete description stay in the TUI.
+                // File-change requests lacking a concrete description stay in the terminal.
                 if prompt.trim().is_empty() {
                     return;
                 }

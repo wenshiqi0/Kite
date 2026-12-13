@@ -51,11 +51,12 @@ export interface AcpRepository {
     selection?: SessionSelection,
   ): Promise<SessionRecord>;
   configure?(id: string, selection: SessionSelection): Promise<void>;
+  remove?(id: string): Promise<void>;
 }
 export interface KiteAcpOptions {
   machine: string;
   workspaces: string[];
-  herdr: string;
+  terminalPath: string;
   defaultProvider: ChatProvider;
   newSessionProviders?: readonly ChatProvider[];
   repository?: AcpRepository;
@@ -65,6 +66,7 @@ export interface KiteAcpOptions {
   inspect?(record: SessionRecord): Promise<OwnerStatus>;
   interrupt?(record: SessionRecord, turnId: string): Promise<void>;
   release?(record: SessionRecord): Promise<void>;
+  discard?(record: SessionRecord): Promise<void>;
   backend?(
     record: SessionRecord,
     event: (message: RpcMessage) => void,
@@ -349,7 +351,7 @@ export class KiteAcp implements AcpConnection {
       };
     const backend = await (this.options.backend
       ? this.options.backend(record, event, request)
-      : connectBackend(record, this.options.herdr, event, request));
+      : connectBackend(record, this.options.terminalPath, event, request));
     if (this.closed) {
       backend.close();
       throw new Error("ACP connection closed");
@@ -399,6 +401,10 @@ export class KiteAcp implements AcpConnection {
       return this.control.submit(params, this.disconnect.signal);
     if (method === "_kite/session/status")
       return this.control.status(acpSessionId(params.sessionId));
+    if (method === "_kite/session/answer")
+      return this.control.answer(params, this.disconnect.signal);
+    if (method === "_kite/session/decide")
+      return this.control.decide(params, this.disconnect.signal);
     if (method === "_kite/session/read") return this.control.read(params);
     if (method === "_kite/session/wait_any")
       return this.control.wait(params, this.disconnect.signal);

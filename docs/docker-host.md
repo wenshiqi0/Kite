@@ -1,6 +1,6 @@
 # Docker host deployment
 
-Docker is an additional **server-only** Linux deployment method. The image runs Kite Node, Herdr, Sunshine and Bun 1.3.14. Xfce/X11, a terminal/file manager, Chinese fonts/Pinyin input and virtual audio provide the server desktop captured by Sunshine. Phone and desktop clients connect from outside the container. The image does not build or install `kite-desktop`, a Kite control panel/tray, or a Kite client. The default image contains only Kite services and their required desktop components. Its language is English (`C.UTF-8`); it includes no browser, VS Code, WeChat or Feishu. Xfce executables and Chinese fonts are checked before services start, and desktop/IME processes are checked by container health. The phone uses the existing SSH and Sunshine connection flow.
+Docker is an additional **server-only** Linux deployment method. The image runs Kite Node, Herdr Core, Sunshine and Bun 1.3.14. Xfce/X11, a terminal/file manager, Chinese fonts/Pinyin input and virtual audio provide the server desktop captured by Sunshine. Phone and desktop clients connect from outside the container. The image does not build or install `kite-desktop`, a Kite control panel/tray, or a Kite client. The default image contains only Kite services and their required desktop components. Its language is English (`C.UTF-8`); it includes no browser, VS Code, WeChat or Feishu. Xfce executables and Chinese fonts are checked before services start, and desktop/IME processes are checked by container health. The phone uses the existing SSH and Sunshine connection flow.
 
 ## Server requirements
 
@@ -93,7 +93,7 @@ docker --context kite-server compose -p kite -f deploy/docker/compose.yaml exec 
 
 The `home` volume keeps workspaces, settings, provider login/history, uploads, Kite identity and Sunshine pairing. The `identity` volume keeps SSH host keys and the system identity. Back up both while the container is stopped. Upgrades replace the image and preserve these volumes. They restart agents and disconnect active clients; this is distinct from Node's in-place live handover. The original host installation remains a separate deployment method.
 
-Health checks verify the SSH/Xorg/user manager, Node, Herdr, Sunshine, desktop session, audio sink and a real delegated memory-limit unit. Inspect `journalctl` for startup failures. `compose down` stops the deployment and retains data; **`compose down --volumes` deletes its persisted identity, pairing, projects and logins**. Do not use it for upgrades.
+Health checks verify the SSH/Xorg/user manager, Node, Herdr Core, Sunshine, desktop session, audio sink and a real delegated memory-limit unit. Inspect `journalctl` for startup failures. `compose down` stops the deployment and retains data; **`compose down --volumes` deletes its persisted identity, pairing, projects and logins**. Do not use it for upgrades.
 
 ## Validation
 

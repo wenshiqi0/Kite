@@ -1,17 +1,33 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { json, object, type SessionRecord } from "@kite/protocol";
-import { privateDir, same, startTicks } from "@kite/runtime";
+import { array, json, object, type SessionRecord, string } from "@kite/protocol";
+import { privateDir, same, startTicks, tryLock } from "@kite/runtime";
+import { writeDelegatedInteraction } from "../src/acp-state";
 import {
   catalogRead,
+  catalogRoot,
   catalogWrite,
   markSessionDeleted,
+  registryKey,
   saveCatalogUnlocked,
+  sessionDeleted,
   stateDir,
 } from "../src/catalog";
 import { paneKey, registryPath, sessionOpen } from "../src/codex";
+import { sessionDelete } from "../src/deletion";
 import { harnessDirectory } from "../src/harness";
 import {
   archiveReleasedCodex,
@@ -21,6 +37,7 @@ import {
   type LifecycleFact,
   lifecycleReap,
   managedLifecycleFact,
+  notificationFacts,
   reapOrphanedCodexOwners,
   sessionArchiveRelease,
 } from "../src/lifecycle";
@@ -64,7 +81,7 @@ function owned(r: SessionRecord): LifecycleFact {
     persisted: true,
     activity: "owned-activity",
     last_activity_ms: 1,
-    tui_pid: null,
+    foreground_pid: null,
   };
 }
 function adapter(fact: LifecycleFact, release: () => void = () => {}): HarnessLifecycle {
@@ -160,16 +177,16 @@ test("Codex archives sync only for released sessions and restore the original th
           title: name,
           pane_id,
           archived: true,
-          reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+          reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
         } satisfies SessionRecord,
       };
     };
-    const finished = makeRecord("a", "w1:p1");
-    const running = makeRecord("b", "w2:p1");
-    const owned = makeRecord("c", "w3:p1");
-    const shared = makeRecord("d", "w4:p1");
+    const finished = makeRecord("a", "hc:t1");
+    const running = makeRecord("b", "hc:t2");
+    const owned = makeRecord("c", "hc:t3");
+    const shared = makeRecord("d", "hc:t4");
     const alias = { ...shared.record, id: "e".repeat(32), archived: false };
-    writeFileSync(registryPath("w3:p1"), "{}");
+    writeFileSync(registryPath("hc:t3"), "{}");
     writeFileSync(
       join(root, "codex"),
       `#!/bin/sh
@@ -183,15 +200,20 @@ mv "$CODEX_HOME/$from/"*"-$2.jsonl" "$CODEX_HOME/$to/"
 `,
       { mode: 0o700 },
     );
-    const herdr = join(root, "herdr");
+    const herdr = join(root, "herdr-core");
     const writeAgent = (record: SessionRecord) => {
-      const agent = { agent: "codex", pane_id: record.pane_id, agent_session: record.reference };
+      const agent = {
+        address: record.pane_id?.slice(3),
+        agent: "codex",
+        agent_session: record.reference,
+      };
       writeFileSync(
         herdr,
-        `#!/bin/sh\nread -r request\nprintf '%s\\n' '${JSON.stringify({ result: { agents: [agent] } })}'\n`,
+        `#!${process.execPath}
+const req=JSON.parse(await Bun.stdin.text());
+console.log(JSON.stringify({jsonrpc:"2.0",id:req.id,result:{terminals:[${JSON.stringify(agent)}]}}));`,
         { mode: 0o700 },
       );
-      return agent;
     };
     writeAgent(running.record);
     await catalogWrite({
@@ -223,8 +245,10 @@ mv "$CODEX_HOME/$from/"*"-$2.jsonl" "$CODEX_HOME/$to/"
       ),
     });
     expect(await archiveReleasedCodex(herdr)).toEqual({ archived: 1, failed: 0 });
-    const agent = writeAgent(finished.record);
-    expect(await sessionOpen(finished.record.id, herdr)).toEqual(json({ agent }));
+    writeAgent(finished.record);
+    expect(await sessionOpen(finished.record.id, herdr)).toMatchObject({
+      agent: { pane_id: "hc:t1", agent_session: finished.record.reference },
+    });
     expect(existsSync(join(active, finished.file))).toBe(true);
     expect((await catalogRead()).sessions.find((r) => r.id === finished.record.id)).toMatchObject({
       archived: false,
@@ -466,10 +490,158 @@ test("cascadeArchivedLocalChildren stops local archived or deleted parents' desc
   expect(released).not.toContain(activeChild.id);
 });
 
+function retiredSession() {
+  const pane = "legacy:p1";
+  const saved = {
+    id: "f".repeat(32),
+    title: "Migrating",
+    provider: "codex" as const,
+    archived: true,
+    reference: { source: "herdr:codex", agent: "codex", kind: "id", value: crypto.randomUUID() },
+    pane_id: pane,
+    terminal_id: "obsolete",
+    workspace_id: "legacy",
+    agent_name: "old",
+    runtime: { backend: "herdr_tui", handle: pane },
+  };
+  const file = join(stateDir(), `${registryKey(pane)}.json`);
+  const owner = {
+    protocol: 1,
+    pane,
+    pid: 999_999_999,
+    start_ticks: "1",
+    socket: join(root, "gone.sock"),
+  };
+  writeFileSync(file, JSON.stringify(owner));
+  writeFileSync(
+    join(catalogRoot(), "sessions.json"),
+    JSON.stringify({ version: 1, revision: 5, sessions: [saved] }),
+  );
+  return { saved, owner, file };
+}
+
+test("maintenance detaches only a proven dead retired registration and preserves the archive", async () => {
+  const { saved, owner, file } = retiredSession();
+  const lock = tryLock(join(stateDir(), `${registryKey(owner.pane)}.lock`));
+  expect(lock).toBeDefined();
+  try {
+    expect((await reapOrphanedCodexOwners("none")).pruned_registries).toBe(0);
+    expect(existsSync(file)).toBe(true);
+  } finally {
+    lock?.();
+  }
+  expect((await reapOrphanedCodexOwners("none")).pruned_registries).toBe(1);
+  expect(existsSync(file)).toBe(false);
+  const current = await catalogRead();
+  expect(current.sessions).toMatchObject([
+    {
+      id: saved.id,
+      archived: true,
+      title: saved.title,
+      pane_id: "",
+      terminal_id: "",
+      workspace_id: "",
+      agent_name: "",
+      reference: { ...saved.reference, source: "kite:codex" },
+    },
+  ]);
+  expect(current.sessions[0]?.runtime).toBeUndefined();
+  await catalogWrite(current);
+  expect((await reapOrphanedCodexOwners("none")).pruned_registries).toBe(0);
+  expect((await catalogRead()).sessions).toEqual(current.sessions);
+});
+
+test("explicit deletion handles a stale retired owner before the next maintenance cycle", async () => {
+  const { saved, file } = retiredSession();
+  expect((await sessionDelete(saved.id, "none")).sessions).toEqual([]);
+  expect(existsSync(file)).toBe(false);
+  expect(sessionDeleted(saved)).toBe(true);
+  expect((await sessionDelete(saved.id, "none")).sessions).toEqual([]);
+});
+
+test("retired registration cleanup rechecks a replaced owner after waiting for its lock", async () => {
+  const { saved, owner, file } = retiredSession();
+  const release = tryLock(join(stateDir(), `${registryKey(owner.pane)}.lock`));
+  if (!release) throw new Error("fixture failed to acquire owner lock");
+  const pending = sessionDelete(saved.id, "none");
+  try {
+    await Bun.sleep(40);
+    writeFileSync(
+      file,
+      JSON.stringify({ ...owner, pid: process.pid, start_ticks: startTicks(process.pid) }),
+    );
+  } finally {
+    release();
+  }
+  await expect(pending).rejects.toThrow("release the original backend owner");
+  expect((await catalogRead()).sessions[0]?.pane_id).toBe(owner.pane);
+  expect(existsSync(file)).toBe(true);
+});
+
+test("a closed Unix socket permits cleanup but a broken registration symlink stays fenced", async () => {
+  const { saved, owner, file } = retiredSession();
+  const socket = join(root, "old.sock");
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socket, resolve);
+  });
+  try {
+    chmodSync(socket, 0o600);
+    renameSync(socket, owner.socket);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  expect(lstatSync(owner.socket).isSocket()).toBe(true);
+  expect((await reapOrphanedCodexOwners("none")).pruned_registries).toBe(1);
+  expect(existsSync(file)).toBe(false);
+  expect(lstatSync(owner.socket).isSocket()).toBe(true);
+  symlinkSync(join(root, "missing-registration"), file);
+  await expect(sessionDelete(saved.id, "none")).rejects.toThrow("registration");
+  expect(lstatSync(file).isSymbolicLink()).toBe(true);
+  expect((await catalogRead()).sessions[0]?.pane_id).toBe(owner.pane);
+});
+
+test("live, listening and unverifiable retired owners fence both opening and deletion", async () => {
+  const { saved, owner, file } = retiredSession();
+  const socket = join(root, "live.sock");
+  const server = createServer((client) => client.end());
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socket, resolve);
+  });
+  try {
+    chmodSync(socket, 0o600);
+    const other = join(root, "other.sock");
+    writeFileSync(other, "not a socket");
+    for (const registration of [
+      { ...owner, pid: process.pid, start_ticks: startTicks(process.pid) },
+      { ...owner, socket },
+      { ...owner, socket: other },
+      { ...owner, pane: "w1:p99" },
+      { ...owner, start_ticks: "" },
+      { ...owner, protocol: 99 },
+      {},
+    ]) {
+      const json = JSON.stringify(registration);
+      writeFileSync(file, json);
+      expect((await reapOrphanedCodexOwners("none")).pruned_registries).toBe(0);
+      await expect(sessionOpen(saved.id, "none")).rejects.toThrow(/owner|registration/);
+      await expect(sessionDelete(saved.id, "none")).rejects.toThrow(/owner|registration/);
+      expect(readFileSync(file, "utf8")).toBe(json);
+      expect((await catalogRead()).sessions[0]?.pane_id).toBe(owner.pane);
+      expect(sessionDeleted(saved)).toBe(false);
+    }
+    expect(readFileSync(other, "utf8")).toBe("not a socket");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test("reapOrphanedCodexOwners prunes dead v1 registries and broken socket symlinks while preserving malformed files", async () => {
   const dir = stateDir();
   const runtimeDir = privateDir(join(root, "runtime-kite"));
-  const deadPane = "w99:p1";
+  const deadPane = "hc:t99";
   const deadSock = join(runtimeDir, `codex-${paneKey(deadPane)}.sock`);
   symlinkSync(join(root, "missing-target.sock"), deadSock);
   writeFileSync(
@@ -500,7 +672,7 @@ test("codexLifecycleFact handles pane_not_found, empty archived subtasks, and ow
   const codexHome = process.env.CODEX_HOME;
   process.env.CODEX_HOME = join(root, "codex-home");
   const sessionsDir = privateDir(join(process.env.CODEX_HOME, "sessions"));
-  const pane = "w5S:p1";
+  const pane = "hc:t5S";
   const socket = join(privateDir(join(root, "sock")), `codex-${paneKey(pane)}.sock`);
   const parentThread = crypto.randomUUID();
   const subagentThread = crypto.randomUUID();
@@ -608,6 +780,35 @@ esac
     expect(emptyFact.idle).toBe(true);
     expect(emptyFact.persisted).toBe(true);
 
+    // Core still lists the shell after the foreground program has exited.
+    // A shell is idle only with confirmed process information.
+    const hc = join(root, "herdr-core");
+    const corePane = "hc:t9";
+    writeFileSync(
+      registryPath(corePane),
+      JSON.stringify({
+        protocol: 1,
+        pane: corePane,
+        socket,
+        pid: child.pid,
+        start_ticks: ticks,
+        last_open_ms: 1000,
+      }),
+    );
+    const coreRecord = { ...emptySubtask, pane_id: corePane };
+    const shellRows = [{ pane_id: corePane, agent: null, launch_pending: false }];
+    for (const known of [true, false]) {
+      const info = {
+        state: "live",
+        pid: 23,
+        ...(known ? { foreground: { name: "sh", pid: 23 } } : {}),
+      };
+      writeFileSync(hc, `#!/bin/sh\necho '${JSON.stringify(info)}'\n`, { mode: 0o700 });
+      const snap = await codexLifecycleFact(coreRecord, hc, shellRows);
+      expect(snap.idle).toBe(known);
+      expect(snap.foreground_pid).toBeNull();
+    }
+
     // Case 2: Archived parent with owned native subagent loaded & idle
     loadedThreads = [parentThread, subagentThread];
     threadStatuses = { [parentThread]: "idle", [subagentThread]: "idle" };
@@ -618,7 +819,7 @@ esac
       title: "Parent with subagent",
       pane_id: pane,
       archived: true,
-      reference: { source: "herdr:codex", agent: "codex", kind: "id", value: parentThread },
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: parentThread },
     };
     const subFact = await codexLifecycleFact(withSubagent, herdr, []);
     expect(subFact.idle).toBe(true);
@@ -634,5 +835,366 @@ esac
     await child.exited;
     if (codexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = codexHome;
+  }
+});
+
+test("notificationFacts covers codex, antigravity, ply, dsh, and claude with accurate terminal/approval/question facts", async () => {
+  const prevCodexHome = process.env.CODEX_HOME;
+  const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CODEX_HOME = join(root, "codex-home");
+  process.env.CLAUDE_CONFIG_DIR = join(root, "claude-home");
+
+  const servers: ReturnType<typeof createServer>[] = [];
+  const listenSocket = (sockPath: string) =>
+    new Promise<void>((resolve, reject) => {
+      const server = createServer();
+      server.once("error", reject);
+      server.listen(sockPath, () => {
+        servers.push(server);
+        resolve();
+      });
+    });
+
+  try {
+    // 1) Managed harness providers: antigravity (failed turn!), ply (ask_question!), dsh (blocked approval!)
+    const agyThread = crypto.randomUUID();
+    const plyThread = crypto.randomUUID();
+    const dshThread = crypto.randomUUID();
+
+    const setupManaged = async (
+      provider: "antigravity" | "ply" | "dsh",
+      id: string,
+      thread: string,
+      status: string,
+      turnId: string,
+      historyLines: unknown[],
+    ): Promise<SessionRecord> => {
+      const dir = privateDir(harnessDirectory(thread));
+      writeFileSync(
+        join(dir, "session.json"),
+        JSON.stringify({
+          id,
+          thread,
+          provider,
+          route: "fixture",
+          cwd: root,
+          title: `${provider} session`,
+          command: ["fixture"],
+          model: "fixture",
+        }),
+      );
+      writeFileSync(
+        join(dir, "state.json"),
+        JSON.stringify({
+          protocol: 2,
+          status,
+          revision: 3,
+          pid: process.pid,
+          start_ticks: startTicks(process.pid),
+          turn_id: turnId,
+        }),
+      );
+      writeFileSync(
+        join(dir, "history.jsonl"),
+        `${historyLines.map((line) => JSON.stringify(line)).join("\n")}\n`,
+      );
+      await listenSocket(join(dir, "owner.sock"));
+      return {
+        id,
+        provider,
+        title: `${provider} session`,
+        pane_id: `kite-harness-${thread}`,
+        terminal_id: `kite-harness-${thread}`,
+        archived: false,
+        reference: { source: "kite:harness", agent: provider, kind: "id", value: thread },
+      };
+    };
+
+    // antigravity failed turn: owner.ts writes failed:true with no error field; questionRecords must not mask it as completed!
+    const agyRecord = await setupManaged(
+      "antigravity",
+      "1".repeat(32),
+      agyThread,
+      "failed",
+      "turn-agy-fail",
+      [
+        {
+          id: "turn-agy-fail:task_complete",
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "turn-agy-fail", failed: true },
+        },
+      ],
+    );
+
+    // ply session with unanswered Run ask_question + completed turn
+    const plyRecord = await setupManaged(
+      "ply",
+      "2".repeat(32),
+      plyThread,
+      "done",
+      "turn-ply-done",
+      [
+        {
+          id: "turn-ply-done:q1",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "turn-ply-done:q1",
+            name: "Run ask_question",
+            arguments: JSON.stringify({
+              questions: [{ question: "Ship to staging?", options: ["Yes", "No"] }],
+            }),
+          },
+        },
+        {
+          id: "turn-ply-done:task_complete",
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "turn-ply-done", failed: false },
+        },
+      ],
+    );
+
+    // dsh session blocked on approval
+    const dshRecord = await setupManaged(
+      "dsh",
+      "3".repeat(32),
+      dshThread,
+      "blocked",
+      "turn-dsh-1",
+      [],
+    );
+    writeDelegatedInteraction(dshRecord, {
+      kind: "approval",
+      id: "dsh-req-1",
+      turnId: "turn-dsh-1",
+      command: "cargo test",
+      cwd: root,
+    });
+
+    // 2) Codex session with async question + rollout under CODEX_HOME/sessions
+    const codexThreadId = crypto.randomUUID();
+    const codexSessionsDir = privateDir(join(process.env.CODEX_HOME, "sessions"));
+    writeFileSync(
+      join(codexSessionsDir, `rollout-2026-12-08-${codexThreadId}.jsonl`),
+      `${[
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "codex-q1",
+            name: "request_user_input_async",
+            arguments: JSON.stringify({ questions: [{ title: "Pick branch?" }] }),
+          },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "codex-q1",
+            output: JSON.stringify({ accepted: true }),
+          },
+        }),
+      ].join("\n")}\n`,
+    );
+    const codexRecord: SessionRecord = {
+      id: "4".repeat(32),
+      provider: "codex",
+      title: "Codex session",
+      pane_id: "hc:t1",
+      terminal_id: "term-codex",
+      archived: false,
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: codexThreadId },
+    };
+
+    // 3) Claude session with unanswered AskUserQuestion in Claude JSONL
+    const claudeThreadId = crypto.randomUUID();
+    const claudeProjectDir = privateDir(join(process.env.CLAUDE_CONFIG_DIR, "projects", "demo"));
+    const claudeFile = join(claudeProjectDir, `${claudeThreadId}.jsonl`);
+    writeFileSync(
+      claudeFile,
+      `${JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_ask_1",
+              name: "AskUserQuestion",
+              input: {
+                questions: [
+                  {
+                    question: "Which target environment?",
+                    options: [{ label: "STG" }, { label: "PRD" }],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      })}\n`,
+    );
+    const claudeRecord: SessionRecord = {
+      id: "5".repeat(32),
+      provider: "claude",
+      title: "Claude session",
+      pane_id: "hc:t2",
+      terminal_id: "term-claude",
+      archived: false,
+      reference: { source: "kite:claude", agent: "claude", kind: "path", value: claudeFile },
+    };
+
+    // Draft session with empty terminal_id must not falsely match an agent
+    const emptyDraft: SessionRecord = {
+      id: "6".repeat(32),
+      provider: "claude",
+      title: "Unbound draft",
+      terminal_id: "",
+      archived: false,
+      reference: null,
+    };
+
+    await catalogWrite({
+      version: 1,
+      revision: 0,
+      sessions: [agyRecord, plyRecord, dshRecord, codexRecord, claudeRecord, emptyDraft],
+    });
+
+    const herdr = join(root, "herdr-core");
+    const herdrAgents = [
+      {
+        agent: "codex",
+        terminal_id: "term-codex",
+        pane_id: "hc:t1",
+        agent_status: "working",
+        state_change_seq: 7,
+        agent_session: codexRecord.reference,
+      },
+      {
+        agent: "claude",
+        terminal_id: "term-claude",
+        pane_id: "hc:t2",
+        agent_status: "blocked",
+        state_change_seq: 9,
+        agent_session: claudeRecord.reference,
+      },
+      {
+        agent: "codex",
+        terminal_id: "",
+        pane_id: "hc:t3",
+        agent_status: "working",
+        state_change_seq: 1,
+        agent_session: null,
+      },
+    ];
+    const terminals = herdrAgents.map((agent, i) => ({ ...agent, address: `t${i + 1}` }));
+    writeFileSync(
+      herdr,
+      `#!${process.execPath}
+const req=JSON.parse(await Bun.stdin.text());
+console.log(JSON.stringify({jsonrpc:"2.0",id:req.id,result:{terminals:${JSON.stringify(terminals)}}}));`,
+      { mode: 0o700 },
+    );
+    const out = object(await notificationFacts(herdr));
+    const facts = array(out.facts).map(object);
+    const byId = new Map(facts.map((f) => [string(f.session_id), f]));
+
+    // antigravity: authoritative failed:true preserved in controls
+    const agyFact = byId.get(agyRecord.id);
+    expect(agyFact).toBeDefined();
+    expect(agyFact?.lifecycle).toBe(true);
+    expect(string(agyFact?.controls)).toContain('"turn_id":"turn-agy-fail"');
+    expect(string(agyFact?.controls)).toContain('"failed":true');
+
+    // ply: Run ask_question retained AND completed terminal preserved
+    const plyFact = byId.get(plyRecord.id);
+    expect(plyFact).toBeDefined();
+    expect(string(plyFact?.controls)).toContain("Run ask_question");
+    expect(string(plyFact?.controls)).toContain('"failed":false');
+
+    // dsh: blocked with approval interaction
+    const dshFact = byId.get(dshRecord.id);
+    expect(dshFact).toBeDefined();
+    expect(dshFact?.status).toBe("blocked");
+    expect(object(dshFact?.interaction)).toMatchObject({
+      kind: "approval",
+      id: "dsh-req-1",
+      command: "cargo test",
+    });
+
+    // codex: async question preserved in controls
+    const codexFact = byId.get(codexRecord.id);
+    expect(codexFact).toBeDefined();
+    expect(codexFact?.lifecycle).toBe(true);
+    expect(string(codexFact?.controls)).toContain("request_user_input_async");
+
+    // claude: unanswered AskUserQuestion surfaced as question + interaction
+    const claudeFact = byId.get(claudeRecord.id);
+    expect(claudeFact).toBeDefined();
+    expect(claudeFact?.lifecycle).toBe(false);
+    expect(claudeFact?.status).toBe("question");
+    expect(object(claudeFact?.interaction)).toMatchObject({
+      kind: "question",
+      id: "toolu_ask_1",
+      question: "Which target environment?",
+    });
+    expect(string(claudeFact?.controls)).toContain("ask_question");
+
+    // Draft with empty terminal_id was NOT falsely matched
+    expect(byId.has(emptyDraft.id)).toBe(false);
+
+    // Once Claude receives tool_result for AskUserQuestion, pending question clears cleanly
+    writeFileSync(
+      claudeFile,
+      `${JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_ask_1",
+              name: "AskUserQuestion",
+              input: { questions: [{ question: "Which target environment?" }] },
+            },
+          ],
+        },
+      })}\n${JSON.stringify({
+        type: "user",
+        message: {
+          content: [{ type: "tool_result", tool_use_id: "toolu_ask_1", content: "STG" }],
+        },
+      })}\n`,
+    );
+    const afterReply = array(object(await notificationFacts(herdr)).facts)
+      .map(object)
+      .find((f) => f.session_id === claudeRecord.id);
+    expect(afterReply?.interaction).toBeUndefined();
+    expect(afterReply?.controls).toBe("");
+    expect(afterReply?.status).toBe("blocked");
+
+    // Delegated worker questions and terminal events stay on the parent path.
+    // A pending approval also belongs to the direct parent.
+    const parent = { machine: "other", sessionId: "parent" };
+    const children = [agyRecord, plyRecord, dshRecord].map((r) => ({
+      ...r,
+      delegation: { parent, policy: "human_in_the_loop" as const },
+    }));
+    // The gateway assigns lineage. Ordinary client catalog writes cannot.
+    saveCatalogUnlocked({ ...(await catalogRead()), sessions: children });
+    const journal = array(object(await notificationFacts(herdr)).facts).map(object);
+    expect(journal).toEqual([]);
+    const sessions = array(object(await notificationFacts(herdr, true)).facts).map(object);
+    expect(sessions.length).toBe(3);
+    expect(object(sessions.find((f) => f.session_id === dshRecord.id)?.interaction).kind).toBe(
+      "approval",
+    );
+    expect(sessions.find((f) => f.session_id === plyRecord.id)?.controls).toContain(
+      "Run ask_question",
+    );
+  } finally {
+    for (const s of servers) s.close();
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
   }
 });

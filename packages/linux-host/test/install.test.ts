@@ -2,10 +2,12 @@ import { afterEach, expect, test } from "bun:test";
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,7 +34,12 @@ function fixture() {
   writeFileSync(link, "old binary");
   writeFileSync(
     config,
-    JSON.stringify({ socket: "/private/custom.sock", services: [], environment: {} }),
+    JSON.stringify({
+      socket: "/private/custom.sock",
+      herdr: "none",
+      services: [],
+      environment: {},
+    }),
   );
   writeFileSync(autostart, "[Desktop Entry]\nHidden=true\n");
   for (const name of [
@@ -46,6 +53,66 @@ function fixture() {
   copyFileSync(resolve("skills/kite/SKILL.md"), join(assets, "skills/kite/SKILL.md"));
   return { root, home, assets, link, config, autostart };
 }
+test("direct upgrades and retries remove only the former installer-owned Herdr override", async () => {
+  const f = fixture();
+  const dropIn = join(f.home, ".config/systemd/user/herdr.service.d/50-kite-configuration.conf");
+  const adjacent = join(dirname(dropIn), "60-personal.conf");
+  const original = `[Service]\nExecStart=\nExecStart="${f.link}" service-exec Herdr --config "${f.config}"\n`;
+  const core = join(f.home, ".local/bin/herdr-core");
+  mkdirSync(dirname(dropIn), { recursive: true });
+  writeFileSync(core, "");
+  writeFileSync(dropIn, original);
+  writeFileSync(adjacent, "personal");
+  writeFileSync(
+    f.config,
+    JSON.stringify({
+      socket: "/private/custom.sock",
+      herdr: "/old/bin/herdr",
+      environment: {},
+      services: [{ name: "Herdr", unit: "herdr.service", external: true }],
+    }),
+  );
+  const calls: string[][] = [];
+  let interrupt = true;
+  const run: Command = async (argv) => {
+    calls.push(argv);
+    if (interrupt && argv.includes("daemon-reload")) throw new Error("reload interrupted");
+    const stdout = argv.includes("--version") ? "hc 0.1.23" : '{"version":"test-alpha.1"}';
+    return { code: 0, stdout, stderr: "" };
+  };
+  const upgrade = () =>
+    install(
+      { home: f.home, packageRoot: f.assets, terminalPath: core },
+      { run, which: () => process.execPath },
+    );
+  await expect(upgrade()).rejects.toThrow("reload interrupted");
+  expect(existsSync(dropIn)).toBe(false);
+  interrupt = false;
+  await upgrade();
+  expect(existsSync(dropIn)).toBe(false);
+  expect(readFileSync(adjacent, "utf8")).toBe("personal");
+  expect(
+    readFileSync(join(f.home, ".config/systemd/user/kite-node.service"), "utf8"),
+  ).not.toContain("herdr.service");
+  expect(calls.filter((args) => args.includes("daemon-reload"))).toHaveLength(2);
+  expect(calls.some((args) => args.includes("herdr.service"))).toBe(false);
+
+  // Hosts already switched to Core may still have the original file.
+  writeFileSync(dropIn, original);
+  await upgrade();
+  expect(existsSync(dropIn)).toBe(false);
+  const edited = `${original}Environment=USER_SETTING=1\n`;
+  writeFileSync(dropIn, edited);
+  await upgrade();
+  expect(readFileSync(dropIn, "utf8")).toBe(edited);
+  rmSync(dropIn);
+  writeFileSync(adjacent, original);
+  symlinkSync(adjacent, dropIn);
+  await upgrade();
+  expect(lstatSync(dropIn).isSymbolicLink()).toBe(true);
+  expect(readFileSync(adjacent, "utf8")).toBe(original);
+});
+
 test("an interrupted installation retries against the running binary and keeps user preferences", async () => {
   const f = fixture(),
     calls: string[][] = [];
@@ -173,7 +240,7 @@ test("first-time configuration adopts desktop environment and seeded Sunshine se
   temporary.push(root);
   const home = join(root, "fresh-home");
   mkdirSync(join(home, ".local/bin"), { recursive: true });
-  writeFileSync(join(home, ".local/bin/herdr"), "#!/bin/sh\n");
+  writeFileSync(join(home, ".local/bin/herdr-core"), "#!/bin/sh\n");
   mkdirSync(join(home, ".config/sunshine"), { recursive: true });
   writeFileSync(
     join(home, ".config/sunshine/sunshine.conf"),
@@ -182,7 +249,11 @@ test("first-time configuration adopts desktop environment and seeded Sunshine se
   const built = configuration(
     home,
     (name) =>
-      name === "bun" ? process.execPath : name === "herdr" ? join(home, ".local/bin/herdr") : null,
+      name === "bun"
+        ? process.execPath
+        : name === "herdr-core"
+          ? join(home, ".local/bin/herdr-core")
+          : null,
     {
       DISPLAY: ":0",
       XAUTHORITY: join(home, ".Xauthority"),
@@ -202,4 +273,45 @@ test("first-time configuration adopts desktop environment and seeded Sunshine se
   expect(built.sunshine).toMatchObject({
     settings: { capture: "x11", encoder: "vaapi", port: "47989" },
   });
+});
+
+test("upgrades use Core on demand, preserve other services and respect explicit none", () => {
+  const f = fixture();
+  const input = {
+    configuration_version: 1,
+    node_id: "stable",
+    socket: "/private/host",
+    herdr: "/old/terminal",
+    services: [
+      { name: "Terminal", unit: "terminal.service", external: true },
+      { name: "Worker", unit: "worker.service", external: true },
+      { name: "Sunshine", unit: "sunshine.service", external: true },
+    ],
+    environment: {},
+  };
+  writeFileSync(f.config, JSON.stringify(input));
+  const core = join(f.home, ".local/bin/herdr-core");
+  const invalid = join(f.home, ".local/bin/unrelated");
+  writeFileSync(core, "");
+  writeFileSync(invalid, "");
+  const which = (name: string) => (name === "bun" ? process.execPath : null);
+  const next = configuration(f.home, (name) => (name === "herdr-core" ? core : which(name)));
+  expect(next).toMatchObject({
+    node_id: "stable",
+    herdr: core,
+    services: input.services.slice(1),
+  });
+  writeFileSync(f.config, JSON.stringify(next));
+  expect(configuration(f.home, which, {})).toEqual(next);
+  expect(configuration(f.home, which, {}, "none")).toMatchObject({
+    node_id: "stable",
+    herdr: "none",
+    services: input.services.slice(1),
+  });
+  expect(() => configuration(f.home, which, {}, "unsupported", invalid)).toThrow(
+    "invalid terminal backend",
+  );
+  writeFileSync(f.config, JSON.stringify({ ...next, herdr: "none" }));
+  expect(configuration(f.home, which, {}).herdr).toBe("none");
+  expect(() => configuration(f.home, which, {}, "hc", invalid)).toThrow("mismatch");
 });

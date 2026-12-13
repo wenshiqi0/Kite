@@ -1,14 +1,16 @@
 //! Process-owned domain state, command execution and cancellation.
 use crate::AppError;
+pub use kite_agent::sessions::{
+    DelegationPolicy, GitWorkspace, RuntimeAttachment, RuntimeBackend, SessionDelegation,
+    SessionHandoffOrigin,
+};
+pub use kite_agent::subagents::{AssociatedSession, Subagent, WorkflowStageSummary};
+pub use kite_agent::usage::AccountUsageRow;
 use kite_agent::{
     Approval, Block, Item, Role,
     composer::skills::SkillDraft,
     composer::{self, Client as ChatClient, Composer, Selection, Upload},
     fingerprint, history, process, providers,
-};
-use kite_herdr::{
-    api::{Agent, Api},
-    check_api_bridge,
 };
 use kite_ssh::{AuthRegistry, Session, SshError, Target};
 use kite_store::{Host, PairedServer, Store};
@@ -17,13 +19,19 @@ use kite_stream::{
     control::{Client, Identity, new_device_id, new_pin},
     native::{self, NativeSession},
 };
+pub use kite_terminal::TerminalBackendKind;
+use kite_terminal::{
+    TerminalClient,
+    api::{Agent, Api as TerminalApi},
+    check_terminal_backend,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -33,19 +41,41 @@ use tokio::{
     task::JoinHandle,
 };
 mod account_usage;
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use account_usage::parse_host_account_usage;
 pub use account_usage::{HostAccountUsage, HostAccountUsageStatus};
 mod client;
 pub mod clipboard;
 mod conversation;
+mod desktop_handoff;
 mod images;
 mod recovery;
-pub use client::ClientCore;
+pub use client::{
+    ClientCore, ControlRoomHostSummary, ControlRoomSummary, ControlRoomTelemetrySummary,
+};
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use desktop_handoff::parse_handoff_response;
+pub use desktop_handoff::{DesktopHandoffContext, MAX_HANDOFF_SCREENSHOT_BYTES};
+mod worktrees;
+pub use worktrees::{CreateWorktreeRequest, Worktree, WorktreeInventory, WorktreeRepo};
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use worktrees::{
+    build_create_worktree_payload, build_remove_worktree_payload, parse_create_worktree_response,
+    parse_remove_worktree_response, parse_worktrees_list,
+};
 mod key;
 mod live;
 pub use conversation::{ConversationDelta, ConversationEdit, HistoryStatus, ItemRef, SharedItems};
 mod notifications;
 mod pending;
 mod resources;
+mod session_handoff;
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use session_handoff::parse_session_handoff_brief;
+pub use session_handoff::{
+    ExecuteSessionHandoffRequest, MAX_SESSION_HANDOFF_BRIEF_BYTES,
+    MAX_SESSION_HANDOFF_PROMPT_BYTES, SessionHandoffBrief, SessionHandoffResult,
+};
 mod sessions;
 pub use sessions::SessionCleanup;
 #[cfg(test)]
@@ -60,7 +90,12 @@ use crate::{QuestionAnswer, QuestionPrompt, ResponseActivity};
 pub use key::ConversationKey;
 use key::{AgentKey, agent_source, approval_token, pane_key};
 use live::{CoreState, LiveSession, PendingItem};
-pub use notifications::AgentNotice;
+#[cfg(all(test, feature = "host-node"))]
+pub(crate) use notifications::build_push_register_payload;
+pub use notifications::{
+    AgentNotice, InboxPendingAction, InboxPendingActionKind, PushChannel, PushPrivacyMode,
+    PushRegistrationRequest, PushRegistrationStatus,
+};
 use sessions::SessionBook;
 pub use subagent_history::SubagentInspection;
 pub use swarm::{
@@ -86,6 +121,9 @@ pub struct ConversationSession {
     pub subagents_error: bool,
     pub delegation: Option<kite_agent::sessions::SessionDelegation>,
     pub delegated_child: bool,
+    pub git_workspace: Option<GitWorkspace>,
+    pub handoff: Option<SessionHandoffOrigin>,
+    pub workflow_summary: Option<WorkflowStageSummary>,
 }
 
 pub trait SecretStorage: Send + Sync {
@@ -121,8 +159,8 @@ pub enum ConnectionPhase {
 pub enum ConnectionStep {
     Idle,
     Ssh,
-    HerdrDiscovery,
-    HerdrApi,
+    TerminalDiscovery,
+    TerminalApi,
     Agent,
     Ready,
 }
@@ -147,9 +185,9 @@ pub enum FailureCode {
     HostNode,
     Authentication,
     HostKeyChanged,
-    HerdrMissing,
-    HerdrUnsupported,
-    HerdrApi,
+    TerminalMissing,
+    TerminalUnsupported,
+    TerminalApi,
     Storage,
     InvalidKey,
     InvalidConfiguration,
@@ -214,8 +252,9 @@ pub struct Snapshot {
     pub connection: ConnectionPhase,
     pub connection_step: ConnectionStep,
     pub pending_key: Option<HostKeyPrompt>,
-    pub herdr_version: Option<String>,
-    pub herdr_path: Option<String>,
+    pub terminal_backend: TerminalBackendKind,
+    pub terminal_version: Option<String>,
+    pub terminal_path: Option<String>,
     pub capability: Option<String>,
     pub host_key_fingerprint: Option<String>,
     pub host_resources: Option<crate::resources::HostResources>,
@@ -243,6 +282,10 @@ pub struct Snapshot {
     pub failure: Option<Failure>,
     pub notification_revision: u64,
     pub notification_problem: Option<String>,
+    pub pending_actions: Vec<InboxPendingAction>,
+    pub pending_action_count: u32,
+    pub unread_count: u32,
+    pub control_room: ControlRoomSummary,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -261,8 +304,9 @@ impl Default for Snapshot {
             connection: ConnectionPhase::Disconnected,
             connection_step: ConnectionStep::Idle,
             pending_key: None,
-            herdr_version: None,
-            herdr_path: None,
+            terminal_backend: TerminalBackendKind::None,
+            terminal_version: None,
+            terminal_path: None,
             capability: None,
             host_key_fingerprint: None,
             host_resources: None,
@@ -288,6 +332,10 @@ impl Default for Snapshot {
             failure: None,
             notification_revision: 0,
             notification_problem: None,
+            pending_actions: Vec::new(),
+            pending_action_count: 0,
+            unread_count: 0,
+            control_room: ControlRoomSummary::default(),
         }
     }
 }
@@ -298,6 +346,7 @@ pub struct HostConnection {
     machine: Option<String>,
     pub connection: ConnectionPhase,
     pub connection_step: ConnectionStep,
+    pub terminal_backend: TerminalBackendKind,
     pub failure: Option<Failure>,
     pub resources: Option<crate::resources::HostResources>,
     pub sessions: Vec<ConversationSession>,
@@ -325,10 +374,15 @@ struct Connected {
     generation: u64,
     host: Host,
     ssh: Arc<Session>,
-    api: Arc<Api>,
-    version: String,
-    path: String,
-    capability: String,
+    terminal: TerminalClient,
+    version: Option<String>,
+    path: Option<String>,
+    capability: Option<String>,
+}
+impl Connected {
+    fn terminal_path_arg(&self) -> &str {
+        self.path.as_deref().unwrap_or("none")
+    }
 }
 struct DesktopJob {
     cancel: watch::Sender<bool>,
@@ -368,6 +422,7 @@ pub struct AppCore {
     desktop_job: AsyncMutex<Option<DesktopJob>>,
     pending_pair: Mutex<Option<PendingPair>>,
     media: Mutex<Option<Arc<dyn MediaSink>>>,
+    desktop_wanted: AtomicBool,
     generation: AtomicU64,
     desktop_generation: AtomicU64,
     self_weak: std::sync::Weak<AppCore>,
@@ -382,6 +437,7 @@ pub struct AppCore {
     dirty_histories: Arc<Mutex<BTreeSet<String>>>,
     history_cache_written: Arc<Mutex<BTreeMap<String, Instant>>>,
     notifications: Arc<Mutex<notifications::NotificationInbox>>,
+    unread_notifications: Arc<AtomicU32>,
     notification_job: Mutex<Option<JoinHandle<()>>>,
     notification_ready: Arc<AtomicBool>,
     clipboard_mirrors: Mutex<BTreeMap<String, clipboard::Mirror>>,
@@ -413,10 +469,11 @@ async fn dispatch<T: Send + 'static>(
 
 impl AppCore {
     async fn fetch_agents(&self, c: &Connected) -> Result<Vec<Agent>, AppError> {
-        let mut agents = c.api.agents().await?;
+        let (agents, scan) = tokio::join!(c.terminal.agents(), providers::scan(&c.ssh));
+        let mut agents = agents?;
+        let scan = scan?;
         // Discover Kite-managed harnesses through their owner inventory.
         agents.retain(|agent| !agent.agent.as_deref().is_some_and(providers::harness_owner));
-        let scan = providers::scan(&c.ssh).await?;
         agents.extend(scan.agents);
         if self.generation.load(Ordering::SeqCst) == c.generation
             && self.snapshot().providers != scan.providers
@@ -500,6 +557,7 @@ impl AppCore {
             desktop_job: AsyncMutex::new(None),
             pending_pair: Mutex::new(None),
             media: Mutex::new(None),
+            desktop_wanted: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             desktop_generation: AtomicU64::new(0),
             paused_processes: base.map(|b| b.paused_processes.clone()).unwrap_or_default(),
@@ -515,6 +573,9 @@ impl AppCore {
                 .map(|b| b.history_cache_written.clone())
                 .unwrap_or_default(),
             notifications: base.map(|b| b.notifications.clone()).unwrap_or_default(),
+            unread_notifications: base
+                .map(|b| b.unread_notifications.clone())
+                .unwrap_or_default(),
             notification_job: Mutex::new(None),
             notification_ready: base
                 .map(|b| b.notification_ready.clone())
@@ -575,7 +636,11 @@ impl AppCore {
                 let book: SessionBook = store.read_document("sessions")?.unwrap_or_default();
                 match store.read_document::<notifications::NotificationInbox>("notifications") {
                     Ok(notices) if notices.as_ref().is_none_or(|inbox|inbox.valid())=>{
-                        *lock(&core.notifications)=notices.unwrap_or_default();
+                        let mut inbox = notices.unwrap_or_default();
+                        inbox.prune_children(&book);
+                        let unread = inbox.unread_count();
+                        *lock(&core.notifications)=inbox;
+                        core.unread_notifications.store(unread, Ordering::SeqCst);
                         core.notification_ready.store(true,Ordering::SeqCst);
                     }
                     _=>core.update(|s|s.notification_problem=Some("Notification storage unavailable; existing file preserved. Chat remains available.".into())),
@@ -651,8 +716,8 @@ impl AppCore {
             let _guard = core.operations.lock().await;
             host.host = host.host.trim().into();
             host.username = host.username.trim().into();
-            host.herdr_path = host
-                .herdr_path
+            host.terminal_path = host
+                .terminal_path
                 .map(|p| p.trim().to_owned())
                 .filter(|p| !p.is_empty());
             host.stream_host = host
@@ -743,7 +808,7 @@ impl AppCore {
             s.resources_observed_at = None;
             s.pending_key = None;
         });
-        core.disconnect_inner(false).await?;
+        core.disconnect_inner_mode(false, automatic).await?;
         let generation = core.generation.fetch_add(1, Ordering::SeqCst) + 1;
         core.update(|s| {
             s.connection = if automatic {
@@ -778,13 +843,16 @@ impl AppCore {
                 self.start_notification_sync(connection.clone(), generation);
                 *lock(&self.connected) = Some(connection.clone());
                 self.remember_machine(&connection.host.id, connection.machine.as_deref());
-                self.update(|s| {
+                self.update_state(|state| {
+                    state.live.reset_sync_for_reconnect();
+                    let s = &mut state.snapshot;
                     s.connection_step = ConnectionStep::Agent;
                     s.pending_key = None;
                     s.failure = None;
-                    s.herdr_version = Some(connection.version.clone());
-                    s.herdr_path = Some(connection.path.clone());
-                    s.capability = Some(connection.capability.clone());
+                    s.terminal_backend = connection.terminal.kind();
+                    s.terminal_version = connection.version.clone();
+                    s.terminal_path = connection.path.clone();
+                    s.capability = connection.capability.clone();
                     s.host_key_fingerprint = Some(connection.ssh.host_key_fingerprint());
                     s.machine = connection.machine.clone().or_else(|| s.machine.clone());
                 });
@@ -804,6 +872,7 @@ impl AppCore {
                 match &prepared {
                     Ok(agents) => self.select(preferred, |s| {
                         s.connection = ConnectionPhase::Connected;
+                        s.failure = None;
                         s.agents = agents.clone();
                         s.connection_step = if agents.first().is_some_and(|a| a.launch_pending) {
                             ConnectionStep::Agent
@@ -814,17 +883,28 @@ impl AppCore {
                     Err(_) => self.update(|s| s.connection = ConnectionPhase::Connected),
                 }
                 self.recovery_attempt.store(0, Ordering::SeqCst);
-                if let Err(e) = prepared {
-                    self.update(|s| {
-                        s.failure = Some(Failure {
-                            code: FailureCode::AgentStart,
-                            details: e.to_string(),
-                            username: connection.host.username.clone(),
-                            trusted: String::new(),
-                            presented: String::new(),
-                        })
-                    });
-                }
+                let initial_agents = match prepared {
+                    Ok(agents) => {
+                        self.ensure_history_source(generation);
+                        if automatic && self.desktop_wanted.load(Ordering::SeqCst) {
+                            self.resume_desktop_watch_only(connection.clone(), generation)
+                                .await;
+                        }
+                        Some(agents)
+                    }
+                    Err(e) => {
+                        self.update(|s| {
+                            s.failure = Some(Failure {
+                                code: FailureCode::AgentStart,
+                                details: e.to_string(),
+                                username: connection.host.username.clone(),
+                                trusted: String::new(),
+                                presented: String::new(),
+                            })
+                        });
+                        None
+                    }
+                };
                 let resource_core = self.clone();
                 let resource_connection = connection.clone();
                 *lock(&self.resource_job) = Some(tokio::spawn(async move {
@@ -834,27 +914,38 @@ impl AppCore {
                 }));
                 let core = self.clone();
                 let task = tokio::spawn(async move {
-                    core.poll_connection(connection, generation).await;
+                    core.poll_connection(connection, generation, initial_agents)
+                        .await;
                 });
                 *lock(&self.poll_job) = Some(task);
             }
             Err(AppError::Ssh(SshError::UnknownHostKey {
                 fingerprint,
                 public_key,
-            })) => self.update(|s| {
-                s.connection = ConnectionPhase::AwaitingTrust;
-                s.pending_key = Some(HostKeyPrompt {
-                    host_id: host.id.clone(),
-                    address: host.address(),
-                    fingerprint,
-                    public_key,
+            })) => {
+                self.desktop_wanted.store(false, Ordering::SeqCst);
+                if let Some(media) = lock(&self.media).take() {
+                    media.set_takeover(false);
+                }
+                self.update(|s| {
+                    s.connection = ConnectionPhase::AwaitingTrust;
+                    s.pending_key = Some(HostKeyPrompt {
+                        host_id: host.id.clone(),
+                        address: host.address(),
+                        fingerprint,
+                        public_key,
+                    });
                 });
-            }),
+            }
             Err(error) => {
                 self.report(&error);
                 if recovery::retryable(&error) {
                     self.schedule_recovery(&host.id, generation);
                 } else {
+                    self.desktop_wanted.store(false, Ordering::SeqCst);
+                    if let Some(media) = lock(&self.media).take() {
+                        media.set_takeover(false);
+                    }
                     if let Err(error) = self.set_connection_intent(None) {
                         self.report(&error);
                     }
@@ -888,16 +979,34 @@ impl AppCore {
             .await?,
         );
         if self.generation.load(Ordering::SeqCst) == generation {
-            self.update(|s| s.connection_step = ConnectionStep::HerdrDiscovery);
+            self.update(|s| s.connection_step = ConnectionStep::TerminalDiscovery);
         }
         let node = composer::require_node(&ssh).await?;
         let host = configured_host(host, &node)?;
-        let checked = check_api_bridge(&ssh, host.herdr_path.as_deref()).await?;
-        if self.generation.load(Ordering::SeqCst) == generation {
-            self.update(|s| s.connection_step = ConnectionStep::HerdrApi);
-        }
-        let api = Arc::new(Api::new(ssh.clone(), &checked.herdr_path));
-        let version = api.ping().await?;
+        let terminal_disabled = is_terminal_disabled(&node);
+        let checked = if terminal_disabled {
+            kite_terminal::TerminalBackendCheck::none()
+        } else {
+            check_terminal_backend(&ssh, host.terminal_path.as_deref()).await?
+        };
+        let (terminal, version, path, capability) = match checked.kind {
+            TerminalBackendKind::HerdrCore => {
+                if self.generation.load(Ordering::SeqCst) == generation {
+                    self.update(|s| s.connection_step = ConnectionStep::TerminalApi);
+                }
+                let path = checked
+                    .binary_path
+                    .ok_or_else(|| AppError::State("missing herdr-core binary path".into()))?;
+                let bridge = Arc::new(TerminalApi::new(ssh.clone(), &path));
+                (
+                    TerminalClient::HerdrCore(bridge),
+                    checked.version,
+                    Some(path),
+                    checked.capability,
+                )
+            }
+            TerminalBackendKind::None => (TerminalClient::None, None, None, None),
+        };
         Ok(Connected {
             machine: node["machine"]
                 .as_str()
@@ -906,10 +1015,10 @@ impl AppCore {
             generation,
             host: host.clone(),
             ssh,
-            api,
+            terminal,
             version,
-            path: checked.herdr_path,
-            capability: checked.capability,
+            path,
+            capability,
         })
     }
     async fn prepare_agent(&self, c: &Connected) -> Result<Vec<Agent>, AppError> {
@@ -933,7 +1042,7 @@ impl AppCore {
                     .create(id.clone(), provider.id.clone(), String::new(), None)
                     .await?;
                 self.install_catalog(&c.host.id, &catalog)?;
-                Some(repository.resume(&id, &c.path).await?)
+                Some(repository.resume(&id, c.terminal_path_arg()).await?)
             } else {
                 self.prepare_session_agent(c, &agents).await?
             };
@@ -1003,7 +1112,12 @@ impl AppCore {
         .await
     }
 
-    async fn poll_connection(self: Arc<Self>, connection: Arc<Connected>, generation: u64) {
+    async fn poll_connection(
+        self: Arc<Self>,
+        connection: Arc<Connected>,
+        generation: u64,
+        mut initial_agents: Option<Vec<Agent>>,
+    ) {
         let mut network_revision = self.network_revision.load(Ordering::SeqCst).wrapping_sub(1);
         loop {
             if self.generation.load(Ordering::SeqCst) != generation {
@@ -1045,9 +1159,13 @@ impl AppCore {
                 self.schedule_recovery(&connection.host.id, generation);
                 return;
             }
-            let agents = tokio::select! {
-                result = tokio::time::timeout(Duration::from_secs(55), self.fetch_agents(&connection)) => result,
-                _ = self.network_wake.notified() => continue,
+            let agents = if let Some(initial) = initial_agents.take() {
+                Ok(Ok(initial))
+            } else {
+                tokio::select! {
+                    result = tokio::time::timeout(Duration::from_secs(55), self.fetch_agents(&connection)) => result,
+                    _ = self.network_wake.notified() => continue,
+                }
             };
             if agents.is_err() && !recovery::probe(&connection.ssh).await {
                 self.schedule_recovery(&connection.host.id, generation);
@@ -1084,7 +1202,11 @@ impl AppCore {
                         });
                     }
                     for (terminal, conversation, workspace, pane) in failed_starts {
-                        let output = connection.api.read_pane(&pane).await.unwrap_or_default();
+                        let output = connection
+                            .terminal
+                            .read_agent(&pane)
+                            .await
+                            .unwrap_or_default();
                         if self.generation.load(Ordering::SeqCst) == generation {
                             self.update_state(|state| {
                                 let selected = match conversation.as_ref() {
@@ -1197,14 +1319,15 @@ impl AppCore {
         if agent.agent.as_deref() == Some("codex")
             && agent.agent_session.is_none()
             && !agent.launch_pending
+            && c.terminal.kind() != TerminalBackendKind::None
         {
             let _ = c
                 .ssh
                 .exec(
                     &composer::helper_command(&format!(
-                        "bind --pane {} --herdr {}",
+                        "bind --pane {} --terminal-path {}",
                         composer::quote(&agent.pane_id),
-                        composer::quote(&c.path)
+                        composer::quote(c.terminal_path_arg())
                     )),
                     &[],
                 )
@@ -1217,13 +1340,14 @@ impl AppCore {
             .await
             .get(&AgentKey::new(&c.host.id, &agent))
             .cloned();
-        let text = if agent.agent.as_deref().is_some_and(providers::harness_owner) {
-            String::new()
+        let text = if agent.agent.as_deref().is_some_and(providers::harness_owner)
+            || c.terminal.kind() == TerminalBackendKind::None
+        {
+            Some(String::new())
         } else {
-            let Ok(text) = c.api.read_agent(&agent.pane_id).await else {
-                return;
-            };
-            text
+            // A failed screen read must not mask turn/completed or an RPC
+            // question. Only fresh screen text may offer terminal choices.
+            c.terminal.read_agent(&agent.pane_id).await.ok()
         };
         let history = self
             .read_live(key, |live| live.history.clone())
@@ -1251,8 +1375,9 @@ impl AppCore {
             .map(|s| s.agent.as_str())
             .or(agent.agent.as_deref())
             .unwrap_or_default();
-        let mut approval =
-            kite_agent::terminal_choices(agent.agent_status == "blocked", provider, &text);
+        let mut approval = text.as_deref().and_then(|screen| {
+            kite_agent::terminal_choices(agent.agent_status == "blocked", provider, screen)
+        });
         if let Some(a) = &mut approval {
             a.id = approval_id(&agent, &a.id);
         }
@@ -1304,15 +1429,87 @@ impl AppCore {
         if self.generation.load(Ordering::SeqCst) != generation || current != Some(true) {
             return;
         }
-        self.update_live(key, |live| {
-            live.agent_output = text;
-            live.approval = approval;
-            live.question = question;
-            live.response_activity = activity;
-            if lock(&self.paused_processes).get(&base) == observed_token.as_ref() {
-                live.agent_pause = pause;
+        self.update_state(|state| {
+            if let Some(live) = state.live.get_mut(key) {
+                if let Some(text) = text {
+                    live.agent_output = text;
+                }
+                live.approval = approval.clone();
+                live.question = question.clone();
+                live.response_activity = activity;
+                if lock(&self.paused_processes).get(&base) == observed_token.as_ref() {
+                    live.agent_pause = pause;
+                }
+            }
+            if question.is_none() && approval.is_none() && agent.agent_status != "blocked" {
+                state.pending_details.remove(&key.conversation);
             }
         });
+    }
+
+    // Capture the choice at creation, before a slow launch has a provider thread ID.
+    // An existing session opened later must never follow another session's changes.
+    fn inherit_session_model(
+        &self,
+        host: &str,
+        provider: &str,
+        session: &str,
+    ) -> Result<(), AppError> {
+        let snapshot = self.snapshot();
+        let store = lock(&self.store);
+        let store = store
+            .as_ref()
+            .ok_or_else(|| AppError::State("store unavailable".into()))?;
+        let mut settings: BTreeMap<AgentKey, Selection> =
+            store.read_document("chat-settings")?.unwrap_or_default();
+        let previous = settings
+            .get(&AgentKey::last_model(host, provider))
+            .or_else(|| {
+                // Older installs only have per-thread choices.
+                let agent = snapshot.agents.iter().find(|agent| {
+                    snapshot.selected_host.as_deref() == Some(host)
+                        && snapshot.selected_agent.as_ref() == Some(&agent.terminal_id)
+                        && agent.agent.as_deref() == Some(provider)
+                })?;
+                settings.get(&AgentKey::new(host, agent))
+            });
+        if let Some(previous) = previous {
+            let choice = Selection {
+                model: previous.model.clone(),
+                effort: previous.effort.clone(),
+                ..Selection::default()
+            };
+            settings.insert(AgentKey::draft_model(host, session), choice);
+            store.write_document("chat-settings", &settings)?;
+        }
+        Ok(())
+    }
+
+    fn chat_selection(
+        &self,
+        conversation: &ConversationKey,
+        key: &AgentKey,
+        client: &ChatClient,
+    ) -> Result<Selection, AppError> {
+        let store = lock(&self.store);
+        let store = store
+            .as_ref()
+            .ok_or_else(|| AppError::State("store unavailable".into()))?;
+        let mut settings: BTreeMap<AgentKey, Selection> =
+            store.read_document("chat-settings")?.unwrap_or_default();
+        let draft = AgentKey::draft_model(&conversation.host, &conversation.conversation);
+        if let Some(choice) = settings.remove(&draft) {
+            // Resolve with the destination's live catalog. A missing model uses
+            // its configured initial choice, and an invalid effort its model default.
+            if !settings.contains_key(key) && client.models.iter().any(|m| m.model == choice.model)
+            {
+                settings.insert(key.clone(), composer::selection(&client.models, &choice)?);
+            }
+            store.write_document("chat-settings", &settings)?;
+        }
+        Ok(settings
+            .remove(key)
+            .unwrap_or_else(|| client.initial.clone()))
     }
 
     async fn refresh_composer(
@@ -1380,17 +1577,11 @@ impl AppCore {
             client.refresh_usage(false);
         }
         let _ = client.observe_thread().await;
-        let stored = lock(&self.store)
-            .as_ref()
-            .and_then(|s| {
-                s.read_document::<BTreeMap<AgentKey, Selection>>("chat-settings")
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|m| m.get(&key).cloned());
+        let stored = self
+            .chat_selection(conversation, &key, &client)
+            .unwrap_or_else(|_| client.initial.clone());
         let mut selected =
-            composer::selection(&client.models, stored.as_ref().unwrap_or(&client.initial))
-                .unwrap_or_else(|_| client.initial.clone());
+            composer::selection(&client.models, &stored).unwrap_or_else(|_| client.initial.clone());
         selected.settings.retain(|id, value| {
             client.settings.iter().any(|setting| {
                 setting.id == *id && setting.options.iter().any(|option| option.value == *value)
@@ -1519,6 +1710,13 @@ impl AppCore {
                     .ok_or_else(|| AppError::State("store unavailable".into()))?;
                 let mut settings: BTreeMap<AgentKey, Selection> =
                     store.read_document("chat-settings")?.unwrap_or_default();
+                // Only the model and effort are defaults for future sessions.
+                if let Some(reference) = &agent.agent_session {
+                    settings.insert(
+                        AgentKey::last_model(&c.host.id, &reference.agent),
+                        selected.clone(),
+                    );
+                }
                 if let Some(previous) = settings.get(&key) {
                     selected.settings = previous.settings.clone();
                     selected.service_tier = previous.service_tier.clone();
@@ -1745,6 +1943,13 @@ impl AppCore {
         .await
     }
     async fn disconnect_inner(&self, notify: bool) -> Result<(), AppError> {
+        self.disconnect_inner_mode(notify, false).await
+    }
+    async fn disconnect_inner_mode(
+        &self,
+        notify: bool,
+        preserve_desktop_intent: bool,
+    ) -> Result<(), AppError> {
         if let Some(job) = lock(&self.recovery_job).take() {
             job.abort();
         }
@@ -1753,7 +1958,7 @@ impl AppCore {
         }
         self.flush_history_caches(true)?;
         self.generation.fetch_add(1, Ordering::SeqCst);
-        self.stop_desktop_inner().await;
+        self.stop_desktop_inner(preserve_desktop_intent).await;
         let connect = lock(&self.connect_job).take();
         if let Some(task) = connect {
             task.abort();
@@ -1780,14 +1985,16 @@ impl AppCore {
             }
             s.pending_key = None;
             s.connection_step = ConnectionStep::Idle;
-            s.herdr_version = None;
-            s.herdr_path = None;
+            s.terminal_backend = TerminalBackendKind::None;
+            s.terminal_version = None;
+            s.terminal_path = None;
             s.capability = None;
             s.host_key_fingerprint = None;
             s.host_resources = None;
             s.resources_observed_at = None;
             s.agents.clear();
             s.providers.clear();
+            state.pending_details.clear();
             // Only a saved conversation outlives the panes of this connection.
             if s.selected_session.is_none() {
                 state.selected = None;
@@ -1903,15 +2110,9 @@ impl AppCore {
                     .get(&key)
                     .cloned()
                     .ok_or_else(|| AppError::State("Codex chat backend requires setup".into()))?;
-                let selected = lock(&core.store)
-                    .as_ref()
-                    .and_then(|s| {
-                        s.read_document::<BTreeMap<AgentKey, Selection>>("chat-settings")
-                            .ok()
-                            .flatten()
-                    })
-                    .and_then(|m| m.get(&key).cloned())
-                    .unwrap_or_else(|| client.initial.clone());
+                let selected = core
+                    .chat_selection(&conversation, &key, &client)
+                    .unwrap_or_else(|_| client.initial.clone());
                 client
                     .send(&blocks, &selected, &skills)
                     .await
@@ -1922,7 +2123,7 @@ impl AppCore {
                         "attachments and skills require the Codex backend".into(),
                     ));
                 }
-                c.api
+                c.terminal
                     .prompt_agent(&agent.pane_id, &text)
                     .await
                     .map_err(AppError::from)
@@ -2021,13 +2222,31 @@ impl AppCore {
                     .ok_or_else(|| AppError::State("chat connection unavailable".into()))?;
                 client.interrupt().await?;
                 let runtime = client.runtime();
-                core.update_live(&core.agent_conversation(&c.host.id, agent), |live| {
-                    if core.generation.load(Ordering::SeqCst) == generation
+                let conversation = core.agent_conversation(&c.host.id, agent);
+                core.update_state(|state| {
+                    if core.generation.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    let next_question = runtime.question();
+                    let next_approval = runtime.approval();
+                    if let Some(live) = state.live.get_mut(&conversation)
                         && live.agent.as_ref().is_some_and(|a| a.terminal == id)
                     {
                         live.response_activity = runtime.phase();
-                        live.question = runtime.question();
-                        live.approval = runtime.approval();
+                        live.question = next_question.clone();
+                        live.approval = next_approval.clone();
+                    }
+                    if next_question.is_none() && next_approval.is_none() {
+                        state.pending_details.remove(&conversation.conversation);
+                        if let Some(session) = state
+                            .snapshot
+                            .sessions
+                            .iter_mut()
+                            .find(|s| s.id == conversation.conversation)
+                            && matches!(session.status.as_str(), "blocked" | "question")
+                        {
+                            session.status = "idle".into();
+                        }
                     }
                 });
             } else if provider.terminal {
@@ -2042,7 +2261,9 @@ impl AppCore {
                     })
                     .ok_or_else(|| AppError::State("agent session changed".into()))?;
                 if live.agent_status == "working" || live.agent_status == "blocked" {
-                    c.api.send_keys(&live.pane_id, &["Escape".into()]).await?;
+                    c.terminal
+                        .send_keys(&live.pane_id, &["Escape".into()])
+                        .await?;
                 }
             } else {
                 return Err(AppError::State("harness interruption unavailable".into()));
@@ -2072,14 +2293,14 @@ impl AppCore {
                 return Err(AppError::State("selected agent changed".into()));
             }
             let agent = c
-                .api
+                .terminal
                 .agents()
                 .await?
                 .into_iter()
                 .find(|a| a.terminal_id == id)
                 .ok_or_else(|| AppError::State("agent unavailable".into()))?;
             core.require_confirmed_agent(&c.host.id, &agent)?;
-            c.api.send_keys(&agent.pane_id, &[key]).await?;
+            c.terminal.send_keys(&agent.pane_id, &[key]).await?;
             Ok(())
         })
         .await
@@ -2107,6 +2328,13 @@ impl AppCore {
                 .find(|a| a.terminal_id == id)
                 .ok_or_else(|| AppError::State("agent unavailable".into()))?;
             core.require_confirmed_agent(&c.host.id, &agent)?;
+            if sessions::record_for_agent(&c.host.id, &lock(&core.session_book), &agent)
+                .is_some_and(|r| r.is_delegated_child())
+            {
+                return Err(AppError::State(
+                    "child approval belongs to its parent".into(),
+                ));
+            }
             if request.starts_with("rpc-") {
                 let client = core
                     .chat_clients
@@ -2116,13 +2344,37 @@ impl AppCore {
                     .cloned()
                     .ok_or_else(|| AppError::State("approval connection expired".into()))?;
                 client.approve(&request, choice).await?;
-                core.update_live(&core.agent_conversation(&c.host.id, &agent), |live| {
-                    live.approval = None;
-                    live.response_activity = client.runtime().phase();
+                let conversation = core.agent_conversation(&c.host.id, &agent);
+                let next_phase = client.runtime().phase();
+                core.update_state(|state| {
+                    if let Some(live) = state.live.get_mut(&conversation) {
+                        live.approval = None;
+                        live.response_activity = next_phase;
+                    }
+                    if state
+                        .pending_details
+                        .get(&conversation.conversation)
+                        .is_some_and(|d| d.kind == InboxPendingActionKind::Approval)
+                    {
+                        state.pending_details.remove(&conversation.conversation);
+                    }
+                    if let Some(session) = state
+                        .snapshot
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.id == conversation.conversation)
+                        && session.status == "blocked"
+                    {
+                        session.status = if next_phase == ResponseActivity::Idle {
+                            "idle".into()
+                        } else {
+                            "working".into()
+                        };
+                    }
                 });
                 return Ok(());
             }
-            let text = c.api.read_agent(&agent.pane_id).await?;
+            let text = c.terminal.read_agent(&agent.pane_id).await?;
             let provider = agent
                 .agent_session
                 .as_ref()
@@ -2137,11 +2389,30 @@ impl AppCore {
             if !lock(&core.consumed_approvals).insert(token) {
                 return Err(AppError::State("approval was already submitted".into()));
             }
-            core.update_live(&core.agent_conversation(&c.host.id, &agent), |live| {
-                live.approval = None;
+            let conversation = core.agent_conversation(&c.host.id, &agent);
+            core.update_state(|state| {
+                if let Some(live) = state.live.get_mut(&conversation) {
+                    live.approval = None;
+                }
+                if state
+                    .pending_details
+                    .get(&conversation.conversation)
+                    .is_some_and(|d| d.kind == InboxPendingActionKind::Approval)
+                {
+                    state.pending_details.remove(&conversation.conversation);
+                }
+                if let Some(session) = state
+                    .snapshot
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.id == conversation.conversation)
+                    && session.status == "blocked"
+                {
+                    session.status = "working".into();
+                }
             });
             let result = c
-                .api
+                .terminal
                 .send_keys(&agent.pane_id, &keys)
                 .await
                 .map_err(AppError::from);
@@ -2202,17 +2473,44 @@ impl AppCore {
                 .map(|m| m.id.clone())
                 .collect::<BTreeSet<_>>();
             let runtime = client.runtime();
-            core.update_live(&core.agent_conversation(&c.host.id, agent), |live| {
+            let conversation = core.agent_conversation(&c.host.id, agent);
+            core.update_state(|state| {
                 if core.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                live.question = runtime.question();
-                live.response_activity = runtime.phase();
-                live.stage_pending(PendingItem {
-                    item,
-                    previous,
-                    receipt: None,
-                });
+                let next_question = runtime.question();
+                let next_phase = runtime.phase();
+                if let Some(live) = state.live.get_mut(&conversation) {
+                    live.question = next_question.clone();
+                    live.response_activity = next_phase;
+                    live.stage_pending(PendingItem {
+                        item,
+                        previous,
+                        receipt: None,
+                    });
+                }
+                if next_question.is_none() {
+                    if state
+                        .pending_details
+                        .get(&conversation.conversation)
+                        .is_some_and(|d| d.kind == InboxPendingActionKind::Question)
+                    {
+                        state.pending_details.remove(&conversation.conversation);
+                    }
+                    if let Some(session) = state
+                        .snapshot
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.id == conversation.conversation)
+                        && session.status == "question"
+                    {
+                        session.status = if next_phase == ResponseActivity::Idle {
+                            "idle".into()
+                        } else {
+                            "working".into()
+                        };
+                    }
+                }
             });
             Ok(())
         })
@@ -2242,8 +2540,12 @@ impl AppCore {
             };
             let result = async {
                 if paused {
-                    let agent = c
-                        .api
+                    let api = c.terminal.api().ok_or_else(|| {
+                        AppError::State(
+                            "process pause is not supported by this terminal backend".into(),
+                        )
+                    })?;
+                    let agent = api
                         .agents()
                         .await?
                         .into_iter()
@@ -2259,7 +2561,7 @@ impl AppCore {
                             "process pause is not supported by this host/provider".into(),
                         ));
                     }
-                    let token = process::prepare(&c.api, &c.ssh, &agent).await?;
+                    let token = process::prepare(api, &c.ssh, &agent).await?;
                     lock(&core.paused_processes).insert(key.clone(), token.clone());
                     core.persist_pauses()?;
                     set_pause(AgentPause::Unknown);
@@ -2348,14 +2650,17 @@ impl AppCore {
         let core = self.clone();
         dispatch(async move {
             let _guard = core.operations.lock().await;
-            core.stop_desktop_inner().await;
+            core.stop_desktop_inner(false).await;
             let c = core.connection()?;
             let generation = core.desktop_generation.fetch_add(1, Ordering::SeqCst) + 1;
             let (tx, rx) = watch::channel(false);
+            sink.set_takeover(false);
+            core.desktop_wanted.store(true, Ordering::SeqCst);
             *lock(&core.media) = Some(sink.clone());
             core.update(|s| {
                 s.desktop = Desktop {
                     phase: DesktopPhase::Starting,
+                    takeover: false,
                     ..Desktop::default()
                 };
                 s.failure = None;
@@ -2368,6 +2673,52 @@ impl AppCore {
             Ok(())
         })
         .await
+    }
+    async fn resume_desktop_watch_only(
+        self: &Arc<Self>,
+        c: Arc<Connected>,
+        connection_generation: u64,
+    ) {
+        let mut slot = self.desktop_job.lock().await;
+        if self.generation.load(Ordering::SeqCst) != connection_generation
+            || !self.desktop_wanted.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let Some(sink) = lock(&self.media).clone() else {
+            return;
+        };
+        // Reconnect MUST ALWAYS resume in watch-only mode; never auto-enable takeover.
+        sink.set_takeover(false);
+        if let Some(old) = slot.take() {
+            let _ = old.cancel.send(true);
+            let _ = old.task.await;
+        }
+        if self.generation.load(Ordering::SeqCst) != connection_generation
+            || !self.desktop_wanted.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let desktop_generation = self.desktop_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = watch::channel(false);
+        self.update(|s| {
+            s.desktop = Desktop {
+                phase: DesktopPhase::Starting,
+                takeover: false,
+                ..Desktop::default()
+            };
+            if s.failure
+                .as_ref()
+                .is_some_and(|f| matches!(f.code, FailureCode::Connection | FailureCode::Stream))
+            {
+                s.failure = None;
+            }
+        });
+        let job_core = self.clone();
+        let task = tokio::spawn(async move {
+            job_core.desktop_flow(c, sink, desktop_generation, rx).await;
+        });
+        *slot = Some(DesktopJob { cancel: tx, task });
     }
     async fn desktop_flow(
         self: Arc<Self>,
@@ -2543,6 +2894,12 @@ impl AppCore {
                     s.desktop.rendered = stats.rendered;
                     if stats.rendered > 0 {
                         s.desktop.phase = DesktopPhase::Streaming;
+                        if s.failure
+                            .as_ref()
+                            .is_some_and(|f| f.code == FailureCode::Stream)
+                        {
+                            s.failure = None;
+                        }
                     }
                 });
                 published = std::time::Instant::now();
@@ -2557,6 +2914,9 @@ impl AppCore {
         }
     }
     fn desktop_error(&self, generation: u64, error: &AppError) {
+        if let Some(media) = lock(&self.media).as_ref() {
+            media.set_takeover(false);
+        }
         self.desktop_update(generation, |s| {
             s.desktop.phase = DesktopPhase::Failed;
             s.desktop.pin = None;
@@ -2615,16 +2975,24 @@ impl AppCore {
         let core = self.clone();
         dispatch(async move {
             let _guard = core.operations.lock().await;
-            core.stop_desktop_inner().await;
+            core.desktop_wanted.store(false, Ordering::SeqCst);
+            core.stop_desktop_inner(false).await;
             Ok(())
         })
         .await
     }
-    async fn stop_desktop_inner(&self) {
+    async fn stop_desktop_inner(&self, preserve_intent: bool) {
         self.desktop_generation.fetch_add(1, Ordering::SeqCst);
         *lock(&self.pending_pair) = None;
-        if let Some(media) = lock(&self.media).take() {
-            media.set_takeover(false);
+        if preserve_intent {
+            if let Some(media) = lock(&self.media).as_ref() {
+                media.set_takeover(false);
+            }
+        } else {
+            self.desktop_wanted.store(false, Ordering::SeqCst);
+            if let Some(media) = lock(&self.media).take() {
+                media.set_takeover(false);
+            }
         }
         let job = self.desktop_job.lock().await.take();
         if let Some(job) = job {
@@ -2635,21 +3003,43 @@ impl AppCore {
             let _ = job.cancel.send(true);
             let _ = job.task.await;
         }
-        self.update(|s| s.desktop = Desktop::default());
+        let keep_resume = preserve_intent && self.desktop_wanted.load(Ordering::SeqCst);
+        self.update(|s| {
+            if keep_resume {
+                s.desktop = Desktop {
+                    phase: DesktopPhase::Starting,
+                    takeover: false,
+                    ..Desktop::default()
+                };
+            } else {
+                s.desktop = Desktop::default();
+            }
+        });
     }
 }
 
-fn configured_host(host: &Host, node: &serde_json::Value) -> Result<Host, AppError> {
+pub(crate) fn is_terminal_disabled(node: &serde_json::Value) -> bool {
+    node["terminalBackend"].as_str() == Some("none")
+        || (node["configurationApi"] == 2
+            && node["configuration"]["terminal"]["executable"].is_null())
+}
+
+pub(crate) fn configured_host(host: &Host, node: &serde_json::Value) -> Result<Host, AppError> {
     let mut host = host.clone();
-    if node["configurationApi"] != 1 {
+    if node["configurationApi"] != 2 {
         return Ok(host);
     }
     let configuration = &node["configuration"];
-    let herdr = configuration["herdr"]["executable"]
-        .as_str()
-        .filter(|path| path.starts_with('/') && !path.chars().any(char::is_control))
-        .ok_or_else(|| AppError::State("invalid host Herdr configuration".into()))?;
-    host.herdr_path = Some(herdr.into());
+    let terminal_value = &configuration["terminal"]["executable"];
+    if terminal_value.is_null() {
+        host.terminal_path = None;
+    } else {
+        let terminal_path = terminal_value
+            .as_str()
+            .filter(|path| path.starts_with('/') && !path.chars().any(char::is_control))
+            .ok_or_else(|| AppError::State("invalid host terminal configuration".into()))?;
+        host.terminal_path = Some(terminal_path.into());
+    }
     let sunshine = &configuration["sunshine"];
     if !sunshine.is_null() {
         host.sunshine_port = sunshine["port"]
@@ -2693,12 +3083,14 @@ fn describe(error: &AppError) -> Failure {
             f.username = format!("{host} ({peer_ip})");
         }
         AppError::Ssh(SshError::InvalidKey(_)) => f.code = FailureCode::InvalidKey,
-        AppError::Herdr(kite_herdr::CheckError::NotFound) => f.code = FailureCode::HerdrMissing,
-        AppError::Herdr(kite_herdr::CheckError::Unsupported { .. }) => {
-            f.code = FailureCode::HerdrUnsupported
+        AppError::TerminalProbe(kite_terminal::CheckError::NotFound) => {
+            f.code = FailureCode::TerminalMissing
+        }
+        AppError::TerminalProbe(kite_terminal::CheckError::Unsupported { .. }) => {
+            f.code = FailureCode::TerminalUnsupported
         }
         AppError::Store(_) => f.code = FailureCode::Storage,
-        AppError::Api(_) | AppError::AgentProcess(_) => f.code = FailureCode::HerdrApi,
+        AppError::Api(_) | AppError::AgentProcess(_) => f.code = FailureCode::TerminalApi,
         AppError::Stream(_) => f.code = FailureCode::Stream,
         AppError::State(_) => f.code = FailureCode::InvalidConfiguration,
         _ => {}
@@ -2752,24 +3144,41 @@ mod tests {
             host: "renamed-host".into(),
             port: 22,
             username: "user".into(),
-            herdr_path: Some("/old/herdr".into()),
+            terminal_path: Some("/old/herdr".into()),
             stream_host: Some("former-host".into()),
             sunshine_port: 47989,
         };
-        let status = serde_json::json!({"configurationApi":1,"configuration":{
-            "herdr":{"executable":"/central/herdr"},
+        let status = serde_json::json!({"configurationApi":2,"configuration":{
+            "terminal":{"executable":"/central/herdr-core"},
             "sunshine":{"address":null,"port":48123}
         }});
         let host = configured_host(&saved, &status).unwrap();
         assert_eq!(host.host, "renamed-host");
         assert_eq!(host.id, "existing-host");
-        assert_eq!(host.herdr_path.as_deref(), Some("/central/herdr"));
+        assert_eq!(host.terminal_path.as_deref(), Some("/central/herdr-core"));
         assert_eq!(host.sunshine_port, 48123);
         assert!(host.stream_host.is_none());
         assert_eq!(
             configured_host(&saved, &serde_json::json!({})).unwrap(),
             saved
         );
+        let herdr_free = serde_json::json!({
+            "configurationApi": 2,
+            "terminalBackend": "none",
+            "configuration": {
+                "terminal": {"executable": null},
+                "sunshine": null
+            }
+        });
+        let free_host = configured_host(&saved, &herdr_free).unwrap();
+        assert!(free_host.terminal_path.is_none());
+        let bad_herdr = serde_json::json!({
+            "configurationApi": 2,
+            "configuration": {
+                "terminal": {"executable": "relative/herdr-core"}
+            }
+        });
+        assert!(configured_host(&saved, &bad_herdr).is_err());
     }
     struct Secrets {
         values: Mutex<BTreeMap<String, Vec<u8>>>,
@@ -2801,14 +3210,14 @@ mod tests {
             agent: Some("claude".into()),
             title: None,
             agent_status: "blocked".into(),
-            workspace_id: "w1".into(),
-            tab_id: "w1:t1".into(),
-            pane_id: "w1:p1".into(),
+            workspace_id: "hc".into(),
+            tab_id: "hc:t1".into(),
+            pane_id: "hc:t1".into(),
             cwd: None,
             revision: 1,
             state_change_seq: 10,
-            agent_session: Some(kite_herdr::api::AgentSession {
-                source: "herdr:claude".into(),
+            agent_session: Some(kite_terminal::api::AgentSession {
+                source: "kite:claude".into(),
                 agent: "claude".into(),
                 kind: "id".into(),
                 value: "session-a".into(),
@@ -2983,7 +3392,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 22,
             username: "kite".into(),
-            herdr_path: None,
+            terminal_path: None,
             stream_host: None,
             sunshine_port: 47989,
         })
@@ -3069,7 +3478,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: listener.local_addr().unwrap().port(),
             username: "kite".into(),
-            herdr_path: None,
+            terminal_path: None,
             stream_host: None,
             sunshine_port: 47989,
         };
@@ -3158,7 +3567,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port,
                 username: "kite".into(),
-                herdr_path: None,
+                terminal_path: None,
                 stream_host: None,
                 sunshine_port: 47989,
             })
@@ -3256,7 +3665,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port,
                 username: "kite".into(),
-                herdr_path: None,
+                terminal_path: None,
                 stream_host: None,
                 sunshine_port: 47989,
             })

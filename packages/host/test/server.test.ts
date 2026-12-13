@@ -9,7 +9,6 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -87,6 +86,65 @@ const row = (id = "a".repeat(32), provider = "ply") => ({
   workspace_id: "",
   agent_name: "",
 });
+test("Core resource startup validates the catalog binding and waits for an idle shell before admission", async () => {
+  const home = fresh();
+  const pane = "hc:t5",
+    id = "b".repeat(32);
+  const hc = join(home, "herdr-core");
+  const dir = privateDir(join(home, ".local/bin"));
+  const node = join(dir, "kite-node");
+  const stamp = join(home, "admission-request");
+  const draft = { ...row(id, "codex"), pane_id: pane, terminal_id: pane };
+  expect(
+    (await command(home, ["catalog-write"], JSON.stringify({ revision: 0, sessions: [draft] })))
+      .code,
+  ).toBe(0);
+  writeFileSync(
+    node,
+    '#!/bin/sh\nprintf "%s" "$*" > "$HOME/admission-request"\necho \'{"allowed":false}\'\n',
+    { mode: 0o700 },
+  );
+  const make = (label: string, front: number) => {
+    // Only a verified binding can reach the stub. Never touch the host's actual slice.
+    const base = { state: "live", pid: 999998, labels: { kite_record: label } };
+    const fg = { ...base, foreground: { name: "sh", pid: front } };
+    writeFileSync(
+      hc,
+      [
+        "#!/bin/sh",
+        'test "$1" = get && test "$2" = t5 || exit 1',
+        'if test ! -e "$HOME/seen"; then',
+        '  touch "$HOME/seen"',
+        `  echo '${JSON.stringify(base)}'`,
+        "else",
+        `  echo '${JSON.stringify(fg)}'`,
+        "fi",
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+  };
+  const args = [
+    "resources",
+    "exec-agent",
+    "--pane",
+    pane,
+    "--terminal-path",
+    hc,
+    "--",
+    "/bin/false",
+  ];
+  make("d".repeat(32), 999998);
+  expect((await command(home, args)).stderr.toString()).toContain("not bound");
+  expect(existsSync(stamp)).toBe(false);
+  make(id, 999999);
+  expect((await command(home, args)).stderr.toString()).toContain("not an available shell");
+  expect(existsSync(stamp)).toBe(false);
+  rmSync(join(home, "seen"));
+  make(id, 999998);
+  expect((await command(home, args)).stderr.toString()).toContain("resource admission denied");
+  expect(readFileSync(stamp, "utf8")).toContain("resource-admit --pane hc:t5 --pid");
+});
+
 describe("catalog and owned upload CLI", () => {
   test("the CLI deletes drafts idempotently and fences stale catalog writes", async () => {
     const home = fresh();
@@ -94,7 +152,7 @@ describe("catalog and owned upload CLI", () => {
       (await command(home, ["catalog-write"], JSON.stringify({ revision: 0, sessions: [row()] })))
         .code,
     ).toBe(0);
-    const args = ["session-delete", "--id", "a".repeat(32), "--herdr", "unavailable"];
+    const args = ["session-delete", "--id", "a".repeat(32), "--terminal-path", "unavailable"];
     const deleted = await command(home, args);
     expect(deleted.code).toBe(0);
     expect(object(parse(deleted.stdout.toString())).sessions).toEqual([]);
@@ -139,7 +197,13 @@ describe("catalog and owned upload CLI", () => {
         agent_name: "",
       })),
     );
-    const deleted = await command(home, ["session-delete", "--id", id, "--herdr", "unavailable"]);
+    const deleted = await command(home, [
+      "session-delete",
+      "--id",
+      id,
+      "--terminal-path",
+      "unavailable",
+    ]);
     expect(deleted.code, deleted.stderr.toString()).toBe(0);
     expect(object(parse(deleted.stdout.toString())).sessions).toMatchObject(
       [peer].map((r) => ({
@@ -293,7 +357,7 @@ describe("catalog and owned upload CLI", () => {
 
 test("discovery keeps the parent owner when a separate Codex child reports its inherited pane", async () => {
   const home = fresh(),
-    pane = "owned:p1",
+    pane = "hc:t1",
     parent = crypto.randomUUID(),
     childThread = crypto.randomUUID();
   const socket = join(home, "discovery.sock"),
@@ -330,7 +394,7 @@ test("discovery keeps the parent owner when a separate Codex child reports its i
         socket,
       }),
     );
-    const herdr = join(home, "herdr.ts"),
+    const herdr = join(home, "herdr-core"),
       nativeRequests = join(home, "native-requests"),
       unexpectedProxy = join(home, "unexpected-proxy"),
       childAdapter = join(home, "child-adapter.ts");
@@ -348,22 +412,23 @@ import {appendFileSync} from "node:fs";
 const request = JSON.parse(await Bun.stdin.text());
 appendFileSync(${JSON.stringify(nativeRequests)}, JSON.stringify(request)+"\\n");
 let result;
-if(request.method === "agent.list") result={type:"agent_list",agents:[{
-  agent:"codex",terminal_id:"parent-terminal",pane_id:${JSON.stringify(pane)},agent_status:"working",interactive_ready:true,
-  agent_session:{source:"herdr:codex",agent:"codex",kind:"id",value:${JSON.stringify(childThread)}}}]};
-else if(request.method === "agent.prompt") result={type:"agent_prompted",marker:request.params.prompt};
+if(request.method==="terminal.list")result={terminals:[{address:"t1",agent:"codex",agent_status:"working",interactive_ready:true,labels:{kite_session_id:${JSON.stringify(childThread)}}}]};
+else if(request.method==="terminal.send" && request.params.text==="owned marker")result={};
 else throw new Error("unexpected mutation");
-console.log(JSON.stringify({id:request.id,result}));
+console.log(JSON.stringify({jsonrpc:"2.0",id:request.id,result}));
 `,
     );
     chmodSync(herdr, 0o700);
     // SSH clients wait for a response before closing stdin.
-    const bridgeProcess = Bun.spawn([process.execPath, cli, "herdr-api", "--herdr", herdr], {
-      env: env(home, { KITE_HOST_BACKEND_PATH: childAdapter }),
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    const bridgeProcess = Bun.spawn(
+      [process.execPath, cli, "terminal-api", "--terminal-path", herdr],
+      {
+        env: env(home, { KITE_HOST_BACKEND_PATH: childAdapter }),
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
     bridge = bridgeProcess;
     const timer = setTimeout(() => bridgeProcess.kill(), 3000);
     try {
@@ -377,7 +442,7 @@ console.log(JSON.stringify({id:request.id,result}));
       expect(response.id).toBe(23);
       expect(object(agent.agent_session).value).toBe(parent);
       expect(agent.agent_status).toBe("idle");
-      expect(agent.terminal_id).toBe("parent-terminal");
+      expect(agent.terminal_id).toBe(pane);
       expect(agent.interactive_ready).toBe(true);
       expect(agent.subagents_error).toBe(false);
       expect(array(agent.subagents)).toHaveLength(1);
@@ -394,23 +459,23 @@ console.log(JSON.stringify({id:request.id,result}));
     const prompt = {
       id: "owned-followup",
       method: "agent.prompt",
-      params: { prompt: "owned marker" },
+      params: { target: pane, text: "owned marker" },
     };
     const forwarded = await command(
       home,
-      ["herdr-api", "--herdr", herdr],
+      ["terminal-api", "--terminal-path", herdr],
       `${JSON.stringify(prompt)}\n`,
     );
     expect(object(parse(forwarded.stdout.toString()))).toEqual({
       id: prompt.id,
-      result: { type: "agent_prompted", marker: "owned marker" },
+      result: { type: "ok" },
     });
     expect(
       readFileSync(nativeRequests, "utf8")
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line).method),
-    ).toEqual(["agent.list", "agent.prompt"]);
+    ).toEqual(["terminal.list", "terminal.send"]);
     expect(readFileSync(requests, "utf8").trim().split("\n")).toEqual([
       "initialize",
       "thread/loaded/list",
@@ -445,7 +510,7 @@ describe("archived Codex owner reclamation", () => {
     backgroundHistory?: boolean;
     emptyHistory?: boolean;
   }[] = [
-    { name: "a completed TUI without an interactive readiness flag", release: true },
+    { name: "a completed terminal client without an interactive readiness flag", release: true },
     {
       name: "only archived aliases of the same owner",
       alias: "archived",
@@ -469,7 +534,7 @@ describe("archived Codex owner reclamation", () => {
       history: false,
       release: false,
     },
-    { name: "a paused TUI", paused: true, ready: true, release: false },
+    { name: "a paused terminal client", paused: true, ready: true, release: false },
     { name: "an unrelated foreground process", foreign: true, release: false },
     { name: "an active background thread", background: "active", ready: true, release: false },
     { name: "all idle, persisted native threads", background: "idle", ready: true, release: true },
@@ -481,20 +546,20 @@ describe("archived Codex owner reclamation", () => {
       release: false,
     },
     {
-      name: "an idle native thread whose TUI status stayed working",
+      name: "an idle native thread whose terminal status stayed working",
       agentStatus: "working",
       ready: true,
       release: true,
     },
     {
-      name: "an unloaded native thread whose TUI status stayed working",
+      name: "an unloaded native thread whose terminal status stayed working",
       loaded: false,
       agentStatus: "working",
       ready: true,
       release: true,
     },
     {
-      name: "an active native thread whose TUI status reported done",
+      name: "an active native thread whose terminal status reported done",
       status: "active",
       agentStatus: "done",
       ready: true,
@@ -510,7 +575,7 @@ describe("archived Codex owner reclamation", () => {
   for (const mode of cases)
     test(`${mode.release ? "releases" : "retains"} ${mode.name}`, async () => {
       const home = fresh(),
-        pane = "owned:p1",
+        pane = "hc:t1",
         socket = join(home, "lifecycle.sock"),
         state = join(home, "native-state.json"),
         thread = crypto.randomUUID(),
@@ -524,7 +589,7 @@ describe("archived Codex owner reclamation", () => {
           ...row("a".repeat(32), "codex"),
           pane_id: pane,
           archived: true,
-          reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+          reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
         };
       if (mode.history !== false) writeFileSync(history, context);
       const backgroundHistory = join(home, ".codex/sessions", `rollout-owned-${background}.jsonl`);
@@ -549,12 +614,12 @@ describe("archived Codex owner reclamation", () => {
           ],
           { stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true },
         ),
-        tui = Bun.spawn([process.execPath, "-e", "setInterval(()=>{},1000)"], {
+        foregroundClient = Bun.spawn([process.execPath, "-e", "setInterval(()=>{},1000)"], {
           stdin: "ignore",
           stdout: "ignore",
           stderr: "ignore",
         });
-      const tuiTicks = startTicks(tui.pid),
+      const foregroundTicks = startTicks(foregroundClient.pid),
         ownerTicks = startTicks(owner.pid);
       try {
         const reader = owner.stdout.getReader();
@@ -568,27 +633,24 @@ describe("archived Codex owner reclamation", () => {
           registry,
           JSON.stringify({ protocol: 1, pane, pid: owner.pid, start_ticks: ownerTicks, socket }),
         );
-        const herdr = join(home, "herdr.ts");
+        const herdr = join(home, "herdr-core");
         writeFileSync(
           herdr,
           `#!${process.execPath}
 import { readFileSync } from "node:fs";
-const request = JSON.parse(await Bun.stdin.text());
 let alive = false;
-try { alive = !/\\) [ZX] /.test(readFileSync("/proc/${tui.pid}/stat", "utf8")); } catch {}
-let result;
-if (request.method === "agent.list") result = { agents: alive ? [{
-  agent: "codex", pane_id: ${JSON.stringify(pane)}, agent_status: ${JSON.stringify(mode.agentStatus ?? "done")},
-  ${mode.ready === undefined ? "" : `interactive_ready: ${mode.ready},`}
-  agent_session: ${JSON.stringify(record.reference)}
-}] : [] };
-else if (request.method === "pane.process_info") result = { process_info: {
-  shell_pid: 424242, foreground_process_group_id: alive ? ${tui.pid} : 424242,
-  foreground_processes: alive ? [{ pid: ${tui.pid}, name: ${JSON.stringify(mode.foreign ? "bash" : "codex")},
-    argv: ["codex", "--remote", ${JSON.stringify(`unix://${socket}`)}] }] : []
-} };
-else throw new Error("unexpected mutation: " + request.method);
-console.log(JSON.stringify({ id: request.id, result }));
+try { alive = !/\\) [ZX] /.test(readFileSync("/proc/${foregroundClient.pid}/stat", "utf8")); } catch {}
+if(process.argv[2]==="get"){
+  const foreground=alive?{pid:${foregroundClient.pid},name:${JSON.stringify(mode.foreign ? "bash" : "codex")},argv:["codex","--remote",${JSON.stringify(`unix://${socket}`)}]}:{pid:424242,name:"sh"};
+  console.log(JSON.stringify({address:"t1",pid:424242,foreground}));
+} else {
+  const req=JSON.parse(await Bun.stdin.text());
+  if(req.method!=="terminal.list")throw new Error("unexpected mutation");
+  const terminal={address:"t1",agent:"codex",agent_status:${JSON.stringify(mode.agentStatus ?? "done")},
+    ${mode.ready === undefined ? "" : `interactive_ready: ${mode.ready},`}
+    agent_session:${JSON.stringify(record.reference)}};
+  console.log(JSON.stringify({jsonrpc:"2.0",id:req.id,result:{terminals:alive?[terminal]:[]}}));
+}
 `,
         );
         chmodSync(herdr, 0o700);
@@ -609,8 +671,8 @@ console.log(JSON.stringify({ id: request.id, result }));
             )
           ).code,
         ).toBe(0);
-        if (mode.paused) process.kill(tui.pid, "SIGSTOP");
-        const snapshot = await command(home, ["lifecycle-facts", "--herdr", herdr]);
+        if (mode.paused) process.kill(foregroundClient.pid, "SIGSTOP");
+        const snapshot = await command(home, ["lifecycle-facts", "--terminal-path", herdr]);
         expect(snapshot.code).toBe(0);
         const fact = array(object(parse(snapshot.stdout.toString())).facts)
           .map(object)
@@ -619,13 +681,13 @@ console.log(JSON.stringify({ id: request.id, result }));
         if (mode.release) expect(fact).toMatchObject({ idle: true, persisted: true });
         const result = await command(
           home,
-          ["lifecycle-reap", "--herdr", herdr],
+          ["lifecycle-reap", "--terminal-path", herdr],
           JSON.stringify({ ...fact, reason: "archived" }),
         );
         expect(result.code).toBe(0);
         expect(object(parse(result.stdout.toString()))).toMatchObject({ reclaimed: mode.release });
         expect(live(owner.pid, ownerTicks || "")).toBe(!mode.release);
-        expect(live(tui.pid, tuiTicks || "")).toBe(!mode.release);
+        expect(live(foregroundClient.pid, foregroundTicks || "")).toBe(!mode.release);
         expect(existsSync(registry)).toBe(!mode.release);
         expect(
           JSON.parse(readFileSync(join(home, ".local/share/kite/sessions.json"), "utf8")).sessions,
@@ -634,10 +696,11 @@ console.log(JSON.stringify({ id: request.id, result }));
         if (mode.background && mode.backgroundHistory !== false)
           expect(readFileSync(backgroundHistory, "utf8")).toBe("durable background context\n");
       } finally {
-        if (mode.paused && live(tui.pid, tuiTicks || "")) process.kill(tui.pid, "SIGCONT");
-        if (tui.exitCode === null) tui.kill();
+        if (mode.paused && live(foregroundClient.pid, foregroundTicks || ""))
+          process.kill(foregroundClient.pid, "SIGCONT");
+        if (foregroundClient.exitCode === null) foregroundClient.kill();
         if (owner.exitCode === null) owner.kill();
-        await Promise.all([owner.exited, tui.exited]);
+        await Promise.all([owner.exited, foregroundClient.exited]);
       }
     });
 });
@@ -677,7 +740,7 @@ describe("explicit owner termination", () => {
         socket = join(path, "backend.sock"),
         thread = crypto.randomUUID(),
         peerThread = crypto.randomUUID(),
-        pane = "owned:p1";
+        pane = "hc:t1";
       const owner = Bun.spawn(
         [
           process.execPath,
@@ -716,22 +779,26 @@ describe("explicit owner termination", () => {
         );
         if (mode === "detached-alias")
           writeFileSync(
-            join(registry, `${sha256("other:p1").slice(0, 20)}.json`),
+            join(registry, `${sha256("hc:other").slice(0, 20)}.json`),
             JSON.stringify({
               protocol: 1,
-              pane: "other:p1",
+              pane: "hc:other",
               pid: owner.pid,
               start_ticks: ticks,
               socket,
             }),
           );
-        const herdr = join(home, "herdr.ts");
+        const herdr = join(home, "herdr-core");
         writeFileSync(
           herdr,
-          `#!${process.execPath}\nconst r=JSON.parse(await Bun.stdin.text());let result;
-if(r.method==="pane.process_info") result={process_info:{shell_pid:123,foreground_process_group_id:${mode === "foreign-terminal" ? owner.pid : 123},foreground_processes:${JSON.stringify(mode === "foreign-terminal" ? [{ pid: owner.pid, name: "unrelated" }] : [])}}};
-else if(r.method==="agent.list") result={agents:[{pane_id:"owned:p1",agent_session:{source:"herdr:codex",agent:"codex",kind:"id",value:${JSON.stringify(thread)}}}]};
-else throw new Error("unexpected mutation");console.log(JSON.stringify({id:r.id,result}));\n`,
+          `#!${process.execPath}
+if(process.argv[2]==="get")console.log(JSON.stringify({address:"t1",pid:123,foreground:{pid:${mode === "foreign-terminal" ? owner.pid : 123},name:"unrelated"}}));
+else {
+ const r=JSON.parse(await Bun.stdin.text());
+ if(r.method!=="terminal.list")throw new Error("unexpected mutation");
+ console.log(JSON.stringify({jsonrpc:"2.0",id:r.id,result:{terminals:[{address:"t1",agent:"codex",labels:{kite_session_id:${JSON.stringify(thread)}}}]}}));
+}
+`,
         );
         chmodSync(herdr, 0o700);
         const saved = {
@@ -740,15 +807,15 @@ else throw new Error("unexpected mutation");console.log(JSON.stringify({id:r.id,
           reference:
             mode === "unbound"
               ? null
-              : { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+              : { source: "kite:codex", agent: "codex", kind: "id", value: thread },
         };
         const peers = reused
           ? [
               {
                 ...row("b".repeat(32), "codex"),
                 archived: true,
-                pane_id: mode === "detached-alias" ? "other:p1" : pane,
-                reference: { source: "herdr:codex", agent: "codex", kind: "id", value: peerThread },
+                pane_id: mode === "detached-alias" ? "hc:other" : pane,
+                reference: { source: "kite:codex", agent: "codex", kind: "id", value: peerThread },
               },
             ]
           : [];
@@ -761,7 +828,13 @@ else throw new Error("unexpected mutation");console.log(JSON.stringify({id:r.id,
             )
           ).code,
         ).toBe(0);
-        const deleted = await command(home, ["session-delete", "--id", saved.id, "--herdr", herdr]);
+        const deleted = await command(home, [
+          "session-delete",
+          "--id",
+          saved.id,
+          "--terminal-path",
+          herdr,
+        ]);
         expect(deleted.code).toBe(rejected ? 1 : 0);
         expect(live(owner.pid, ticks)).toBe(retained);
         expect(live(toolPid, toolTicks)).toBe(retained);
@@ -782,7 +855,7 @@ else throw new Error("unexpected mutation");console.log(JSON.stringify({id:r.id,
           const rediscovery = {
             ...saved,
             id: "b".repeat(64),
-            reference: { source: "herdr:codex", agent: "codex", kind: "id", value: thread },
+            reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
           };
           const write = await command(
             home,
@@ -832,7 +905,7 @@ for (const provider of ["dsh", "ply"] as const)
           Array.from({ length: 3 }, () =>
             command(
               home,
-              ["session-open", "--id", "a".repeat(32), "--herdr", "unused"],
+              ["session-open", "--id", "a".repeat(32), "--terminal-path", "unused"],
               undefined,
               extra,
             ),
@@ -999,7 +1072,7 @@ for (const provider of ["dsh", "ply"] as const)
           await sleep(20);
         const restored = await command(
           home,
-          ["session-open", "--id", "a".repeat(32), "--herdr", "unused"],
+          ["session-open", "--id", "a".repeat(32), "--terminal-path", "unused"],
           undefined,
           extra,
         );
@@ -1060,7 +1133,7 @@ test("a native startup timeout reaches the session-open caller", async () => {
   ).toBe(0);
   const opened = await command(
     home,
-    ["session-open", "--id", id, "--herdr", "unavailable"],
+    ["session-open", "--id", id, "--terminal-path", "unavailable"],
     undefined,
     {
       KITE_ENABLE_ANTIGRAVITY: "1",
@@ -1075,7 +1148,13 @@ test("a native startup timeout reaches the session-open caller", async () => {
   expect(opened.stderr.toString()).toContain(
     "Timed out waiting for antigravity during session initialization",
   );
-  const deleted = await command(home, ["session-delete", "--id", id, "--herdr", "unavailable"]);
+  const deleted = await command(home, [
+    "session-delete",
+    "--id",
+    id,
+    "--terminal-path",
+    "unavailable",
+  ]);
   expect(deleted.code, deleted.stderr.toString()).toBe(0);
   expect(object(parse(deleted.stdout.toString())).sessions).toEqual([]);
 }, 25_000);
@@ -1131,7 +1210,7 @@ test("Antigravity discovery stays passive and authenticated opens restore the sa
   );
   expect(created.code).toBe(0);
   const open = (extra = signedIn) =>
-    command(home, ["session-open", "--id", id, "--herdr", "unused"], undefined, extra);
+    command(home, ["session-open", "--id", id, "--terminal-path", "unused"], undefined, extra);
   const unauthenticated = await open({ ...signedIn, KITE_FIXTURE_AGY_SIGNED_IN: "0" });
   expect(unauthenticated.code).not.toBe(0);
   expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual(["initialize", "session/list"]);
@@ -1199,7 +1278,7 @@ test("Antigravity discovery stays passive and authenticated opens restore the sa
     expect(saved.sessionId).toBe(readFileSync(join(home, "agy-fixture-session"), "utf8"));
     const lifecycle = await command(
       home,
-      ["lifecycle-facts", "--herdr", "unused"],
+      ["lifecycle-facts", "--terminal-path", "unused"],
       undefined,
       signedIn,
     );
@@ -1291,7 +1370,7 @@ test("Antigravity Turbo defaults on and preserves context, queued permissions an
     ).code,
   ).toBe(0);
   const open = () =>
-    command(home, ["session-open", "--id", id, "--herdr", "unused"], undefined, configured);
+    command(home, ["session-open", "--id", id, "--terminal-path", "unused"], undefined, configured);
   const opened = await open();
   expect(opened.code, opened.stderr.toString()).toBe(0);
   const reference = object(object(object(parse(opened.stdout.toString())).agent).agent_session);
@@ -1471,7 +1550,7 @@ test("Antigravity exposes read-only quota buckets and unavailable auth states", 
     ).toBe(0);
     const opened = await command(
       home,
-      ["session-open", "--id", id, "--herdr", "unused"],
+      ["session-open", "--id", id, "--terminal-path", "unused"],
       undefined,
       configured,
     );
@@ -1559,7 +1638,7 @@ test("Antigravity exposes skills, tier, diff tool output, effort labels and sess
     ).code,
   ).toBe(0);
   const open = (extra: Record<string, string> = {}) =>
-    command(home, ["session-open", "--id", id, "--herdr", "unused"], undefined, {
+    command(home, ["session-open", "--id", id, "--terminal-path", "unused"], undefined, {
       ...configured,
       ...extra,
     });
@@ -1697,7 +1776,7 @@ async function waitStatus(path: string, status: string): Promise<void> {
   throw new Error(`missing status ${status}: ${readFileSync(join(path, "state.json"), "utf8")}`);
 }
 
-test("isolated network ACP resumes one native turn, journals human approval and preserves future records", async () => {
+test("isolated network ACP resumes one native turn, routes a decision through the immediate parent and preserves future records", async () => {
   const home = fresh(),
     cwd = privateDir(join(home, "project"));
   const catalogFile = join(privateDir(join(home, ".local/share/kite")), "sessions.json");
@@ -1705,8 +1784,15 @@ test("isolated network ACP resumes one native turn, journals human approval and 
     ...row("f".repeat(32), "future_provider"),
     additional: { opaque: [null, 42, "keep"] },
   };
+  // A verified caller outside the serving workspace. No node socket or
+  // notification client is available for this delegated turn.
+  const parentThread = crypto.randomUUID();
+  const caller = {
+    ...row("c".repeat(32), "codex"),
+    reference: { source: "kite:codex", agent: "codex", kind: "id", value: parentThread },
+  };
   const delegation = {
-    parent: { machine: "caller-machine", sessionId: "caller-session", provider: "claude" },
+    parent: { machine: "caller-machine", sessionId: caller.id, provider: caller.provider },
     policy: "strict",
     label: "existing child",
   };
@@ -1717,21 +1803,9 @@ test("isolated network ACP resumes one native turn, journals human approval and 
   }));
   writeFileSync(
     catalogFile,
-    JSON.stringify({ version: 1, revision: 1, sessions: [...existing, foreign] }),
+    JSON.stringify({ version: 1, revision: 1, sessions: [...existing, foreign, caller] }),
     { mode: 0o600 },
   );
-  const nodeSocket = join(home, "fixture-node.sock");
-  const node = createServer((socket) => {
-    socket.on("error", () => socket.destroy());
-    socket.resume();
-  });
-  await new Promise<void>((resolve, reject) => {
-    node.once("error", reject);
-    node.listen(nodeSocket, resolve);
-  });
-  chmodSync(nodeSocket, 0o600);
-  const config = join(privateDir(join(home, ".config/kite")), "node.json");
-  writeFileSync(config, JSON.stringify({ socket: nodeSocket }), { mode: 0o600 });
   const health = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -1762,7 +1836,7 @@ test("isolated network ACP resumes one native turn, journals human approval and 
       "ply",
       "--token-file",
       tokenFile,
-      "--herdr",
+      "--terminal-path",
       join(home, "no-herdr"),
     ],
     {
@@ -1773,7 +1847,7 @@ test("isolated network ACP resumes one native turn, journals human approval and 
     },
   );
   const output = lines(server.stdout, 4096)[Symbol.asyncIterator]();
-  let ownerPid: number | undefined, ownerTicks: string | undefined, native: RpcProcess | undefined;
+  let ownerPid: number | undefined, ownerTicks: string | undefined;
   let legacy: AcpRpc | undefined;
   try {
     const endpoint = object(parse(string((await output.next()).value)));
@@ -1807,7 +1881,7 @@ test("isolated network ACP resumes one native turn, journals human approval and 
       "--parent-machine",
       "caller-machine",
       "--parent-session",
-      "caller-session",
+      caller.id,
       "--label",
       "approval fixture",
       "--model",
@@ -1826,9 +1900,9 @@ test("isolated network ACP resumes one native turn, journals human approval and 
     const overflow = await control("spawn", create);
     expect(overflow.code).toBe(1);
     expect(overflow.stderr.toString()).toContain("quota");
-    expect(
-      array((await result("list", ["--parent-session", "caller-session"])).sessions),
-    ).toHaveLength(16);
+    expect(array((await result("list", ["--parent-session", caller.id])).sessions)).toHaveLength(
+      16,
+    );
     const catalog = object(parse((await command(home, ["catalog-read"])).stdout.toString()));
     const rewrite = array(catalog.sessions).map((value) => {
       const { delegation: _delegation, acp_selection: _selection, ...copy } = object(value);
@@ -1860,7 +1934,7 @@ test("isolated network ACP resumes one native turn, journals human approval and 
       activeTurnId: sent.turnId,
       model,
       effort: "off",
-      pendingInteraction: { command: "df -h\nfree -h", cwd },
+      pendingInteraction: { kind: "approval", details: { command: "df -h\nfree -h", cwd } },
     });
     expect((await result("release", session)).released).toBe(false);
     const facts = object(
@@ -1868,20 +1942,18 @@ test("isolated network ACP resumes one native turn, journals human approval and 
         (
           await command(
             home,
-            ["notification-facts", "--herdr", join(home, "no-herdr")],
+            ["notification-facts", "--terminal-path", join(home, "no-herdr")],
             undefined,
             extra,
           )
         ).stdout.toString(),
       ),
     );
-    expect(array(facts.facts)).toContainEqual(
-      expect.objectContaining({
-        session_id: id,
-        status: "blocked",
-        interaction: expect.objectContaining({ kind: "approval", command: "df -h\nfree -h", cwd }),
-      }),
-    );
+    expect(
+      array(facts.facts)
+        .map(object)
+        .some((f) => f.session_id === id),
+    ).toBe(false);
     const conflict = await control("spawn", [
       "--cwd",
       cwd,
@@ -1893,17 +1965,23 @@ test("isolated network ACP resumes one native turn, journals human approval and 
     expect(conflict.code).toBe(1);
     expect(conflict.stderr.toString()).toContain("workspace");
 
-    const approval = Promise.withResolvers<string>();
-    native = new RpcProcess(
-      [process.execPath, cli, "proxy", "--pane", `kite-harness-${thread}`],
-      cwd,
-      () => {},
-      (value) => approval.resolve(string(value.id)),
-      env(home, extra),
+    const approval = object(object(array(wait.sessions)[0]).pendingInteraction);
+    const decideArgs = [
+      ...session,
+      "--approval",
+      string(approval.approvalId),
+      "--decision",
+      "accept",
+    ];
+    expect((await control("decide", decideArgs)).code).toBe(1);
+    const decided = await command(
+      home,
+      ["acp", "decide", "--peers", peers, "--peer", "isolated", ...decideArgs],
+      undefined,
+      { ...extra, CODEX_THREAD_ID: parentThread, KITE_ACP_MACHINE: "caller-machine" },
     );
-    await native.call("initialize", {});
-    await native.call("thread/resume", { threadId: thread });
-    native.write({ id: await approval.promise, result: { decision: "accept" } });
+    expect(decided.code, decided.stderr.toString()).toBe(0);
+    expect(object(parse(decided.stdout.toString())).decided).toBe(true);
     await waitStatus(join(home, "harnesses", thread), "done");
     const completed = await result("wait", [...session, "--timeout-ms", "5000"]);
     expect(array(completed.sessions)[0]).toMatchObject({
@@ -1932,7 +2010,6 @@ test("isolated network ACP resumes one native turn, journals human approval and 
     expect((await result("cancel", session)).state).toBe("idle");
   } finally {
     legacy?.close();
-    native?.close();
     server.kill();
     await server.exited;
     await output.return?.(undefined);
@@ -1940,7 +2017,6 @@ test("isolated network ACP resumes one native turn, journals human approval and 
       process.kill(ownerPid, "SIGTERM");
       for (let attempt = 0; attempt < 50 && live(ownerPid, ownerTicks); attempt++) await sleep(20);
     }
-    node.close();
     health.stop(true);
   }
 }, 20_000);
@@ -1968,7 +2044,7 @@ test("Antigravity ask_question projects live async questions, controls, and unwr
   ).toBe(0);
   const opened = await command(
     home,
-    ["session-open", "--id", id, "--herdr", "unused"],
+    ["session-open", "--id", id, "--terminal-path", "unused"],
     undefined,
     configured,
   );
@@ -2016,7 +2092,7 @@ test("Antigravity ask_question projects live async questions, controls, and unwr
     const callId = string(asyncEvents[0]?.id);
     const facts = await command(
       home,
-      ["notification-facts", "--herdr", "unused"],
+      ["notification-facts", "--terminal-path", "unused"],
       undefined,
       configured,
     );

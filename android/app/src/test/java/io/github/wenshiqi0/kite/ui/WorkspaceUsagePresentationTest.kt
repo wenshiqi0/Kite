@@ -12,8 +12,13 @@ class WorkspaceUsagePresentationTest {
         true, null, updated,
     )
 
-    private fun host(id: String, provider: String, usage: AccountUsageInfo, status: HostAccountUsageStatus = HostAccountUsageStatus.READY) =
-        HostAccountUsageInfo(id, "machine-$id", status, listOf(ProviderAccountUsageInfo(provider, usage)))
+    private fun host(
+        id: String,
+        provider: String,
+        usage: AccountUsageInfo,
+        status: HostAccountUsageStatus = HostAccountUsageStatus.READY,
+        accountLabel: String? = null,
+    ) = HostAccountUsageInfo(id, "machine-$id", status, listOf(ProviderAccountUsageInfo(provider, accountLabel, usage)))
 
     @Test fun equalReadoutsRenderOnceAcrossHostsWithoutAddingAllowances() {
         val older = usage(1000)
@@ -78,5 +83,22 @@ class WorkspaceUsagePresentationTest {
         assertFalse(isAntigravitySharedPool("codex", "3p"))
         assertFalse(isAntigravitySharedPool("claude", "3p"))
         assertFalse(isAntigravitySharedPool("antigravity", "gemini"))
+    }
+
+    @Test fun distinctAccountLabelsStaySeparateAndClaudeOrdersAfterAntigravity() {
+        val shared = usage()
+        val services = workspaceUsageServices(
+            listOf(
+                host("a", "claude", shared.copy(status = UsageStatus.UNAVAILABLE, unavailable = UsageUnavailable.NO_DATA, buckets = emptyList(), plan = "max"), accountLabel = "personal"),
+                host("b", "codex", shared, accountLabel = "work"),
+                host("c", "codex", shared, accountLabel = "personal"),
+                host("d", "antigravity", shared),
+            ),
+        )
+        assertEquals(listOf("codex", "antigravity", "claude"), services.map { it.provider })
+        val codex = services.first { it.provider == "codex" }
+        assertEquals(2, codex.observations.size)
+        assertEquals(listOf("work", "personal"), codex.observations.map { it.accountLabel })
+        assertEquals("personal", services.last().observations.single().accountLabel)
     }
 }

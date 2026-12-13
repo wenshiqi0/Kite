@@ -1,7 +1,7 @@
 # 会话图谱、Provider 接入与交互规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-07
-> 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-11
+> 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. 会话图谱与核心模型（RFC 0027）
 
@@ -12,6 +12,9 @@
 - **引用与分叉**：活引用仅存在于 Kite 目录叠加层；进入 provider 的引用必须是带来源标记的快照。分叉能力按 provider 真实公布呈现（Codex 按轮、Claude 整会话、ACP 快照拷贝），无能力时不显示入口。
 - **本机订阅状态**：阅读状态、置顶、静音归本机 `Subscription`，不回写主机目录。`conversation_revision` 仅是进程内展示增量版本，不得持久化为阅读游标；阅读游标必须基于稳定的 provider Item ID、内容摘要及已验证通知位置。
 - **原始历史只读保留**：任何情况下不得移动或改写 provider 的原始历史文件。
+- **会话身份与终端运行时解耦（RFC 0041）**：`SessionRecord` 通过 `record.id` 和 provider 原生引用标识会话。原生 Codex 和 Claude ID 使用 `kite:codex` 和 `kite:claude`，持久化旧引用在读取时归一化并沿用已有历史缓存键。受管 Antigravity / Ply / DSH 使用 `kite:harness`。可选 `RuntimeAttachment` 标识当前终端或 owner。
+- **项目级 Git Worktree 关联（RFC 0040）**：`Record` / `ConversationSession` 携带可选 `git_workspace { repo_name, repo_root, branch, linked, write_locked }`，由宿主机 `session-facts` 采集并在客户端 `SessionBook` 持久化缓存，用于跨重连与重启保持项目归组与分支状态。新建会话的 Worktree 选择器默认折叠，用户展开后才读取清单，切换执行主机时恢复折叠。
+- **跨主机/跨 Provider 会话交接与多 Agent 阶段投影**：`Record` / `ConversationSession` 支持可选 `handoff: SessionHandoffOrigin { from_host_id?, from_machine?, from_session_id, from_provider, from_title?, handed_off_at_ms }`（跨目录 CAS 写回保留）与 Rust 实时计算的 `workflow_summary: WorkflowStageSummary { total, running, waiting_approval, waiting_question, completed, failed }`。交接分两步：`prepare_session_handoff(host_id, session_id)` 只读采集 `<= 64 KiB` 结构化交接摘要（含 `git_workspace`、有界 `git status` / `diff --stat` 与脱敏近期摘要，不启动模型）；`execute_session_handoff(request)` 校验目标主机在线与 provider 可用后创建持久化来源的新会话并切换选中，默认 `send_immediately = false` 仅返回 `initial_draft` 绝不发消息，仅在显式 `send_immediately = true` 时执行单次提交且断线绝不重放。
 
 ---
 
@@ -24,13 +27,17 @@
 - 显式断开或修改主机配置仅取消目标主机的任务；“断开全部”清除全部连接意图。
 - 会话列表与操作命令必须显式携带 `host_id` 与 `session_id`，异步执行不得随界面当前选中项漂移目标。
 - 会话排序按主机持久化，默认按创建时间从新到旧，同时支持从旧到新、最近活动和标题；时间相同时以会话 ID 稳定兜底，排序不改变当前选中会话。归档或删除当前选中项后，按操作前顺序选下一条可用会话（末尾选前一条）；操作非选中项不改变当前选中。
+- **跨主机统一收件箱（Inbox）**：Rust `ClientCore` 在快照中统一投影跨全部已连接主机的实时待处理动作（`pending_actions`：`Approval` / `Question`，附带 `host_label`、`session_title`、`provider`、`summary`、`updated_ms`），以及 `pending_action_count` 与耐久通知未读计数 `unread_count`（各耐久 `AgentNotice` 同样动态填充 `host_label`）。带 `delegation.parent` 的子会话保留在父任务的关联视图中，其提问、审批、完成和失败事件均不进入用户收件箱或系统推送。子任务的提问和审批只交给直接父任务，由父任务判断是否继续上报，收到答复后逐级回传。用户在任意会话完成审批、回答问题、中断或主机断线时，对应实时待处理动作必须立即清除；提供 `mark_all_notifications_read` 与 `mark_session_notifications_read(host_id, session_id)` 命令供各端复用。
+- **终端后端（RFC 0041）**。Kite 使用 Herdr Core。显式选择无终端模式时，主机通告 `none`，支持独立 harness 和直连 Codex。恢复归档时使用会话 ID 与原生线程引用。主机读取目录时清除不支持的终端附着，仍有进程登记时阻止重复启动。客户端重连时从主机读取当前后端。客户端通过 Node 的 `terminal-api` 查询 Core 清单与进程、读屏、发送文本和按键。主机使用 Core 的 `terminal.list` 和 `events.subscribe`，通过 owner 核验 Provider 原生线程身份。详见[主机切换与回退](../herdr-core.md)。
 
 ### 2.2 自动重连与恢复边界
 
 - 显式连接意图持久化全部目标。遇到临时网络/SSH 故障时，进入可取消的指数退避自动重连（`1 / 2 / 4 / 8 / 16 / 30` 秒）；无网络时等待，网络切换或前台恢复触发有界只读探测。
 - 认证被拒（免密钥与公钥均失败的 `AuthRejected`）、未知主机指纹（`AwaitingTrust`）、主机指纹变化（`HostKeyChanged`）以及纯免密钥模式下的未授权对端（`UnauthorizedPeer`）均不得自动重连放行；默认双模模式下，非 Tailscale 地址（局域网 IP、`.local`、公网/映射端口等）正常走 SSH 密钥与严格主机指纹校验流程，不再直接报 `UnauthorizedPeer`。
 - 重连恢复**只重新连接并观察原会话**，绝不自动创建新会话、恢复 owner，或重放用户消息、回答、审批与桌面输入。
-- 断线立即退出桌面操作接管；视频恢复后强制回到只看模式。
+- 断线立即退出桌面操作接管（`takeover = false`）并保留当前主机的桌面串流意图与已注册媒体句柄；若未收到显式 `stop_desktop`、切换主机、显式断开或不可重试认证/信任错误，SSH 自动重连成功后自动以**只看模式（`takeover = false`）**恢复桌面串流，绝不自动重新开启接管。重连成功时同步清除过期连接/历史失败状态与退避计时，并立即触发会话目录、待处理审批/问题与活跃对话历史同步，无需人工点击“重试同步”。
+- 新建与继续会话共用连接流程。`session-open` 返回的线程与主机目录一致时，客户端立即连接该会话，保留其他会话的状态，后台轮询继续校正。尚未返回线程时，等待主机确认。模型目录、已加载线程和配置可并行读取，只有确认目标线程归属后才允许恢复订阅。
+- Android 在新会话 ID、目标主机、提供方和草稿归属确认后允许提前输入。初始化期间不能提交，连接成功后由用户主动发送。切换或重试时按主机和会话隔离草稿。
 - 新建会话尚未落盘 provider 历史文件时处于初始化等待状态，不得误报同步失败或以空记录覆盖已有缓存。Chat 视图不自动退回终端原文，终端诊断仅由用户显式打开。
 
 ---
@@ -40,7 +47,7 @@
 - **主机会话目录**：使用原子修订号写入与单会话恢复租约锁；记录、运行进程与客户端连接三者生命周期独立。
 - **统一资源释放协议**：资源释放是托管 harness 的统一能力（`HarnessLifecycle`），客户端与自动归档复用同一结构化命令（`sessions-release-archived`）。
 - **归档回收策略**：
-  - 归档保留正在执行中的主任务，任务结束并确认上下文已落盘可恢复后，才回收 TUI、app-server / owner 及其本地工具子进程；当 Herdr pane 已消失（`pane_not_found`）、或归档空/失败子任务已无加载线程（`loaded.length == 0`）、或 Codex 会话附带受管原生 subagent 线程时，均按权威 owner/thread 状态核验后正常回收，不遗留孤儿进程；
+  - 归档保留正在执行中的主任务，任务结束并确认上下文已落盘可恢复后，才回收前台终端进程、app-server / owner 及其本地工具子进程；当 Core 终端已消失（`pane_not_found`）、或归档空/失败子任务已无加载线程（`loaded.length == 0`）、或 Codex 会话附带受管原生 subagent 线程时，均按权威 owner/thread 状态核验后正常回收，不遗留孤儿进程；
   - 归档或删除主任务时，客户端联动取消并归档释放已连接主机上的全部后代派生子会话（`session-archive-release`），同时宿主机生命周期维护（`lifecycle-maintain`）自动对同机已归档/已删除父会话的派生子会话执行叶子优先级联停止，并清理失活 registry、断链 socket 及脱离目录的空闲孤儿 Codex owner；离线主机的子会话保持折叠收纳，绝不顶回主任务列表；
   - 归档且空闲、仅被归档记录共享的 owner 在核验非活跃、未暂停、无活跃别名且存在唯一非空可恢复上下文后立即回收；
   - 未归档会话**不因闲置超时回收**；
@@ -64,6 +71,7 @@
 - 主机探测并发布经过验证的可用 provider 目录，Rust 将其转换为能力快照驱动客户端选项；未验证可用的 provider 不在新建入口展示。
 - 原生模型列表、思考强度、视觉/附件模态与权限配置必须从各自真实后端查询，并贯通同一客户端控件（harness 采用下拉选择器）；不得把适配器缺口伪装成 provider 原生不支持。
 - **受管会话系统提示词与 Kite MCP 注入（[RFC 0035](../../rfcs/0035-provider-system-prompt-and-mcp.md)、[RFC 0039](../../rfcs/0039-shared-memory-v2.md)）**：Kite 在启动或恢复受管模型会话时，通过各 provider 原生非破坏通道统一追加全局 Kite 系统提示词（子任务派发走 `kite acp` v2 / `kite_session_*`、宿主机与桌面走 Kite、共享记忆写入纪律与负向排除、澄清优先使用结构化提问工具）并注入会话级 `kite` / `kite_acp` MCP 服务（显式透传 `KITE_SESSION_ID`）；当本机已配置 Outline 共享知识库且可定位 `kite-setup` 时，同时条件注入 `knowledge` MCP，并在存在本地索引缓存（`~/.cache/kite/knowledge-index.json`）时零网络阻塞附加当前项目与 `global` 的有界记忆索引摘要（硬限 20 条 / 3072 字节）；只读探针不预加载 MCP，不得覆写用户全局配置或污染可见聊天历史。
+- Kite 在启动或恢复会话、生成系统提示词时，用 `statfs` 查询工作目录所在文件系统。仅当用户**可用空间不超过 20 GiB** 时，Kite 在提示词末尾、共享记忆索引之外追加一行固定的 `WARNING`，由模型决定如何处理。空间充足或读取失败时，提示词保持原样。Kite 不扫描目录、不轮询磁盘。
 - 当前已注册 provider 分为两类（见 [packages/protocol/src/index.ts](../../packages/protocol/src/index.ts)）：
   - **结构化聊天 provider（`CHAT_PROVIDERS`）**：`codex`、`dsh`、`ply`、`antigravity`
   - **终端型 provider**：`claude`（属于 `PROVIDERS`，未连接时明确显示待连接状态）
@@ -72,11 +80,11 @@
 
 | Provider | 协议与机制 | 专项规则 |
 | --- | --- | --- |
-| **Codex** | 持久 `app-server v2`，同一 pane 的 TUI 与客户端共享同一 owner 和 thread ID | 1. **速度档位**：模型目录公布 `serviceTiers` 加速档位时同时提供标准速度；按主机和会话持久化，随下一条消息提交，切换模型若不支持则回退标准速度。<br>2. **显式 Skill**：按 `cwd` 经 `skills/list` 查询，Rust 持有每条消息选择；Android 加号菜单选入可移除标签，发送成功清除、失败保留，不改全局 skill 配置。<br>3. **套餐额度**：独立于聊天只读查询，客户端销毁即取消；不保存账户凭据，不凭缺失字段猜测余额，不以重置时间推断发送权限。<br>4. **原生历史 DB**：无 JSONL 时通过主机能力 `historyNativeApi` 只读原生历史数据库，在私有目录维护投影；推理条目不进入正文。<br>5. **关联任务**：以平层“关联任务”列表展示真实后代（不画多级树）；通过只读 `thread/list` 获取元数据与事实，Rust 统一裁定状态；点击只读查看并复用主聊天条目渲染组件，不创建独立终端或改变原会话引用。 |
+| **Codex** | 持久 `app-server v2`，同一终端的 Codex 前台进程与 Kite 客户端共享同一 owner 和 thread ID | 1. **速度档位**：模型目录公布 `serviceTiers` 加速档位时同时提供标准速度；按主机和会话持久化，随下一条消息提交，切换模型若不支持则回退标准速度。<br>2. **显式 Skill**：按 `cwd` 经 `skills/list` 查询，Rust 持有每条消息选择；Android 加号菜单选入可移除标签，发送成功清除、失败保留，不改全局 skill 配置。<br>3. **套餐额度**：独立于聊天只读查询，客户端销毁即取消；不保存账户凭据，不凭缺失字段猜测余额，不以重置时间推断发送权限。<br>4. **原生历史 DB**：无 JSONL 时通过主机能力 `historyNativeApi` 只读原生历史数据库，在私有目录维护投影；推理条目不进入正文。<br>5. **关联任务**：以平层“关联任务”列表展示真实后代（不画多级树）；通过只读 `thread/list` 获取元数据与事实，Rust 统一裁定状态；点击只读查看并复用主聊天条目渲染组件，不创建独立终端或改变原会话引用。 |
 | **DSH** | 显式环境变量启用，经鉴权模型健康探测与原生协议连接（[RFC 0021](../../rfcs/0021-dsh-provider.md)） | 模型列表与健康探测结果取交集校验；内部规范化到统一聊天事件，不向 DSH 发送 Codex 私有 RPC。 |
-| **Ply** | 独立 ACP v1 插件 `ply acp`（[RFC 0025](../../rfcs/0025-ply-acp.md)） | 不保留旧 MCP 协议回退；恢复仅保存原生 `sessionId`，私有快照留存 Ply；支持模型、思考强度、工具事件、权限与取消。 |
+| **Ply** | 独立 ACP v1 插件 `ply acp`（[RFC 0025](../../rfcs/0025-ply-acp.md)） | Ply 0.1.0 未声明 stdio 支持且关闭 HTTP 和 SSE 时使用空 `mcpServers`，避免因不支持外部 MCP 服务而启动失败。恢复仅保存原生 `sessionId`，私有快照留存 Ply；支持模型、思考强度、工具事件、权限与取消。 |
 | **Antigravity** | 显式启用 `agy acp`（[RFC 0032](../../rfcs/0032-antigravity-acp.md)） | 以已鉴权的 `session/list` 为发现依据；持久保存原生 ID 冷启动恢复，归档释放前确认原生上下文可查询。<br>`session/prompt` 持续等待原生结果。显式中断发送 `session/cancel`，若 5 秒内没有该轮响应，则关闭原生连接并向进程组发送终止信号。继续会话沿用原生 `sessionId`。<br>权限面板提供独立 `tool_permission`（`default` / `turbo` 对应 `--dangerously-skip-permissions`），随下一条消息生效；切换时等旧进程退出并以同一原生 `sessionId` 恢复，不批准已挂起审批，不改全局配置。 |
-| **Claude** | Herdr 终端型集成与 `--resume` 路径 | 历史读取为有界尾部，不宣称具备与 Codex 同等的结构化历史/模型设置能力；未连接时明确展示待连接状态。 |
+| **Claude** | Herdr Core 终端集成与 `--resume` 路径 | 历史读取为有界尾部，不宣称具备与 Codex 同等的结构化历史/模型设置能力；未连接时明确展示待连接状态。 |
 
 ---
 
@@ -84,7 +92,7 @@
 
 - 会话权限设置放在模型浮层中，只展示后端真实公布或本机管理约束（如 Codex `configRequirements/read`）允许的参数，按主机与会话保存，随下一条消息生效。
 - 排队消息各自保留提交时的权限设置，新策略不回溯污染前一轮，也不自动批准已挂起审批。
-- 权限应答查询**统一实时 agent 清单**（涵盖 Herdr 终端与独立 owner 托管的 DSH / Ply / Antigravity），校验主机、会话、请求与选项身份，不重发应答。
+- 权限应答查询**统一实时 agent 清单**（涵盖 Core 终端与独立 owner 托管的 DSH / Ply / Antigravity），校验主机、会话、请求与选项身份，不重发应答。
 - 审批卡必须展示具体操作类型、完整命令、实际工作目录和结构化参数，明确区分“允许一次”与“拒绝”；“允许一次”不修改会话策略。
 
 ---
@@ -102,7 +110,7 @@
 ### 6.2 输入区、中断与异步问题（RFC 0009）
 
 - Android 输入区不提供语音识别入口。空草稿且 agent 工作中显示中断按钮；草稿含文字、附件或 Skill 时可继续发送追加指令。中断经 Rust 校验当前会话取消活跃 turn（终端型使用已验证 Escape），保留会话和草稿，与进程暂停独立。
-- 阻塞问题通过原 RPC 应答；异步问题通过历史体 v2 独立传输控制记录，Rust 统一识别 Codex `request_user_input_async` 与 Antigravity `ask_question`（含单选、多选与自填），关联真实 call ID 决定待答状态并通过对应 provider 通道提交回答（Codex 保持 TUI 信封，Antigravity 在发往 `agy acp` 前解包为可读问答并在 Kite 历史保留结构化回执）。
+- 阻塞问题通过原 RPC 应答；异步问题通过历史体 v2 独立传输控制记录，Rust 统一识别 Codex `request_user_input_async` 与 Antigravity `ask_question`（含单选、多选与自填），关联真实 call ID 决定待答状态并通过对应 provider 通道提交回答（Codex 保持终端消息封装，Antigravity 在发往 `agy acp` 前解包为可读问答并在 Kite 历史保留结构化回执）。
 - 答题卡/弹层可随时关闭并保留草稿，不隐藏普通输入区；用户显式发送普通新消息时，Rust 先对仍待答的阻塞问题回复空 answers 跳过，再发送新消息；仅关闭界面不提交也不跳过。
 
 ### 6.3 完整会话与界面稳定性（RFC 0013）

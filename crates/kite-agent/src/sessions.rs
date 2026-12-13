@@ -3,8 +3,8 @@ use crate::{
     composer::{self, Error},
     history,
 };
-use kite_herdr::api::{Agent, AgentSession};
 use kite_ssh::Session;
+use kite_terminal::api::{Agent, AgentSession};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -23,6 +23,18 @@ pub enum DelegationPolicy {
     Strict,
     HumanInTheLoop,
     IsolatedAuto,
+    Auto,
+}
+
+impl DelegationPolicy {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::HumanInTheLoop => "human_in_the_loop",
+            Self::IsolatedAuto => "isolated_auto",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +51,97 @@ pub struct SessionDelegation {
     pub worktree_isolated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_lock: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_from_parent: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHandoffOrigin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_machine: Option<String>,
+    pub from_session_id: String,
+    pub from_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_title: Option<String>,
+    pub handed_off_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeBackend {
+    HerdrCore,
+    KiteHarness,
+    Direct,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeAttachment {
+    pub backend: RuntimeBackend,
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitWorkspace {
+    pub repo_name: String,
+    pub repo_root: String,
+    pub branch: String,
+    #[serde(default)]
+    pub linked: bool,
+    #[serde(default)]
+    pub write_locked: bool,
+}
+
+fn runtime_from_agent(
+    agent: &Agent,
+    previous: Option<&RuntimeAttachment>,
+) -> Option<RuntimeAttachment> {
+    let raw_handle = if !agent.pane_id.is_empty() {
+        agent.pane_id.as_str()
+    } else {
+        agent.terminal_id.as_str()
+    };
+    // The handle identifies the current owner. The history source can outlive it.
+    let (backend, handle) = if raw_handle.starts_with("kite-harness-") {
+        (RuntimeBackend::KiteHarness, raw_handle)
+    } else if let Some(id) = raw_handle
+        .strip_prefix("hc:")
+        .or_else(|| agent.terminal_id.strip_prefix("hc:"))
+    {
+        (RuntimeBackend::HerdrCore, id)
+    } else if raw_handle.starts_with("codex:") {
+        (RuntimeBackend::Direct, raw_handle)
+    } else {
+        return None;
+    };
+    Some(RuntimeAttachment {
+        backend,
+        handle: handle.to_owned(),
+        workspace_id: (!agent.workspace_id.is_empty()).then(|| agent.workspace_id.clone()),
+        owner_id: previous.and_then(|rt| rt.owner_id.clone()),
+    })
+}
+
+// A saved provider thread remains usable when its optional runtime is unavailable.
+fn saved_runtime<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RuntimeAttachment>, D::Error> {
+    let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if let Some(backend @ serde_json::Value::String(_)) = value.get("backend")
+        && RuntimeBackend::deserialize(backend).is_err()
+    {
+        return Ok(None);
+    }
+    RuntimeAttachment::deserialize(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -74,6 +177,16 @@ pub struct Record {
     pub subagents: Vec<crate::subagents::Subagent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<SessionDelegation>,
+    #[serde(
+        default,
+        deserialize_with = "saved_runtime",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub runtime: Option<RuntimeAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_workspace: Option<GitWorkspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<SessionHandoffOrigin>,
 }
 impl Record {
     pub fn is_delegated_child(&self) -> bool {
@@ -85,10 +198,25 @@ impl Record {
         self.reference
             .as_ref()
             .zip(agent.agent_session.as_ref())
-            .is_some_and(|(a, b)| a == b && a.agent == self.provider)
+            .is_some_and(|(a, b)| a.agent == self.provider && a == b)
             || (self.reference.is_none()
                 && !self.terminal_id.is_empty()
                 && self.terminal_id == agent.terminal_id)
+            || (self.reference.is_none()
+                && self.runtime.as_ref().is_some_and(|runtime| {
+                    if runtime.handle.is_empty() {
+                        return false;
+                    }
+                    let pane_norm = agent.pane_id.strip_prefix("hc:").unwrap_or(&agent.pane_id);
+                    let term_norm = agent
+                        .terminal_id
+                        .strip_prefix("hc:")
+                        .unwrap_or(&agent.terminal_id);
+                    runtime.handle == agent.pane_id
+                        || runtime.handle == agent.terminal_id
+                        || (runtime.backend == RuntimeBackend::HerdrCore
+                            && (runtime.handle == pane_norm || runtime.handle == term_norm))
+                }))
     }
     pub fn draft(
         id: String,
@@ -114,6 +242,9 @@ impl Record {
             agent_name: String::new(),
             subagents: Vec::new(),
             delegation: None,
+            runtime: None,
+            git_workspace: None,
+            handoff: None,
         }
     }
 }
@@ -199,11 +330,14 @@ impl<'a> Repository<'a> {
                     records.push(record);
                     records.last_mut().expect("record inserted")
                 };
-                record.reference = Some(reference.clone());
+                if record.reference.as_ref().is_none_or(|old| old != reference) {
+                    record.reference = Some(reference.clone());
+                }
                 record.terminal_id = agent.terminal_id.clone();
                 record.pane_id = agent.pane_id.clone();
                 record.workspace_id = agent.workspace_id.clone();
                 record.agent_name = agent.name.clone().unwrap_or_default();
+                record.runtime = runtime_from_agent(agent, record.runtime.as_ref());
                 if let Some(children) = &agent.subagents {
                     record.subagents = children.iter().cloned().map(Into::into).collect();
                 }
@@ -228,14 +362,18 @@ impl<'a> Repository<'a> {
         .await
         .map(|(c, ())| c)
     }
-    pub async fn archive_and_release(&self, id: &str, herdr: &str) -> Result<Catalog, Error> {
+    pub async fn archive_and_release(
+        &self,
+        id: &str,
+        terminal_path: &str,
+    ) -> Result<Catalog, Error> {
         let output = self
             .ssh
             .exec(
                 &composer::helper_command(&format!(
-                    "session-archive-release --id {} --herdr {}",
+                    "session-archive-release --id {} --terminal-path {}",
                     composer::quote(id),
-                    composer::quote(herdr),
+                    composer::quote(terminal_path),
                 )),
                 &[],
             )
@@ -247,14 +385,14 @@ impl<'a> Repository<'a> {
         }
         Ok(serde_json::from_slice(&output.stdout)?)
     }
-    pub async fn delete(&self, id: &str, herdr: &str) -> Result<Catalog, Error> {
+    pub async fn delete(&self, id: &str, terminal_path: &str) -> Result<Catalog, Error> {
         let output = self
             .ssh
             .exec(
                 &composer::helper_command(&format!(
-                    "session-delete --id {} --herdr {}",
+                    "session-delete --id {} --terminal-path {}",
                     composer::quote(id),
-                    composer::quote(herdr),
+                    composer::quote(terminal_path),
                 )),
                 &[],
             )
@@ -284,18 +422,36 @@ impl<'a> Repository<'a> {
         title: String,
         cwd: Option<String>,
     ) -> Result<Catalog, Error> {
+        self.create_with_handoff(id, provider, title, cwd, None)
+            .await
+    }
+    pub async fn create_with_handoff(
+        &self,
+        id: String,
+        provider: String,
+        title: String,
+        cwd: Option<String>,
+        handoff: Option<SessionHandoffOrigin>,
+    ) -> Result<Catalog, Error> {
         if !crate::providers::registered(&provider) || title.len() > 512 {
             return Err(Error::Invalid("session parameters"));
         }
         self.change(|records, now| {
             if !records.iter().any(|r| r.id == id) {
-                records.push(Record::draft(
+                let mut record = Record::draft(
                     id.clone(),
                     provider.clone(),
                     title.clone(),
                     cwd.clone(),
                     now,
-                ));
+                );
+                if let Some(mut origin) = handoff.clone() {
+                    if origin.handed_off_at_ms <= 0 {
+                        origin.handed_off_at_ms = now;
+                    }
+                    record.handoff = Some(origin);
+                }
+                records.push(record);
             }
             Ok(())
         })
@@ -327,15 +483,15 @@ impl<'a> Repository<'a> {
         .await
         .map(|(c, ())| c)
     }
-    pub async fn resume(&self, id: &str, herdr: &str) -> Result<Agent, Error> {
+    pub async fn resume(&self, id: &str, terminal_path: &str) -> Result<Agent, Error> {
         // Provider initialization has its own deadline. Let its error arrive over SSH.
         let result = self
             .ssh
             .exec_with_timeout(
                 &composer::helper_command(&format!(
-                    "session-open --id {} --herdr {}",
+                    "session-open --id {} --terminal-path {}",
                     composer::quote(id),
-                    composer::quote(herdr)
+                    composer::quote(terminal_path)
                 )),
                 &[],
                 Duration::from_secs(90),
@@ -393,9 +549,24 @@ mod tests {
         assert!(draft.agent_name.is_empty());
     }
     #[test]
+    fn unavailable_runtime_does_not_hide_history_or_mask_malformed_known_attachments() {
+        let mut wire = serde_json::json!({
+            "id":"saved", "provider":"codex", "created_ms":1, "updated_ms":2,
+            "reference":{"source":"kite:codex","agent":"codex","kind":"id","value":"original"},
+            "runtime":{"backend":"retired","handle":"unused"},
+            "archived":true
+        });
+        let saved: Record = serde_json::from_value(wire.clone()).unwrap();
+        assert!(saved.runtime.is_none() && saved.archived);
+        assert_eq!(saved.reference.unwrap().value, "original");
+        wire["runtime"] = serde_json::json!({"backend":"herdr_core"});
+        assert!(serde_json::from_value::<Record>(wire).is_err());
+    }
+
+    #[test]
     fn provider_is_part_of_session_identity_and_drafts_are_not_provider_history() {
         let a = AgentSession {
-            source: "herdr:codex".into(),
+            source: "kite:codex".into(),
             agent: "codex".into(),
             kind: "id".into(),
             value: "same".into(),
@@ -405,5 +576,159 @@ mod tests {
         assert_ne!(history::key(&a), history::key(&b));
         let draft = Record::draft("draft".into(), "claude".into(), "".into(), None, 5);
         assert!(draft.reference.is_none() && !draft.archived && draft.automatic_title);
+    }
+
+    #[test]
+    fn runtime_and_git_workspace_round_trip_and_cross_source_match_preserves_record_id() {
+        let mut record = Record::draft(
+            history::key(&AgentSession {
+                source: "kite:codex".into(),
+                agent: "codex".into(),
+                kind: "id".into(),
+                value: "thr-77".into(),
+            }),
+            "codex".into(),
+            "Migration".into(),
+            Some("/home/user/Kite".into()),
+            10,
+        );
+        let original_id = record.id.clone();
+        record.reference = Some(AgentSession {
+            source: "kite:codex".into(),
+            agent: "codex".into(),
+            kind: "id".into(),
+            value: "thr-77".into(),
+        });
+        record.runtime = Some(RuntimeAttachment {
+            backend: RuntimeBackend::HerdrCore,
+            handle: "t1".into(),
+            workspace_id: Some("default".into()),
+            owner_id: Some("owner-1".into()),
+        });
+        record.git_workspace = Some(GitWorkspace {
+            repo_name: "Kite".into(),
+            repo_root: "/home/user/Kite".into(),
+            branch: "feat/wave2".into(),
+            linked: true,
+            write_locked: true,
+        });
+
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(wire["runtime"]["backend"], "herdr_core");
+        assert_eq!(wire["runtime"]["handle"], "t1");
+        assert_eq!(wire["git_workspace"]["branch"], "feat/wave2");
+        let restored: Record = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored, record);
+
+        let hc_agent: Agent = serde_json::from_value(serde_json::json!({
+            "terminal_id": "hc:t1",
+            "agent": "codex",
+            "agent_status": "idle",
+            "workspace_id": "default",
+            "tab_id": "default:t1",
+            "pane_id": "t1",
+            "revision": 2,
+            "agent_session": {
+                "source": "kite:codex",
+                "agent": "codex",
+                "kind": "id",
+                "value": "thr-77"
+            }
+        }))
+        .unwrap();
+        assert!(restored.matches(&hc_agent));
+        let mut moved = hc_agent.clone();
+        moved.pane_id = "codex:22222222-3333-4444-5555-666666666666".into();
+        moved.terminal_id = moved.pane_id.clone();
+        assert_eq!(
+            runtime_from_agent(&moved, None).unwrap().backend,
+            RuntimeBackend::Direct
+        );
+        moved.pane_id = "unsupported".into();
+        moved.terminal_id.clear();
+        assert!(runtime_from_agent(&moved, None).is_none());
+        assert_eq!(restored.id, original_id);
+
+        let wrong_provider: Agent = serde_json::from_value(serde_json::json!({
+            "terminal_id": "hc:t2",
+            "agent": "claude",
+            "agent_status": "idle",
+            "workspace_id": "default",
+            "tab_id": "default:t2",
+            "pane_id": "t2",
+            "revision": 2,
+            "agent_session": {
+                "source": "kite:claude",
+                "agent": "claude",
+                "kind": "id",
+                "value": "thr-77"
+            }
+        }))
+        .unwrap();
+        assert!(!restored.matches(&wrong_provider));
+    }
+
+    #[test]
+    fn delegation_auto_inherited_from_parent_and_handoff_origin_round_trip() {
+        let mut record = Record::draft(
+            "handed-off".into(),
+            "claude".into(),
+            "Continue Wave 3".into(),
+            Some("/home/user/Kite".into()),
+            100,
+        );
+        record.delegation = Some(SessionDelegation {
+            parent: Some(SessionParent {
+                machine: "wen-h255".into(),
+                session_id: "root-1".into(),
+                provider: Some("codex".into()),
+            }),
+            label: Some("Implement".into()),
+            role: Some("builder".into()),
+            policy: DelegationPolicy::Auto,
+            worktree_isolated: Some(true),
+            write_lock: Some(true),
+            inherited_from_parent: Some(true),
+        });
+        record.handoff = Some(SessionHandoffOrigin {
+            from_host_id: Some("host-a".into()),
+            from_machine: Some("wen-h255".into()),
+            from_session_id: "src-session".into(),
+            from_provider: "codex".into(),
+            from_title: Some("Original Task".into()),
+            handed_off_at_ms: 1733640000123,
+        });
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(wire["delegation"]["policy"], "auto");
+        assert_eq!(wire["delegation"]["inheritedFromParent"], true);
+        assert_eq!(wire["handoff"]["from_host_id"], "host-a");
+        assert_eq!(wire["handoff"]["from_machine"], "wen-h255");
+        assert_eq!(wire["handoff"]["from_session_id"], "src-session");
+        assert_eq!(wire["handoff"]["from_provider"], "codex");
+        assert_eq!(wire["handoff"]["from_title"], "Original Task");
+        assert_eq!(wire["handoff"]["handed_off_at_ms"], 1733640000123i64);
+        assert_eq!(DelegationPolicy::Strict.as_wire(), "strict");
+        assert_eq!(
+            DelegationPolicy::HumanInTheLoop.as_wire(),
+            "human_in_the_loop"
+        );
+        assert_eq!(DelegationPolicy::IsolatedAuto.as_wire(), "isolated_auto");
+        assert_eq!(DelegationPolicy::Auto.as_wire(), "auto");
+
+        let restored: Record = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored, record);
+
+        // Older records without inheritedFromParent or handoff stay backward compatible.
+        let legacy = serde_json::json!({
+            "id": "legacy",
+            "provider": "codex",
+            "reference": null,
+            "title": "Legacy",
+            "created_ms": 1,
+            "updated_ms": 2
+        });
+        let legacy_record: Record = serde_json::from_value(legacy).unwrap();
+        assert!(legacy_record.handoff.is_none());
+        assert!(legacy_record.delegation.is_none());
     }
 }

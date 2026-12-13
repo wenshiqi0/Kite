@@ -1,12 +1,12 @@
 //! Explicit Linux process-group pause. Identity is checked before every signal.
-use kite_herdr::api::{Agent, Api};
 use kite_ssh::Session;
+use kite_terminal::api::{Agent, Api};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
-    Api(#[from] kite_herdr::api::ApiError),
+    Api(#[from] kite_terminal::api::ApiError),
     #[error(transparent)]
     Ssh(#[from] kite_ssh::SshError),
     #[error("agent process identity could not be verified")]

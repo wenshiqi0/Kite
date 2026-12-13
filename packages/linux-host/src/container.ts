@@ -6,7 +6,8 @@ import { join, resolve } from "node:path";
 import { check, type ObjectValue, object, parse } from "@kite/protocol";
 import { atomicBytes } from "@kite/runtime";
 
-export function prepareContainer(home = homedir()): ObjectValue {
+export function prepareContainer(home = homedir(), mode = "hc"): ObjectValue {
+  check(["hc", "none"].includes(mode), "unknown terminal backend");
   home = resolve(home);
   const configPath = join(home, ".config/kite/node.json");
   let config: ObjectValue;
@@ -28,12 +29,11 @@ export function prepareContainer(home = homedir()): ObjectValue {
     ...config,
     socket: join(home, ".local/state/kite/node/host.sock"),
     backend: join(home, ".local/lib/kite/host.js"),
-    herdr: "/usr/local/bin/herdr",
+    herdr: mode === "hc" ? "/usr/local/bin/herdr-core" : "none",
     bun: "/usr/local/bin/bun",
     systemctl: "/usr/bin/systemctl",
     environment,
     services: [
-      { name: "Herdr", unit: "herdr.service", external: true },
       { name: "Sunshine", unit: "app-dev.lizardbyte.app.Sunshine.service", external: true },
     ],
   };
@@ -63,7 +63,10 @@ export function prepareContainer(home = homedir()): ObjectValue {
 
 if (import.meta.main) {
   try {
-    const config = prepareContainer();
+    const config = prepareContainer(
+      homedir(),
+      readFileSync("/etc/kite-terminal-backend", "utf8").trim(),
+    );
     console.log(JSON.stringify({ nodeId: config.node_id, role: "server" }));
   } catch (error) {
     console.error(error instanceof Error ? error.message : "container setup failed");

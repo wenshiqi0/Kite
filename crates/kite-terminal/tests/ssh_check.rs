@@ -1,6 +1,6 @@
 //! End-to-end bridge checks against an in-process SSH server. The server runs
 //! the probe script with a real `/bin/sh`, under a temporary HOME that may
-//! hold a fake herdr.
+//! hold a fake Herdr Core executable.
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -9,8 +9,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kite_herdr::{API_BRIDGE_CAPABILITY, CheckError, check_api_bridge};
 use kite_ssh::{AuthRegistry, Session, SshError, Target};
+use kite_terminal::{CheckError, HERDR_CORE_CAPABILITY, check_herdr_core};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{self, Auth, Msg, Session as ServerSession, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
@@ -18,15 +18,8 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
-const CURRENT_HERDR: &str = r#"#!/bin/sh
-case "$1" in
-    remote-api-bridge) [ "$2" = --check ] && echo herdr-api-bridge-v1 ;;
-    --version) echo "herdr 0.9.5" ;;
-esac
-"#;
-
-/// A herdr from before the API bridge existed: the check prints nothing.
-const OLD_HERDR: &str = "#!/bin/sh\nexit 2\n";
+const CURRENT_HERDR: &str = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'hc 0.1.23'\n";
+const UNRELATED_PROGRAM: &str = "#!/bin/sh\necho 'unrelated binary'\n";
 
 struct TestHost {
     port: u16,
@@ -157,7 +150,9 @@ impl server::Handler for ShellHost {
         let mut request = None;
         if let Some((command, stdin)) = self.channels.get_mut(&channel) {
             stdin.extend_from_slice(data);
-            if command.contains("kite-node\" herdr-api --herdr ") && stdin.ends_with(b"\n") {
+            if command.contains("kite-node\" terminal-api --terminal-path ")
+                && stdin.ends_with(b"\n")
+            {
                 request = Some(serde_json::from_slice::<serde_json::Value>(stdin).unwrap());
             }
         }
@@ -176,12 +171,18 @@ impl server::Handler for ShellHost {
                     serde_json::Value::Null
                 }
                 "workspace.create" => {
-                    serde_json::json!({"type":"workspace_created","workspace":{"workspace_id":"w9"},"root_pane":{"pane_id":"w9:p2"}})
+                    serde_json::json!({"type":"workspace_created","workspace":{"workspace_id":"hc"},"root_pane":{"pane_id":"hc:t2"}})
                 }
                 "agent.start" => {
-                    assert_eq!(request["params"]["pane_id"], "w9:p2");
-                    serde_json::json!({"type":"agent_started","agent":{"terminal_id":"term_900","agent":"codex","agent_status":"idle","workspace_id":"w9","tab_id":"w9:t1","pane_id":"w9:p2","revision":1,"interactive_ready":true}})
+                    assert_eq!(request["params"]["pane_id"], "hc:t2");
+                    serde_json::json!({"type":"agent_started","agent":{"terminal_id":"hc:t2","agent":"codex","agent_status":"idle","workspace_id":"hc","tab_id":"hc:t2","pane_id":"hc:t2","revision":1,"interactive_ready":true}})
                 }
+                "agent.list" => {
+                    serde_json::json!({"type":"agent_list","agents":[{"terminal_id":"hc:t7","pane_id":"hc:t7","workspace_id":"hc","tab_id":"hc:t7","agent":"codex","agent_status":"idle","revision":1,"agent_session":{"source":"kite:codex","agent":"codex","kind":"id","value":"thread-a"}}]})
+                }
+                "pane.process_info" => serde_json::json!({"process_info":{"shell_pid":73}}),
+                "agent.read" => serde_json::json!({"read":{"text":"from the node"}}),
+                "agent.send_keys" | "agent.prompt" => serde_json::json!({"type":"ok"}),
                 method => panic!("unexpected test API method: {method}"),
             };
             session.data(channel, format!("{response}\n").into_bytes())?;
@@ -210,7 +211,7 @@ impl server::Handler for ShellHost {
     }
 }
 
-/// Runs the script with a minimal environment so a herdr installed on the
+/// Runs the script with a minimal environment so Herdr Core installed on the
 /// machine running the tests can't be found.
 async fn run_shell(home: &Path, script: &[u8]) -> std::process::Output {
     let mut child = tokio::process::Command::new("/bin/sh")
@@ -238,46 +239,43 @@ fn client_key() -> (String, PublicKey) {
 async fn finds_herdr_in_the_default_install_location() {
     let (private_key, public_key) = client_key();
     let host = TestHost::start(false, Some(public_key)).await;
-    let herdr = host.install_herdr(".local/bin/herdr", CURRENT_HERDR);
+    let herdr = host.install_herdr(".local/bin/herdr-core", CURRENT_HERDR);
 
     let session = Session::connect(&host.target(), &private_key, Some(&host.host_key_openssh()))
         .await
         .unwrap();
-    let check = check_api_bridge(&session, None).await.unwrap();
+    let check = check_herdr_core(&session, None).await.unwrap();
     session.close().await.unwrap();
 
-    assert_eq!(check.herdr_path, herdr.to_str().unwrap());
-    assert_eq!(check.capability, API_BRIDGE_CAPABILITY);
-    assert_eq!(check.version.as_deref(), Some("herdr 0.9.5"));
+    assert_eq!(check.terminal_path, herdr.to_str().unwrap());
+    assert_eq!(check.capability, HERDR_CORE_CAPABILITY);
+    assert_eq!(check.version.as_deref(), Some("hc 0.1.23"));
 }
 
 #[tokio::test]
-async fn reports_an_old_herdr_as_unsupported() {
+async fn ignores_a_non_core_binary() {
     let host = TestHost::start(true, None).await;
-    let herdr = host.install_herdr("opt/herdr", OLD_HERDR);
+    let herdr = host.install_herdr("opt/herdr", UNRELATED_PROGRAM);
 
     let session = Session::connect_keyless(&host.target(), &AuthRegistry::loopback_for_test())
         .await
         .unwrap();
-    let error = check_api_bridge(&session, herdr.to_str())
+    let error = check_herdr_core(&session, herdr.to_str())
         .await
         .unwrap_err();
 
-    assert!(
-        matches!(&error, CheckError::Unsupported { path, .. } if Path::new(path) == herdr),
-        "{error:?}"
-    );
+    assert!(matches!(&error, CheckError::NotFound), "{error:?}");
 }
 
 #[tokio::test]
 async fn reports_a_missing_herdr() {
     let host = TestHost::start(true, None).await;
-    let missing = host.home.path().join("nowhere/herdr");
+    let missing = host.home.path().join("nowhere/herdr-core");
 
     let session = Session::connect_keyless(&host.target(), &AuthRegistry::loopback_for_test())
         .await
         .unwrap();
-    let error = check_api_bridge(&session, missing.to_str())
+    let error = check_herdr_core(&session, missing.to_str())
         .await
         .unwrap_err();
 
@@ -386,19 +384,19 @@ async fn reports_rejected_keyless_authentication() {
 async fn creates_an_agent_in_the_public_pane_and_preserves_directory_text() {
     let (private, public) = client_key();
     let host = TestHost::start(false, Some(public)).await;
-    let binary = host.install_herdr(".local/bin/herdr", CURRENT_HERDR);
+    let binary = host.install_herdr(".local/bin/herdr-core", CURRENT_HERDR);
     let session = Arc::new(
         Session::connect(&host.target(), &private, Some(&host.host_key_openssh()))
             .await
             .unwrap(),
     );
-    let api = kite_herdr::api::Api::new(session.clone(), binary.to_str().unwrap());
+    let api = kite_terminal::api::Api::new(session.clone(), binary.to_str().unwrap());
     let directory = "/project's folder/$(ignored)";
     let (workspace, pane) = api
         .create_workspace("kite-test", Some(directory))
         .await
         .unwrap();
-    assert_eq!(workspace, "w9");
+    assert_eq!(workspace, "hc");
     let agent = api
         .start_agent(
             &pane,
@@ -412,8 +410,8 @@ async fn creates_an_agent_in_the_public_pane_and_preserves_directory_text() {
         )
         .await
         .unwrap();
-    assert_eq!(agent.terminal_id, "term_900");
-    assert_eq!(agent.pane_id, "w9:p2");
+    assert_eq!(agent.terminal_id, "hc:t2");
+    assert_eq!(agent.pane_id, "hc:t2");
     assert!(agent.interactive_ready);
     assert!(!agent.launch_pending);
     let log = std::fs::read_to_string(host.home.path().join("api-requests.jsonl")).unwrap();
@@ -423,7 +421,7 @@ async fn creates_an_agent_in_the_public_pane_and_preserves_directory_text() {
         .collect();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0]["params"]["cwd"], directory);
-    assert_eq!(requests[1]["params"]["pane_id"], "w9:p2");
+    assert_eq!(requests[1]["params"]["pane_id"], "hc:t2");
     assert_eq!(
         requests[1]["params"]["args"],
         serde_json::json!(["--no-daemon", "-c", "check_for_update_on_startup=false"])
@@ -439,15 +437,58 @@ async fn failed_workspace_creation_is_reported_once_without_agent_launch() {
             .await
             .unwrap(),
     );
-    let api = kite_herdr::api::Api::new(session.clone(), "/test-herdr");
+    let api = kite_terminal::api::Api::new(session.clone(), "/test/herdr-core");
     let error = api
         .create_workspace("kite-test", Some("/missing"))
         .await
         .unwrap_err();
     assert!(
-        matches!(error, kite_herdr::api::ApiError::Remote { code, .. } if code == "directory_not_found")
+        matches!(error, kite_terminal::api::ApiError::Remote { code, .. } if code == "directory_not_found")
     );
     let log = std::fs::read_to_string(host.home.path().join("api-requests.jsonl")).unwrap();
     assert_eq!(log.lines().count(), 1);
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn core_node_bridge_keeps_identity_and_validates_input_over_ssh() {
+    let (private, public) = client_key();
+    let host = TestHost::start(false, Some(public)).await;
+    let ssh = Arc::new(
+        Session::connect(&host.target(), &private, Some(&host.host_key_openssh()))
+            .await
+            .unwrap(),
+    );
+    let terminal = kite_terminal::TerminalClient::HerdrCore(Arc::new(
+        kite_terminal::api::Api::new(ssh, "/owned/herdr-core"),
+    ));
+    let agents = terminal.agents().await.unwrap();
+    assert_eq!(agents[0].agent_session.as_ref().unwrap().value, "thread-a");
+    assert_eq!(
+        terminal.api().unwrap().process_info("hc:t7").await.unwrap()["process_info"]["shell_pid"],
+        73
+    );
+    assert_eq!(terminal.read_agent("hc:t7").await.unwrap(), "from the node");
+    terminal
+        .prompt_agent("hc:t7", "--one\n第二行")
+        .await
+        .unwrap();
+    terminal
+        .send_keys("hc:t7", &["ctrl+c".into()])
+        .await
+        .unwrap();
+    assert!(
+        terminal
+            .send_keys("hc:t7", &["--bad".into()])
+            .await
+            .is_err()
+    );
+    let log = std::fs::read_to_string(host.home.path().join("api-requests.jsonl")).unwrap();
+    let req: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(req.len(), 5);
+    assert_eq!(req[3]["params"]["text"], "--one\n第二行");
+    assert_eq!(req[4]["params"]["target"], "hc:t7");
 }

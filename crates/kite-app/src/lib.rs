@@ -40,8 +40,8 @@ pub use kite_stream::{
 };
 
 pub use kite_agent::subagents::AssociatedTask;
-pub use kite_herdr::{BridgeCheck, CheckError};
 pub use kite_ssh::{AuthRegistry, KeyPair, LoopbackTestProvider, SshError, Target};
+pub use kite_terminal::{BridgeCheck, CheckError};
 
 /// Device key operations the native apps need.
 pub mod keys {
@@ -52,8 +52,8 @@ pub mod keys {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSpec {
     pub target: Target,
-    /// Absolute path of herdr on the host; `None` searches the usual places.
-    pub herdr_path: Option<String>,
+    /// Absolute path of Herdr Core on the host; `None` searches the usual places.
+    pub terminal_path: Option<String>,
 }
 
 /// What a successful connect-and-check found.
@@ -68,11 +68,11 @@ pub enum AppError {
     #[error(transparent)]
     Ssh(#[from] SshError),
     #[error(transparent)]
-    Herdr(#[from] CheckError),
+    TerminalProbe(#[from] CheckError),
     #[error(transparent)]
     Store(#[from] kite_store::StoreError),
     #[error(transparent)]
-    Api(#[from] kite_herdr::api::ApiError),
+    Api(#[from] kite_terminal::api::ApiError),
     #[error(transparent)]
     Stream(#[from] kite_stream::StreamError),
     #[error(transparent)]
@@ -85,7 +85,7 @@ pub enum AppError {
 
 /// Connects to the host using [`AuthRegistry::default`] (keyless-first with
 /// strict host-key and `ssh-ed25519` fallback) and runs
-/// `herdr remote-api-bridge --check` there. The connection is closed afterwards.
+/// the Herdr Core version probe there. The connection is closed afterwards.
 pub async fn check_host(
     host: &HostSpec,
     private_key_openssh: &str,
@@ -101,7 +101,7 @@ pub async fn check_host(
 }
 
 /// Connects to the host using an explicit [`AuthRegistry`] and runs
-/// `herdr remote-api-bridge --check` there. The connection is closed afterwards.
+/// the Herdr Core version probe there. The connection is closed afterwards.
 pub async fn check_host_with_auth(
     host: &HostSpec,
     auth: &AuthRegistry,
@@ -112,12 +112,16 @@ pub async fn check_host_with_auth(
         Session::connect_with_auth(&host.target, auth, private_key_openssh, trusted_host_key)
             .await?;
     let host_key_fingerprint = session.host_key_fingerprint();
-    let result = kite_herdr::check_api_bridge(&session, host.herdr_path.as_deref()).await;
+    let result = kite_terminal::check_herdr_core(&session, host.terminal_path.as_deref()).await;
     if let Err(error) = session.close().await {
         log::warn!("closing SSH session failed: {error}");
     }
     let bridge = result?;
-    log::info!("herdr {} answered {}", bridge.herdr_path, bridge.capability);
+    log::info!(
+        "terminal {} answered {}",
+        bridge.terminal_path,
+        bridge.capability
+    );
     Ok(HostCheck {
         bridge,
         host_key_fingerprint,

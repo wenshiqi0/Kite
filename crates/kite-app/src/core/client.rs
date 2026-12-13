@@ -15,6 +15,129 @@ impl Observer for WorkspaceObserver {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControlRoomTelemetrySummary {
+    pub available: bool,
+    pub sampled_at_ms: u64,
+    pub cpu_percent: Option<f64>,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub agent_memory_used_bytes: u64,
+    pub agent_memory_limit_bytes: u64,
+    pub memory_pressure: crate::resources::MemoryPressure,
+    pub can_start_agents: bool,
+    pub cpu_temp_c: Option<f64>,
+    pub gpu_percent: Option<f64>,
+    pub gpu_temp_c: Option<f64>,
+    pub package_power_watts: Option<f64>,
+    pub profile_label: Option<String>,
+}
+
+impl ControlRoomTelemetrySummary {
+    fn from_resources(resources: &crate::resources::HostResources) -> Self {
+        let point = resources.to_telemetry_point();
+        Self {
+            available: resources.available,
+            sampled_at_ms: resources.sampled_at_ms,
+            cpu_percent: resources.cpu_percent,
+            memory_used_bytes: point.memory_used_bytes,
+            memory_total_bytes: resources.memory_total_bytes,
+            agent_memory_used_bytes: resources.agent_memory_used_bytes,
+            agent_memory_limit_bytes: resources.agent_memory_limit_bytes,
+            memory_pressure: resources.memory_pressure,
+            can_start_agents: resources.can_start_agents,
+            cpu_temp_c: resources.cpu_temp_c,
+            gpu_percent: point.gpu_percent,
+            gpu_temp_c: point.gpu_temp_c,
+            package_power_watts: resources.package_power_watts,
+            profile_label: point.profile_label,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlRoomHostSummary {
+    pub host_id: String,
+    pub host_label: String,
+    pub address: String,
+    pub connection: ConnectionPhase,
+    pub terminal_backend: TerminalBackendKind,
+    pub active_sessions: u32,
+    pub working_sessions: u32,
+    pub blocked_sessions: u32,
+    pub pending_action_count: u32,
+    pub unread_count: u32,
+    pub placement_score: Option<u32>,
+    pub telemetry: Option<ControlRoomTelemetrySummary>,
+    pub account_usage_status: HostAccountUsageStatus,
+    pub providers_usage: Vec<AccountUsageRow>,
+    pub usage_updated_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControlRoomSummary {
+    pub connected_hosts: u32,
+    pub total_hosts: u32,
+    pub working_sessions: u32,
+    pub blocked_sessions: u32,
+    pub pending_action_count: u32,
+    pub unread_count: u32,
+    pub recommended_host_id: Option<String>,
+    pub hosts: Vec<ControlRoomHostSummary>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedHostAccountUsage {
+    usage: HostAccountUsage,
+    updated_ms: i64,
+}
+
+fn merge_cached_account_usage(
+    cache: &mut BTreeMap<String, CachedHostAccountUsage>,
+    saved_hosts: &BTreeSet<String>,
+    rows: &[HostAccountUsage],
+    now_ms: i64,
+) {
+    use HostAccountUsageStatus::{Offline, Ready, Unavailable};
+
+    cache.retain(|host_id, _| saved_hosts.contains(host_id));
+    for row in rows {
+        if !saved_hosts.contains(&row.host_id) {
+            continue;
+        }
+        match row.status {
+            Ready => {
+                cache.insert(
+                    row.host_id.clone(),
+                    CachedHostAccountUsage {
+                        usage: row.clone(),
+                        updated_ms: now_ms,
+                    },
+                );
+            }
+            Unavailable => {
+                if let Some(existing) = cache.get_mut(&row.host_id)
+                    && !existing.usage.providers.is_empty()
+                {
+                    existing.usage.status = Unavailable;
+                    for provider in &mut existing.usage.providers {
+                        provider.usage.stale = true;
+                    }
+                } else {
+                    cache.insert(
+                        row.host_id.clone(),
+                        CachedHostAccountUsage {
+                            usage: row.clone(),
+                            updated_ms: now_ms,
+                        },
+                    );
+                }
+            }
+            Offline => {}
+        }
+    }
+}
+
 #[derive(Default)]
 struct ClientState {
     revision: u64,
@@ -22,6 +145,19 @@ struct ClientState {
     selected: Option<String>,
     base: Snapshot,
     workspaces: BTreeMap<String, Snapshot>,
+    account_usage: BTreeMap<String, CachedHostAccountUsage>,
+}
+
+fn fold_privacy_mode(
+    current: Option<PushPrivacyMode>,
+    incoming: PushPrivacyMode,
+) -> PushPrivacyMode {
+    match (current, incoming) {
+        (Some(PushPrivacyMode::Generic), _) | (_, PushPrivacyMode::Generic) => {
+            PushPrivacyMode::Generic
+        }
+        (_, PushPrivacyMode::Labels) => PushPrivacyMode::Labels,
+    }
 }
 
 fn recommended_session_host(
@@ -119,7 +255,7 @@ impl ClientCore {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let mut snapshot = {
+        let (mut snapshot, recommended_host_id, cached_usage) = {
             let state = lock(&self.state);
             let mut snapshot = state
                 .selected
@@ -134,6 +270,19 @@ impl ClientCore {
             if snapshot.key.is_none() {
                 snapshot.key = state.base.key.clone();
             }
+            let mut pending_actions: Vec<InboxPendingAction> = state
+                .workspaces
+                .values()
+                .filter(|s| s.connection == ConnectionPhase::Connected)
+                .flat_map(|s| s.pending_actions.iter().cloned())
+                .collect();
+            pending_actions.sort_by(|a, b| {
+                b.updated_ms
+                    .cmp(&a.updated_ms)
+                    .then_with(|| a.host_id.cmp(&b.host_id))
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+            snapshot.pending_actions = pending_actions;
             snapshot.host_connections = state
                 .workspaces
                 .iter()
@@ -142,6 +291,7 @@ impl ClientCore {
                     machine: s.machine.clone(),
                     connection: s.connection,
                     connection_step: s.connection_step,
+                    terminal_backend: s.terminal_backend,
                     failure: s.failure.clone(),
                     resources: s.host_resources.clone(),
                     sessions: s.sessions.clone(),
@@ -150,12 +300,27 @@ impl ClientCore {
                     session_sort: s.session_sort,
                 })
                 .collect();
-            snapshot
+            let recommended = recommended_session_host(&state.workspaces, Instant::now());
+            let cached_usage = state.account_usage.clone();
+            (snapshot, recommended, cached_usage)
         };
         if let Some(store) = lock(&self.base.store).as_ref() {
             snapshot.hosts = store.data().hosts.clone();
             snapshot.device_id = store.data().device_id.clone();
         }
+        let machines = lock(&self.base.session_book).machines.clone();
+        let unread_by_host = lock(&self.base.notifications).unread_counts_by_host();
+        for action in &mut snapshot.pending_actions {
+            action.host_label = notifications::resolve_host_label(
+                &action.host_id,
+                &snapshot.host_connections,
+                &snapshot.hosts,
+                &machines,
+            );
+        }
+        snapshot.pending_action_count =
+            snapshot.pending_actions.len().min(u32::MAX as usize) as u32;
+        snapshot.unread_count = self.base.unread_notifications.load(Ordering::SeqCst);
         super::subagent_history::associate(&mut snapshot.host_connections, &snapshot.hosts);
         snapshot.workspace_session_order =
             sessions::workspace_order(&snapshot.host_connections, snapshot.workspace_session_sort);
@@ -166,6 +331,122 @@ impl ClientCore {
         {
             snapshot.sessions.clone_from(&workspace.sessions);
         }
+        let mut connected_hosts = 0u32;
+        let mut total_working = 0u32;
+        let mut total_blocked = 0u32;
+        let mut control_hosts = Vec::with_capacity(snapshot.hosts.len());
+        for host in &snapshot.hosts {
+            let workspace = snapshot
+                .host_connections
+                .iter()
+                .find(|entry| entry.host_id == host.id);
+            let connection = workspace
+                .map(|entry| entry.connection)
+                .unwrap_or(ConnectionPhase::Disconnected);
+            let connected = connection == ConnectionPhase::Connected;
+            if connected {
+                connected_hosts = connected_hosts.saturating_add(1);
+            }
+            let terminal_backend = workspace
+                .map(|entry| entry.terminal_backend)
+                .unwrap_or(TerminalBackendKind::None);
+            let host_label = notifications::resolve_host_label(
+                &host.id,
+                &snapshot.host_connections,
+                &snapshot.hosts,
+                &machines,
+            );
+            let (active_sessions, working_sessions, blocked_sessions) =
+                if let Some(ws) = workspace.filter(|_| connected) {
+                    let mut active = 0u32;
+                    let mut working = 0u32;
+                    let mut blocked = 0u32;
+                    for session in &ws.sessions {
+                        if session.archived || session.agent_id.is_none() {
+                            continue;
+                        }
+                        active = active.saturating_add(1);
+                        match session.status.as_str() {
+                            "working" | "starting" => working = working.saturating_add(1),
+                            "blocked" | "question" => blocked = blocked.saturating_add(1),
+                            _ => {}
+                        }
+                    }
+                    (active, working, blocked)
+                } else {
+                    (0, 0, 0)
+                };
+            total_working = total_working.saturating_add(working_sessions);
+            total_blocked = total_blocked.saturating_add(blocked_sessions);
+            let host_pending = snapshot
+                .pending_actions
+                .iter()
+                .filter(|action| action.host_id == host.id)
+                .count()
+                .min(u32::MAX as usize) as u32;
+            let host_unread = unread_by_host.get(&host.id).copied().unwrap_or(0);
+            let resources = workspace
+                .filter(|_| connected)
+                .and_then(|entry| entry.resources.as_ref());
+            let telemetry = resources.map(ControlRoomTelemetrySummary::from_resources);
+            let placement_score =
+                resources.and_then(crate::resources::HostResources::placement_score);
+            let (account_usage_status, providers_usage, usage_updated_ms) =
+                match cached_usage.get(&host.id) {
+                    Some(cached) if connected => (
+                        cached.usage.status,
+                        cached.usage.providers.clone(),
+                        Some(cached.updated_ms),
+                    ),
+                    Some(cached) => {
+                        let mut providers = cached.usage.providers.clone();
+                        for row in &mut providers {
+                            row.usage.stale = true;
+                        }
+                        (
+                            HostAccountUsageStatus::Offline,
+                            providers,
+                            Some(cached.updated_ms),
+                        )
+                    }
+                    None => (
+                        if connected {
+                            HostAccountUsageStatus::Unavailable
+                        } else {
+                            HostAccountUsageStatus::Offline
+                        },
+                        Vec::new(),
+                        None,
+                    ),
+                };
+            control_hosts.push(ControlRoomHostSummary {
+                host_id: host.id.clone(),
+                host_label,
+                address: host.address(),
+                connection,
+                terminal_backend,
+                active_sessions,
+                working_sessions,
+                blocked_sessions,
+                pending_action_count: host_pending,
+                unread_count: host_unread,
+                placement_score,
+                telemetry,
+                account_usage_status,
+                providers_usage,
+                usage_updated_ms,
+            });
+        }
+        snapshot.control_room = ControlRoomSummary {
+            connected_hosts,
+            total_hosts: snapshot.hosts.len().min(u32::MAX as usize) as u32,
+            working_sessions: total_working,
+            blocked_sessions: total_blocked,
+            pending_action_count: snapshot.pending_action_count,
+            unread_count: snapshot.unread_count,
+            recommended_host_id,
+            hosts: control_hosts,
+        };
         snapshot
     }
 
@@ -173,7 +454,7 @@ impl ClientCore {
         // History readers can observe the saved host before base initialization
         // publishes its key and readiness. Do not freeze that partial state into
         // a workspace; conversation_since can serve the base snapshot meanwhile.
-        if !self.base.snapshot().initialized {
+        if !lock(&self.base.state).snapshot.initialized {
             return Err(AppError::State("core is not initialized".into()));
         }
         self.base.host(host)?;
@@ -385,6 +666,7 @@ impl ClientCore {
         {
             let mut state = lock(&self.state);
             state.workspaces.remove(&host);
+            state.account_usage.remove(&host);
             if state.selected.as_deref() == Some(&host) {
                 state.selected = selected;
             }
@@ -395,16 +677,42 @@ impl ClientCore {
         Ok(())
     }
 
+    // Base notices already have the cached machine / saved host fallback. Only
+    // overlay live names here. Building a whole workspace snapshot for labels
+    // also associates every descendant and sorts every session on the UI path.
+    fn apply_live_labels(&self, notices: &mut [AgentNotice]) {
+        let state = lock(&self.state);
+        for item in notices {
+            if let Some(machine) = state
+                .workspaces
+                .get(&item.host_id)
+                .and_then(|s| s.machine.as_deref())
+                .filter(|m| !m.trim().is_empty())
+            {
+                item.host_label = machine.chars().take(256).collect();
+            }
+        }
+    }
+
+    fn enrich_notice(&self, mut notice: AgentNotice) -> AgentNotice {
+        self.apply_live_labels(std::slice::from_mut(&mut notice));
+        notice
+    }
+
     pub fn notifications(&self) -> Vec<AgentNotice> {
-        self.base.notifications()
+        let mut notices = self.base.notifications();
+        self.apply_live_labels(&mut notices);
+        notices
     }
     pub fn notification_host(&self, id: &str) -> Result<String, AppError> {
         self.base.notification_host(id)
     }
     pub async fn load_notification(&self, id: String) -> Result<AgentNotice, AppError> {
-        self.runtime(&self.notification_host(&id)?)?
+        let notice = self
+            .runtime(&self.notification_host(&id)?)?
             .load_notification(id)
-            .await
+            .await?;
+        Ok(self.enrich_notice(notice))
     }
     pub async fn receive_push(
         &self,
@@ -413,7 +721,18 @@ impl ClientCore {
         session: String,
         created_ms: i64,
     ) -> Result<AgentNotice, AppError> {
-        self.base.receive_push(id, kind, session, created_ms).await
+        let notice = self
+            .base
+            .receive_push(id, kind, session, created_ms)
+            .await?;
+        Ok(self.enrich_notice(notice))
+    }
+    pub async fn receive_push_payload(
+        &self,
+        payload_json: String,
+    ) -> Result<AgentNotice, AppError> {
+        let notice = self.base.receive_push_payload(payload_json).await?;
+        Ok(self.enrich_notice(notice))
     }
     pub async fn acknowledge_notification(
         &self,
@@ -422,6 +741,27 @@ impl ClientCore {
         alerted: bool,
     ) -> Result<(), AppError> {
         self.base.acknowledge_notification(id, read, alerted).await
+    }
+    pub async fn acknowledge_notifications(
+        &self,
+        read_ids: Vec<String>,
+        alerted_ids: Vec<String>,
+    ) -> Result<(), AppError> {
+        self.base
+            .acknowledge_notifications(read_ids, alerted_ids)
+            .await
+    }
+    pub async fn mark_all_notifications_read(&self) -> Result<(), AppError> {
+        self.base.mark_all_notifications_read().await
+    }
+    pub async fn mark_session_notifications_read(
+        &self,
+        host_id: String,
+        session_id: String,
+    ) -> Result<(), AppError> {
+        self.base
+            .mark_session_notifications_read(host_id, session_id)
+            .await
     }
     pub async fn register_push(
         &self,
@@ -452,6 +792,48 @@ impl ClientCore {
             Err(error)
         } else {
             Ok(configured)
+        }
+    }
+    pub async fn register_push_channel(
+        &self,
+        request: PushRegistrationRequest,
+    ) -> Result<PushRegistrationStatus, AppError> {
+        // Validate eagerly before contacting any host.
+        notifications::build_push_register_payload("validate", &request)?;
+        let runtimes: Vec<_> = lock(&self.runtimes)
+            .values()
+            .filter(|core| core.snapshot().connection == ConnectionPhase::Connected)
+            .cloned()
+            .collect();
+        let mut configured = !runtimes.is_empty();
+        let mut registered = !runtimes.is_empty();
+        let mut channel = request.channel;
+        let mut privacy_mode: Option<PushPrivacyMode> = None;
+        let mut failure = None;
+        for core in runtimes {
+            match core.register_push_channel(request.clone()).await {
+                Ok(status) => {
+                    configured &= status.configured;
+                    registered &= status.registered;
+                    channel = status.channel;
+                    privacy_mode = Some(fold_privacy_mode(privacy_mode, status.privacy_mode));
+                }
+                Err(error) => {
+                    configured = false;
+                    registered = false;
+                    failure = Some(error);
+                }
+            }
+        }
+        if let Some(error) = failure {
+            Err(error)
+        } else {
+            Ok(PushRegistrationStatus {
+                configured,
+                registered,
+                channel,
+                privacy_mode: privacy_mode.unwrap_or(request.privacy_mode),
+            })
         }
     }
     pub fn conversation_since(&self, context: &str, revision: u64) -> ConversationDelta {
@@ -566,6 +948,149 @@ impl ClientCore {
             .create_session(provider, cwd, title)
             .await
     }
+    pub async fn prepare_session_handoff(
+        &self,
+        host: String,
+        session_id: String,
+    ) -> Result<SessionHandoffBrief, AppError> {
+        let mut brief = self
+            .runtime(&host)?
+            .prepare_session_handoff(host.clone(), session_id)
+            .await?;
+        let snapshot = self.snapshot();
+        let machines = lock(&self.base.session_book).machines.clone();
+        brief.source_host_label = notifications::resolve_host_label(
+            &host,
+            &snapshot.host_connections,
+            &snapshot.hosts,
+            &machines,
+        );
+        Ok(brief)
+    }
+    pub async fn execute_session_handoff(
+        &self,
+        request: ExecuteSessionHandoffRequest,
+    ) -> Result<SessionHandoffResult, AppError> {
+        let (target_cwd, requested_title) = session_handoff::validate_execute_request(&request)?;
+        let _guard = self.operations.lock().await;
+        self.base.host(&request.source_host_id)?;
+        let target_runtime = self.runtime(&request.target_host_id)?;
+        let target_snapshot = target_runtime.snapshot();
+        if target_snapshot.connection != ConnectionPhase::Connected {
+            return Err(AppError::State("target host is not connected".into()));
+        }
+        if !target_snapshot
+            .providers
+            .iter()
+            .any(|p| p.id == request.target_provider)
+        {
+            return Err(AppError::State(
+                "target provider unavailable on selected host".into(),
+            ));
+        }
+
+        let snapshot = self.snapshot();
+        let machines = lock(&self.base.session_book).machines.clone();
+        let source_session = snapshot
+            .host_connections
+            .iter()
+            .find(|ws| ws.host_id == request.source_host_id)
+            .and_then(|ws| {
+                ws.sessions
+                    .iter()
+                    .find(|s| s.id == request.source_session_id)
+            });
+        let source_record = self
+            .runtime(&request.source_host_id)
+            .ok()
+            .and_then(|rt| rt.session_record(&request.source_host_id, &request.source_session_id));
+        let from_provider = source_session
+            .map(|s| s.provider.clone())
+            .or_else(|| source_record.as_ref().map(|r| r.provider.clone()))
+            .unwrap_or_else(|| "unknown".into());
+        let source_title = source_session
+            .map(|s| s.title.as_str())
+            .or_else(|| source_record.as_ref().map(|r| r.title.as_str()))
+            .map(|t| session_handoff::sanitize_single_line(t, 256))
+            .filter(|t| !t.is_empty());
+        let from_machine = snapshot
+            .host_connections
+            .iter()
+            .find(|ws| ws.host_id == request.source_host_id)
+            .and_then(|ws| ws.machine.clone())
+            .or_else(|| machines.get(&request.source_host_id).cloned())
+            .or_else(|| {
+                let label = notifications::resolve_host_label(
+                    &request.source_host_id,
+                    &snapshot.host_connections,
+                    &snapshot.hosts,
+                    &machines,
+                );
+                (!label.is_empty()).then_some(label)
+            });
+        let origin = SessionHandoffOrigin {
+            from_host_id: Some(request.source_host_id.clone()),
+            from_machine,
+            from_session_id: request.source_session_id.clone(),
+            from_provider,
+            from_title: source_title.clone(),
+            handed_off_at_ms: kite_agent::usage::now_ms(),
+        };
+        let title = requested_title.or(source_title).unwrap_or_default();
+
+        self.select_inner(&request.target_host_id).await?;
+        let new_session_id = target_runtime
+            .create_session_with_handoff(
+                request.target_provider.clone(),
+                target_cwd.unwrap_or_default(),
+                title,
+                Some(origin),
+                request.send_immediately,
+            )
+            .await?;
+
+        if !request.send_immediately {
+            return Ok(SessionHandoffResult {
+                host_id: request.target_host_id,
+                session_id: new_session_id,
+                initial_draft: request.prompt,
+                sent: false,
+            });
+        }
+
+        if target_runtime.snapshot().selected_session.as_deref() != Some(new_session_id.as_str()) {
+            return Err(AppError::State(
+                "handoff target session is no longer selected".into(),
+            ));
+        }
+        if providers::managed(&request.target_provider) {
+            target_runtime.reload_composer().await?;
+        }
+        let target_snapshot = target_runtime.snapshot();
+        let agent_id = target_snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == new_session_id)
+            .and_then(|s| s.agent_id.clone())
+            .or_else(|| {
+                (target_snapshot.selected_session.as_deref() == Some(new_session_id.as_str()))
+                    .then(|| target_snapshot.selected_agent.clone())
+                    .flatten()
+            })
+            .ok_or_else(|| {
+                AppError::State("handoff target session did not attach an active agent".into())
+            })?;
+        // Single submission only: never retry or replay on transient disconnect.
+        target_runtime
+            .prompt_agent(agent_id, request.prompt)
+            .await?;
+        Ok(SessionHandoffResult {
+            host_id: request.target_host_id,
+            session_id: new_session_id,
+            initial_draft: String::new(),
+            sent: true,
+        })
+    }
     pub async fn delete_session(&self, host: String, id: String) -> Result<(), AppError> {
         let before = self.snapshot();
         self.runtime(&host)?
@@ -663,7 +1188,7 @@ impl ClientCore {
                 });
             }
         }
-        dispatch(async move {
+        let rows = dispatch(async move {
             for batch in targets.chunks(4) {
                 let mut jobs = tokio::task::JoinSet::new();
                 for (index, runtime) in batch {
@@ -682,7 +1207,79 @@ impl ClientCore {
             }
             Ok(rows)
         })
-        .await
+        .await?;
+        let now = kite_agent::usage::now_ms();
+        let saved_hosts: BTreeSet<String> = lock(&self.base.store)
+            .as_ref()
+            .map(|store| {
+                store
+                    .data()
+                    .hosts
+                    .iter()
+                    .map(|host| host.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        {
+            let mut state = lock(&self.state);
+            merge_cached_account_usage(&mut state.account_usage, &saved_hosts, &rows, now);
+        }
+        self.publish();
+        Ok(rows)
+    }
+
+    /// Refreshes telemetry and cached provider account usage across all connected
+    /// hosts, updates `Snapshot.control_room`, and returns the fresh summary.
+    pub async fn refresh_control_room(&self) -> Result<ControlRoomSummary, AppError> {
+        let snapshot = self.snapshot();
+        let connected: Vec<_> = {
+            let runtimes = lock(&self.runtimes);
+            snapshot
+                .host_connections
+                .iter()
+                .filter(|host| host.connection == ConnectionPhase::Connected)
+                .filter_map(|host| runtimes.get(&host.host_id).cloned())
+                .collect()
+        };
+        dispatch(async move {
+            for batch in connected.chunks(4) {
+                let mut jobs = tokio::task::JoinSet::new();
+                for runtime in batch {
+                    let runtime = runtime.clone();
+                    jobs.spawn(async move {
+                        let _ = runtime.refresh_host_resources().await;
+                    });
+                }
+                while jobs.join_next().await.is_some() {}
+            }
+            Ok(())
+        })
+        .await?;
+        let _ = self.workspace_account_usage().await?;
+        Ok(self.snapshot().control_room)
+    }
+
+    pub async fn list_worktrees(&self, host: String) -> Result<WorktreeInventory, AppError> {
+        self.runtime(&host)?.list_worktrees(host).await
+    }
+
+    pub async fn create_worktree(
+        &self,
+        host: String,
+        request: CreateWorktreeRequest,
+    ) -> Result<Worktree, AppError> {
+        self.runtime(&host)?.create_worktree(host, request).await
+    }
+
+    pub async fn remove_worktree(
+        &self,
+        host: String,
+        path: String,
+        force: bool,
+    ) -> Result<(), AppError> {
+        self.runtime(&host)?
+            .remove_worktree(host, path, force)
+            .await
     }
     pub async fn set_chat_model(
         &self,
@@ -799,6 +1396,12 @@ impl ClientCore {
     pub async fn stop_desktop(&self, host: String) -> Result<(), AppError> {
         let _guard = self.operations.lock().await;
         self.runtime(&host)?.stop_desktop().await
+    }
+    pub async fn capture_desktop_handoff(
+        &self,
+        host: String,
+    ) -> Result<DesktopHandoffContext, AppError> {
+        self.runtime(&host)?.capture_desktop_handoff(host).await
     }
     pub async fn read_clipboard(&self, host: String) -> Result<RemoteClipboard, AppError> {
         self.selected()?.read_clipboard(host).await
@@ -1181,6 +1784,7 @@ mod tests {
                     policy: DelegationPolicy::Strict,
                     worktree_isolated: None,
                     write_lock: None,
+                    inherited_from_parent: None,
                 });
                 records.push(task);
             }
@@ -1590,5 +2194,643 @@ mod tests {
         );
         assert_eq!(restored.snapshot().session_sort, SessionSort::Newest);
         first.stop().await;
+    }
+
+    #[tokio::test]
+    async fn multi_host_unified_inbox_aggregates_pending_actions_badges_and_clears_immediately() {
+        let first = Fixture::new(false).await;
+        let directory = tempfile::tempdir().unwrap();
+        let client = ClientCore::new(first.core.secrets.clone(), first.core.observer.clone());
+        let mut host_a = first.core.host("host").unwrap();
+        host_a.id = "host-a".into();
+        host_a.host = "alpha.ts.net".into();
+        let mut host_b = host_a.clone();
+        host_b.id = "host-b".into();
+        host_b.host = "beta.ts.net".into();
+        client
+            .initialize(
+                directory.path().into(),
+                "unified-inbox".into(),
+                LegacyImport {
+                    source: "unified-inbox".into(),
+                    host: Some(host_a),
+                    trusted_keys: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        client.save_host(host_b).await.unwrap();
+
+        let runtime_a = client.runtime("host-a").unwrap();
+        let runtime_b = client.runtime("host-b").unwrap();
+
+        // Populate connected workspaces with live pending actions:
+        // host-a has a pending Approval; host-b has a pending Question.
+        runtime_a.update_state(|state| {
+            state.snapshot.connection = ConnectionPhase::Connected;
+            state.snapshot.machine = Some("wen-h255".into());
+            state.snapshot.sessions = vec![ConversationSession {
+                id: "sess-a".into(),
+                provider: "codex".into(),
+                title: "Build release".into(),
+                preview: String::new(),
+                cwd: None,
+                archived: false,
+                updated_ms: 100,
+                created_ms: 100,
+                agent_id: Some("t1".into()),
+                status: "blocked".into(),
+                recorded: true,
+                subagents: Vec::new(),
+                associated_tasks: Vec::new(),
+                subagents_error: false,
+                delegation: None,
+                delegated_child: false,
+                git_workspace: None,
+                handoff: None,
+                workflow_summary: None,
+            }];
+            state.pending_details.insert(
+                "sess-a".into(),
+                live::PendingActionDetail {
+                    kind: InboxPendingActionKind::Approval,
+                    summary: "cargo test --release".into(),
+                    key: "a1".into(),
+                    observed_ms: 150,
+                },
+            );
+        });
+        runtime_b.update_state(|state| {
+            state.snapshot.connection = ConnectionPhase::Connected;
+            state.snapshot.sessions = vec![ConversationSession {
+                id: "sess-b".into(),
+                provider: "antigravity".into(),
+                title: "Confirm deploy".into(),
+                preview: String::new(),
+                cwd: None,
+                archived: false,
+                updated_ms: 200,
+                created_ms: 200,
+                agent_id: Some("t2".into()),
+                status: "question".into(),
+                recorded: true,
+                subagents: Vec::new(),
+                associated_tasks: Vec::new(),
+                subagents_error: false,
+                delegation: None,
+                delegated_child: false,
+                git_workspace: None,
+                handoff: None,
+                workflow_summary: None,
+            }];
+            state.pending_details.insert(
+                "sess-b".into(),
+                live::PendingActionDetail {
+                    kind: InboxPendingActionKind::Question,
+                    summary: "Ship to staging now?".into(),
+                    key: "q1".into(),
+                    observed_ms: 250,
+                },
+            );
+        });
+
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.pending_action_count, 2);
+        assert_eq!(snapshot.pending_actions.len(), 2);
+        // Sorted newest updated_ms first (sess-b 250 > sess-a 150).
+        assert_eq!(snapshot.pending_actions[0].host_id, "host-b");
+        assert_eq!(snapshot.pending_actions[0].host_label, "beta.ts.net");
+        assert_eq!(snapshot.pending_actions[0].session_id, "sess-b");
+        assert_eq!(snapshot.pending_actions[0].provider, "antigravity");
+        assert_eq!(
+            snapshot.pending_actions[0].kind,
+            InboxPendingActionKind::Question
+        );
+        assert_eq!(snapshot.pending_actions[0].summary, "Ship to staging now?");
+        assert_eq!(snapshot.pending_actions[1].host_id, "host-a");
+        assert_eq!(snapshot.pending_actions[1].host_label, "wen-h255");
+        assert_eq!(snapshot.pending_actions[1].session_id, "sess-a");
+        assert_eq!(
+            snapshot.pending_actions[1].kind,
+            InboxPendingActionKind::Approval
+        );
+        assert_eq!(snapshot.pending_actions[1].summary, "cargo test --release");
+
+        // Resolving host-a's pending action clears it immediately from ClientCore snapshot.
+        runtime_a.update_state(|state| {
+            state.pending_details.remove("sess-a");
+            state.snapshot.sessions[0].status = "working".into();
+        });
+        let after_resolve = client.snapshot();
+        assert_eq!(after_resolve.pending_action_count, 1);
+        assert_eq!(after_resolve.pending_actions[0].session_id, "sess-b");
+
+        // Disconnecting host-b clears its live pending action immediately.
+        runtime_b.update_state(|state| {
+            state.snapshot.connection = ConnectionPhase::Reconnecting;
+        });
+        assert_eq!(client.snapshot().pending_action_count, 0);
+        assert!(client.snapshot().pending_actions.is_empty());
+
+        // Durable notifications across hosts + unread_count + mark_session / mark_all read.
+        let id_a = format!("host-a/{}", "1".repeat(64));
+        let id_b = format!("host-b/{}", "2".repeat(64));
+        let n1 = client
+            .receive_push(
+                id_a.clone(),
+                crate::AgentNoticeKind::Attention,
+                "sess-a".into(),
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(n1.host_label, "wen-h255");
+        let n2 = client
+            .receive_push_payload(
+                serde_json::json!({
+                    "version": 1,
+                    "kite_notice_id": id_b,
+                    "kind": "question",
+                    "host_id": "host-b",
+                    "session_id": "sess-b",
+                    "created_ms": 2000,
+                    "session_title": "Confirm deploy"
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(n2.host_label, "beta.ts.net");
+        assert_eq!(n2.title, "Confirm deploy");
+        assert_eq!(client.snapshot().unread_count, 2);
+
+        let all = client.notifications();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].host_label, "beta.ts.net");
+        assert_eq!(all[1].host_label, "wen-h255");
+
+        // A stale host can deliver a push before a child appears in its catalog.
+        // Learning the lineage removes the unread entry on this host only.
+        client
+            .receive_push(
+                format!("host-a/{}", "3".repeat(64)),
+                crate::AgentNoticeKind::Question,
+                "sess-b".into(),
+                3000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().unread_count, 3);
+        let mut child = kite_agent::sessions::Record::draft(
+            "sess-b".into(),
+            "ply".into(),
+            "Child".into(),
+            None,
+            1,
+        );
+        child.delegation = Some(
+            serde_json::from_value(serde_json::json!({
+                "parent":{"machine":"host-b","sessionId":"sess-b"}, "policy":"auto"
+            }))
+            .unwrap(),
+        );
+        runtime_a
+            .install_catalog(
+                "host-a",
+                &kite_agent::sessions::Catalog {
+                    now_ms: 1,
+                    revision: 1,
+                    sessions: vec![child],
+                },
+            )
+            .unwrap();
+        assert_eq!(client.snapshot().unread_count, 2);
+        assert_eq!(client.notifications()[0].host_id, "host-b");
+        assert!(
+            client
+                .receive_push(
+                    format!("host-a/{}", "4".repeat(64)),
+                    crate::AgentNoticeKind::Completed,
+                    "sess-b".into(),
+                    4000
+                )
+                .await
+                .is_err()
+        );
+
+        assert!(
+            client
+                .receive_push(
+                    format!("host-a/{}", "6".repeat(64)),
+                    crate::AgentNoticeKind::Attention,
+                    "sess-b".into(),
+                    4001
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(client.snapshot().unread_count, 2);
+        // One plan can alert many notices but only mark the ones being viewed read.
+        let incoming = format!("host-b/{}", "5".repeat(64));
+        client
+            .receive_push(
+                incoming.clone(),
+                crate::AgentNoticeKind::Question,
+                "other".into(),
+                5000,
+            )
+            .await
+            .unwrap();
+        let revision = client.snapshot().notification_revision;
+        for _ in 0..2 {
+            client
+                .acknowledge_notifications(vec![id_a.clone()], vec![id_b.clone(), "evicted".into()])
+                .await
+                .unwrap();
+            assert_eq!(client.snapshot().notification_revision, revision + 1);
+            assert_eq!(client.snapshot().unread_count, 2);
+            assert!(
+                client
+                    .notifications()
+                    .iter()
+                    .all(|item| item.alerted == (item.id != incoming))
+            );
+        }
+        client
+            .mark_session_notifications_read("host-b".into(), "other".into())
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().unread_count, 1);
+
+        client.mark_all_notifications_read().await.unwrap();
+        assert_eq!(client.snapshot().unread_count, 0);
+        assert!(client.notifications().iter().all(|n| n.read && n.alerted));
+
+        first.stop().await;
+    }
+
+    #[test]
+    fn mixed_multi_host_privacy_mode_folds_conservatively_to_generic() {
+        assert_eq!(
+            fold_privacy_mode(Some(PushPrivacyMode::Labels), PushPrivacyMode::Generic),
+            PushPrivacyMode::Generic
+        );
+        assert_eq!(
+            fold_privacy_mode(Some(PushPrivacyMode::Generic), PushPrivacyMode::Labels),
+            PushPrivacyMode::Generic
+        );
+        assert_eq!(
+            fold_privacy_mode(Some(PushPrivacyMode::Labels), PushPrivacyMode::Labels),
+            PushPrivacyMode::Labels
+        );
+        assert_eq!(
+            fold_privacy_mode(None, PushPrivacyMode::Labels),
+            PushPrivacyMode::Labels
+        );
+    }
+
+    #[tokio::test]
+    async fn control_room_refreshes_caches_claude_and_labels_and_runs_worktrees() {
+        let first = Fixture::new(false).await;
+        let directory = tempfile::tempdir().unwrap();
+        let client = ClientCore::with_auth(
+            first.core.secrets.clone(),
+            first.core.observer.clone(),
+            AuthRegistry::loopback_for_test(),
+        );
+        let online_host = first.core.host("host").unwrap();
+        let mut offline_host = online_host.clone();
+        offline_host.id = "offline-box".into();
+        offline_host.host = "offline.ts.net".into();
+        let keys = lock(&first.core.store)
+            .as_ref()
+            .unwrap()
+            .data()
+            .trusted_keys
+            .clone()
+            .into_iter()
+            .collect();
+        client
+            .initialize(
+                directory.path().into(),
+                "control-room".into(),
+                LegacyImport {
+                    source: "control-room".into(),
+                    host: Some(online_host),
+                    trusted_keys: keys,
+                },
+            )
+            .await
+            .unwrap();
+        client.save_host(offline_host).await.unwrap();
+        client.connect("host".into()).await.unwrap();
+        until(|| client.snapshot().connection == ConnectionPhase::Connected).await;
+
+        let summary = client.refresh_control_room().await.unwrap();
+        assert_eq!(summary.total_hosts, 2);
+        assert_eq!(summary.connected_hosts, 1);
+
+        let online_card = summary.hosts.iter().find(|h| h.host_id == "host").unwrap();
+        assert_eq!(online_card.terminal_backend, TerminalBackendKind::HerdrCore);
+        assert_eq!(
+            online_card.account_usage_status,
+            HostAccountUsageStatus::Ready
+        );
+        assert_eq!(online_card.providers_usage.len(), 2);
+        assert_eq!(online_card.providers_usage[0].provider, "codex");
+        assert_eq!(
+            online_card.providers_usage[0].account_label.as_deref(),
+            Some("Work Pro")
+        );
+        assert_eq!(online_card.providers_usage[1].provider, "claude");
+        assert_eq!(
+            online_card.providers_usage[1].account_label.as_deref(),
+            Some("Personal Max")
+        );
+        assert_eq!(
+            online_card.providers_usage[1].usage.plan.as_deref(),
+            Some("max")
+        );
+        assert!(online_card.usage_updated_ms.is_some());
+
+        let offline_card = summary
+            .hosts
+            .iter()
+            .find(|h| h.host_id == "offline-box")
+            .unwrap();
+        assert_eq!(offline_card.connection, ConnectionPhase::Disconnected);
+        assert_eq!(
+            offline_card.account_usage_status,
+            HostAccountUsageStatus::Offline
+        );
+        assert!(offline_card.placement_score.is_none());
+
+        // ClientCore worktree delegation works end-to-end.
+        let wt = client.list_worktrees("host".into()).await.unwrap();
+        assert_eq!(wt.repos.len(), 1);
+        let created = client
+            .create_worktree(
+                "host".into(),
+                CreateWorktreeRequest {
+                    repo_root: "/home/fixture/workspace/Kite".into(),
+                    branch: "feat/client-wt".into(),
+                    base_ref: None,
+                    path: None,
+                    create_branch: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.branch, "feat/client-wt");
+        client
+            .remove_worktree("host".into(), created.path, true)
+            .await
+            .unwrap();
+
+        // Disconnecting preserves last-known usage as stale + Offline in Control Room.
+        client.disconnect_host("host".into()).await.unwrap();
+        let after_disconnect = client.snapshot().control_room;
+        assert_eq!(after_disconnect.connected_hosts, 0);
+        let host_after = after_disconnect
+            .hosts
+            .iter()
+            .find(|h| h.host_id == "host")
+            .unwrap();
+        assert_eq!(
+            host_after.account_usage_status,
+            HostAccountUsageStatus::Offline
+        );
+        assert_eq!(host_after.providers_usage.len(), 2);
+        assert!(host_after.providers_usage.iter().all(|row| row.usage.stale));
+
+        first.stop().await;
+    }
+
+    #[tokio::test]
+    async fn control_room_aggregates_sessions_telemetry_placement_and_unread_across_hosts() {
+        use crate::resources::{GIB, HostResources, MemoryPressure};
+
+        let first = Fixture::new(false).await;
+        let directory = tempfile::tempdir().unwrap();
+        let client = ClientCore::new(first.core.secrets.clone(), first.core.observer.clone());
+        let mut host_a = first.core.host("host").unwrap();
+        host_a.id = "host-a".into();
+        host_a.host = "alpha.ts.net".into();
+        let mut host_b = host_a.clone();
+        host_b.id = "host-b".into();
+        host_b.host = "beta.ts.net".into();
+        client
+            .initialize(
+                directory.path().into(),
+                "control-room-agg".into(),
+                LegacyImport {
+                    source: "control-room-agg".into(),
+                    host: Some(host_a),
+                    trusted_keys: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        client.save_host(host_b).await.unwrap();
+
+        let rt_a = client.runtime("host-a").unwrap();
+        rt_a.update_state(|state| {
+            state.snapshot.connection = ConnectionPhase::Connected;
+            state.snapshot.terminal_backend = TerminalBackendKind::None;
+            state.snapshot.machine = Some("wen-h255".into());
+            state.snapshot.resources_observed_at = Some(Instant::now());
+            state.snapshot.host_resources = Some(HostResources {
+                available: true,
+                sampled_at_ms: 42,
+                cpu_percent: Some(20.0),
+                cpu_cores: 8,
+                memory_total_bytes: 32 * GIB,
+                memory_available_bytes: 24 * GIB,
+                agent_memory_used_bytes: 2 * GIB,
+                agent_memory_limit_bytes: 16 * GIB,
+                limit_enforced: true,
+                memory_pressure: MemoryPressure::Normal,
+                can_start_agents: true,
+                cpu_temp_c: Some(54.5),
+                package_power_watts: Some(18.0),
+                ..HostResources::default()
+            });
+            state.snapshot.providers = vec![providers::Provider {
+                id: "antigravity".into(),
+                managed_chat: true,
+                models: true,
+                attachments: true,
+                skills: false,
+                usage: true,
+                pause: false,
+                terminal: false,
+                release: true,
+            }];
+            state.snapshot.sessions = vec![
+                ConversationSession {
+                    id: "s-working".into(),
+                    provider: "antigravity".into(),
+                    title: "Working".into(),
+                    preview: String::new(),
+                    cwd: None,
+                    archived: false,
+                    updated_ms: 100,
+                    created_ms: 100,
+                    agent_id: Some("kite-harness-1".into()),
+                    status: "working".into(),
+                    recorded: true,
+                    subagents: Vec::new(),
+                    associated_tasks: Vec::new(),
+                    subagents_error: false,
+                    delegation: None,
+                    delegated_child: false,
+                    git_workspace: None,
+                    handoff: None,
+                    workflow_summary: None,
+                },
+                ConversationSession {
+                    id: "s-blocked".into(),
+                    provider: "antigravity".into(),
+                    title: "Blocked".into(),
+                    preview: String::new(),
+                    cwd: None,
+                    archived: false,
+                    updated_ms: 200,
+                    created_ms: 200,
+                    agent_id: Some("kite-harness-2".into()),
+                    status: "question".into(),
+                    recorded: true,
+                    subagents: Vec::new(),
+                    associated_tasks: Vec::new(),
+                    subagents_error: false,
+                    delegation: None,
+                    delegated_child: false,
+                    git_workspace: None,
+                    handoff: None,
+                    workflow_summary: None,
+                },
+            ];
+        });
+
+        let id_a = format!("host-a/{}", "3".repeat(64));
+        client
+            .receive_push(
+                id_a,
+                crate::AgentNoticeKind::Question,
+                "s-blocked".into(),
+                500,
+            )
+            .await
+            .unwrap();
+
+        let summary = client.snapshot().control_room;
+        assert_eq!(summary.total_hosts, 2);
+        assert_eq!(summary.connected_hosts, 1);
+        assert_eq!(summary.working_sessions, 1);
+        assert_eq!(summary.blocked_sessions, 1);
+        assert_eq!(summary.pending_action_count, 1);
+        assert_eq!(summary.unread_count, 1);
+        assert_eq!(summary.recommended_host_id.as_deref(), Some("host-a"));
+
+        let card_a = summary
+            .hosts
+            .iter()
+            .find(|h| h.host_id == "host-a")
+            .unwrap();
+        assert_eq!(card_a.host_label, "wen-h255");
+        assert_eq!(card_a.terminal_backend, TerminalBackendKind::None);
+        assert_eq!(card_a.active_sessions, 2);
+        assert_eq!(card_a.working_sessions, 1);
+        assert_eq!(card_a.blocked_sessions, 1);
+        assert_eq!(card_a.pending_action_count, 1);
+        assert_eq!(card_a.unread_count, 1);
+        assert!(card_a.placement_score.is_some());
+        assert_eq!(
+            card_a.telemetry.as_ref().and_then(|t| t.cpu_temp_c),
+            Some(54.5)
+        );
+        assert_eq!(
+            card_a
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.package_power_watts),
+            Some(18.0)
+        );
+
+        let card_b = summary
+            .hosts
+            .iter()
+            .find(|h| h.host_id == "host-b")
+            .unwrap();
+        assert_eq!(card_b.connection, ConnectionPhase::Disconnected);
+        assert_eq!(card_b.active_sessions, 0);
+        assert!(card_b.telemetry.is_none());
+        assert!(card_b.placement_score.is_none());
+
+        first.stop().await;
+    }
+
+    #[test]
+    fn transient_account_usage_failure_preserves_cached_providers_as_stale_and_skips_removed_hosts()
+    {
+        let mut cache = BTreeMap::new();
+        let saved = BTreeSet::from(["h1".to_owned(), "h2".to_owned()]);
+        let ready = HostAccountUsage {
+            host_id: "h1".into(),
+            host: "h1.ts.net".into(),
+            status: HostAccountUsageStatus::Ready,
+            providers: vec![AccountUsageRow {
+                provider: "codex".into(),
+                account_label: Some("Work Pro".into()),
+                usage: crate::AccountUsage {
+                    status: crate::UsageStatus::Ready,
+                    plan: Some("pro".into()),
+                    stale: false,
+                    ..Default::default()
+                },
+            }],
+        };
+        merge_cached_account_usage(&mut cache, &saved, std::slice::from_ref(&ready), 1_000);
+        assert_eq!(cache["h1"].usage.status, HostAccountUsageStatus::Ready);
+        assert_eq!(cache["h1"].updated_ms, 1_000);
+        assert!(!cache["h1"].usage.providers[0].usage.stale);
+
+        // Transient refresh failure on a connected host preserves last-known providers marked stale.
+        let transient_fail = HostAccountUsage {
+            host_id: "h1".into(),
+            host: "h1.ts.net".into(),
+            status: HostAccountUsageStatus::Unavailable,
+            providers: Vec::new(),
+        };
+        let removed_in_flight = HostAccountUsage {
+            host_id: "deleted-host".into(),
+            host: "deleted.ts.net".into(),
+            status: HostAccountUsageStatus::Ready,
+            providers: ready.providers.clone(),
+        };
+        merge_cached_account_usage(
+            &mut cache,
+            &saved,
+            &[transient_fail, removed_in_flight],
+            2_000,
+        );
+        assert!(!cache.contains_key("deleted-host"));
+        assert_eq!(
+            cache["h1"].usage.status,
+            HostAccountUsageStatus::Unavailable
+        );
+        assert_eq!(cache["h1"].updated_ms, 1_000);
+        assert_eq!(cache["h1"].usage.providers.len(), 1);
+        assert!(cache["h1"].usage.providers[0].usage.stale);
+        assert_eq!(
+            cache["h1"].usage.providers[0].account_label.as_deref(),
+            Some("Work Pro")
+        );
+
+        // Subsequent Ready refresh clears staleness and updates timestamp.
+        merge_cached_account_usage(&mut cache, &saved, &[ready], 3_000);
+        assert_eq!(cache["h1"].usage.status, HostAccountUsageStatus::Ready);
+        assert_eq!(cache["h1"].updated_ms, 3_000);
+        assert!(!cache["h1"].usage.providers[0].usage.stale);
     }
 }

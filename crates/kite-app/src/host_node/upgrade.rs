@@ -62,7 +62,7 @@ pub(super) async fn activate_replacement(node: &Node) -> Result<()> {
     let channel = std::os::unix::net::UnixStream::from(fd);
     channel.set_nonblocking(true)?;
     let mut channel = BufReader::new(UnixStream::from_std(channel)?);
-    json_line(channel.get_mut(), &json!({"ready":true,"pid":std::process::id(),"api":API,"backendProtocol":5,"nodeId":node.config.node_id})).await?;
+    json_line(channel.get_mut(), &json!({"ready":true,"pid":std::process::id(),"api":API,"backendProtocol":HANDOVER_BACKEND_PROTOCOL,"nodeId":node.config.node_id})).await?;
     let command = tokio::time::timeout(Duration::from_secs(12), read_json(&mut channel))
         .await
         .map_err(|_| Error::Protocol("upgrade activation timed out"))??;
@@ -172,7 +172,7 @@ pub(super) async fn handover(node: &Node, request: &NodeRequest) -> Result<Value
     let metadata: Value =
         serde_json::from_slice(&bounded_output_with_timeout(probe, Duration::from_secs(3)).await?)?;
     if metadata["api"] != API
-        || metadata["backendProtocol"] != 5
+        || metadata["backendProtocol"] != HANDOVER_BACKEND_PROTOCOL
         || metadata["liveUpgrade"] != 1
         || metadata["generationLaunch"] != 1
     {
@@ -222,7 +222,7 @@ pub(super) async fn handover(node: &Node, request: &NodeRequest) -> Result<Value
         if ready["ready"] != true
             || ready["pid"] != pid
             || ready["api"] != API
-            || ready["backendProtocol"] != 5
+            || ready["backendProtocol"] != HANDOVER_BACKEND_PROTOCOL
             || ready["nodeId"] != node.config.node_id
         {
             return Err(Error::Protocol("invalid replacement readiness"));

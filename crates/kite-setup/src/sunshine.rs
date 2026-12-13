@@ -1,6 +1,6 @@
 //! Sunshine remote-desktop host lifecycle for Kite Linux hosts:
 //! - User-space SHA-256-verified Sunshine installation (AppImage extraction, zero root/FUSE needed)
-//! - Base systemd user units (`herdr.service` and `app-dev.lizardbyte.app.Sunshine.service`)
+//! - Sunshine systemd user unit
 //! - Active X11 display/session & GPU encoder (`vaapi` vs `software`) auto-detection
 //! - Initial `sunshine.conf` & `apps.json` seeding + `node.json` desktop/Sunshine reconciliation
 //! - Zero-browser automatic Moonlight/Kite PIN pairing (`sunshine --creds` + `0600` `admin-credentials.json`)
@@ -34,7 +34,6 @@ pub const PINNED_DEB_DEBIAN_TRIXIE_AMD64_SHA256: &str =
     "a86f858cbae57f60ecebd445402ee0295c1c057b857bd45d44c2ea2d255cbbfb";
 
 pub const SUNSHINE_UNIT_NAME: &str = "app-dev.lizardbyte.app.Sunshine.service";
-pub const HERDR_UNIT_NAME: &str = "herdr.service";
 pub const DEFAULT_SUNSHINE_PORT: u16 = 47989;
 
 const ROOT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -120,24 +119,6 @@ fn appimage_root_for_binary(binary: &Path) -> Option<PathBuf> {
     } else {
         None
     }
-}
-
-pub fn render_herdr_unit(herdr_bin: &Path) -> String {
-    format!(
-        "[Unit]\n\
-Description=Persistent Herdr agent runtime\n\
-\n\
-[Service]\n\
-Type=simple\n\
-ExecStart={} server\n\
-Restart=on-failure\n\
-RestartSec=2\n\
-KillMode=process\n\
-\n\
-[Install]\n\
-WantedBy=default.target\n",
-        herdr_bin.display()
-    )
 }
 
 pub fn render_sunshine_unit(sunshine_bin: &Path, working_dir: Option<&Path>) -> String {
@@ -265,25 +246,8 @@ fn copy_or_move_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn ensure_base_user_units(
-    home: &Path,
-    herdr_bin: &Path,
-    sunshine_bin: &Path,
-) -> Result<(PathBuf, PathBuf, bool)> {
+fn ensure_sunshine_unit(home: &Path, sunshine_bin: &Path) -> Result<(PathBuf, bool)> {
     let mut created_any = false;
-    let user_herdr = home.join(".config/systemd/user").join(HERDR_UNIT_NAME);
-    let herdr_unit = if user_herdr.exists() {
-        user_herdr
-    } else if !herdr_bin.starts_with(home)
-        && let Some(existing) = systemd_unit_exists(home, HERDR_UNIT_NAME)
-    {
-        existing
-    } else {
-        atomic_write(&user_herdr, render_herdr_unit(herdr_bin).as_bytes(), 0o644)?;
-        created_any = true;
-        user_herdr
-    };
-
     let user_sunshine = home.join(".config/systemd/user").join(SUNSHINE_UNIT_NAME);
     let sunshine_unit = if user_sunshine.exists() {
         user_sunshine
@@ -302,7 +266,7 @@ pub fn ensure_base_user_units(
         user_sunshine
     };
 
-    Ok((herdr_unit, sunshine_unit, created_any))
+    Ok((sunshine_unit, created_any))
 }
 
 pub fn detect_x11_environment(home: &Path) -> BTreeMap<String, String> {
@@ -947,7 +911,6 @@ pub struct PreparedSunshine {
 /// complete, ready Sunshine setup on both fresh and existing Linux desktop hosts.
 pub fn prepare_sunshine_before_host_install(
     home: &Path,
-    herdr_bin: &Path,
     options: &SunshineSetupOptions,
 ) -> Result<PreparedSunshine> {
     let port = if options.port == 0 {
@@ -966,8 +929,7 @@ pub fn prepare_sunshine_before_host_install(
     }
 
     let (binary_path, binary_installed) = ensure_sunshine_binary(home, options.force_install)?;
-    let (_herdr_unit, unit_path, units_created) =
-        ensure_base_user_units(home, herdr_bin, &binary_path)?;
+    let (unit_path, units_created) = ensure_sunshine_unit(home, &binary_path)?;
     let workdir_changed = ensure_appimage_workdir_dropin(home, &binary_path)?;
     if units_created || workdir_changed {
         let _ = run_cmd("systemctl", &["--user", "daemon-reload"], &[], None);
@@ -1067,9 +1029,7 @@ pub fn finalize_sunshine_after_host_install(
 
 pub fn setup_sunshine_standalone(options: &SunshineSetupOptions) -> Result<SunshineReport> {
     let home = user_home()?;
-    let herdr_bin = find_in_path("herdr", &[home.join(".local/bin")])
-        .unwrap_or_else(|| home.join(".local/bin/herdr"));
-    let prepared = prepare_sunshine_before_host_install(&home, &herdr_bin, options)?;
+    let prepared = prepare_sunshine_before_host_install(&home, options)?;
     finalize_sunshine_after_host_install(&home, &prepared, options.port)
 }
 
@@ -1164,15 +1124,11 @@ mod tests {
         atomic_write(&real_bin, mock_script.as_bytes(), 0o755).unwrap();
         let sun_link = home.join(".local/bin/sunshine");
         atomic_symlink(&sun_link, &real_bin).unwrap();
-        let herdr_bin = home.join(".local/bin/herdr");
-        atomic_write(&herdr_bin, b"#!/bin/sh\nexit 0\n", 0o755).unwrap();
         let node_bin = home.join(".local/bin/kite-node");
         atomic_write(&node_bin, b"#!/bin/sh\nexit 0\n", 0o755).unwrap();
 
-        let (h_unit, s_unit, created) =
-            ensure_base_user_units(home, &herdr_bin, &sun_link).unwrap();
+        let (s_unit, created) = ensure_sunshine_unit(home, &sun_link).unwrap();
         assert!(created);
-        assert!(h_unit.is_file());
         assert!(s_unit.is_file());
         let canonical_appdir = fs::canonicalize(&appdir).unwrap();
         assert!(

@@ -22,12 +22,12 @@ internal static class Json
 }
 
 internal sealed record Host(string id, string host, ushort port, string username,
-    string? herdr_path, string? stream_host, ushort sunshine_port)
+    string? terminal_path, string? stream_host, ushort sunshine_port)
 {
     public string Title => $"{username}@{host}:{port}";
     public static Host From(JsonElement e) => new(e.Text("id"), e.Text("host"),
         (ushort)e.Number("port"), e.Text("username"),
-        string.IsNullOrEmpty(e.Text("herdr_path")) ? null : e.Text("herdr_path"),
+        string.IsNullOrEmpty(e.Text("terminal_path")) ? null : e.Text("terminal_path"),
         string.IsNullOrEmpty(e.Text("stream_host")) ? null : e.Text("stream_host"), (ushort)e.Number("sunshine_port"));
 }
 

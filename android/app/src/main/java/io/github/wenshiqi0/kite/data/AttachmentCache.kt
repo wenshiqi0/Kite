@@ -37,3 +37,23 @@ suspend fun cacheAttachment(context: Context, uri: Uri): CachedAttachment = with
         CachedAttachment(file.absolutePath, name, resolver.getType(uri) ?: "application/octet-stream")
     } catch (error: Exception) { file.delete(); throw error }
 }
+
+/** Persist in-memory bytes (such as a desktop handoff PNG) into the same attachment cache used by uploads. */
+suspend fun cacheAttachmentBytes(
+    context: Context,
+    bytes: ByteArray,
+    name: String,
+    mime: String,
+): CachedAttachment = withContext(Dispatchers.IO) {
+    require(bytes.isNotEmpty()) { context.getString(io.github.wenshiqi0.kite.R.string.attachment_empty) }
+    require(bytes.size <= 25 * 1024 * 1024) { context.getString(io.github.wenshiqi0.kite.R.string.attachment_too_large) }
+    val root = File(context.cacheDir, "attachments").apply { mkdirs() }
+    val file = File(root, UUID.randomUUID().toString())
+    try {
+        file.writeBytes(bytes)
+        CachedAttachment(file.absolutePath, name, mime)
+    } catch (error: Exception) {
+        file.delete()
+        throw error
+    }
+}

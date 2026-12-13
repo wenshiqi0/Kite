@@ -14,10 +14,13 @@ import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -25,6 +28,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -464,8 +469,8 @@ class WorkspaceRefinementPresentationTest {
             val snapshot = state?.copy(
                 hosts = listOf(first, second),
                 hostConnections = listOf(
-                    HostConnectionInfo(first.id, ConnectionStatus.CONNECTED, null, listOf(worker, newest, oldest), null, emptyList(), ordering),
-                    HostConnectionInfo(second.id, ConnectionStatus.CONNECTED, null, listOf(parent), null, emptyList(), ordering),
+                    HostConnectionInfo(first.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(worker, newest, oldest), null, emptyList(), ordering),
+                    HostConnectionInfo(second.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(parent), null, emptyList(), ordering),
                 ),
                 workspaceSessionSort = ordering,
                 workspaceSessionOrder = listOf(
@@ -527,13 +532,31 @@ class WorkspaceRefinementPresentationTest {
         while(current!=null){if(current.actionList.any{it.id==action})return current;current=current.parent}
         error("No actionable ancestor for ${node.contentDescription}: $action")
     }
-    private fun gesture(rect:Rect,dy:Float){
-        val t=SystemClock.uptimeMillis();val start=rect.exactCenterY()-dy/2
-        fun send(action:Int,y:Float){val event=MotionEvent.obtain(t,SystemClock.uptimeMillis(),action,rect.exactCenterX(),y,0);event.source=InputDevice.SOURCE_TOUCHSCREEN;try{assertTrue(test.uiAutomation.injectInputEvent(event,true))}finally{event.recycle()}}
-        send(MotionEvent.ACTION_DOWN,start)
-        for(i in 1..10){SystemClock.sleep(24);send(MotionEvent.ACTION_MOVE,start+dy*i/10)}
-        // Pause before lifting so this checks scroll distance, not an uncontrolled fling.
-        SystemClock.sleep(160);send(MotionEvent.ACTION_UP,start+dy);test.waitForIdleSync();SystemClock.sleep(180)
+    private fun gesture(rect: Rect, dy: Float, fling: Boolean = false) {
+        val down = SystemClock.uptimeMillis()
+        val start = rect.exactCenterY() - dy / 2
+        fun send(action: Int, y: Float) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, rect.exactCenterX(), y, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try {
+                assertTrue(test.uiAutomation.injectInputEvent(event, !fling || action == MotionEvent.ACTION_DOWN))
+            } finally {
+                event.recycle()
+            }
+        }
+        send(MotionEvent.ACTION_DOWN, start)
+        val steps = if (fling) 6 else 10
+        for (step in 1..steps) {
+            SystemClock.sleep(if (fling) 4 else 24)
+            send(MotionEvent.ACTION_MOVE, start + dy * step / steps)
+        }
+        // Lift immediately for a fling, or pause to check only the drag distance.
+        if (!fling) SystemClock.sleep(160)
+        send(MotionEvent.ACTION_UP, start + dy)
+        if (!fling) {
+            test.waitForIdleSync()
+            SystemClock.sleep(180)
+        }
     }
     private fun screenshot(name:String,crop:Rect?=null){
         val full=test.uiAutomation.takeScreenshot();val image=if(crop==null)full else Bitmap.createBitmap(full,crop.left,crop.top,crop.width(),crop.height())
@@ -901,6 +924,48 @@ class WorkspaceRefinementPresentationTest {
         }
     }
 
+    @Test fun modelNameHasItsOwnRowWhenEffortAndSpeedAreAvailable() {
+        val model = ChatModelInfo("astra", "GPT-6.3 Astra", "", listOf("high", "max"), "high", listOf("text"))
+        val longModel = model.copy(model = "long", name = "Qwen3-Coder-480B-A35B-Instruct")
+        val speed = SessionSettingInfo("service_tier", "Speed", "default", listOf(SettingChoiceInfo("default", "Standard")))
+        val composer = androidx.compose.runtime.mutableStateOf(ComposerInfo(
+            true, false, "", listOf(model, longModel), model.model, "max", emptyList(), usage(),
+            SkillDraftInfo(emptyList(), emptyList(), true, false, ""), listOf(speed),
+        ))
+        val permissions = listOf(
+            SessionSettingInfo("approval_policy", "Approval", "never", listOf(SettingChoiceInfo("never", "Never"))),
+            SessionSettingInfo("sandbox_mode", "Access", "danger-full-access", listOf(SettingChoiceInfo("danger-full-access", "Full"))),
+        )
+        overlay({
+            ModelSettingsDialog(onClose = {}) {
+                HarnessModelChoices(composer.value, true, selectSpeed = {}) { id, effort ->
+                    composer.value = composer.value.copy(model = id, effort = effort)
+                }
+                SessionPermissionControls(permissions, true) { _, _ -> }
+                AccountUsageAccess(composer.value.usage) {}
+            }
+        }) {
+            waitFor("Model, reasoning and speed") { find(text = model.name) != null && find(text = "速度 · 标准") != null }
+            fun rect(label: String) = Rect().also { requireNotNull(find(text = label)).getBoundsInScreen(it) }
+            fun choose(label: String) {
+                val option = actionNode(requireNotNull(find(text = label)), AccessibilityNodeInfo.ACTION_CLICK)
+                assertTrue(option.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            }
+            assertEquals(model.name, requireNotNull(find(text = model.name)).text.toString())
+            val singleLineHeight = rect(model.name).height()
+            screenshot("model-settings.png")
+            choose(model.name)
+            waitFor("Long model offered") { find(text = longModel.name) != null }
+            choose(longModel.name)
+            waitFor("Long model selected") { composer.value.model == longModel.model && find(text = model.name) == null }
+            val modelBounds = rect(longModel.name)
+            val effort = rect("最大思考")
+            assertTrue("The long model wraps", modelBounds.height() > singleLineHeight)
+            assertTrue("The model precedes both settings", modelBounds.bottom <= minOf(effort.top, rect("速度 · 标准").top))
+            screenshot("model-settings-long-name.png")
+        }
+    }
+
     @Test fun openModelMenuKeepsItsWindowAndBoundsWhileChatUpdates() {
         assumeTrue(Build.VERSION.SDK_INT >= 29)
         val models = (1..24).map { ChatModelInfo("owned-$it", "Owned model $it", "", emptyList(), "", listOf("text")) }
@@ -982,6 +1047,139 @@ class WorkspaceRefinementPresentationTest {
         }
     }
 
+    @OptIn(ExperimentalFoundationApi::class)
+    @Test fun reversingChatScrollKeepsShortReplyAndNextToolVisible() {
+        val density = test.targetContext.resources.displayMetrics.density
+        lateinit var list: LazyListState
+        lateinit var scope: CoroutineScope
+        val chat = Rect()
+        fun reply(id: String, text: String) =
+            ItemInfo(id, ItemRole.ASSISTANT, listOf(BlockInfo.Text(text)), true, null)
+        val tool = ToolInfo("exec", "检查本地文件", "exec", "{}", "ok", true, false, false)
+        val entries = chatEntries(listOf(
+            reply("long", "较长的准备工作。\n\n".repeat(20)),
+            reply("middle", "检查进度。\n\n".repeat(26)),
+            reply("short", "检查完成。"),
+            ItemInfo("call", ItemRole.TOOL, listOf(BlockInfo.Tool(tool)), false, null),
+            reply("end", "下一条消息。\n\n".repeat(7)),
+        ))
+        overlay({
+            list = rememberLazyListState(
+                cacheWindow = ChatHistoryCacheWindow,
+                initialFirstVisibleItemIndex = 1,
+                initialFirstVisibleItemScrollOffset = (220 * density).toInt(),
+            )
+            scope = rememberCoroutineScope()
+            LazyColumn(
+                modifier = Modifier.safeDrawingPadding().padding(8.dp).width(320.dp).height(380.dp)
+                    .onGloballyPositioned {
+                        val pos = it.positionOnScreen()
+                        chat.set(pos.x.toInt(), pos.y.toInt(), pos.x.toInt() + it.size.width, pos.y.toInt() + it.size.height)
+                    },
+                state = list,
+            ) {
+                items(entries, key = { it.key }, contentType = { if (it is ChatEntry.Work) "work" else "item" }) { entry ->
+                    // Keep the direction change inside the middle row at every display density.
+                    Box(if (entry.key == "message:middle") Modifier.height(1000.dp) else Modifier) {
+                        ChatEntryContent(entry) { _, _ -> }
+                    }
+                }
+            }
+        }) {
+            // Scroll towards the long reply, reverse before it appears, then reveal the short
+            // reply. Leave idle frames between movements for any queued premeasurement to run.
+            for (delta in listOf(-20, 100, 520)) {
+                runBlocking { scope.launch { list.scrollBy(delta * density) }.join() }
+                SystemClock.sleep(180)
+            }
+            val visible = list.layoutInfo.visibleItemsInfo
+            val short = visible.single { it.key == "message:short" }
+            assertTrue(
+                "One line inherited the offscreen reply's height: ${short.size}",
+                short.size in 1..(90 * density).toInt(),
+            )
+            val card = visible.single { it.key == "work:call" }
+            val screen = test.uiAutomation.takeScreenshot()
+            try {
+                for (row in listOf(short, card)) {
+                    val pixels = IntArray(chat.width() * row.size)
+                    screen.getPixels(pixels, 0, chat.width(), chat.left, chat.top + row.offset, chat.width(), row.size)
+                    assertTrue("Blank row ${row.key}", pixels.any { android.graphics.Color.red(it) > 160 })
+                }
+            } finally {
+                screen.recycle()
+            }
+        }
+    }
+
+    @OptIn(ExperimentalFoundationApi::class)
+    @Test fun scrollingBackToATableShowsEveryCellWithoutTapping() {
+        lateinit var list: LazyListState
+        lateinit var scope: CoroutineScope
+        val bounds = Rect()
+        val table = "| 模式 | 输入 | 画面 |\n| --- | --- | --- |\n| 只看 | 缩放 | 原图 |\n| 操作 | 点击 | 放大 |"
+        val longReply = "明细\n\n$table" + (1..30).joinToString("") { "\n| $it | 多行内容需要换行 | 已完成 |" }
+        overlay({
+            list = rememberLazyListState(cacheWindow = ChatHistoryCacheWindow)
+            scope = rememberCoroutineScope()
+            LazyColumn(Modifier.safeDrawingPadding().padding(12.dp).width(310.dp).height(320.dp), state = list) {
+                items(40, key = { it }, contentType = { "item" }) { index ->
+                    val text = when {
+                        index == 15 -> longReply
+                        index % 3 == 0 -> table
+                        else -> "历史消息 $index"
+                    }
+                    MarkdownMessage(text, Modifier.onGloballyPositioned {
+                        if (index == 0) {
+                            val pos = it.positionOnScreen()
+                            bounds.set(pos.x.toInt(), pos.y.toInt(), pos.x.toInt() + it.size.width, pos.y.toInt() + it.size.height)
+                        }
+                    })
+                }
+            }
+        }) {
+            val area = Rect()
+            for (index in listOf(0, 15, 0, 30, 18, 0)) {
+                main { scope.launch { list.scrollToItem(index) } }
+                waitFor("Position the chat without tapping a message") {
+                    !list.isScrollInProgress && list.firstVisibleItemIndex == index && list.firstVisibleItemScrollOffset == 0
+                }
+                if (index == 15) {
+                    // Fling through a reply taller than the viewport, then reverse direction.
+                    gesture(area, -area.height() * .75f, fling = true)
+                    waitFor("The long table scrolls off the top") {
+                        list.firstVisibleItemIndex > index || list.firstVisibleItemScrollOffset > 0
+                    }
+                    gesture(area, area.height() * .75f, fling = true)
+                    waitFor("The reverse fling settles") { !list.isScrollInProgress }
+                }
+                if (index != 0) continue
+                // The list state can already point at item 0 while the display still shows the fling.
+                test.uiAutomation.waitForIdle(200, 4000)
+                test.waitForIdleSync()
+                main { area.set(bounds) }
+                assertFalse("A table-only message must occupy space", area.isEmpty)
+                val screen = test.uiAutomation.takeScreenshot()
+                try {
+                    // Look for light glyphs in each dark cell, not just a populated text buffer.
+                    val w = area.width() / 3
+                    val h = area.height() / 3
+                    val pixels = IntArray(w * h)
+                    for (row in 0..2) for (col in 0..2) {
+                        screen.getPixels(pixels, 0, w, area.left + col * w, area.top + row * h, w, h)
+                        assertTrue("Missing text in cell ($row, $col)", pixels.any { android.graphics.Color.red(it) > 160 })
+                    }
+                } finally {
+                    File(test.targetContext.getExternalFilesDir(null), "markdown-table-return.png").outputStream().use {
+                        screen.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                    screen.recycle()
+                }
+            }
+        }
+    }
+
+    @OptIn(ExperimentalFoundationApi::class)
     @Test fun scrollingMarkdownReusesNativeTextViews() {
         lateinit var list: LazyListState
         lateinit var scope: CoroutineScope
@@ -993,7 +1191,7 @@ class WorkspaceRefinementPresentationTest {
         }
         overlay({
             nativeRoot = androidx.compose.ui.platform.LocalView.current
-            list = rememberLazyListState()
+            list = rememberLazyListState(cacheWindow = ChatHistoryCacheWindow)
             scope = rememberCoroutineScope()
             LazyColumn(Modifier.fillMaxWidth().height(240.dp), state = list) {
                 items(48, key = { "recycled-$it" }, contentType = { "markdown" }) { index ->
@@ -1121,13 +1319,84 @@ class WorkspaceRefinementPresentationTest {
         }
     }
 
+    @Test fun controlRoomFleetKeepsListFlingsInsideTheSheet() = checkControlRoomScrolling(ControlRoomTab.FLEET)
+
+    @Test fun controlRoomUsageKeepsListFlingsInsideTheSheet() = checkControlRoomScrolling(ControlRoomTab.USAGE)
+
+    private fun checkControlRoomScrolling(tab: ControlRoomTab) {
+        val reading = usage(UsageStatus.UNAVAILABLE).copy(plan = "max")
+        val hosts = List(8) { index ->
+            val name = "scroll-host-$index"
+            ControlRoomHostSummaryInfo(
+                hostId = name, hostLabel = name, address = "$name.example",
+                connection = ConnectionStatus.CONNECTED, terminalBackend = TerminalBackendKind.NONE,
+                activeSessions = 0u, workingSessions = 0u, blockedSessions = 0u, pendingActionCount = 0u,
+                unreadCount = 0u, placementScore = null, telemetry = null,
+                accountUsageStatus = HostAccountUsageStatus.READY,
+                providersUsage = listOf(ProviderAccountUsageInfo("claude", "account-$index", reading)),
+                usageUpdatedMs = reading.updatedMs,
+            )
+        }
+        val count = hosts.size.toUInt()
+        val summary = ControlRoomSummaryInfo(count, count, 0u, 0u, 0u, 0u, null, hosts)
+        val open = androidx.compose.runtime.mutableStateOf(true)
+        val refreshing = androidx.compose.runtime.mutableStateOf(false)
+        val context = test.targetContext
+        val title = context.getString(R.string.control_room_title)
+        fun textTop(text: String) = Rect().also { requireNotNull(find(text = text)).getBoundsInScreen(it) }.top
+        overlay({
+            if (open.value) ControlRoomSheet(
+                summary = summary, refreshing = refreshing.value, onRefresh = { refreshing.value = true },
+                onOpenHost = {}, onConnectHost = {}, onClose = { open.value = false },
+            )
+        }) {
+            val first = hosts.first().hostLabel
+            val last = hosts.last().hostLabel
+            waitFor("Aggregated usage opens by default") { find(text = context.getString(R.string.usage_sources, first)) != null }
+            SystemClock.sleep(700)
+            val usageTab = requireNotNull(find(text = context.getString(R.string.control_room_tab_usage)))
+            val fleetTab = requireNotNull(find(text = context.getString(R.string.control_room_tab_fleet)))
+            assertTrue("Usage is first", Rect().also(usageTab::getBoundsInScreen).right <= Rect().also(fleetTab::getBoundsInScreen).left)
+            if (tab == ControlRoomTab.FLEET) {
+                assertTrue(actionNode(fleetTab, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                waitFor("Host cards appear") { find(text = context.getString(R.string.control_room_open_host)) != null }
+            }
+            val top = textTop(title)
+            val scroll = actionNode(requireNotNull(find(text = first)), AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            val list = Rect().also(scroll::getBoundsInScreen)
+            assertNull(find(text = last))
+            val firstTop = textTop(first)
+            val refresh = requireNotNull(find(description = context.getString(R.string.control_room_refresh)))
+            assertTrue(actionNode(refresh, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Refresh indicator") { find(description = context.getString(R.string.control_room_refreshing)) != null }
+            assertEquals("Refresh must keep the first row in place", firstTop, textTop(first))
+            main { refreshing.value = false }
+
+            fun flingTo(dy: Float, expected: String) {
+                gesture(list, dy, fling = true)
+                val positions = List(30) { textTop(title).also { SystemClock.sleep(24) } }
+                assertTrue("$tab sheet moved from $top during a list fling: $positions",
+                    positions.all { kotlin.math.abs(it - top) <= 1 })
+                assertNotNull("Expected $expected at the edge of $tab", find(text = expected))
+            }
+            flingTo(-list.height() * .8f, last)
+            flingTo(-list.height() * .8f, last)
+            flingTo(list.height() * .8f, first)
+            flingTo(list.height() * .8f, first)
+
+            val headerDrag = Rect(list.left, top, list.right, list.bottom)
+            gesture(headerDrag, headerDrag.height().toFloat(), fling = true)
+            waitFor("Dragging the header still dismisses the sheet") { !open.value }
+        }
+    }
+
     @Test fun workspaceUsageCombinesEqualReadoutsAcrossHostsAndRetainsThemOnRefreshFailure() {
         val reading = usage()
         val hosts = listOf(
             HostAccountUsageInfo("owned-mac", "QA-Mac", HostAccountUsageStatus.READY,
-                listOf(ProviderAccountUsageInfo("codex", reading))),
+                listOf(ProviderAccountUsageInfo("codex", null, reading))),
             HostAccountUsageInfo("owned-linux", "QA-Linux", HostAccountUsageStatus.READY,
-                listOf(ProviderAccountUsageInfo("codex", reading.copy(updatedMs = reading.updatedMs!! + 1000)))),
+                listOf(ProviderAccountUsageInfo("codex", null, reading.copy(updatedMs = reading.updatedMs!! + 1000)))),
         )
         val requests = java.util.concurrent.atomic.AtomicInteger()
         overlay({ WorkspaceUsageDialog(load = {
@@ -1154,7 +1423,7 @@ class WorkspaceRefinementPresentationTest {
             UsageWindowInfo(64u, 10080uL, null), null, false, false)
         val reading = usage().copy(plan = null, buckets = listOf(pool), ordinaryUsageAllowed = null)
         val hosts = listOf(HostAccountUsageInfo("owned-source", "QA-Source", HostAccountUsageStatus.READY,
-            listOf(ProviderAccountUsageInfo("antigravity", reading))))
+            listOf(ProviderAccountUsageInfo("antigravity", null, reading))))
         overlay({ WorkspaceUsageDialog(load = { hosts }, close = {}) }) {
             waitFor("A shared pool clearly belongs to Antigravity") { find(text = "Antigravity · Claude / GPT 共享池") != null }
             assertNotNull(find(text = "Antigravity 内的 Claude / GPT 模型共用此额度"))

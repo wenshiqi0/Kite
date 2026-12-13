@@ -80,5 +80,130 @@ internal sealed class NativeClient : IDisposable
             finally { kite_windows_buffer_free(buffer); }
         });
     }
+
+    public async Task<IReadOnlyList<InboxNotice>> GetNotificationsAsync()
+    {
+        var result = await Call(new { op = "notifications" });
+        return result.Array().Select(InboxNotice.From).ToArray();
+    }
+
+    public Task<JsonElement> LoadNotificationAsync(string id) =>
+        Call(new { op = "load_notification", id });
+
+    public Task AcknowledgeNotificationAsync(string id, bool read, bool alerted) =>
+        Call(new { op = "acknowledge_notification", id, read, alerted });
+
+    public Task MarkAllNotificationsReadAsync() =>
+        Call(new { op = "mark_all_notifications_read" });
+
+    public Task MarkSessionNotificationsReadAsync(string hostId, string sessionId) =>
+        Call(new { op = "mark_session_notifications_read", host_id = hostId, session_id = sessionId });
+
+    public async Task<DesktopHandoffResult> CaptureDesktopHandoffAsync(string hostId)
+    {
+        var result = await Call(new { op = "capture_desktop_handoff", host_id = hostId });
+        return DesktopHandoffResult.From(result);
+    }
+
+    public async Task<ControlRoomSummary> GetControlRoomAsync()
+    {
+        var result = await Call(new { op = "control_room" });
+        return ControlRoomSummary.From(result);
+    }
+
+    public async Task<ControlRoomSummary> RefreshControlRoomAsync()
+    {
+        var result = await Call(new { op = "refresh_control_room" });
+        return ControlRoomSummary.From(result);
+    }
+
+    public async Task<WorktreeInventory> ListWorktreesAsync(string hostId)
+    {
+        var result = await Call(new { op = "list_worktrees", host_id = hostId });
+        return WorktreeInventory.From(result);
+    }
+
+    public async Task<WorktreeItem> CreateWorktreeAsync(
+        string hostId,
+        string repoRoot,
+        string branch,
+        string? baseRef,
+        string? path,
+        bool createBranch)
+    {
+        var result = await Call(new
+        {
+            op = "create_worktree",
+            host_id = hostId,
+            request = new
+            {
+                repo_root = repoRoot,
+                branch,
+                base_ref = baseRef,
+                path,
+                create_branch = createBranch,
+            }
+        });
+        return WorktreeItem.From(result);
+    }
+
+    public Task RemoveWorktreeAsync(string hostId, string path, bool force) =>
+        Call(new { op = "remove_worktree", host_id = hostId, path, force });
+
+    public async Task<SessionHandoffBrief> PrepareSessionHandoffAsync(string hostId, string sessionId)
+    {
+        var result = await Call(new { op = "prepare_session_handoff", host_id = hostId, session_id = sessionId });
+        return SessionHandoffBrief.From(result);
+    }
+
+    public async Task<SessionHandoffResult> ExecuteSessionHandoffAsync(
+        string sourceHostId,
+        string sourceSessionId,
+        string targetHostId,
+        string targetProvider,
+        string? targetCwd,
+        string? title,
+        string prompt,
+        bool sendImmediately)
+    {
+        var result = await Call(new
+        {
+            op = "execute_session_handoff",
+            request = new
+            {
+                source_host_id = sourceHostId,
+                source_session_id = sourceSessionId,
+                target_host_id = targetHostId,
+                target_provider = targetProvider,
+                target_cwd = targetCwd,
+                title,
+                prompt,
+                send_immediately = sendImmediately,
+            }
+        });
+        return SessionHandoffResult.From(result);
+    }
+
+    public Task<JsonElement> RegisterPushChannelAsync(
+        string deviceId,
+        string channel,
+        string? token,
+        string projectId,
+        string? endpoint,
+        string privacyMode) =>
+        Call(new
+        {
+            op = "register_push_channel",
+            request = new
+            {
+                device_id = deviceId,
+                channel,
+                token,
+                project_id = projectId,
+                endpoint,
+                privacy_mode = privacyMode,
+            }
+        });
+
     public void Dispose() { var id = Interlocked.Exchange(ref handle, 0); if (id != 0) kite_windows_destroy((ulong)id); }
 }

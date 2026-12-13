@@ -53,9 +53,9 @@ export class Dsh implements NativeAdapter {
     }
   }
   constructor(private options: NativeOptions) {}
-  async initialize(): Promise<this> {
+  async initialize(checkModels?: () => Promise<void>): Promise<this> {
     try {
-      await this.start(this.options.route, this.options.model);
+      await Promise.all([this.start(this.options.route, this.options.model), checkModels?.()]);
       if (!this.options.inspect) {
         const saved = this.options.saved;
         const value = object(
@@ -126,7 +126,9 @@ export class Dsh implements NativeAdapter {
     check(object(hello.agentInfo).name === "deepseek-harness-acp", "DSH ACP identity mismatch");
     const caps = optionalObject(hello.agentCapabilities);
     this.image = optionalObject(caps.promptCapabilities).image === true;
-    this.systemPromptMeta = acpSystemPromptMeta(caps, { cwd: this.options.cwd });
+    if (!this.options.inspect) {
+      this.systemPromptMeta = acpSystemPromptMeta(caps, { cwd: this.options.cwd });
+    }
     this.models = models(object(readJson(output)).models);
   }
   private async select(model: string, effort: string): Promise<void> {
@@ -254,7 +256,7 @@ export class Dsh implements NativeAdapter {
       this.options.event({
         type: "assistant/message",
         seq: id,
-        data: { message: { content } },
+        data: { message: { content }, delta: optionalString(optionalObject(u.content).text) },
       });
     } else if (u.sessionUpdate === "tool_call") {
       const id = string(u.toolCallId);

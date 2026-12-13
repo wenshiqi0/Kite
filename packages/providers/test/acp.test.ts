@@ -14,6 +14,8 @@ import {
 import { ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
 import { type AcpBackend, type AcpRepository, KiteAcp, kiteAcpConnector } from "../src/acp";
 import { selectModel } from "../src/acp-backend";
+import { acpTurnSettings } from "../src/acp-owner";
+import { catalogRead } from "../src/catalog";
 
 const directories: string[] = [];
 afterEach(() => {
@@ -76,7 +78,7 @@ function fixture(placement?: () => Promise<number | null>) {
   const agent = new KiteAcp(
     {
       machine: "mini",
-      herdr: "/owned/herdr",
+      terminalPath: "/owned/herdr-core",
       workspaces: [root],
       stateDirectory: root,
       defaultProvider: "ply",
@@ -353,19 +355,28 @@ test("legacy ACP prompts retain the strict approval path with an Antigravity Tur
   await pending;
 });
 
-function controlFixture() {
+function controlFixture(
+  overrides: {
+    discard?: (record: SessionRecord) => Promise<void>;
+    failConnect?: () => Error | undefined;
+    allowRemove?: boolean;
+    humanAvailable?: boolean;
+  } = {},
+) {
   const root = directory();
   const records: SessionRecord[] = [];
   const runs = new Map<string, { turn: string; params: Json; send(message: RpcMessage): void }>();
   const writes = new Map<string, RpcMessage[]>();
   const endings = new Map<string, string>();
+  const steers: Json[] = [];
   const fixture = kiteAcpConnector({
     machine: "owned-fixture",
-    herdr: "unused",
+    terminalPath: "unused",
     workspaces: [root],
     defaultProvider: "codex",
     stateDirectory: root,
-    humanAvailable: async () => true,
+    humanAvailable: async () => overrides.humanAvailable ?? true,
+    ...(overrides.discard ? { discard: overrides.discard } : {}),
     repository: {
       list: async () => records,
       async create(provider, cwd, title, delegation, selection) {
@@ -382,6 +393,18 @@ function controlFixture() {
         records.push(row);
         return row;
       },
+      async configure(id, selection) {
+        const row = records.find((item) => item.id === id);
+        if (row) row.acp_selection = selection;
+      },
+      ...(overrides.allowRemove === false
+        ? {}
+        : {
+            async remove(id: string) {
+              const index = records.findIndex((item) => item.id === id);
+              if (index >= 0) records.splice(index, 1);
+            },
+          }),
     },
     inspect: async (record) => {
       if (record.archived) return { state: "released" };
@@ -395,6 +418,8 @@ function controlFixture() {
       record.archived = true;
     },
     async backend(record, event) {
+      const connectError = overrides.failConnect?.();
+      if (connectError) throw connectError;
       const thread = `thread-${record.id}`;
       const recordedWrites: RpcMessage[] = [];
       writes.set(record.id, recordedWrites);
@@ -437,6 +462,7 @@ function controlFixture() {
             runs.set(record.id, { turn, params, send });
             return { turn: { id: turn } };
           }
+          if (method === "turn/steer") steers.push(params);
           if (method === "turn/interrupt") finish(record.id, "interrupted");
           return {};
         },
@@ -471,7 +497,7 @@ function controlFixture() {
     return { call, close: () => agent.close() };
   }
   const prompt = [{ type: "text", text: "owned turn" }];
-  return { root, records, runs, writes, finish, client, prompt };
+  return { root, records, runs, writes, steers, finish, client, prompt };
 }
 
 test("v2 strict allowCommands accepts managed harness approvals without toolInput.cwd while enforcing explicit cwd", async () => {
@@ -918,4 +944,818 @@ test("selectModel applies bundled Neon XHigh and Codex 6.2 max defaults when pre
     model: "fixture-model",
     effort: "low",
   });
+});
+
+test("v2 auto policy runs target auto tier without linked worktree while preserving containment, writeLock, and non-escalation", async () => {
+  const f = controlFixture(),
+    client = await f.client();
+  const parent = { machine: "h255", sessionId: "a".repeat(32), provider: "antigravity" };
+
+  // 1. Antigravity auto child runs in plain non-Git workspace with tool_permission=turbo.
+  const agy = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "antigravity",
+        controlPlaneVersion: 2,
+        delegation: {
+          parent,
+          policy: "auto",
+          inheritedFromParent: true,
+          role: "worker",
+          label: "Turbo worker",
+          writeLock: true,
+        },
+      },
+    },
+  });
+  const agyId = string(agy.sessionId);
+  expect(object(object(agy._meta).kite).delegation).toMatchObject({
+    policy: "auto",
+    inheritedFromParent: true,
+    role: "worker",
+    label: "Turbo worker",
+  });
+  await client.call("_kite/session/submit", { sessionId: agyId, prompt: f.prompt });
+  expect(f.runs.get(agyId)?.params).toMatchObject({
+    sessionSettings: { tool_permission: "turbo" },
+  });
+
+  // 2. writeLock conflict check is still enforced for overlapping auto writers!
+  await expect(
+    client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { parent, policy: "auto", inheritedFromParent: true, writeLock: true },
+        },
+      },
+    }),
+  ).rejects.toThrow("workspace is occupied");
+  f.finish(agyId);
+
+  // 3. Codex auto child passes approvalPolicy="never" and auto-approves matching turn requests.
+  const codex = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "codex",
+        controlPlaneVersion: 2,
+        delegation: { parent, policy: "auto", inheritedFromParent: true },
+      },
+    },
+  });
+  const codexId = string(codex.sessionId);
+  await client.call("_kite/session/submit", { sessionId: codexId, prompt: f.prompt });
+  expect(f.runs.get(codexId)?.params).toMatchObject({ approvalPolicy: "never" });
+  f.runs.get(codexId)?.send({
+    id: "auto-approve-1",
+    method: "item/commandExecution/requestApproval",
+    params: { command: "bun test", cwd: f.root },
+  });
+  f.runs.get(codexId)?.send({
+    id: "auto-question-1",
+    method: "item/tool/requestUserInput",
+    params: { questions: [{ id: "input", question: "Need input?" }] },
+  });
+  expect(f.writes.get(codexId)).toEqual([{ id: "auto-approve-1", result: { decision: "accept" } }]);
+  expect(await client.call("_kite/session/status", { sessionId: codexId })).toMatchObject({
+    state: "waiting_question",
+    pendingInteraction: { kind: "question", question: "Need input?" },
+  });
+  f.finish(codexId);
+
+  // 4. Ply auto child passes approval_mode="bypass" without requiring a linked worktree.
+  const ply = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "ply",
+        controlPlaneVersion: 2,
+        delegation: { parent, policy: "auto", inheritedFromParent: true },
+      },
+    },
+  });
+  const plyId = string(ply.sessionId);
+  await client.call("_kite/session/submit", { sessionId: plyId, prompt: f.prompt });
+  expect(f.runs.get(plyId)?.params).toMatchObject({
+    sessionSettings: { approval_mode: "bypass" },
+  });
+  f.finish(plyId);
+
+  // 5. session/list exposes policy and inheritedFromParent metadata.
+  const listed = await client.call("session/list", {
+    _meta: { kite: { parentSessionId: parent.sessionId } },
+  });
+  const sessions = array(listed.sessions).map(object);
+  const agyListed = sessions.find((row) => row.sessionId === agyId);
+  expect(object(object(agyListed?._meta).kite)).toMatchObject({
+    policy: "auto",
+    inheritedFromParent: true,
+    role: "worker",
+    label: "Turbo worker",
+  });
+
+  // 6. Reject raw `auto` without inheritedFromParent+parent, and forged inheritedFromParent.
+  await expect(
+    client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { policy: "auto" },
+        },
+      },
+    }),
+  ).rejects.toThrow("inheritedFromParent");
+  await expect(
+    client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { parent, policy: "auto" },
+        },
+      },
+    }),
+  ).rejects.toThrow("inheritedFromParent");
+  await expect(
+    client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { policy: "auto", inheritedFromParent: true },
+        },
+      },
+    }),
+  ).rejects.toThrow("inheritedFromParent");
+  await expect(
+    client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { parent, policy: "strict", inheritedFromParent: true },
+        },
+      },
+    }),
+  ).rejects.toThrow("inheritedFromParent");
+
+  // 7. Neither strict nor human_in_the_loop sessions can escalate to auto via submit().
+  const strict = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "codex",
+        controlPlaneVersion: 2,
+        delegation: { parent, policy: "strict" },
+      },
+    },
+  });
+  const strictId = string(strict.sessionId);
+  await expect(
+    client.call("_kite/session/submit", { sessionId: strictId, prompt: f.prompt, policy: "auto" }),
+  ).rejects.toThrow("strict delegated session cannot escalate");
+
+  const manual = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "codex",
+        controlPlaneVersion: 2,
+        delegation: { parent, policy: "human_in_the_loop" },
+      },
+    },
+  });
+  const manualId = string(manual.sessionId);
+  await expect(
+    client.call("_kite/session/submit", { sessionId: manualId, prompt: f.prompt, policy: "auto" }),
+  ).rejects.toThrow('cannot escalate to "auto"');
+
+  // 8. Realpath containment still rejects symlink escapes under auto policy.
+  const outside = directory();
+  symlinkSync(outside, join(f.root, "auto-escape"));
+  await expect(
+    client.call("session/new", {
+      cwd: join(f.root, "auto-escape"),
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { parent, policy: "auto", inheritedFromParent: true },
+        },
+      },
+    }),
+  ).rejects.toThrow();
+
+  client.close();
+});
+
+test("acpTurnSettings distinguishes auto vs isolated_auto for Antigravity, Ply, and Codex", () => {
+  const agyDefault = [
+    {
+      id: "tool_permission",
+      currentValue: "default",
+      options: [{ value: "default" }, { value: "turbo" }],
+    },
+  ];
+  expect(acpTurnSettings("antigravity", agyDefault, "auto")).toEqual({
+    tool_permission: "turbo",
+  });
+  expect(() => acpTurnSettings("antigravity", agyDefault, "isolated_auto")).toThrow(
+    "isolated automatic",
+  );
+  expect(acpTurnSettings("antigravity", agyDefault, "human_in_the_loop")).toEqual({
+    tool_permission: "default",
+  });
+
+  const plyAuto = [
+    {
+      id: "approval_mode",
+      currentValue: "ask",
+      options: [{ value: "ask" }, { value: "auto" }],
+    },
+  ];
+  expect(acpTurnSettings("ply", plyAuto, "auto")).toEqual({ approval_mode: "auto" });
+  expect(() => acpTurnSettings("ply", plyAuto, "isolated_auto")).toThrow("isolated automatic");
+
+  expect(acpTurnSettings("codex", undefined, "auto")).toBeUndefined();
+  expect(() => acpTurnSettings("codex", undefined, "isolated_auto")).toThrow("isolated automatic");
+});
+
+test("selectModel resolves combined model-effort variants and rejects conflicting or unsupported efforts", () => {
+  const agyBackend: AcpBackend = {
+    thread: "t-agy",
+    model: "gemini-4-neon",
+    effort: "xhigh",
+    models: [
+      {
+        model: "gemini-4-neon",
+        defaultReasoningEffort: "xhigh",
+        supportedReasoningEfforts: [
+          { reasoningEffort: "low" },
+          { reasoningEffort: "medium" },
+          { reasoningEffort: "high" },
+          { reasoningEffort: "xhigh" },
+        ],
+      },
+      {
+        model: "gemini-4-carbon",
+        defaultReasoningEffort: "medium",
+        supportedReasoningEfforts: [
+          { reasoningEffort: "low" },
+          { reasoningEffort: "medium" },
+          { reasoningEffort: "high" },
+        ],
+      },
+      {
+        model: "gemini-4-carbon-pro",
+        defaultReasoningEffort: "high",
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      },
+    ],
+    call: async () => ({}),
+    write: () => {},
+    close: () => {},
+  };
+
+  expect(
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-carbon-medium" },
+      {},
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toEqual({
+    model: "gemini-4-carbon",
+    effort: "medium",
+  });
+  expect(
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-carbon-medium", effort: "medium" },
+      {},
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toEqual({
+    model: "gemini-4-carbon",
+    effort: "medium",
+  });
+  expect(() =>
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-carbon-medium", effort: "high" },
+      {},
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toThrow("conflicts with model variant");
+  expect(
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-neon", effort: "xhigh" },
+      { model: "gemini-4-carbon-medium" },
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toEqual({
+    model: "gemini-4-carbon",
+    effort: "medium",
+  });
+  expect(
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-carbon-medium" },
+      { effort: "high" },
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toEqual({
+    model: "gemini-4-carbon",
+    effort: "high",
+  });
+  expect(() =>
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-carbon-xhigh" },
+      {},
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toThrow("model unavailable");
+  // Exact catalog match wins over prefix-splitting.
+  expect(
+    selectModel(
+      agyBackend,
+      { model: "gemini-4-carbon-pro" },
+      {},
+      false,
+      preferredProviderSelection("antigravity", true),
+    ),
+  ).toEqual({
+    model: "gemini-4-carbon-pro",
+    effort: "high",
+  });
+});
+
+test("v2 spawn resolves combined model-effort variants and discards unborn sessions on failure", async () => {
+  const parent = { machine: "mini", sessionId: "b".repeat(32), provider: "antigravity" };
+  const f = controlFixture(),
+    client = await f.client();
+
+  // Combined variant model-effort spawns cleanly and persists normalized selection.
+  const ok = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "antigravity",
+        controlPlaneVersion: 2,
+        model: "fixture-low",
+        delegation: { parent, policy: "human_in_the_loop", label: "review-ok" },
+      },
+    },
+  });
+  const okId = string(ok.sessionId);
+  expect(object(object(ok._meta).kite)).toMatchObject({
+    model: "fixture",
+    effort: "low",
+  });
+  expect(f.records.find((r) => r.id === okId)?.acp_selection).toEqual({
+    model: "fixture",
+    effort: "low",
+  });
+
+  // Invalid model fails cleanly without leaving a ghost/archived subtask record.
+  let modelErr = "";
+  try {
+    await client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "antigravity",
+          controlPlaneVersion: 2,
+          model: "nonexistent-model",
+          delegation: { parent, policy: "human_in_the_loop", label: "review-bad" },
+        },
+      },
+    });
+  } catch (error) {
+    modelErr = error instanceof Error ? error.message : String(error);
+  }
+  expect(modelErr).toBe("model unavailable");
+  expect(f.records.map((r) => r.id)).toEqual([okId]);
+  const listed = await client.call("session/list", {
+    _meta: { kite: { parentSessionId: parent.sessionId, includeArchived: true } },
+  });
+  expect(array(listed.sessions).map((s) => object(s).sessionId)).toEqual([okId]);
+  client.close();
+
+  // Connect failure also removes the unborn record instead of leaving an unarchived ghost.
+  const fConnect = controlFixture({ failConnect: () => new Error("startup exploded") }),
+    connectClient = await fConnect.client();
+  await expect(
+    connectClient.call("session/new", {
+      cwd: fConnect.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "antigravity",
+          controlPlaneVersion: 2,
+          delegation: { parent, policy: "human_in_the_loop", label: "review-crash" },
+        },
+      },
+    }),
+  ).rejects.toThrow(/^startup exploded$/);
+  expect(fConnect.records).toEqual([]);
+  connectClient.close();
+
+  // When discard fails, retain a discoverable archived record and report its session ID.
+  const fKeep = controlFixture({
+      discard: async () => {
+        throw new Error("teardown unverified");
+      },
+    }),
+    keepClient = await fKeep.client();
+  let keepErr = "";
+  try {
+    await keepClient.call("session/new", {
+      cwd: fKeep.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "antigravity",
+          controlPlaneVersion: 2,
+          model: "nonexistent-model",
+          delegation: { parent, policy: "human_in_the_loop", label: "review-keep" },
+        },
+      },
+    });
+  } catch (error) {
+    keepErr = error instanceof Error ? error.message : String(error);
+  }
+  expect(fKeep.records.length).toBe(1);
+  expect(fKeep.records[0]?.archived).toBe(true);
+  expect(keepErr).toBe(`model unavailable; remote session: ${fKeep.records[0]?.id}`);
+  keepClient.close();
+});
+
+test("v2 spawn failure removes the unborn record from the on-disk catalog", async () => {
+  const homeDir = directory();
+  const workspace = directory();
+  const previousHome = process.env.HOME;
+  process.env.HOME = homeDir;
+  try {
+    const connector = kiteAcpConnector({
+      machine: "disk-fixture",
+      terminalPath: "unused",
+      workspaces: [workspace],
+      defaultProvider: "antigravity",
+      stateDirectory: workspace,
+      humanAvailable: async () => true,
+      async backend(record) {
+        return {
+          thread: `thread-${record.id}`,
+          model: "gemini-4-neon",
+          effort: "xhigh",
+          settings: antigravitySettings,
+          models: [
+            {
+              model: "gemini-4-neon",
+              defaultReasoningEffort: "xhigh",
+              supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }],
+            },
+          ],
+          call: async () => ({}),
+          write: () => {},
+          close: () => {},
+        };
+      },
+    });
+    const outputs = new Map<string | number, RpcMessage>();
+    const agent = connector((message) => {
+      if (typeof message.id === "number") outputs.set(message.id, message);
+    });
+    await agent.receive({ id: 1, method: "initialize", params: { protocolVersion: 1 } });
+    const parent = { machine: "disk-fixture", sessionId: "c".repeat(32), provider: "antigravity" };
+    await agent.receive({
+      id: 2,
+      method: "session/new",
+      params: {
+        cwd: workspace,
+        mcpServers: [],
+        _meta: {
+          kite: {
+            provider: "antigravity",
+            controlPlaneVersion: 2,
+            model: "bogus-model",
+            delegation: { parent, policy: "human_in_the_loop", label: "pr-review-failed" },
+          },
+        },
+      },
+    });
+    expect(outputs.get(2)?.error?.message).toBe("model unavailable");
+    expect((await catalogRead()).sessions).toEqual([]);
+    await agent.receive({
+      id: 3,
+      method: "session/list",
+      params: { _meta: { kite: { parentSessionId: parent.sessionId, includeArchived: true } } },
+    });
+    expect(array(object(outputs.get(3)?.result).sessions)).toEqual([]);
+    agent.close();
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  }
+});
+
+test("only the immediate parent answers an exact outstanding native form, never an approval", async () => {
+  const f = controlFixture(),
+    author = await f.client(),
+    parent = { machine: "caller", sessionId: "parent", provider: "codex" };
+  const sessionId = string(
+    (
+      await author.call("session/new", {
+        cwd: f.root,
+        mcpServers: [],
+        _meta: {
+          kite: {
+            provider: "codex",
+            controlPlaneVersion: 2,
+            delegation: { parent, policy: "human_in_the_loop" },
+          },
+        },
+      })
+    ).sessionId,
+  );
+  const submission = author.call("_kite/session/submit", {
+    sessionId,
+    prompt: f.prompt,
+    waitMs: 30_000,
+  });
+  await until(() => f.runs.has(sessionId));
+  const client = await f.client();
+  const run = f.runs.get(sessionId);
+  const ask = () =>
+    run?.send({
+      id: 17,
+      method: "item/tool/requestUserInput",
+      params: {
+        questions: [
+          { id: "env", question: "Target?", options: [{ label: "local" }, { label: "staging" }] },
+          {
+            id: "tasks",
+            question: "Tests?",
+            isMultiSelect: true,
+            options: [{ label: "UI" }, { label: "unit" }],
+          },
+        ],
+      },
+    });
+  ask();
+  expect(await submission).toMatchObject({
+    state: "waiting_question",
+    pendingInteraction: { kind: "question" },
+  });
+  author.close();
+  const ready = await client.call("_kite/session/wait_any", {
+    sessionIds: [sessionId],
+    timeoutMs: 0,
+  });
+  const pending = object(object(array(ready.sessions)[0]).pendingInteraction);
+  expect(pending).toMatchObject({
+    kind: "question",
+    id: "17",
+    questions: [
+      { id: "env", question: "Target?", options: ["local", "staging"] },
+      { id: "tasks", multiSelect: true },
+    ],
+  });
+  const answer = {
+    sessionId,
+    parent,
+    questionId: string(pending.questionId),
+    answers: ["local", "UI\nunit"],
+  };
+  const send = (extra: Record<string, Json> = {}) =>
+    client.call("_kite/session/answer", { ...answer, ...extra });
+  await expect(send({ parent: { ...parent, machine: "sibling" } })).rejects.toThrow(
+    "immediate parent",
+  );
+  await expect(send({ parent: { ...parent, sessionId: "grandparent" } })).rejects.toThrow(
+    "immediate parent",
+  );
+  await expect(send({ answers: ["local"] })).rejects.toThrow("every question");
+  await expect(send({ answers: ["prod", "UI"] })).rejects.toThrow("offered option");
+  run?.send({
+    id: "permission",
+    method: "item/commandExecution/requestApproval",
+    params: { command: "bun test" },
+  });
+  await expect(send()).rejects.toThrow("not answerable");
+  expect(f.writes.get(sessionId)).toEqual([]);
+  run?.send({ method: "serverRequest/resolved", params: { requestId: "permission" } });
+  expect(await send()).toMatchObject({ answered: true });
+  expect(f.writes.get(sessionId)).toEqual([
+    {
+      id: 17,
+      result: { answers: { env: { answers: ["local"] }, tasks: { answers: ["UI\nunit"] } } },
+    },
+  ]);
+  expect((await client.call("_kite/session/status", { sessionId })).state).toBe("working");
+  ask();
+  await expect(send()).rejects.toThrow("expired");
+  expect(f.writes.get(sessionId)?.length).toBe(1);
+  f.finish(sessionId);
+  client.close();
+});
+
+test("async child questions are answered on the live turn or continued once after completion", async () => {
+  const f = controlFixture(),
+    client = await f.client(),
+    parent = { machine: "caller", sessionId: "parent" };
+  const sessionId = string(
+    (
+      await client.call("session/new", {
+        cwd: f.root,
+        mcpServers: [],
+        _meta: {
+          kite: {
+            provider: "antigravity",
+            controlPlaneVersion: 2,
+            delegation: { parent, policy: "strict" },
+          },
+        },
+      })
+    ).sessionId,
+  );
+  const started = await client.call("_kite/session/submit", { sessionId, prompt: f.prompt });
+  const run = f.runs.get(sessionId);
+  const ask = (id: string, providerTool: string) =>
+    run?.send({
+      method: "item/completed",
+      params: {
+        item: {
+          type: "agentMessage",
+          delivery: "async",
+          providerTool,
+          id,
+          questions: [{ title: "Which?", options: ["A", "B"] }],
+        },
+      },
+    });
+  const status = () => client.call("_kite/session/status", { sessionId });
+  const answer = (questionId: Json | undefined) =>
+    client.call("_kite/session/answer", { parent, sessionId, questionId, answers: ["A"] });
+  ask("resolved", "ask_question");
+  run?.send({
+    method: "item/completed",
+    params: { item: { type: "commandExecution", id: "resolved" } },
+  });
+  expect((await status()).state).toBe("working");
+  ask("call-1", "ask_question");
+  const live = object((await status()).pendingInteraction);
+  await answer(live.questionId);
+  expect(f.steers).toHaveLength(1);
+  expect(f.steers[0]).toMatchObject({ expectedTurnId: started.turnId });
+  expect(string(object(array(object(f.steers[0]).input)[0]).text)).toContain(
+    JSON.stringify(JSON.stringify(["ask_question", "call-1", 0])),
+  );
+  ask("call-1", "ask_question");
+  expect((await status()).state).toBe("working");
+  await expect(answer(live.questionId)).rejects.toThrow("expired");
+  ask("call-2", "request_user_input_async");
+  f.finish(sessionId);
+  const waiting = await status();
+  expect(waiting.state).toBe("waiting_question");
+  expect(await client.call("_kite/session/release", { sessionId })).toMatchObject({
+    released: false,
+    reason: "pending_question",
+  });
+  const saved = object(waiting.pendingInteraction);
+  expect(saved.question).toBe("Which?");
+  const next = await answer(saved.questionId);
+  expect(next.turnId).not.toBe(started.turnId);
+  expect(next.state).toBe("working");
+  expect(string(object(array(object(f.runs.get(sessionId)?.params).input)[0]).text)).toContain(
+    JSON.stringify(JSON.stringify(["request_user_input_async", "call-2", 0])),
+  );
+  await expect(answer(saved.questionId)).rejects.toThrow("expired");
+  f.finish(sessionId);
+  expect((await status()).state).toBe("idle");
+  await expect(answer(saved.questionId)).rejects.toThrow("expired");
+  client.close();
+});
+
+test("nested reviews need no human endpoint and only the immediate parent relays a decision", async () => {
+  const f = controlFixture({ humanAvailable: false }),
+    client = await f.client();
+  const caller = (sessionId: string) => ({ machine: "fixture", sessionId, provider: "codex" });
+  const start = async (parent?: ReturnType<typeof caller>) => {
+    const sessionId = string(
+      (
+        await client.call("session/new", {
+          cwd: f.root,
+          mcpServers: [],
+          _meta: {
+            kite: {
+              provider: "codex",
+              controlPlaneVersion: 2,
+              delegation: { parent, policy: "human_in_the_loop" },
+            },
+          },
+        })
+      ).sessionId,
+    );
+    await client.call("_kite/session/submit", { sessionId, prompt: f.prompt });
+    return sessionId;
+  };
+  await expect(start()).rejects.toThrow("reachable Kite host");
+  const root = caller("root"),
+    middle = await start(root),
+    leaf = await start(caller(middle));
+  const status = (sessionId: string) => client.call("_kite/session/status", { sessionId });
+  const request = (decisions: string[]) =>
+    f.runs.get(leaf)?.send({
+      id: 42,
+      method: "item/commandExecution/requestApproval",
+      params: {
+        command: "bun test",
+        cwd: f.root,
+        availableDecisions: decisions,
+        toolInput: { scope: "unit" },
+      },
+    });
+  request(["accept", "decline"]);
+  const approval = object((await status(leaf)).pendingInteraction);
+  expect(approval).toMatchObject({
+    kind: "approval",
+    details: { command: "bun test", cwd: f.root, toolInput: { scope: "unit" } },
+  });
+  expect((await status(middle)).state).toBe("working");
+  const decide = (
+    parent: ReturnType<typeof caller>,
+    approvalId: Json | undefined,
+    decision: string,
+  ) => client.call("_kite/session/decide", { sessionId: leaf, parent, approvalId, decision });
+  await expect(decide(root, approval.approvalId, "accept")).rejects.toThrow("immediate parent");
+  await expect(decide(caller(middle), approval.approvalId, "acceptForSession")).rejects.toThrow(
+    "not offered",
+  );
+  expect(f.writes.get(leaf)).toEqual([]);
+  // The middle session asks its own clarification, then relays the answer.
+  f.runs.get(middle)?.send({
+    id: "clarify",
+    method: "item/tool/requestUserInput",
+    params: { questions: [{ id: "scope", question: "Are unit tests in scope?" }] },
+  });
+  const form = object((await status(middle)).pendingInteraction);
+  expect(form.kind).toBe("question");
+  await client.call("_kite/session/answer", {
+    sessionId: middle,
+    parent: root,
+    questionId: form.questionId,
+    answers: ["yes"],
+  });
+  expect(f.writes.get(middle)).toEqual([
+    { id: "clarify", result: { answers: { scope: { answers: ["yes"] } } } },
+  ]);
+  expect(f.writes.get(leaf)).toEqual([]);
+  expect(await decide(caller(middle), approval.approvalId, "accept")).toMatchObject({
+    decided: true,
+  });
+  expect((await status(leaf)).state).toBe("working");
+  request(["decline"]);
+  const next = object((await status(leaf)).pendingInteraction);
+  await expect(decide(caller(middle), approval.approvalId, "accept")).rejects.toThrow("expired");
+  await expect(decide(caller(middle), next.approvalId, "accept")).rejects.toThrow("not offered");
+  await decide(caller(middle), next.approvalId, "decline");
+  expect(f.writes.get(leaf)).toEqual([
+    { id: 42, result: { decision: "accept" } },
+    { id: 42, result: { decision: "decline" } },
+  ]);
+  f.finish(leaf);
+  f.finish(middle);
+  client.close();
 });

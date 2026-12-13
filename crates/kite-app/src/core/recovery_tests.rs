@@ -30,22 +30,48 @@ async fn until(mut check: impl FnMut() -> bool) {
     .await
     .expect("recovery condition timed out");
 }
-fn finish(
+fn finish_status(
     session: &mut ServerSession,
     channel: ChannelId,
+    status: u32,
     bytes: Vec<u8>,
 ) -> Result<(), russh::Error> {
     if !bytes.is_empty() {
         session.data(channel, bytes)?;
     }
-    session.exit_status_request(channel, 0)?;
+    session.exit_status_request(channel, status)?;
     session.eof(channel)?;
     session.close(channel)
 }
+fn finish(
+    session: &mut ServerSession,
+    channel: ChannelId,
+    bytes: Vec<u8>,
+) -> Result<(), russh::Error> {
+    finish_status(session, channel, 0, bytes)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeerMode {
+    CoreBridge,
+    HerdrCore,
+    NoHerdr,
+    SessionHandoff,
+}
 struct Peer {
+    mode: PeerMode,
     catalog: Value,
     seen: Arc<Mutex<Vec<String>>>,
+    push_registrations: Arc<Mutex<Vec<Value>>>,
+    worktree_requests: Arc<Mutex<Vec<Value>>>,
+    catalog_writes: Arc<Mutex<Vec<Value>>>,
+    prompt_sends: Arc<Mutex<Vec<String>>>,
+    opened_handoff: bool,
     pending: BTreeMap<ChannelId, Vec<u8>>,
+    push_channels: BTreeSet<ChannelId>,
+    worktree_create_channels: BTreeSet<ChannelId>,
+    worktree_remove_channels: BTreeSet<ChannelId>,
+    catalog_write_channels: BTreeSet<ChannelId>,
+    probe_channels: BTreeSet<ChannelId>,
     reject_auth: bool,
     blocked_catalog: Arc<AtomicBool>,
 }
@@ -78,46 +104,299 @@ impl server::Handler for Peer {
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).to_string();
         lock(&self.seen).push(command.clone());
-        assert!(
-            ![
+        let forbidden: &[&str] = match self.mode {
+            PeerMode::CoreBridge => &[
                 "session-open",
                 "catalog-write",
                 "agent.start",
                 "workspace.create",
-                "turn/start"
-            ]
-            .iter()
-            .any(|s| command.contains(s)),
+                "turn/start",
+            ],
+            PeerMode::HerdrCore | PeerMode::NoHerdr => &[
+                "session-open",
+                "agent.start",
+                "workspace.create",
+                "turn/start",
+            ],
+            PeerMode::SessionHandoff => &[],
+        };
+        assert!(
+            !forbidden.iter().any(|s| command.contains(s)),
             "recovery replayed work: {command}"
         );
         session.channel_success(channel)?;
         if command.contains("catalog-read") && self.blocked_catalog.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if command.contains("herdr-api") {
+        if command.contains("catalog-write") && self.mode != PeerMode::CoreBridge {
+            self.pending.insert(channel, vec![]);
+            self.catalog_write_channels.insert(channel);
+            return Ok(());
+        }
+        if command.contains("terminal-api") {
             self.pending.insert(channel, vec![]);
             return Ok(());
         }
+        if command.contains("push-register") {
+            self.pending.insert(channel, vec![]);
+            self.push_channels.insert(channel);
+            return Ok(());
+        }
+        if command.contains("worktrees create") {
+            self.pending.insert(channel, vec![]);
+            self.worktree_create_channels.insert(channel);
+            return Ok(());
+        }
+        if command.contains("worktrees remove") {
+            self.pending.insert(channel, vec![]);
+            self.worktree_remove_channels.insert(channel);
+            return Ok(());
+        }
+        if command == "/bin/sh -s" && self.mode != PeerMode::CoreBridge {
+            self.pending.insert(channel, vec![]);
+            self.probe_channels.insert(channel);
+            return Ok(());
+        }
         let output = if command.ends_with("api-version") {
-            json!({"api":1,"backendProtocol":5,"harnessApi":2}).to_string()
+            match self.mode {
+                PeerMode::CoreBridge => json!({
+                    "api": 1,
+                    "backendProtocol": 6,
+                    "harnessApi": 2,
+                    "worktreeApi": 1,
+                    "terminalBackend": "herdr_core", "terminalBridgeApi":2
+                })
+                .to_string(),
+                PeerMode::HerdrCore | PeerMode::SessionHandoff => json!({
+                    "api": 1,
+                    "backendProtocol": 6,
+                    "harnessApi": 2,
+                    "worktreeApi": 1,
+                    "terminalBackend": "herdr_core", "terminalBridgeApi": 2
+                })
+                .to_string(),
+                PeerMode::NoHerdr => json!({
+                    "api": 1,
+                    "backendProtocol": 6,
+                    "harnessApi": 2,
+                    "worktreeApi": 1,
+                    "terminalBackend": "none", "terminalBridgeApi": 2,
+                    "configurationApi": 2,
+                    "configuration": {
+                        "terminal": { "executable": null },
+                        "sunshine": null
+                    }
+                })
+                .to_string(),
+            }
         } else if command == "/bin/sh -s" {
-            "path=/owned/herdr\ncapability=herdr-api-bridge-v1\nversion=fixture\n".into()
+            "path=/owned/herdr-core\ncapability=herdr-core-cli-v1\nversion=hc 0.1.23\n".into()
+        } else if command.contains("session-handoff-brief") {
+            json!({
+                "session_id": "a".repeat(32),
+                "title": "Original conversation",
+                "provider": "codex",
+                "cwd": "/home/fixture/Kite",
+                "git_workspace": {
+                    "repo_name": "Kite",
+                    "repo_root": "/home/fixture/Kite",
+                    "branch": "feat/wave3",
+                    "linked": true,
+                    "write_locked": false
+                },
+                "git_status_summary": "M crates/kite-app/src/core.rs",
+                "git_diff_stat": "1 file changed, 20 insertions(+)",
+                "recent_summary": "User: prepare wave 3\nAssistant: contract locked",
+                "suggested_prompt": "Continue Wave 3 handoff implementation from feat/wave3.",
+                "captured_ms": 1733640000123i64
+            })
+            .to_string()
+        } else if command.contains("session-open") && self.mode == PeerMode::SessionHandoff {
+            self.opened_handoff = true;
+            let reference = json!({
+                "source": "kite:claude",
+                "agent": "claude",
+                "kind": "id",
+                "value": "claude-handoff-1"
+            });
+            if let Some(sessions) = self.catalog["sessions"].as_array_mut()
+                && let Some(record) = sessions
+                    .iter_mut()
+                    .find(|r| r["id"].as_str().is_some_and(|id| command.contains(id)))
+            {
+                record["reference"] = reference.clone();
+                record["terminal_id"] = "hc:t9".into();
+                record["pane_id"] = "hc:t9".into();
+            }
+            json!({
+                "agent": {
+                    "terminal_id": "hc:t9",
+                    "name": "Claude",
+                    "agent": "claude",
+                    "title": "Handoff",
+                    "agent_status": "idle",
+                    "workspace_id": "default",
+                    "tab_id": "default:t9",
+                    "pane_id": "hc:t9",
+                    "cwd": "/home/fixture/Kite",
+                    "revision": 1,
+                    "launch_pending": false,
+                    "interactive_ready": true,
+                    "state_change_seq": 1,
+                    "agent_session": reference
+                }
+            })
+            .to_string()
+        } else if command.contains("worktrees list") {
+            json!({
+                "roots": ["/home/fixture/workspace"],
+                "repos": [{
+                    "repo_root": "/home/fixture/workspace/Kite",
+                    "repo_name": "Kite",
+                    "worktrees": [{
+                        "path": "/home/fixture/workspace/Kite",
+                        "branch": "main",
+                        "head_sha": "e494561",
+                        "linked": false,
+                        "dirty": false,
+                        "active_session_ids": ["a".repeat(32)],
+                        "write_locked_by": null
+                    }]
+                }]
+            })
+            .to_string()
+        } else if command.contains("desktop-handoff") {
+            json!({
+                "available": true,
+                "backend": "x11",
+                "display": ":10",
+                "active_window": {
+                    "id": "0x1",
+                    "title": "Kite Workspace",
+                    "x": 0,
+                    "y": 0,
+                    "width": 1280,
+                    "height": 720
+                },
+                "width": 1280,
+                "height": 720,
+                "screenshot_png_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                "screenshot_sha256": "b".repeat(64),
+                "captured_ms": 1733640000000i64
+            })
+            .to_string()
         } else if command.contains("catalog-read") {
             self.catalog.to_string()
         } else if command.ends_with("harness-scan") {
-            json!({"providers":[],"agents":[]}).to_string()
+            if self.mode == PeerMode::NoHerdr {
+                json!({
+                    "providers": [{
+                        "id": "antigravity",
+                        "managed_chat": true,
+                        "models": true,
+                        "attachments": true,
+                        "skills": false,
+                        "usage": true,
+                        "pause": false,
+                        "terminal": false,
+                        "release": true
+                    }],
+                    "agents": [{
+                        "terminal_id": "kite-harness-antigravity-1",
+                        "name": "Antigravity",
+                        "agent": "antigravity",
+                        "title": "Harness task",
+                        "agent_status": "idle",
+                        "workspace_id": "kite-harness",
+                        "tab_id": "kite-harness:1",
+                        "pane_id": "kite-harness-antigravity-1",
+                        "cwd": "/home/fixture/workspace/Kite",
+                        "revision": 1,
+                        "launch_pending": false,
+                        "interactive_ready": true,
+                        "state_change_seq": 1,
+                        "agent_session": {
+                            "source": "kite:harness",
+                            "agent": "antigravity",
+                            "kind": "id",
+                            "value": "00000000-0000-0000-0000-000000000001"
+                        }
+                    }]
+                })
+                .to_string()
+            } else if self.mode == PeerMode::SessionHandoff {
+                json!({
+                    "providers": [
+                        {
+                            "id": "claude",
+                            "managed_chat": false,
+                            "models": false,
+                            "attachments": false,
+                            "skills": false,
+                            "usage": true,
+                            "pause": false,
+                            "terminal": true,
+                            "release": true
+                        },
+                        {
+                            "id": "codex",
+                            "managed_chat": true,
+                            "models": true,
+                            "attachments": true,
+                            "skills": true,
+                            "usage": true,
+                            "pause": false,
+                            "terminal": true,
+                            "release": true
+                        }
+                    ],
+                    "agents": []
+                })
+                .to_string()
+            } else {
+                json!({"providers":[],"agents":[]}).to_string()
+            }
         } else if command.ends_with("account-usage") {
-            json!([crate::ProviderAccountUsage {
-                provider: "codex".into(),
-                usage: crate::AccountUsage {
-                    status: crate::UsageStatus::Ready,
-                    plan: Some("fixture-plan".into()),
-                    ..Default::default()
+            json!([
+                AccountUsageRow {
+                    provider: "codex".into(),
+                    account_label: Some("Work Pro".into()),
+                    usage: crate::AccountUsage {
+                        status: crate::UsageStatus::Ready,
+                        plan: Some("fixture-plan".into()),
+                        ..Default::default()
+                    },
                 },
-            }])
+                AccountUsageRow {
+                    provider: "claude".into(),
+                    account_label: Some("Personal Max".into()),
+                    usage: crate::AccountUsage {
+                        status: crate::UsageStatus::Unavailable,
+                        unavailable: crate::UsageUnavailable::NoData,
+                        plan: Some("max".into()),
+                        ..Default::default()
+                    },
+                },
+            ])
             .to_string()
         } else if command.contains("session-facts") {
-            json!({"facts":[]}).to_string()
+            json!({
+                "facts": [{
+                    "session_id": "a".repeat(32),
+                    "thread": "",
+                    "controls": "",
+                    "controls_known": false,
+                    "interaction": null,
+                    "git_workspace": {
+                        "repo_name": "Kite",
+                        "repo_root": "/home/fixture/workspace/Kite",
+                        "branch": "feat/wave2",
+                        "linked": true,
+                        "write_locked": false
+                    }
+                }]
+            })
+            .to_string()
         } else if command.contains("notifications") {
             json!({"version":1,"node_id":"fixture","cursor":"","events":[]}).to_string()
         } else {
@@ -135,15 +414,137 @@ impl server::Handler for Peer {
             return Ok(());
         };
         buffer.extend_from_slice(bytes);
+        if self.probe_channels.contains(&channel) {
+            let script = String::from_utf8_lossy(buffer).to_string();
+            if !script.contains("exit 127") {
+                return Ok(());
+            }
+            self.probe_channels.remove(&channel);
+            if matches!(self.mode, PeerMode::HerdrCore | PeerMode::SessionHandoff)
+                && script.contains("herdr-core-cli-v1")
+            {
+                return finish(
+                    session,
+                    channel,
+                    b"path=/owned/herdr-core\ncapability=herdr-core-cli-v1\nversion=hc 0.1.23\n"
+                        .to_vec(),
+                );
+            }
+            return finish_status(session, channel, 127, Vec::new());
+        }
+        if self.catalog_write_channels.contains(&channel) {
+            if let Ok(mut written) = serde_json::from_slice::<Value>(buffer) {
+                self.catalog_write_channels.remove(&channel);
+                let next_rev = written["revision"].as_u64().unwrap_or(1) + 1;
+                written["revision"] = next_rev.into();
+                self.catalog = written.clone();
+                lock(&self.catalog_writes).push(written.clone());
+                return finish(session, channel, written.to_string().into_bytes());
+            }
+            return Ok(());
+        }
         if !buffer.contains(&b'\n') {
             return Ok(());
         }
         let request: Value = serde_json::from_slice(buffer).unwrap();
+        if self.worktree_create_channels.remove(&channel) {
+            lock(&self.worktree_requests).push(request.clone());
+            let branch = request["branch"].as_str().unwrap_or("feat/new");
+            let path = request["path"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("/home/fixture/workspace/Kite-{branch}"));
+            return finish(
+                session,
+                channel,
+                format!(
+                    "{}\n",
+                    json!({
+                        "worktree": {
+                            "path": path,
+                            "branch": branch,
+                            "head_sha": "abcdef1",
+                            "linked": true,
+                            "dirty": false,
+                            "active_session_ids": [],
+                            "write_locked_by": null
+                        }
+                    })
+                )
+                .into_bytes(),
+            );
+        }
+        if self.worktree_remove_channels.remove(&channel) {
+            lock(&self.worktree_requests).push(request.clone());
+            let path = request["path"].as_str().unwrap_or("");
+            return finish(
+                session,
+                channel,
+                format!("{}\n", json!({"removed": true, "path": path})).into_bytes(),
+            );
+        }
+        if self.push_channels.remove(&channel) {
+            lock(&self.push_registrations).push(request.clone());
+            let channel_name = request["channel"].as_str().unwrap_or("fcm");
+            let privacy_mode = request["privacy_mode"].as_str().unwrap_or("generic");
+            let registered = if channel_name == "fcm" {
+                request["token"].is_string()
+            } else {
+                request["endpoint"].is_string()
+            };
+            let configured = channel_name != "fcm";
+            return finish(
+                session,
+                channel,
+                format!(
+                    "{}\n",
+                    json!({
+                        "configured": configured,
+                        "registered": registered,
+                        "channel": channel_name,
+                        "privacy_mode": privacy_mode
+                    })
+                )
+                .into_bytes(),
+            );
+        }
         let method = request["method"].as_str().unwrap();
         lock(&self.seen).push(method.into());
         let result = match method {
-            "ping" => json!({"type":"pong","version":"fixture"}),
-            "agent.list" => json!({"type":"agent_list","agents":[]}),
+            "agent.list" => {
+                let mut agents = Vec::new();
+                if matches!(self.mode, PeerMode::HerdrCore | PeerMode::SessionHandoff) {
+                    agents.extend([
+                        json!({
+                            "terminal_id":"hc:t1", "pane_id":"hc:t1", "tab_id":"hc:t1", "workspace_id":"hc",
+                            "name":"hc_codex", "agent":"codex", "title":"Codex", "cwd":"/home/fixture/Kite",
+                            "agent_status":"blocked", "revision":3, "interactive_ready":true,
+                            "agent_session":{"source":"kite:codex", "agent":"codex", "kind":"id", "value":"hc-thread-1"}
+                        }),
+                        json!({
+                            "terminal_id":"hc:t2", "pane_id":"hc:t2", "tab_id":"hc:t2", "workspace_id":"hc",
+                            "name":"plain_shell", "cwd":"/tmp", "agent_status":"idle", "revision":0
+                        }),
+                    ]);
+                }
+                if self.opened_handoff {
+                    agents.push(json!({
+                        "terminal_id":"hc:t9", "pane_id":"hc:t9", "tab_id":"hc:t9", "workspace_id":"hc",
+                        "name":"hc_claude", "agent":"claude", "title":"Claude", "cwd":"/home/fixture/Kite",
+                        "agent_status":"idle", "revision":1, "interactive_ready":true,
+                        "agent_session":{"source":"kite:claude", "agent":"claude", "kind":"id", "value":"claude-handoff-1"}
+                    }));
+                }
+                json!({"type":"agent_list","agents":agents})
+            }
+            "agent.read" if self.mode == PeerMode::SessionHandoff => {
+                json!({"read":{"text":""}})
+            }
+            "agent.prompt" if self.mode == PeerMode::SessionHandoff => {
+                assert_eq!(request["params"]["target"], "hc:t9");
+                lock(&self.prompt_sends).push(request["params"]["text"].as_str().unwrap().into());
+                json!({"type":"ok"})
+            }
             method => panic!("recovery sent unexpected RPC {method}"),
         };
         finish(
@@ -159,11 +560,16 @@ pub(super) struct Fixture {
     secrets: Arc<Secrets>,
     listener: JoinHandle<()>,
     seen: Arc<Mutex<Vec<String>>>,
+    push_registrations: Arc<Mutex<Vec<Value>>>,
+    worktree_requests: Arc<Mutex<Vec<Value>>>,
     connections: Arc<AtomicU64>,
     blocked_catalog: Arc<AtomicBool>,
 }
 impl Fixture {
     pub(super) async fn new(reject_auth: bool) -> Self {
+        Self::with_mode(reject_auth, PeerMode::CoreBridge).await
+    }
+    async fn with_mode(reject_auth: bool, mode: PeerMode) -> Self {
         let key = kite_ssh::generate_ed25519("owned-recovery").unwrap();
         let secrets = Arc::new(Secrets {
             key: key.private_key_openssh.clone(),
@@ -185,8 +591,16 @@ impl Fixture {
         );
         let catalog = json!({"revision":1,"now_ms":1,"sessions":[record]});
         let seen = Arc::new(Mutex::new(vec![]));
+        let push_registrations = Arc::new(Mutex::new(vec![]));
+        let worktree_requests = Arc::new(Mutex::new(vec![]));
+        let catalog_writes = Arc::new(Mutex::new(vec![]));
+        let prompt_sends = Arc::new(Mutex::new(vec![]));
         let connections = Arc::new(AtomicU64::new(0));
         let seen_server = seen.clone();
+        let push_server = push_registrations.clone();
+        let worktree_server = worktree_requests.clone();
+        let catalog_writes_server = catalog_writes.clone();
+        let prompt_sends_server = prompt_sends.clone();
         let accepts = connections.clone();
         let server_catalog = catalog.clone();
         let blocked_catalog = Arc::new(AtomicBool::new(false));
@@ -196,9 +610,20 @@ impl Fixture {
                 let (socket, _) = listener.accept().await.unwrap();
                 accepts.fetch_add(1, Ordering::SeqCst);
                 let peer = Peer {
+                    mode,
                     catalog: server_catalog.clone(),
                     seen: seen_server.clone(),
+                    push_registrations: push_server.clone(),
+                    worktree_requests: worktree_server.clone(),
+                    catalog_writes: catalog_writes_server.clone(),
+                    prompt_sends: prompt_sends_server.clone(),
+                    opened_handoff: false,
                     pending: BTreeMap::new(),
+                    push_channels: BTreeSet::new(),
+                    worktree_create_channels: BTreeSet::new(),
+                    worktree_remove_channels: BTreeSet::new(),
+                    catalog_write_channels: BTreeSet::new(),
+                    probe_channels: BTreeSet::new(),
                     reject_auth,
                     blocked_catalog: server_block.clone(),
                 };
@@ -226,7 +651,10 @@ impl Fixture {
                     host: "127.0.0.1".into(),
                     port,
                     username: "fixture".into(),
-                    herdr_path: Some("/owned/herdr".into()),
+                    terminal_path: match mode {
+                        PeerMode::CoreBridge => Some("/owned/herdr-core".into()),
+                        PeerMode::HerdrCore | PeerMode::NoHerdr | PeerMode::SessionHandoff => None,
+                    },
                     stream_host: None,
                     sunshine_port: 47989,
                 }),
@@ -247,6 +675,8 @@ impl Fixture {
             secrets,
             listener,
             seen,
+            push_registrations,
+            worktree_requests,
             connections,
             blocked_catalog,
         }
@@ -476,4 +906,627 @@ async fn a_recreated_process_restores_only_the_requested_connection_and_auth_fai
     assert_eq!(f.connections.load(Ordering::SeqCst), accepted);
     next.disconnect().await.unwrap();
     f.stop().await;
+}
+
+struct RecordingMediaSink {
+    takeover: AtomicBool,
+    takeover_enables: AtomicU64,
+}
+impl RecordingMediaSink {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            takeover: AtomicBool::new(false),
+            takeover_enables: AtomicU64::new(0),
+        })
+    }
+}
+impl MediaSink for RecordingMediaSink {
+    fn configure_audio(&self, _: kite_stream::AudioFormat) {}
+    fn submit_audio(&self, _: &[u8]) {}
+    fn supports(&self, _: kite_stream::VideoFormat) -> bool {
+        true
+    }
+    fn configure(&self, _: kite_stream::VideoFormat) -> bool {
+        true
+    }
+    fn submit(&self, _: &[u8], _: kite_stream::FrameInfo) -> bool {
+        true
+    }
+    fn set_input(&self, _: Option<Arc<dyn kite_stream::InputSender>>) {}
+    fn rendered_frames(&self) -> u64 {
+        1
+    }
+    fn failure_code(&self) -> i32 {
+        0
+    }
+    fn set_takeover(&self, enabled: bool) {
+        self.takeover.store(enabled, Ordering::SeqCst);
+        if enabled {
+            self.takeover_enables.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    fn stop(&self) {}
+}
+
+#[tokio::test]
+async fn desktop_auto_resumes_in_watch_only_mode_and_clears_stale_sync_errors_on_reconnect() {
+    let f = Fixture::new(false).await;
+    f.core.restore_connection().await.unwrap();
+    until(|| f.core.snapshot().connection == ConnectionPhase::Connected).await;
+
+    // Simulate an active streaming desktop with takeover enabled AND a stale history failure banner.
+    let sink = RecordingMediaSink::new();
+    f.core.desktop_wanted.store(true, Ordering::SeqCst);
+    *lock(&f.core.media) = Some(sink.clone());
+    f.core.update(|s| s.desktop.phase = DesktopPhase::Streaming);
+    f.core.set_takeover(true).await.unwrap();
+    assert!(sink.takeover.load(Ordering::SeqCst));
+    assert_eq!(sink.takeover_enables.load(Ordering::SeqCst), 1);
+
+    let key = ConversationKey::new("host", "a".repeat(32));
+    f.core.update_live(&key, |live| {
+        live.history_status.failed = true;
+        live.history_status.details = "transient transport drop".into();
+    });
+    assert!(f.core.snapshot().history_status.failed);
+
+    let gen_before = f.core.generation.load(Ordering::SeqCst);
+    let desktop_gen_before = f.core.desktop_generation.load(Ordering::SeqCst);
+    let old = f.core.connection().unwrap();
+    old.ssh.close().await.unwrap();
+    f.core.network_changed(true);
+
+    // Wait for automatic reconnect and automatic watch-only desktop resume.
+    until(|| {
+        f.core.generation.load(Ordering::SeqCst) > gen_before
+            && f.core.snapshot().connection == ConnectionPhase::Connected
+            && f.core.desktop_generation.load(Ordering::SeqCst) > desktop_gen_before
+    })
+    .await;
+
+    let recovered = f.core.snapshot();
+    // Takeover MUST NEVER be auto-enabled on reconnect!
+    assert!(!recovered.desktop.takeover);
+    assert!(!sink.takeover.load(Ordering::SeqCst));
+    assert_eq!(
+        sink.takeover_enables.load(Ordering::SeqCst),
+        1,
+        "reconnect must never re-enable takeover"
+    );
+    assert!(f.core.desktop_wanted.load(Ordering::SeqCst));
+    // Stale history failure cleared cleanly without manual retry_history().
+    assert!(!recovered.history_status.failed);
+    assert!(recovered.history_status.details.is_empty());
+    // Cached conversation retained.
+    assert_eq!(
+        recovered.conversation[0].text(),
+        "Cached original conversation"
+    );
+
+    // Explicit stop_desktop clears intent so a subsequent reconnect will NOT auto-resume desktop.
+    f.core.stop_desktop().await.unwrap();
+    assert!(!f.core.desktop_wanted.load(Ordering::SeqCst));
+    assert!(lock(&f.core.media).is_none());
+    let gen_before_second = f.core.generation.load(Ordering::SeqCst);
+    f.core.connection().unwrap().ssh.close().await.unwrap();
+    f.core.network_changed(true);
+    until(|| {
+        f.core.generation.load(Ordering::SeqCst) > gen_before_second
+            && f.core.snapshot().connection == ConnectionPhase::Connected
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        f.core.desktop_job.lock().await.is_none(),
+        "explicit stop_desktop must prevent auto-resume on later reconnect"
+    );
+    assert!(lock(&f.core.media).is_none());
+    assert_eq!(f.core.snapshot().desktop.phase, DesktopPhase::Idle);
+    assert!(!f.core.snapshot().desktop.takeover);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn capture_desktop_handoff_and_zero_gms_push_register_match_wire_contracts() {
+    let f = Fixture::new(false).await;
+    f.core.restore_connection().await.unwrap();
+    until(|| f.core.snapshot().connection == ConnectionPhase::Connected).await;
+
+    let handoff = f.core.capture_desktop_handoff("host".into()).await.unwrap();
+    assert_eq!(handoff.host_id, "host");
+    assert!(handoff.available);
+    assert_eq!(handoff.backend, "x11");
+    assert_eq!(handoff.display.as_deref(), Some(":10"));
+    assert_eq!(
+        handoff.active_window_title.as_deref(),
+        Some("Kite Workspace")
+    );
+    assert_eq!((handoff.width, handoff.height), (1280, 720));
+    assert!(
+        handoff
+            .screenshot_png
+            .as_deref()
+            .is_some_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n"))
+    );
+    assert_eq!(handoff.screenshot_sha256, Some("b".repeat(64)));
+    assert_eq!(handoff.captured_ms, 1733640000000);
+    // Handoff must NEVER auto-send chat messages or touch turn/start.
+    assert!(
+        lock(&f.seen)
+            .iter()
+            .all(|cmd| !cmd.contains("turn/start") && !cmd.contains("prompt"))
+    );
+    // Wrong host rejected cleanly.
+    assert!(
+        f.core
+            .capture_desktop_handoff("other".into())
+            .await
+            .is_err()
+    );
+
+    // Zero-GMS ntfy registration matches exact host wire contract.
+    let status = f
+        .core
+        .register_push_channel(PushRegistrationRequest {
+            device_id: "android-dev".into(),
+            channel: PushChannel::Ntfy,
+            token: None,
+            project_id: String::new(),
+            endpoint: Some("https://ntfy.sh/kite-alerts".into()),
+            privacy_mode: PushPrivacyMode::Generic,
+        })
+        .await
+        .unwrap();
+    assert!(status.configured);
+    assert!(status.registered);
+    assert_eq!(status.channel, PushChannel::Ntfy);
+    assert_eq!(status.privacy_mode, PushPrivacyMode::Generic);
+
+    // UnifiedPush revoke.
+    let revoke = f
+        .core
+        .register_push_channel(PushRegistrationRequest {
+            device_id: "android-dev".into(),
+            channel: PushChannel::UnifiedPush,
+            token: None,
+            project_id: String::new(),
+            endpoint: None,
+            privacy_mode: PushPrivacyMode::Labels,
+        })
+        .await
+        .unwrap();
+    assert!(revoke.configured);
+    assert!(!revoke.registered);
+    assert_eq!(revoke.channel, PushChannel::UnifiedPush);
+    assert_eq!(revoke.privacy_mode, PushPrivacyMode::Labels);
+
+    let recorded = lock(&f.push_registrations).clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0]["channel"], "ntfy");
+    assert_eq!(recorded[0]["endpoint"], "https://ntfy.sh/kite-alerts");
+    assert_eq!(recorded[1]["channel"], "unifiedpush");
+    assert!(recorded[1]["endpoint"].is_null());
+    assert_eq!(recorded[1]["privacy_mode"], "labels");
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn herdr_free_host_connects_cleanly_runs_harness_worktrees_and_persists_git_workspace() {
+    let f = Fixture::with_mode(false, PeerMode::NoHerdr).await;
+    f.core.restore_connection().await.unwrap();
+    until(|| {
+        let s = f.core.snapshot();
+        s.connection == ConnectionPhase::Connected
+            && s.sessions.iter().any(|row| row.git_workspace.is_some())
+    })
+    .await;
+
+    let snapshot = f.core.snapshot();
+    assert_eq!(snapshot.terminal_backend, TerminalBackendKind::None);
+    assert!(snapshot.terminal_path.is_none());
+    assert!(snapshot.terminal_version.is_none());
+    assert!(snapshot.failure.is_none());
+    assert_eq!(snapshot.providers.len(), 1);
+    assert_eq!(snapshot.providers[0].id, "antigravity");
+    assert_eq!(snapshot.agents.len(), 1);
+    assert_eq!(snapshot.agents[0].terminal_id, "kite-harness-antigravity-1");
+    assert!(
+        lock(&f.seen)
+            .iter()
+            .any(|cmd| cmd.contains("session-facts --terminal-path 'none'")),
+        "Herdr-free host should pass --terminal-path 'none' to session-facts"
+    );
+
+    let session = snapshot
+        .sessions
+        .iter()
+        .find(|row| row.id == "a".repeat(32))
+        .unwrap();
+    let gw = session.git_workspace.as_ref().unwrap();
+    assert_eq!(gw.repo_name, "Kite");
+    assert_eq!(gw.branch, "feat/wave2");
+    assert!(gw.linked);
+
+    // Worktrees list / create / remove over SSH on Herdr-free host.
+    let inventory = f.core.list_worktrees("host".into()).await.unwrap();
+    assert_eq!(inventory.host_id, "host");
+    assert_eq!(inventory.repos.len(), 1);
+    assert_eq!(inventory.repos[0].repo_name, "Kite");
+
+    let created = f
+        .core
+        .create_worktree(
+            "host".into(),
+            CreateWorktreeRequest {
+                repo_root: "/home/fixture/workspace/Kite".into(),
+                branch: "feat/new-wt".into(),
+                base_ref: Some("origin/main".into()),
+                path: Some("/home/fixture/workspace/Kite-new".into()),
+                create_branch: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.path, "/home/fixture/workspace/Kite-new");
+    assert_eq!(created.branch, "feat/new-wt");
+
+    f.core
+        .remove_worktree(
+            "host".into(),
+            "/home/fixture/workspace/Kite-new".into(),
+            false,
+        )
+        .await
+        .unwrap();
+    let reqs = lock(&f.worktree_requests).clone();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["create_branch"], true);
+    assert_eq!(reqs[1]["force"], false);
+
+    // Cached git_workspace survives disconnect & AppCore reopen.
+    f.core.disconnect_inner(false).await.unwrap();
+    let reopened = AppCore::with_auth(
+        f.secrets.clone(),
+        Arc::new(Silent),
+        AuthRegistry::loopback_for_test(),
+    );
+    reopened
+        .initialize(
+            f.directory.path().into(),
+            "reopened".into(),
+            LegacyImport {
+                source: "fixture".into(),
+                host: None,
+                trusted_keys: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let cached_session = reopened
+        .snapshot()
+        .sessions
+        .into_iter()
+        .find(|row| row.id == "a".repeat(32))
+        .unwrap();
+    assert_eq!(
+        cached_session
+            .git_workspace
+            .as_ref()
+            .map(|w| w.branch.as_str()),
+        Some("feat/wave2")
+    );
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn core_host_discovers_terminals_through_the_node() {
+    let f = Fixture::with_mode(false, PeerMode::HerdrCore).await;
+    f.core.restore_connection().await.unwrap();
+    until(|| {
+        let s = f.core.snapshot();
+        s.connection == ConnectionPhase::Connected && !s.agents.is_empty()
+    })
+    .await;
+
+    let snapshot = f.core.snapshot();
+    assert_eq!(snapshot.terminal_backend, TerminalBackendKind::HerdrCore);
+    assert_eq!(snapshot.terminal_path.as_deref(), Some("/owned/herdr-core"));
+    assert_eq!(snapshot.terminal_version.as_deref(), Some("hc 0.1.23"));
+    assert_eq!(snapshot.agents.len(), 2);
+    assert_eq!(snapshot.agents[0].terminal_id, "hc:t1");
+    assert_eq!(snapshot.agents[0].pane_id, "hc:t1");
+    assert_eq!(snapshot.agents[0].agent.as_deref(), Some("codex"));
+    assert_eq!(snapshot.agents[0].agent_status, "blocked");
+    assert_eq!(
+        snapshot.agents[0].cwd.as_deref(),
+        Some("/home/fixture/Kite")
+    );
+    assert_eq!(
+        snapshot.agents[0]
+            .agent_session
+            .as_ref()
+            .map(|r| (r.source.as_str(), r.value.as_str())),
+        Some(("kite:codex", "hc-thread-1"))
+    );
+    // Plain bash shell stays untagged (`agent = None`, `agent_status = "idle"`).
+    assert_eq!(snapshot.agents[1].terminal_id, "hc:t2");
+    assert_eq!(snapshot.agents[1].agent, None);
+    assert_eq!(snapshot.agents[1].agent_status, "idle");
+    assert_eq!(snapshot.agents[1].agent_session, None);
+    f.stop().await;
+}
+
+async fn spawn_handoff_peer(
+    key: &kite_ssh::KeyPair,
+) -> (
+    u16,
+    JoinHandle<()>,
+    Arc<Mutex<Vec<Value>>>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let config = Arc::new(server::Config {
+        keys: vec![PrivateKey::from_openssh(&key.private_key_openssh).unwrap()],
+        auth_rejection_time: Duration::ZERO,
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let record = kite_agent::sessions::Record::draft(
+        "a".repeat(32),
+        "codex".into(),
+        "Original conversation".into(),
+        Some("/home/fixture/Kite".into()),
+        1,
+    );
+    let catalog = json!({"revision":1,"now_ms":100,"sessions":[record]});
+    let seen = Arc::new(Mutex::new(vec![]));
+    let push_registrations = Arc::new(Mutex::new(vec![]));
+    let worktree_requests = Arc::new(Mutex::new(vec![]));
+    let catalog_writes = Arc::new(Mutex::new(vec![]));
+    let prompt_sends = Arc::new(Mutex::new(vec![]));
+    let blocked_catalog = Arc::new(AtomicBool::new(false));
+    let cw = catalog_writes.clone();
+    let ps = prompt_sends.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let peer = Peer {
+                mode: PeerMode::SessionHandoff,
+                catalog: catalog.clone(),
+                seen: seen.clone(),
+                push_registrations: push_registrations.clone(),
+                worktree_requests: worktree_requests.clone(),
+                catalog_writes: cw.clone(),
+                prompt_sends: ps.clone(),
+                opened_handoff: false,
+                pending: BTreeMap::new(),
+                push_channels: BTreeSet::new(),
+                worktree_create_channels: BTreeSet::new(),
+                worktree_remove_channels: BTreeSet::new(),
+                catalog_write_channels: BTreeSet::new(),
+                probe_channels: BTreeSet::new(),
+                reject_auth: false,
+                blocked_catalog: blocked_catalog.clone(),
+            };
+            let config = config.clone();
+            tokio::spawn(async move {
+                if let Ok(session) = server::run_stream(config, socket, peer).await {
+                    let _ = session.await;
+                }
+            });
+        }
+    });
+    (port, handle, catalog_writes, prompt_sends)
+}
+
+#[tokio::test]
+async fn cross_host_session_handoff_prepares_drafts_and_sends_once_when_explicitly_requested() {
+    let key = kite_ssh::generate_ed25519("handoff-test").unwrap();
+    let (src_port, src_listener, _src_writes, _src_sends) = spawn_handoff_peer(&key).await;
+    let (dst_port, dst_listener, dst_writes, dst_sends) = spawn_handoff_peer(&key).await;
+
+    let directory = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(Secrets {
+        key: key.private_key_openssh.clone(),
+    });
+    let client =
+        ClientCore::with_auth(secrets, Arc::new(Silent), AuthRegistry::loopback_for_test());
+    client
+        .initialize(
+            directory.path().into(),
+            "handoff-client".into(),
+            LegacyImport {
+                source: "fixture".into(),
+                host: None,
+                trusted_keys: vec![
+                    (
+                        format!("127.0.0.1:{src_port}"),
+                        key.public_key_openssh.clone(),
+                    ),
+                    (
+                        format!("127.0.0.1:{dst_port}"),
+                        key.public_key_openssh.clone(),
+                    ),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .save_host(Host {
+            id: "host-src".into(),
+            host: "127.0.0.1".into(),
+            port: src_port,
+            username: "fixture".into(),
+            terminal_path: None,
+            stream_host: None,
+            sunshine_port: 47989,
+        })
+        .await
+        .unwrap();
+    client
+        .save_host(Host {
+            id: "host-dst".into(),
+            host: "127.0.0.1".into(),
+            port: dst_port,
+            username: "fixture".into(),
+            terminal_path: None,
+            stream_host: None,
+            sunshine_port: 47989,
+        })
+        .await
+        .unwrap();
+
+    client.connect("host-src".into()).await.unwrap();
+    until(|| {
+        client.snapshot().host_connections.iter().any(|ws| {
+            ws.host_id == "host-src"
+                && ws.connection == ConnectionPhase::Connected
+                && !ws.sessions.is_empty()
+        })
+    })
+    .await;
+
+    let src_session_id = "a".repeat(32);
+    let brief = client
+        .prepare_session_handoff("host-src".into(), src_session_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(brief.source_host_id, "host-src");
+    assert_eq!(brief.source_session_id, src_session_id);
+    assert_eq!(brief.source_provider, "codex");
+    assert_eq!(brief.title, "Original conversation");
+    assert_eq!(
+        brief.git_workspace.as_ref().map(|w| w.branch.as_str()),
+        Some("feat/wave3")
+    );
+    assert_eq!(
+        brief.git_status_summary.as_deref(),
+        Some("M crates/kite-app/src/core.rs")
+    );
+    assert!(brief.suggested_prompt.contains("feat/wave3"));
+
+    // Disconnected target host is rejected cleanly.
+    let disconnected_err = client
+        .execute_session_handoff(ExecuteSessionHandoffRequest {
+            source_host_id: "host-src".into(),
+            source_session_id: src_session_id.clone(),
+            target_host_id: "host-dst".into(),
+            target_provider: "claude".into(),
+            target_cwd: Some("/home/fixture/Kite".into()),
+            title: None,
+            prompt: "Draft prompt".into(),
+            send_immediately: false,
+        })
+        .await;
+    assert!(disconnected_err.is_err());
+
+    // Connect target host and wait for provider discovery.
+    client.connect("host-dst".into()).await.unwrap();
+    until(|| {
+        client.snapshot().host_connections.iter().any(|ws| {
+            ws.host_id == "host-dst"
+                && ws.connection == ConnectionPhase::Connected
+                && ws.providers.iter().any(|p| p.id == "claude")
+        })
+    })
+    .await;
+
+    // Unsupported provider on target host is rejected cleanly.
+    let unsupported_err = client
+        .execute_session_handoff(ExecuteSessionHandoffRequest {
+            source_host_id: "host-src".into(),
+            source_session_id: src_session_id.clone(),
+            target_host_id: "host-dst".into(),
+            target_provider: "ply".into(),
+            target_cwd: None,
+            title: None,
+            prompt: "Draft prompt".into(),
+            send_immediately: false,
+        })
+        .await;
+    assert!(unsupported_err.is_err());
+
+    // Safe default (send_immediately = false): creates session with persisted handoff origin,
+    // selects (host-dst, new_session_id), returns initial_draft, and NEVER sends a turn.
+    let draft_result = client
+        .execute_session_handoff(ExecuteSessionHandoffRequest {
+            source_host_id: "host-src".into(),
+            source_session_id: src_session_id.clone(),
+            target_host_id: "host-dst".into(),
+            target_provider: "claude".into(),
+            target_cwd: Some("/home/fixture/Kite".into()),
+            title: Some("Handoff draft".into()),
+            prompt: "Review Wave 3 diff".into(),
+            send_immediately: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(draft_result.host_id, "host-dst");
+    assert!(!draft_result.session_id.is_empty());
+    assert_eq!(draft_result.initial_draft, "Review Wave 3 diff");
+    assert!(!draft_result.sent);
+    assert!(
+        lock(&dst_sends).is_empty(),
+        "draft handoff must never send a turn"
+    );
+
+    let snap = client.snapshot();
+    assert_eq!(snap.selected_host.as_deref(), Some("host-dst"));
+    assert_eq!(
+        snap.selected_session.as_deref(),
+        Some(draft_result.session_id.as_str())
+    );
+    let created = snap
+        .sessions
+        .iter()
+        .find(|s| s.id == draft_result.session_id)
+        .expect("handoff draft session present in snapshot");
+    let origin = created
+        .handoff
+        .as_ref()
+        .expect("handoff provenance persisted");
+    assert_eq!(origin.from_host_id.as_deref(), Some("host-src"));
+    assert_eq!(origin.from_session_id, src_session_id);
+    assert_eq!(origin.from_provider, "codex");
+    assert_eq!(origin.from_title.as_deref(), Some("Original conversation"));
+    assert!(origin.handed_off_at_ms > 0);
+    assert!(
+        lock(&dst_writes).iter().any(|cat| {
+            cat["sessions"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["id"] == draft_result.session_id
+                        && row["handoff"]["from_session_id"] == src_session_id
+                })
+            })
+        }),
+        "catalog-write must persist handoff origin on target host"
+    );
+
+    // Explicit opt-in (send_immediately = true): activates target session and submits prompt ONCE.
+    let immediate_result = client
+        .execute_session_handoff(ExecuteSessionHandoffRequest {
+            source_host_id: "host-src".into(),
+            source_session_id: src_session_id,
+            target_host_id: "host-dst".into(),
+            target_provider: "claude".into(),
+            target_cwd: Some("/home/fixture/Kite".into()),
+            title: Some("Handoff live".into()),
+            prompt: "Execute handoff turn once".into(),
+            send_immediately: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(immediate_result.host_id, "host-dst");
+    assert!(!immediate_result.session_id.is_empty());
+    assert!(immediate_result.initial_draft.is_empty());
+    assert!(immediate_result.sent);
+    let sends = lock(&dst_sends).clone();
+    assert_eq!(sends.len(), 1, "immediate handoff must submit exactly once");
+    assert!(sends[0].contains("Execute handoff turn once"));
+
+    client.disconnect_all().await.unwrap();
+    src_listener.abort();
+    dst_listener.abort();
 }

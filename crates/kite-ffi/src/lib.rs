@@ -33,16 +33,16 @@ pub enum KiteError {
     InvalidKey { details: String },
     #[error("connection: {details}")]
     Connection { details: String },
-    #[error("herdr not found")]
-    HerdrNotFound,
-    #[error("herdr unsupported at {path}")]
-    HerdrUnsupported { path: String, capability: String },
+    #[error("Herdr Core not found")]
+    TerminalNotFound,
+    #[error("unsupported Herdr Core at {path}")]
+    TerminalUnsupported { path: String, capability: String },
     #[error("probe: {details}")]
     Probe { details: String },
     #[error("storage: {details}")]
     Storage { details: String },
-    #[error("herdr API: {details}")]
-    HerdrApi { details: String },
+    #[error("terminal API: {details}")]
+    TerminalApi { details: String },
     #[error("stream: {details}")]
     Stream { details: String },
     #[error("invalid state: {details}")]
@@ -79,9 +79,9 @@ impl From<CheckError> for KiteError {
     fn from(e: CheckError) -> Self {
         match e {
             CheckError::Ssh(e) => e.into(),
-            CheckError::NotFound => Self::HerdrNotFound,
+            CheckError::NotFound => Self::TerminalNotFound,
             CheckError::Unsupported { path, capability } => {
-                Self::HerdrUnsupported { path, capability }
+                Self::TerminalUnsupported { path, capability }
             }
             other => Self::Probe {
                 details: other.to_string(),
@@ -93,14 +93,14 @@ impl From<AppError> for KiteError {
     fn from(e: AppError) -> Self {
         match e {
             AppError::Ssh(e) => e.into(),
-            AppError::Herdr(e) => e.into(),
+            AppError::TerminalProbe(e) => e.into(),
             AppError::Store(e) => Self::Storage {
                 details: e.to_string(),
             },
-            AppError::Api(e) => Self::HerdrApi {
+            AppError::Api(e) => Self::TerminalApi {
                 details: e.to_string(),
             },
-            AppError::AgentProcess(e) => Self::HerdrApi {
+            AppError::AgentProcess(e) => Self::TerminalApi {
                 details: e.to_string(),
             },
             AppError::Composer(e) => Self::InvalidState {

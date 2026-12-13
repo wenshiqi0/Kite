@@ -1119,8 +1119,8 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "hex",
- "kite-herdr",
  "kite-ssh",
+ "kite-terminal",
  "openssl",
  "rand",
  "russh",
@@ -1136,11 +1136,11 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "kite-agent",
- "kite-herdr",
  "kite-ssh",
  "kite-store",
  "kite-stream",
  "kite-telemetry",
+ "kite-terminal",
  "log",
  "roxmltree",
  "russh",
@@ -1177,20 +1177,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "uniffi",
-]
-
-[[package]]
-name = "kite-herdr"
-version = "0.1.0"
-dependencies = [
- "kite-ssh",
- "rand",
- "russh",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -1262,6 +1248,20 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "kite-terminal"
+version = "0.1.0"
+dependencies = [
+ "kite-ssh",
+ "rand",
+ "russh",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

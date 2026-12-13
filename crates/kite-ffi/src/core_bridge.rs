@@ -49,9 +49,27 @@ pub struct HostRecord {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub herdr_path: Option<String>,
+    pub terminal_path: Option<String>,
     pub stream_host: Option<String>,
     pub sunshine_port: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum TerminalBackendKind {
+    HerdrCore,
+    None,
+}
+impl From<kite_app::TerminalBackendKind> for TerminalBackendKind {
+    fn from(value: kite_app::TerminalBackendKind) -> Self {
+        match value {
+            kite_app::TerminalBackendKind::HerdrCore => Self::HerdrCore,
+            kite_app::TerminalBackendKind::None => Self::None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -62,6 +80,7 @@ pub struct HostRecord {
 pub struct HostConnectionInfo {
     pub host_id: String,
     pub connection: ConnectionStatus,
+    pub terminal_backend: TerminalBackendKind,
     pub resources: Option<HostResourcesInfo>,
     pub sessions: Vec<SessionInfo>,
     pub selected_session: Option<String>,
@@ -391,7 +410,7 @@ impl From<HostRecord> for kite_app::SavedHost {
             host: h.host,
             port: h.port,
             username: h.username,
-            herdr_path: h.herdr_path,
+            terminal_path: h.terminal_path,
             stream_host: h.stream_host,
             sunshine_port: h.sunshine_port,
         }
@@ -404,7 +423,7 @@ impl From<kite_app::SavedHost> for HostRecord {
             host: h.host,
             port: h.port,
             username: h.username,
-            herdr_path: h.herdr_path,
+            terminal_path: h.terminal_path,
             stream_host: h.stream_host,
             sunshine_port: h.sunshine_port,
         }
@@ -469,8 +488,8 @@ pub enum ConnectionStatus {
 pub enum ConnectionStep {
     Idle,
     Ssh,
-    HerdrDiscovery,
-    HerdrApi,
+    TerminalDiscovery,
+    TerminalApi,
     Agent,
     Ready,
 }
@@ -497,9 +516,9 @@ pub enum FailureKind {
     HostNode,
     Authentication,
     HostKeyChanged,
-    HerdrMissing,
-    HerdrUnsupported,
-    HerdrApi,
+    TerminalMissing,
+    TerminalUnsupported,
+    TerminalApi,
     Storage,
     InvalidKey,
     InvalidConfiguration,
@@ -805,7 +824,19 @@ pub enum HostAccountUsageStatus {
 )]
 pub struct ProviderAccountUsageInfo {
     pub provider: String,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub account_label: Option<String>,
     pub usage: AccountUsageInfo,
+}
+impl From<kite_app::AccountUsageRow> for ProviderAccountUsageInfo {
+    fn from(row: kite_app::AccountUsageRow) -> Self {
+        Self {
+            provider: row.provider,
+            account_label: row.account_label,
+            usage: row.usage.into(),
+        }
+    }
 }
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(
@@ -818,25 +849,145 @@ pub struct HostAccountUsageInfo {
     pub status: HostAccountUsageStatus,
     pub providers: Vec<ProviderAccountUsageInfo>,
 }
+impl From<kite_app::HostAccountUsageStatus> for HostAccountUsageStatus {
+    fn from(status: kite_app::HostAccountUsageStatus) -> Self {
+        use kite_app::HostAccountUsageStatus as S;
+        match status {
+            S::Ready => Self::Ready,
+            S::Offline => Self::Offline,
+            S::Unavailable => Self::Unavailable,
+        }
+    }
+}
 impl From<kite_app::HostAccountUsage> for HostAccountUsageInfo {
     fn from(value: kite_app::HostAccountUsage) -> Self {
-        use kite_app::HostAccountUsageStatus as S;
         Self {
             host_id: value.host_id,
             host: value.host,
-            status: match value.status {
-                S::Ready => HostAccountUsageStatus::Ready,
-                S::Offline => HostAccountUsageStatus::Offline,
-                S::Unavailable => HostAccountUsageStatus::Unavailable,
+            status: value.status.into(),
+            providers: value.providers.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ControlRoomTelemetryInfo {
+    pub available: bool,
+    pub sampled_at_ms: u64,
+    pub cpu_percent: Option<f64>,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub agent_memory_used_bytes: u64,
+    pub agent_memory_limit_bytes: u64,
+    pub memory_pressure: HostMemoryPressure,
+    pub can_start_agents: bool,
+    pub cpu_temp_c: Option<f64>,
+    pub gpu_percent: Option<f64>,
+    pub gpu_temp_c: Option<f64>,
+    pub package_power_watts: Option<f64>,
+    pub profile_label: Option<String>,
+}
+impl From<kite_app::ControlRoomTelemetrySummary> for ControlRoomTelemetryInfo {
+    fn from(value: kite_app::ControlRoomTelemetrySummary) -> Self {
+        use kite_app::resources::MemoryPressure as P;
+        Self {
+            available: value.available,
+            sampled_at_ms: value.sampled_at_ms,
+            cpu_percent: value.cpu_percent,
+            memory_used_bytes: value.memory_used_bytes,
+            memory_total_bytes: value.memory_total_bytes,
+            agent_memory_used_bytes: value.agent_memory_used_bytes,
+            agent_memory_limit_bytes: value.agent_memory_limit_bytes,
+            memory_pressure: match value.memory_pressure {
+                P::Unknown => HostMemoryPressure::Unknown,
+                P::Normal => HostMemoryPressure::Normal,
+                P::Warning => HostMemoryPressure::Warning,
+                P::Critical => HostMemoryPressure::Critical,
             },
-            providers: value
-                .providers
-                .into_iter()
-                .map(|row| ProviderAccountUsageInfo {
-                    provider: row.provider,
-                    usage: row.usage.into(),
-                })
-                .collect(),
+            can_start_agents: value.can_start_agents,
+            cpu_temp_c: value.cpu_temp_c,
+            gpu_percent: value.gpu_percent,
+            gpu_temp_c: value.gpu_temp_c,
+            package_power_watts: value.package_power_watts,
+            profile_label: value.profile_label,
+        }
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ControlRoomHostSummaryInfo {
+    pub host_id: String,
+    pub host_label: String,
+    pub address: String,
+    pub connection: ConnectionStatus,
+    pub terminal_backend: TerminalBackendKind,
+    pub active_sessions: u32,
+    pub working_sessions: u32,
+    pub blocked_sessions: u32,
+    pub pending_action_count: u32,
+    pub unread_count: u32,
+    pub placement_score: Option<u32>,
+    pub telemetry: Option<ControlRoomTelemetryInfo>,
+    pub account_usage_status: HostAccountUsageStatus,
+    pub providers_usage: Vec<ProviderAccountUsageInfo>,
+    pub usage_updated_ms: Option<i64>,
+}
+impl From<kite_app::ControlRoomHostSummary> for ControlRoomHostSummaryInfo {
+    fn from(value: kite_app::ControlRoomHostSummary) -> Self {
+        Self {
+            host_id: value.host_id,
+            host_label: value.host_label,
+            address: value.address,
+            connection: value.connection.into(),
+            terminal_backend: value.terminal_backend.into(),
+            active_sessions: value.active_sessions,
+            working_sessions: value.working_sessions,
+            blocked_sessions: value.blocked_sessions,
+            pending_action_count: value.pending_action_count,
+            unread_count: value.unread_count,
+            placement_score: value.placement_score,
+            telemetry: value.telemetry.map(Into::into),
+            account_usage_status: value.account_usage_status.into(),
+            providers_usage: value.providers_usage.into_iter().map(Into::into).collect(),
+            usage_updated_ms: value.usage_updated_ms,
+        }
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ControlRoomSummaryInfo {
+    pub connected_hosts: u32,
+    pub total_hosts: u32,
+    pub working_sessions: u32,
+    pub blocked_sessions: u32,
+    pub pending_action_count: u32,
+    pub unread_count: u32,
+    pub recommended_host_id: Option<String>,
+    pub hosts: Vec<ControlRoomHostSummaryInfo>,
+}
+impl From<kite_app::ControlRoomSummary> for ControlRoomSummaryInfo {
+    fn from(value: kite_app::ControlRoomSummary) -> Self {
+        Self {
+            connected_hosts: value.connected_hosts,
+            total_hosts: value.total_hosts,
+            working_sessions: value.working_sessions,
+            blocked_sessions: value.blocked_sessions,
+            pending_action_count: value.pending_action_count,
+            unread_count: value.unread_count,
+            recommended_host_id: value.recommended_host_id,
+            hosts: value.hosts.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -1292,6 +1443,276 @@ pub struct QuestionAnswerInfo {
     pub question_id: String,
     pub value: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct GitWorkspaceInfo {
+    pub repo_name: String,
+    pub repo_root: String,
+    pub branch: String,
+    pub linked: bool,
+    pub write_locked: bool,
+}
+impl From<kite_app::GitWorkspace> for GitWorkspaceInfo {
+    fn from(value: kite_app::GitWorkspace) -> Self {
+        Self {
+            repo_name: value.repo_name,
+            repo_root: value.repo_root,
+            branch: value.branch,
+            linked: value.linked,
+            write_locked: value.write_locked,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct WorktreeInfo {
+    pub path: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub linked: bool,
+    pub dirty: bool,
+    pub active_session_ids: Vec<String>,
+    pub write_locked_by: Option<String>,
+}
+impl From<kite_app::Worktree> for WorktreeInfo {
+    fn from(value: kite_app::Worktree) -> Self {
+        Self {
+            path: value.path,
+            branch: value.branch,
+            head_sha: value.head_sha,
+            linked: value.linked,
+            dirty: value.dirty,
+            active_session_ids: value.active_session_ids,
+            write_locked_by: value.write_locked_by,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct WorktreeRepoInfo {
+    pub repo_root: String,
+    pub repo_name: String,
+    pub worktrees: Vec<WorktreeInfo>,
+}
+impl From<kite_app::WorktreeRepo> for WorktreeRepoInfo {
+    fn from(value: kite_app::WorktreeRepo) -> Self {
+        Self {
+            repo_root: value.repo_root,
+            repo_name: value.repo_name,
+            worktrees: value.worktrees.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct WorktreeInventoryInfo {
+    pub host_id: String,
+    pub roots: Vec<String>,
+    pub repos: Vec<WorktreeRepoInfo>,
+}
+impl From<kite_app::WorktreeInventory> for WorktreeInventoryInfo {
+    fn from(value: kite_app::WorktreeInventory) -> Self {
+        Self {
+            host_id: value.host_id,
+            roots: value.roots,
+            repos: value.repos.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct CreateWorktreeRequestInfo {
+    pub repo_root: String,
+    pub branch: String,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub base_ref: Option<String>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub path: Option<String>,
+    #[uniffi(default = false)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub create_branch: bool,
+}
+impl From<CreateWorktreeRequestInfo> for kite_app::CreateWorktreeRequest {
+    fn from(value: CreateWorktreeRequestInfo) -> Self {
+        Self {
+            repo_root: value.repo_root,
+            branch: value.branch,
+            base_ref: value.base_ref,
+            path: value.path,
+            create_branch: value.create_branch,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SessionHandoffOriginInfo {
+    pub from_host_id: Option<String>,
+    pub from_machine: Option<String>,
+    pub from_session_id: String,
+    pub from_provider: String,
+    pub from_title: Option<String>,
+    pub handed_off_at_ms: i64,
+}
+impl From<kite_app::SessionHandoffOrigin> for SessionHandoffOriginInfo {
+    fn from(value: kite_app::SessionHandoffOrigin) -> Self {
+        Self {
+            from_host_id: value.from_host_id,
+            from_machine: value.from_machine,
+            from_session_id: value.from_session_id,
+            from_provider: value.from_provider,
+            from_title: value.from_title,
+            handed_off_at_ms: value.handed_off_at_ms,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct WorkflowStageSummaryInfo {
+    pub total: u32,
+    pub running: u32,
+    pub waiting_approval: u32,
+    pub waiting_question: u32,
+    pub completed: u32,
+    pub failed: u32,
+}
+impl From<kite_app::WorkflowStageSummary> for WorkflowStageSummaryInfo {
+    fn from(value: kite_app::WorkflowStageSummary) -> Self {
+        Self {
+            total: value.total,
+            running: value.running,
+            waiting_approval: value.waiting_approval,
+            waiting_question: value.waiting_question,
+            completed: value.completed,
+            failed: value.failed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SessionHandoffBriefInfo {
+    pub source_host_id: String,
+    pub source_host_label: String,
+    pub source_session_id: String,
+    pub source_provider: String,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub git_workspace: Option<GitWorkspaceInfo>,
+    pub git_status_summary: Option<String>,
+    pub git_diff_stat: Option<String>,
+    pub recent_summary: String,
+    pub suggested_prompt: String,
+    pub captured_ms: i64,
+}
+impl From<kite_app::SessionHandoffBrief> for SessionHandoffBriefInfo {
+    fn from(value: kite_app::SessionHandoffBrief) -> Self {
+        Self {
+            source_host_id: value.source_host_id,
+            source_host_label: value.source_host_label,
+            source_session_id: value.source_session_id,
+            source_provider: value.source_provider,
+            title: value.title,
+            cwd: value.cwd,
+            git_workspace: value.git_workspace.map(Into::into),
+            git_status_summary: value.git_status_summary,
+            git_diff_stat: value.git_diff_stat,
+            recent_summary: value.recent_summary,
+            suggested_prompt: value.suggested_prompt,
+            captured_ms: value.captured_ms,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ExecuteSessionHandoffRequestInfo {
+    pub source_host_id: String,
+    pub source_session_id: String,
+    pub target_host_id: String,
+    pub target_provider: String,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub target_cwd: Option<String>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub title: Option<String>,
+    pub prompt: String,
+    #[uniffi(default = false)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub send_immediately: bool,
+}
+impl From<ExecuteSessionHandoffRequestInfo> for kite_app::ExecuteSessionHandoffRequest {
+    fn from(value: ExecuteSessionHandoffRequestInfo) -> Self {
+        Self {
+            source_host_id: value.source_host_id,
+            source_session_id: value.source_session_id,
+            target_host_id: value.target_host_id,
+            target_provider: value.target_provider,
+            target_cwd: value.target_cwd,
+            title: value.title,
+            prompt: value.prompt,
+            send_immediately: value.send_immediately,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct SessionHandoffResultInfo {
+    pub host_id: String,
+    pub session_id: String,
+    pub initial_draft: String,
+    pub sent: bool,
+}
+impl From<kite_app::SessionHandoffResult> for SessionHandoffResultInfo {
+    fn from(value: kite_app::SessionHandoffResult) -> Self {
+        Self {
+            host_id: value.host_id,
+            session_id: value.session_id,
+            initial_draft: value.initial_draft,
+            sent: value.sent,
+        }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(
     feature = "windows-client",
@@ -1312,6 +1733,27 @@ pub struct SessionInfo {
     pub subagents_error: bool,
     #[uniffi(default = false)]
     pub delegated_child: bool,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub git_workspace: Option<GitWorkspaceInfo>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub delegation_policy: Option<String>,
+    #[uniffi(default = false)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub inherited_from_parent: bool,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub role: Option<String>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub label: Option<String>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub handoff_origin: Option<SessionHandoffOriginInfo>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub workflow_summary: Option<WorkflowStageSummaryInfo>,
 }
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(
@@ -1335,6 +1777,18 @@ pub struct SubagentInfo {
     pub provider: Option<String>,
     #[uniffi(default = None)]
     pub connected: Option<bool>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub delegation_policy: Option<String>,
+    #[uniffi(default = false)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub inherited_from_parent: bool,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub role: Option<String>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub label: Option<String>,
 }
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(feature = "windows-client", derive(serde::Serialize))]
@@ -1360,11 +1814,23 @@ impl From<kite_app::AssociatedTask> for SubagentInfo {
             machine: task.session.as_ref().map(|target| target.machine.clone()),
             provider: task.session.as_ref().map(|target| target.provider.clone()),
             connected: task.session.as_ref().map(|target| target.connected),
+            delegation_policy: task.delegation_policy,
+            inherited_from_parent: task.inherited_from_parent,
+            role: task.role,
+            label: task.label,
         }
     }
 }
 impl From<kite_app::ConversationSession> for SessionInfo {
     fn from(s: kite_app::ConversationSession) -> Self {
+        let delegation_policy = s.delegation.as_ref().map(|d| d.policy.as_wire().to_owned());
+        let inherited_from_parent = s
+            .delegation
+            .as_ref()
+            .and_then(|d| d.inherited_from_parent)
+            .unwrap_or(false);
+        let role = s.delegation.as_ref().and_then(|d| d.role.clone());
+        let label = s.delegation.as_ref().and_then(|d| d.label.clone());
         Self {
             id: s.id,
             provider: s.provider,
@@ -1379,6 +1845,13 @@ impl From<kite_app::ConversationSession> for SessionInfo {
             subagents: s.associated_tasks.into_iter().map(Into::into).collect(),
             subagents_error: s.subagents_error,
             delegated_child: s.delegated_child,
+            git_workspace: s.git_workspace.map(Into::into),
+            delegation_policy,
+            inherited_from_parent,
+            role,
+            label,
+            handoff_origin: s.handoff.map(Into::into),
+            workflow_summary: s.workflow_summary.map(Into::into),
         }
     }
 }
@@ -1393,6 +1866,177 @@ pub struct HistoryInfo {
     pub failed: bool,
     pub waiting: bool,
     pub details: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum InboxPendingActionKind {
+    Approval,
+    Question,
+}
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct InboxPendingActionInfo {
+    pub host_id: String,
+    pub host_label: String,
+    pub session_id: String,
+    pub session_title: String,
+    pub provider: String,
+    pub kind: InboxPendingActionKind,
+    pub summary: String,
+    pub updated_ms: i64,
+}
+impl From<kite_app::InboxPendingAction> for InboxPendingActionInfo {
+    fn from(value: kite_app::InboxPendingAction) -> Self {
+        Self {
+            host_id: value.host_id,
+            host_label: value.host_label,
+            session_id: value.session_id,
+            session_title: value.session_title,
+            provider: value.provider,
+            kind: match value.kind {
+                kite_app::InboxPendingActionKind::Approval => InboxPendingActionKind::Approval,
+                kite_app::InboxPendingActionKind::Question => InboxPendingActionKind::Question,
+            },
+            summary: value.summary,
+            updated_ms: value.updated_ms,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum PushChannelKind {
+    Fcm,
+    Ntfy,
+    UnifiedPush,
+}
+impl From<PushChannelKind> for kite_app::PushChannel {
+    fn from(value: PushChannelKind) -> Self {
+        match value {
+            PushChannelKind::Fcm => Self::Fcm,
+            PushChannelKind::Ntfy => Self::Ntfy,
+            PushChannelKind::UnifiedPush => Self::UnifiedPush,
+        }
+    }
+}
+impl From<kite_app::PushChannel> for PushChannelKind {
+    fn from(value: kite_app::PushChannel) -> Self {
+        match value {
+            kite_app::PushChannel::Fcm => Self::Fcm,
+            kite_app::PushChannel::Ntfy => Self::Ntfy,
+            kite_app::PushChannel::UnifiedPush => Self::UnifiedPush,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum PushPrivacyMode {
+    Generic,
+    Labels,
+}
+impl From<PushPrivacyMode> for kite_app::PushPrivacyMode {
+    fn from(value: PushPrivacyMode) -> Self {
+        match value {
+            PushPrivacyMode::Generic => Self::Generic,
+            PushPrivacyMode::Labels => Self::Labels,
+        }
+    }
+}
+impl From<kite_app::PushPrivacyMode> for PushPrivacyMode {
+    fn from(value: kite_app::PushPrivacyMode) -> Self {
+        match value {
+            kite_app::PushPrivacyMode::Generic => Self::Generic,
+            kite_app::PushPrivacyMode::Labels => Self::Labels,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct PushRegistrationRequestInfo {
+    pub device_id: String,
+    pub channel: PushChannelKind,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub token: Option<String>,
+    #[uniffi(default = "")]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub project_id: String,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub endpoint: Option<String>,
+    pub privacy_mode: PushPrivacyMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct PushRegistrationStatusInfo {
+    pub configured: bool,
+    pub registered: bool,
+    pub channel: PushChannelKind,
+    pub privacy_mode: PushPrivacyMode,
+}
+impl From<kite_app::PushRegistrationStatus> for PushRegistrationStatusInfo {
+    fn from(value: kite_app::PushRegistrationStatus) -> Self {
+        Self {
+            configured: value.configured,
+            registered: value.registered,
+            channel: value.channel.into(),
+            privacy_mode: value.privacy_mode.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DesktopHandoffInfo {
+    pub host_id: String,
+    pub available: bool,
+    pub reason: Option<String>,
+    pub backend: String,
+    pub display: Option<String>,
+    pub active_window_title: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub screenshot_png: Option<Vec<u8>>,
+    pub screenshot_sha256: Option<String>,
+    pub captured_ms: i64,
+}
+impl From<kite_app::DesktopHandoffContext> for DesktopHandoffInfo {
+    fn from(value: kite_app::DesktopHandoffContext) -> Self {
+        Self {
+            host_id: value.host_id,
+            available: value.available,
+            reason: value.reason,
+            backend: value.backend,
+            display: value.display,
+            active_window_title: value.active_window_title,
+            width: value.width,
+            height: value.height,
+            screenshot_png: value.screenshot_png,
+            screenshot_sha256: value.screenshot_sha256,
+            captured_ms: value.captured_ms,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
@@ -1426,6 +2070,9 @@ pub struct AgentNoticeInfo {
     pub cwd: Option<String>,
     #[uniffi(default = None)]
     pub question: Option<String>,
+    #[uniffi(default = "")]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub host_label: String,
 }
 impl From<kite_app::AgentNotice> for AgentNoticeInfo {
     fn from(value: kite_app::AgentNotice) -> Self {
@@ -1436,6 +2083,7 @@ impl From<kite_app::AgentNotice> for AgentNoticeInfo {
         Self {
             id: value.id,
             host_id: value.host_id,
+            host_label: value.host_label,
             session_id: value.session_id,
             title: value.title,
             created_ms: value.created_ms,
@@ -1493,6 +2141,10 @@ pub struct ConversationDeltaInfo {
 pub struct CoreSnapshot {
     pub notification_revision: u64,
     pub notification_problem: Option<String>,
+    pub pending_actions: Vec<InboxPendingActionInfo>,
+    pub pending_action_count: u32,
+    pub unread_count: u32,
+    pub control_room: ControlRoomSummaryInfo,
     pub revision: u64,
     pub initialized: bool,
     pub device_key: Option<DeviceKeyInfo>,
@@ -1506,8 +2158,9 @@ pub struct CoreSnapshot {
     pub connection: ConnectionStatus,
     pub connection_step: ConnectionStep,
     pub pending_host_key: Option<HostKeyConfirmation>,
-    pub herdr_version: Option<String>,
-    pub herdr_path: Option<String>,
+    pub terminal_backend: TerminalBackendKind,
+    pub terminal_version: Option<String>,
+    pub terminal_path: Option<String>,
     pub capability: Option<String>,
     pub host_key_fingerprint: Option<String>,
     pub host_resources: Option<HostResourcesInfo>,
@@ -1540,6 +2193,10 @@ impl From<kite_app::Snapshot> for CoreSnapshot {
             initialized: s.initialized,
             notification_revision: s.notification_revision,
             notification_problem: s.notification_problem,
+            pending_actions: s.pending_actions.into_iter().map(Into::into).collect(),
+            pending_action_count: s.pending_action_count,
+            unread_count: s.unread_count,
+            control_room: s.control_room.into(),
             device_key: s.key.map(|k| DeviceKeyInfo {
                 public_key_openssh: k.public_key,
                 fingerprint: k.fingerprint,
@@ -1552,6 +2209,7 @@ impl From<kite_app::Snapshot> for CoreSnapshot {
                 .map(|h| HostConnectionInfo {
                     host_id: h.host_id,
                     connection: h.connection.into(),
+                    terminal_backend: h.terminal_backend.into(),
                     resources: h.resources.map(Into::into),
                     sessions: h.sessions.into_iter().map(Into::into).collect(),
                     selected_session: h.selected_session,
@@ -1581,8 +2239,8 @@ impl From<kite_app::Snapshot> for CoreSnapshot {
             connection_step: match s.connection_step {
                 kite_app::ConnectionStep::Idle => ConnectionStep::Idle,
                 kite_app::ConnectionStep::Ssh => ConnectionStep::Ssh,
-                kite_app::ConnectionStep::HerdrDiscovery => ConnectionStep::HerdrDiscovery,
-                kite_app::ConnectionStep::HerdrApi => ConnectionStep::HerdrApi,
+                kite_app::ConnectionStep::TerminalDiscovery => ConnectionStep::TerminalDiscovery,
+                kite_app::ConnectionStep::TerminalApi => ConnectionStep::TerminalApi,
                 kite_app::ConnectionStep::Ready => ConnectionStep::Ready,
                 kite_app::ConnectionStep::Agent => ConnectionStep::Agent,
             },
@@ -1591,8 +2249,9 @@ impl From<kite_app::Snapshot> for CoreSnapshot {
                 address: k.address,
                 fingerprint: k.fingerprint,
             }),
-            herdr_version: s.herdr_version,
-            herdr_path: s.herdr_path,
+            terminal_backend: s.terminal_backend.into(),
+            terminal_version: s.terminal_version,
+            terminal_path: s.terminal_path,
             capability: s.capability,
             host_key_fingerprint: s.host_key_fingerprint,
             host_resources: s.host_resources.map(Into::into),
@@ -1681,9 +2340,9 @@ impl From<kite_app::Snapshot> for CoreSnapshot {
                     F::HostNode => FailureKind::HostNode,
                     F::Authentication => FailureKind::Authentication,
                     F::HostKeyChanged => FailureKind::HostKeyChanged,
-                    F::HerdrMissing => FailureKind::HerdrMissing,
-                    F::HerdrUnsupported => FailureKind::HerdrUnsupported,
-                    F::HerdrApi => FailureKind::HerdrApi,
+                    F::TerminalMissing => FailureKind::TerminalMissing,
+                    F::TerminalUnsupported => FailureKind::TerminalUnsupported,
+                    F::TerminalApi => FailureKind::TerminalApi,
                     F::Storage => FailureKind::Storage,
                     F::InvalidKey => FailureKind::InvalidKey,
                     F::InvalidConfiguration => FailureKind::InvalidConfiguration,
@@ -2129,6 +2788,23 @@ impl KiteCore {
             .await
             .map_err(Into::into)
     }
+    pub async fn register_push_channel(
+        &self,
+        request: PushRegistrationRequestInfo,
+    ) -> Result<PushRegistrationStatusInfo, KiteError> {
+        self.inner
+            .register_push_channel(kite_app::PushRegistrationRequest {
+                device_id: request.device_id,
+                channel: request.channel.into(),
+                token: request.token,
+                project_id: request.project_id,
+                endpoint: request.endpoint,
+                privacy_mode: request.privacy_mode.into(),
+            })
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
     pub async fn receive_push(
         &self,
         id: String,
@@ -2144,6 +2820,16 @@ impl KiteCore {
         };
         self.inner
             .receive_push(id, kind, session_id, created_ms)
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+    pub async fn receive_push_payload(
+        &self,
+        payload_json: String,
+    ) -> Result<AgentNoticeInfo, KiteError> {
+        self.inner
+            .receive_push_payload(payload_json)
             .await
             .map(Into::into)
             .map_err(Into::into)
@@ -2173,6 +2859,32 @@ impl KiteCore {
     ) -> Result<(), KiteError> {
         self.inner
             .acknowledge_notification(id, read, alerted)
+            .await
+            .map_err(Into::into)
+    }
+    pub async fn acknowledge_notifications(
+        &self,
+        read_ids: Vec<String>,
+        alerted_ids: Vec<String>,
+    ) -> Result<(), KiteError> {
+        self.inner
+            .acknowledge_notifications(read_ids, alerted_ids)
+            .await
+            .map_err(Into::into)
+    }
+    pub async fn mark_all_notifications_read(&self) -> Result<(), KiteError> {
+        self.inner
+            .mark_all_notifications_read()
+            .await
+            .map_err(Into::into)
+    }
+    pub async fn mark_session_notifications_read(
+        &self,
+        host_id: String,
+        session_id: String,
+    ) -> Result<(), KiteError> {
+        self.inner
+            .mark_session_notifications_read(host_id, session_id)
             .await
             .map_err(Into::into)
     }
@@ -2255,6 +2967,27 @@ impl KiteCore {
         self.inner
             .create_session(host_id, provider, cwd, title)
             .await
+            .map_err(Into::into)
+    }
+    pub async fn prepare_session_handoff(
+        &self,
+        host_id: String,
+        session_id: String,
+    ) -> Result<SessionHandoffBriefInfo, KiteError> {
+        self.inner
+            .prepare_session_handoff(host_id, session_id)
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+    pub async fn execute_session_handoff(
+        &self,
+        request: ExecuteSessionHandoffRequestInfo,
+    ) -> Result<SessionHandoffResultInfo, KiteError> {
+        self.inner
+            .execute_session_handoff(request.into())
+            .await
+            .map(Into::into)
             .map_err(Into::into)
     }
     pub async fn open_session(&self, host_id: String, session_id: String) -> Result<(), KiteError> {
@@ -2352,6 +3085,45 @@ impl KiteCore {
             .into_iter()
             .map(Into::into)
             .collect())
+    }
+    pub async fn refresh_control_room(&self) -> Result<ControlRoomSummaryInfo, KiteError> {
+        self.inner
+            .refresh_control_room()
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+    pub async fn list_worktrees(
+        &self,
+        host_id: String,
+    ) -> Result<WorktreeInventoryInfo, KiteError> {
+        self.inner
+            .list_worktrees(host_id)
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+    pub async fn create_worktree(
+        &self,
+        host_id: String,
+        request: CreateWorktreeRequestInfo,
+    ) -> Result<WorktreeInfo, KiteError> {
+        self.inner
+            .create_worktree(host_id, request.into())
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+    pub async fn remove_worktree(
+        &self,
+        host_id: String,
+        path: String,
+        force: bool,
+    ) -> Result<(), KiteError> {
+        self.inner
+            .remove_worktree(host_id, path, force)
+            .await
+            .map_err(Into::into)
     }
     pub async fn refresh_skills(&self, agent_id: String) -> Result<(), KiteError> {
         self.inner
@@ -2520,6 +3292,16 @@ impl KiteCore {
     }
     pub async fn stop_desktop(&self, host_id: String) -> Result<(), KiteError> {
         self.inner.stop_desktop(host_id).await.map_err(Into::into)
+    }
+    pub async fn capture_desktop_handoff(
+        &self,
+        host_id: String,
+    ) -> Result<DesktopHandoffInfo, KiteError> {
+        self.inner
+            .capture_desktop_handoff(host_id)
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
     }
     pub fn conversation_since(&self, context: String, revision: u64) -> ConversationDeltaInfo {
         let delta = self.inner.conversation_since(&context, revision);
@@ -2732,5 +3514,327 @@ mod tests {
             panic!("snapshot reference expected");
         };
         assert!(matches!(&blocks[0], BlockInfo::Text { text } if text == "copied"));
+    }
+
+    #[test]
+    fn unified_inbox_handoff_and_push_types_cross_ffi_cleanly() {
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.unread_count = 3;
+        snapshot.pending_action_count = 1;
+        snapshot.pending_actions.push(kite_app::InboxPendingAction {
+            host_id: "h1".into(),
+            host_label: "wen-h255".into(),
+            session_id: "s1".into(),
+            session_title: "Deploy".into(),
+            provider: "codex".into(),
+            kind: kite_app::InboxPendingActionKind::Approval,
+            summary: "cargo test".into(),
+            updated_ms: 42,
+        });
+        let core_snapshot = CoreSnapshot::from(snapshot);
+        assert_eq!(core_snapshot.unread_count, 3);
+        assert_eq!(core_snapshot.pending_action_count, 1);
+        assert_eq!(core_snapshot.pending_actions.len(), 1);
+        assert_eq!(core_snapshot.pending_actions[0].host_label, "wen-h255");
+        assert_eq!(
+            core_snapshot.pending_actions[0].kind,
+            InboxPendingActionKind::Approval
+        );
+
+        let handoff = DesktopHandoffInfo::from(kite_app::DesktopHandoffContext {
+            host_id: "h1".into(),
+            available: true,
+            reason: None,
+            backend: "x11".into(),
+            display: Some(":10".into()),
+            active_window_title: Some("Browser".into()),
+            width: 1920,
+            height: 1080,
+            screenshot_png: Some(b"\x89PNG\r\n\x1a\n".to_vec()),
+            screenshot_sha256: Some("a".repeat(64)),
+            captured_ms: 99,
+        });
+        assert!(handoff.available);
+        assert_eq!(handoff.active_window_title.as_deref(), Some("Browser"));
+        assert_eq!(handoff.screenshot_png.as_ref().map(Vec::len), Some(8));
+
+        let status = PushRegistrationStatusInfo::from(kite_app::PushRegistrationStatus {
+            configured: true,
+            registered: true,
+            channel: kite_app::PushChannel::UnifiedPush,
+            privacy_mode: kite_app::PushPrivacyMode::Generic,
+        });
+        assert_eq!(status.channel, PushChannelKind::UnifiedPush);
+        assert_eq!(status.privacy_mode, PushPrivacyMode::Generic);
+    }
+
+    #[test]
+    fn wave2_control_room_worktree_and_terminal_backend_types_cross_ffi_cleanly() {
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.terminal_backend = kite_app::TerminalBackendKind::HerdrCore;
+        snapshot.control_room = kite_app::ControlRoomSummary {
+            connected_hosts: 1,
+            total_hosts: 2,
+            working_sessions: 2,
+            blocked_sessions: 1,
+            pending_action_count: 1,
+            unread_count: 3,
+            recommended_host_id: Some("h1".into()),
+            hosts: vec![kite_app::ControlRoomHostSummary {
+                host_id: "h1".into(),
+                host_label: "wen-h255".into(),
+                address: "100.68.139.34:22".into(),
+                connection: kite_app::ConnectionPhase::Connected,
+                terminal_backend: kite_app::TerminalBackendKind::HerdrCore,
+                active_sessions: 3,
+                working_sessions: 2,
+                blocked_sessions: 1,
+                pending_action_count: 1,
+                unread_count: 3,
+                placement_score: Some(612),
+                telemetry: Some(kite_app::ControlRoomTelemetrySummary {
+                    available: true,
+                    sampled_at_ms: 1234,
+                    cpu_percent: Some(24.5),
+                    memory_used_bytes: 8_000_000_000,
+                    memory_total_bytes: 32_000_000_000,
+                    agent_memory_used_bytes: 1_000_000_000,
+                    agent_memory_limit_bytes: 10_000_000_000,
+                    memory_pressure: kite_app::resources::MemoryPressure::Normal,
+                    can_start_agents: true,
+                    cpu_temp_c: Some(58.0),
+                    gpu_percent: Some(12.0),
+                    gpu_temp_c: Some(46.0),
+                    package_power_watts: Some(15.5),
+                    profile_label: Some("balanced".into()),
+                }),
+                account_usage_status: kite_app::HostAccountUsageStatus::Ready,
+                providers_usage: vec![kite_app::AccountUsageRow {
+                    provider: "claude".into(),
+                    account_label: Some("Work Max".into()),
+                    usage: kite_app::AccountUsage {
+                        status: kite_app::UsageStatus::Unavailable,
+                        unavailable: kite_app::UsageUnavailable::NoData,
+                        plan: Some("max".into()),
+                        ..Default::default()
+                    },
+                }],
+                usage_updated_ms: Some(1733640000000),
+            }],
+        };
+        snapshot.sessions.push(kite_app::ConversationSession {
+            id: "s1".into(),
+            provider: "codex".into(),
+            title: "Wave 2".into(),
+            preview: String::new(),
+            cwd: Some("/home/user/Kite-wt".into()),
+            archived: false,
+            updated_ms: 10,
+            created_ms: 5,
+            agent_id: Some("hc:t1".into()),
+            status: "working".into(),
+            recorded: true,
+            subagents: Vec::new(),
+            associated_tasks: Vec::new(),
+            subagents_error: false,
+            delegation: None,
+            delegated_child: false,
+            git_workspace: Some(kite_app::GitWorkspace {
+                repo_name: "Kite".into(),
+                repo_root: "/home/user/Kite".into(),
+                branch: "feat/wave2".into(),
+                linked: true,
+                write_locked: true,
+            }),
+            handoff: None,
+            workflow_summary: None,
+        });
+        let ffi_snapshot = CoreSnapshot::from(snapshot);
+        assert_eq!(
+            ffi_snapshot.terminal_backend,
+            TerminalBackendKind::HerdrCore
+        );
+        assert_eq!(ffi_snapshot.control_room.connected_hosts, 1);
+        assert_eq!(
+            ffi_snapshot.control_room.recommended_host_id.as_deref(),
+            Some("h1")
+        );
+        assert_eq!(
+            ffi_snapshot.control_room.hosts[0].providers_usage[0]
+                .account_label
+                .as_deref(),
+            Some("Work Max")
+        );
+        assert_eq!(
+            ffi_snapshot.sessions[0].git_workspace.as_ref().map(|w| (
+                w.repo_name.as_str(),
+                w.branch.as_str(),
+                w.write_locked
+            )),
+            Some(("Kite", "feat/wave2", true))
+        );
+
+        let inv = WorktreeInventoryInfo::from(kite_app::WorktreeInventory {
+            host_id: "h1".into(),
+            roots: vec!["/home/user/workspace".into()],
+            repos: vec![kite_app::WorktreeRepo {
+                repo_root: "/home/user/workspace/Kite".into(),
+                repo_name: "Kite".into(),
+                worktrees: vec![kite_app::Worktree {
+                    path: "/home/user/workspace/Kite-wt".into(),
+                    branch: "feat/wave2".into(),
+                    head_sha: "e494561".into(),
+                    linked: true,
+                    dirty: false,
+                    active_session_ids: vec!["s1".into()],
+                    write_locked_by: Some("s1".into()),
+                }],
+            }],
+        });
+        assert_eq!(inv.repos[0].worktrees[0].branch, "feat/wave2");
+    }
+
+    #[test]
+    fn wave3_delegation_workflow_and_session_handoff_types_cross_ffi_cleanly() {
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.sessions.push(kite_app::ConversationSession {
+            id: "s-parent".into(),
+            provider: "codex".into(),
+            title: "Wave 3".into(),
+            preview: String::new(),
+            cwd: Some("/home/user/Kite".into()),
+            archived: false,
+            updated_ms: 50,
+            created_ms: 10,
+            agent_id: Some("hc:t1".into()),
+            status: "working".into(),
+            recorded: true,
+            subagents: Vec::new(),
+            associated_tasks: vec![kite_app::AssociatedTask {
+                activity: kite_app::Subagent {
+                    id: "delegated/h2/child-1".into(),
+                    parent_id: "s-parent".into(),
+                    name: "Build core".into(),
+                    task: "builder".into(),
+                    status: "blocked".into(),
+                    updated_ms: 49,
+                },
+                session: Some(kite_app::AssociatedSession {
+                    host_id: "h2".into(),
+                    session_id: "child-1".into(),
+                    machine: "wen-mini".into(),
+                    provider: "antigravity".into(),
+                    connected: true,
+                }),
+                delegation_policy: Some("auto".into()),
+                inherited_from_parent: true,
+                role: Some("builder".into()),
+                label: Some("Build core".into()),
+            }],
+            subagents_error: false,
+            delegation: Some(kite_app::SessionDelegation {
+                parent: None,
+                label: Some("Coordinator".into()),
+                role: Some("lead".into()),
+                policy: kite_app::DelegationPolicy::HumanInTheLoop,
+                worktree_isolated: Some(true),
+                write_lock: Some(false),
+                inherited_from_parent: Some(false),
+            }),
+            delegated_child: false,
+            git_workspace: None,
+            handoff: Some(kite_app::SessionHandoffOrigin {
+                from_host_id: Some("h0".into()),
+                from_machine: Some("wen-h255".into()),
+                from_session_id: "s-prev".into(),
+                from_provider: "claude".into(),
+                from_title: Some("Initial research".into()),
+                handed_off_at_ms: 1733640000000,
+            }),
+            workflow_summary: Some(kite_app::WorkflowStageSummary {
+                total: 1,
+                running: 0,
+                waiting_approval: 1,
+                waiting_question: 0,
+                completed: 0,
+                failed: 0,
+            }),
+        });
+        let ffi_snapshot = CoreSnapshot::from(snapshot);
+        let session = &ffi_snapshot.sessions[0];
+        assert_eq!(
+            session.delegation_policy.as_deref(),
+            Some("human_in_the_loop")
+        );
+        assert!(!session.inherited_from_parent);
+        assert_eq!(session.role.as_deref(), Some("lead"));
+        assert_eq!(session.label.as_deref(), Some("Coordinator"));
+        assert_eq!(
+            session.handoff_origin.as_ref().map(|h| (
+                h.from_host_id.as_deref(),
+                h.from_session_id.as_str(),
+                h.from_provider.as_str(),
+                h.handed_off_at_ms
+            )),
+            Some((Some("h0"), "s-prev", "claude", 1733640000000))
+        );
+        assert_eq!(
+            session.workflow_summary,
+            Some(WorkflowStageSummaryInfo {
+                total: 1,
+                running: 0,
+                waiting_approval: 1,
+                waiting_question: 0,
+                completed: 0,
+                failed: 0,
+            })
+        );
+        let sub = &session.subagents[0];
+        assert_eq!(sub.delegation_policy.as_deref(), Some("auto"));
+        assert!(sub.inherited_from_parent);
+        assert_eq!(sub.role.as_deref(), Some("builder"));
+        assert_eq!(sub.label.as_deref(), Some("Build core"));
+        assert_eq!(sub.host_id.as_deref(), Some("h2"));
+        assert_eq!(sub.session_id.as_deref(), Some("child-1"));
+
+        let brief = SessionHandoffBriefInfo::from(kite_app::SessionHandoffBrief {
+            source_host_id: "h1".into(),
+            source_host_label: "wen-h255".into(),
+            source_session_id: "s1".into(),
+            source_provider: "codex".into(),
+            title: "Wave 3".into(),
+            cwd: Some("/repo".into()),
+            git_workspace: None,
+            git_status_summary: Some("M a.rs".into()),
+            git_diff_stat: Some("1 file changed".into()),
+            recent_summary: "Recent".into(),
+            suggested_prompt: "Continue".into(),
+            captured_ms: 42,
+        });
+        assert_eq!(brief.source_host_label, "wen-h255");
+        assert_eq!(brief.suggested_prompt, "Continue");
+
+        let req = kite_app::ExecuteSessionHandoffRequest::from(ExecuteSessionHandoffRequestInfo {
+            source_host_id: "h1".into(),
+            source_session_id: "s1".into(),
+            target_host_id: "h2".into(),
+            target_provider: "claude".into(),
+            target_cwd: Some("/repo".into()),
+            title: Some("Continued".into()),
+            prompt: "Finish tests".into(),
+            send_immediately: false,
+        });
+        assert!(!req.send_immediately);
+        assert_eq!(req.target_provider, "claude");
+
+        let res = SessionHandoffResultInfo::from(kite_app::SessionHandoffResult {
+            host_id: "h2".into(),
+            session_id: "s2".into(),
+            initial_draft: "Finish tests".into(),
+            sent: false,
+        });
+        assert_eq!(res.host_id, "h2");
+        assert_eq!(res.initial_draft, "Finish tests");
+        assert!(!res.sent);
     }
 }

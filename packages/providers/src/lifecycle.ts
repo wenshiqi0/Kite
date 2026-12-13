@@ -1,4 +1,16 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
 import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import {
@@ -42,21 +54,33 @@ import {
 } from "@kite/runtime";
 import { listening } from "@kite/runtime/socket";
 import { inspectOwner, isActive, type OwnerStatus, ownerPresent } from "./acp-owner";
-import { delegatedInteraction } from "./acp-state";
+import { type DelegatedInteraction, delegatedInteraction } from "./acp-state";
 import {
   catalogRead,
   catalogRoot,
   catalogUnlocked,
+  registryKey,
   saveCatalogUnlocked,
   sessionLock,
   stateDir,
 } from "./catalog";
-import { api, backendRpc, ownerLock, readRegistry, registryPath, sameReference } from "./codex";
+import {
+  api,
+  backendRpc,
+  codexAgentStatus,
+  ownerLock,
+  readRegistry,
+  registryPath,
+  sameReference,
+} from "./codex";
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
 import { type SessionTerminator, sessionTerminators } from "./deletion";
 import { harnessAgents, harnessDirectory, harnessInfo } from "./harness";
 import { historyFiles, questionRecords } from "./history";
+import { pruneRetiredOwner, sessionForUpdate } from "./retired-owner";
 import { codexSubagents } from "./subagents";
+import { isDirectCodexHandle, isHerdrCoreHandle, isValidOwnerHandle } from "./terminal-backend";
+import { type GitWorkspaceSummary, sessionGitWorkspace } from "./worktrees";
 
 export interface LifecycleFact {
   session_id: string;
@@ -68,7 +92,7 @@ export interface LifecycleFact {
   persisted: boolean;
   activity: string;
   last_activity_ms: number;
-  tui_pid: number | null;
+  foreground_pid: number | null;
 }
 function unlinkQuiet(path?: string): void {
   if (!path) return;
@@ -112,6 +136,15 @@ function scopeHasStoppedProcess(budgetUnit?: string): boolean {
   return false;
 }
 
+function exitedOrPaused(pid: number): boolean {
+  try {
+    return stopped(pid);
+  } catch (error) {
+    // The foreground process can exit between the Core snapshot and /proc.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
+}
 export async function codexLifecycleFact(
   record: SessionRecord,
   binary: string,
@@ -121,24 +154,31 @@ export async function codexLifecycleFact(
   check(pane, "missing pane");
   const owner = readRegistry(pane),
     agents = knownAgents ?? array((await api(binary, "agent.list", {})).agents).map(object),
-    agent = agents.find((a) => a.pane_id === pane);
+    agent = agents.find(
+      (a) => a.pane_id === pane && !(isHerdrCoreHandle(pane) && !a.agent && !a.launch_pending),
+    );
   let paneMissing = false;
   let front: ObjectValue[] = [];
   let shell = false;
-  try {
-    const p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
-    front = array(p.foreground_processes).map(object);
-    shell = p.foreground_process_group_id === p.shell_pid;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes("not_found")) {
-      paneMissing = true;
-    } else {
-      throw error;
+  if (isDirectCodexHandle(pane)) {
+    paneMissing = true;
+  } else {
+    try {
+      const p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
+      front = array(p.foreground_processes).map(object);
+      shell = p.foreground_process_group_id === p.shell_pid && p.foreground_known !== false;
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("not_found")) {
+        paneMissing = true;
+      } else {
+        throw error;
+      }
     }
   }
   const first = front[0],
     remote =
       !paneMissing &&
+      Boolean(startTicks(Number(first?.pid))) &&
       front.length === 1 &&
       first?.name === "codex" &&
       array(first.argv).includes("--remote") &&
@@ -161,7 +201,7 @@ export async function codexLifecycleFact(
         (sameReference(agent, record) || loaded.length === 0) &&
         ["idle", "done"].includes(String(agent.agent_status)) &&
         remote &&
-        !stopped(Number(first?.pid)),
+        !exitedOrPaused(Number(first?.pid)),
     );
   const statuses: string[] = [],
     histories: Json[] = [],
@@ -223,7 +263,7 @@ export async function codexLifecycleFact(
     persisted,
     activity: sha256(JSON.stringify([lastOpen, [...loaded].sort(), histories.sort()])),
     last_activity_ms: Math.max(lastOpen, ...mtimes),
-    tui_pid: remote ? Number(first?.pid) : null,
+    foreground_pid: remote ? Number(first?.pid) : null,
   };
 }
 /** Every managed provider proves its own durable context and owns its release mechanism. */
@@ -307,7 +347,7 @@ export async function managedLifecycleFact(record: SessionRecord): Promise<Lifec
     persisted: restorable && queueEmpty,
     activity: sha256(JSON.stringify([state, histories.sort()])),
     last_activity_ms: Math.max(0, ...mtimes),
-    tui_pid: null,
+    foreground_pid: null,
   };
 }
 const changed = (a: LifecycleFact, b: LifecycleFact) =>
@@ -320,17 +360,30 @@ async function releaseCodex(
   const owner = fresh.owner,
     pane = fresh.pane,
     no = (reason: string) => ({ reclaimed: false, reason });
-  if (fresh.tui_pid !== null) {
-    const pid = fresh.tui_pid,
+  if (fresh.foreground_pid !== null) {
+    const pid = fresh.foreground_pid,
       ticks = startTicks(pid);
-    check(ticks, "TUI identity unavailable");
-    if (stopped(pid)) return no("tui_paused");
+    check(ticks, "foreground process identity unavailable");
+    if (stopped(pid)) return no("foreground_paused");
     process.kill(pid, "SIGTERM");
     const deadline = Date.now() + 4000;
     while (live(pid, ticks) && Date.now() < deadline) await sleep(50);
-    if (live(pid, ticks)) return no("tui_still_connected");
+    if (live(pid, ticks)) return no("foreground_still_connected");
   }
-  const after = await codexLifecycleFact(record, binary);
+  let after = await codexLifecycleFact(record, binary);
+  if (fresh.foreground_pid !== null && !changed(after, fresh) && !after.idle && after.persisted) {
+    // Core updates agent.list asynchronously after the foreground process exits.
+    const settleDeadline = Date.now() + 2000;
+    while (
+      !changed(after, fresh) &&
+      !after.idle &&
+      after.persisted &&
+      Date.now() < settleDeadline
+    ) {
+      await sleep(100);
+      after = await codexLifecycleFact(record, binary);
+    }
+  }
   if (changed(after, fresh) || !after.idle || !after.persisted) return no("activity_changed");
   if (!same(readRegistry(pane), owner) || pgid(owner.pid) !== owner.pid) return no("owner_changed");
   if (owner.budget_unit) await stopOwner(owner);
@@ -459,9 +512,10 @@ export async function archiveReleasedCodex(binary: string): Promise<Json> {
               if (
                 agents.some(
                   (a) =>
-                    sameReference(a, record) ||
-                    (record.pane_id && a.pane_id === record.pane_id) ||
-                    (record.terminal_id && a.terminal_id === record.terminal_id),
+                    !(isHerdrCoreHandle(String(a.pane_id)) && !a.agent && !a.launch_pending) &&
+                    (sameReference(a, record) ||
+                      (record.pane_id && a.pane_id === record.pane_id) ||
+                      (record.terminal_id && a.terminal_id === record.terminal_id)),
                 )
               )
                 return false;
@@ -522,7 +576,7 @@ export async function lifecycleReap(
 /** Explicit release uses the same provider lifecycle proof and lock order as reclamation. */
 export async function releaseRemoteSession(id: string, binary: string): Promise<void> {
   await locked(sessionLock(id), async () => {
-    const record = (await catalogRead()).sessions.find((row) => row.id === id);
+    const record = await sessionForUpdate(id);
     check(record, "remote session unavailable");
     const adapter = lifecycleAdapters(binary)[record.provider];
     check(adapter, "unsupported lifecycle provider");
@@ -582,7 +636,7 @@ export async function sessionArchiveRelease(
   options: ForceArchiveOptions = {},
 ): Promise<Catalog> {
   return locked(sessionLock(id), async () => {
-    const initial = (await catalogRead()).sessions.find((row) => row.id === id);
+    const initial = await sessionForUpdate(id);
     if (!initial) return catalogRead();
     await locked(join(catalogRoot(), "sessions.lock"), () => {
       const catalog = catalogUnlocked();
@@ -726,7 +780,196 @@ export async function sessionArchiveRelease(
     return catalogRead();
   });
 }
-export async function notificationFacts(binary: string, includeArchived = false): Promise<Json> {
+const CLAUDE_TAIL_LIMIT = 1024 * 1024;
+
+function replaceManagedTerminalControl(
+  controls: string,
+  turnId: string,
+  status: "done" | "failed" | "cancelled",
+): string {
+  const terminal = JSON.stringify({
+    type: "event_msg",
+    payload: {
+      type: status === "cancelled" ? "task_aborted" : "task_complete",
+      turn_id: turnId,
+      failed: status !== "done",
+    },
+  });
+  const kept = controls.split("\n").filter((line) => {
+    if (!line.trim()) return false;
+    try {
+      const parsed = object(JSON.parse(line) as unknown);
+      if (parsed.type === "event_msg") {
+        const payload = object(parsed.payload);
+        if (
+          ["task_complete", "task_aborted"].includes(String(payload.type)) &&
+          String(payload.turn_id) === turnId
+        ) {
+          return false;
+        }
+      }
+    } catch {
+      /* keep unrecognized non-terminal lines untouched */
+    }
+    return true;
+  });
+  kept.push(terminal);
+  return `${kept.join("\n")}\n`;
+}
+
+function claudeAskQuestionState(file: string): {
+  controls: string;
+  interaction?: DelegatedInteraction;
+} {
+  const fd = openSync(file, "r");
+  let raw = "";
+  try {
+    const info = fstatSync(fd);
+    const start = Math.max(0, info.size - CLAUDE_TAIL_LIMIT);
+    const size = info.size - start;
+    if (size <= 0) return { controls: "" };
+    const buf = Buffer.alloc(size);
+    const n = readSync(fd, buf, 0, size, start);
+    raw = buf.subarray(0, n).toString("utf8");
+    if (start > 0) {
+      const nl = raw.indexOf("\n");
+      raw = nl >= 0 ? raw.slice(nl + 1) : "";
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const pending = new Map<string, { id: string; questions: ObjectValue[] }>();
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    let row: ObjectValue;
+    try {
+      row = object(JSON.parse(line) as unknown);
+    } catch {
+      continue;
+    }
+    if (row.type === "assistant") {
+      const msg = row.message && typeof row.message === "object" ? object(row.message) : undefined;
+      const content = Array.isArray(msg?.content) ? msg.content : [];
+      for (const entry of content) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const block = object(entry);
+        if (
+          block.type !== "tool_use" ||
+          block.name !== "AskUserQuestion" ||
+          typeof block.id !== "string" ||
+          !block.id ||
+          block.id.length > 128
+        )
+          continue;
+        const input =
+          block.input && typeof block.input === "object" && !Array.isArray(block.input)
+            ? object(block.input)
+            : undefined;
+        const rawQuestions = Array.isArray(input?.questions) ? input.questions : [];
+        const normalized: ObjectValue[] = [];
+        for (const q of rawQuestions.slice(0, 12)) {
+          if (!q || typeof q !== "object" || Array.isArray(q)) continue;
+          const qObj = object(q);
+          const title = optionalString(qObj.question || qObj.title).trim();
+          if (!title || title.length > 4096) continue;
+          let options: string[] | undefined;
+          if (Array.isArray(qObj.options)) {
+            options = qObj.options
+              .slice(0, 32)
+              .map((opt) => {
+                if (typeof opt === "string") return opt.trim();
+                if (opt && typeof opt === "object" && !Array.isArray(opt))
+                  return optionalString(object(opt).label || object(opt).value).trim();
+                return "";
+              })
+              .filter((label) => label.length > 0 && label.length <= 2048);
+            if (!options.length) options = undefined;
+          }
+          normalized.push({
+            question: title,
+            ...(options ? { options } : {}),
+            ...(qObj.multiSelect === true || qObj.is_multi_select === true
+              ? { is_multi_select: true }
+              : {}),
+          });
+        }
+        if (normalized.length > 0) pending.set(block.id, { id: block.id, questions: normalized });
+      }
+    } else if (row.type === "user") {
+      const msg = row.message && typeof row.message === "object" ? object(row.message) : undefined;
+      const content = msg?.content;
+      if (Array.isArray(content)) {
+        let hasUserText = false;
+        for (const entry of content) {
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+          const block = object(entry);
+          if (block.type === "tool_result" && typeof block.tool_use_id === "string") {
+            pending.delete(block.tool_use_id);
+          } else if (block.type === "text" && optionalString(block.text).trim()) {
+            hasUserText = true;
+          }
+        }
+        if (hasUserText) pending.clear();
+      } else if (typeof content === "string" && content.trim()) {
+        pending.clear();
+      }
+    }
+  }
+  if (!pending.size) return { controls: "" };
+  const rows = [...pending.values()];
+  const controls = `${rows
+    .map((entry) =>
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: entry.id,
+          name: "ask_question",
+          arguments: JSON.stringify({ questions: entry.questions }),
+        },
+      }),
+    )
+    .join("\n")}\n`;
+  const latest = rows.at(-1);
+  const summary = latest
+    ? latest.questions
+        .map((q) => optionalString(q.question))
+        .filter(Boolean)
+        .join("\n")
+        .slice(0, 1000)
+    : "";
+  return {
+    controls,
+    ...(latest
+      ? {
+          interaction: {
+            kind: "question" as const,
+            id: latest.id,
+            ...(summary ? { question: summary } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+function normalizeNotificationStatus(
+  rawStatus: unknown,
+  pending: DelegatedInteraction | undefined,
+  hasControlQuestion: boolean,
+): string {
+  if (pending?.kind === "approval") return "blocked";
+  if (pending?.kind === "question") return "question";
+  const raw = optionalString(rawStatus) || "idle";
+  if (raw === "waiting_approval" || raw === "needs_attention") return "blocked";
+  if (raw === "waiting_question" || raw === "waiting_for_input" || raw === "question") {
+    return hasControlQuestion ? "question" : "blocked";
+  }
+  return raw;
+}
+
+// session-facts also covers archived owners and supplies workspace details
+// to the client. The node's notification-facts scan needs only user events.
+export async function notificationFacts(binary: string, forSessions = false): Promise<Json> {
   const records = (await catalogRead()).sessions,
     agents = [
       ...(await api(binary, "agent.list", {}).then(
@@ -735,16 +978,79 @@ export async function notificationFacts(binary: string, includeArchived = false)
       )),
       ...(await harnessAgents(records)),
     ],
-    facts: ObjectValue[] = [];
+    facts: ObjectValue[] = [],
+    gitMemo = new Map<string, Promise<GitWorkspaceSummary | undefined>>();
+  const resolveGitWorkspace = async (
+    cwd: string | null | undefined,
+    writeLocked: boolean,
+  ): Promise<GitWorkspaceSummary | undefined> => {
+    if (!cwd) return undefined;
+    let pending = gitMemo.get(cwd);
+    if (!pending) {
+      pending = sessionGitWorkspace(cwd, false).catch(() => undefined);
+      gitMemo.set(cwd, pending);
+    }
+    const base = await pending;
+    return base ? { ...base, write_locked: writeLocked } : undefined;
+  };
   for (const record of records) {
-    if (record.archived && !includeArchived) continue;
-    const agent = agents.find(
+    // Children report every interaction and outcome to their immediate
+    // parent via ACP. They never feed the user's notification journal.
+    if (!forSessions && (record.archived || record.delegation?.parent)) continue;
+    let agent = agents.find(
       (a) =>
-        sameReference(a, record) || (!record.reference && a.terminal_id === record.terminal_id),
+        sameReference(a, record) ||
+        (!record.reference &&
+          Boolean(record.terminal_id) &&
+          a.terminal_id === record.terminal_id &&
+          (!a.agent || a.agent === record.provider)),
     );
+    if (
+      !agent &&
+      record.provider === "codex" &&
+      record.pane_id &&
+      isDirectCodexHandle(record.pane_id) &&
+      existsSync(registryPath(record.pane_id))
+    ) {
+      try {
+        readRegistry(record.pane_id);
+        let directStatus = "idle";
+        const threadId = codexThread(record);
+        if (threadId) {
+          try {
+            const read = object(
+              object(
+                await backendRpc(
+                  record.pane_id,
+                  "thread/read",
+                  { threadId, includeTurns: false },
+                  1500,
+                ),
+              ).thread,
+            );
+            if (read.id === threadId && read.status) {
+              directStatus = codexAgentStatus(object(read.status), "idle") ?? "idle";
+            }
+          } catch {
+            /* preserve idle default when direct thread read is temporarily unavailable */
+          }
+        }
+        agent = {
+          terminal_id: record.pane_id,
+          pane_id: record.pane_id,
+          agent: "codex",
+          agent_status: directStatus,
+          state_change_seq: typeof record.updated_ms === "number" ? record.updated_ms : 0,
+          launch_pending: false,
+          agent_session: record.reference ? json(record.reference) : null,
+        };
+      } catch {
+        /* stale direct Codex owner */
+      }
+    }
     if (!agent || agent.launch_pending) continue;
+    let pending = delegatedInteraction(record);
     const reference = record.reference;
-    const pending = delegatedInteraction(record);
     let controls = "",
       known = true;
     if (reference?.source === "kite:harness" && isManagedProvider(reference.agent)) {
@@ -753,17 +1059,13 @@ export async function notificationFacts(binary: string, includeArchived = false)
         const historyPath = join(dir, "history.jsonl");
         if (existsSync(historyPath)) controls = (await questionRecords(historyPath)).toString();
         const state = object(readJson(join(dir, "state.json")));
-        if (state.turn_id && ["done", "failed", "cancelled"].includes(String(state.status))) {
-          const terminal = JSON.stringify({
-            type: "event_msg",
-            payload: {
-              type: state.status === "done" ? "task_complete" : "task_aborted",
-              turn_id: state.turn_id,
-            },
-          });
-          if (!controls.includes(`"turn_id":${JSON.stringify(state.turn_id)}`)) {
-            controls = controls ? `${controls.trimEnd()}\n${terminal}\n` : terminal;
-          }
+        const stateStatus = String(state.status);
+        if (
+          typeof state.turn_id === "string" &&
+          state.turn_id &&
+          (stateStatus === "done" || stateStatus === "failed" || stateStatus === "cancelled")
+        ) {
+          controls = replaceManagedTerminalControl(controls, state.turn_id, stateStatus);
         }
       } catch {
         known = false;
@@ -771,17 +1073,30 @@ export async function notificationFacts(binary: string, includeArchived = false)
     }
     if (reference?.agent === "codex") {
       try {
-        const root = join(process.env.CODEX_HOME || join(home(), ".codex"), "sessions");
+        const codexHome = process.env.CODEX_HOME || join(home(), ".codex");
+        const activeRoot = join(codexHome, "sessions");
+        const archivedRoot = join(codexHome, "archived_sessions");
         let file: string | undefined;
         if (reference.kind === "id" && UUID.test(reference.value)) {
-          const sources = historyFiles(root, reference.value);
+          const sources = existsSync(activeRoot) ? historyFiles(activeRoot, reference.value) : [];
           check(sources.length <= 1, "ambiguous source");
           file = sources[0];
+          if (!file && forSessions && existsSync(archivedRoot)) {
+            const archivedSources = historyFiles(archivedRoot, reference.value);
+            check(archivedSources.length <= 1, "ambiguous source");
+            file = archivedSources[0];
+          }
         } else if (reference.kind === "path") file = reference.value;
         if (file) {
-          const { realpathSync } = await import("node:fs");
+          const resolvedFile = realpathSync(file);
+          const underActive =
+            existsSync(activeRoot) && resolvedFile.startsWith(`${realpathSync(activeRoot)}/`);
+          const underArchived =
+            forSessions &&
+            existsSync(archivedRoot) &&
+            resolvedFile.startsWith(`${realpathSync(archivedRoot)}/`);
           check(
-            realpathSync(file).startsWith(`${realpathSync(root)}/`) && file.endsWith(".jsonl"),
+            (underActive || underArchived) && file.endsWith(".jsonl"),
             "invalid history source",
           );
           controls = (await questionRecords(file)).toString();
@@ -790,22 +1105,63 @@ export async function notificationFacts(binary: string, includeArchived = false)
         known = false;
       }
     }
+    if (reference?.agent === "claude") {
+      try {
+        const claudeRoot = process.env.CLAUDE_CONFIG_DIR || join(home(), ".claude");
+        let file: string | undefined;
+        if (reference.kind === "path") file = reference.value;
+        else if (reference.kind === "id" && UUID.test(reference.value)) {
+          const projectsDir = join(claudeRoot, "projects");
+          if (existsSync(projectsDir)) {
+            const matches = Array.from(
+              new Bun.Glob(`**/${reference.value}.jsonl`).scanSync({
+                cwd: projectsDir,
+                absolute: true,
+                onlyFiles: true,
+              }),
+            );
+            check(matches.length <= 1, "ambiguous source");
+            file = matches[0];
+          }
+        }
+        if (file) {
+          check(
+            existsSync(claudeRoot) &&
+              realpathSync(file).startsWith(`${realpathSync(claudeRoot)}/`) &&
+              file.endsWith(".jsonl"),
+            "invalid history source",
+          );
+          const claudeState = claudeAskQuestionState(file);
+          controls = claudeState.controls;
+          if (!pending && claudeState.interaction) pending = claudeState.interaction;
+        }
+      } catch {
+        known = false;
+      }
+    }
+    const hasControlQuestion =
+      controls.includes('"ask_question"') ||
+      controls.includes('"Run ask_question"') ||
+      controls.includes('"request_user_input_async"');
+    // Only the session list consumes Git metadata. Notification scans run
+    // independently on the host, even with no connected clients.
+    const gitWorkspaceInfo = forSessions
+      ? await resolveGitWorkspace(record.cwd, record.delegation?.writeLock === true)
+      : undefined;
     facts.push({
       session_id: record.id,
       title: [...record.title].slice(0, 160).join(""),
       source: `${agent.terminal_id}:${sha256(JSON.stringify(reference ?? {}))}`,
-      status:
-        pending?.kind === "approval"
-          ? "blocked"
-          : pending?.kind === "question"
-            ? "question"
-            : agent.agent_status,
+      status: normalizeNotificationStatus(agent.agent_status, pending, hasControlQuestion),
       revision: agent.state_change_seq ?? 0,
       thread: reference?.value ?? "",
       controls,
       controls_known: known,
       lifecycle: isChatProvider(reference?.agent),
       ...(pending ? { interaction: json(pending) } : {}),
+      ...(gitWorkspaceInfo ? { git_workspace: json(gitWorkspaceInfo) } : {}),
+      ...(record.delegation ? { delegation: json(record.delegation) } : {}),
+      ...(record.handoff ? { handoff: json(record.handoff) } : {}),
     });
   }
   const result = { facts };
@@ -993,7 +1349,7 @@ export async function reapOrphanedCodexOwners(
       typeof parsed.pid !== "number" ||
       typeof parsed.start_ticks !== "string" ||
       typeof parsed.socket !== "string" ||
-      !/^[A-Za-z0-9_-]+:p\d+$/.test(parsed.pane)
+      file !== `${registryKey(parsed.pane)}.json`
     ) {
       continue;
     }
@@ -1001,6 +1357,15 @@ export async function reapOrphanedCodexOwners(
     const pid = parsed.pid;
     const ticks = parsed.start_ticks;
     const socket = parsed.socket;
+    if (!isValidOwnerHandle(pane)) {
+      referencedSockets.add(socket);
+      try {
+        if (await pruneRetiredOwner(pane, "maintenance")) result.pruned_registries++;
+      } catch {
+        result.failed++;
+      }
+      continue;
+    }
     const unlock = tryLock(ownerLock(pane));
     if (!unlock) {
       referencedSockets.add(socket);
@@ -1035,18 +1400,21 @@ export async function reapOrphanedCodexOwners(
       if (owner.pid !== pid || owner.start_ticks !== ticks) continue;
       if (scopeHasStoppedProcess(owner.budget_unit)) continue;
 
-      // Ensure Herdr pane is either gone (`not_found`) or sitting at an idle shell.
-      let paneIdleOrGone = false;
-      try {
-        const info = object(
-          (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
-        );
-        paneIdleOrGone = info.foreground_process_group_id === info.shell_pid;
-      } catch (error) {
-        if (error instanceof Error && error.message.includes("not_found")) {
-          paneIdleOrGone = true;
-        } else {
-          continue;
+      // Ensure Herdr pane is either gone (`not_found`), direct Codex, or sitting at an idle shell.
+      let paneIdleOrGone = isDirectCodexHandle(pane);
+      if (!paneIdleOrGone) {
+        try {
+          const info = object(
+            (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
+          );
+          paneIdleOrGone =
+            info.foreground_known !== false && info.foreground_process_group_id === info.shell_pid;
+        } catch (error) {
+          if (error instanceof Error && error.message.includes("not_found")) {
+            paneIdleOrGone = true;
+          } else {
+            continue;
+          }
         }
       }
       if (!paneIdleOrGone) continue;

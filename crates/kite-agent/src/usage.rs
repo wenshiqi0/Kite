@@ -120,13 +120,21 @@ impl WireResetCredits {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountUsage {
     pub status: Status,
+    #[serde(default)]
     pub unavailable: Unavailable,
+    #[serde(default)]
     pub loading: bool,
+    #[serde(default)]
     pub stale: bool,
+    #[serde(default)]
     pub plan: Option<String>,
+    #[serde(default)]
     pub buckets: Vec<Bucket>,
+    #[serde(default)]
     pub ordinary_usage_allowed: Option<bool>,
+    #[serde(default)]
     pub reset_credits: Option<ResetCredits>,
+    #[serde(default)]
     pub updated_ms: Option<i64>,
 }
 
@@ -157,9 +165,43 @@ impl AccountUsage {
     }
 }
 
+pub const MAX_ACCOUNT_LABEL_CHARS: usize = 48;
+
+/// Returns whether a user-assigned account label obeys privacy and size bounds:
+/// trimmed, 1..=48 Unicode scalar values, and containing neither `@` (emails) nor
+/// control characters.
+pub fn valid_account_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    !trimmed.is_empty()
+        && trimmed == label
+        && label.chars().count() <= MAX_ACCOUNT_LABEL_CHARS
+        && !label.contains('@')
+        && !label.chars().any(char::is_control)
+}
+
+/// Validates and trims an optional user-assigned account label.
+pub fn sanitize_account_label(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if !valid_account_label(trimmed) {
+        return Err("invalid account label");
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderAccountUsage {
     pub provider: String,
+    pub usage: AccountUsage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountUsageRow {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
     pub usage: AccountUsage,
 }
 
@@ -227,7 +269,7 @@ pub fn decode(
 ) -> Result<AccountUsage, &'static str> {
     let kind = account["account"]["type"].as_str();
     let plan = account["account"]["planType"].as_str().map(str::to_owned);
-    if !matches!(kind, Some("chatgpt" | "antigravity")) {
+    if !matches!(kind, Some("chatgpt" | "antigravity" | "claude")) {
         return Ok(AccountUsage {
             status: Status::Unavailable,
             unavailable: if kind.is_none() {
@@ -741,5 +783,77 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn claude_usage_and_account_labels_decode_and_reject_emails() {
+        let claude_account = json!({"account":{"type":"claude","planType":"max"}});
+        let no_data = decode(
+            &claude_account,
+            Some(&json!({"rateLimits": {}, "unavailable": "noData"})),
+            100,
+        )
+        .unwrap();
+        assert_eq!(no_data.status, Status::Unavailable);
+        assert_eq!(no_data.unavailable, Unavailable::NoData);
+        assert_eq!(no_data.plan.as_deref(), Some("max"));
+        assert!(no_data.buckets.is_empty());
+
+        let with_bucket = decode(
+            &claude_account,
+            Some(&json!({
+                "rateLimits": {},
+                "buckets": [{
+                    "limitId": "session",
+                    "limitName": "Session",
+                    "primary": {"usedPercent": 25, "windowDurationMins": 300}
+                }]
+            })),
+            200,
+        )
+        .unwrap();
+        assert_eq!(with_bucket.status, Status::Ready);
+        assert_eq!(
+            with_bucket.buckets[0]
+                .primary
+                .as_ref()
+                .unwrap()
+                .remaining_percent,
+            75
+        );
+
+        let minimal: AccountUsageRow = serde_json::from_value(json!({
+            "provider": "claude",
+            "account_label": "Work Max",
+            "usage": {
+                "status": "unavailable",
+                "unavailable": "no_data",
+                "plan": "max",
+                "buckets": []
+            }
+        }))
+        .unwrap();
+        assert_eq!(minimal.provider, "claude");
+        assert_eq!(minimal.account_label.as_deref(), Some("Work Max"));
+        assert_eq!(minimal.usage.status, Status::Unavailable);
+        assert_eq!(minimal.usage.unavailable, Unavailable::NoData);
+        assert_eq!(minimal.usage.plan.as_deref(), Some("max"));
+
+        assert!(valid_account_label("Work Pro"));
+        assert!(valid_account_label("主账号-1"));
+        assert!(!valid_account_label(""));
+        assert!(!valid_account_label("  padded  "));
+        assert!(!valid_account_label("user@example.com"));
+        assert!(!valid_account_label("line1\nline2"));
+        assert!(!valid_account_label(
+            &"a".repeat(MAX_ACCOUNT_LABEL_CHARS + 1)
+        ));
+        assert_eq!(
+            sanitize_account_label(Some("  Studio  "))
+                .unwrap()
+                .as_deref(),
+            Some("Studio")
+        );
+        assert!(sanitize_account_label(Some("me@corp.test")).is_err());
     }
 }

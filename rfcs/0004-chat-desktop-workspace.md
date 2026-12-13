@@ -9,8 +9,8 @@
 
 ## 分层和数据
 
-- 落实 SPEC 已规划的 `kite-agent`，依赖 `kite-ssh` / `kite-herdr`，负责归一化真实会话记录、工具调用、待处理终端选择及独立进程暂停。
-- herdr 0.9.5 的 `agent.read` 返回终端文本；`agent.list` / `agent.get` 提供 `agent_session`（kind 为 id / path）。根据对应会话读取 Claude / Codex 记录，限制文件与响应大小，不扫描无关会话内容。无法结构化的内容明确显示为终端输出。
+- 落实 SPEC 已规划的 `kite-agent`，依赖 `kite-ssh` / `kite-terminal`，负责归一化真实会话记录、工具调用、待处理终端选择及独立进程暂停。
+- 终端桥接提供终端文本和 Provider 会话引用。现行接口见 [RFC 0041](0041-runtime-identity-and-herdr-core.md)。根据对应会话读取 Claude / Codex 记录，限制文件与响应大小，不扫描无关会话内容。无法结构化的内容明确显示为终端输出。
 - 审批卡来自正在阻塞的终端选择，保留原始请求和实际选项。响应前重新核对 agent、当前状态及请求摘要，拒绝过期操作；通过既有 `agent.send_keys` 提交用户选择，不执行产品稿中的示例命令。
 - 暂停操作根据 `pane.process_info` 提供的前台进程组核实所有者、进程身份与启动时间，显式停止 / 恢复该 agent 的进程组；与桌面接管状态完全分离。无法核实时返回明确失败。
 - 聊天、工具、审批、暂停与连接状态由 Rust Core 持有，经同次生成的 FFI 快照交给原生层。布局、拖动位置、分屏比例、本地视口缩放和触控板模式由 Kotlin 负责。

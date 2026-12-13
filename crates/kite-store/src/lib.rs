@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 #[cfg(unix)]
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,8 @@ pub struct Host {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub herdr_path: Option<String>,
+    #[serde(alias = "herdr_path")]
+    pub terminal_path: Option<String>,
     pub stream_host: Option<String>,
     pub sunshine_port: u16,
 }
@@ -143,8 +144,11 @@ impl Store {
         let path = self.document_path(name)?;
         let directory = path.parent().expect("document parent");
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(&mut file, value)?;
-        file.flush()?;
+        {
+            let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
+            serde_json::to_writer(&mut writer, value)?;
+            writer.flush()?;
+        }
         file.as_file().sync_all()?;
         file.persist(&path).map_err(|e| e.error)?;
         sync_directory(directory)?;
@@ -165,8 +169,11 @@ impl Store {
     pub fn commit(&mut self, data: Data) -> Result<(), StoreError> {
         let directory = self.path.parent().expect("store always has a parent");
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer_pretty(&mut file, &data)?;
-        file.flush()?;
+        {
+            let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
+            serde_json::to_writer_pretty(&mut writer, &data)?;
+            writer.flush()?;
+        }
         file.as_file().sync_all()?;
         file.persist(&self.path).map_err(|e| e.error)?;
         sync_directory(directory)?;
@@ -255,7 +262,7 @@ mod tests {
             host: "Example.LOCAL".into(),
             port: 22,
             username: "kite".into(),
-            herdr_path: None,
+            terminal_path: None,
             stream_host: None,
             sunshine_port: 47989,
         }
@@ -304,9 +311,12 @@ mod tests {
     #[test]
     fn loads_existing_store_and_preserves_trusted_keys_and_device_id_across_commit() {
         let dir = tempfile::tempdir().unwrap();
+        let mut legacy_host = serde_json::to_value(host()).unwrap();
+        legacy_host.as_object_mut().unwrap().remove("terminal_path");
+        legacy_host["herdr_path"] = serde_json::json!("/owned/herdr-core");
         let existing_json = serde_json::json!({
             "version": 1,
-            "hosts": [host()],
+            "hosts": [legacy_host],
             "selected_host": "legacy-1",
             "trusted_keys": {
                 "example.local:22": "ssh-ed25519 AAAA legacy"
@@ -325,6 +335,10 @@ mod tests {
 
         let mut store = Store::open(dir.path()).unwrap();
         assert_eq!(store.data().hosts.len(), 1);
+        assert_eq!(
+            store.data().hosts[0].terminal_path.as_deref(),
+            Some("/owned/herdr-core")
+        );
         assert_eq!(store.data().selected_host.as_deref(), Some("legacy-1"));
         assert_eq!(
             store
@@ -344,7 +358,7 @@ mod tests {
             host: "192.168.1.50".into(),
             port: 22,
             username: "kite".into(),
-            herdr_path: None,
+            terminal_path: None,
             stream_host: None,
             sunshine_port: 47989,
         });
@@ -352,6 +366,10 @@ mod tests {
 
         let reopened = Store::open(dir.path()).unwrap();
         assert_eq!(reopened.data().hosts.len(), 2);
+        assert_eq!(
+            reopened.data().hosts[0].terminal_path.as_deref(),
+            Some("/owned/herdr-core")
+        );
         assert_eq!(
             reopened
                 .data()
@@ -419,6 +437,20 @@ mod tests {
             fs::read(dir.path().join("hosts.json")).unwrap(),
             b"{corrupt"
         );
+    }
+
+    #[test]
+    fn buffered_documents_flush_the_final_partial_block_before_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for count in [1000, 2] {
+            let rows = vec!["历史记录".repeat(25); count];
+            store.write_document("history", &rows).unwrap();
+            assert_eq!(
+                fs::read(dir.path().join("history.json")).unwrap(),
+                serde_json::to_vec(&rows).unwrap(),
+            );
+        }
     }
 
     #[test]

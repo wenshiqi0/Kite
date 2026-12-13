@@ -15,7 +15,7 @@ import io.github.wenshiqi0.kite.ui.theme.KiteColors
 @Composable
 fun SessionPermissionControls(settings: List<SessionSettingInfo>, enabled: Boolean, select: (String, String) -> Unit) {
     if (settings.isEmpty()) return
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         HorizontalDivider(color = KiteColors.Line)
         Text(stringResource(R.string.permission_settings), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
         settings.forEach { setting ->

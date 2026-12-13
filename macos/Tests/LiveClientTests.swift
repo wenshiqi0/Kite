@@ -58,7 +58,7 @@ final class LiveClientTests: XCTestCase {
             try await core.initialize(dataDirectory: directory.path, deviceName: "kite@macOS", legacy: LegacyData(source: "owned-mac-qa", host: nil, trustedKeys: []))
             let existing = try core.snapshot().hosts.first { $0.host == config.host && $0.username == config.username && $0.sunshinePort == 48200 }
             let id = try await core.saveHost(host: HostRecord(id: existing?.id ?? "", host: config.host, port: 22, username: config.username,
-                herdrPath: nil, streamHost: config.host, sunshinePort: 48200))
+                terminalPath: nil, streamHost: config.host, sunshinePort: 48200))
             try await core.connect(hostId: id)
             var state = try await wait(core) { $0.pendingHostKey != nil || $0.connection == .connected || $0.connection == .failed }
             if let pending = state.pendingHostKey {

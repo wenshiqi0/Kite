@@ -1,11 +1,89 @@
 use super::*;
 use kite_agent::notifications::{Kind, Page};
 use serde::{Deserialize, Serialize};
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+const MAX_PUSH_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_PUSH_ENDPOINT_LEN: usize = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxPendingActionKind {
+    Approval,
+    Question,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxPendingAction {
+    pub host_id: String,
+    pub host_label: String,
+    pub session_id: String,
+    pub session_title: String,
+    pub provider: String,
+    pub kind: InboxPendingActionKind,
+    pub summary: String,
+    pub updated_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PushChannel {
+    #[serde(rename = "fcm")]
+    Fcm,
+    #[serde(rename = "ntfy")]
+    Ntfy,
+    #[serde(rename = "unifiedpush")]
+    UnifiedPush,
+}
+impl PushChannel {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Fcm => "fcm",
+            Self::Ntfy => "ntfy",
+            Self::UnifiedPush => "unifiedpush",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushPrivacyMode {
+    #[default]
+    Generic,
+    Labels,
+}
+impl PushPrivacyMode {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Labels => "labels",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushRegistrationRequest {
+    pub device_id: String,
+    pub channel: PushChannel,
+    pub token: Option<String>,
+    pub project_id: String,
+    pub endpoint: Option<String>,
+    pub privacy_mode: PushPrivacyMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushRegistrationStatus {
+    pub configured: bool,
+    pub registered: bool,
+    pub channel: PushChannel,
+    pub privacy_mode: PushPrivacyMode,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentNotice {
     pub id: String,
     pub host_id: String,
+    #[serde(default)]
+    pub host_label: String,
     pub session_id: String,
     pub title: String,
     pub kind: Kind,
@@ -32,12 +110,43 @@ impl Default for NotificationInbox {
     }
 }
 impl AgentNotice {
+    fn acknowledge(&mut self, read: bool, alerted: bool) -> bool {
+        let changed = (read && !self.read) || (alerted && !self.alerted);
+        self.read |= read;
+        self.alerted |= alerted;
+        changed
+    }
+
     /// The conversation whose runtime this event concerns.
     pub fn conversation(&self) -> ConversationKey {
         ConversationKey::new(&self.host_id, &self.session_id)
     }
 }
 impl NotificationInbox {
+    pub(super) fn prune_children(&mut self, book: &SessionBook) -> bool {
+        let prior = self.items.len();
+        self.items
+            .retain(|item| !book.delegated_child(&item.host_id, &item.session_id));
+        prior != self.items.len()
+    }
+
+    pub(super) fn unread_count(&self) -> u32 {
+        self.items
+            .iter()
+            .filter(|item| !item.read)
+            .count()
+            .min(u32::MAX as usize) as u32
+    }
+    pub(super) fn unread_counts_by_host(&self) -> BTreeMap<String, u32> {
+        let mut counts = BTreeMap::new();
+        for item in &self.items {
+            if !item.read {
+                let entry = counts.entry(item.host_id.clone()).or_insert(0u32);
+                *entry = entry.saturating_add(1);
+            }
+        }
+        counts
+    }
     pub(super) fn valid(&self) -> bool {
         self.version == 1
             && self.items.len() <= 200
@@ -47,6 +156,7 @@ impl NotificationInbox {
                     .strip_prefix(&format!("{}/", item.host_id))
                     .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
                     && item.host_id.len() <= 128
+                    && item.host_label.len() <= 256
                     && item.session_id.len() <= 128
                     && item.title.len() <= 2048
                     && item.interaction.as_ref().is_none_or(|value| value.valid())
@@ -56,7 +166,7 @@ impl NotificationInbox {
                 .iter()
                 .all(|(host, cursor)| host.len() <= 128 && cursor.len() <= 192)
     }
-    fn ingest(&mut self, host: &str, page: Page) -> bool {
+    fn ingest(&mut self, host: &str, host_label: &str, page: Page) -> bool {
         let old = self.cursors.get(host).cloned();
         let mut changed = false;
         for event in page.events {
@@ -72,11 +182,16 @@ impl NotificationInbox {
                     item.verified = true;
                     changed = true;
                 }
+                if !host_label.is_empty() && item.host_label != host_label {
+                    item.host_label = host_label.into();
+                    changed = true;
+                }
                 continue;
             }
             self.items.push(AgentNotice {
                 id,
                 host_id: host.into(),
+                host_label: host_label.into(),
                 session_id: event.session_id,
                 title: event.title,
                 kind: event.kind,
@@ -96,7 +211,252 @@ impl NotificationInbox {
         changed || old.as_deref() != Some(&page.cursor)
     }
 }
+
+pub(super) fn resolve_host_label(
+    host_id: &str,
+    workspaces: &[HostConnection],
+    hosts: &[Host],
+    machines: &BTreeMap<String, String>,
+) -> String {
+    workspaces
+        .iter()
+        .find(|workspace| workspace.host_id == host_id)
+        .and_then(|workspace| workspace.machine.as_deref())
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            machines
+                .get(host_id)
+                .map(String::as_str)
+                .filter(|name| !name.trim().is_empty())
+        })
+        .or_else(|| {
+            hosts
+                .iter()
+                .find(|host| host.id == host_id)
+                .map(|host| host.host.as_str())
+                .filter(|name| !name.trim().is_empty())
+        })
+        .unwrap_or(host_id)
+        .chars()
+        .take(256)
+        .collect()
+}
+
+fn valid_push_id(value: &str, max_len: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+fn is_loopback_or_tailscale_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        let octets = ip.octets();
+        return octets[0] == 127 || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64);
+    }
+    if let Ok(ip) = host.parse::<Ipv6Addr>() {
+        let segs = ip.segments();
+        return ip.is_loopback() || (segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0);
+    }
+    lower.ends_with(".ts.net")
+        && lower.len() > ".ts.net".len()
+        && !lower.starts_with('.')
+        && !lower.contains("..")
+}
+
+pub(super) fn validate_push_endpoint(channel: PushChannel, endpoint: &str) -> Result<(), AppError> {
+    if endpoint.is_empty()
+        || endpoint.len() > MAX_PUSH_ENDPOINT_LEN
+        || endpoint.bytes().any(|b| b <= 32 || b == 127)
+        || endpoint.contains('#')
+    {
+        return Err(AppError::State("invalid push endpoint".into()));
+    }
+    let (https, rest) = if let Some(rest) = endpoint.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = endpoint.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(AppError::State(
+            "push endpoint must use https:// or local/Tailscale http://".into(),
+        ));
+    };
+    let split_at = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..split_at];
+    let tail = &rest[split_at..];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(AppError::State("invalid push endpoint authority".into()));
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return Err(AppError::State("invalid IPv6 push endpoint".into()));
+        };
+        let ipv6 = &after_open[..close];
+        if ipv6.parse::<Ipv6Addr>().is_err() {
+            return Err(AppError::State("invalid IPv6 push endpoint".into()));
+        }
+        let port_part = &after_open[close + 1..];
+        if !port_part.is_empty() {
+            let Some(port) = port_part.strip_prefix(':') else {
+                return Err(AppError::State("invalid push endpoint port".into()));
+            };
+            if port.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
+                return Err(AppError::State("invalid push endpoint port".into()));
+            }
+        }
+        ipv6
+    } else {
+        let mut parts = authority.split(':');
+        let host = parts.next().unwrap_or_default();
+        if let Some(port) = parts.next()
+            && (parts.next().is_some() || port.parse::<u16>().ok().filter(|p| *p > 0).is_none())
+        {
+            return Err(AppError::State("invalid push endpoint port".into()));
+        }
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        {
+            return Err(AppError::State("invalid push endpoint host".into()));
+        }
+        host
+    };
+    if !https && !is_loopback_or_tailscale_host(host) {
+        return Err(AppError::State(
+            "http:// push endpoint is only allowed for loopback or Tailscale hosts".into(),
+        ));
+    }
+    if channel == PushChannel::Ntfy {
+        let path = tail
+            .strip_prefix('/')
+            .map(|p| p.split('?').next().unwrap_or_default())
+            .unwrap_or_default();
+        if !path.split('/').any(|segment| !segment.is_empty()) {
+            return Err(AppError::State(
+                "ntfy push endpoint requires a non-empty topic path".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build_push_register_payload(
+    host_id: &str,
+    request: &PushRegistrationRequest,
+) -> Result<Vec<u8>, AppError> {
+    if !valid_push_id(&request.device_id, 128) || !valid_push_id(host_id, 128) {
+        return Err(AppError::State("invalid push registration".into()));
+    }
+    let body = match request.channel {
+        PushChannel::Fcm => {
+            if let Some(token) = request.token.as_deref() {
+                if token.len() < 8
+                    || token.len() > 4096
+                    || token.bytes().any(|b| b <= 32)
+                    || !valid_push_id(&request.project_id, 63)
+                {
+                    return Err(AppError::State("invalid push registration".into()));
+                }
+            } else if request.project_id.len() > 63 {
+                return Err(AppError::State("invalid push registration".into()));
+            }
+            serde_json::json!({
+                "device_id": request.device_id,
+                "host_id": host_id,
+                "channel": request.channel.as_wire(),
+                "token": request.token,
+                "project_id": request.project_id,
+                "privacy_mode": request.privacy_mode.as_wire(),
+            })
+        }
+        PushChannel::Ntfy | PushChannel::UnifiedPush => {
+            if let Some(endpoint) = request.endpoint.as_deref() {
+                validate_push_endpoint(request.channel, endpoint)?;
+            }
+            serde_json::json!({
+                "device_id": request.device_id,
+                "host_id": host_id,
+                "channel": request.channel.as_wire(),
+                "endpoint": request.endpoint,
+                "privacy_mode": request.privacy_mode.as_wire(),
+            })
+        }
+    };
+    let mut bytes = serde_json::to_vec(&body).map_err(|e| AppError::State(e.to_string()))?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_PUSH_REQUEST_BYTES {
+        return Err(AppError::State(
+            "push registration request too large".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+#[derive(Deserialize)]
+struct OutboundPushPayload {
+    version: u32,
+    kite_notice_id: String,
+    kind: Kind,
+    host_id: String,
+    session_id: String,
+    created_ms: i64,
+    #[serde(default)]
+    session_title: Option<String>,
+}
+
 impl AppCore {
+    pub(super) fn host_label(&self, host_id: &str) -> String {
+        let machines = lock(&self.session_book).machines.clone();
+        let hosts = lock(&self.store)
+            .as_ref()
+            .map(|s| s.data().hosts.clone())
+            .unwrap_or_default();
+        let state = lock(&self.state);
+        if state.snapshot.selected_host.as_deref() == Some(host_id)
+            && let Some(name) = state
+                .snapshot
+                .machine
+                .as_deref()
+                .filter(|n| !n.trim().is_empty())
+        {
+            return name.chars().take(256).collect();
+        }
+        resolve_host_label(host_id, &[], &hosts, &machines)
+    }
+
+    // A cached event or push can precede the first catalog containing its lineage.
+    pub(super) fn prune_child_notices(&self) -> Result<(), AppError> {
+        let book = lock(&self.session_book);
+        let mut inbox = lock(&self.notifications);
+        let mut next = inbox.clone();
+        if !next.prune_children(&book) {
+            return Ok(());
+        }
+        drop(book);
+        self.save_notifications(&next)?;
+        self.unread_notifications
+            .store(next.unread_count(), Ordering::SeqCst);
+        *inbox = next;
+        drop(inbox);
+        self.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
+        Ok(())
+    }
+
+    fn require_user_notice(&self, host: &str, session: &str) -> Result<(), AppError> {
+        if lock(&self.session_book).delegated_child(host, session) {
+            return Err(AppError::State(
+                "notification belongs to the parent session".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn notification_host(&self, id: &str) -> Result<String, AppError> {
         let (host, event) = id
             .split_once('/')
@@ -111,11 +471,15 @@ impl AppCore {
         let core = self.clone();
         dispatch(async move {
             let host = core.notification_host(&id)?;
-            if let Some(item) = core
+            let label = core.host_label(&host);
+            if let Some(mut item) = core
                 .notifications()
                 .into_iter()
                 .find(|item| item.id == id && item.verified)
             {
+                if item.host_label.is_empty() {
+                    item.host_label = label;
+                }
                 return Ok(item);
             }
             let connection = core.connection()?;
@@ -139,9 +503,11 @@ impl AppCore {
             let event = event
                 .filter(|event| event.id == raw && event.valid())
                 .ok_or_else(|| AppError::State("notification expired or unavailable".into()))?;
+            core.require_user_notice(&host, &event.session_id)?;
             let item = AgentNotice {
                 id,
                 host_id: host,
+                host_label: label,
                 session_id: event.session_id,
                 title: event.title,
                 kind: event.kind,
@@ -159,8 +525,10 @@ impl AppCore {
                 next.items.remove(0);
             }
             core.save_notifications(&next)?;
+            let unread = next.unread_count();
             *inbox = next;
             drop(inbox);
+            core.unread_notifications.store(unread, Ordering::SeqCst);
             core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
             Ok(item)
         })
@@ -174,15 +542,78 @@ impl AppCore {
     ) -> Result<bool, AppError> {
         let core = self.clone();
         dispatch(async move {
-            if device_id.is_empty()||device_id.len()>128||!device_id.bytes().all(|b|b.is_ascii_alphanumeric()||b"_-".contains(&b))||project_id.len()>63||token.as_ref().is_some_and(|t|t.len()>4096){return Err(AppError::State("invalid push registration".into()))}
-            let connection=core.connection()?;
-            let mut bytes=serde_json::to_vec(&serde_json::json!({"device_id":device_id,"host_id":connection.host.id,"token":token,"project_id":project_id})).map_err(|e|AppError::State(e.to_string()))?;bytes.push(b'\n');
-            let output=connection.ssh.exec("\"$HOME/.local/bin/kite-node\" push-register",&bytes).await?;
-            if output.exit_status!=Some(0){return Err(AppError::State("host push registration unavailable; check matching host version".into()))}
-            let status:serde_json::Value=serde_json::from_slice(&output.stdout).map_err(|_|AppError::State("invalid push registration response".into()))?;
-            Ok(status["configured"]==true)
-        }).await
+            if device_id.is_empty()
+                || device_id.len() > 128
+                || !device_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                || project_id.len() > 63
+                || token.as_ref().is_some_and(|t| t.len() > 4096)
+            {
+                return Err(AppError::State("invalid push registration".into()));
+            }
+            let connection = core.connection()?;
+            let mut bytes = serde_json::to_vec(&serde_json::json!({
+                "device_id": device_id,
+                "host_id": connection.host.id,
+                "token": token,
+                "project_id": project_id
+            }))
+            .map_err(|e| AppError::State(e.to_string()))?;
+            bytes.push(b'\n');
+            let output = connection
+                .ssh
+                .exec("\"$HOME/.local/bin/kite-node\" push-register", &bytes)
+                .await?;
+            if output.exit_status != Some(0) {
+                return Err(AppError::State(
+                    "host push registration unavailable; check matching host version".into(),
+                ));
+            }
+            let status: serde_json::Value = serde_json::from_slice(&output.stdout)
+                .map_err(|_| AppError::State("invalid push registration response".into()))?;
+            Ok(status["configured"] == true)
+        })
+        .await
     }
+
+    pub async fn register_push_channel(
+        self: &Arc<Self>,
+        request: PushRegistrationRequest,
+    ) -> Result<PushRegistrationStatus, AppError> {
+        let core = self.clone();
+        dispatch(async move {
+            let connection = core.connection()?;
+            let bytes = build_push_register_payload(&connection.host.id, &request)?;
+            let output = connection
+                .ssh
+                .exec("\"$HOME/.local/bin/kite-node\" push-register", &bytes)
+                .await?;
+            if output.exit_status != Some(0) {
+                return Err(AppError::State(
+                    "host push registration unavailable; check matching host version".into(),
+                ));
+            }
+            let status: serde_json::Value = serde_json::from_slice(&output.stdout)
+                .map_err(|_| AppError::State("invalid push registration response".into()))?;
+            let channel = status
+                .get("channel")
+                .and_then(|v| serde_json::from_value::<PushChannel>(v.clone()).ok())
+                .unwrap_or(request.channel);
+            let privacy_mode = status
+                .get("privacy_mode")
+                .and_then(|v| serde_json::from_value::<PushPrivacyMode>(v.clone()).ok())
+                .unwrap_or(request.privacy_mode);
+            Ok(PushRegistrationStatus {
+                configured: status["configured"] == true,
+                registered: status["registered"] == true,
+                channel,
+                privacy_mode,
+            })
+        })
+        .await
+    }
+
     /// A system push is a wake-up hint. Its session is resolved over pinned SSH on tap.
     pub async fn receive_push(
         self: &Arc<Self>,
@@ -191,22 +622,80 @@ impl AppCore {
         session_id: String,
         created_ms: i64,
     ) -> Result<AgentNotice, AppError> {
+        self.receive_push_with_title(id, kind, session_id, created_ms, None)
+            .await
+    }
+
+    /// Parse a self-hosted (`ntfy` / `unifiedpush`) outbound wake-up payload JSON and record it.
+    pub async fn receive_push_payload(
+        self: &Arc<Self>,
+        payload_json: String,
+    ) -> Result<AgentNotice, AppError> {
+        if payload_json.len() > MAX_PUSH_REQUEST_BYTES {
+            return Err(AppError::State("push payload too large".into()));
+        }
+        let payload: OutboundPushPayload = serde_json::from_str(&payload_json)
+            .map_err(|_| AppError::State("invalid push payload".into()))?;
+        if payload.version != 1 {
+            return Err(AppError::State("unsupported push payload version".into()));
+        }
+        let host = self.notification_host(&payload.kite_notice_id)?;
+        if host != payload.host_id {
+            return Err(AppError::State("push payload host mismatch".into()));
+        }
+        let title = payload
+            .session_title
+            .map(|t| {
+                t.chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect::<String>()
+            })
+            .map(|t| t.trim().chars().take(160).collect::<String>())
+            .filter(|t| !t.is_empty());
+        self.receive_push_with_title(
+            payload.kite_notice_id,
+            payload.kind,
+            payload.session_id,
+            payload.created_ms,
+            title,
+        )
+        .await
+    }
+
+    async fn receive_push_with_title(
+        self: &Arc<Self>,
+        id: String,
+        kind: Kind,
+        session_id: String,
+        created_ms: i64,
+        hint_title: Option<String>,
+    ) -> Result<AgentNotice, AppError> {
         let core = self.clone();
         dispatch(async move {
             let host = core.notification_host(&id)?;
-            if session_id.is_empty() || session_id.len() > 128 || created_ms < 0 {
+            if session_id.is_empty()
+                || session_id.len() > 128
+                || session_id.chars().any(char::is_control)
+                || created_ms < 0
+            {
                 return Err(AppError::State("invalid push event metadata".into()));
             }
+            core.require_user_notice(&host, &session_id)?;
+            let label = core.host_label(&host);
             let mut inbox = lock(&core.notifications);
-            if let Some(item) = inbox.items.iter().find(|item| item.id == id) {
-                return Ok(item.clone());
+            if let Some(mut item) = inbox.items.iter().find(|item| item.id == id).cloned() {
+                if item.host_label.is_empty() {
+                    item.host_label = label;
+                }
+                return Ok(item);
             }
             let mut next = inbox.clone();
             let item = AgentNotice {
                 id,
                 host_id: host,
+                host_label: label,
                 session_id,
-                title: "Kite".into(),
+                title: hint_title.unwrap_or_else(|| "Kite".into()),
                 kind,
                 created_ms,
                 read: false,
@@ -220,46 +709,128 @@ impl AppCore {
                 next.items.remove(0);
             }
             core.save_notifications(&next)?;
+            let unread = next.unread_count();
             *inbox = next;
             drop(inbox);
+            core.unread_notifications.store(unread, Ordering::SeqCst);
             core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
             Ok(item)
         })
         .await
     }
     pub fn notifications(&self) -> Vec<AgentNotice> {
+        let machines = lock(&self.session_book).machines.clone();
+        let hosts = lock(&self.store)
+            .as_ref()
+            .map(|s| s.data().hosts.clone())
+            .unwrap_or_default();
         lock(&self.notifications)
             .items
             .iter()
             .rev()
             .cloned()
+            .map(|mut item| {
+                item.host_label = resolve_host_label(&item.host_id, &[], &hosts, &machines);
+                item
+            })
             .collect()
     }
+    // Apply one delivery plan atomically. A burst of old events must not write
+    // the whole inbox and publish a multi-host snapshot once per notice.
+    async fn edit_notices(
+        self: &Arc<Self>,
+        edit: impl FnOnce(&mut [AgentNotice]) -> Result<bool, AppError> + Send + 'static,
+    ) -> Result<(), AppError> {
+        let core = self.clone();
+        dispatch(async move {
+            let mut inbox = lock(&core.notifications);
+            let mut next = inbox.clone();
+            if !edit(&mut next.items)? {
+                return Ok(());
+            }
+            core.save_notifications(&next)?;
+            core.unread_notifications
+                .store(next.unread_count(), Ordering::SeqCst);
+            *inbox = next;
+            drop(inbox);
+            core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn acknowledge_notification(
         self: &Arc<Self>,
         id: String,
         read: bool,
         alerted: bool,
     ) -> Result<(), AppError> {
-        let core = self.clone();
-        dispatch(async move {
-            let mut inbox = lock(&core.notifications);
-            let mut next = inbox.clone();
-            let item = next
-                .items
+        self.edit_notices(move |items| {
+            let item = items
                 .iter_mut()
                 .find(|item| item.id == id)
                 .ok_or_else(|| AppError::State("notification unavailable".into()))?;
-            if (!read || item.read) && (!alerted || item.alerted) {
-                return Ok(());
+            Ok(item.acknowledge(read, alerted))
+        })
+        .await
+    }
+
+    pub(super) async fn acknowledge_notifications(
+        self: &Arc<Self>,
+        read_ids: Vec<String>,
+        alerted_ids: Vec<String>,
+    ) -> Result<(), AppError> {
+        if read_ids.len() + alerted_ids.len() > 200 {
+            return Err(AppError::State("notification batch too large".into()));
+        }
+        // Only mutate ids observed by this plan. New arrivals and evicted
+        // notices can race OS delivery, and read/alerted flags are monotonic.
+        let read: BTreeSet<_> = read_ids.into_iter().collect();
+        let alerted: BTreeSet<_> = alerted_ids.into_iter().collect();
+        self.edit_notices(move |items| {
+            let mut changed = false;
+            for item in items {
+                let reading = read.contains(&item.id);
+                changed |= item.acknowledge(reading, reading || alerted.contains(&item.id));
             }
-            item.read |= read;
-            item.alerted |= alerted;
-            core.save_notifications(&next)?;
-            *inbox = next;
-            drop(inbox);
-            core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
-            Ok(())
+            Ok(changed)
+        })
+        .await
+    }
+
+    pub async fn mark_all_notifications_read(self: &Arc<Self>) -> Result<(), AppError> {
+        self.edit_notices(|items| {
+            let mut changed = false;
+            for item in items {
+                changed |= item.acknowledge(true, true);
+            }
+            Ok(changed)
+        })
+        .await
+    }
+
+    pub async fn mark_session_notifications_read(
+        self: &Arc<Self>,
+        host_id: String,
+        session_id: String,
+    ) -> Result<(), AppError> {
+        if host_id.is_empty()
+            || host_id.len() > 128
+            || session_id.is_empty()
+            || session_id.len() > 128
+        {
+            return Err(AppError::State(
+                "invalid notification session target".into(),
+            ));
+        }
+        self.edit_notices(move |items| {
+            let mut changed = false;
+            for item in items {
+                if item.host_id == host_id && item.session_id == session_id {
+                    changed |= item.acknowledge(true, true);
+                }
+            }
+            Ok(changed)
         })
         .await
     }
@@ -306,20 +877,56 @@ impl AppCore {
                         .map(|after| format!(" --after {}", composer::quote(after)))
                         .unwrap_or_default()
                 );
-                let result=async{
-                    let output=connection.ssh.exec(&command,&[]).await?;
-                    if output.exit_status!=Some(0){return Err(AppError::State("host notification service unavailable; check the matching host version".into()))}
-                    let page:Page=serde_json::from_slice(&output.stdout).map_err(|_|AppError::State("invalid notification page".into()))?;
-                    if !page.valid(){return Err(AppError::State("invalid notification page identity, ordering or limits".into()))}
-                    if core.generation.load(Ordering::SeqCst)!=generation{return Ok(Vec::new())}
-                    let mut inbox=lock(&core.notifications);let mut next=inbox.clone();
-                    let mut fresh=Vec::new();
-                    if next.ingest(&connection.host.id,page){
-                        fresh=next.items.iter().filter(|item|!inbox.items.iter().any(|old|old.id==item.id)).map(AgentNotice::conversation).collect();
-                        core.save_notifications(&next)?;*inbox=next;drop(inbox);core.update(|s|s.notification_revision=s.notification_revision.wrapping_add(1));
+                let result = async {
+                    let output = connection.ssh.exec(&command, &[]).await?;
+                    if output.exit_status != Some(0) {
+                        return Err(AppError::State(
+                            "host notification service unavailable; check the matching host version"
+                                .into(),
+                        ));
                     }
-                    Ok::<_,AppError>(fresh)
-                }.await;
+                    let mut page: Page = serde_json::from_slice(&output.stdout)
+                        .map_err(|_| AppError::State("invalid notification page".into()))?;
+                    if !page.valid() {
+                        return Err(AppError::State(
+                            "invalid notification page identity, ordering or limits".into(),
+                        ));
+                    }
+                    if core.generation.load(Ordering::SeqCst) != generation {
+                        return Ok(Vec::new());
+                    }
+                    if page.events.is_empty() && after.as_deref() == Some(&page.cursor) {
+                        return Ok(Vec::new());
+                    }
+                    // Older hosts may replay child notices. Advance the cursor
+                    // even if this page contains no user-facing events.
+                    let label = core.host_label(&connection.host.id);
+                    let book = lock(&core.session_book);
+                    page.events
+                        .retain(|e| !book.delegated_child(&connection.host.id, &e.session_id));
+                    let mut inbox = lock(&core.notifications);
+                    drop(book);
+                    let mut next = inbox.clone();
+                    let mut fresh = Vec::new();
+                    if next.ingest(&connection.host.id, &label, page) {
+                        fresh = next
+                            .items
+                            .iter()
+                            .filter(|item| !inbox.items.iter().any(|old| old.id == item.id))
+                            .map(AgentNotice::conversation)
+                            .collect();
+                        core.save_notifications(&next)?;
+                        let unread = next.unread_count();
+                        *inbox = next;
+                        drop(inbox);
+                        core.unread_notifications.store(unread, Ordering::SeqCst);
+                        core.update(|s| {
+                            s.notification_revision = s.notification_revision.wrapping_add(1)
+                        });
+                    }
+                    Ok::<_, AppError>(fresh)
+                }
+                .await;
                 let (fresh, problem) = match result {
                     Ok(fresh) => (fresh, None),
                     Err(error) => (
@@ -331,7 +938,7 @@ impl AppCore {
                     core.route_notice(&connection, key).await;
                 }
                 if core.generation.load(Ordering::SeqCst) == generation
-                    && core.snapshot().notification_problem != problem
+                    && lock(&core.state).snapshot.notification_problem != problem
                 {
                     core.update(|s| s.notification_problem = problem);
                 }
@@ -365,14 +972,251 @@ mod tests {
             more: false,
             events: vec![event],
         };
-        assert!(inbox.ingest("host", page.clone()));
-        assert!(!inbox.ingest("host", page));
+        assert!(inbox.ingest("host", "wen-h255", page.clone()));
+        assert!(!inbox.ingest("host", "wen-h255", page));
         assert_eq!(inbox.items.len(), 1);
+        assert_eq!(inbox.items[0].host_label, "wen-h255");
+        assert_eq!(inbox.unread_count(), 1);
         assert!(!inbox.items[0].read);
         assert!(!inbox.items[0].alerted);
         let recovered: NotificationInbox =
             serde_json::from_slice(&serde_json::to_vec(&inbox).unwrap()).unwrap();
         assert!(recovered.valid());
         assert_eq!(recovered.cursors["host"], "node:1");
+    }
+
+    #[test]
+    fn push_endpoint_validation_enforces_https_or_loopback_tailscale_and_ntfy_topic() {
+        // Allowed
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "https://ntfy.sh/kite-alerts").is_ok());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "http://127.0.0.1:8080/kite").is_ok());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "http://localhost:8080/kite").is_ok());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "http://[::1]:8080/kite").is_ok());
+        assert!(
+            validate_push_endpoint(PushChannel::Ntfy, "http://100.68.139.34:8080/kite").is_ok()
+        );
+        assert!(
+            validate_push_endpoint(PushChannel::Ntfy, "http://wen-h255.tail1234.ts.net/kite")
+                .is_ok()
+        );
+        assert!(
+            validate_push_endpoint(
+                PushChannel::UnifiedPush,
+                "http://[fd7a:115c:a1e0::1]:8080/up"
+            )
+            .is_ok()
+        );
+        assert!(validate_push_endpoint(PushChannel::UnifiedPush, "https://up.example.com").is_ok());
+
+        // Rejected
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "https://ntfy.sh").is_err());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "https://ntfy.sh/").is_err());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "https://ntfy.sh/?poll=1").is_err());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "http://example.com/topic").is_err());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "http://192.168.1.5/topic").is_err());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "http://100.63.0.1/topic").is_err());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "http://100.128.0.1/topic").is_err());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "https://user:pass@ntfy.sh/t").is_err());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "https://ntfy.sh/topic#frag").is_err());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "https://ntfy.sh/to pic").is_err());
+        assert!(validate_push_endpoint(PushChannel::Ntfy, "ftp://ntfy.sh/topic").is_err());
+    }
+
+    #[test]
+    fn push_register_wire_payload_matches_host_contract() {
+        let req = PushRegistrationRequest {
+            device_id: "phone-1".into(),
+            channel: PushChannel::UnifiedPush,
+            token: None,
+            project_id: String::new(),
+            endpoint: Some("https://up.example.com/hook".into()),
+            privacy_mode: PushPrivacyMode::Generic,
+        };
+        let bytes = build_push_register_payload("host-1", &req).unwrap();
+        assert!(bytes.ends_with(b"\n"));
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["device_id"], "phone-1");
+        assert_eq!(value["host_id"], "host-1");
+        assert_eq!(value["channel"], "unifiedpush");
+        assert_eq!(value["endpoint"], "https://up.example.com/hook");
+        assert_eq!(value["privacy_mode"], "generic");
+        assert!(value.get("token").is_none());
+
+        let revoke = PushRegistrationRequest {
+            device_id: "phone-1".into(),
+            channel: PushChannel::Ntfy,
+            token: None,
+            project_id: String::new(),
+            endpoint: None,
+            privacy_mode: PushPrivacyMode::Labels,
+        };
+        let bytes = build_push_register_payload("host-1", &revoke).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["channel"], "ntfy");
+        assert!(value["endpoint"].is_null());
+        assert_eq!(value["privacy_mode"], "labels");
+    }
+
+    #[tokio::test]
+    async fn cold_unifiedpush_payload_persists_without_ssh_and_survives_restart() {
+        struct MemSecrets(Mutex<BTreeMap<String, Vec<u8>>>);
+        impl SecretStorage for MemSecrets {
+            fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+                Ok(lock(&self.0).get(name).cloned())
+            }
+            fn write(&self, name: &str, value: &[u8]) -> Result<(), String> {
+                lock(&self.0).insert(name.into(), value.to_vec());
+                Ok(())
+            }
+        }
+        struct Silent;
+        impl Observer for Silent {
+            fn changed(&self, _: Snapshot) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("kite-cold-up-{}", new_device_id().unwrap()));
+        let secrets = Arc::new(MemSecrets(Mutex::new(BTreeMap::new())));
+
+        // Step 1: persist a saved host, then drop the client so the next instance starts cold.
+        {
+            let client = ClientCore::new(secrets.clone(), Arc::new(Silent));
+            client
+                .initialize(
+                    dir.clone(),
+                    "phone".into(),
+                    LegacyImport {
+                        source: "test".into(),
+                        host: None,
+                        trusted_keys: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            client
+                .save_host(Host {
+                    id: "host-a".into(),
+                    host: "wen-h255.ts.net".into(),
+                    port: 22,
+                    username: "user".into(),
+                    terminal_path: None,
+                    stream_host: None,
+                    sunshine_port: 47989,
+                })
+                .await
+                .unwrap();
+        }
+
+        // Step 2: cold start with zero SSH connections (simulating background UnifiedPush wake-up).
+        let notice_id = format!("host-a/{}", "b".repeat(64));
+        {
+            let cold = ClientCore::new(secrets.clone(), Arc::new(Silent));
+            cold.initialize(
+                dir.clone(),
+                "phone".into(),
+                LegacyImport {
+                    source: "test".into(),
+                    host: None,
+                    trusted_keys: vec![],
+                },
+            )
+            .await
+            .unwrap();
+            let before = cold.snapshot();
+            assert_eq!(before.unread_count, 0);
+            assert!(
+                before
+                    .host_connections
+                    .iter()
+                    .all(|ws| ws.connection == ConnectionPhase::Disconnected)
+            );
+
+            // Unknown host is rejected before writing anything.
+            let unknown_payload = serde_json::json!({
+                "version": 1,
+                "kite_notice_id": format!("unknown-host/{}", "c".repeat(64)),
+                "host_id": "unknown-host",
+                "session_id": "sess-1",
+                "kind": "attention",
+                "created_ms": 100
+            })
+            .to_string();
+            assert!(cold.receive_push_payload(unknown_payload).await.is_err());
+
+            // Control characters in session_id are rejected.
+            let bad_session_payload = serde_json::json!({
+                "version": 1,
+                "kite_notice_id": format!("host-a/{}", "d".repeat(64)),
+                "host_id": "host-a",
+                "session_id": "sess\n1",
+                "kind": "attention",
+                "created_ms": 100
+            })
+            .to_string();
+            assert!(
+                cold.receive_push_payload(bad_session_payload)
+                    .await
+                    .is_err()
+            );
+
+            // Valid cold UnifiedPush payload succeeds, resolves host_label, increments unread & revision.
+            let valid_payload = serde_json::json!({
+                "version": 1,
+                "kite_notice_id": notice_id,
+                "host_id": "host-a",
+                "session_id": "sess-cold",
+                "kind": "question",
+                "created_ms": 1733640000100i64,
+                "session_title": "Review\tPR #55"
+            })
+            .to_string();
+            let notice = cold
+                .receive_push_payload(valid_payload.clone())
+                .await
+                .unwrap();
+            assert_eq!(notice.id, notice_id);
+            assert_eq!(notice.host_id, "host-a");
+            assert_eq!(notice.host_label, "wen-h255.ts.net");
+            assert_eq!(notice.session_id, "sess-cold");
+            assert_eq!(notice.title, "Review PR #55");
+            assert!(!notice.read);
+            assert!(!notice.verified);
+
+            let after = cold.snapshot();
+            assert_eq!(after.unread_count, 1);
+            assert!(after.notification_revision > before.notification_revision);
+            assert_eq!(cold.notifications().len(), 1);
+
+            // Re-delivering the same payload is idempotent.
+            let dup = cold.receive_push_payload(valid_payload).await.unwrap();
+            assert_eq!(dup.id, notice_id);
+            assert_eq!(dup.host_label, "wen-h255.ts.net");
+            assert_eq!(cold.snapshot().unread_count, 1);
+            assert_eq!(cold.notifications().len(), 1);
+        }
+
+        // Step 3: fresh process restart reads the persisted notice from notifications.json.
+        {
+            let restarted = ClientCore::new(secrets, Arc::new(Silent));
+            restarted
+                .initialize(
+                    dir.clone(),
+                    "phone".into(),
+                    LegacyImport {
+                        source: "test".into(),
+                        host: None,
+                        trusted_keys: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(restarted.snapshot().unread_count, 1);
+            let items = restarted.notifications();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, notice_id);
+            assert_eq!(items[0].host_label, "wen-h255.ts.net");
+            assert_eq!(items[0].session_id, "sess-cold");
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

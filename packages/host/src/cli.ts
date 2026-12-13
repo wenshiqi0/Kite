@@ -15,8 +15,8 @@ import {
   object,
   parse,
   RPC_LIMIT,
+  sessionHandoffOrigin,
   string,
-  UUID,
 } from "@kite/protocol";
 import { readHostAccountUsage } from "@kite/providers/account-usage";
 import { swarmMemberTranscriptJson, swarmSnapshotJson } from "@kite/providers/antigravity-swarm";
@@ -25,15 +25,14 @@ import {
   api,
   bind,
   ensure,
-  herdrRequest,
   installResourceHooks,
-  noteSessionOpen,
   proxy,
   readRegistry,
   sessionOpen,
-  upgrade,
+  terminalRequest,
 } from "@kite/providers/codex";
 import { sessionDelete } from "@kite/providers/deletion";
+import { sessionHandoffBrief } from "@kite/providers/handoff";
 import {
   HARNESS_STARTUP_TIMEOUT_EXIT,
   harnessAgents,
@@ -51,8 +50,10 @@ import {
 } from "@kite/providers/lifecycle";
 import { nativeHistoryFile } from "@kite/providers/native-history";
 import { serveOwner } from "@kite/providers/owner";
+import { isHerdrCoreHandle } from "@kite/providers/terminal-backend";
 import { attachmentRead, readGeneratedImage, upload } from "@kite/providers/uploads";
-import { exec, input, lines } from "@kite/runtime";
+import { worktreesAction } from "@kite/providers/worktrees";
+import { input, lines } from "@kite/runtime";
 import { RpcTimeoutError } from "@kite/runtime/rpc";
 import { acpMain } from "./acp";
 export async function main(argv: string[]): Promise<void> {
@@ -70,6 +71,13 @@ export async function main(argv: string[]): Promise<void> {
   if (action === "account-usage") {
     check(argv.length === 1, "account-usage accepts no arguments");
     output(await readHostAccountUsage());
+    return;
+  }
+  if (action === "worktrees") {
+    const sub = argv[1];
+    check(sub === "list" || sub === "create" || sub === "remove", "invalid worktrees action");
+    const body = sub === "list" ? undefined : object(parse((await input(16384)).toString()));
+    output(await worktreesAction(argv.slice(1), body));
     return;
   }
   if (action === "captured-display") {
@@ -106,16 +114,12 @@ export async function main(argv: string[]): Promise<void> {
   if (action === "push") {
     try {
       output(
-        await deliver(
-          string(argv[1]),
-          string(argv[2]),
-          object(parse((await input(65536)).toString())),
-        ),
+        await deliver(argv[1] ?? "", argv[2] ?? "", object(parse((await input(65536)).toString()))),
       );
     } catch {
       output({
         results: [],
-        problem: "push transport unavailable; check host credentials, project and network",
+        problem: "push transport unavailable; check host push configuration, endpoint and network",
       });
       process.exitCode = 1;
     }
@@ -130,12 +134,14 @@ export async function main(argv: string[]): Promise<void> {
     allowPositionals: true,
     options: {
       pane: { type: "string" },
-      herdr: { type: "string" },
+      "terminal-path": { type: "string" },
       thread: { type: "string" },
       file: { type: "string" },
       before: { type: "string" },
       after: { type: "string" },
       id: { type: "string" },
+      session: { type: "string" },
+      "handoff-json": { type: "string" },
       name: { type: "string" },
       size: { type: "string" },
       sha256: { type: "string" },
@@ -160,7 +166,7 @@ export async function main(argv: string[]): Promise<void> {
     }
     if (resourceAction === "configure") {
       const p = object(parse((await input(65536)).toString()));
-      output(await configure(integer(p.limit_bytes), integer(p.high_bytes), arg("herdr")));
+      output(await configure(integer(p.limit_bytes), integer(p.high_bytes), arg("terminal-path")));
       return;
     }
     check(
@@ -169,9 +175,26 @@ export async function main(argv: string[]): Promise<void> {
     );
     let shell: number | undefined;
     if (resourceAction === "exec-agent") {
-      const p = object(
-        (await api(arg("herdr"), "pane.process_info", { pane_id: arg("pane") })).process_info,
-      );
+      const pane = arg("pane");
+      const inspect = async () =>
+        object(
+          (await api(arg("terminal-path"), "pane.process_info", { pane_id: pane })).process_info,
+        );
+      let p = await inspect();
+      if (isHerdrCoreHandle(pane)) {
+        // A newly allocated PTY can appear in Core before foreground discovery.
+        for (let i = 0; p.foreground_known === false && i < 20; i++) {
+          await Bun.sleep(100);
+          p = await inspect();
+        }
+        check(
+          p.foreground_known === true &&
+            (await catalogRead()).sessions.some(
+              (r) => r.id === p.kite_record && r.pane_id === pane && r.provider === "codex",
+            ),
+          "Core shell is not bound to this Codex session",
+        );
+      }
       check(p.foreground_process_group_id === p.shell_pid, "agent pane is not an available shell");
       shell = integer(p.shell_pid);
     }
@@ -180,10 +203,10 @@ export async function main(argv: string[]): Promise<void> {
   }
   check(!positionals.length, "unexpected arguments");
   switch (action) {
-    case "herdr-api":
+    case "terminal-api":
       for await (const line of lines(Bun.stdin.stream(), RPC_LIMIT)) {
-        output(await herdrRequest(arg("herdr"), object(parse(line))));
-        break; // Herdr's bridge handles one request per connection.
+        output(await terminalRequest(arg("terminal-path"), object(parse(line))));
+        break;
       }
       break;
     case "catalog-read":
@@ -280,10 +303,10 @@ export async function main(argv: string[]): Promise<void> {
       await proxy(arg("pane"));
       break;
     case "ensure":
-      output(json(await ensure(arg("pane"), arg("herdr"))));
+      output(json(await ensure(arg("pane"), arg("terminal-path"))));
       break;
     case "bind":
-      output(await bind(arg("pane"), arg("herdr")));
+      output(await bind(arg("pane"), arg("terminal-path")));
       break;
     case "identity":
       output(json(readRegistry(arg("pane"))));
@@ -306,53 +329,52 @@ export async function main(argv: string[]): Promise<void> {
       process.stdout.write(readGeneratedImage(arg("id")));
       break;
     case "session-open":
-      output(await sessionOpen(arg("id"), arg("herdr")));
+      output(
+        await sessionOpen(
+          arg("id"),
+          arg("terminal-path"),
+          true,
+          typeof values["handoff-json"] === "string"
+            ? sessionHandoffOrigin(parse(values["handoff-json"]))
+            : undefined,
+        ),
+      );
       break;
+    case "session-handoff-brief": {
+      const id = typeof values.session === "string" ? values.session : arg("id");
+      const terminalPath = values["terminal-path"] ?? "none";
+      output(json(await sessionHandoffBrief(id, terminalPath)));
+      break;
+    }
     case "session-delete":
-      output(json(await sessionDelete(arg("id"), arg("herdr"))));
+      output(json(await sessionDelete(arg("id"), arg("terminal-path"))));
       break;
     case "session-archive-release":
-      output(json(await sessionArchiveRelease(arg("id"), arg("herdr"))));
+      output(json(await sessionArchiveRelease(arg("id"), arg("terminal-path"))));
       break;
     case "lifecycle-facts":
-      output(await lifecycleFacts(arg("herdr")));
+      output(await lifecycleFacts(arg("terminal-path")));
       break;
     case "lifecycle-maintain":
       output(
         await lifecycleMaintain(
-          arg("herdr"),
+          arg("terminal-path"),
           typeof values.name === "string" ? values.name : undefined,
         ),
       );
       break;
     case "lifecycle-archive":
-      output(await archiveReleasedCodex(arg("herdr")));
+      output(await archiveReleasedCodex(arg("terminal-path")));
       break;
     case "lifecycle-reap":
-      output(await lifecycleReap(object(parse((await input(65536)).toString())), arg("herdr")));
+      output(
+        await lifecycleReap(object(parse((await input(65536)).toString())), arg("terminal-path")),
+      );
       break;
     case "notification-facts":
     case "session-facts":
-      output(await notificationFacts(arg("herdr"), action === "session-facts"));
+      output(await notificationFacts(arg("terminal-path"), action === "session-facts"));
       break;
-    case "upgrade":
-      output(await upgrade(arg("pane"), arg("herdr")));
-      break;
-    case "tui": {
-      const info = await ensure(arg("pane"), arg("herdr"));
-      await noteSessionOpen(arg("pane"));
-      check(UUID.test(arg("thread")), "invalid thread ID");
-      exec([
-        "codex",
-        "--remote",
-        `unix://${info.socket}`,
-        "-c",
-        "check_for_update_on_startup=false",
-        "resume",
-        arg("thread"),
-      ]);
-      break;
-    }
     default:
       throw new Error("unsupported host action");
   }

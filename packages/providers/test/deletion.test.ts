@@ -25,11 +25,11 @@ function record(archived = false): SessionRecord {
     provider: "codex",
     title: "Disposable session",
     archived,
-    pane_id: "owned:p1",
+    pane_id: "hc:owned",
     terminal_id: "owned-terminal",
     workspace_id: "",
     agent_name: "",
-    reference: { source: "herdr:codex", agent: "codex", kind: "id", value: crypto.randomUUID() },
+    reference: { source: "kite:codex", agent: "codex", kind: "id", value: crypto.randomUUID() },
   };
 }
 function adapter(terminate: (record: SessionRecord) => Promise<void>): SessionTerminator {
@@ -45,7 +45,7 @@ function adapter(terminate: (record: SessionRecord) => Promise<void>): SessionTe
 for (const archived of [false, true])
   test(`deletes ${archived ? "archived" : "active"} work only after its owner and tools stop`, async () => {
     const r = record(archived),
-      other = { ...record(), id: "b".repeat(32), pane_id: "other:p1" };
+      other = { ...record(), id: "b".repeat(32), pane_id: "hc:other" };
     await catalogWrite({ revision: 0, sessions: [r, other] });
     const history = join(root, "provider-history.jsonl");
     writeFileSync(history, "provider-owned history");
@@ -103,7 +103,7 @@ test("shared references, panes and alias owners never terminate another session"
     const other = {
       ...record(),
       id: crypto.randomUUID().replaceAll("-", ""),
-      pane_id: "other:p1",
+      pane_id: "hc:other",
       ...(kind === "reference" ? { reference: r.reference } : {}),
       ...(kind === "pane" ? { pane_id: r.pane_id } : {}),
     };
@@ -157,7 +157,7 @@ test("session identity is rechecked after waiting for its owner lease", async ()
   });
   a.ownerLock = () => {
     void patchSession(r.id, {
-      reference: { source: "herdr:codex", agent: "codex", kind: "id", value: crypto.randomUUID() },
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: crypto.randomUUID() },
     });
     return join(root, "owner.lock");
   };

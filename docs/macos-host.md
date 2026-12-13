@@ -4,8 +4,8 @@ Kite 的“本机服务”窗口让手机和其他电脑通过 SSH 连接此 Mac
 
 ## 开始
 
-1. 打开 Kite 工具栏的 **本机服务**（也可从菜单栏纸飞机进入）。安装 Herdr 0.9.5+；聊天使用已安装、已登录的 Codex 0.166.0+，或已安装的 Claude。组件详情提供缺失依赖的官方安装入口。Bun 和 `kite-node` 随 Mac 应用交付。
-2. 点击 **安装并启用本机节点**。用户级 launchd 节点和 Herdr 登录后启动；已运行的外部 Herdr 被复用。无需管理员权限。状态查询和普通启动不读取 Kite Keychain 身份（设备 SSH 私钥与串流凭据），也不触发其授权流程。
+1. 打开 Kite 工具栏的 **本机服务**（也可从菜单栏纸飞机进入）。安装 Herdr Core 0.1.23；聊天使用已安装、已登录的 Codex 0.166.0+，或已安装的 Claude。组件详情提供缺失依赖的官方安装入口。Bun 和 `kite-node` 随 Mac 应用交付。
+2. 点击 **安装并启用本机节点**。用户级 launchd 节点登录后启动，按需连接 Herdr Core。无需管理员权限。状态查询和普通启动不读取 Kite Keychain 身份（设备 SSH 私钥与串流凭据），也不触发其授权流程。
 3. 配置 SSH 访问（二选一，客户端自动适配）：
    - **Tailscale SSH 免密钥直连（推荐）**：将此 Mac 与另一台 Kite 客户端设备登录至同一 Tailscale 网络，确认 Tailnet ACL 的 `ssh` 规则使用 `"action": "accept"`（勿用需要浏览器交互重验的 `"check"`），并在主机侧启用 Tailscale SSH（`sudo tailscale set --ssh`；`kite-ssh` 会自动桥接控制端口，无需配置端口转发开关）。
    - **局域网 / `.local` 或标准 `sshd` 密钥兜底**：若不使用 Tailscale SSH，可在系统设置 → 通用 → 共享中启用 **远程登录**（`sshd`），并在另一台设备的 Kite 客户端中复制其设备 SSH 公钥，加入此 Mac 的 `~/.ssh/authorized_keys`。
@@ -16,7 +16,7 @@ Kite 的“本机服务”窗口让手机和其他电脑通过 SSH 连接此 Mac
 
 ## 启停和更新
 
-本机面板分别显示会话服务、Herdr、SSH 和 Sunshine；串流服务在线仅证明管理接口在线，不能替代画面、输入和声音验收。状态窗口打开时 5 秒刷新，后台菜单状态 15 秒刷新；失败清空旧报告并保留操作错误。
+本机面板分别显示会话服务、Herdr Core、SSH 和 Sunshine；串流服务在线仅证明管理接口在线，不能替代画面、输入和声音验收。状态窗口打开时 5 秒刷新，后台菜单状态 15 秒刷新；失败清空旧报告并保留操作错误。
 
 **停用节点**只停用 Node，不终止 Herdr、Sunshine 或 provider。**更新并重启节点**安装新的私有组件代并重启 Node；客户端需要重连，后台任务、节点 ID、会话目录和 provider 历史保留。Mac 当前不声明 systemd 的无缝连接交接能力。
 
@@ -34,7 +34,7 @@ Kite 的“本机服务”窗口让手机和其他电脑通过 SSH 连接此 Mac
 
 ## 能力范围
 
-Node API 1、backend 5、harness 2、会话目录及原始历史合同保持不变。Darwin 的 PID/UID/微秒启动时间校验防止串用已退出进程；SIP 保护 shell 不提供环境变量时，从已验证的 Herdr pane/server 接口取得 hook 上下文。Mac 的新 Codex 会话在接入终端前创建并命名，确保空会话已经落成可恢复的 legacy rollout；不会为初始化发送模型提示。
+Mac Node 通告 `api=1`、`backendProtocol=6`、`harnessApi=2` 和 `terminalBridgeApi=2`。Darwin 的 PID、UID 和微秒启动时间用于校验进程身份，主机经 Core 查询终端标签与前台进程。Mac 的新 Codex 会话在接入终端前创建并命名，确保空会话已经落成可恢复的 legacy rollout；不会为初始化发送模型提示。
 
 Mac 暂不支持 Linux cgroup 共享内存硬限额、进程暂停、X11 agent 桌面操作。Node 返回 `resourceApi=0`，限额写入明确拒绝，provider `pause=false`，MCP 不声明 X11 工具。Sunshine 的 Moonlight 视频/输入服务独立于这些能力。
 

@@ -4,9 +4,11 @@ Codex plan allowance uses the selected conversation’s existing app-server owne
 
 Kite connects to the [Linux desktop host node](linux-desktop.md). SSH authenticates the client—using keyless Tailscale SSH (`kite-auth`) by default when available, or falling back automatically to the client's `ssh-ed25519` key with strict host-fingerprint pinning for LAN/non-Tailscale or standard `sshd` hosts—and carries requests into Kite Node, which forwards Herdr API, Codex/Antigravity chat, sessions/history and attachments. Node installs its matching private adapter as `~/.local/lib/kite/host.js`. Sunshine sends video/input over the private network, with its control requests tunneled over SSH. Codex shares the session's existing private app-server owner. The desktop panel can close while Node and agents continue. No public API port or global Codex daemon change is required.
 
-This guide covers the current Android Alpha's supported host path: **Linux with an active X11 desktop**, with SSH, herdr and Sunshine running as the same user. Automatic capture-size discovery currently requires Linux `/proc`, `ss` and `xrandr`. Wayland, Windows and macOS host discovery are not implemented in this Alpha, even where upstream herdr or Sunshine support them.
+This guide covers the current Android Alpha's supported host path: **Linux with an active X11 desktop**, with SSH, Herdr Core and Sunshine running as the same user. Automatic capture-size discovery currently requires Linux `/proc`, `ss` and `xrandr`. Wayland, Windows and macOS host discovery are not implemented in this Alpha, even where upstream herdr or Sunshine support them.
 
 Agent completion, attention and question notifications use the matching Node event journal. Background system push additionally requires Firebase/Google Play services and private sender configuration; see [Agent notifications](notifications.md).
+
+For the default Core runtime, see [Herdr Core installation, verification and rollback](herdr-core.md). Use a Node and installer built together.
 
 ## First connection from your phone
 
@@ -17,7 +19,7 @@ For Alpha 17+, install and enable the matching [Linux host package](linux-deskto
    - **LAN / non-Tailscale or standard `sshd` fallback**: If the host is reached by LAN IP, `.local`, public/mapped port, or runs standard `openssh-server` without Tailscale SSH, copy the device's SSH public key from Kite's host settings and append it to `~/.ssh/authorized_keys` on the host.
 2. Open **Host settings** (主机设置), choose **Add host** (添加主机), and enter the host address reachable **from the phone** (Tailscale IP / MagicDNS name, or LAN IP / `.local` / mapped host), the SSH port (`22` by default) and your host username. A laptop SSH alias such as `wen.linux` is not automatically available on Android.
 3. Choose **Save** (保存) to return to the host cards, then tap the card or **Connect** (连接), or choose **Save and connect** (保存并连接) in the editor. A card shows the host name and actual connection status; **Enter** (进入) returns to a connected workspace and **Retry** (重试) starts another attempt. An unconnected profile is labelled **Unconnected** (未连接), rather than assumed offline. Use the card's separate menu to edit its account, ports and advanced settings. Saving another host does not switch the active connection; changing the active host's connection settings disconnects its old connection. Same-tailnet Tailscale SSH hosts connect directly without a fingerprint prompt; LAN/non-Tailscale or standard `sshd` hosts prompt you to verify the server's SSH host fingerprint on first connection and block automatically if the host key changes later. Connection reasons and protocol details are collapsed in editing or **Connection settings** (连接设置), opened with the gear above the host list. That panel also provides **Copy diagnostics**, without exposing device SSH private keys, Sunshine streaming credentials or passwords.
-4. Kite automatically reuses the host agent, preferring its persistent `kite` session. If no agent exists, it creates a `Kite` workspace in the host user's home directory and starts Codex. Codex must be installed and signed in on the host once; afterward, reconnecting the phone reuses the same background agent. Closing Kite or disconnecting SSH does not stop that process. No model task is submitted automatically. Kite starts a pane-owned Codex app-server and attaches the herdr TUI with `codex --remote unix://...`. The phone submits structured turns to that same server; it never starts a second owner for an existing thread. The server survives SSH disconnects, and herdr retains a resume command that can recreate its private listener. Interactive update prompts are disabled for this invocation; Codex updates are managed on the host. Other Codex sessions and global configuration are unchanged. **New session** is an optional action for another provider or project directory, not a prerequisite for messaging.
+4. Kite reconnects to the selected agent when available. On an empty host it can create a session using the installed providers. Sign in to Codex on the host before using it.
 5. For first-run choices, open **Terminal output** (终端输出) and use its arrow / Enter / Esc controls. A waiting agent may need login, workspace trust or another explicit choice before it can accept chat. Failed starts retain their workspace for inspection; an uncertain start is not replayed automatically.
 6. Open the remote desktop and pair with Sunshine. **Watch / Operate** (只看 / 操作) controls whether input reaches the desktop. The agent continues running independently.
 
@@ -25,20 +27,13 @@ For Alpha 17+, install and enable the matching [Linux host package](linux-deskto
 
 Install **Codex CLI 0.164.0 or newer** and **Python 3** under the SSH user, and sign in to Codex on the host. [Codex's app-server transport](https://learn.chatgpt.com/docs/app-server) is experimental; Kite currently ships this integration as Alpha. The host adapter uses the documented Unix WebSocket transport through SSH. Socket directories are private to the host user, and no API key or authentication token is copied to the phone.
 
-New Kite Codex panes are prepared automatically. To upgrade a pane created by an older Alpha, first enable the matching Linux host node and connect the new APK. Find the pane ID using `herdr agent list`; when the agent is idle, run:
-
-```bash
-~/.local/bin/kite-node backend upgrade \
-  --pane YOUR_PANE_ID --herdr "$(command -v herdr)"
-```
-
-The command verifies the idle in-process Codex TUI, stops that exact process and attaches a TUI to the new pane-owned server with the **same thread UUID**. It refuses active turns or unfamiliar process layouts. Do not repeatedly run it after an uncertain result; inspect the pane first. Custom agents and other providers are not migrated automatically. Host records, Sunshine pairing and provider history are retained. A host adapter update must accompany the APK; no legacy Codex chat endpoint is maintained.
+Kite creates Core terminals for new Codex sessions. Reopen saved sessions using their original Kite IDs. Follow the [Core migration guide](herdr-core.md) before switching an existing host.
 
 The chat composer reads the real `model/list` catalog and shows each model's supported reasoning efforts. Choices are stored per host and conversation; `turn/start` receives both values explicitly. These controls and attachment uploads currently require a Kite Codex pane; Claude terminal chat remains text only.
 
 Use **+ → Image / File / Audio** to choose attachments with Android's system picker. Each message accepts up to five files, at most 25 MiB each. Uploads stream through SSH, verify SHA-256 and commit atomically under `~/.local/share/kite/uploads/`; failed uploads remain available to retry or remove. Files are retained on the host for the conversation. Images use Codex's native image input. Models advertising audio input use native audio; otherwise audio is a file for the agent's tools to read, and the UI says so. The microphone button performs **speech to text**, a separate feature.
 
-Kite observes the existing thread on its current app-server. Recognized structured questions and approvals are answered through their correlated request IDs; terminal choices remain available for interactions owned by the TUI. Approval always requires an explicit user decision. Unknown interactions can still be handled through **Terminal output**.
+Kite observes the existing thread on its current app-server. Recognized structured questions and approvals are answered through their correlated request IDs; terminal choices remain available for interactions handled by the foreground program. Approval always requires an explicit user decision. Unknown interactions can still be handled through **Terminal output**.
 
 ## Google Antigravity
 
@@ -76,7 +71,7 @@ The launch command applies when a Kite-managed Antigravity process starts, inclu
 
 The navigation menu lists saved sessions for the selected host, with separate active and archived views. **New session** shows the harnesses available on that host and accepts an optional title and host project directory. Managed chat sessions connect automatically. A Claude session is saved as a pending connection. Use **Connect Claude** when its backend is configured.
 
-Kite keeps an atomic, revisioned index in `~/.local/share/kite/sessions.json`. It retains each provider reference rather than copying a conversation into a new thread. The phone keeps complete synchronized conversations in independent private caches so they remain readable while disconnected. Opening a saved conversation can read history without starting a model turn; **Continue session** attaches a terminal when needed. Archive preserves running tasks and provider history. The host checks every 30 seconds and releases archived owners once their tasks finish and history is persisted. Unarchived idle owners expire after one hour; status polling and keepalive do not renew that timeout. Reclamation closes both the remote TUI and its app-server process group, preserving messages and the original provider thread. Restoring a session keeps its provider identity. A per-session host lock prevents two phones from launching duplicate restores.
+Kite keeps an atomic, revisioned index in `~/.local/share/kite/sessions.json`. It retains each provider reference rather than copying a conversation into a new thread. The phone keeps complete synchronized conversations in independent private caches so they remain readable while disconnected. Opening a saved conversation can read history without starting a model turn; **Continue session** attaches a terminal when needed. Archive preserves running tasks and provider history. The host checks every 30 seconds and releases archived owners once their tasks finish and history is persisted. Unarchived idle owners expire after one hour; status polling and keepalive do not renew that timeout. Reclamation closes both the remote terminal client and its app-server process group, preserving messages and the original provider thread. Restoring a session keeps its provider identity. A per-session host lock prevents two phones from launching duplicate restores.
 
 Model questions have their own answer card, with offered choices, free-form answers when supported and navigation through multiple questions. **Answer questions** beside the composer opens the same form while scrolling history or using desktop split. Blocking questions respond to the exact RPC. Async questions use correlated follow-up input on the same thread and do not pause the agent; a running turn receives a steer, and a finished turn can be continued. Old pending questions recover independently of the recent chat window through a private, rebuildable source-record index. Ordinary new messages supersede earlier queued questions. The matching helper updates with the APK, without restarting the host agent. Unknown terminal interactions remain available through **Terminal output**. Execution approvals retain their own confirmation card and are never silently accepted.
 
@@ -109,37 +104,11 @@ xrandr --query
 
 Record the actual display and output name. Examples include `:0` with `DP-1`, or an xrdp session such as `:10` with `rdp0`. Use your values throughout this guide.
 
-## 2. Install and start herdr
+## 2. Verify Herdr Core
 
-Use the [official herdr installer](https://github.com/herdrdev/herdr#install) or an [official release binary](https://github.com/herdrdev/herdr/releases). The current Kite protocol was verified against **herdr 0.9.5**.
+The Linux bootstrapper installs Herdr Core and configures a private launcher. Check the active host with `kite status --refresh`. Expect `terminalBackend=herdr_core` and `coreEventsConnected=true`. For an intentionally terminal-free host use `kite-setup host --terminal-backend none`.
 
-Confirm the executable and API bridge:
-
-```bash
-herdr --version
-herdr remote-api-bridge --check
-```
-
-The bridge check must report `herdr-api-bridge-v1`. Start herdr in your project directory and run your agents there:
-
-```bash
-cd /path/to/your/project
-herdr
-```
-
-Detach with `Ctrl+B`, then `Q`; the background server keeps the session running. Check it with `herdr status server`. The [upstream quick start](https://herdr.dev/docs/quick-start/) explains workspace and agent setup.
-
-For structured Claude / Codex conversation history, enable the corresponding [official herdr integration](https://herdr.dev/docs/integrations/) under the host account that runs the agent:
-
-```bash
-herdr integration status
-herdr integration install claude
-herdr integration install codex
-```
-
-Install only the integrations for agents you use, then start a new agent session inside herdr. These commands update those agents' user configuration with herdr's session hooks. Kite uses the reported session identity to read the selected Claude JSONL under `~/.claude/projects`, or Codex JSONL under `~/.codex/sessions` (`CLAUDE_CONFIG_DIR` / `CODEX_HOME` are respected when present in the SSH environment). Without an available supported session record, Kite labels the content as terminal output. It does not infer chat speakers from a terminal screenshot.
-
-Kite searches the SSH user's normal PATH and common install locations, including `~/.local/bin/herdr`. If detection fails, enter the executable's absolute path in Kite's advanced host settings. No separate herdr TCP endpoint needs to be exposed.
+See [terminal setup and migration](herdr-core.md) for the supported modes and startup checks.
 
 ## 3. Install and configure Sunshine
 
@@ -214,7 +183,7 @@ sudo tailscale set --ssh
 Enter the host's Tailscale IP (`100.x.y.z`) or MagicDNS name, SSH port (`22`), and username in any Kite client (Android, iOS, macOS, Windows) and connect directly:
 
 - **Keyless priority on `kite-auth` peers**: When the resolved peer IP matches `kite-auth::AuthRegistry` (`TailscaleIdentityProvider` by default: `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, including IPv4-mapped IPv6), `kite-ssh` attempts RFC 4252 `none` userauth first. If accepted (Tailscale SSH), the session opens immediately without copying public keys or prompting for host fingerprints.
-- **Automatic tunnel fallback**: Tailscale SSH disables `direct-tcpip` port forwarding by design; `kite-ssh` (`open_tunnel`) automatically falls back to an authenticated `exec` loopback bridge (`python3` / `bun`) for Herdr and Sunshine control requests—no extra Tailscale or `sshd` configuration is required.
+- **Automatic tunnel fallback**: Tailscale SSH disables `direct-tcpip` port forwarding by design; `kite-ssh` (`open_tunnel`) automatically falls back to an authenticated `exec` loopback bridge (`python3` / `bun`) for Herdr Core and Sunshine control requests—no extra Tailscale or `sshd` configuration is required.
 
 ### Non-Tailscale or standard `sshd` fallback (LAN / `.local` / container / standard OpenSSH)
 
@@ -246,7 +215,7 @@ Calling hosts on the same tailnet can omit `--peer` for automatic online-host di
 
 ## 5. Pair and open the desktop
 
-After herdr connects, choose an agent in the menu. Use the workspace header's **More** menu to open the remote desktop (打开远程桌面) or switch to split view. The desktop's own controls switch between floating, split and fullscreen layouts. The composer **Add attachment** button only offers images, files and audio. With the unified host configuration, Kite Node publishes the Herdr path and Sunshine endpoint from `~/.config/kite/node.json`. The phone uses its SSH host for streaming by default. A separate stream address belongs in the host file's `sunshine.address`; the base port belongs in `sunshine.settings.port`. Inspect these values and desktop health with `kite status --refresh`.
+After Core connects, choose an agent in the menu. Use the workspace header's **More** menu to open the remote desktop (打开远程桌面) or switch to split view. The desktop's own controls switch between floating, split and fullscreen layouts. The composer **Add attachment** button only offers images, files and audio. With the unified host configuration, Kite Node publishes the Herdr path and Sunshine endpoint from `~/.config/kite/node.json`. The phone uses its SSH host for streaming by default. A separate stream address belongs in the host file's `sunshine.address`; the base port belongs in `sunshine.settings.port`. Inspect these values and desktop health with `kite status --refresh`.
 
 On first use, Kite shows a PIN and a unique client name. In Sunshine's management UI, choose the matching pending request and submit that PIN. Kite saves the client identity and server certificate, so reopening the desktop normally does not require pairing again.
 
@@ -294,7 +263,7 @@ With the default Sunshine base port, the relevant services are:
 
 | Port | Protocol | Purpose in Kite |
 | --- | --- | --- |
-| 22 | TCP | SSH authentication, herdr and tunneled control |
+| 22 | TCP | SSH authentication and tunneled control |
 | 47984 / 47989 | TCP | Sunshine GameStream control through SSH |
 | 47990 | TCP | Sunshine management UI / PIN confirmation |
 | 48010 | TCP | Direct RTSP session setup |
@@ -328,8 +297,8 @@ Keep Sunshine audio capture enabled (`stream_audio = enabled`, or its default). 
 
 | Symptom | Check |
 | --- | --- |
-| herdr missing | SSH user's PATH or the advanced absolute executable path |
-| No agents listed | Run agents inside the same user's running herdr session |
+| Herdr Core missing | SSH user's PATH or the advanced absolute executable path |
+| No agents listed | Check the configured Core launcher and the selected host user |
 | Size discovery fails | Same-user Sunshine, explicit `capture = x11`, correct service display / authority, working `ss` and `xrandr` |
 | Desktop application missing | Sunshine has an application named exactly `Desktop` |
 | Pairing fails | Matching client name / PIN, current management account, SSH forwarding allowed |

@@ -15,7 +15,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 
-enum class Mark { Search, Sort, Menu, Monitor, Eye, Expand, Shrink, Split, Dock, Keyboard, Stop, Plus, Send, Close, Touchpad, Clipboard, Pan, More, Back, Terminal, Settings, Chat, Chevron, Check, Image, Audio, Video, Play, Pause, File, Pointer, Rotate, Zoom, Mouse, Wheel, Windows, Skill }
+enum class Mark { Search, Sort, Menu, Monitor, Eye, Expand, Shrink, Split, Dock, Keyboard, Stop, Plus, Send, Close, Touchpad, Clipboard, Pan, More, Back, Terminal, Settings, Chat, Chevron, Check, Image, Audio, Video, Play, Pause, File, Pointer, Rotate, Zoom, Mouse, Wheel, Windows, Skill, Bell, Dashboard, Branch, Refresh, Lock, Handoff }
 
 @Composable
 fun ProductIcon(mark: Mark, color: Color = KiteColors.Muted, modifier: Modifier = Modifier) {
@@ -71,6 +71,68 @@ fun ProductIcon(mark: Mark, color: Color = KiteColors.Muted, modifier: Modifier 
             Mark.Rotate -> { box(7f, 6f, 10f, 14f, 2f); line(3f, 8f, 3f, 3f); line(3f, 3f, 8f, 3f); line(21f, 16f, 21f, 21f); line(21f, 21f, 16f, 21f) }
             Mark.Zoom -> { drawCircle(color, 6.5f*unit, Offset(10f*unit, 10f*unit), style = stroke); line(15f,15f,21f,21f); line(7f,10f,13f,10f); line(10f,7f,10f,13f) }
             Mark.Chat -> { box(3f, 4f, 18f, 13f, 3f); line(7f, 17f, 6f, 21f); line(6f, 21f, 12f, 17f); line(7f, 9f, 17f, 9f); line(7f, 13f, 14f, 13f) }
+            Mark.Bell -> {
+                val p = Path().apply {
+                    moveTo(6f * unit, 16f * unit)
+                    lineTo(6f * unit, 10f * unit)
+                    cubicTo(6f * unit, 6.2f * unit, 8.7f * unit, 4f * unit, 12f * unit, 4f * unit)
+                    cubicTo(15.3f * unit, 4f * unit, 18f * unit, 6.2f * unit, 18f * unit, 10f * unit)
+                    lineTo(18f * unit, 16f * unit)
+                    lineTo(20f * unit, 18f * unit)
+                    lineTo(4f * unit, 18f * unit)
+                    close()
+                }
+                drawPath(p, color, style = stroke)
+                line(10f, 20.5f, 14f, 20.5f)
+            }
+            Mark.Dashboard -> {
+                box(3f, 3f, 7.5f, 7.5f, 1.5f)
+                box(13.5f, 3f, 7.5f, 7.5f, 1.5f)
+                box(3f, 13.5f, 7.5f, 7.5f, 1.5f)
+                box(13.5f, 13.5f, 7.5f, 7.5f, 1.5f)
+            }
+            Mark.Branch -> {
+                drawCircle(color, 2.2f * unit, Offset(7f * unit, 6f * unit), style = stroke)
+                drawCircle(color, 2.2f * unit, Offset(7f * unit, 18f * unit), style = stroke)
+                drawCircle(color, 2.2f * unit, Offset(17f * unit, 9f * unit), style = stroke)
+                line(7f, 8.2f, 7f, 15.8f)
+                val p = Path().apply {
+                    moveTo(7f * unit, 15.8f * unit)
+                    cubicTo(7f * unit, 12f * unit, 17f * unit, 13f * unit, 17f * unit, 11.2f * unit)
+                }
+                drawPath(p, color, style = stroke)
+            }
+            Mark.Refresh -> {
+                val p = Path().apply {
+                    moveTo(19f * unit, 12f * unit)
+                    cubicTo(19f * unit, 15.9f * unit, 15.9f * unit, 19f * unit, 12f * unit, 19f * unit)
+                    cubicTo(8.1f * unit, 19f * unit, 5f * unit, 15.9f * unit, 5f * unit, 12f * unit)
+                    cubicTo(5f * unit, 8.1f * unit, 8.1f * unit, 5f * unit, 12f * unit, 5f * unit)
+                    cubicTo(14.6f * unit, 5f * unit, 16.9f * unit, 6.4f * unit, 18.1f * unit, 8.5f * unit)
+                }
+                drawPath(p, color, style = stroke)
+                line(18.5f, 4.5f, 18.5f, 9f)
+                line(14f, 9f, 18.5f, 9f)
+            }
+            Mark.Lock -> {
+                box(5f, 11f, 14f, 10f, 2f)
+                val p = Path().apply {
+                    moveTo(8f * unit, 11f * unit)
+                    lineTo(8f * unit, 8f * unit)
+                    cubicTo(8f * unit, 5.8f * unit, 9.8f * unit, 4f * unit, 12f * unit, 4f * unit)
+                    cubicTo(14.2f * unit, 4f * unit, 16f * unit, 5.8f * unit, 16f * unit, 8f * unit)
+                    lineTo(16f * unit, 11f * unit)
+                }
+                drawPath(p, color, style = stroke)
+            }
+            Mark.Handoff -> {
+                line(4f, 8f, 19f, 8f)
+                line(15f, 4f, 19f, 8f)
+                line(15f, 12f, 19f, 8f)
+                line(20f, 16f, 5f, 16f)
+                line(9f, 12f, 5f, 16f)
+                line(9f, 20f, 5f, 16f)
+            }
         }
     }
 }

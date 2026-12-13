@@ -227,6 +227,13 @@ enum Command {
         cwd: String,
         title: String,
     },
+    PrepareSessionHandoff {
+        host_id: String,
+        session_id: String,
+    },
+    ExecuteSessionHandoff {
+        request: ExecuteSessionHandoffRequestInfo,
+    },
     OpenSession {
         host_id: String,
         session_id: String,
@@ -318,6 +325,21 @@ enum Command {
     },
     RefreshAccountUsage {},
     WorkspaceAccountUsage {},
+    ControlRoom {},
+    RefreshControlRoom {},
+    ListWorktrees {
+        host_id: String,
+    },
+    CreateWorktree {
+        host_id: String,
+        request: CreateWorktreeRequestInfo,
+    },
+    RemoveWorktree {
+        host_id: String,
+        path: String,
+        #[serde(default)]
+        force: bool,
+    },
     ReloadComposer {},
     RetryHistory {},
     StartDesktop {
@@ -326,6 +348,26 @@ enum Command {
     },
     StopDesktop {
         host_id: String,
+    },
+    CaptureDesktopHandoff {
+        host_id: String,
+    },
+    Notifications {},
+    LoadNotification {
+        id: String,
+    },
+    AcknowledgeNotification {
+        id: String,
+        read: bool,
+        alerted: bool,
+    },
+    MarkAllNotificationsRead {},
+    MarkSessionNotificationsRead {
+        host_id: String,
+        session_id: String,
+    },
+    RegisterPushChannel {
+        request: PushRegistrationRequestInfo,
     },
     ApprovePairing {
         host_id: String,
@@ -401,6 +443,15 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
             cwd,
             title,
         } => core.create_session(host_id, provider, cwd, title).await?,
+        PrepareSessionHandoff {
+            host_id,
+            session_id,
+        } => {
+            return value(core.prepare_session_handoff(host_id, session_id).await?);
+        }
+        ExecuteSessionHandoff { request } => {
+            return value(core.execute_session_handoff(request).await?);
+        }
         OpenSession {
             host_id,
             session_id,
@@ -501,6 +552,17 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
         }
         RefreshAccountUsage {} => core.refresh_account_usage().await?,
         WorkspaceAccountUsage {} => return value(core.workspace_account_usage().await?),
+        ControlRoom {} => return value(core.snapshot()?.control_room),
+        RefreshControlRoom {} => return value(core.refresh_control_room().await?),
+        ListWorktrees { host_id } => return value(core.list_worktrees(host_id).await?),
+        CreateWorktree { host_id, request } => {
+            return value(core.create_worktree(host_id, request).await?);
+        }
+        RemoveWorktree {
+            host_id,
+            path,
+            force,
+        } => core.remove_worktree(host_id, path, force).await?,
         ReloadComposer {} => core.reload_composer().await?,
         RetryHistory {} => core.retry_history().await?,
         StartDesktop {
@@ -508,6 +570,38 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
             media_target,
         } => core.start_desktop(host_id, media_target).await?,
         StopDesktop { host_id } => core.stop_desktop(host_id).await?,
+        CaptureDesktopHandoff { host_id } => {
+            let handoff = core.capture_desktop_handoff(host_id).await?;
+            return value(json!({
+                "host_id": handoff.host_id,
+                "available": handoff.available,
+                "reason": handoff.reason,
+                "backend": handoff.backend,
+                "display": handoff.display,
+                "active_window_title": handoff.active_window_title,
+                "width": handoff.width,
+                "height": handoff.height,
+                "screenshot_png_base64": handoff.screenshot_png.as_deref().map(|b| STANDARD.encode(b)),
+                "screenshot_sha256": handoff.screenshot_sha256,
+                "captured_ms": handoff.captured_ms,
+            }));
+        }
+        Notifications {} => return value(core.notifications()),
+        LoadNotification { id } => return value(core.load_notification(id).await?),
+        AcknowledgeNotification { id, read, alerted } => {
+            core.acknowledge_notification(id, read, alerted).await?
+        }
+        MarkAllNotificationsRead {} => core.mark_all_notifications_read().await?,
+        MarkSessionNotificationsRead {
+            host_id,
+            session_id,
+        } => {
+            core.mark_session_notifications_read(host_id, session_id)
+                .await?
+        }
+        RegisterPushChannel { request } => {
+            return value(core.register_push_channel(request).await?);
+        }
         ApprovePairing { host_id, pin } => core.approve_pairing(host_id, pin).await?,
         SetTakeover { host_id, enabled } => core.set_takeover(host_id, enabled).await?,
         SynchronizeClipboard { host_id, local } => {
@@ -622,5 +716,220 @@ mod tests {
         let error: Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(error["ok"], false);
         unsafe { kite_windows_buffer_free(buffer) };
+    }
+    #[test]
+    fn snapshot_json_includes_unified_inbox_fields_and_accepts_wave1_commands() {
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.unread_count = 4;
+        snapshot.pending_action_count = 1;
+        snapshot.pending_actions.push(kite_app::InboxPendingAction {
+            host_id: "h1".into(),
+            host_label: "wen-h255".into(),
+            session_id: "s1".into(),
+            session_title: "Refactor".into(),
+            provider: "antigravity".into(),
+            kind: kite_app::InboxPendingActionKind::Question,
+            summary: "Continue?".into(),
+            updated_ms: 777,
+        });
+        let json = value(CoreSnapshot::from(snapshot)).unwrap();
+        assert_eq!(json["unread_count"], 4);
+        assert_eq!(json["pending_action_count"], 1);
+        assert_eq!(json["pending_actions"][0]["host_label"], "wen-h255");
+        assert_eq!(json["pending_actions"][0]["kind"], "Question");
+        assert_eq!(json["pending_actions"][0]["summary"], "Continue?");
+
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"op":"notifications"}"#).unwrap(),
+            Command::Notifications {}
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"op":"mark_all_notifications_read"}"#).unwrap(),
+            Command::MarkAllNotificationsRead {}
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"mark_session_notifications_read","host_id":"h1","session_id":"s1"}"#
+            )
+            .unwrap(),
+            Command::MarkSessionNotificationsRead { host_id, session_id }
+                if host_id == "h1" && session_id == "s1"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"capture_desktop_handoff","host_id":"h1"}"#
+            )
+            .unwrap(),
+            Command::CaptureDesktopHandoff { host_id } if host_id == "h1"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"register_push_channel","request":{"device_id":"win1","channel":"Ntfy","endpoint":"https://ntfy.sh/kite","privacy_mode":"Generic"}}"#
+            )
+            .unwrap(),
+            Command::RegisterPushChannel { request }
+                if request.device_id == "win1"
+                    && request.channel == PushChannelKind::Ntfy
+                    && request.endpoint.as_deref() == Some("https://ntfy.sh/kite")
+                    && request.privacy_mode == PushPrivacyMode::Generic
+        ));
+    }
+
+    #[test]
+    fn snapshot_json_includes_wave2_control_room_and_accepts_wave2_commands() {
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.terminal_backend = kite_app::TerminalBackendKind::None;
+        snapshot.control_room.connected_hosts = 1;
+        snapshot.control_room.total_hosts = 2;
+        snapshot.control_room.recommended_host_id = Some("h1".into());
+        let json = value(CoreSnapshot::from(snapshot)).unwrap();
+        assert_eq!(json["terminal_backend"], "None");
+        assert_eq!(json["control_room"]["connected_hosts"], 1);
+        assert_eq!(json["control_room"]["total_hosts"], 2);
+        assert_eq!(json["control_room"]["recommended_host_id"], "h1");
+
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"op":"control_room"}"#).unwrap(),
+            Command::ControlRoom {}
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"op":"refresh_control_room"}"#).unwrap(),
+            Command::RefreshControlRoom {}
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"op":"list_worktrees","host_id":"h1"}"#).unwrap(),
+            Command::ListWorktrees { host_id } if host_id == "h1"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"create_worktree","host_id":"h1","request":{"repo_root":"/repo","branch":"feat/x","create_branch":true}}"#
+            )
+            .unwrap(),
+            Command::CreateWorktree { host_id, request }
+                if host_id == "h1"
+                    && request.repo_root == "/repo"
+                    && request.branch == "feat/x"
+                    && request.create_branch
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"remove_worktree","host_id":"h1","path":"/repo-wt","force":true}"#
+            )
+            .unwrap(),
+            Command::RemoveWorktree { host_id, path, force }
+                if host_id == "h1" && path == "/repo-wt" && force
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"remove_worktree","host_id":"h1","path":"/repo-wt"}"#
+            )
+            .unwrap(),
+            Command::RemoveWorktree { force: false, .. }
+        ));
+    }
+
+    #[test]
+    fn snapshot_json_includes_wave3_fields_and_accepts_wave3_handoff_commands() {
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.sessions.push(kite_app::ConversationSession {
+            id: "s1".into(),
+            provider: "codex".into(),
+            title: "Wave 3".into(),
+            preview: String::new(),
+            cwd: None,
+            archived: false,
+            updated_ms: 10,
+            created_ms: 5,
+            agent_id: None,
+            status: "working".into(),
+            recorded: true,
+            subagents: Vec::new(),
+            associated_tasks: vec![kite_app::AssociatedTask {
+                activity: kite_app::Subagent {
+                    id: "delegated/h2/s2".into(),
+                    parent_id: "s1".into(),
+                    name: "Build".into(),
+                    task: "builder".into(),
+                    status: "working".into(),
+                    updated_ms: 10,
+                },
+                session: None,
+                delegation_policy: Some("auto".into()),
+                inherited_from_parent: true,
+                role: Some("builder".into()),
+                label: Some("Build".into()),
+            }],
+            subagents_error: false,
+            delegation: Some(kite_app::SessionDelegation {
+                parent: None,
+                label: Some("Root".into()),
+                role: Some("lead".into()),
+                policy: kite_app::DelegationPolicy::Strict,
+                worktree_isolated: None,
+                write_lock: None,
+                inherited_from_parent: Some(false),
+            }),
+            delegated_child: false,
+            git_workspace: None,
+            handoff: Some(kite_app::SessionHandoffOrigin {
+                from_host_id: Some("h0".into()),
+                from_machine: Some("wen-h255".into()),
+                from_session_id: "s0".into(),
+                from_provider: "claude".into(),
+                from_title: Some("Seed".into()),
+                handed_off_at_ms: 1733640000123,
+            }),
+            workflow_summary: Some(kite_app::WorkflowStageSummary {
+                total: 1,
+                running: 1,
+                waiting_approval: 0,
+                waiting_question: 0,
+                completed: 0,
+                failed: 0,
+            }),
+        });
+        let json = value(CoreSnapshot::from(snapshot)).unwrap();
+        assert_eq!(json["sessions"][0]["delegation_policy"], "strict");
+        assert_eq!(json["sessions"][0]["inherited_from_parent"], false);
+        assert_eq!(json["sessions"][0]["role"], "lead");
+        assert_eq!(json["sessions"][0]["label"], "Root");
+        assert_eq!(
+            json["sessions"][0]["handoff_origin"]["from_session_id"],
+            "s0"
+        );
+        assert_eq!(json["sessions"][0]["workflow_summary"]["running"], 1);
+        assert_eq!(
+            json["sessions"][0]["subagents"][0]["delegation_policy"],
+            "auto"
+        );
+        assert_eq!(
+            json["sessions"][0]["subagents"][0]["inherited_from_parent"],
+            true
+        );
+
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"prepare_session_handoff","host_id":"h1","session_id":"s1"}"#
+            )
+            .unwrap(),
+            Command::PrepareSessionHandoff {
+                host_id,
+                session_id,
+            } if host_id == "h1" && session_id == "s1"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"execute_session_handoff","request":{"source_host_id":"h1","source_session_id":"s1","target_host_id":"h2","target_provider":"claude","prompt":"Continue"}}"#
+            )
+            .unwrap(),
+            Command::ExecuteSessionHandoff { request }
+                if request.source_host_id == "h1"
+                    && request.target_host_id == "h2"
+                    && request.target_provider == "claude"
+                    && request.prompt == "Continue"
+                    && !request.send_immediately
+                    && request.target_cwd.is_none()
+                    && request.title.is_none()
+        ));
     }
 }

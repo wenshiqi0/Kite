@@ -1,7 +1,7 @@
 //! Bounded reads of the selected provider session, through the existing SSH connection.
 use crate::{Block, Item, parse_history};
-use kite_herdr::api::AgentSession;
 use kite_ssh::Session;
+use kite_terminal::api::AgentSession;
 use std::{sync::Arc, time::Duration};
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -33,9 +33,19 @@ pub struct History {
 }
 
 pub fn key(reference: &AgentSession) -> String {
+    // Keep the original on-disk namespace for the history and settings keys.
+    let source = match (
+        reference.source.as_str(),
+        reference.agent.as_str(),
+        reference.kind.as_str(),
+    ) {
+        ("kite:codex", "codex", "id") => "herdr:codex",
+        ("kite:claude", "claude", "id") => "herdr:claude",
+        _ => &reference.source,
+    };
     crate::fingerprint(&format!(
         "{}:{}:{}:{}",
-        reference.source, reference.agent, reference.kind, reference.value
+        source, reference.agent, reference.kind, reference.value
     ))
 }
 
@@ -503,7 +513,7 @@ mod tests {
     #[test]
     fn pending_source_is_distinct_from_failed_transport_or_invalid_output() {
         let reference = AgentSession {
-            source: "herdr:codex".into(),
+            source: "kite:codex".into(),
             agent: "codex".into(),
             kind: "id".into(),
             value: "thread".into(),
@@ -639,5 +649,27 @@ mod transport_tests {
             record_positions(&projected).values().next(),
             Some(&(12345, 0))
         );
+    }
+
+    #[test]
+    fn cached_native_threads_keep_their_history_keys() {
+        for (agent, expected_key) in [
+            ("codex", "herdr:codex:codex:id:thread-42"),
+            ("claude", "herdr:claude:claude:id:thread-42"),
+        ] {
+            let read = |source: &str, kind: &str| -> AgentSession {
+                serde_json::from_value(serde_json::json!({
+                    "source": source, "agent": agent, "kind": kind, "value": "thread-42"
+                }))
+                .unwrap()
+            };
+            let canonical = read(&format!("kite:{agent}"), "id");
+            for source in [format!("herdr:{agent}"), format!("hc:{agent}")] {
+                assert_eq!(read(&source, "id"), canonical);
+                assert_eq!(read(&source, "path").source, source);
+            }
+            assert_eq!(key(&canonical), crate::fingerprint(expected_key));
+            assert_eq!(read("kite:harness", "id").source, "kite:harness");
+        }
     }
 }

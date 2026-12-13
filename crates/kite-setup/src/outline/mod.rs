@@ -4,11 +4,21 @@
 //! - `import-knowledge`: pure-Rust idempotent Markdown/YAML-frontmatter importer to Outline API
 //! - `configure-mcp` & `mcp`: native stdio MCP server (`list_index` / `search` / `read` / `submit` / `deprecate`) with local CJK BM25 hybrid index
 //! - `sync-index` & `dream`: local index refresh and offline memory consolidation audit/prompt generator
+//! - `auto-dream`: multi-host incremental session harvesting, headless consolidation, and systemd timer lifecycle
 
+pub mod auto_dream;
 pub mod dream;
 pub mod index;
 pub mod mcp;
 pub mod schema;
+
+pub use auto_dream::{
+    AUTO_DREAM_SERVICE_UNIT, AUTO_DREAM_TIMER_UNIT, AutoDreamConfig, AutoDreamInstallOptions,
+    AutoDreamRunOptions, AutoDreamRunner, AutoDreamWritePolicy, DEFAULT_AUTO_DREAM_INTERVAL_HOURS,
+    DEFAULT_AUTO_DREAM_LOOKBACK_HOURS, DEFAULT_AUTO_DREAM_MAX_SESSIONS,
+    DEFAULT_AUTO_DREAM_MIN_SESSIONS, DEFAULT_AUTO_DREAM_TIMEOUT_SECS, inspect_auto_dream_status,
+    install_auto_dream, run_auto_dream, uninstall_auto_dream,
+};
 
 pub use dream::{
     DEFAULT_STALE_STATE_DAYS, DEFAULT_STALE_VERIFIED_DAYS, DreamOptions, SyncIndexOptions,

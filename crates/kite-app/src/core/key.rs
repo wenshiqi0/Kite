@@ -1,7 +1,7 @@
 //! One identity for everything scoped to a conversation (RFC 0027). Other keys
 //! derive from here; the derivations of persisted keys must stay byte-identical.
 use kite_agent::{fingerprint, history};
-use kite_herdr::api::{Agent, AgentSession};
+use kite_terminal::api::{Agent, AgentSession};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -72,6 +72,14 @@ impl AgentKey {
     }
     pub(super) fn for_source(host: &str, source: &str) -> Self {
         Self(ConversationKey::new(host, source).context())
+    }
+    // Thread keys end in a hexadecimal fingerprint. Separate namespaces let us
+    // commit model preferences and thread settings in one chat-settings write.
+    pub(super) fn last_model(host: &str, provider: &str) -> Self {
+        Self::for_source(host, &format!("last-model/{provider}"))
+    }
+    pub(super) fn draft_model(host: &str, session: &str) -> Self {
+        Self::for_source(host, &format!("draft-model/{session}"))
     }
 }
 

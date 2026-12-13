@@ -67,7 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let check = check_host(
         &HostSpec {
             target: target.clone(),
-            herdr_path: None,
+            terminal_path: None,
         },
         &private,
         trusted.as_deref(),
@@ -75,8 +75,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
     println!("bridge={}", check.bridge.capability);
     let ssh = Arc::new(kite_ssh::Session::connect(&target, &private, trusted.as_deref()).await?);
-    let api = kite_herdr::api::Api::new(ssh.clone(), &check.bridge.herdr_path);
-    println!("herdr_version={}", api.ping().await?);
+    let api = kite_terminal::api::Api::new(ssh.clone(), &check.bridge.terminal_path);
+    println!(
+        "terminal_version={}",
+        check.bridge.version.as_deref().unwrap_or_default()
+    );
     println!("agent_count={}", api.agents().await?.len());
     let client = Client::new(
         ssh.clone(),

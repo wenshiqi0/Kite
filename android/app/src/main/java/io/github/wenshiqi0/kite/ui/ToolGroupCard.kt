@@ -48,9 +48,8 @@ fun ToolGroupCard(group: ChatEntry.Work, working: Boolean, inspect: () -> Unit, 
                     val status = if (running != null && working) stringResource(R.string.tool_group_running) else if (failed > 0) stringResource(R.string.tool_group_failed, failed) else if (running != null) stringResource(R.string.tool_group_pending) else stringResource(R.string.tool_group_completed)
                     Text(status + calls.lastOrNull()?.tool?.summary?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(), fontSize = 11.sp, color = colour, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (desktopEnabled && calls.any { it.tool?.computer == true }) {
-                    val label = stringResource(R.string.open_desktop)
-                    IconButton(onClick = desktop, modifier = Modifier.size(40.dp).semantics { contentDescription = label }) { ProductIcon(Mark.Monitor, modifier = Modifier.size(18.dp)) }
+                if (shouldShowDesktopTakeoverChip(calls.any { it.tool?.computer == true }, desktopEnabled)) {
+                    DesktopTakeoverChip(onClick = desktop, modifier = Modifier.padding(start = 6.dp))
                 }
                 ProductIcon(Mark.Chevron, colour, Modifier.padding(horizontal = 10.dp).size(16.dp).rotate(if (expanded) 180f else 0f))
             }
