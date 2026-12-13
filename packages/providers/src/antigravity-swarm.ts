@@ -1063,8 +1063,7 @@ export function readAntigravitySwarm(
 
   const hasBefore = beforeCursor !== undefined && Number.isFinite(beforeCursor);
   const beforeLimit = hasBefore ? Math.max(0, Math.trunc(beforeCursor)) : Number.POSITIVE_INFINITY;
-  let pageWindow: BoardWindowEntry[] = [];
-  let pageHead = 0;
+  const pageWindow: BoardWindowEntry[] = [];
   let pageBytes = 0;
   let totalMessages = 0;
   let headSeq = 0;
@@ -1084,12 +1083,14 @@ export function readAntigravitySwarm(
 
       const idx = totalMessages++;
       const seq = typeof row.seq === "number" ? Math.trunc(row.seq) : idx + 1;
-      const agent = typeof row.agent === "string" ? row.agent : "";
+      const agent = typeof row.agent === "string" ? row.agent.slice(0, 128) : "";
       const rawText = typeof row.text === "string" ? row.text : "";
-      const time = typeof row.time === "string" ? row.time : "";
+      const time = typeof row.time === "string" ? row.time.slice(0, 128) : "";
       const timeMs = boardTimeMs(time);
       const channel =
-        typeof row.channel === "string" && row.channel.trim() ? row.channel.trim() : MAIN_CHANNEL;
+        typeof row.channel === "string" && row.channel.trim()
+          ? row.channel.trim().slice(0, 128)
+          : MAIN_CHANNEL;
       const control =
         row.control && typeof row.control === "object" && !Array.isArray(row.control)
           ? row.control
@@ -1099,15 +1100,25 @@ export function readAntigravitySwarm(
       lastMessageTimeMs = timeMs;
 
       if (control) {
-        const chName = typeof control.channel === "string" ? control.channel.trim() : "";
-        if (control.op === "create" && chName && !channelRegistry.has(chName)) {
+        const chName =
+          typeof control.channel === "string" ? control.channel.trim().slice(0, 128) : "";
+        if (
+          control.op === "create" &&
+          chName &&
+          !channelRegistry.has(chName) &&
+          channelRegistry.size < MAX_SNAPSHOT_CHANNELS
+        ) {
           channelRegistry.set(chName, {
             name: chName,
-            topic: typeof control.topic === "string" ? control.topic : "",
+            topic: typeof control.topic === "string" ? control.topic.slice(0, 1024) : "",
             archived: false,
             count: 0,
           });
-        } else if (control.op === "archive" && chName) {
+        } else if (
+          control.op === "archive" &&
+          chName &&
+          (channelRegistry.has(chName) || channelRegistry.size < MAX_SNAPSHOT_CHANNELS)
+        ) {
           const existing = channelRegistry.get(chName) ?? {
             name: chName,
             topic: "",
@@ -1125,7 +1136,8 @@ export function readAntigravitySwarm(
         count: 0,
       };
       if (!control) chEntry.count++;
-      channelRegistry.set(channel, chEntry);
+      if (channelRegistry.size < MAX_SNAPSHOT_CHANNELS || channelRegistry.has(channel))
+        channelRegistry.set(channel, chEntry);
 
       const { mentions: rawMentions, all } = control
         ? { mentions: [] as string[], all: false }
@@ -1136,19 +1148,23 @@ export function readAntigravitySwarm(
         DONE_PREFIX_RE.test(rawText.replace(/^((?:@[#A-Za-z0-9_-]+[\s,:–—-]*)+)/, "").trim());
 
       if (!control && agent) {
-        const note = cleanNote(rawText);
-        postCountByMember.set(agent, (postCountByMember.get(agent) ?? 0) + 1);
-        lastPostByMember.set(agent, {
-          seq,
-          time,
-          time_ms: timeMs,
-          mentions,
-          is_broadcast: all,
-          is_done: isDone,
-          hasAsk: ASK_RE.test(rawText),
-          note,
-        });
-        if (isDone) lastDoneByMember.set(agent, note);
+        // Stats and task notes are read only for roster members. Unlisted senders
+        // can still appear on the board without growing the per-member maps.
+        if (Object.hasOwn(membersMap, agent) || agent === "coordinator") {
+          const note = cleanNote(rawText);
+          postCountByMember.set(agent, (postCountByMember.get(agent) ?? 0) + 1);
+          lastPostByMember.set(agent, {
+            seq,
+            time,
+            time_ms: timeMs,
+            mentions,
+            is_broadcast: all,
+            is_done: isDone,
+            hasAsk: ASK_RE.test(rawText),
+            note,
+          });
+          if (isDone) lastDoneByMember.set(agent, note);
+        }
 
         const memberMeta = membersMap[agent];
         const sysRole = memberMeta ? isSystemRole(agent, memberMeta) : ROLE_WORKER_RE.test(agent);
@@ -1171,6 +1187,8 @@ export function readAntigravitySwarm(
           for (const to of targets) {
             if (to === agent) continue;
             const key = `${agent}->${to}`;
+            if (!edgeMap.has(key) && edgeMap.size >= MAX_SNAPSHOT_MEMBERS * MAX_SNAPSHOT_MEMBERS)
+              continue;
             const edge = edgeMap.get(key) ?? { from: agent, to, count: 0, direct: 0, via_all: 0 };
             edge.count++;
             if (mentions.includes(to)) edge.direct++;
@@ -1201,15 +1219,11 @@ export function readAntigravitySwarm(
         pageWindow.push({ index: idx, msg, jsonBytes });
         pageBytes += jsonBytes;
         while (
-          pageWindow.length - pageHead > tailLimit ||
-          (pageWindow.length - pageHead > 1 && pageBytes > MAX_BOARD_PAGE_BYTES)
+          pageWindow.length > tailLimit ||
+          (pageWindow.length > 1 && pageBytes > MAX_BOARD_PAGE_BYTES)
         ) {
-          const dropped = pageWindow[pageHead++];
+          const dropped = pageWindow.shift();
           if (dropped) pageBytes -= dropped.jsonBytes;
-        }
-        if (pageHead > 256 && pageHead * 2 >= pageWindow.length) {
-          pageWindow = pageWindow.slice(pageHead);
-          pageHead = 0;
         }
       }
     });
@@ -1528,16 +1542,12 @@ export function readAntigravitySwarm(
     statOf(planFile).mtime,
   );
 
-  const rawChannels: SwarmChannel[] = [...channelRegistry.values()].map((c) => ({
+  const channels: SwarmChannel[] = [...channelRegistry.values()].map((c) => ({
     name: c.name,
     topic: c.topic,
     archived: c.archived,
     message_count: c.count,
   }));
-  const channels =
-    rawChannels.length > MAX_SNAPSHOT_CHANNELS
-      ? rawChannels.slice(0, MAX_SNAPSHOT_CHANNELS)
-      : rawChannels;
 
   const rawEdges = [...edgeMap.values()];
   const edges =
@@ -1585,7 +1595,7 @@ export function readAntigravitySwarm(
   // exact contiguous pagination (messages_offset + messages.length === endIndex).
   const envelopeBytes = Buffer.byteLength(JSON.stringify(baseSnapshot));
   const messageBudget = Math.max(0, MAX_SNAPSHOT_BYTES - envelopeBytes);
-  let visibleEntries = pageWindow.slice(pageHead);
+  let visibleEntries = pageWindow;
   let trimStart = 0;
   let keptBytes = pageBytes;
   while (visibleEntries.length - trimStart > 1 && keptBytes > messageBudget) {

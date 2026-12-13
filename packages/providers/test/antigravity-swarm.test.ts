@@ -549,6 +549,19 @@ describe("antigravity-swarm", () => {
     for (let i = 0; i < 900; i++) {
       expect(seen900[i]).toBe(i + 1);
     }
+
+    const channels = Array.from({ length: 80 }, (_, index) =>
+      JSON.stringify({
+        seq: index + 1,
+        agent: "parser",
+        control: { op: "create", channel: `chan-${index}`, topic: "界".repeat(12000) },
+      }),
+    );
+    writeFileSync(boardPath, `${channels.join("\n")}\n`);
+    const manyChannels = readAntigravitySwarm(THREAD_COORD);
+    expect(manyChannels.total_messages).toBe(80);
+    expect(manyChannels.channels.length).toBe(64);
+    expect(Buffer.byteLength(JSON.stringify(manyChannels))).toBeLessThan(RUST_MAX_SWARM_BYTES);
   });
 
   test("handles 300-message burst pagination, UTF-8 chunk boundaries, oversized lines, and symlink containment", () => {
