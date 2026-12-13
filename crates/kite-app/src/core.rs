@@ -3162,7 +3162,7 @@ async fn watch_client_runtime(
         let history_advanced = history_rev != last_history;
         last_history = history_rev;
         let bound = core.update_live(&conversation, |live| {
-            if !live.active_agent().is_some_and(|a| a.key == agent_key)
+            if live.active_agent().is_none_or(|a| a.key != agent_key)
                 || live.runtime_client_id != Some(client.id())
             {
                 return false;

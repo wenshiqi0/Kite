@@ -68,7 +68,7 @@ fn validate_brief_response(value: &Value, expected_session_id: &str) -> Result<(
         || !obj.get("provider").is_some_and(Value::is_string)
         || !obj.get("recent_summary").is_some_and(Value::is_string)
         || !obj.get("suggested_prompt").is_some_and(Value::is_string)
-        || !obj.get("captured_ms").is_some_and(|v| v.as_u64().is_some())
+        || obj.get("captured_ms").is_none_or(|v| v.as_u64().is_none())
     {
         return Err(Error::Protocol("handoff brief missing required fields"));
     }
