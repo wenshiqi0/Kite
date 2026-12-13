@@ -14,6 +14,8 @@ import {
   renderProjectMemoryIndex,
 } from "../src/kite-context";
 
+const diskWarning = "- WARNING — The workspace disk has 20 GiB or less available.";
+
 test("KITE_SYSTEM_PROMPT covers subtasks, runtime defaults, host/desktop, shared memory, and structured questions", () => {
   expect(KITE_SYSTEM_PROMPT).toContain("kite acp");
   expect(KITE_SYSTEM_PROMPT).toContain("kite_session_*");
@@ -24,6 +26,7 @@ test("KITE_SYSTEM_PROMPT covers subtasks, runtime defaults, host/desktop, shared
   expect(KITE_SYSTEM_PROMPT).toContain("antigravity/gemini-4-neon/xhigh");
   expect(KITE_SYSTEM_PROMPT).toContain("gpt-6.2-sol/max");
   expect(KITE_SYSTEM_PROMPT).toContain("kite desktop");
+  expect(KITE_SYSTEM_PROMPT).not.toMatch(/disk|large writes/i);
   expect(KITE_SYSTEM_PROMPT).toContain("structured user-question tool");
   expect(KITE_SYSTEM_PROMPT).toContain(KITE_SHARED_MEMORY_PROMPT);
   expect(KITE_SHARED_MEMORY_PROMPT).toContain("list_index");
@@ -32,6 +35,46 @@ test("KITE_SYSTEM_PROMPT covers subtasks, runtime defaults, host/desktop, shared
   expect(KITE_SHARED_MEMORY_PROMPT).toContain("expected_revision");
   expect(KITE_SHARED_MEMORY_PROMPT).toContain("repo-relative");
   expect(KITE_SHARED_MEMORY_PROMPT).toContain("Never record facts derivable");
+});
+
+test("disk changes preserve prompt bytes and warn only at or below 20 GiB on any volume", () => {
+  const cwd = "/private/workspace";
+  const paths: string[] = [];
+  const blocksPerGiB = 2 ** 30 / 4096;
+  const threshold = 20 * blocksPerGiB;
+  const render = (totalGiB: number, bavail: number) =>
+    kiteSystemPrompt({
+      cwd,
+      env: { KITE_DISABLE_KNOWLEDGE_MCP: "1" },
+      statfs: (path) => {
+        paths.push(path);
+        return { blocks: totalGiB * blocksPerGiB, bsize: 4096, bavail };
+      },
+    });
+  const normal = render(100, 62 * blocksPerGiB);
+  expect(normal).toBe(KITE_SYSTEM_PROMPT);
+  expect(render(930, threshold + 1)).toBe(normal);
+  const warning = render(100, threshold);
+  expect(warning).toBe(`${KITE_SYSTEM_PROMPT}\n${diskWarning}`);
+  expect(render(220, threshold - 1)).toBe(warning);
+  expect(render(930, 0)).toBe(warning);
+  expect(render(100, threshold + 1)).toBe(normal);
+  expect(paths).toEqual(Array(6).fill(cwd));
+});
+
+test("unavailable or invalid disk stats never prevent prompt creation", () => {
+  const cwd = "/missing";
+  const readText = () => null;
+  for (const statfs of [
+    () => {
+      throw new Error("unreadable filesystem");
+    },
+    () => ({ blocks: 0, bsize: 4096, bavail: 0 }),
+    () => ({ blocks: 100, bsize: 0, bavail: 5 }),
+    () => ({ blocks: 100, bsize: 4096, bavail: Number.NaN }),
+  ]) {
+    expect(kiteSystemPrompt({ cwd, readText, statfs })).toBe(KITE_SYSTEM_PROMPT);
+  }
 });
 
 test("kiteCliPath prefers KITE_CLI_PATH, then ~/.local/bin/kite, then PATH", () => {
@@ -253,14 +296,17 @@ test("renderProjectMemoryIndex filters project + global, enforces caps, and fail
   expect(cappedLines.length).toBeLessThanOrEqual(20);
   expect(Buffer.byteLength(cappedText, "utf8")).toBeLessThanOrEqual(3072);
 
-  const fullPrompt = kiteSystemPrompt({
-    cwd: "/repo/kite",
-    homeDir: "/home/u",
-    env: {},
-    readText: () => cacheJson,
-  });
-  expect(fullPrompt).toContain(KITE_SYSTEM_PROMPT);
-  expect(fullPrompt).toContain("<kite-shared-memory-index>");
+  const render = (freeGiB: number) =>
+    kiteSystemPrompt({
+      cwd: "/repo/kite",
+      homeDir: "/home/u",
+      env: {},
+      readText: () => cacheJson,
+      statfs: () => ({ blocks: 100 * 2 ** 20, bsize: 1024, bavail: freeGiB * 2 ** 20 }),
+    });
+  const prefix = `${KITE_SYSTEM_PROMPT}\n\n${block}`;
+  expect(render(21)).toBe(prefix);
+  expect(render(20)).toBe(`${prefix}\n${diskWarning}`);
 });
 
 test("system prompt metadata is capability-gated for Antigravity and generic ACP", () => {
@@ -282,6 +328,32 @@ test("system prompt metadata is capability-gated for Antigravity and generic ACP
       content: [{ type: "text", text: KITE_SYSTEM_PROMPT }],
     },
   });
+});
+
+test("boolean ACP prompt support gates the disk lookup and prompt together", () => {
+  let reads = 0;
+  const options = {
+    cwd: "/repo",
+    readText: () => null,
+    statfs: () => {
+      reads++;
+      return { blocks: 1024, bsize: 4096, bavail: 50 };
+    },
+  };
+  expect(acpSystemPromptMeta({ _meta: { systemPrompt: false } }, options)).toBeUndefined();
+  expect(antigravitySessionMeta(false, options)).toBeUndefined();
+  expect(reads).toBe(0);
+  expect(acpSystemPromptMeta({ _meta: { systemPrompt: true } }, options)).toEqual({
+    systemPrompt: {
+      mode: "append",
+      content: [{ type: "text", text: `${KITE_SYSTEM_PROMPT}\n${diskWarning}` }],
+    },
+  });
+  expect(reads).toBe(1);
+  expect(antigravitySessionMeta(true, options)).toEqual({
+    antigravity: { systemPrompt: { append: `${KITE_SYSTEM_PROMPT}\n${diskWarning}` } },
+  });
+  expect(reads).toBe(2);
 });
 
 test("codexConfigOverrides emits runtime model defaults, developer_instructions, and Kite MCP overrides", () => {
