@@ -7,6 +7,8 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -235,4 +237,48 @@ describe("append-safe complete history projection", () => {
       "one history direction",
     );
   });
+});
+
+test("unchanged controls keep the same cache file, same-size rewrites and partial appends are observed", async () => {
+  const file = join(home, "marks.jsonl");
+  const terminal = (id: string) =>
+    `${JSON.stringify({ type: "event_msg", payload: { type: "task_complete", turn_id: id } })}\n`;
+  writeFileSync(file, terminal("old"));
+  expect((await questionRecords(file)).toString()).toContain("old");
+  const dir = join(home, ".local/state/kite/codex/history");
+  const cache = join(dir, string(readdirSync(dir).find((n) => n.endsWith(".json"))));
+  const stamp = () => statSync(cache, { bigint: true }).ino;
+  const before = stamp();
+  await questionRecords(file);
+  expect(stamp()).toBe(before);
+  writeFileSync(file, terminal("new"));
+  utimesSync(file, 100, 100);
+  expect((await questionRecords(file)).toString()).toContain("new");
+  expect(stamp()).not.toBe(before);
+  appendFileSync(file, terminal("end").trim());
+  expect((await questionRecords(file)).toString()).not.toContain("end");
+  const partial = stamp();
+  await questionRecords(file);
+  expect(stamp()).toBe(partial);
+  appendFileSync(file, "\n");
+  expect((await questionRecords(file)).toString()).toContain("end");
+  writeFileSync(cache, "{corrupt");
+  expect((await questionRecords(file)).toString()).toContain("end");
+  writeFileSync(file, "");
+  expect((await questionRecords(file)).length).toBe(0);
+});
+
+test("records crossing a block boundary retain UTF-8 text and work in both directions", async () => {
+  const file = join(home, "edge.jsonl");
+  const filler = (size: number) => message("x".repeat(size - Buffer.byteLength(message(""))));
+  for (const length of [65535, 65536, 65537]) {
+    writeFileSync(file, filler(length));
+    const first = object(parse(string(projection(await historyProjection(file)).rows[0])));
+    appendFileSync(file, message("三🌙".repeat(20000)) + message("tail"));
+    const forward = projection(await historyProjection(file, undefined, string(first.end)));
+    const latest = projection(await historyProjection(file));
+    expect(forward.rows.slice(1)).toEqual(latest.rows.slice(2));
+    expect(forward.rows[1]).toContain("三🌙".repeat(20000));
+    expect(forward.rows[2]).toContain("tail");
+  }
 });

@@ -12,10 +12,67 @@ import { check, MAX_FILE, type ObjectValue, object, optionalString, parse } from
 import { atomic, locked, privateDir, readJson, sha256 } from "@kite/runtime";
 import { optionalObject } from "@kite/runtime/socket";
 import { stateDir } from "./catalog";
+import { checkpointMessage } from "./managed-history";
 import { contentFingerprint, projectContent } from "./media";
 import { storeGeneratedBytes, storeGeneratedImage } from "./uploads";
 
 const LIMIT = 2 * 1024 * 1024;
+const BLOCK = 64 * 1024;
+
+// A window belongs to one open file and one size snapshot. Keep both sides
+// of a boundary for reverse scans. Returned slices must not be overwritten.
+class HistoryReader {
+  private blocks = new Map<number, Buffer>();
+  constructor(
+    readonly fd: number,
+    readonly size = fstatSync(fd).size,
+  ) {}
+
+  chunk(position: number): Buffer {
+    if (position >= this.size) return Buffer.alloc(0);
+    const start = position - (position % BLOCK);
+    let block = this.blocks.get(start);
+    if (!block) {
+      block = Buffer.allocUnsafe(Math.min(BLOCK, this.size - start));
+      let filled = 0;
+      while (filled < block.length) {
+        const n = readSync(this.fd, block, filled, block.length - filled, start + filled);
+        check(n > 0, "history source changed during read");
+        filled += n;
+      }
+      const oldest = this.blocks.keys().next().value;
+      if (this.blocks.size >= 2 && oldest !== undefined) this.blocks.delete(oldest);
+      this.blocks.set(start, block);
+    }
+    return block.subarray(position - start);
+  }
+
+  private completeEnd: number | undefined;
+  lastComplete(): number {
+    if (this.completeEnd !== undefined) return this.completeEnd;
+    let end = this.size;
+    while (end > 0) {
+      const start = Math.floor((end - 1) / BLOCK) * BLOCK;
+      const nl = this.chunk(start).lastIndexOf(10);
+      if (nl >= 0) {
+        this.completeEnd = start + nl + 1;
+        return this.completeEnd;
+      }
+      end = start;
+    }
+    this.completeEnd = 0;
+    return 0;
+  }
+  prefix(position: number): Buffer {
+    const first = this.chunk(position).subarray(0, 1024);
+    if (first.length === 1024 || position + first.length >= this.size) return first;
+    return Buffer.concat([
+      first,
+      this.chunk(position + first.length).subarray(0, 1024 - first.length),
+    ]);
+  }
+}
+
 interface SourceLine {
   start: number;
   end: number;
@@ -24,11 +81,12 @@ interface SourceLine {
 }
 /** Strip image_url values while scanning, without retaining inline base64 strings. */
 export function sourceLine(
-  fd: number,
+  source: number | HistoryReader,
   start: number,
   limit: number,
   generated = false,
 ): SourceLine {
+  const reader = typeof source === "number" ? new HistoryReader(source) : source;
   const parts: Buffer[] = [];
   let size = 0,
     position = start,
@@ -44,10 +102,8 @@ export function sourceLine(
     }
   };
   while (true) {
-    const block = Buffer.alloc(65536);
-    const n = readSync(fd, block, 0, block.length, position);
-    if (!n) break;
-    let chunk = block.subarray(0, n);
+    let chunk = reader.chunk(position);
+    if (!chunk.length) break;
     const nl = chunk.indexOf(10);
     if (nl >= 0) {
       chunk = chunk.subarray(0, nl + 1);
@@ -101,17 +157,21 @@ export function sourceLine(
     complete,
   };
 }
-export function displayLine(fd: number, start: number, limit: number, cwd = ""): SourceLine {
-  const head = Buffer.alloc(1024);
-  const n = readSync(fd, head, 0, 1024, start);
-  const prefix = head.subarray(0, n).toString();
+export function displayLine(
+  source: number | HistoryReader,
+  start: number,
+  limit: number,
+  cwd = "",
+): SourceLine {
+  const reader = typeof source === "number" ? new HistoryReader(source) : source;
+  const prefix = reader.prefix(start).toString();
   if (
     !/"(?:image_generation_call|image_generation_end|ImageGeneration|image_gen\.generation)"/.test(
       prefix,
     )
   )
-    return contentLine(fd, start, limit, cwd);
-  const row = sourceLine(fd, start, Math.ceil(MAX_FILE / 3) * 4 + limit, true);
+    return contentLine(reader, start, limit, cwd);
+  const row = sourceLine(reader, start, Math.ceil(MAX_FILE / 3) * 4 + limit, true);
   if (!row.complete) return { ...row, text: null };
   if (row.text === null) {
     const id =
@@ -158,7 +218,7 @@ export function displayLine(fd: number, start: number, limit: number, cwd = ""):
     payload.type = "image_generation_call";
     payload.id = payload.call_id;
   } else if (record.type !== "response_item" || payload.type !== "image_generation_call")
-    return contentLine(fd, start, limit, cwd);
+    return contentLine(reader, start, limit, cwd);
   const encoded = payload.result;
   delete payload.result;
   delete payload.encrypted_content;
@@ -199,13 +259,39 @@ function sourceIdentity(value: unknown): string {
       .join(",")}}`;
   return JSON.stringify(value) ?? "null";
 }
-function contentLine(fd: number, start: number, limit: number, cwd: string): SourceLine {
-  const row = sourceLine(fd, start, 40 * 1024 * 1024, true);
+function liveMessage(
+  reader: HistoryReader,
+  end: number,
+  id: unknown,
+  limit: number,
+): ObjectValue | undefined {
+  if (end !== reader.lastComplete()) return;
+  const parts: ObjectValue[] = [];
+  for (const [pos] of reverseRanges(reader, end)) {
+    if (end - pos > limit) throw new Error("stream checkpoint exceeds history limit");
+    const line = sourceLine(reader, pos, limit, true);
+    if (!line.text) return;
+    const part = object(parse(line.text));
+    if (part.type !== "kite_stream" || part.id !== id) return;
+    parts.push(part);
+    if (Array.isArray(optionalObject(part.payload).prefix))
+      return checkpointMessage(parts.reverse());
+  }
+  return undefined;
+}
+
+function contentLine(reader: HistoryReader, start: number, limit: number, cwd: string): SourceLine {
+  const row = sourceLine(reader, start, 40 * 1024 * 1024, true);
   if (!row.complete) return { ...row, text: null };
   // Keep controls/oversized input scanning bounded even when media is too large.
-  if (row.text === null) return sourceLine(fd, start, limit);
+  if (row.text === null) return sourceLine(reader, start, limit);
   try {
-    const record = object(parse(row.text));
+    let record = object(parse(row.text));
+    if (record.type === "kite_stream") {
+      const live = liveMessage(reader, row.end, record.id, limit);
+      if (!live) return { ...row, text: "" };
+      record = live;
+    }
     record._kite_record_id = sha256(sourceIdentity(record));
     const payload = object(
       record.type === "response_item" ? record.payload : (record.message ?? {}),
@@ -220,30 +306,48 @@ function contentLine(fd: number, start: number, limit: number, cwd: string): Sou
     return { ...row, text: "" };
   }
 }
+function encodeControls(rows: ObjectValue[]): Buffer {
+  const result = Buffer.from(rows.map((r) => `${JSON.stringify(r)}\n`).join(""));
+  check(result.length <= 1024 * 1024, "question history index exceeds transport capacity");
+  return result;
+}
+
 export async function questionRecords(file: string): Promise<Buffer> {
   const cache = join(privateDir(join(stateDir(), "history")), `${sha256(realpathSync(file))}.json`);
   return locked(`${cache}.lock`, () => {
     const fd = openSync(file, "r");
     try {
-      const info = fstatSync(fd);
+      const stat = fstatSync(fd, { bigint: true });
+      const size = Number(stat.size);
+      const reader = new HistoryReader(fd, size);
+      const stamp = `${stat.mtimeNs}:${stat.ctimeNs}`;
+      const identity = { version: 6, device: String(stat.dev), inode: String(stat.ino) };
       let offset = 0,
         rows: ObjectValue[] = [];
       if (existsSync(cache)) {
         try {
-          const saved = object(readJson(cache));
+          // The wire payload can use a full MiB before the cache envelope.
+          const saved = object(readJson(cache, LIMIT));
           if (
-            saved.version === 5 &&
-            saved.device === info.dev &&
-            saved.inode === info.ino &&
+            saved.version === identity.version &&
+            saved.device === identity.device &&
+            saved.inode === identity.inode &&
             typeof saved.offset === "number" &&
+            Number.isSafeInteger(saved.offset) &&
+            typeof saved.size === "number" &&
+            Number.isSafeInteger(saved.size) &&
             saved.offset >= 0 &&
-            saved.offset <= info.size
+            saved.offset <= saved.size &&
+            (saved.size < size || (saved.size === size && saved.stamp === stamp)) &&
+            Array.isArray(saved.rows)
           ) {
+            rows = saved.rows.map(object);
+            if (saved.size === size) return encodeControls(rows);
             offset = saved.offset;
-            rows = (Array.isArray(saved.rows) ? saved.rows : []).map(object);
           }
         } catch {
-          /* rebuild an invalid cache from its source */
+          // A partial or invalid cache must never advance the scan cursor.
+          rows = [];
         }
       }
       const calls = new Set(
@@ -251,8 +355,8 @@ export async function questionRecords(file: string): Promise<Buffer> {
           .filter((r) => object(r.payload).type === "function_call")
           .map((r) => object(r.payload).call_id),
       );
-      while (offset < info.size) {
-        const row = sourceLine(fd, offset, LIMIT);
+      while (offset < size) {
+        const row = sourceLine(reader, offset, LIMIT);
         if (!row.complete) break;
         offset = row.end;
         if (!row.text) continue;
@@ -318,22 +422,20 @@ export async function questionRecords(file: string): Promise<Buffer> {
           continue;
         compact.push(r);
       }
-      const result = Buffer.from(compact.map((r) => `${JSON.stringify(r)}\n`).join(""));
-      check(result.length <= 1024 * 1024, "question history index exceeds transport capacity");
-      atomic(cache, { version: 5, device: info.dev, inode: info.ino, offset, rows: compact });
+      const result = encodeControls(compact);
+      atomic(cache, { ...identity, stamp, size, offset, rows: compact });
       return result;
     } finally {
       closeSync(fd);
     }
   });
 }
-function* reverseRanges(fd: number, end: number): Generator<[number, number]> {
+function* reverseRanges(reader: HistoryReader, end: number): Generator<[number, number]> {
   let position = end,
     lineEnd = end;
   while (position) {
-    const start = Math.max(0, position - 65536),
-      block = Buffer.alloc(position - start);
-    readSync(fd, block, 0, block.length, start);
+    const start = Math.floor((position - 1) / BLOCK) * BLOCK;
+    const block = reader.chunk(start).subarray(0, position - start);
     let index = block.length;
     while (true) {
       index = block.lastIndexOf(10, index - 1);
@@ -400,8 +502,8 @@ export async function historyProjection(
   try {
     const info = fstatSync(fd),
       boundary = before || after ? cursorPosition(before || after || "", info) : info.size;
-    const header = Buffer.alloc(Math.min(info.size, 65536));
-    readSync(fd, header, 0, header.length, 0);
+    const reader = new HistoryReader(fd, info.size);
+    const header = reader.chunk(0);
     let cwd = "";
     for (const line of header.toString().split("\n").slice(0, 16)) {
       try {
@@ -413,21 +515,26 @@ export async function historyProjection(
     }
     const rows: { start: number; end: number; text: string }[] = [];
     let total = 0;
-    function* forward(): Generator<[number, number]> {
-      let pos = boundary;
-      while (pos < info.size) {
-        const row = displayLine(fd, pos, transport, cwd);
-        if (!row.complete || row.end > info.size) break;
-        yield [pos, row.end];
-        pos = row.end;
+    function* records(): Generator<SourceLine> {
+      if (after) {
+        let pos = boundary;
+        while (pos < info.size) {
+          const row = displayLine(reader, pos, transport, cwd);
+          if (!row.complete) break;
+          yield row;
+          pos = row.end;
+        }
+      } else {
+        for (const [start, end] of reverseRanges(reader, boundary)) {
+          const row = displayLine(reader, start, transport, cwd);
+          if (row.complete && row.end === end) yield row;
+        }
       }
     }
-    for (const [start, end] of after ? forward() : reverseRanges(fd, boundary)) {
-      const row = displayLine(fd, start, transport, cwd);
-      if (!row.complete || row.end !== end) continue;
+    for (const row of records()) {
+      const { start, end } = row;
       if (row.text === null) {
-        const header = Buffer.alloc(Math.min(1024, end - start));
-        readSync(fd, header, 0, header.length, start);
+        const header = reader.prefix(start).subarray(0, end - start);
         check(
           !header.includes("response_item"),
           "conversation record exceeds the history transport limit",

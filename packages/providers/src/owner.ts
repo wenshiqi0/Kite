@@ -3,7 +3,9 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  fstatSync,
   fsyncSync,
+  ftruncateSync,
   openSync,
   rmSync,
 } from "node:fs";
@@ -39,6 +41,16 @@ import { contentFingerprint, projectContent } from "./media";
 import { approvalFields, permissionValues } from "./permissions";
 import { nativeInput } from "./uploads";
 
+// Preserve live deltas immediately. Older clients also poll history, so a
+// long-running message needs durable, bounded progress before its final row.
+const CHECKPOINT_MS = 500;
+const CHECKPOINT_BYTES = 64 * 1024;
+type Stream = {
+  id: string;
+  content: Json[];
+  savedChars: number;
+  unsavedBytes: number;
+};
 type Queued = [NativeBlock[], string, string, Record<string, string>];
 function askQuestionFields(
   name: Json | undefined,
@@ -104,6 +116,9 @@ export class Owner {
   private appends = 0;
   private saved: Json | undefined;
   private migration: string | undefined;
+  private stream: Stream | undefined;
+  private missingTerminal: string | undefined;
+  private checkpointTimer: ReturnType<typeof setTimeout> | undefined;
   private tail: Promise<unknown> = Promise.resolve();
   constructor(readonly path: string) {
     this.info = harnessInfo(readJson(join(path, "session.json")));
@@ -203,6 +218,7 @@ export class Owner {
     });
   }
   private permission(request: ObjectValue): void {
+    this.flushStream();
     const id = `${this.epoch}:permission:${request.id}`;
     this.pending.set(id, request);
     this.state("blocked");
@@ -231,46 +247,109 @@ export class Owner {
     check(Buffer.byteLength(line) <= RPC_LIMIT, "harness event exceeds transport limit");
     const fd = openSync(join(this.path, "history.jsonl"), "a", 0o600);
     try {
-      appendFileSync(fd, line);
-      fsyncSync(fd);
+      const size = fstatSync(fd).size;
+      try {
+        appendFileSync(fd, line);
+        fsyncSync(fd);
+      } catch (error) {
+        // The sole writer must not leave a partial JSON line before a retry.
+        ftruncateSync(fd, size);
+        throw error;
+      }
     } finally {
       closeSync(fd);
     }
   }
-  private message(
-    role: string,
-    value: Json | undefined,
-    id = crypto.randomUUID(),
-    delta?: string,
-  ): void {
+  private persistMessage(id: string, role: string, value: Json | undefined): ObjectValue[] {
     const content = projectContent(value, this.info.cwd);
-    if (!content.length) return;
-    const text = textContent(content);
-    this.record(id, {
-      type: "message",
-      role,
-      content,
-      _kite_content_fingerprint: contentFingerprint(value),
-    });
-    if (role !== "assistant") return;
-    if (delta !== undefined)
-      this.notify("item/agentMessage/delta", { turnId: this.turn, itemId: id, delta });
-    else
+    if (content.length)
+      this.record(id, {
+        type: "message",
+        role,
+        content,
+        _kite_content_fingerprint: contentFingerprint(value),
+      });
+    return content;
+  }
+
+  private message(role: string, value: Json | undefined, id: string = crypto.randomUUID()): void {
+    this.flushStream();
+    const content = this.persistMessage(id, role, value);
+    if (role === "assistant" && content.length)
       this.notify("item/completed", {
         turnId: this.turn,
-        item: { id, type: "agentMessage", text },
+        item: { id, type: "agentMessage", text: textContent(content) },
       });
   }
+
+  private flushStream(): void {
+    if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
+    this.checkpointTimer = undefined;
+    const pending = this.stream;
+    if (!pending) return;
+    this.persistMessage(pending.id, "assistant", pending.content);
+    this.stream = undefined;
+  }
+
+  private checkpoint(): void {
+    const pending = this.stream;
+    if (!pending || !pending.unsavedBytes) return;
+    const text = string(optionalObject(pending.content.at(-1)).text);
+    // Progress rows are private to the history reader. A normal response_item
+    // supersedes the whole contiguous run at every ordering boundary.
+    this.record(
+      pending.id,
+      {
+        text: text.slice(pending.savedChars),
+        ...(pending.savedChars
+          ? {}
+          : { prefix: projectContent(pending.content.slice(0, -1), this.info.cwd) }),
+      },
+      "kite_stream",
+    );
+    pending.savedChars = text.length;
+    pending.unsavedBytes = 0;
+  }
+
+  private streamMessage(id: string, value: Json | undefined, delta: string): void {
+    if (this.stream && this.stream.id !== id) this.flushStream();
+    if (!Array.isArray(value) || optionalObject(value.at(-1)).type !== "text") {
+      // Capture media while its source still exists. The adapter supplies the
+      // complete ordered block list including any pending text for this ID.
+      this.persistMessage(id, "assistant", value);
+      this.stream = undefined;
+      if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
+      this.checkpointTimer = undefined;
+    } else {
+      this.stream ??= { id, content: value, savedChars: 0, unsavedBytes: 0 };
+      this.stream.content = value;
+      this.stream.unsavedBytes += Buffer.byteLength(delta);
+      if (this.stream.unsavedBytes >= CHECKPOINT_BYTES) this.checkpoint();
+      if (!this.checkpointTimer && this.stream.unsavedBytes)
+        this.checkpointTimer = setTimeout(() => {
+          this.checkpointTimer = undefined;
+          try {
+            this.checkpoint();
+          } catch {
+            // Keep the unsaved suffix for the next checkpoint or final flush.
+            // Never let a timer exception take down the owner.
+          }
+        }, CHECKPOINT_MS);
+    }
+    this.notify("item/agentMessage/delta", { turnId: this.turn, itemId: id, delta });
+  }
+
   private event(value: ObjectValue): void {
     const data = optionalObject(value.data);
-    if (value.type === "assistant/message")
-      this.message(
-        "assistant",
-        optionalObject(data.message).content,
-        `${this.epoch}:${value.seq ?? crypto.randomUUID()}`,
-        typeof data.delta === "string" ? data.delta : undefined,
-      );
-    else if (value.type === "tool/call") {
+    if (value.type === "assistant/message") {
+      const id = `${this.epoch}:${value.seq ?? crypto.randomUUID()}`;
+      const content = optionalObject(data.message).content;
+      if (typeof data.delta === "string") this.streamMessage(id, content, data.delta);
+      else this.message("assistant", content, id);
+      return;
+    }
+    this.flushStream();
+    if (value.type === "tool/call") {
       const id = `${this.turn}:${data.callId}`;
       let command: string | undefined;
       if (typeof data.arguments === "string") {
@@ -332,24 +411,49 @@ export class Owner {
       });
     }
   }
+  private retryTerminal(): void {
+    if (!this.missingTerminal) return;
+    // Retry only the uncommitted history, never the model request or an approval.
+    this.turnBoundary(this.missingTerminal, "task_complete", true);
+    this.missingTerminal = undefined;
+  }
+
   private finish(turn: string, status: string, error: Json = null): void {
-    this.turnBoundary(
-      turn,
-      status === "interrupted" ? "task_aborted" : "task_complete",
-      status === "failed",
-    );
+    try {
+      this.turnBoundary(
+        turn,
+        status === "interrupted" ? "task_aborted" : "task_complete",
+        status === "failed",
+      );
+    } catch {
+      this.missingTerminal = turn;
+      status = "failed";
+      error = {
+        message: "Cannot persist harness history; check free disk space before continuing",
+      };
+    }
     this.lastTurn = turn;
     this.lastStatus =
       status === "failed" ? "failed" : status === "interrupted" ? "interrupted" : "completed";
     this.turn = undefined;
     for (const id of this.pending.keys()) this.notify("serverRequest/resolved", { requestId: id });
     this.pending.clear();
+    const hadQueue = this.queued.length > 0;
     this.queued = [];
-    atomic(join(this.path, "queued.json"), []);
-    this.state(status === "failed" ? "failed" : status === "interrupted" ? "cancelled" : "done");
+    try {
+      if (hadQueue) atomic(join(this.path, "queued.json"), []);
+      this.state(status === "failed" ? "failed" : status === "interrupted" ? "cancelled" : "done");
+    } catch {
+      // Disk errors may also prevent publishing state. Release the live turn
+      // and tell attached clients instead of rejecting the detached run task.
+      this.lastStatus = "failed";
+      status = "failed";
+      error = { message: "Cannot persist harness state; check free disk space before continuing" };
+    }
     this.notify("turn/completed", { turn: { id: turn, status, error } });
   }
   private turnBoundary(turn: string, type: string, failed = false): void {
+    this.flushStream();
     this.record(`${turn}:${type}`, { type, turn_id: turn, failed }, "event_msg");
   }
   private async run(first: Queued, turn: string): Promise<void> {
@@ -372,6 +476,7 @@ export class Owner {
           this.migration = undefined;
         }
         const output = await this.adapter.run(blocks, model, effort);
+        this.flushStream();
         if (output !== undefined) this.message("assistant", output);
         const next = await this.serialize(() => {
           const pending = !this.cancelled ? this.queued.shift() : undefined;
@@ -538,15 +643,21 @@ export class Owner {
       this.adapter.close();
       await this.connect();
     }
+    this.retryTerminal();
     this.adapter.prepare();
     this.selection = [model, effort, settings];
     this.cancelled = false;
     this.appends = 0;
     const turn = crypto.randomUUID();
-    this.turn = turn;
     this.turnBoundary(turn, "task_started");
-    this.state("working");
-    this.message("user", prompt, `${turn}:user`);
+    this.turn = turn;
+    try {
+      this.state("working");
+      this.message("user", prompt, `${turn}:user`);
+    } catch (error) {
+      this.finish(turn, "failed", { message: "Cannot persist harness input" });
+      throw error;
+    }
     queueMicrotask(() => {
       void this.run([blocks, model, effort, settings], turn);
     });
@@ -603,8 +714,13 @@ export class Owner {
     })();
   }
   close(): void {
-    this.native?.close();
-    for (const client of this.clients) client.destroy();
+    try {
+      this.retryTerminal();
+      this.flushStream();
+    } finally {
+      this.native?.close();
+      for (const client of this.clients) client.destroy();
+    }
   }
 }
 export async function serveOwner(thread: string): Promise<void> {

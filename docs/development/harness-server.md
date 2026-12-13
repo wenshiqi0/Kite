@@ -47,6 +47,13 @@
 
 审批、阻塞问题、异步问题都保留原始请求身份。没有相应结构化协议时，明确不支持或提供已经验收的终端操作入口，不能从普通回复文字构造授权卡。发送失败保留草稿；结果未知时先恢复事实，不能自动重发。
 
+### 受管 Owner 的流式历史
+
+- 适配器在同一消息内使用稳定的 `seq`，在 `data.message.content` 提供截至当前的有序内容，在 `data.delta` 提供本次新增文本。Owner 立即发出实时增量，文本累计 64 KiB 或计时器到达 500 ms 时在 `history.jsonl` 追加 `kite_stream` 检查点。后续检查点只保存新增文本，第一条的 `prefix` 保存末尾文本之前的内容块。
+- 新消息、工具、审批、追加用户输入以及完成、失败、取消等边界会收束待写消息。普通 `response_item` 仍是完整记录。读取时只合并文件末尾尚未收束的连续检查点，按原消息 ID 投影给客户端。检查点不作为新的消息、工具或审批发送。进程意外退出时，最后一次成功落盘之后的增量可能丢失。
+- [历史读回与交接](../../packages/providers/src/managed-history.ts)在轮次内按消息 ID 覆盖旧版本的渐进快照。不要按文本相等合并不同消息。读取有界尾部时保留截断标记，未观察到完成事件时不能推断已完成。旧日志按需读取，不做原地重写。
+- 变更这一格式时运行 [受管历史测试](../../packages/providers/test/managed-history.test.ts)、[分页测试](../../packages/providers/test/history.test.ts)和 [Owner 协议夹具](../../packages/host/test/server.test.ts)。检查工具顺序、跨页读取、异常退出和磁盘写入失败，禁止自动重放模型请求或审批。
+
 ## 4. Core 编排与状态发布
 
 检查 [core.rs](../../crates/kite-app/src/core.rs) 的 `ensure_agent`、`refresh_agent`、`refresh_composer` 和 `prompt_agent`，以及 [core/sessions.rs](../../crates/kite-app/src/core/sessions.rs) 的激活与切换：

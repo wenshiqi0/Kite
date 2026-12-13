@@ -31,6 +31,7 @@ import {
   startTicks,
 } from "@kite/runtime";
 import { listening, nativeModelId, requestJson } from "@kite/runtime/socket";
+import { historyRows } from "./managed-history";
 import { connectNative } from "./native";
 export const HARNESS_STARTUP_TIMEOUT_EXIT = 124;
 export const harnessRoot = () => {
@@ -277,7 +278,9 @@ export async function harnessAgents(records: SessionRecord[]): Promise<ObjectVal
     if (ref?.source !== "kite:harness") continue;
     try {
       const path = harnessDirectory(ref.value);
-      if (!(await listening(join(path, "owner.sock")))) continue;
+      const socket = join(path, "owner.sock");
+      // Passive inventory only. Lifecycle actions still require a definitive socket probe.
+      if (!existsSync(socket) || !(await listening(socket))) continue;
       result.push(
         harnessAgent(
           harnessInfo(readJson(join(path, "session.json"))),
@@ -392,12 +395,7 @@ export function migrationContext(path: string): string | undefined {
   if (!existsSync(file)) return undefined;
   const raw = readFileSync(file);
   check(raw.length <= 2 * 1024 * 1024, "migration context exceeds limit");
-  const previous = raw
-    .toString()
-    .trim()
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => object(parse(line)).payload);
+  const previous = historyRows(raw.toString().split("\n"), true, true).map((row) => row.payload);
   const result = JSON.stringify(previous);
   check(Buffer.byteLength(result) <= 512 * 1024, "migration context exceeds limit");
   return result;
