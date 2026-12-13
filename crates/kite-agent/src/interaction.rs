@@ -81,6 +81,7 @@ struct PendingApproval {
 pub struct RuntimeState {
     pub activity: Activity,
     pub error: Option<String>,
+    failure_item_id: Option<String>,
     questions: Vec<PendingQuestion>,
     approval: Option<PendingApproval>,
     answered_async: Vec<String>,
@@ -105,6 +106,9 @@ impl RuntimeState {
     pub fn turn_revision(&self) -> u64 {
         self.turn_revision
     }
+    pub fn failure_item_id(&self) -> Option<&str> {
+        self.failure_item_id.as_deref()
+    }
     pub fn restore_failed_turn(&mut self, revision: u64, turn: &Value) {
         if self.turn_revision == revision
             && self.phase() == Activity::Idle
@@ -113,6 +117,7 @@ impl RuntimeState {
             self.failed(
                 error_details(&turn["error"]).unwrap_or_else(|| "agent turn failed".into()),
             );
+            self.failure_item_id = turn["id"].as_str().and_then(crate::turn_error_item_id);
         }
     }
     pub fn question(&self) -> Option<QuestionPrompt> {
@@ -136,6 +141,7 @@ impl RuntimeState {
         self.turn_revision = self.turn_revision.wrapping_add(1);
         self.activity = Activity::Sending;
         self.error = None;
+        self.failure_item_id = None;
     }
     pub fn accepted(&mut self) {
         if self.activity == Activity::Sending {
@@ -146,6 +152,7 @@ impl RuntimeState {
         self.turn_revision = self.turn_revision.wrapping_add(1);
         self.activity = Activity::Failed;
         self.error = Some(details);
+        self.failure_item_id = None;
     }
     pub fn disconnected(&mut self) {
         self.questions.clear();
@@ -286,6 +293,7 @@ impl RuntimeState {
                 self.turn_revision = self.turn_revision.wrapping_add(1);
                 self.activity = Activity::Thinking;
                 self.error = None;
+                self.failure_item_id = None;
             }
             "turn/completed" => {
                 self.turn_revision = self.turn_revision.wrapping_add(1);
@@ -306,6 +314,11 @@ impl RuntimeState {
                     Activity::Idle
                 };
                 self.error = error_details(&p["turn"]["error"]);
+                self.failure_item_id = if self.activity == Activity::Failed {
+                    crate::turn_error_item_id(turn)
+                } else {
+                    None
+                };
             }
             "item/started" => match p["item"]["type"].as_str() {
                 Some("reasoning") => self.activity = Activity::Thinking,
@@ -330,6 +343,7 @@ impl RuntimeState {
                 self.failed(
                     error_details(&p["error"]).unwrap_or_else(|| "agent turn failed".into()),
                 );
+                self.failure_item_id = p["turnId"].as_str().and_then(crate::turn_error_item_id);
             }
             _ if value.get("id").is_some() => self.activity = Activity::Waiting,
             _ => {}
@@ -734,20 +748,24 @@ mod tests {
         assert_eq!(state.phase(), Activity::Failed);
         assert!(state.error.as_ref().unwrap().contains("serverOverloaded"));
         assert!(state.error.as_ref().unwrap().contains("at capacity"));
+        let history = crate::parse_history("codex", br#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"failed","error":{"message":"Selected model is at capacity. Please try a different model.","codex_error_info":"server_overloaded"}}}"#);
+        assert_eq!(state.failure_item_id(), Some(history[0].id.as_str()));
         state.ingest(
             &json!({"method":"turn/started","params":{"threadId":"t","turn":{"id":"next"}}}),
             "t",
         );
         assert_eq!(state.phase(), Activity::Thinking);
         assert!(state.error.is_none());
+        assert!(state.failure_item_id().is_none());
     }
 
     #[test]
     fn reconnect_restores_the_last_terminal_failure() {
         let mut state = RuntimeState::default();
         let revision = state.turn_revision();
-        state.restore_failed_turn(revision, &json!({"status":"failed","error":{"message":"provider unavailable","codexErrorInfo":"serverOverloaded"}}));
+        state.restore_failed_turn(revision, &json!({"id":"saved","status":"failed","error":{"message":"provider unavailable","codexErrorInfo":"serverOverloaded"}}));
         assert_eq!(state.phase(), Activity::Failed);
+        assert_eq!(state.failure_item_id(), Some("turn-error-saved"));
         assert_eq!(
             state.error.as_deref(),
             Some("serverOverloaded: provider unavailable")

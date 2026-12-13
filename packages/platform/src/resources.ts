@@ -246,7 +246,12 @@ async function group(unit: string): Promise<string | undefined> {
   check(!value.split("/").includes("..") && existsSync(path), "invalid control group");
   return path;
 }
-async function attach(unit: string, items: ProcessFact[], core: boolean): Promise<void> {
+export async function attachScope(
+  unit: string,
+  items: ProcessFact[],
+  core: boolean,
+  slice = SLICE,
+): Promise<void> {
   const pids = items.flatMap((p) => {
     try {
       const fresh = proc(p.pid);
@@ -259,7 +264,7 @@ async function attach(unit: string, items: ProcessFact[], core: boolean): Promis
   const existing = await group(unit);
   if (existing) {
     check(
-      existing.includes(`/${SLICE}/`) && existing.endsWith(`/${unit}`),
+      existing.includes(`/${slice}/`) && existing.endsWith(`/${unit}`),
       "resource scope identity mismatch",
     );
     try {
@@ -283,7 +288,7 @@ async function attach(unit: string, items: ProcessFact[], core: boolean): Promis
       "Kite managed agent",
       "Slice",
       "s",
-      SLICE,
+      slice,
       "CollectMode",
       "s",
       "inactive-or-failed",
@@ -372,7 +377,7 @@ export async function configure(
             .map((p) => p.cgroup),
         ),
         stable = [...oldGroups].every((g) => g.endsWith(`/${unit}`));
-      await attach(
+      await attachScope(
         unit,
         owner.bootstrap_pid
           ? items

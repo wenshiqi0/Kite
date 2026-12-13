@@ -621,7 +621,10 @@ fn turn_error_id(record: &Value) -> Option<String> {
     {
         return None;
     }
-    let turn = payload["turn_id"].as_str()?;
+    turn_error_item_id(payload["turn_id"].as_str()?)
+}
+
+fn turn_error_item_id(turn: &str) -> Option<String> {
     (!turn.is_empty() && turn.len() <= 128).then(|| format!("turn-error-{turn}"))
 }
 

@@ -11,7 +11,7 @@ Windows x64 原生客户端使用 C# / .NET 10 WPF 与共享 Rust Core。支持�
 客户端自动适配两种 SSH 连接方式：
 
 - **Tailscale SSH 免密钥直连（推荐）**：确保 Windows 电脑与远程主机已登录同一 Tailscale 网络，确认 Tailnet ACL 的 `ssh` 规则配置为 `"action": "accept"`，并在远程主机启用 Tailscale SSH（`sudo tailscale set --ssh`）。在客户端填写主机的 Tailscale IP 或 MagicDNS 名称、SSH 端口（默认 `22`）与用户名即可开箱免密钥直连，无需安装 `openssh-server`、无需复制设备公钥或确认主机指纹（`direct-tcpip` 被禁用时自动回退受控 `exec` 桥接）。
-- **非 Tailscale 或标准 `sshd` 主机兜底**：连接局域网 IP、`.local`、公网/映射端口、Docker 容器或未启用 Tailscale SSH 的标准 `sshd` 主机时，在客户端复制设备 SSH 公钥加入目标主机的 `~/.ssh/authorized_keys`，填写地址、SSH 端口和用户名后连接，并在首次连接时人工核对 SSH 主机指纹；主机指纹变化时自动阻断。
+- **非 Tailscale 或标准 `sshd` 主机兜底**：连接局域网 IP、`.local`、公网/映射端口、Docker 容器或未启用 Tailscale SSH 的标准 `sshd` 主机时，在客户端复制设备 SSH 公钥加入[目标 SSH 服务为登录账号配置的授权文件](agent/host.md#ssh-device-authorization)，填写地址、SSH 端口和用户名后连接，并在首次连接时人工核对 SSH 主机指纹；主机指纹变化时自动阻断。
 
 各主机独立连接和恢复，切换主机保留连接，桌面媒体随目标切换关闭。
 

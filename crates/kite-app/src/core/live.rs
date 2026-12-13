@@ -195,7 +195,14 @@ impl LiveSession {
     fn route(&mut self, runtime: &RuntimeState) {
         self.approval = runtime.approval();
         self.question = runtime.question();
+        self.apply_response(runtime);
+    }
+    pub(super) fn apply_response(&mut self, runtime: &RuntimeState) {
         self.response_activity = runtime.phase();
+        self.composer.failure_item_id = runtime.failure_item_id().map(str::to_owned);
+        if self.response_activity == ResponseActivity::Failed {
+            self.composer.details = runtime.error.clone().unwrap_or_default();
+        }
     }
 }
 impl Drop for LiveSession {
@@ -1391,6 +1398,27 @@ mod tests {
         core.update_live(&key("saved"), |live| live.launching = None);
         core.update(|s| s.agents = vec![pane("T", None)]);
         assert!(core.snapshot().selected_agent.is_none());
+    }
+
+    #[test]
+    fn routed_failure_belongs_to_one_turn_and_cannot_hide_a_disconnect() {
+        let mut live = LiveSession::new(0, None);
+        let mut runtime = RuntimeState::default();
+        runtime.restore_failed_turn(
+            runtime.turn_revision(),
+            &serde_json::json!({"id":"saved","status":"failed","error":{"message":"busy"}}),
+        );
+        live.route(&runtime);
+        assert_eq!(live.response_activity, ResponseActivity::Failed);
+        assert_eq!(live.composer.details, "busy");
+        assert_eq!(
+            live.composer.failure_item_id.as_deref(),
+            Some("turn-error-saved")
+        );
+        runtime.disconnected();
+        live.route(&runtime);
+        assert!(live.composer.failure_item_id.is_none());
+        assert_eq!(live.composer.details, "chat connection closed");
     }
 
     #[test]

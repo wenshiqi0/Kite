@@ -3,8 +3,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { check, object, parse } from "@kite/protocol";
-import { run, sleep } from "@kite/runtime";
-import { prepareMemoryLimit, proc, reclaimableMemory, scopeName } from "../../src/index";
+import { run } from "@kite/runtime";
+import {
+  attachScope,
+  prepareMemoryLimit,
+  proc,
+  reclaimableMemory,
+  scopeName,
+} from "../../src/index";
 
 const cacheRoot = join(homedir(), ".cache");
 mkdirSync(cacheRoot, { recursive: true });
@@ -54,40 +60,20 @@ try {
     "MemorySwapMax=0",
   );
   await call("start", unit);
-  await run([
-    "busctl",
-    "--user",
-    "--timeout=5",
-    "call",
-    "org.freedesktop.systemd1",
-    "/org/freedesktop/systemd1",
-    "org.freedesktop.systemd1.Manager",
-    "StartTransientUnit",
-    "ssa(sv)a(sa(sv))",
-    scope,
-    "fail",
-    "4",
-    "Description",
-    "s",
-    "Kite owned quota QA",
-    "Slice",
-    "s",
-    unit,
-    "CollectMode",
-    "s",
-    "inactive-or-failed",
-    "PIDs",
-    "au",
-    "1",
-    String(child.pid),
-    "0",
-  ]);
-  for (let i = 0; i < 100 && !proc(child.pid).cgroup.endsWith(`/${scope}`); i++) await sleep(20);
+  await attachScope(scope, [fact], true, unit);
   const cgroup = proc(child.pid).cgroup;
   check(
     cgroup.includes(`/${unit}/`) && cgroup.endsWith(`/${scope}`),
     "owned process adoption failed",
   );
+  const lateChild = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "inherit" });
+  try {
+    await attachScope(scope, [proc(lateChild.pid)], true, unit);
+    check(proc(lateChild.pid).cgroup === cgroup, "late Core process adoption failed");
+  } finally {
+    lateChild.kill();
+    await lateChild.exited;
+  }
   const parent = `/sys/fs/cgroup${cgroup.slice(0, cgroup.lastIndexOf("/"))}`;
   check(
     readFileSync(`${parent}/memory.max`, "utf8").trim() === String(limit),
@@ -158,6 +144,7 @@ try {
         parse(
           JSON.stringify({
             kernel_enforced: true,
+            late_process_adopted: true,
             oom_kills: Number(events.oom_kill),
             limit_bytes: residentLimit,
             cached_bytes_before_shrink: cached.cache,

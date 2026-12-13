@@ -325,7 +325,7 @@ internal sealed class MainWindow : Window
     {
         "Authentication" or "AuthRejected" => "无法登录"
             + (failure.Text("username") is { Length: > 0 } user ? $" {user}" : "")
-            + "。Tailscale SSH 主机请确认已接入同一认证网络并启用 Tailscale SSH；局域网/IP 或标准 sshd 主机请将设备公钥加入 ~/.ssh/authorized_keys 后重试。",
+            + "。使用 Tailscale SSH 时，请确认两台设备在同一网络且主机已启用 Tailscale SSH。使用设备密钥时，请检查目标 SSH 服务为登录账号配置的授权文件。",
         "HostKeyChanged" => $"主机 SSH 指纹已变化（之前 {failure.Text("trusted_fingerprint")}，现在 {failure.Text("presented_fingerprint")}）。确认主机安全后请重置信任记录并重试。",
         _ => failure.Text("details"),
     };
@@ -625,7 +625,7 @@ internal sealed class MainWindow : Window
     {
         var panel = new StackPanel { Margin = new Thickness(20) };
         panel.Children.Add(Ui.Label("设备 SSH 公钥", 22));
-        panel.Children.Add(Ui.Label("Tailscale SSH 主机可免密钥直连；局域网/IP 或标准 sshd 主机请将此公钥加入远程主机的 ~/.ssh/authorized_keys，首次连接时核对主机指纹。", 13, Ui.Muted));
+        panel.Children.Add(Ui.Label("Tailscale SSH 可免密钥直连。使用设备密钥时，请把此公钥加入目标 SSH 服务为登录账号配置的授权文件（OpenSSH 默认为 ~/.ssh/authorized_keys），首次连接时核对主机指纹。", 13, Ui.Muted));
         var deviceKey = state.Field("device_key");
         string fingerprint = deviceKey.Text("fingerprint");
         string key = deviceKey.Text("public_key_openssh");

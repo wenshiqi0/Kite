@@ -1,5 +1,7 @@
 package io.github.wenshiqi0.kite.ui
 
+import io.github.wenshiqi0.kite.core.ItemInfo
+import io.github.wenshiqi0.kite.core.ItemRole
 import io.github.wenshiqi0.kite.core.ResponsePhase
 
 /** Attention shown to the user is separate from a nonblocking model task's activity. */
@@ -11,6 +13,17 @@ internal fun responsePresentationPhase(phase: ResponsePhase, sending: Boolean, h
 
 internal fun responseFailureDetails(phase: ResponsePhase, details: String): String? =
     details.trim().takeIf { phase == ResponsePhase.FAILED && it.isNotEmpty() }
+
+internal fun showResponseFeedback(
+    phase: ResponsePhase,
+    failureItemId: String?,
+    messages: List<ItemInfo>,
+): Boolean = when {
+    phase == ResponsePhase.IDLE -> false
+    phase == ResponsePhase.FAILED && failureItemId != null ->
+        messages.none { it.role == ItemRole.ERROR && it.id == failureItemId }
+    else -> true
+}
 
 internal fun responseIsModelCapacity(details: String): Boolean =
     details.contains("serverOverloaded", ignoreCase = true) ||

@@ -1,4 +1,15 @@
-# Host health
+# Host health and SSH access
+
+## SSH device authorization
+
+A connection accepted by Tailscale SSH needs no device key. For public-key authentication, confirm the host address, port, login account and the SSH service that receives the connection. A Tailscale address can also serve regular SSH.
+
+- For OpenSSH, check the account's effective [AuthorizedKeysFile](https://man.openbsd.org/sshd_config#AuthorizedKeysFile). The default includes `~/.ssh/authorized_keys`.
+- For Dropbear started with [`-D DIR`](https://github.com/mkj/dropbear/blob/master/src/svr-runopts.c), use `DIR/authorized_keys`. Check the running service's options for the port in Kite.
+
+Copy the connecting client's **Device key** public key. Append it to the effective file, preserving existing entries. Compare the new entry's fingerprint with the client key and verify the server fingerprint through a trusted channel before accepting it in Kite. Test a fresh connection from that client. Keep private keys on their original devices.
+
+## Service health
 
 Linux and macOS expose the same Node, session and MCP control protocol. Mac nodes use launchd and report `resourceApi=0`: Linux kernel memory budgets, process pause and X11 desktop MCP actions are unavailable there. Sunshine streaming remains separate. Mac setup and service controls: `kite-node host inspect|install|enable|update|disable`; local private logs live under `~/.local/lib/kite/macos/logs`.
 

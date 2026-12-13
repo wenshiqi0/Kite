@@ -240,7 +240,7 @@
 "terminal_path" = "Herdr Core 路径（可选）";
 "stream_address" = "串流地址（可选）";
 "sunshine_port" = "Sunshine 基础端口";
-"host_setup_hint" = "Tailscale SSH 主机可免密钥直连；局域网/IP 或标准 sshd 主机请将此公钥加入远程机器的 ~/.ssh/authorized_keys，首次连接时核对主机指纹。";
+"host_setup_hint" = "Tailscale SSH 可免密钥直连。使用设备密钥时，请把此公钥加入目标 SSH 服务为登录账号配置的授权文件（OpenSSH 默认为 ~/.ssh/authorized_keys），首次连接时核对主机指纹。";
 "copy_public_key" = "复制本机公钥";
 "invalid_host" = "请填写主机地址、用户名，以及 1–65535 范围内的有效端口。";
 "verify_host" = "验证远程机器";
@@ -283,7 +283,7 @@
 "host_ssh_setup" = "在系统设置 → 通用 → 共享中启用远程登录，并选择允许访问的用户。";
 "host_address" = "机器名";
 "host_remote_access" = "从其他设备连接";
-"host_device_auth" = "同一认证网络（默认 Tailscale）且本机已启用 Tailscale SSH 时可直接填写上述机器名和用户名免密钥连接；局域网/IP 或标准 sshd 连接时，请将另一台设备的 Kite 公钥加入本机 ~/.ssh/authorized_keys。";
+"host_device_auth" = "同一认证网络（默认 Tailscale）且本机已启用 Tailscale SSH 时可直接填写上述机器名和用户名免密钥连接；局域网/IP 或标准 sshd 连接时，请将另一台设备的 Kite 公钥加入本机 SSH 服务为登录账号配置的授权文件（OpenSSH 默认为 ~/.ssh/authorized_keys）。";
 "host_open_sharing" = "打开共享设置";
 "host_stream_online" = "串流服务在线；画面、输入和声音需通过远端连接验证。";
 "host_stream_offline" = "串流服务尚未在线";

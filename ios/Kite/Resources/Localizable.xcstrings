@@ -136,13 +136,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tailscale SSH hosts connect keylessly; for LAN/IP or standard sshd hosts, add this public key to ~/.ssh/authorized_keys and verify the host fingerprint on first connect."
+            "value": "Tailscale SSH can connect without a device key. For key authentication, add this public key to the SSH service’s authorization file for your login (normally ~/.ssh/authorized_keys for OpenSSH). Verify the host fingerprint on first connect."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tailscale SSH 主机可免密钥直连；局域网/IP 或标准 sshd 主机请把这行公钥加到主机对应用户的 ~/.ssh/authorized_keys，首次连接时核对主机指纹。"
+            "value": "Tailscale SSH 可免密钥直连。使用设备密钥时，请把此公钥加入目标 SSH 服务为登录账号配置的授权文件（OpenSSH 默认为 ~/.ssh/authorized_keys），首次连接时核对主机指纹。"
           }
         }
       }
@@ -162,13 +162,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Could not sign in as %@. For Tailscale SSH hosts, verify both devices are on the shared auth network with Tailscale SSH enabled; for LAN/IP or standard sshd hosts, add this device's public key to ~/.ssh/authorized_keys and retry."
+            "value": "Could not sign in as %@. For Tailscale SSH, check that both devices share a tailnet and the host has Tailscale SSH enabled. For key authentication, check the SSH service’s authorization file for your login."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "无法登录 %@。Tailscale SSH 主机请确认已接入同一认证网络并启用 Tailscale SSH；局域网/IP 或标准 sshd 主机请把本机公钥加到 ~/.ssh/authorized_keys 后重试。"
+            "value": "无法登录 %@。使用 Tailscale SSH 时，请确认两台设备在同一网络且主机已启用 Tailscale SSH。使用设备密钥时，请检查目标 SSH 服务为登录账号配置的授权文件。"
           }
         }
       }

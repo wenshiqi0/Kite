@@ -184,6 +184,7 @@ pub struct Composer {
     pub ready: bool,
     pub loading: bool,
     pub details: String,
+    pub failure_item_id: Option<String>,
     pub models: Vec<Model>,
     pub selection: Selection,
     pub settings: Vec<SessionSetting>,
