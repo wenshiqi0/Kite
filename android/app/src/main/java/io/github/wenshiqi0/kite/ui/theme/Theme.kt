@@ -1,47 +1,80 @@
 package io.github.wenshiqi0.kite.ui.theme
 
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LocalContentColor
-import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import io.github.wenshiqi0.kite.BuildConfig
 
-/** Shared semantic colours for Compose, native Markdown and desktop controls. */
+/** Shared by Compose and native Markdown. See docs/spec/client-design.md. */
 object KiteColors {
-    val Background=Color(0xFF111316)
-    val Surface=Color(0xFF191C20)
-    val Raised=Color(0xFF23272D)
-    val Hover=Color(0xFF2C3138)
-    val Line=Color(0xFF343B44)
-    val Text=Color(0xFFE5E9EE)
-    val Muted=Color(0xFF9AA4B1)
-    val Accent=Color(0xFF9BBEF5)
-    val AccentSurface=Color(0xFF23334A)
-    val OnAccent=Color(0xFF102039)
-    val UserBubble=Color(0xFF24364F)
-    val Warning=Color(0xFFF2C66D)
-    val WarningSurface=Color(0xFF3A301C)
-    val Success=Color(0xFFA4D8B3)
-    val Mouse=Color(0xFF2E3949)
-    val MouseLine=Color(0xFF718096)
+    val Background = Color(BuildConfig.COLOR_BACKGROUND)
+    val Surface = Color(BuildConfig.COLOR_SURFACE)
+    val AssistantBubble = Color(BuildConfig.COLOR_ASSISTANT_BUBBLE)
+    val UserBubble = Color(BuildConfig.COLOR_USER_BUBBLE)
+    val ToolSurface = Color(BuildConfig.COLOR_TOOL_SURFACE)
+    val RunningSurface = Color(BuildConfig.COLOR_RUNNING_SURFACE)
+    val Field = Color(BuildConfig.COLOR_FIELD)
+    val Selected = Color(BuildConfig.COLOR_SELECTED)
+
+    val Text = Color(BuildConfig.COLOR_TEXT)
+    val OnUserBubble = Color(BuildConfig.COLOR_ON_USER_BUBBLE)
+    val Muted = Color(BuildConfig.COLOR_MUTED)
+    val Link = Color(BuildConfig.COLOR_LINK)
+    val Code = Color(BuildConfig.COLOR_CODE)
+    val CodeSurface = Color(BuildConfig.COLOR_CODE_SURFACE)
+    val Line = Color(BuildConfig.COLOR_LINE)
+    val Outline = Color(BuildConfig.COLOR_OUTLINE)
+
+    val Action = Color(BuildConfig.COLOR_ACTION)
+    val OnAction = Color(BuildConfig.COLOR_ON_ACTION)
+    val Focus = Color(BuildConfig.COLOR_FOCUS)
+    val OnWarning = Color(BuildConfig.COLOR_ON_WARNING)
+    val Running = Color(BuildConfig.COLOR_RUNNING)
+    val Success = Color(BuildConfig.COLOR_SUCCESS)
+    val Warning = Color(BuildConfig.COLOR_WARNING)
+    val Error = Color(BuildConfig.COLOR_ERROR)
+
+    // Orange belongs to send and new-session actions, never to generic Material controls.
+    val Accent = Link
+    val OnAccent = Background
+    val AccentSurface = Selected
+    val Raised = Field
+    val Hover = Selected
+    val WarningSurface = Warning.copy(alpha = .12f).compositeOver(Background)
+    val ErrorSurface = Error.copy(alpha = .12f).compositeOver(Background)
+    val SuccessSurface = Success.copy(alpha = .12f).compositeOver(Background)
+    val Mouse = Raised
+    val MouseLine = Muted
 }
+
+private val colors = with(KiteColors) {
+    darkColorScheme(
+        primary = Link, onPrimary = OnAccent,
+        primaryContainer = Selected, onPrimaryContainer = Text,
+        secondary = Muted, onSecondary = Background,
+        secondaryContainer = Selected, onSecondaryContainer = Text,
+        tertiary = Running, onTertiary = Background,
+        tertiaryContainer = RunningSurface, onTertiaryContainer = Running,
+        background = Background, onBackground = Text,
+        surface = Surface, onSurface = Text,
+        surfaceVariant = Raised, onSurfaceVariant = Muted,
+        surfaceDim = Background, surfaceBright = Hover,
+        surfaceContainerLowest = Background, surfaceContainerLow = Surface,
+        surfaceContainer = Raised, surfaceContainerHigh = Raised, surfaceContainerHighest = Hover,
+        outline = Muted, outlineVariant = Line,
+        error = Error, onError = Background,
+        errorContainer = ErrorSurface, onErrorContainer = Text,
+        inverseSurface = Text, inverseOnSurface = Background, inversePrimary = UserBubble,
+    )
+}
+
 @Composable
 fun KiteTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme=darkColorScheme(
-        primary=KiteColors.Accent,onPrimary=KiteColors.OnAccent,
-        primaryContainer=KiteColors.AccentSurface,onPrimaryContainer=KiteColors.Text,
-        secondary=KiteColors.Muted,onSecondary=KiteColors.Background,
-        secondaryContainer=KiteColors.Hover,onSecondaryContainer=KiteColors.Text,
-        background=KiteColors.Background,onBackground=KiteColors.Text,
-        surface=KiteColors.Surface,onSurface=KiteColors.Text,
-        surfaceVariant=KiteColors.Raised,onSurfaceVariant=KiteColors.Muted,
-        surfaceContainer=KiteColors.Raised,surfaceContainerHigh=KiteColors.Hover,
-        surfaceContainerLow=KiteColors.Surface,outline=KiteColors.MouseLine,outlineVariant=KiteColors.Line,
-        error=Color(0xFFFFAAA3),onError=Color(0xFF471917),
-        errorContainer=Color(0xFF4C2426),onErrorContainer=Color(0xFFFFDAD6),
-        inverseSurface=KiteColors.Text,inverseOnSurface=KiteColors.Background,
-    )){
-        CompositionLocalProvider(LocalContentColor provides KiteColors.Text){content()}
+    MaterialTheme(colorScheme = colors) {
+        CompositionLocalProvider(LocalContentColor provides KiteColors.Text, content = content)
     }
 }

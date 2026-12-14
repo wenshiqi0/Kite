@@ -23,7 +23,7 @@ fun AnsweredQuestions(replies: List<QuestionReplyInfo>, modifier: Modifier = Mod
         replies.forEach { reply ->
             Surface(shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, KiteColors.Line)) {
                 Column {
-                    Surface(color = KiteColors.Surface) {
+                    Surface(color = KiteColors.AssistantBubble, contentColor = KiteColors.Text) {
                         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(stringResource(R.string.answered_question), color = KiteColors.Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                             MarkdownMessage(reply.question, size = 15f, modifier = Modifier.fillMaxWidth())
@@ -31,8 +31,8 @@ fun AnsweredQuestions(replies: List<QuestionReplyInfo>, modifier: Modifier = Mod
                     }
                     Surface(color = KiteColors.UserBubble) {
                         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(stringResource(R.string.answered_reply), color = KiteColors.Accent, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                            SelectionContainer { Text(reply.answer, color = KiteColors.Text, fontSize = 16.sp, lineHeight = 24.sp) }
+                            Text(stringResource(R.string.answered_reply), color = KiteColors.OnUserBubble, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            SelectionContainer { Text(reply.answer, color = KiteColors.OnUserBubble, fontSize = 16.sp, lineHeight = 24.sp) }
                         }
                     }
                 }

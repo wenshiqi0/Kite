@@ -47,13 +47,13 @@ fun SessionInitializationMessage(
     onRetry: () -> Unit = {},
 ) {
     Column(modifier.verticalScroll(rememberScrollState()).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (!failed) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = KiteColors.Muted)
+        if (!failed) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = KiteColors.Running)
         val label = when {
             failed -> R.string.session_initialization_failed
             draftAvailable -> R.string.session_initializing_draft
             else -> R.string.session_initializing
         }
-        Text(stringResource(label), color = KiteColors.Muted, fontSize = 14.sp)
+        Text(stringResource(label), color = if (failed) KiteColors.Error else KiteColors.Running, fontSize = 14.sp)
         if (failed) {
             details?.trim()?.takeIf { it.isNotEmpty() }?.let { Text(it, color = KiteColors.Muted, fontSize = 13.sp) }
             TextButton(onClick = onRetry, enabled = retryEnabled) { Text(stringResource(R.string.retry)) }

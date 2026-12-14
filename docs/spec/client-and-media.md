@@ -1,6 +1,6 @@
 # 客户端分界、通道与多端原生规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-11
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-14
 > 相关提案：[RFC 0001](../../rfcs/0001-architecture.md)、[RFC 0002](../../rfcs/0002-ios.md)、[RFC 0003](../../rfcs/0003-persistent-desktop.md)、[RFC 0004](../../rfcs/0004-chat-desktop-workspace.md)、[RFC 0005](../../rfcs/0005-mobile-operation-and-session-entry.md)、[RFC 0010](../../rfcs/0010-hybrid-input-and-clipboard.md)、[RFC 0011](../../rfcs/0011-compact-desktop-controls.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0016](../../rfcs/0016-desktop-audio.md)、[RFC 0027-mac](../../rfcs/0027-macos-client.md)、[RFC 0028-keychain](../../rfcs/0028-macos-keychain-access.md)、[RFC 0031](../../rfcs/0031-windows-client.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. Rust 与原生界面的职责边界
@@ -73,6 +73,7 @@
 
 ### 4.1 共同规则
 
+- 所有客户端遵循同一份 [客户端设计规范与色板](client-design.md)。相同内容、状态和操作使用相同的视觉语义。平台差异由原生控件、输入方式和窗口适配处理。
 - 有会话工作区的客户端必须以会话作为侧栏入口，统一展示跨主机会话，并将跨主机统一收件箱（Inbox，展示来自 Rust 快照的 `pending_actions`、`pending_action_count` 与 `unread_count`）作为一级入口呈现；点击任意收件箱条目或系统通知仅导航至 `(host_id, session_id)`，不得自动审批、自动作答或自动发送。主机是执行资源，管理入口独立于会话列表。跨机任务按直接父会话关联，打开会话及接管任务使用完整的主机与会话身份。详见[跨主机会话侧栏](network-acp-and-collaboration.md#11-跨主机会话侧栏)。
 - 新建会话界面打开时，必须查询 Rust Core 的[默认选机建议](network-acp-and-collaboration.md#13-基于资源的默认选机)。用户可改选执行主机，当前窗口内的选择保持固定，提交时传入该主机及其可用的 provider。无建议时由用户选择。
 - **统一总控台（Control Room）与账户额度**：Rust `ClientCore` 在 `Snapshot.control_room: ControlRoomSummary` 中跨全部已保存主机实时聚合集群 KPI（主机总数/在线数/运行中/待处理/未读）、选机推荐、每台主机的连接与 `terminal_backend` 状态、工况遥测与资源评分，以及缓存的多供应商额度（Codex / Antigravity / Claude，附带脱敏 `account_label`）；提供 `refresh_control_room()` 命令主动刷新全部已连接主机的遥测与额度。断线或瞬时刷新失败时保留最近已知有效供应商读数并标为过期（`stale`），不丢失缓存；同服务的完全相同读数可合并显示来源，不据此推断同一账户，也不相加额度，Claude 仅按套餐与可用状态诚实展示而不编造剩余百分比。总控台入口与侧栏主机管理相邻（Android 为 `ControlRoomSheet`、macOS 为可缩放 `KiteControlRoom` 独立窗口及 `⌘⇧R` 快捷键、Windows 为侧栏总控台对话框）。

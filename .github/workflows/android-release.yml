@@ -14,6 +14,7 @@ on:
       - 'bun.lock'
       - 'tsconfig.json'
       - 'kite.defaults.json'
+      - 'kite.colors.json'
       - 'biome.json'
       - 'desktop/**'
       - 'docs/agent/**'

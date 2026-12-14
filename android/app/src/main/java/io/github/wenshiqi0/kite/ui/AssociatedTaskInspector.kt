@@ -1,6 +1,7 @@
 package io.github.wenshiqi0.kite.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -134,17 +135,17 @@ internal fun AssociatedTaskInspector(
                     java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.MEDIUM).format(java.util.Date(task.updatedMs))), fontSize = 12.sp, color = KiteColors.Muted)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(if (history?.hasOlder == true) R.string.associated_task_recent_history else R.string.associated_task_readonly_history), modifier = Modifier.weight(1f), fontSize = 12.sp, color = KiteColors.Muted)
-                    if (loading) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                    if (loading) CircularProgressIndicator(Modifier.size(16.dp), color = KiteColors.Running, strokeWidth = 1.5.dp)
                     TextButton(onClick = { refresh++ }, enabled = connected && !loading) { Text(stringResource(R.string.associated_task_refresh)) }
                 }
-                if (failed) Text(stringResource(if (history == null) R.string.associated_task_history_unavailable else R.string.associated_task_refresh_failed), color = KiteColors.Warning, fontSize = 12.sp)
+                if (failed) Text(stringResource(if (history == null) R.string.associated_task_history_unavailable else R.string.associated_task_refresh_failed), color = KiteColors.Error, fontSize = 12.sp)
                 if (!loading && !failed && entries.isEmpty()) Text(stringResource(R.string.associated_task_history_empty), color = KiteColors.Muted)
                 val historyLabel = stringResource(R.string.associated_task_readonly_history)
-                LazyColumn(Modifier.weight(1f).fillMaxWidth().semantics { contentDescription = historyLabel }, state = scroll, contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth().background(KiteColors.Background).semantics { contentDescription = historyLabel }, state = scroll, contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(entries, key = { it.key }) { entry ->
                         ChatEntryContent(entry, working = connected && task.status == "working", desktopEnabled = false) { files, markdown ->
                             if (markdown != null) MarkdownMessage(markdown)
-                            else files.forEach { file -> Text(file.name, fontSize = 13.sp, color = KiteColors.Muted) }
+                            else files.forEach { file -> Text(file.name, fontSize = 13.sp) }
                         }
                     }
                 }

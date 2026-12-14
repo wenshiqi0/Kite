@@ -62,7 +62,8 @@ private fun ChatMessageCard(
     val user = message.role == ItemRole.USER
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
         Surface(
-            color = if (user) KiteColors.UserBubble else KiteColors.Surface,
+            color = if (user) KiteColors.UserBubble else KiteColors.AssistantBubble,
+            contentColor = if (user) KiteColors.OnUserBubble else KiteColors.Text,
             shape = RoundedCornerShape(19.dp),
             modifier = Modifier.widthIn(max = 340.dp),
         ) {

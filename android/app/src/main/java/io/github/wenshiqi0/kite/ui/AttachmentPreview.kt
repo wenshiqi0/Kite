@@ -105,7 +105,7 @@ fun MessageAttachments(vm: HostCheckViewModel, files: List<AttachmentInfo>, onEx
                         ProductIcon(attachmentMark(file.mime, file.name), KiteColors.Accent, Modifier.size(20.dp))
                         Column(Modifier.weight(1f).padding(start = 8.dp)) {
                             Text(file.name, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text(stringResource(R.string.attachment_open_preview), fontSize = 11.sp, color = KiteColors.Muted)
+                            Text(stringResource(R.string.attachment_open_preview), fontSize = 11.sp, color = KiteColors.Link)
                         }
                     }
                 }

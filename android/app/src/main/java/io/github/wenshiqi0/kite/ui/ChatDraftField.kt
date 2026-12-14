@@ -23,10 +23,10 @@ import io.github.wenshiqi0.kite.ui.theme.KiteColors
 @Composable fun ChatDraftField(value: String, onValue: (String) -> Unit, modifier: Modifier = Modifier, onFocus: () -> Unit = {}, enabled: Boolean = true) {
     var focused by remember { mutableStateOf(false) }
     val description = stringResource(R.string.message_input)
-    Surface(modifier.heightIn(min = 44.dp, max = 132.dp), shape = RoundedCornerShape(20.dp), color = KiteColors.Surface,
-        border = BorderStroke(1.dp, if (focused) KiteColors.Accent.copy(alpha = .6f) else KiteColors.Line)) {
+    Surface(modifier.heightIn(min = 44.dp, max = 132.dp), shape = RoundedCornerShape(20.dp), color = KiteColors.Field,
+        border = BorderStroke(1.dp, if (focused) KiteColors.Focus else KiteColors.Outline)) {
         BasicTextField(value, onValue, enabled = enabled, maxLines = 4, textStyle = TextStyle(color = KiteColors.Text, fontSize = 15.sp, lineHeight = 22.sp),
-            cursorBrush = SolidColor(KiteColors.Accent),
+            cursorBrush = SolidColor(KiteColors.Focus),
             modifier = Modifier.fillMaxWidth().semantics { contentDescription = description; if (!enabled) disabled() }.padding(horizontal = 14.dp, vertical = 11.dp)
                 .onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocus() },
             decorationBox = { input ->

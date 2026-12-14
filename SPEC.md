@@ -1,6 +1,6 @@
 # kite 工程规范（SPEC）
 
-> 状态：生效 · 更新：2026-12-08（基于 v0.2.27 与 Wave 1/Wave 2 已落地方案整理）
+> 状态：生效 · 更新：2026-12-14（基于 v0.2.27 与 Wave 1/Wave 2 已落地方案整理）
 > 适用范围：`packages/` 下的 TypeScript 服务端代码、`crates/` 下的全部 Rust 代码，以及 `android/`、`ios/`、`macos/`、`windows/`、`desktop/` 与 `deploy/` 下的原生与交付代码。
 
 本文是 kite 工程规范的**根目录入口、核心总原则与文档索引**。
@@ -33,6 +33,7 @@
 | [客户端分界、通道与媒体](docs/spec/client-and-media.md) | Rust/原生职责边界（含 `kite-auth` 免密钥优先 + `ssh-ed25519` 密钥与严格主机指纹兜底，及保存 `ssh-ed25519` 与 `sunshine-identity` 的 `SecretStore`）、命令/状态/媒体三通道、UniFFI 与 Windows C ABI、统一总控台（Control Room）与项目/Worktree 分组、无 Herdr 体验、桌面串流与混合输入/音频、Android / iOS / macOS / Windows / Linux GTK 平台约束与 M1 兼容基线 | [0002](rfcs/0002-ios.md)、[0003](rfcs/0003-persistent-desktop.md)、[0004](rfcs/0004-chat-desktop-workspace.md)、[0005](rfcs/0005-mobile-operation-and-session-entry.md)、[0010](rfcs/0010-hybrid-input-and-clipboard.md)、[0011](rfcs/0011-compact-desktop-controls.md)、[0015](rfcs/0015-desktop-client-and-host.md)、[0016](rfcs/0016-desktop-audio.md)、[0027-mac](rfcs/0027-macos-client.md)、[0028-keychain](rfcs/0028-macos-keychain-access.md)、[0031](rfcs/0031-windows-client.md)、[0037](rfcs/0037-tailscale-identity-and-keyless-connectivity.md)、[0038](rfcs/0038-ssh-key-fallback-connectivity.md)、[0040](rfcs/0040-project-workspaces-and-display-slots.md)、[0041](rfcs/0041-runtime-identity-and-herdr-core.md) |
 | [主机节点、资源预算与运维能力](docs/spec/host-and-operations.md) | Linux/macOS 主机节点、Docker 纯服务端部署、保留连接的 Node 热交接升级、cgroup 共享内存预算、Codex/Antigravity/Claude 账户额度与本地别名、项目级 Git Worktree 工作区与终端后端通告、通知与推送、统一 `kite docs` 与 Linux X11 桌面控制 | [0014](rfcs/0014-linux-host-node.md)、[0017](rfcs/0017-agent-notifications.md)、[0018](rfcs/0018-live-node-upgrade.md)、[0019](rfcs/0019-agent-docs-and-linux-desktop.md)、[0022](rfcs/0022-host-resources-and-agent-budget.md)、[0028-docker](rfcs/0028-docker-linux-host.md)、[0029](rfcs/0029-macos-host.md)、[0038](rfcs/0038-ssh-key-fallback-connectivity.md)、[0040](rfcs/0040-project-workspaces-and-display-slots.md)、[0041](rfcs/0041-runtime-identity-and-herdr-core.md) |
 | [网络 ACP 与跨供应商协作](docs/spec/network-acp-and-collaboration.md) | 会话优先的跨主机侧栏、基于资源的默认选机、WebSocket `/acp` v1 鉴权（`@kite/auth` 可插拔认证与默认 Tailscale 免密钥身份）、v2 异步控制面、血缘归组与人工审批 | [0030](rfcs/0030-network-acp-and-shared-workspaces.md)、[0033](rfcs/0033-cross-provider-async-session-control.md)、[0034](rfcs/0034-resource-aware-session-placement.md)、[0037](rfcs/0037-tailscale-identity-and-keyless-connectivity.md) |
+| [客户端设计规范与色板](docs/spec/client-design.md) | 所有客户端共享的配色、组件状态、信息层级、排版、对比度与平台适配 | [0008](rfcs/0008-native-markdown-and-video-layout.md)、[0013](rfcs/0013-complete-transcript-and-dark-workspace.md) |
 | [规范治理与验收基线](docs/spec/governance.md) | 规范修改流程、RFC 生命周期与编号约定、兼容性原则与分级验收证据要求 | [rfcs/README.md](rfcs/README.md) |
 
 ---

@@ -41,6 +41,11 @@ fun ResponseFeedback(phase: ResponsePhase, sending: Boolean, waitingForApproval:
         }
         else -> return
     }
+    val color = when (current) {
+        ResponsePhase.WAITING -> KiteColors.Warning
+        ResponsePhase.FAILED -> KiteColors.Error
+        else -> KiteColors.Running
+    }
     Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (current != ResponsePhase.FAILED && current != ResponsePhase.WAITING) {
@@ -48,14 +53,14 @@ fun ResponseFeedback(phase: ResponsePhase, sending: Boolean, waitingForApproval:
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     repeat(3) { index ->
                         val alpha by transition.animateFloat(initialValue = .25f, targetValue = 1f, animationSpec = infiniteRepeatable(tween(420), RepeatMode.Reverse, StartOffset(index * 140)), label = "response dot $index")
-                        Box(Modifier.size(5.dp).alpha(alpha).background(KiteColors.Accent, CircleShape))
+                        Box(Modifier.size(5.dp).alpha(alpha).background(color, CircleShape))
                     }
                 }
                 Spacer(Modifier.width(10.dp))
             }
-            Text(stringResource(if (capacity) R.string.response_model_capacity else label), color = if (current == ResponsePhase.WAITING || current == ResponsePhase.FAILED) KiteColors.Warning else KiteColors.Muted, fontSize = 12.sp)
+            Text(stringResource(if (capacity) R.string.response_model_capacity else label), color = color, fontSize = 12.sp)
         }
-        failure?.let { message -> SelectionContainer { Text(message, color = KiteColors.Warning, fontSize = 12.sp) } }
+        failure?.let { message -> SelectionContainer { Text(message, color = KiteColors.Text, fontSize = 12.sp) } }
         if (current == ResponsePhase.FAILED && failure == null) Text(stringResource(R.string.response_failure_no_details), color = KiteColors.Muted, fontSize = 12.sp)
         if (capacity) Text(stringResource(R.string.response_model_capacity_hint), color = KiteColors.Muted, fontSize = 12.sp)
     }

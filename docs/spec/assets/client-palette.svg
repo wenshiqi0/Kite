@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="872" viewBox="0 0 880 872" role="img" aria-labelledby="title description" lang="zh-CN">
+  <title id="title">Kite 客户端色板 · 深蓝与风筝橙</title>
+  <desc id="description">24 个 sRGB 色值，按界面与消息、文字与边界、操作与状态排列。完整角色和搭配见客户端设计规范。</desc>
+  <style>
+    text { font: 500 18px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    .brand { font: 600 26px Arial, sans-serif; }
+    .heading { font-size: 20px; font-weight: 600; }
+    .hex { font: 17px "SFMono-Regular", Consolas, "Liberation Mono", monospace; letter-spacing: .4px; }
+    .index { font: 500 16px "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+    .dark { stroke: #41526B; }
+  </style>
+  <path fill="#0C1420" d="M0 0H880V872H0Z"/>
+  <g transform="translate(13 7) scale(.65)">
+    <path fill="#F2A93B" d="M54 26 74 46H34Z"/>
+    <path fill="#E07A2F" d="M34 46H74L54 78Z"/>
+    <path fill="none" stroke="#F2F7FF" stroke-width="2.5" stroke-linecap="round" d="M54 78C50 82 58 84 54 88"/>
+  </g>
+  <text x="78" y="55" fill="#E9EFF8" class="brand">Kite</text>
+  <text x="848" y="53" fill="#A5B6CB" text-anchor="end">深蓝与风筝橙　/　sRGB</text>
+  <g transform="translate(32 90)">
+    <text x="0" y="21" class="index" fill="#FFA35C">01</text>
+    <text x="34" y="22" class="heading" fill="#E9EFF8">界面与消息</text>
+    <path d="M154 15H816" stroke="#2B3B50"/>
+    <g id="Background" transform="translate(0 42)" fill="#E9EFF8">
+      <rect width="195" height="82" rx="10" fill="#0C1420" class="dark"/>
+      <text x="16" y="33">聊天底色</text>
+      <text x="16" y="62" class="hex">#0C1420</text>
+    </g>
+    <g id="Surface" transform="translate(207 42)" fill="#E9EFF8">
+      <rect width="195" height="82" rx="10" fill="#141F2F" class="dark"/>
+      <text x="16" y="33">导航底色</text>
+      <text x="16" y="62" class="hex">#141F2F</text>
+    </g>
+    <g id="AssistantBubble" transform="translate(414 42)" fill="#E9EFF8">
+      <rect width="195" height="82" rx="10" fill="#1C2A3D" class="dark"/>
+      <text x="16" y="33">助手消息</text>
+      <text x="16" y="62" class="hex">#1C2A3D</text>
+    </g>
+    <g id="UserBubble" transform="translate(621 42)" fill="#F2F7FF">
+      <rect width="195" height="82" rx="10" fill="#254E7D"/>
+      <text x="16" y="33">我的消息</text>
+      <text x="16" y="62" class="hex">#254E7D</text>
+    </g>
+    <g id="ToolSurface" transform="translate(0 136)" fill="#E9EFF8">
+      <rect width="195" height="82" rx="10" fill="#152132" class="dark"/>
+      <text x="16" y="33">工具卡片</text>
+      <text x="16" y="62" class="hex">#152132</text>
+    </g>
+    <g id="RunningSurface" transform="translate(207 136)" fill="#E9EFF8">
+      <rect width="195" height="82" rx="10" fill="#102B34" class="dark"/>
+      <text x="16" y="33">执行底色</text>
+      <text x="16" y="62" class="hex">#102B34</text>
+    </g>
+    <g id="Field" transform="translate(414 136)" fill="#E9EFF8">
+      <rect width="195" height="82" rx="10" fill="#1D2D43" class="dark"/>
+      <text x="16" y="33">输入框</text>
+      <text x="16" y="62" class="hex">#1D2D43</text>
+    </g>
+    <g id="Selected" transform="translate(621 136)" fill="#E9EFF8">
+      <rect width="195" height="82" rx="10" fill="#203B5B" class="dark"/>
+      <text x="16" y="33">选中项</text>
+      <text x="16" y="62" class="hex">#203B5B</text>
+    </g>
+  </g>
+  <g transform="translate(32 347)">
+    <text x="0" y="21" class="index" fill="#FFA35C">02</text>
+    <text x="34" y="22" class="heading" fill="#E9EFF8">文字与边界</text>
+    <path d="M154 15H816" stroke="#2B3B50"/>
+    <g id="Text" transform="translate(0 42)" fill="#0C1420">
+      <rect width="195" height="82" rx="10" fill="#E9EFF8"/>
+      <text x="16" y="33">主要文字</text>
+      <text x="16" y="62" class="hex">#E9EFF8</text>
+    </g>
+    <g id="OnUserBubble" transform="translate(207 42)" fill="#0C1420">
+      <rect width="195" height="82" rx="10" fill="#F2F7FF"/>
+      <text x="16" y="33">我的正文</text>
+      <text x="16" y="62" class="hex">#F2F7FF</text>
+    </g>
+    <g id="Muted" transform="translate(414 42)" fill="#0C1420">
+      <rect width="195" height="82" rx="10" fill="#A5B6CB"/>
+      <text x="16" y="33">辅助文字</text>
+      <text x="16" y="62" class="hex">#A5B6CB</text>
+    </g>
+    <g id="Link" transform="translate(621 42)" fill="#0C1420">
+      <rect width="195" height="82" rx="10" fill="#92C6FF"/>
+      <text x="16" y="33">链接</text>
+      <text x="16" y="62" class="hex">#92C6FF</text>
+    </g>
+    <g id="Code" transform="translate(0 136)" fill="#0C1420">
+      <rect width="195" height="82" rx="10" fill="#D4C1FF"/>
+      <text x="16" y="33">行内代码</text>
+      <text x="16" y="62" class="hex">#D4C1FF</text>
+    </g>
+    <g id="CodeSurface" transform="translate(207 136)" fill="#E9EFF8">
+      <rect width="195" height="82" rx="10" fill="#302E4B" class="dark"/>
+      <text x="16" y="33">代码底色</text>
+      <text x="16" y="62" class="hex">#302E4B</text>
+    </g>
+    <g id="Line" transform="translate(414 136)" fill="#E9EFF8">
+      <rect width="195" height="82" rx="10" fill="#2B3B50" class="dark"/>
+      <text x="16" y="33">分隔线</text>
+      <text x="16" y="62" class="hex">#2B3B50</text>
+    </g>
+    <g id="Outline" transform="translate(621 136)" fill="#E9EFF8">
+      <rect width="195" height="82" rx="10" fill="#41526B"/>
+      <text x="16" y="33">输入框边线</text>
+      <text x="16" y="62" class="hex">#41526B</text>
+    </g>
+  </g>
+  <g transform="translate(32 604)">
+    <text x="0" y="21" class="index" fill="#FFA35C">03</text>
+    <text x="34" y="22" class="heading" fill="#E9EFF8">操作与状态</text>
+    <path d="M154 15H816" stroke="#2B3B50"/>
+    <g id="Action" transform="translate(0 42)" fill="#361B05">
+      <rect width="195" height="82" rx="10" fill="#FFA35C"/>
+      <text x="16" y="33">风筝橙</text>
+      <text x="16" y="62" class="hex">#FFA35C</text>
+    </g>
+    <g id="OnAction" transform="translate(207 42)" fill="#E9EFF8">
+      <rect width="195" height="82" rx="10" fill="#361B05" class="dark"/>
+      <text x="16" y="33">按钮图标</text>
+      <text x="16" y="62" class="hex">#361B05</text>
+    </g>
+    <g id="Focus" transform="translate(414 42)" fill="#0C1420">
+      <rect width="195" height="82" rx="10" fill="#7FB6ED"/>
+      <text x="16" y="33">输入焦点</text>
+      <text x="16" y="62" class="hex">#7FB6ED</text>
+    </g>
+    <g id="OnWarning" transform="translate(621 42)" fill="#E9EFF8">
+      <rect width="195" height="82" rx="10" fill="#261F10" class="dark"/>
+      <text x="16" y="33">角标数字</text>
+      <text x="16" y="62" class="hex">#261F10</text>
+    </g>
+    <g id="Running" transform="translate(0 136)" fill="#0C1420">
+      <rect width="195" height="82" rx="10" fill="#55DFD0"/>
+      <text x="16" y="33">运行中</text>
+      <text x="16" y="62" class="hex">#55DFD0</text>
+    </g>
+    <g id="Success" transform="translate(207 136)" fill="#0C1420">
+      <rect width="195" height="82" rx="10" fill="#96D9A3"/>
+      <text x="16" y="33">已完成</text>
+      <text x="16" y="62" class="hex">#96D9A3</text>
+    </g>
+    <g id="Warning" transform="translate(414 136)" fill="#261F10">
+      <rect width="195" height="82" rx="10" fill="#FFDA74"/>
+      <text x="16" y="33">待处理</text>
+      <text x="16" y="62" class="hex">#FFDA74</text>
+    </g>
+    <g id="Error" transform="translate(621 136)" fill="#0C1420">
+      <rect width="195" height="82" rx="10" fill="#FF908E"/>
+      <text x="16" y="33">失败</text>
+      <text x="16" y="62" class="hex">#FF908E</text>
+    </g>
+  </g>
+</svg>

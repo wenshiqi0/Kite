@@ -3,8 +3,12 @@ package io.github.wenshiqi0.kite.ui
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -13,9 +17,21 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 enum class Mark { Search, Sort, Menu, Monitor, Eye, Expand, Shrink, Split, Dock, Keyboard, Stop, Plus, Send, Close, Touchpad, Clipboard, Pan, More, Back, Terminal, Settings, Chat, Chevron, Check, Image, Audio, Video, Play, Pause, File, Pointer, Rotate, Zoom, Mouse, Wheel, Windows, Skill, Bell, Dashboard, Branch, Refresh, Lock, Handoff }
+
+/** The parent IconButton owns the 48 dp touch target and disabled semantics. */
+@Composable
+internal fun PrimaryActionIcon(mark: Mark, enabled: Boolean, diameter: Dp) {
+    Box(
+        Modifier.size(diameter).background(if (enabled) KiteColors.Action else Color.Transparent, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        ProductIcon(mark, if (enabled) KiteColors.OnAction else KiteColors.Muted)
+    }
+}
 
 @Composable
 fun ProductIcon(mark: Mark, color: Color = KiteColors.Muted, modifier: Modifier = Modifier) {

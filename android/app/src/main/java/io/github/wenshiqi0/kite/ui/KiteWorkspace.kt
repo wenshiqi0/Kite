@@ -468,20 +468,20 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         state.hosts.find { it.id == state.selectedHost }?.let { host -> vm.chooseHost(host); vm.openMachineSettings() }
                     }
                 }
-                if (state == null || !state.initialized) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Blue)
+                if (state == null || !state.initialized) LinearProgressIndicator(Modifier.fillMaxWidth(), color = KiteColors.Running)
                 state?.let { WorkspaceConnectionNotice(it, {diagnostics=true}, {vm.openMachineSettings()}, vm::disconnect) }
                 if (showStatus && state?.history?.failed == true && entries.isNotEmpty()) {
                     Row(
-                        Modifier.fillMaxWidth().background(KiteColors.WarningSurface).padding(start = 12.dp),
+                        Modifier.fillMaxWidth().background(KiteColors.ErrorSurface).padding(start = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(stringResource(R.string.history_sync_failed), Modifier.weight(1f), color = KiteColors.Warning, fontSize = 12.sp)
+                        Text(stringResource(R.string.history_sync_failed), Modifier.weight(1f), color = KiteColors.Error, fontSize = 12.sp)
                         TextButton(onClick = { vm.engine.command { vm.engine.core.retryHistory() } }) {
                             Text(stringResource(R.string.retry_sync))
                         }
                     }
                 }
-                ChatViewport(chatScroll,conversationContext,{followTail && !touchingHistory && !vm.inPip && !vm.pipTransition},Modifier.weight(1f).fillMaxWidth()){
+                ChatViewport(chatScroll,conversationContext,{followTail && !touchingHistory && !vm.inPip && !vm.pipTransition},Modifier.weight(1f).fillMaxWidth().background(KiteColors.Background)){
                 if (showInitialization) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
                     val details = state?.failure?.takeIf { it.kind == FailureKind.AGENT_START }?.details
                         ?: state?.composer?.details
@@ -505,9 +505,9 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     }
                 }, state = chatScroll, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(CHAT_ROW_SPACING_DP.dp)) {
                     if (state?.failure?.kind == FailureKind.AGENT_START) item {
-                        Surface(color = KiteColors.WarningSurface, shape = RoundedCornerShape(16.dp)) {
+                        Surface(color = KiteColors.ErrorSurface, shape = RoundedCornerShape(16.dp)) {
                             Column(Modifier.padding(16.dp)) {
-                                Text(stringResource(R.string.agent_start_failed))
+                                Text(stringResource(R.string.agent_start_failed), color = KiteColors.Error)
                                 Text(state.failure!!.details, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                                 currentSession?.let { session -> TextButton(onClick = { vm.resumeSession(session.id) }, enabled = !vm.sessionBusy) { Text(stringResource(R.string.retry)) } }
                                 TextButton(onClick = { vm.engine.command { vm.engine.core.clearFailure() } }) { Text(stringResource(R.string.dismiss)) }
@@ -521,7 +521,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             Text(stringResource(if (state?.connection == ConnectionStatus.CONNECTED) R.string.no_active_sessions else R.string.workspace_welcome), color = Muted, modifier = Modifier.padding(16.dp))
                             if (state?.connection == ConnectionStatus.CONNECTED) {
                                 val preparing = state.connectionStep == ConnectionStep.AGENT && state.failure == null
-                                Button(onClick = { showNewSession() }, enabled = !preparing && !vm.creatingAgent && !vm.sessionBusy) { Text(stringResource(if (preparing) R.string.connection_agent else R.string.new_session)) }
+                                Button(onClick = { showNewSession() }, enabled = !preparing && !vm.creatingAgent && !vm.sessionBusy, colors = newSessionButtonColors()) { Text(stringResource(if (preparing) R.string.connection_agent else R.string.new_session)) }
                                 TextButton(onClick = vm::openDesktop) { Text(stringResource(R.string.open_desktop)) }
                             } else Button(onClick = { vm.openMachineSettings() }) { Text(stringResource(R.string.open_host_settings)) }
                         }
@@ -577,8 +577,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 }
                 if(entries.isEmpty()&&state?.selectedSession!=null&&state.question==null&&state.approval==null&&(state.history.loading||state.history.failed||state.history.waiting)){
                     Column(Modifier.align(Alignment.Center).padding(24.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)){
-                        if(state.history.loading)CircularProgressIndicator(Modifier.size(20.dp),strokeWidth=2.dp,color=Muted)
-                        Text(stringResource(when{state.history.failed->R.string.history_sync_failed;state.history.waiting->if(state.composer.ready)R.string.new_session_ready else R.string.composer_starting;else->R.string.history_syncing}),color=Muted,fontSize=13.sp)
+                        if(state.history.loading)CircularProgressIndicator(Modifier.size(20.dp),strokeWidth=2.dp,color=KiteColors.Running)
+                        Text(stringResource(when{state.history.failed->R.string.history_sync_failed;state.history.waiting->if(state.composer.ready)R.string.new_session_ready else R.string.composer_starting;else->R.string.history_syncing}),color=if(state.history.failed) KiteColors.Error else Muted,fontSize=13.sp)
                         if(state.history.failed)TextButton(onClick={vm.engine.command{vm.engine.core.retryHistory()}}){Text(stringResource(R.string.retry))}
                     }
                 }
@@ -590,7 +590,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     Row(Modifier.fillMaxWidth().background(Paper).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(if (availableProviders.none { it.id == currentSession.provider }) R.string.harness_unavailable else if (currentSession.archived) R.string.session_archived_hint else if (currentSession.provider == "claude" && !currentSession.recorded) R.string.claude_not_connected else R.string.session_recorded), fontSize = 12.sp, color = Muted, modifier = Modifier.weight(1f))
                         if (availableProviders.any { it.id == currentSession.provider }) TextButton(onClick = { vm.resumeSession(currentSession.id) }, enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy) {
-                            if (vm.sessionBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp) else Text(stringResource(if (currentSession.archived) R.string.restore_and_continue else if (currentSession.provider == "claude" && !currentSession.recorded) R.string.connect_claude else R.string.continue_session))
+                            if (vm.sessionBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = KiteColors.Running) else Text(stringResource(if (currentSession.archived) R.string.restore_and_continue else if (currentSession.provider == "claude" && !currentSession.recorded) R.string.connect_claude else R.string.continue_session))
                         }
                     }
                 }
@@ -767,12 +767,12 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         ) {
                             when (overlay) {
                                 DesktopRecoveryOverlay.RECONNECTING -> {
-                                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Blue)
+                                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = KiteColors.Running)
                                     Text(stringResource(R.string.desktop_reconnecting), color = Muted, fontSize = 13.sp)
                                 }
                                 DesktopRecoveryOverlay.CONNECTING, DesktopRecoveryOverlay.STOPPING -> {
                                     Text(stringResource(desktopStatusLabel(state.desktop.status)), color = Muted, fontSize = 13.sp)
-                                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Blue)
+                                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = KiteColors.Running)
                                 }
                                 DesktopRecoveryOverlay.FAILED, DesktopRecoveryOverlay.DISCONNECTED -> {
                                     Text(stringResource(desktopStatusLabel(state.desktop.status)), color = Muted, fontSize = 13.sp)

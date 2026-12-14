@@ -78,7 +78,7 @@ internal fun AgentContextCapsule(
     modifier: Modifier = Modifier,
 ) {
     val dotColor = when (capsuleState) {
-        CapsuleAgentState.Working -> KiteColors.Accent
+        CapsuleAgentState.Working -> KiteColors.Running
         CapsuleAgentState.WaitingApproval, CapsuleAgentState.WaitingAnswer, CapsuleAgentState.Paused -> KiteColors.Warning
         CapsuleAgentState.Completed -> KiteColors.Success
         CapsuleAgentState.Idle -> KiteColors.Muted
@@ -175,7 +175,7 @@ internal fun AgentContextCapsule(
                             CircularProgressIndicator(
                                 modifier = Modifier.size(12.dp),
                                 strokeWidth = 1.5.dp,
-                                color = KiteColors.Accent,
+                                color = KiteColors.Running,
                             )
                         } else {
                             ProductIcon(Mark.Chat, KiteColors.Accent, Modifier.size(14.dp))

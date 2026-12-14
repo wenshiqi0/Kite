@@ -323,7 +323,7 @@ class WorkspaceRefinementPresentationTest {
                 assertTrue("Sender padding remains distinct around the same renderer", human.width() > agent.width())
                 test.uiAutomation.takeScreenshot().let { capture ->
                     assertEquals(KiteColors.UserBubble.toArgb(), capture.getPixel(human.left - 8, human.centerY()))
-                    assertEquals(KiteColors.Surface.toArgb(), capture.getPixel(agent.left - 8, agent.centerY()))
+                    assertEquals(KiteColors.AssistantBubble.toArgb(), capture.getPixel(agent.left - 8, agent.centerY()))
                     capture.recycle()
                 }
                 main {
@@ -335,7 +335,8 @@ class WorkspaceRefinementPresentationTest {
                     walk(nativeRoot)
                     assertEquals(2, views.size)
                     assertEquals(views[0].text.toString(), views[1].text.toString())
-                    assertEquals(views[0].currentTextColor, views[1].currentTextColor)
+                    assertEquals(KiteColors.OnUserBubble.toArgb(), views[0].currentTextColor)
+                    assertEquals(KiteColors.Text.toArgb(), views[1].currentTextColor)
                     assertEquals(views[0].textSize, views[1].textSize)
                     assertFalse(views[0].text.contains("**"))
                 }
@@ -368,7 +369,15 @@ class WorkspaceRefinementPresentationTest {
             agentPause = AgentPauseStatus.RUNNING, responsePhase = ResponsePhase.WAITING,
             composer = saved.composer.copy(ready = true, loading = false, details = ""),
             sessions = listOf(SessionInfo("owned-question-session", "codex", "Owned questions", "", null, false, 0, agent.id, "question", true, emptyList(), false)))
-        fun clickText(text: String) = assertTrue(actionNode(requireNotNull(find(text = text)), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        fun clickText(text: String) {
+            // The option can already be selected while Compose is still publishing the enabled Next button.
+            var target: AccessibilityNodeInfo? = null
+            waitFor("Question action enabled: $text") {
+                target = findActionNode(find(text = text), AccessibilityNodeInfo.ACTION_CLICK)
+                target?.isEnabled == true
+            }
+            assertTrue(requireNotNull(target).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        }
         try {
             for (blocking in listOf(false, true)) {
                 val question = QuestionInfo("owned-question-$blocking", blocking, listOf(
@@ -578,11 +587,12 @@ class WorkspaceRefinementPresentationTest {
         return walk(test.uiAutomation.rootInActiveWindow) ?: test.uiAutomation.windows.firstNotNullOfOrNull { walk(it.root) }
     }
     private fun bounds(description:String)=Rect().also{requireNotNull(find(description=description)).getBoundsInScreen(it)}
-    private fun actionNode(node:AccessibilityNodeInfo,action:Int):AccessibilityNodeInfo {
-        var current:AccessibilityNodeInfo?=node
-        while(current!=null){if(current.actionList.any{it.id==action})return current;current=current.parent}
-        error("No actionable ancestor for ${node.contentDescription}: $action")
-    }
+    private fun findActionNode(node: AccessibilityNodeInfo?, action: Int): AccessibilityNodeInfo? =
+        generateSequence(node) { it.parent }.firstOrNull { current -> current.actionList.any { it.id == action } }
+
+    private fun actionNode(node: AccessibilityNodeInfo, action: Int): AccessibilityNodeInfo =
+        findActionNode(node, action) ?: error("No actionable ancestor for ${node.contentDescription}: $action")
+
     private fun gesture(rect: Rect, dy: Float, fling: Boolean = false) {
         val down = SystemClock.uptimeMillis()
         val start = rect.exactCenterY() - dy / 2
@@ -748,6 +758,14 @@ class WorkspaceRefinementPresentationTest {
         val send = test.targetContext.getString(R.string.send_prompt)
         val stop = test.targetContext.getString(R.string.interrupt_agent)
         fun button(description: String) = actionNode(requireNotNull(find(description=description)), AccessibilityNodeInfo.ACTION_CLICK)
+        fun actionFill(description: String): Int {
+            val area = bounds(description)
+            val bitmap = test.uiAutomation.takeScreenshot()
+            return try {
+                // Inside the 36 dp disc but outside the 22 dp icon.
+                bitmap.getPixel(area.centerX(), area.centerY() - (14 * test.targetContext.resources.displayMetrics.density).toInt())
+            } finally { bitmap.recycle() }
+        }
         fun unavailable(description: String): Boolean {
             var node=find(description=description) ?: return false
             while(true) {
@@ -757,7 +775,7 @@ class WorkspaceRefinementPresentationTest {
         }
         overlay({
             Box(Modifier.fillMaxSize(),contentAlignment=androidx.compose.ui.Alignment.BottomCenter) {
-                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=32.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal=16.dp,vertical=32.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
                     ChatDraftField(if(hasInput.value)"追加指令" else "",{},Modifier.weight(1f),enabled=ready.value)
                     ComposerActionButton(working.value,hasInput.value,ready.value,ready.value,false,interrupting.value,{sends.incrementAndGet()},{stops.incrementAndGet()})
                 }
@@ -770,10 +788,12 @@ class WorkspaceRefinementPresentationTest {
             main { ready.value=true }
             waitFor("Idle empty input retains send"){find(description=send)!=null}
             assertTrue(unavailable(send))
+            assertNotEquals(KiteColors.Action.toArgb(), actionFill(send))
             screenshot("composer-idle-send.png")
             main { working.value=true }
             waitFor("Active empty input offers interruption"){find(description=stop)!=null}
             assertTrue(button(stop).isEnabled)
+            assertNotEquals(KiteColors.Action.toArgb(), actionFill(stop))
             assertTrue(button(stop).performAction(AccessibilityNodeInfo.ACTION_CLICK))
             waitFor("Stop invokes only the interrupt callback"){stops.get()==1}
             assertEquals(0,sends.get())
@@ -784,6 +804,7 @@ class WorkspaceRefinementPresentationTest {
             assertEquals("A real duplicate tap cannot resubmit interruption",1,stops.get())
             main { interrupting.value=false; hasInput.value=true }
             waitFor("Drafts can still send follow-up instructions during work"){find(description=send)!=null}
+            waitFor("The enabled send frame uses the action color") { actionFill(send) == KiteColors.Action.toArgb() }
             assertTrue(button(send).performAction(AccessibilityNodeInfo.ACTION_CLICK))
             waitFor("Follow-up submits once"){sends.get()==1}
             assertEquals(1,stops.get())
@@ -1788,7 +1809,7 @@ class WorkspaceRefinementPresentationTest {
             assertTrue("Question must stay above its answer", q.bottom < a.top)
             val bitmap = test.uiAutomation.takeScreenshot()
             val x = (q.left + 2 * test.targetContext.resources.displayMetrics.density).toInt()
-            assertEquals(KiteColors.Surface.toArgb(), bitmap.getPixel(x, q.top - 2))
+            assertEquals(KiteColors.AssistantBubble.toArgb(), bitmap.getPixel(x, q.top - 2))
             assertEquals(KiteColors.UserBubble.toArgb(), bitmap.getPixel(x, a.top - 2))
             bitmap.recycle()
             screenshot("question-answer-paired-panels.png")
