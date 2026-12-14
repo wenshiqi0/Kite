@@ -952,7 +952,11 @@ class WorkspaceRefinementPresentationTest {
             }
         }) {
             waitFor("Model, reasoning and speed") { find(text = model.name) != null && find(text = "速度 · 标准") != null }
-            fun rect(label: String) = Rect().also { requireNotNull(find(text = label)).getBoundsInScreen(it) }
+            val settingsWindow = requireNotNull(find(text = model.name)).windowId
+            fun setting(label: String) = find(text = label) { it.windowId == settingsWindow }
+            fun rect(label: String) = Rect().also {
+                requireNotNull(setting(label)) { "Missing model setting: $label" }.getBoundsInScreen(it)
+            }
             fun choose(label: String) {
                 val option = actionNode(requireNotNull(find(text = label)), AccessibilityNodeInfo.ACTION_CLICK)
                 assertTrue(option.performAction(AccessibilityNodeInfo.ACTION_CLICK))
@@ -963,7 +967,12 @@ class WorkspaceRefinementPresentationTest {
             choose(model.name)
             waitFor("Long model offered") { find(text = longModel.name) != null }
             choose(longModel.name)
-            waitFor("Long model selected") { composer.value.model == longModel.model && find(text = model.name) == null }
+            // The selected model can update while the dropdown window is still closing.
+            waitFor("Long model and controls are visible in the settings dialog") {
+                composer.value.model == longModel.model &&
+                    test.uiAutomation.rootInActiveWindow?.windowId == settingsWindow &&
+                    listOf(longModel.name, "最大思考", "速度 · 标准").all { setting(it) != null }
+            }
             val modelBounds = rect(longModel.name)
             val effort = rect("最大思考")
             assertTrue("The long model wraps", modelBounds.height() > singleLineHeight)
