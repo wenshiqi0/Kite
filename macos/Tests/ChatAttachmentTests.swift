@@ -28,6 +28,24 @@ final class ChatAttachmentTests: XCTestCase {
         }
     }
 
+    func testSVGUsesTheImageDecoderWithOrWithoutMIME() async throws {
+        let data = Data("""
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 40">
+          <rect width="80" height="40" fill="#d73162"/>
+        </svg>
+        """.utf8)
+        for file in [attachment("chart", mime: "image/svg+xml; charset=utf-8"),
+                     attachment("chart.SVG", mime: "application/octet-stream"),
+                     attachment("chart.svg", mime: "text/xml")] {
+            XCTAssertEqual(ChatAttachmentKind(file), .image)
+            XCTAssertFalse(isInlineChatAttachment(file))
+            let decoded = await decodeChatAttachmentImage(data, file: file, maxPixels: 160)
+            let image = try XCTUnwrap(decoded)
+            XCTAssertEqual(image.width, 160)
+            XCTAssertEqual(image.height, 80)
+        }
+    }
+
     func testSaveNameStripsPathAndControlScalarsAndRetainsExtension() {
         XCTAssertEqual(chatAttachmentSaveName("../../folder\\subfolder:re\u{202E}port\ntest.txt"), "reporttest.txt")
         XCTAssertFalse(chatAttachmentSaveName("folder/\u{FE0F}report.txt").contains("/"))

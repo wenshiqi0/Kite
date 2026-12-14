@@ -2,6 +2,14 @@ namespace Kite;
 
 internal static class Strings
 {
+    public const string AttachmentLoading = "正在加载附件…";
+    public const string AttachmentLoadFailed = "附件加载失败，请确认连接后重试。";
+    public const string AttachmentPreviewUnavailable = "此文件暂时无法预览，可以保存后打开。";
+    public const string AttachmentSave = "保存附件";
+    public const string AttachmentClose = "关闭";
+    public const string AttachmentPlay = "播放";
+    public const string AttachmentPause = "暂停";
+
     public const string InboxTitle = "收件箱";
     public const string InboxButton = "收件箱";
     public const string InboxTooltip = "跨主机统一收件箱（待审批、待回答与通知事件）";

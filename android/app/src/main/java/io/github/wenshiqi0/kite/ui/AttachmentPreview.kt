@@ -1,11 +1,13 @@
 package io.github.wenshiqi0.kite.ui
 
 import android.graphics.Bitmap
+import android.graphics.drawable.Animatable
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.content.Context
+import android.widget.ImageView
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,16 +28,19 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -50,14 +55,27 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 internal enum class AttachmentPreviewKind { Image, Audio, Video, Text, Other }
+
+private val imageExtensions = setOf("png", "jpg", "jpeg", "jfif", "webp", "gif", "bmp", "heic", "heif", "avif", "ico")
+private val videoExtensions = setOf("mp4", "webm", "mov", "mkv", "m4v", "3gp", "3g2", "avi", "mpeg", "mpg", "ogv")
+private val audioExtensions = setOf("mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac", "amr", "aif", "aiff", "caf", "weba")
+private val svgFallbackTypes = setOf("", "application/octet-stream", "application/xml", "text/xml", "text/plain", "image/*")
+
+internal fun attachmentMimeType(mime: String) = mime.substringBefore(';').trim().lowercase()
+
+internal fun isSvgAttachment(mime: String, name: String): Boolean {
+    val type = attachmentMimeType(mime)
+    return type == "image/svg+xml" || name.endsWith(".svg", ignoreCase = true) && type in svgFallbackTypes
+}
+
 internal fun attachmentPreviewKind(mime: String, name: String): AttachmentPreviewKind {
-    val type=mime.substringBefore(';').lowercase()
-    val extension=name.substringAfterLast('.', "").lowercase()
-    val generic=type.isBlank()||type=="application/octet-stream"
+    val type = attachmentMimeType(mime)
+    val extension = name.substringAfterLast('.', "").lowercase()
+    val generic = type.isEmpty() || type == "application/octet-stream"
     return when {
-        type.startsWith("image/") || generic && extension in setOf("png","jpg","jpeg","webp","gif","bmp","heic","heif","avif") -> AttachmentPreviewKind.Image
-        type.startsWith("audio/") || generic && extension in setOf("mp3","m4a","aac","wav","ogg","opus","flac","amr") -> AttachmentPreviewKind.Audio
-        type.startsWith("video/") || generic && extension in setOf("mp4","webm","mov","mkv","m4v","3gp") -> AttachmentPreviewKind.Video
+        type.startsWith("image/") || isSvgAttachment(mime, name) || generic && extension in imageExtensions -> AttachmentPreviewKind.Image
+        type.startsWith("video/") || (generic || type == "application/ogg") && extension in videoExtensions -> AttachmentPreviewKind.Video
+        type.startsWith("audio/") || type == "application/ogg" || generic && extension in audioExtensions -> AttachmentPreviewKind.Audio
         type.startsWith("text/") || type in listOf("application/json", "application/xml", "application/yaml") || extension in setOf("txt","md","log","json","yaml","yml","csv","tsv","xml","html","css","js","ts","py","rs","kt","sh","toml","ini","conf") -> AttachmentPreviewKind.Text
         else -> AttachmentPreviewKind.Other
     }
@@ -121,13 +139,16 @@ private fun AttachmentImageGrid(vm: HostCheckViewModel, conversation: String, fi
 @Composable
 private fun InlineAttachmentImage(vm: HostCheckViewModel, conversation: String, attachment: AttachmentInfo, modifier: Modifier = Modifier, albumCell: Boolean = false, preview: () -> Unit) {
     var bitmap by remember(conversation, attachment.id) { mutableStateOf<Bitmap?>(null) }
+    var downloaded by remember(conversation, attachment.id) { mutableStateOf(false) }
     var failed by remember(conversation, attachment.id) { mutableStateOf(false) }
     var attempt by remember(conversation, attachment.id) { mutableIntStateOf(0) }
+    val svg = isSvgAttachment(attachment.mime, attachment.name)
     LaunchedEffect(conversation, attachment.id, attempt) {
         failed = false
         try {
             val file = vm.engine.messageAttachment(conversation, attachment)
-            bitmap = withContext(Dispatchers.IO) { decodeAttachmentImage(file) }
+            bitmap = withContext(Dispatchers.IO) { decodeAttachmentImage(file, attachment, if (svg) 720 else 2048) }
+            downloaded = true
         } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { failed = true }
     }
@@ -138,7 +159,8 @@ private fun InlineAttachmentImage(vm: HostCheckViewModel, conversation: String, 
         val cropped = albumCell || naturalHeight != null && naturalHeight > height
         val longImage = image != null && image.height.toLong() > image.width.toLong() * 2
         Box(Modifier.fillMaxWidth().height(height).clip(androidx.compose.foundation.shape.RoundedCornerShape(if (albumCell) 8.dp else 12.dp))
-            .background(KiteColors.Raised).clickable(enabled = image != null, onClick = preview), contentAlignment = Alignment.Center) {
+            .background(if (svg && image != null) Color.White else KiteColors.Raised)
+            .clickable(enabled = downloaded, onClick = preview), contentAlignment = Alignment.Center) {
             when {
                 image != null -> {
                     Image(image.asImageBitmap(), attachment.name,
@@ -149,6 +171,8 @@ private fun InlineAttachmentImage(vm: HostCheckViewModel, conversation: String, 
                         Text(stringResource(R.string.attachment_long_image), color = androidx.compose.ui.graphics.Color.White, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp))
                     }
                 }
+                downloaded -> Text(attachment.name, Modifier.padding(8.dp), fontSize = 12.sp, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
                 failed -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(stringResource(R.string.attachment_preview_failed), color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
                     TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.retry)) }
@@ -165,28 +189,32 @@ internal fun AttachmentPreview(vm: HostCheckViewModel, conversation: String, att
     val scope=rememberCoroutineScope()
     val kind=remember(attachment.mime,attachment.name){attachmentPreviewKind(attachment.mime,attachment.name)}
     var local by remember(conversation,attachment.id){mutableStateOf<File?>(null)}
-    var bitmap by remember(conversation,attachment.id){mutableStateOf<Bitmap?>(null)}
+    var loading by remember(conversation,attachment.id){mutableStateOf(true)}
+    var image by remember(conversation,attachment.id){mutableStateOf<AttachmentImage?>(null)}
     var text by remember(conversation,attachment.id){mutableStateOf<String?>(null)}
     var truncated by remember(conversation,attachment.id){mutableStateOf(false)}
     var failed by remember(conversation,attachment.id){mutableStateOf(false)}
     var attempt by remember(conversation,attachment.id){mutableIntStateOf(0)}
     LaunchedEffect(conversation,attachment.id,attempt,localFile?.path) {
-        failed=false
+        loading=true;failed=false
         try {
             val file=localFile?.takeIf { it.isFile } ?: vm.engine.messageAttachment(conversation,attachment)
+            local=file
             withContext(Dispatchers.IO) {
-                if(kind==AttachmentPreviewKind.Image) bitmap=decodeAttachmentImage(file)
+                if(kind==AttachmentPreviewKind.Image) image=decodeFullAttachmentImage(file, attachment)
                 if(kind==AttachmentPreviewKind.Text) {
                     val preview=readAttachmentText(file)
                     truncated=preview.truncated;text=preview.text
                 }
             }
-            local=file
         } catch(cancel:CancellationException){throw cancel}
         catch(_:Exception){failed=true}
+        loading=false
     }
     var saving by remember {mutableStateOf<File?>(null)}
-    val save=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(attachment.mime)) { uri ->
+    val saveMime = if (isSvgAttachment(attachment.mime, attachment.name)) "image/svg+xml"
+        else attachmentMimeType(attachment.mime).ifEmpty { "application/octet-stream" }
+    val save=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(saveMime)) { uri ->
         vm.externalActivity=false;updatePip()
         val source=saving;saving=null
         if(uri!=null&&source!=null)scope.launch {
@@ -208,8 +236,8 @@ internal fun AttachmentPreview(vm: HostCheckViewModel, conversation: String, att
                             Text(stringResource(R.string.attachment_preview_failed),color=MaterialTheme.colorScheme.error)
                             TextButton(onClick={attempt++}){Text(stringResource(R.string.retry))}
                         }
-                        local==null -> CircularProgressIndicator()
-                        kind==AttachmentPreviewKind.Image && bitmap!=null -> PreviewImage(requireNotNull(bitmap),attachment.name)
+                        loading -> CircularProgressIndicator()
+                        kind==AttachmentPreviewKind.Image && image!=null -> PreviewImage(requireNotNull(image), attachment)
                         kind==AttachmentPreviewKind.Audio -> PreviewAudio(requireNotNull(local))
                         kind==AttachmentPreviewKind.Video -> PreviewVideo(requireNotNull(local))
                         kind==AttachmentPreviewKind.Text -> {
@@ -228,11 +256,48 @@ internal fun AttachmentPreview(vm: HostCheckViewModel, conversation: String, att
 }
 
 @Composable
-private fun PreviewImage(bitmap: Bitmap, name: String) {
-    var scale by remember{mutableFloatStateOf(1f)}
-    var offset by remember{mutableStateOf(Offset.Zero)}
+private fun PreviewImage(image: AttachmentImage, attachment: AttachmentInfo) {
+    var scale by remember(image){mutableFloatStateOf(1f)}
+    var offset by remember(image){mutableStateOf(Offset.Zero)}
     val transform=rememberTransformableState { zoom,pan,_->scale=(scale*zoom).coerceIn(1f,8f);offset=if(scale==1f)Offset.Zero else offset+pan}
-    Image(bitmap.asImageBitmap(),name,contentScale=ContentScale.Fit,modifier=Modifier.fillMaxSize().graphicsLayer{scaleX=scale;scaleY=scale;translationX=offset.x;translationY=offset.y}.transformable(transform))
+    val modifier = Modifier.fillMaxSize().transformable(transform).graphicsLayer {
+        scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y
+    }
+    when (image) {
+        is AttachmentImage.Still -> {
+            val bitmap = image.bitmap.asImageBitmap()
+            if (isSvgAttachment(attachment.mime, attachment.name)) {
+                BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
+                    val aspect = bitmap.width.toFloat() / bitmap.height
+                    val width = minOf(maxWidth, maxHeight * aspect)
+                    Image(bitmap, attachment.name, contentScale = ContentScale.Fit,
+                        modifier = Modifier.width(width).aspectRatio(aspect).background(Color.White))
+                }
+            } else {
+                Image(bitmap, attachment.name, contentScale = ContentScale.Fit, modifier = modifier)
+            }
+        }
+        is AttachmentImage.Animated -> {
+            val lifecycle = LocalLifecycleOwner.current.lifecycle
+            AndroidView(
+                factory = { ImageView(it).apply { scaleType = ImageView.ScaleType.FIT_CENTER } },
+                update = { view ->
+                    view.contentDescription = attachment.name
+                    if (view.drawable !== image.drawable) view.setImageDrawable(image.drawable)
+                },
+                modifier = modifier,
+            )
+            DisposableEffect(image, lifecycle) {
+                val animation = image.drawable as Animatable
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) animation.start()
+                    if (event == Lifecycle.Event.ON_PAUSE) animation.stop()
+                }
+                lifecycle.addObserver(observer)
+                onDispose { lifecycle.removeObserver(observer); animation.stop() }
+            }
+        }
+    }
 }
 
 @Composable
@@ -257,7 +322,7 @@ private fun PreviewAudio(file: File) {
         media.setOnPreparedListener{duration=it.duration.coerceAtLeast(0);ready=true}
         media.setOnCompletionListener{playing=false;position=duration;manager.abandonAudioFocusRequest(focus)}
         media.setOnErrorListener{_,_,_->failed=true;playing=false;ready=false;manager.abandonAudioFocusRequest(focus);true}
-        try{media.setDataSource(file.path);media.prepareAsync()}catch(_:Exception){failed=true}
+        try{file.inputStream().use { media.setDataSource(it.fd) };media.prepareAsync()}catch(_:Exception){failed=true}
         val observer=LifecycleEventObserver{_,event->if(event==Lifecycle.Event.ON_PAUSE){if(playing)runCatching{media.pause()};playing=false;manager.abandonAudioFocusRequest(focus)}}
         lifecycle.addObserver(observer)
         onDispose{lifecycle.removeObserver(observer);playing=false;player=null;media.release();manager.abandonAudioFocusRequest(focus)}

@@ -52,6 +52,10 @@ OpenSSL is built from the openssl-src version recorded in Cargo.lock,
 under Apache-2.0. Other Rust/JVM dependency versions and their source
 license metadata are recorded by Cargo.lock and Gradle dependency metadata.
 
+SVG attachment previews use resvg and usvg 0.51.0 (Apache-2.0 OR MIT).
+Copyright 2017 the Resvg Authors.
+https://github.com/linebender/resvg
+
 Windows client media uses libopus 1.5.2 (BSD-3-Clause), statically linked.
 Its full copyright and license text is distributed as OPUS-LICENSE.txt.
 https://opus-codec.org/

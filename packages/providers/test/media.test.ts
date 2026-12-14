@@ -89,6 +89,22 @@ test("human and agent content retains ordered media with immutable readable byte
   expect(projectContent(content)).toEqual(projected);
   expect(JSON.stringify(projected)).not.toContain(inline.data);
 });
+test("Markdown projects common vector, audio and video extensions into attachments", () => {
+  const formats = [
+    ["diagram.SVG", "image/svg+xml"],
+    ["photo.heif", "image/heif"],
+    ["voice.weba", "audio/webm"],
+    ["recording.aiff", "audio/aiff"],
+    ["scene.mkv", "video/x-matroska"],
+    ["clip.ogv", "video/ogg"],
+  ] as const;
+  for (const [name, mime] of formats) {
+    writeFileSync(join(home, name), "owned media file");
+    const attachments = projectContent(`[${name}](./${name})`, home);
+    expect(attachments.map((block) => block.type)).toEqual(["kite_attachment"]);
+    expect(object(attachments[0]?.file)).toMatchObject({ name, mime });
+  }
+});
 test("nested image URLs and Anthropic image sources share the attachment contract", () => {
   for (const content of [
     { type: "input_image", image_url: `data:image/png;base64,${inline.data}` },

@@ -16,6 +16,7 @@ internal sealed class NativeClient : IDisposable
     [DllImport("kite_ffi", CallingConvention = CallingConvention.Cdecl)] private static extern ulong kite_windows_create(IntPtr context, ref Callbacks callbacks);
     [DllImport("kite_ffi", CallingConvention = CallingConvention.Cdecl)] private static extern void kite_windows_destroy(ulong id);
     [DllImport("kite_ffi", CallingConvention = CallingConvention.Cdecl)] private static extern Buffer kite_windows_request(ulong id, byte[] bytes, nuint length);
+    [DllImport("kite_ffi", CallingConvention = CallingConvention.Cdecl)] private static extern Buffer kite_windows_render_attachment_svg(byte[] bytes, nuint length);
     [DllImport("kite_ffi", CallingConvention = CallingConvention.Cdecl)] private static extern void kite_windows_buffer_free(Buffer buffer);
     private long handle;
     private readonly Callbacks callbacks;
@@ -79,6 +80,19 @@ internal sealed class NativeClient : IDisposable
             }
             finally { kite_windows_buffer_free(buffer); }
         });
+    }
+
+    internal static byte[]? RenderAttachmentSvg(byte[] source)
+    {
+        var buffer = kite_windows_render_attachment_svg(source, (nuint)source.Length);
+        try
+        {
+            if (buffer.Data == IntPtr.Zero || buffer.Length == 0 || buffer.Length > 25 * 1024 * 1024) return null;
+            var png = new byte[checked((int)buffer.Length)];
+            Marshal.Copy(buffer.Data, png, 0, png.Length);
+            return png;
+        }
+        finally { kite_windows_buffer_free(buffer); }
     }
 
     public async Task<IReadOnlyList<InboxNotice>> GetNotificationsAsync()

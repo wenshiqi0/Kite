@@ -17,6 +17,8 @@ kite-app.workspace = true
 uniffi.workspace = true
 thiserror.workspace = true
 log.workspace = true
+imagesize = "0.15"
+resvg = { version = "0.51", default-features = false, features = ["raster-images", "system-fonts"] }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
@@ -25,3 +27,7 @@ base64 = { workspace = true, optional = true }
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger.workspace = true
 jni.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+tempfile.workspace = true

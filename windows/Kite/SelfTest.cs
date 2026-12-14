@@ -41,7 +41,7 @@ internal static class SelfTest
         try
         {
             Directory.CreateDirectory(directory);
-            TestMirror(); TestViewport();
+            TestMirror(); TestViewport(); TestAttachmentPreview();
             var vault = new SecretVault(Path.Combine(directory, "secrets"));
             foreach (string secretName in new[] { "ssh-ed25519", "sunshine-identity" })
             {
@@ -64,11 +64,26 @@ internal static class SelfTest
                 catch (InvalidOperationException e) when (e.Message.Contains("secret read failed", StringComparison.Ordinal)) { }
                 Check(File.ReadAllBytes(sshPath).SequenceEqual(new byte[] { 1, 2, 3 }), "corrupt identity overwritten");
             }
-            File.WriteAllText(Path.Combine(directory, "passed.txt"), "DPAPI, identity persistence, host management, snapshots, deltas, viewport passed");
+            File.WriteAllText(Path.Combine(directory, "passed.txt"), "DPAPI, identity persistence, host management, snapshots, deltas, viewport, attachment preview passed");
             Console.WriteLine("PASS: Windows native client self-test"); return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }
         finally { try { Directory.Delete(directory, true); } catch (IOException) { } }
+    }
+
+    private static void TestAttachmentPreview()
+    {
+        var file = new ChatAttachmentFile("fixture", "chart.SVG", "application/octet-stream");
+        Check(file.Kind == AttachmentPreviewKind.Svg, "generic SVG classification");
+        var source = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 80 40'><rect width='80' height='40'/></svg>"u8.ToArray();
+        var image = ChatAttachmentPreview.DecodeImage(source, file.Kind);
+        Check(image.PixelWidth == 2048 && image.PixelHeight == 1024, "SVG renders at the original aspect ratio");
+        Check(NativeClient.RenderAttachmentSvg("broken"u8.ToArray()) is null, "malformed SVG yields no preview");
+
+        var video = new ChatAttachmentFile("fixture", "clip.WEBM", "application/octet-stream");
+        Check(video.Kind == AttachmentPreviewKind.Video, "generic WebM classification");
+        Check(video.PlaybackExtension([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 0]) == ".webm", "WebM player extension");
+        Check(video.PlaybackExtension("#EXTM3U\nexternal-file"u8) is null, "playlist never enters media playback");
     }
     private static async Task TestCore(string directory)
     {

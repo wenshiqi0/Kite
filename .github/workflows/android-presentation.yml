@@ -104,6 +104,7 @@ jobs:
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#documentReferencesStayInsideProseAndOpenTheOriginalText'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#mixedItemBlocksRenderInOrderWithoutHidingTextOrTools'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#toolMediaUsesFullWidthAndImagesFormCompactAlbums'
+            'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#svgRendersInChatAndOpensTheImagePreview'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#sidebarInterleavesHostsAndKeepsDelegatedTasksWithTheirParent'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#permissionMenuSurvivesSettingsInsertedBeforeItsAnchor'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#openModelMenuKeepsItsWindowAndBoundsWhileChatUpdates'

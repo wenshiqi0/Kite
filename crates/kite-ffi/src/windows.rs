@@ -165,6 +165,28 @@ pub unsafe extern "C" fn kite_windows_buffer_free(buffer: Buffer) {
     }
 }
 
+/// # Safety
+/// A non-null `data` must point to `length` initialized bytes for the duration of this call.
+/// The returned allocation is owned by the caller and uses `kite_windows_buffer_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kite_windows_render_attachment_svg(
+    data: *const u8,
+    length: usize,
+) -> Buffer {
+    use crate::attachment_preview::{MAX_ATTACHMENT_BYTES, render_svg};
+
+    let png = catch_unwind(|| {
+        if data.is_null() || length > MAX_ATTACHMENT_BYTES {
+            return None;
+        }
+        render_svg(unsafe { std::slice::from_raw_parts(data, length) }, 2048)
+    })
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    Buffer::new(png)
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {

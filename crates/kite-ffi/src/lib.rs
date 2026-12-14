@@ -1,6 +1,8 @@
 //! UniFFI commands/state and platform media adapters. Business logic lives in kite-app.
 use kite_app::{AppError, CheckError, SshError};
 uniffi::setup_scaffolding!();
+mod attachment_preview;
+pub use attachment_preview::render_attachment_svg;
 mod core_bridge;
 pub use core_bridge::*;
 #[cfg(target_os = "android")]
