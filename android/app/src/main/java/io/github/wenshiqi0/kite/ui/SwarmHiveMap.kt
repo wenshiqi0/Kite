@@ -32,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.SwarmMemberInfo
+import io.github.wenshiqi0.kite.core.SwarmMessageInfo
 import io.github.wenshiqi0.kite.core.SwarmSnapshotInfo
 import io.github.wenshiqi0.kite.core.SwarmThreadInfo
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
@@ -131,8 +133,19 @@ private fun hexPath(cx: Float, cy: Float, radius: Float, startDeg: Float = 0f): 
     return path
 }
 
+// Member keys are board names on Antigravity and stable thread IDs on Codex.
+internal data class HiveThread(
+    val id: String,
+    val title: String,
+    val state: String,
+    val doneCount: Int,
+    val totalCount: Int,
+    val bees: List<String>,
+    val status: SessionStatus? = null,
+)
+
 private data class PositionedCell(
-    val thread: SwarmThreadInfo?, // null = central coordinator cell
+    val thread: HiveThread?, // null = central coordinator cell
     val cx: Float,
     val cy: Float,
     val progress: Float,
@@ -154,19 +167,71 @@ internal fun SwarmHiveMap(
     onInspectMember: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val density = LocalDensity.current
-    val memberByName = remember(snapshot) { snapshot.members.associateBy { it.name } }
-    val threads = snapshot.threads
+    val members = remember(snapshot.members) { snapshot.members.associateBy { it.name } }
+    val threads = remember(snapshot.threads, members) {
+        snapshot.threads.map { thread ->
+            val bees = thread.members.distinct().filter { it in members }.sortedBy { name ->
+                when (members[name]?.status) {
+                    "issue", "needs_you" -> 0
+                    "waiting_on" -> 1
+                    "working" -> 2
+                    "waiting" -> 3
+                    else -> 4
+                }
+            }
+            HiveThread(thread.id, thread.title, thread.state, thread.doneCount.toInt(), thread.totalCount.toInt(), bees)
+        }
+    }
     var selectedThreadId by remember(snapshot.swarmId) { mutableStateOf<String?>(null) }
-    var zoom by remember(snapshot.swarmId) { mutableFloatStateOf(1f) }
-    val selectedThread = remember(threads, selectedThreadId) {
-        threads.find { it.id == selectedThreadId }
+    val latestPost = remember(snapshot.messages, snapshot.finished) {
+        if (snapshot.finished) null else snapshot.messages.lastOrNull { !it.isControl && it.agent.isNotBlank() }
     }
-
-    val latestPost = remember(snapshot.messages) {
-        snapshot.messages.lastOrNull { !it.isControl && it.agent.isNotBlank() }
+    key(snapshot.swarmId) {
+        HiveMap(
+            threads = threads,
+            visuals = remember(members) {
+                members.mapValues { (_, member) -> beeVisualState(member.status, member.killed, member.parked) }
+            },
+            totalTasks = snapshot.counts.totalTasks.toInt().coerceAtLeast(1),
+            doneTasks = snapshot.counts.doneTasks.toInt(),
+            coordNeedsYou = members["coordinator"]?.status == "needs_you",
+            waiting = remember(members) { members.values.filter { it.status == "waiting_on" } },
+            latestPost = latestPost,
+            selectedThreadId = selectedThreadId,
+            onSelectThread = { id -> selectedThreadId = id.takeUnless { it == selectedThreadId } },
+            onInspectMember = { name ->
+                if (name == "coordinator") selectedThreadId = null
+                onInspectMember(name)
+            },
+            modifier = modifier,
+        ) {
+            snapshot.threads.find { it.id == selectedThreadId }?.let { thread ->
+                HiveSelectedThreadCard(thread, members, onInspectMember) { selectedThreadId = null }
+            }
+        }
     }
+}
 
+@Composable
+internal fun HiveMap(
+    threads: List<HiveThread>,
+    visuals: Map<String, BeeVisualState>,
+    totalTasks: Int,
+    doneTasks: Int,
+    onSelectThread: (String) -> Unit,
+    onInspectMember: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    hint: Int = R.string.swarm_hive_hint,
+    coordinator: Int = R.string.swarm_hive_coordinator,
+    showBeeNames: Boolean = true,
+    coordNeedsYou: Boolean = false,
+    waiting: List<SwarmMemberInfo> = emptyList(),
+    latestPost: SwarmMessageInfo? = null,
+    selectedThreadId: String? = null,
+    details: @Composable () -> Unit = {},
+) {
+    val density = LocalDensity.current
+    var zoom by remember { mutableFloatStateOf(1f) }
     val beamTransition = rememberInfiniteTransition(label = "hive-beam")
     val beamT by beamTransition.animateFloat(
         initialValue = 0f,
@@ -193,7 +258,7 @@ internal fun SwarmHiveMap(
                         color = KiteColors.Text,
                     )
                     Text(
-                        text = stringResource(R.string.swarm_hive_hint),
+                        text = stringResource(hint),
                         fontSize = 11.sp,
                         color = KiteColors.Muted,
                         maxLines = 1,
@@ -236,11 +301,6 @@ internal fun SwarmHiveMap(
                 val ox = stageW / 2f - ((minX + maxX) / 2f) * pitch
                 val oy = 9f + kRatio * radius - minY * pitch
 
-                val coordMember = memberByName["coordinator"]
-                val totalTasks = snapshot.counts.totalTasks.toInt().coerceAtLeast(1)
-                val doneTasks = snapshot.counts.doneTasks.toInt()
-                val coordNeedsYou = coordMember?.status == "needs_you"
-
                 val cells = buildList {
                     add(
                         PositionedCell(
@@ -257,7 +317,7 @@ internal fun SwarmHiveMap(
                         val (q, r) = slots[idx]
                         val cx = ox + ux(q) * pitch
                         val cy = oy + uy(q, r) * pitch
-                        val frac = if (thread.totalCount > 0u) {
+                        val frac = if (thread.totalCount > 0) {
                             (thread.doneCount.toFloat() / thread.totalCount.toFloat()).coerceIn(0f, 1f)
                         } else {
                             if (thread.state == "done") 1f else 0f
@@ -269,19 +329,7 @@ internal fun SwarmHiveMap(
                             "done" -> Color(0xFF1C2922) to KiteColors.Success
                             else -> KiteColors.Surface to KiteColors.Line
                         }
-                        val rankedBees = thread.members
-                            .distinct()
-                            .filter { it in memberByName }
-                            .sortedBy { name ->
-                                when (memberByName[name]?.status) {
-                                    "issue", "needs_you" -> 0
-                                    "waiting_on" -> 1
-                                    "working" -> 2
-                                    "waiting" -> 3
-                                    else -> 4
-                                }
-                            }
-                        add(PositionedCell(thread, cx, cy, frac, accent, fill, rankedBees))
+                        add(PositionedCell(thread, cx, cy, frac, accent, fill, thread.bees))
                     }
                 }
 
@@ -330,10 +378,9 @@ internal fun SwarmHiveMap(
                                     val hit = cells.minByOrNull { hypot((tapX - it.cx).toDouble(), (tapY - it.cy).toDouble()) }
                                     if (hit != null && hypot((tapX - hit.cx).toDouble(), (tapY - hit.cy).toDouble()) <= radius * 0.96f) {
                                         if (hit.thread == null) {
-                                            selectedThreadId = null
                                             onInspectMember("coordinator")
                                         } else {
-                                            selectedThreadId = if (selectedThreadId == hit.thread.id) null else hit.thread.id
+                                            onSelectThread(hit.thread.id)
                                         }
                                     }
                                 }
@@ -378,9 +425,8 @@ internal fun SwarmHiveMap(
 
                             // Waiting dashed links (bee -> awaited bee).
                             val dashEffect = PathEffect.dashPathEffect(floatArrayOf(5f * d, 4f * d), 0f)
-                            for (member in snapshot.members) {
+                            for (member in waiting) {
                                 val target = member.waitingOn ?: continue
-                                if (member.status != "waiting_on") continue
                                 val a = beeSpots[member.name] ?: continue
                                 val b = beeSpots[target] ?: continue
                                 val x1 = a.x * d; val y1 = a.y * d
@@ -410,7 +456,7 @@ internal fun SwarmHiveMap(
                             }
 
                             // Newest board post beam animation.
-                            if (latestPost != null && !snapshot.finished) {
+                            if (latestPost != null) {
                                 val src = beeSpots[latestPost.agent]
                                 if (src != null) {
                                     for (dstName in latestPost.mentions.take(3)) {
@@ -446,21 +492,23 @@ internal fun SwarmHiveMap(
                                         .offset {
                                             IntOffset(
                                                 ((cell.cx - labelW / 2f) * density.density).roundToInt(),
-                                                ((cell.cy + radius * 0.24f) * density.density).roundToInt(),
+                                                ((cell.cy + radius * 0.19f) * density.density).roundToInt(),
                                             )
                                         },
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
                                     Text(
-                                        text = stringResource(R.string.swarm_hive_coordinator),
+                                        text = stringResource(coordinator),
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.SemiBold,
+                                        lineHeight = 12.sp,
                                         color = KiteColors.Text,
                                         maxLines = 1,
                                     )
                                     Text(
                                         text = if (coordNeedsYou) stringResource(R.string.swarm_member_status_needs_you) else "$doneTasks/$totalTasks",
                                         fontSize = 9.sp,
+                                        lineHeight = 11.sp,
                                         color = if (coordNeedsYou) KiteColors.Warning else KiteColors.Muted,
                                         maxLines = 1,
                                     )
@@ -481,14 +529,17 @@ internal fun SwarmHiveMap(
                                         text = cell.thread.title,
                                         fontSize = if (radius >= 68f) 10.sp else 9.sp,
                                         fontWeight = FontWeight.Medium,
+                                        lineHeight = 12.sp,
                                         color = KiteColors.Text,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = "${cell.thread.doneCount}/${cell.thread.totalCount}" +
+                                        text = cell.thread.status?.let { stringResource(it.label) }
+                                            ?: "${cell.thread.doneCount}/${cell.thread.totalCount}" +
                                             if (cell.bees.size > 4) " · +${cell.bees.size - 4}" else "",
                                         fontSize = 9.sp,
+                                        lineHeight = 11.sp,
                                         color = KiteColors.Muted,
                                         maxLines = 1,
                                     )
@@ -498,12 +549,7 @@ internal fun SwarmHiveMap(
 
                         // Layer 3: Animated clickable pixel bees inside their honeycomb cells.
                         for (spot in beeSpots.values) {
-                            val member = memberByName[spot.name]
-                            val visual = if (member != null) {
-                                beeVisualState(member.status, member.killed, member.parked)
-                            } else {
-                                BeeVisualState.Waiting
-                            }
+                            val visual = visuals[spot.name] ?: BeeVisualState.Waiting
                             val hDp = spot.widthDp * (18f / 22f)
                             Box(
                                 modifier = Modifier
@@ -520,7 +566,7 @@ internal fun SwarmHiveMap(
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     SwarmBeeSprite(name = spot.name, state = visual, width = spot.widthDp.dp)
-                                    if (radius >= 68f && spot.name != "coordinator") {
+                                    if (radius >= 68f && spot.name != "coordinator" && showBeeNames) {
                                         Text(
                                             text = spot.name,
                                             fontSize = 8.sp,
@@ -536,15 +582,7 @@ internal fun SwarmHiveMap(
                 }
             }
 
-            // Selected thread detail card right below the Hive map.
-            if (selectedThread != null) {
-                HiveSelectedThreadCard(
-                    thread = selectedThread,
-                    memberByName = memberByName,
-                    onInspectMember = onInspectMember,
-                    onClose = { selectedThreadId = null },
-                )
-            }
+            details()
         }
     }
 }

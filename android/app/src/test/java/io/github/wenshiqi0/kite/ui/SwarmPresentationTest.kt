@@ -1,5 +1,6 @@
 package io.github.wenshiqi0.kite.ui
 
+import io.github.wenshiqi0.kite.core.SubagentInfo
 import io.github.wenshiqi0.kite.core.SwarmCountsInfo
 import io.github.wenshiqi0.kite.core.SwarmMessageInfo
 import io.github.wenshiqi0.kite.core.SwarmSnapshotInfo
@@ -10,6 +11,38 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SwarmPresentationTest {
+    @Test
+    fun codexUsesNativeIdentitiesAndKeepsOnlyConfirmedCompletions() {
+        val first = SubagentInfo("a", "root", "Scout", "review", "working", 1)
+        val tasks = listOf(
+            first, first,
+            first.copy(id = "b", parentId = "a", status = "done"),
+            first.copy(id = "c", status = "failed"),
+            first.copy(id = "d", status = "question"),
+            first.copy(id = "e", status = "blocked"),
+            first.copy(id = "f", status = "stopped"),
+            first.copy(id = "g", status = "idle"),
+            first.copy(id = "h", status = "unknown"),
+            first.copy(id = "i", status = "starting"),
+            first.copy(id = "delegated", hostId = "other", sessionId = "s"),
+        )
+        val swarm = codexSwarmPresentation(tasks, failed = false, connected = true)
+        assertEquals(9, swarm.members.size)
+        assertEquals(SwarmEntry(true, 2, true), swarm.entry)
+        assertEquals(listOf("c", "d", "e"), swarm.alerts.map { it.task.id })
+        assertEquals(1, swarm.done)
+        assertEquals(listOf("b"), swarm.members[1].hiveThread().bees)
+        assertEquals("a", swarm.members[1].task.parentId)
+
+        val stale = codexSwarmPresentation(tasks, failed = true, connected = true)
+        assertEquals(0, stale.active)
+        assertEquals(1, stale.done)
+        assertEquals(SessionStatus.Unknown, stale.members.first().status)
+        val offline = codexSwarmPresentation(tasks, failed = false, connected = false)
+        assertTrue(offline.members.all { it.status == SessionStatus.Disconnected })
+        assertEquals(SwarmEntry(false, 0, false), codexSwarmPresentation(listOf(tasks.last()), false, true).entry)
+    }
+
     private fun msg(
         seq: Int,
         agent: String,

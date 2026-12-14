@@ -73,7 +73,7 @@ internal class MarkdownTablePlugin(context: Context) : AbstractMarkwonPlugin() {
  */
 internal class MarkdownTableRow(
     theme: TableTheme,
-    private val cells: List<Cell>,
+    val cells: List<Cell>,
     private val header: Boolean,
     odd: Boolean,
 ) : TableRowSpan(theme, cells, header, odd) {

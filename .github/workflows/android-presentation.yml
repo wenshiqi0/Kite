@@ -8,6 +8,11 @@ on:
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/Item*.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/Markdown*.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/Attachment*.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/KiteWorkspace.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/ChatTopBar.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/HarnessIcon.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/*Swarm*.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/ToolGroupCard.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/SessionDrawer.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/SessionPermissionControls.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/ChatTailFollow.kt'
@@ -99,7 +104,12 @@ jobs:
           adb -P 5038 -s emulator-5584 shell wm dismiss-keyguard
           adb -P 5038 -s emulator-5584 install -r -t android/app/build/outputs/apk/debug/app-debug.apk
           adb -P 5038 -s emulator-5584 install -r -t android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          adb -P 5038 -s emulator-5584 shell pm grant io.github.wenshiqi0.kite android.permission.POST_NOTIFICATIONS
           tests=(
+            io.github.wenshiqi0.kite.SwarmPanelPresentationTest
+            'io.github.wenshiqi0.kite.AssociatedTaskPresentationTest#chatHeaderLeavesRoomForTheTitleAndOpensNativeCodexSwarm'
+            'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#wideTableOpensScrollableViewerWithoutLosingOtherMarkdown'
+            'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#mcpToolCardUsesTheOperationAndKeepsTheOriginalFailureInDetails'
             io.github.wenshiqi0.kite.NativePresentationTest
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#documentReferencesStayInsideProseAndOpenTheOriginalText'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#mixedItemBlocksRenderInOrderWithoutHidingTextOrTools'
@@ -120,7 +130,7 @@ jobs:
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#antigravitySharedPoolKeepsItsServiceScopeVisible'
           )
           test_classes=$(IFS=,; printf '%s' "${tests[*]}")
-          adb -P 5038 -s emulator-5584 shell am instrument -w -r -e class "$test_classes" io.github.wenshiqi0.kite.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/presentation/results.txt"
+          adb -P 5038 -s emulator-5584 shell am instrument -w -r -e qa_native_history true -e class "$test_classes" io.github.wenshiqi0.kite.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/presentation/results.txt"
           adb -P 5038 -s emulator-5584 pull /sdcard/Android/data/io.github.wenshiqi0.kite/files/. "$RUNNER_TEMP/presentation/"
           python3 - <<'PY'
           import os, pathlib, re

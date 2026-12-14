@@ -11,13 +11,11 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -32,6 +30,8 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
@@ -376,7 +377,7 @@ internal fun SwarmBeeSprite(
 }
 
 /**
- * Compact pixel-bee toggle button placed in the Antigravity chat top bar.
+ * Keep the touch target and the title width stable as the number of workers changes.
  */
 @Composable
 internal fun SwarmBeeEntryButton(
@@ -400,39 +401,53 @@ internal fun SwarmBeeEntryButton(
         active -> KiteColors.Line
         else -> Color.Transparent
     }
+    val description = when {
+        hasAlert -> stringResource(R.string.swarm_alerts_title)
+        activeCount > 0 -> stringResource(R.string.associated_tasks_active, activeCount)
+        else -> null
+    }
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(container)
-            .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+            .size(48.dp)
+            .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
-            .semantics { contentDescription = contentDesc }
-            .padding(horizontal = 8.dp, vertical = 5.dp),
+            .semantics {
+                contentDescription = contentDesc
+                if (description != null) stateDescription = description
+            },
         contentAlignment = Alignment.Center,
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        Box(
+            Modifier.size(36.dp)
+                .background(container, RoundedCornerShape(12.dp))
+                .border(1.dp, borderColor, RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center,
         ) {
             SwarmBeeSprite(
                 name = "coordinator",
                 state = if (active && activeCount > 0) BeeVisualState.Working else BeeVisualState.Waiting,
                 width = 24.dp,
             )
-            if (activeCount > 0 || hasAlert) {
-                Box(
-                    Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(if (hasAlert) KiteColors.Warning else KiteColors.Success),
-                )
-            }
-            if (activeCount > 0) {
+        }
+        if (activeCount > 0 || hasAlert) {
+            Box(
+                Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 1.dp)
+                    .widthIn(min = 16.dp)
+                    .background(if (hasAlert) KiteColors.Warning else KiteColors.Success, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                contentAlignment = Alignment.Center,
+            ) {
                 Text(
-                    text = activeCount.toString(),
-                    color = KiteColors.Text,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    text = when {
+                        activeCount > 99 -> "99+"
+                        activeCount > 0 -> activeCount.toString()
+                        else -> "!"
+                    },
+                    color = KiteColors.OnAccent,
+                    fontSize = 9.sp,
+                    lineHeight = 12.sp,
+                    maxLines = 1,
+                    fontWeight = FontWeight.Bold,
                 )
             }
         }

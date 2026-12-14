@@ -1,10 +1,17 @@
 # Testing
 
-## Codex subagent trees
+## Codex subagents and Android Swarm
 
 Read-only inspection reuses the provider-history reader after validating the requested host, recorded parent and full descendant chain. Rust regressions reject unrelated, missing and cyclic ancestry and preserve the parent record. `WorkspaceRefinementPresentationTest.completedSubagentOpensReadonlyRecordsAndRefreshDoesNotChangeItsParent` covers the folded completion count, leaf click, recent-history display, refresh and return to the parent with synthetic data. Its source compilation and actual device execution are separate checks; no physical-handset run is claimed for Alpha 85.
 
-Provider tests verify metadata-only descendant discovery across active/archived pages, parent-first ordering, ancestry isolation, bounded rollout outcomes, runtime flags and read failures. The private host-owner regression also carries a child through the actual discovery bridge while preserving the parent target and exactly-once prompt forwarding. Rust checks runtime precedence, unloaded workers, saved parent/child/grandchild edges and stale-state removal. Android unit tests cover tree ordering, connectors, branch collapse and disconnected states; `WorkspaceRefinementPresentationTest.subagentTreeShowsParentsAndStatusesAndCollapsesOnlyTheSelectedBranch` renders the native tree and checks completion/failure labels and branch-local collapse using synthetic data. Real provider metadata checks start no model turn. Android device rendering and macOS validation are recorded separately from compilation in the [acceptance record](product/2026-11-04/codex-subagents/acceptance.md).
+Provider tests verify metadata-only descendant discovery across active/archived pages, parent-first ordering, ancestry isolation, bounded rollout outcomes, runtime flags and read failures. The private host-owner regression also carries a child through the actual discovery bridge while preserving the parent target and exactly-once prompt forwarding. Rust checks runtime precedence, unloaded workers, saved parent/child/grandchild edges and stale-state removal. Android keeps the associated-task list flat. The Codex Swarm panel consumes native descendants from the current session snapshot, keyed by thread ID. Delegated Kite sessions remain in associated tasks. Only Antigravity uses the polled message board. Real provider metadata checks start no model turn. Android device rendering and macOS validation are recorded separately from compilation in the [acceptance record](product/2026-11-04/codex-subagents/acceptance.md).
+
+The Android presentation workflow runs `AssociatedTaskPresentationTest.chatHeaderLeavesRoomForTheTitleAndOpensNativeCodexSwarm` with `qa_native_history=true` on an isolated emulator with no saved hosts. It exercises the actual chat header, the full-title dialog, native member counts, read-only inspection and provider changes. `SwarmPresentationTest` covers duplicate nicknames, nested descendants, unavailable status and disconnection. `SwarmPanelPresentationTest` checks Antigravity board navigation and recovery.
+
+## Android chat presentation
+
+- `WorkspaceRefinementPresentationTest.wideTableOpensScrollableViewerWithoutLosingOtherMarkdown` opens a 40-row GFM table, reaches the last row and column, checks alignment and returns to the surrounding Markdown. Small tables retain their native row spans. The full-size viewer shares the existing cell spans, fixes the header, and pins the first column if it uses at most 38% of the viewport.
+- `WorkspaceRefinementPresentationTest.mcpToolCardUsesTheOperationAndKeepsTheOriginalFailureInDetails` checks compact tool labels and the original call details. The Rust test `antigravity_mcp_titles_do_not_publish_raw_arguments_as_activity` covers both observed Antigravity ACP call-title formats and a generic result title.
 
 ## Structured report presentation
 

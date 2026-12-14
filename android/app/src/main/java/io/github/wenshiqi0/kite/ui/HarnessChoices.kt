@@ -21,11 +21,13 @@ fun HarnessChoices(providers: List<ProviderInfo>, selected: String, select: (Str
         OutlinedTextField(value = providers.find { it.id == selected }?.let { providerLabel(it.id) }.orEmpty(),
             onValueChange = {}, readOnly = true, singleLine = true,
             label = { Text(stringResource(R.string.harness_selector)) },
+            leadingIcon = { providers.find { it.id == selected }?.let { HarnessIcon(it.id, decorative = true) } },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded) },
             modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable).fillMaxWidth())
         ExposedDropdownMenu(expanded, { expanded = false }) {
             providers.forEach { provider ->
                 DropdownMenuItem(text = { Text(providerLabel(provider.id)) },
+                    leadingIcon = { HarnessIcon(provider.id, decorative = true) },
                     onClick = { expanded = false; select(provider.id) })
             }
         }

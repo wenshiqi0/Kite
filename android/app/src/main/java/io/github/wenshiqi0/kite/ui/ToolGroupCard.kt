@@ -28,6 +28,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.wenshiqi0.kite.R
+import io.github.wenshiqi0.kite.core.ToolInfo
 
 @Composable
 fun ToolGroupCard(group: ChatEntry.Work, working: Boolean, inspect: () -> Unit, desktop: () -> Unit, desktopEnabled: Boolean = true) {
@@ -46,7 +47,9 @@ fun ToolGroupCard(group: ChatEntry.Work, working: Boolean, inspect: () -> Unit, 
                 Column(Modifier.weight(1f).padding(start = 10.dp)) {
                     Text(stringResource(R.string.tool_group_count, calls.size), fontSize = 13.sp, color = KiteColors.Text)
                     val status = if (running != null && working) stringResource(R.string.tool_group_running) else if (failed > 0) stringResource(R.string.tool_group_failed, failed) else if (running != null) stringResource(R.string.tool_group_pending) else stringResource(R.string.tool_group_completed)
-                    Text(status + calls.lastOrNull()?.tool?.summary?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(), fontSize = 11.sp, color = colour, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val current = running ?: calls.lastOrNull { it.tool?.failed == true } ?: calls.lastOrNull()
+                    val summary = current?.tool?.let { it.summary.ifBlank { toolActionLabel(it) } }
+                    Text(status + summary?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(), fontSize = 11.sp, color = colour, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (shouldShowDesktopTakeoverChip(calls.any { it.tool?.computer == true }, desktopEnabled)) {
                     DesktopTakeoverChip(onClick = desktop, modifier = Modifier.padding(start = 6.dp))
@@ -62,7 +65,7 @@ fun ToolGroupCard(group: ChatEntry.Work, working: Boolean, inspect: () -> Unit, 
                         if (tool == null) MarkdownMessage(message.text, color = KiteColors.Muted, size = 12f, streaming = working && message.id == group.messages.lastOrNull()?.id, onInspect = inspect, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
                         else Row(Modifier.fillMaxWidth().clickable { inspect(); selectedCall = message.id }.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             ProductIcon(if (tool.computer) Mark.Monitor else Mark.Terminal, if (tool.failed) MaterialTheme.colorScheme.error else KiteColors.Muted, Modifier.size(16.dp))
-                            Text(tool.label + tool.summary.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(), fontSize = 12.sp, color = KiteColors.Text, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 8.dp))
+                            Text(toolActionLabel(tool) + tool.summary.takeIf { it.isNotBlank() && it != tool.label }?.let { " · $it" }.orEmpty(), fontSize = 12.sp, color = KiteColors.Text, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 8.dp))
                             if (!tool.complete && working) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.dp)
                             else if (tool.complete && !tool.failed) ProductIcon(Mark.Check, KiteColors.Muted, Modifier.size(13.dp))
                         }
@@ -72,10 +75,13 @@ fun ToolGroupCard(group: ChatEntry.Work, working: Boolean, inspect: () -> Unit, 
         }
     }
     group.messages.find { it.id == selectedCall }?.tool?.let { tool ->
-        AlertDialog(onDismissRequest = { selectedCall = null }, title = { Text(tool.label) }, text = {
+        AlertDialog(onDismissRequest = { selectedCall = null }, title = { Text(toolActionLabel(tool)) }, text = {
             val arguments=remember(tool.arguments){literalChunks(tool.arguments)}
             val output=remember(tool.output){literalChunks(tool.output)}
             SelectionContainer { LazyColumn(Modifier.heightIn(max=440.dp)) {
+                if (tool.name != tool.label) item(key = "name") {
+                    Text(tool.name, color = KiteColors.Muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
+                }
                 item(key="arguments-heading"){Text(stringResource(R.string.tool_arguments),color=KiteColors.Muted,fontSize=12.sp)}
                 itemsIndexed(arguments,key={i,_->"arguments-"+i},contentType={_,_->"literal"}){_,chunk->Text(chunk.removeSuffix("\n"),fontFamily=FontFamily.Monospace,fontSize=12.sp)}
                 if(tool.output.isNotBlank()){
@@ -85,6 +91,17 @@ fun ToolGroupCard(group: ChatEntry.Work, working: Boolean, inspect: () -> Unit, 
             } }
         }, confirmButton = { TextButton(onClick = { selectedCall = null }) { Text(stringResource(R.string.dismiss)) } })
     }
+}
+
+@Composable
+private fun toolActionLabel(tool: ToolInfo): String = when (tool.label) {
+    "MCP" -> stringResource(R.string.tool_mcp_action)
+    "desktop_screenshot" -> stringResource(R.string.tool_desktop_screenshot)
+    "desktop_click" -> stringResource(R.string.tool_desktop_click)
+    "desktop_type", "desktop_key" -> stringResource(R.string.tool_desktop_input)
+    "desktop_status" -> stringResource(R.string.tool_desktop_status)
+    "kite_kite_desktop" -> stringResource(R.string.desktop_title)
+    else -> tool.label
 }
 
 /** Preserve the literal data while bounding each laid-out paragraph, including very long lines. */

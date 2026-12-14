@@ -35,7 +35,34 @@ pub struct Tool {
     pub computer: bool,
 }
 impl Tool {
+    // Antigravity ACP has used both titles. Keep the original call, including
+    // its complete request and result, for inspection and history reconciliation.
+    fn mcp_action(&self) -> Option<&str> {
+        if let Some(action) = self.name.strip_prefix("Run mcp_") {
+            return Some(action);
+        }
+        let (prefix, action) = self.name.split_at_checked("MCP Tool ".len())?;
+        if !prefix.eq_ignore_ascii_case("MCP Tool ") {
+            return None;
+        }
+        Some(if action.eq_ignore_ascii_case("result") {
+            ""
+        } else {
+            action
+        })
+    }
+
     pub fn label(&self) -> String {
+        if let Some(action) = self.mcp_action() {
+            if !action.is_empty() {
+                return action.to_owned();
+            }
+            return serde_json::from_str::<Value>(&self.arguments)
+                .ok()
+                .and_then(|args| args["ToolName"].as_str().map(str::to_owned))
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "MCP".into());
+        }
         if self.computer {
             "computer".into()
         } else if matches!(
@@ -49,6 +76,25 @@ impl Tool {
     }
     pub fn summary(&self) -> String {
         let value = serde_json::from_str::<Value>(&self.arguments).ok();
+        if self.mcp_action().is_some() {
+            // Never use raw MCP arguments (which can include typing or clipboard
+            // contents) as the collapsed activity line.
+            let summary = value.as_ref().and_then(|args| {
+                ["toolSummary", "toolAction"]
+                    .into_iter()
+                    .filter_map(|key| args[key].as_str())
+                    .map(str::trim)
+                    .find(|s| !s.is_empty() && !s.eq_ignore_ascii_case("MCP tool result"))
+            });
+            return summary
+                .unwrap_or_default()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(120)
+                .collect();
+        }
         let text = value
             .as_ref()
             .and_then(|v| {
@@ -1145,6 +1191,34 @@ mod tests {
         assert!(!items[0].intermediate);
         assert!(items[1].intermediate);
     }
+    #[test]
+    fn antigravity_mcp_titles_do_not_publish_raw_arguments_as_activity() {
+        let mut tool = Tool {
+            name: "MCP Tool desktop_type".into(),
+            arguments: r#"{"Arguments":{"text":"private"},"ServerName":"desktop","ToolName":"desktop_type"}"#.into(),
+            output: "Error: rejected".into(),
+            complete: true,
+            failed: true,
+            computer: false,
+        };
+        assert_eq!(tool.label(), "desktop_type");
+        assert_eq!(tool.summary(), "");
+        tool.name = "MCP tool result".into();
+        assert_eq!(tool.label(), "desktop_type");
+        assert_eq!(tool.output, "Error: rejected");
+        assert!(tool.failed && tool.arguments.contains("private"));
+        tool.name = "Run mcp_kite_kite_desktop".into();
+        tool.arguments = r#"{"toolSummary":"Capture desktop","params":{"x":50}}"#.into();
+        assert_eq!(tool.label(), "kite_kite_desktop");
+        assert_eq!(tool.summary(), "Capture desktop");
+        tool.arguments = r#"{"toolSummary":"MCP Tool Result","toolAction":"Inspect"}"#.into();
+        assert_eq!(tool.summary(), "Inspect");
+        tool.name = "exec_command".into();
+        tool.arguments = r#"{"cmd":"cargo test"}"#.into();
+        assert_eq!(tool.label(), "Bash");
+        assert_eq!(tool.summary(), "cargo test");
+    }
+
     #[test]
     fn claude_links_real_tool_results_without_user_bubbles_for_tool_output() {
         let data = br#"{"type":"user","uuid":"u","message":{"content":"hello"}}

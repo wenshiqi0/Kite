@@ -493,8 +493,8 @@ class WorkspaceRefinementPresentationTest {
         val task = SubagentInfo("delegated/first/worker", "shared", "Disk telemetry", "Inspect storage",
             "done", 4, first.id, "worker", first.host, "antigravity", true)
         val newest = SessionInfo("shared", "codex", "Workspace audit", "", null, false, 3, null, "saved", true, emptyList(), false)
-        val parent = newest.copy(title = "Release plan", updatedMs = 2, subagents = listOf(task))
-        val oldest = newest.copy(id = "notes", title = "Reference notes", updatedMs = 1)
+        val parent = newest.copy(provider = "antigravity", title = "Release plan", updatedMs = 2, subagents = listOf(task))
+        val oldest = newest.copy(id = "notes", provider = "claude", title = "Reference notes", updatedMs = 1)
         val worker = newest.copy(id = "worker", provider = "antigravity", title = "Worker session title", delegatedChild = true)
         val ordering = SessionSortOrder.NEWEST
         val opened = java.util.concurrent.atomic.AtomicReference<Pair<String, String>>()
@@ -523,13 +523,19 @@ class WorkspaceRefinementPresentationTest {
                     WorkspaceSessionKey(second.id, parent.id), WorkspaceSessionKey(first.id, oldest.id),
                 ),
             )
-            SessionDrawer(vm, snapshot, close = {}, open = { host, session -> opened.set(host to session) },
-                create = {}, manageHosts = { managed.set(true) }, openUsage = { usageOpened.set(true) },
-                inspectSubagent = { host, session, child -> inspected.set(Triple(host, session, child)) })
+            Box(Modifier.safeDrawingPadding()) {
+                SessionDrawer(vm, snapshot, close = {}, open = { host, session -> opened.set(host to session) },
+                    create = {}, manageHosts = { managed.set(true) }, openUsage = { usageOpened.set(true) },
+                    inspectSubagent = { host, session, child -> inspected.set(Triple(host, session, child)) })
+            }
         }) {
             waitFor("Sessions from both hosts are visible") { find(text = oldest.title) != null }
             assertTrue(top(newest.title) < top(parent.title) && top(parent.title) < top(oldest.title))
-            assertNotNull(find(text = "Codex · ${second.host}"))
+            for (provider in listOf("Codex", "Antigravity", "Claude")) {
+                assertNotNull(find(description = provider))
+                assertNull(find(text = "$provider · "))
+            }
+            assertNotNull(find(text = second.host))
             assertNull(find(text = worker.title))
             clickText(parent.title)
             waitFor("The other host receives the exact session identity") { opened.get() == (second.id to parent.id) }
@@ -991,7 +997,11 @@ class WorkspaceRefinementPresentationTest {
             }
         }) {
             waitFor("Model, reasoning and speed") { find(text = model.name) != null && find(text = "速度 · 标准") != null }
-            fun rect(label: String) = Rect().also { requireNotNull(find(text = label)).getBoundsInScreen(it) }
+            val settingsWindow = requireNotNull(find(text = model.name)).windowId
+            fun setting(label: String) = find(text = label) { it.windowId == settingsWindow }
+            fun rect(label: String) = Rect().also {
+                requireNotNull(setting(label)) { "Missing model setting: $label" }.getBoundsInScreen(it)
+            }
             fun choose(label: String) {
                 val option = actionNode(requireNotNull(find(text = label)), AccessibilityNodeInfo.ACTION_CLICK)
                 assertTrue(option.performAction(AccessibilityNodeInfo.ACTION_CLICK))
@@ -1002,7 +1012,12 @@ class WorkspaceRefinementPresentationTest {
             choose(model.name)
             waitFor("Long model offered") { find(text = longModel.name) != null }
             choose(longModel.name)
-            waitFor("Long model selected") { composer.value.model == longModel.model && find(text = model.name) == null }
+            // The selected model can update while the dropdown window is still closing.
+            waitFor("Long model and controls are visible in the settings dialog") {
+                composer.value.model == longModel.model &&
+                    test.uiAutomation.rootInActiveWindow?.windowId == settingsWindow &&
+                    listOf(longModel.name, "最大思考", "速度 · 标准").all { setting(it) != null }
+            }
             val modelBounds = rect(longModel.name)
             val effort = rect("最大思考")
             assertTrue("The long model wraps", modelBounds.height() > singleLineHeight)
@@ -1154,6 +1169,63 @@ class WorkspaceRefinementPresentationTest {
             } finally {
                 screen.recycle()
             }
+        }
+    }
+
+    @Test fun wideTableOpensScrollableViewerWithoutLosingOtherMarkdown() {
+        val content = """
+            ## 执行结果
+            下表汇总各环境的检查结果。
+
+            | 服务 | 环境 | 检查状态 | 总耗时 | 负责人 | 备注 |
+            | --- | :---: | --- | ---: | --- | --- |
+        """.trimIndent() + (1..40).joinToString("") {
+            "\n| 服务 $it | STG | **检查通过** | ${it * 2} ms | Reviewer | 左\\|右 $it |"
+        } + "\n\n以上共 40 项。\n\n" + "```\n| literal | code | stays | intact |\n```"
+        fun click(node: AccessibilityNodeInfo?) {
+            assertTrue(actionNode(requireNotNull(node), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        }
+        overlay({
+            Column(Modifier.safeDrawingPadding().padding(12.dp)) { MarkdownMessage(content) }
+        }) {
+            waitFor("Table preview preserves surrounding prose and fenced code") {
+                find(text = "执行结果") != null && find(text = "以上共 40 项") != null &&
+                    find(text = "literal | code") != null && find(text = "40 行 · 6 列") != null
+            }
+            screenshot("chat-table-preview.png")
+            click(find(text = "查看完整表格"))
+            waitFor("The table opens as a dialog with readable cells") {
+                find(text = "服务 1") != null && find(text = "检查通过") != null && find(description = "关闭") != null
+            }
+            SystemClock.sleep(350)
+            screenshot("chat-table-viewer.png")
+            val header = requireNotNull(find(text = "服务"))
+            val headerTop = Rect().also(header::getBoundsInScreen).top
+            val display = test.targetContext.resources.displayMetrics
+            val area = Rect(0, headerTop + 100, display.widthPixels, display.heightPixels - 100)
+            repeat(8) {
+                if (find(text = "服务 40") == null) gesture(area, -area.height() * .68f)
+            }
+            waitFor("Last body row visible") { find(text = "服务 40") != null }
+            assertEquals("Header stays pinned", headerTop, Rect().also(requireNotNull(find(text = "服务"))::getBoundsInScreen).top)
+            if (find(text = "左|右 40") == null) {
+                val down = SystemClock.uptimeMillis()
+                fun send(action: Int, x: Float) {
+                    val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, area.exactCenterY(), 0)
+                    event.source = InputDevice.SOURCE_TOUCHSCREEN
+                    try { assertTrue(test.uiAutomation.injectInputEvent(event, true)) } finally { event.recycle() }
+                }
+                send(MotionEvent.ACTION_DOWN, area.width() * .92f)
+                for (i in 1..10) send(MotionEvent.ACTION_MOVE, area.width() * (.92f - .085f * i))
+                send(MotionEvent.ACTION_UP, area.width() * .07f)
+            }
+            waitFor("Last column and its header stay aligned") { find(text = "左|右 40") != null && find(text = "备注") != null }
+            if (display.widthPixels / display.density >= 300f) {
+                assertNotNull("First column remains available next to the last", find(text = "服务 40"))
+            }
+            screenshot("chat-table-end.png")
+            click(find(description = "关闭"))
+            waitFor("Returns to the same chat preview") { find(text = "查看完整表格") != null }
         }
     }
 
@@ -1490,6 +1562,29 @@ class WorkspaceRefinementPresentationTest {
             waitFor("Known count without expiration"){find(text="可用重置卡：3 次")!=null}
             assertNotNull(find(text="到期时间暂未提供"))
             assertNull(find(text="无到期限制"))
+        }
+    }
+
+    @Test fun mcpToolCardUsesTheOperationAndKeepsTheOriginalFailureInDetails() {
+        val tool = ToolInfo("desktop_click", "", "MCP Tool desktop_click", "owned-argument", "owned-error", true, true, false)
+        val item = ItemInfo("mcp", ItemRole.TOOL, listOf(BlockInfo.Tool(tool)), false, null)
+        fun click(node: AccessibilityNodeInfo?) {
+            assertTrue(actionNode(requireNotNull(node), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        }
+        overlay({
+            Column(Modifier.safeDrawingPadding().padding(12.dp)) {
+                ToolGroupCard(ChatEntry.Work(listOf(item)), false, {}, {})
+            }
+        }) {
+            waitFor("Failure and human-readable action are visible") { find(text = "1 次失败 · 点击桌面") != null }
+            assertNull(find(text = "MCP Tool"))
+            assertNull(find(text = "owned-argument"))
+            click(find(description = "展开 1 次工具调用"))
+            waitFor("Tool row can be inspected") { find(text = "点击桌面") { it.text.toString() == "点击桌面" } != null }
+            click(find(text = "点击桌面") { it.text.toString() == "点击桌面" })
+            waitFor("Original call name, input and error retained") {
+                find(text = tool.name) != null && find(text = "owned-argument") != null && find(text = "owned-error") != null
+            }
         }
     }
 
