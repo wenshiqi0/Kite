@@ -12,16 +12,12 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.wenshiqi0.kite.R
@@ -32,17 +28,6 @@ import java.util.Locale
 internal enum class ControlRoomTab(val label: Int) {
     USAGE(R.string.control_room_tab_usage),
     FLEET(R.string.control_room_tab_fleet),
-}
-
-// Let each list scroll first. A drag past either edge belongs to the list, while
-// direct drags on the header and handle still reach the sheet.
-private object ControlRoomScrollBoundary : NestedScrollConnection {
-    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
-        if (source == NestedScrollSource.UserInput) Offset(0f, available.y) else Offset.Zero
-
-    // Passing leftover velocity to Material would start another sheet spring at the anchor.
-    override suspend fun onPostFling(consumed: Velocity, available: Velocity) =
-        Velocity(0f, available.y)
 }
 
 /**
@@ -75,7 +60,7 @@ internal fun ControlRoomSheet(
                 .fillMaxWidth()
                 .fillMaxHeight(0.88f)
                 .padding(horizontal = 16.dp)
-                .nestedScroll(ControlRoomScrollBoundary),
+                .nestedScroll(SheetListScrollBoundary),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(

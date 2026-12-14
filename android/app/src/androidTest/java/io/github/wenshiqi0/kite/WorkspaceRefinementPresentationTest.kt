@@ -1440,6 +1440,84 @@ class WorkspaceRefinementPresentationTest {
 
     @Test fun controlRoomUsageKeepsListFlingsInsideTheSheet() = checkControlRoomScrolling(ControlRoomTab.USAGE)
 
+    @Test fun inboxKeepsListFlingsInsideTheSheet() {
+        val notices = List(16) { index ->
+            AgentNoticeInfo(
+                id = "inbox-scroll-$index", hostId = "inbox-scroll-host", sessionId = "inbox-scroll-session-$index",
+                title = "Synthetic notice ${100 + index}", kind = AgentNoticeKind.COMPLETED,
+                createdMs = 1_700_000_000_000L - index * 1000L, read = false, alerted = true,
+            )
+        }
+        val title = test.targetContext.getString(R.string.inbox_title)
+        val open = androidx.compose.runtime.mutableStateOf(true)
+        val inbox = androidx.compose.runtime.mutableStateOf(notices)
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = androidx.compose.runtime.remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            if (open.value) AgentNotificationCenter(
+                vm = vm, state = null, inbox = inbox.value, onOpen = {}, onClose = { open.value = false },
+            )
+        }) {
+            val first = notices.first().title
+            val last = notices.last().title
+            waitFor("The first synthetic notification appears") { find(text = first) != null }
+            SystemClock.sleep(700)
+
+            fun textBounds(label: String): Rect {
+                val node = requireNotNull(find(text = label)) { "Inbox text disappeared: $label" }
+                return Rect().also(node::getBoundsInScreen)
+            }
+            val header = textBounds(title)
+            val forward = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            val backward = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            val scroll = actionNode(requireNotNull(find(text = first)), forward)
+            val list = Rect().also(scroll::getBoundsInScreen)
+            assertFalse("The Inbox list must have a visible viewport", list.isEmpty)
+            assertNull("The fixture must extend past the first page", find(text = last))
+            val firstBounds = textBounds(first)
+
+            fun flingInsideList(dy: Float, phase: String) {
+                gesture(list, dy, fling = true)
+                repeat(30) {
+                    assertTrue("$phase dismissed the Inbox", open.value)
+                    val top = textBounds(title).top
+                    assertTrue("$phase moved the Inbox title from ${header.top} to $top", kotlin.math.abs(top - header.top) <= 1)
+                    SystemClock.sleep(24)
+                }
+            }
+
+            fun checkEdge(row: String, toward: Int, away: Int, dy: Float) {
+                fun atEdge(): Boolean {
+                    val node = find(text = row) ?: return false
+                    return actionNode(node, away).actionList.none { it.id == toward }
+                }
+                for (attempt in 1..8) {
+                    if (atEdge()) break
+                    flingInsideList(dy, "Fling toward $row (attempt $attempt)")
+                }
+                assertTrue("Inbox reaches the edge at $row", atEdge())
+                val edgeBounds = textBounds(row)
+                flingInsideList(dy, "Extra fling at $row")
+                assertTrue("Inbox stays at the edge at $row", atEdge())
+                assertEquals("The edge row stays in place", edgeBounds, textBounds(row))
+            }
+
+            val distance = list.height() * .8f
+            checkEdge(last, forward, backward, -distance)
+            assertNull("Upward flings scrolled past the first notification", find(text = first))
+            checkEdge(first, backward, forward, distance)
+            assertEquals("Downward flings return to the original list position", firstBounds, textBounds(first))
+
+            main { inbox.value = notices.take(1) }
+            waitFor("A refresh leaves a single notification") { find(text = notices[1].title) == null }
+            assertEquals("A shorter list must keep the sheet in place", header.top, textBounds(title).top)
+
+            val headerDrag = Rect(header.left, header.centerY(), header.right, list.bottom - list.height() / 10)
+            gesture(headerDrag, headerDrag.height().toFloat(), fling = true)
+            waitFor("A downward swipe from the Inbox title dismisses the sheet") { !open.value && find(text = title) == null }
+        }
+    }
+
     private fun checkControlRoomScrolling(tab: ControlRoomTab) {
         val reading = usage(UsageStatus.UNAVAILABLE).copy(plan = "max")
         val hosts = List(8) { index ->
