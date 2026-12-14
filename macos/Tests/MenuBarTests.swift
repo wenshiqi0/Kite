@@ -36,23 +36,438 @@ private struct DisclosureFixture: View {
     }
 }
 
+private final class IslandClickTarget: NSView {
+    var mouseDowns = 0
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { mouseDowns += 1 }
+}
+
 final class MenuBarTests: XCTestCase {
     @MainActor
-    func testWorkspaceAnchorsToTopRightOfSecondaryDisplay() {
+    func testIslandAnchorsBelowTheMenuBarAtTheCenterOfASecondaryDisplay() {
+        let screenFrame = NSRect(x: -1800, y: -300, width: 1680, height: 1040)
         let visibleFrame = NSRect(x: -1800, y: -300, width: 1680, height: 1010)
-        let frame = WorkspaceStatusItem.topRightFrame(of: NSSize(width: 420, height: 728), in: visibleFrame)
-        XCTAssertEqual(frame, NSRect(x: -548, y: -26, width: 420, height: 728))
+        let island = SessionIslandPlacement(screenFrame: screenFrame, visibleFrame: visibleFrame, safeArea: .init(),
+                                            menuBarHeight: 24)
+        XCTAssertEqual(island.expandedFrame, NSRect(x: -1194, y: 80, width: 468, height: 630))
+        XCTAssertEqual(island.collapsedFrame, NSRect(x: -1004, y: 684, width: 88, height: 24))
+        XCTAssertNil(island.notch)
+        XCTAssertEqual(island.expandedFrame(preferredContentHeight: 250),
+                       NSRect(x: -1194, y: 456, width: 468, height: 254))
     }
 
     @MainActor
-    func testWorkspaceFitsSmallerVisibleDisplayBounds() {
-        let size = NSSize(width: 420, height: 728)
-        let smallDisplay = NSRect(x: 44, y: 1200, width: 312, height: 520)
-        XCTAssertEqual(WorkspaceStatusItem.topRightFrame(of: size, in: smallDisplay),
-                       NSRect(x: 52, y: 1208, width: 296, height: 504))
-        let narrowVisibleArea = NSRect(x: -140, y: 820, width: 12, height: 92)
-        XCTAssertEqual(WorkspaceStatusItem.topRightFrame(of: size, in: narrowVisibleArea),
-                       NSRect(x: -140, y: 828, width: 12, height: 76))
+    func testIslandExtendsOnlyTheSidesOfTheNotchInsideTheMenuBar() throws {
+        let screen = NSRect(x: 0, y: 0, width: 1512, height: 982)
+        let visible = NSRect(x: 0, y: 0, width: 1512, height: 960)
+        let left = NSRect(x: 0, y: 945, width: 652, height: 37)
+        let right = NSRect(x: 860, y: 945, width: 652, height: 37)
+        let island = SessionIslandPlacement(screenFrame: screen, visibleFrame: visible,
+                                            safeArea: NSEdgeInsets(top: 37, left: 0, bottom: 0, right: 0),
+                                            menuBarHeight: 22, topLeft: left, topRight: right)
+        let notch = try XCTUnwrap(island.notch)
+        XCTAssertEqual(notch.frame, NSRect(x: 620, y: 945, width: 276, height: 37))
+        XCTAssertEqual(notch.frame.minX + notch.leftWing, left.maxX)
+        XCTAssertEqual(notch.frame.maxX - notch.rightWing, right.minX)
+        XCTAssertEqual(island.collapsedFrame, notch.frame)
+        XCTAssertEqual(island.expandedFrame, NSRect(x: 522, y: 315, width: 468, height: 630))
+        XCTAssertEqual(island.expandedFrame.maxY, notch.frame.minY)
+        XCTAssertEqual(island.expandedFrame(preferredContentHeight: 250),
+                       NSRect(x: 522, y: 691, width: 468, height: 254))
+    }
+
+    @MainActor
+    func testIslandFitsNarrowDisplaysAndConstrainsDraggingToVisibleBounds() {
+        let smallScreen = NSRect(x: 44, y: 1200, width: 312, height: 544)
+        let visible = NSRect(x: 44, y: 1200, width: 312, height: 520)
+        let compact = SessionIslandPlacement(screenFrame: smallScreen, visibleFrame: visible, safeArea: .init(),
+                                              menuBarHeight: 24)
+        XCTAssertEqual(compact.expandedFrame, NSRect(x: 52, y: 1208, width: 296, height: 512))
+        XCTAssertEqual(compact.expandedFrame(preferredContentHeight: nil, topLeft: NSPoint(x: 600, y: -500)),
+                       NSRect(x: 60, y: 1200, width: 296, height: 512))
+        let narrowDisplay = NSRect(x: -140, y: 820, width: 12, height: 116)
+        let narrow = SessionIslandPlacement(screenFrame: narrowDisplay, visibleFrame: narrowDisplay, safeArea: .init(),
+                                            menuBarHeight: 24)
+        XCTAssertEqual(narrow.expandedFrame, NSRect(x: -140, y: 828, width: 12, height: 84))
+        XCTAssertEqual(narrow.collapsedFrame.width, 12)
+        XCTAssertTrue(narrow.safeBounds.contains(narrow.collapsedFrame))
+    }
+
+    func testIslandAlignsFractionalScreenCentersToAppKitWholePoints() throws {
+        let screen = CGRect(x: 0, y: 0, width: 1727, height: 1121)
+        let visible = CGRect(x: 0, y: 0, width: 1727, height: 1084)
+        let placement = SessionIslandPlacement(
+            screenFrame: screen, visibleFrame: visible,
+            safeArea: NSEdgeInsets(top: 37, left: 0, bottom: 0, right: 0), menuBarHeight: 37,
+            topLeft: CGRect(x: 0, y: 1084, width: 771, height: 37),
+            topRight: CGRect(x: 956, y: 1084, width: 771, height: 37)
+        )
+        XCTAssertEqual(try XCTUnwrap(placement.notch).centerX, 863.5)
+        XCTAssertEqual(placement.expandedFrame, CGRect(x: 629, y: 454, width: 468, height: 630))
+        XCTAssertEqual(placement.expandedFrame(preferredContentHeight: 260, topLeft: CGPoint(x: 629.5, y: 999.5)),
+                       CGRect(x: 629, y: 735, width: 468, height: 264))
+    }
+
+    func testExpandedIslandUsesShortReverseCornersAtTheMenuBarAndRoundedCornersWhenDragged() {
+        let bounds = CGRect(x: 0, y: 0, width: 468, height: 300)
+        let docked = SessionIslandOutline(isDockedToTop: true).path(in: bounds)
+        XCTAssertTrue(docked.contains(CGPoint(x: 11, y: 0.5)))
+        XCTAssertTrue(docked.contains(CGPoint(x: 457, y: 0.5)))
+        XCTAssertFalse(docked.contains(CGPoint(x: 4, y: 11)))
+        XCTAssertTrue(docked.contains(CGPoint(x: 11, y: 11)))
+
+        let detached = SessionIslandOutline(isDockedToTop: false).path(in: bounds)
+        XCTAssertFalse(detached.contains(CGPoint(x: 1, y: 0.5)))
+        XCTAssertTrue(detached.contains(CGPoint(x: 4, y: 16)))
+        let capsule = SessionIslandOutline(isDockedToTop: true)
+            .path(in: CGRect(origin: .zero, size: SessionIslandPlacement.collapsedSize))
+        XCTAssertFalse(capsule.contains(CGPoint(x: 0.5, y: 0.5)))
+        XCTAssertTrue(capsule.contains(CGPoint(x: 44, y: 0.5)))
+    }
+
+    func testIslandPrefersTheBuiltInNotchAtLaunchAndAfterOpeningTheLid() {
+        let external = SessionIslandDisplay(id: 7, hasBuiltInNotch: false)
+        let builtIn = SessionIslandDisplay(id: 23, hasBuiltInNotch: true)
+        XCTAssertEqual(SessionIslandDisplay.preferredID(in: [external, builtIn], current: nil,
+                                                       explicitlySelected: nil, primary: 7, keepCurrent: false), 23)
+        XCTAssertEqual(SessionIslandDisplay.preferredID(in: [external], current: 23,
+                                                       explicitlySelected: nil, primary: 7, keepCurrent: false), 7)
+        XCTAssertEqual(SessionIslandDisplay.preferredID(in: [external, builtIn], current: 7,
+                                                       explicitlySelected: nil, primary: 7, keepCurrent: false), 23)
+    }
+
+    func testIslandKeepsAnExplicitScreenAndDoesNotMoveAnActiveWorkspace() {
+        let external = SessionIslandDisplay(id: 7, hasBuiltInNotch: false)
+        let builtIn = SessionIslandDisplay(id: 23, hasBuiltInNotch: true)
+        XCTAssertEqual(SessionIslandDisplay.preferredID(in: [external, builtIn], current: 7,
+                                                       explicitlySelected: nil, primary: 7, keepCurrent: true), 7)
+        XCTAssertEqual(SessionIslandDisplay.preferredID(in: [external, builtIn], current: 23,
+                                                       explicitlySelected: 7, primary: 23, keepCurrent: false), 7)
+        XCTAssertEqual(SessionIslandDisplay.preferredID(in: [builtIn], current: 7,
+                                                       explicitlySelected: 7, primary: 23, keepCurrent: true), 23)
+        XCTAssertEqual(SessionIslandDisplay.preferredID(in: [external, builtIn], current: 23,
+                                                       explicitlySelected: 7, primary: 23, keepCurrent: true), 23)
+        XCTAssertNil(SessionIslandDisplay.preferredID(in: [], current: 7,
+                                                     explicitlySelected: 7, primary: 23, keepCurrent: true))
+    }
+
+    @MainActor
+    func testNotchSurfaceFitsTheMaximumBadgeAndKeepsTheCameraAreaClear() throws {
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let visible = CGRect(x: 0, y: 0, width: 1512, height: 945)
+        let left = CGRect(x: 0, y: 945, width: 663.5, height: 37)
+        let right = CGRect(x: 848.5, y: 945, width: 663.5, height: 37)
+        let placement = SessionIslandPlacement(screenFrame: screen, visibleFrame: visible,
+                                              safeArea: NSEdgeInsets(top: 37, left: 0, bottom: 0, right: 0),
+                                              menuBarHeight: 37, topLeft: left, topRight: right)
+        let notch = try XCTUnwrap(placement.notch)
+        XCTAssertEqual(notch.frame.width - notch.leftWing - notch.rightWing, 185)
+
+        let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())
+        let model = ClientModel()
+        var state = try core.snapshot()
+        state.initialized = true
+        state.pendingActionCount = 120
+        model.accept(state)
+        XCTAssertEqual(SessionIslandController.badgeText(count: model.inboxBadgeCount), "99+")
+
+        let surface = SessionIslandNotchSurface(
+            notch: notch, controls: SessionIslandControls(), model: model, activate: {}
+        )
+        let renderer = ImageRenderer(content: surface.frame(width: notch.frame.width, height: notch.frame.height))
+        renderer.scale = 2
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+        XCTAssertEqual(bitmap.pixelsWide, Int(notch.frame.width * renderer.scale))
+        XCTAssertEqual(bitmap.pixelsHigh, Int(notch.frame.height * renderer.scale))
+        for x in [0, bitmap.pixelsWide - 1] {
+            let corners = try [0, bitmap.pixelsHigh - 1].map {
+                try XCTUnwrap(bitmap.colorAt(x: x, y: $0)).alphaComponent
+            }
+            XCTAssertEqual(corners.sorted(), [0, 1])
+        }
+        let center = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)?
+            .usingColorSpace(.deviceRGB))
+        XCTAssertEqual(center.alphaComponent, 1)
+        XCTAssertEqual(max(center.redComponent, center.greenComponent, center.blueComponent), 0, accuracy: 0.01)
+        let cameraLeft = Int(notch.leftWing * renderer.scale)
+        let cameraRight = bitmap.pixelsWide - Int(notch.rightWing * renderer.scale)
+        let litColumns = (0..<bitmap.pixelsWide).filter { x in
+            (0..<bitmap.pixelsHigh).contains { y in
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+                return color.alphaComponent > 0.5 && max(color.redComponent, color.greenComponent, color.blueComponent) > 0.2
+            }
+        }
+        let mark = litColumns.filter { $0 < cameraLeft }
+        let count = litColumns.filter { $0 >= cameraRight }
+        XCTAssertFalse(litColumns.contains { (cameraLeft..<cameraRight).contains($0) })
+        XCTAssertGreaterThan(mark.count, 12)
+        XCTAssertGreaterThan(count.count, 32)
+        XCTAssertGreaterThan(try XCTUnwrap(mark.first), 4)
+        XCTAssertLessThan(try XCTUnwrap(count.last), bitmap.pixelsWide - 4)
+        try attachSnapshot(bitmap, name: "session-island-notch")
+    }
+
+    @MainActor
+    func testExpandedNotchSurfaceMeetsTheSimulatedMenuBarWithoutAnExtraHeaderInset() async throws {
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let placement = SessionIslandPlacement(
+            screenFrame: screen, visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 945),
+            safeArea: NSEdgeInsets(top: 37, left: 0, bottom: 0, right: 0), menuBarHeight: 37,
+            topLeft: CGRect(x: 0, y: 945, width: 663.5, height: 37),
+            topRight: CGRect(x: 848.5, y: 945, width: 663.5, height: 37)
+        )
+        let notch = try XCTUnwrap(placement.notch)
+        let panel = placement.expandedFrame
+        XCTAssertEqual(panel.maxY, notch.frame.minY)
+
+        let model = ClientModel()
+        let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())
+        var state = try core.snapshot()
+        state.initialized = true
+        state.pendingActionCount = 2
+        state.unreadCount = 7
+        let host = HostRecord(id: "studio", host: "studio.local", port: 22, username: "fixture",
+                              terminalPath: nil, streamHost: nil, sunshinePort: 47989)
+        let session = SessionInfo(id: "captions", provider: "codex", title: "字幕编辑器快捷预览",
+                                  preview: "确认快捷预览的回归样本都已覆盖。", cwd: nil, archived: false,
+                                  updatedMs: Int64(Date().timeIntervalSince1970 * 1_000), agentId: "fixture",
+                                  status: "working", recorded: true, subagents: [], subagentsError: false, delegatedChild: false)
+        state.hosts = [host]
+        state.hostConnections = [HostConnectionInfo(hostId: host.id, connection: .connected, terminalBackend: .herdrCore,
+                                                    resources: nil, sessions: [session], selectedSession: nil,
+                                                    providers: [], sessionSort: .recentActivity)]
+        state.workspaceSessionOrder = [WorkspaceSessionKey(hostId: host.id, sessionId: session.id)]
+        model.accept(state)
+
+        let controls = SessionIslandControls()
+        controls.presentation = .interactive
+        let workspace = NSHostingController(rootView: WorkspaceView(
+            model: model, openDesktop: {}, openLocalHost: {}, openSettings: {}, island: controls
+        ).preferredColorScheme(.dark))
+        workspace.sizingOptions = []
+        let cap = SessionIslandNotchSurface(notch: notch, controls: controls, model: model, activate: {})
+        let surface = SessionIslandSurface(controls: controls, workspace: workspace, model: model, animate: false,
+                                           activate: {}, pointerEntered: {}, pointerExited: {})
+        let stageWidth = panel.width + 96
+        func makeStage(panelHeight: CGFloat) -> some View {
+            VStack(spacing: 0) {
+                Color.black.overlay {
+                    cap.frame(width: notch.frame.width, height: notch.frame.height)
+                }
+                .frame(height: notch.frame.height)
+                surface.frame(width: panel.width, height: panelHeight)
+            }
+            .frame(width: stageWidth, height: panelHeight + notch.frame.height)
+            .background(Color(red: 36 / 255, green: 39 / 255, blue: 42 / 255))
+            .preferredColorScheme(.dark)
+        }
+        let hostView = NSHostingController(rootView: makeStage(panelHeight: panel.height))
+        hostView.sizingOptions = []
+        hostView.addChild(workspace)
+        let initialSize = CGSize(width: stageWidth, height: panel.height + notch.frame.height)
+        let fixture = NSWindow(contentRect: CGRect(origin: .zero, size: initialSize), styleMask: [.borderless],
+                               backing: .buffered, defer: false)
+        fixture.isReleasedWhenClosed = false
+        fixture.contentViewController = hostView
+        fixture.setContentSize(initialSize)
+        defer { fixture.close() }
+        try await Task.sleep(for: .milliseconds(120))
+        hostView.view.layoutSubtreeIfNeeded()
+        let preferred = try XCTUnwrap(controls.preferredContentHeight)
+        let fitted = placement.expandedFrame(preferredContentHeight: preferred)
+        XCTAssertLessThan(fitted.height, panel.height)
+        let total = CGSize(width: stageWidth, height: fitted.height + notch.frame.height)
+        hostView.rootView = makeStage(panelHeight: fitted.height)
+        fixture.setContentSize(total)
+        try await Task.sleep(for: .milliseconds(100))
+        let view = hostView.view
+        view.layoutSubtreeIfNeeded()
+        let rendered = try XCTUnwrap(workspace.viewIfLoaded)
+        let inStage = rendered.convert(rendered.bounds, to: view)
+        let firstContentY = view.isFlipped ? inStage.minY - view.bounds.minY : view.bounds.maxY - inStage.maxY
+        XCTAssertEqual(firstContentY, notch.frame.height, accuracy: 1)
+        let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: image)
+        let scaleX = CGFloat(image.pixelsWide) / total.width
+        let scaleY = CGFloat(image.pixelsHigh) / total.height
+        let insetX = Int(((total.width - panel.width) / 2 + 11) * scaleX)
+        let centerX = image.pixelsWide / 2
+        let panelTop = Int((notch.frame.height * scaleY).rounded())
+        let backgroundY = panelTop + Int((6 * scaleY).rounded())
+        func colorAt(_ x: Int, _ y: Int) throws -> NSColor {
+            try XCTUnwrap(image.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
+        }
+        let expected = try colorAt(centerX, backgroundY)
+        let menuBar = try colorAt(centerX, panelTop / 2)
+        let outerBackground = try colorAt(0, backgroundY)
+        XCTAssertEqual(expected.alphaComponent, 1, accuracy: 0.004)
+        XCTAssertGreaterThan(expected.redComponent - menuBar.redComponent, 0.025)
+        XCTAssertGreaterThan(outerBackground.redComponent - expected.redComponent, 0.025)
+        for x in [insetX, centerX, image.pixelsWide - insetX - 1] {
+            for y in panelTop..<(panelTop + Int((2 * scaleY).rounded())) {
+                let pixel = try colorAt(x, y)
+                XCTAssertEqual(pixel.alphaComponent, expected.alphaComponent, accuracy: 0.004)
+                XCTAssertEqual(pixel.redComponent, expected.redComponent, accuracy: 0.012)
+                XCTAssertEqual(pixel.greenComponent, expected.greenComponent, accuracy: 0.012)
+                XCTAssertEqual(pixel.blueComponent, expected.blueComponent, accuracy: 0.012)
+            }
+        }
+        try attachSnapshot(image, name: "session-island-notch-expanded")
+    }
+
+    @MainActor
+    func testPreviewClickActivatesAndReachesTheTargetOnTheSameClick() throws {
+        let panel = SessionIslandPanel(contentRect: NSRect(x: 0, y: 0, width: 100, height: 80),
+                                       styleMask: [.borderless], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        let target = IslandClickTarget()
+        panel.contentView = target
+        panel.orderBack(nil)
+        defer { panel.close() }
+        var activations = 0
+        panel.onActivate = { [weak panel] in
+            activations += 1
+            panel?.presentation = .interactive
+        }
+
+        try click(NSPoint(x: 40, y: 40), in: target)
+        XCTAssertEqual(activations, 1)
+        XCTAssertEqual(target.mouseDowns, 0)
+
+        panel.presentation = .preview
+        try click(NSPoint(x: 40, y: 40), in: target)
+        XCTAssertEqual(activations, 2)
+        XCTAssertEqual(target.mouseDowns, 1)
+    }
+
+    @MainActor
+    func testCollapsedAndPreviewIslandKeepFocusAndReuseTheWorkspaceAcrossPinning() async throws {
+        let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())
+        let model = ClientModel()
+        var state = try core.snapshot()
+        state.initialized = true
+        state.pendingActionCount = 2
+        state.unreadCount = 7
+        model.accept(state)
+
+        let island = SessionIslandController(content: WorkspaceView(
+            model: model, openDesktop: {}, openLocalHost: {}, openSettings: {}
+        ), animateTransitions: false)
+        let focus = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 120, height: 80),
+                             styleMask: [.titled], backing: .buffered, defer: false)
+        focus.isReleasedWhenClosed = false
+        defer { focus.close() }
+        if !NSApp.isActive {
+            let activating = expectation(forNotification: NSApplication.didBecomeActiveNotification, object: NSApp)
+            NSApp.activate()
+            await fulfillment(of: [activating], timeout: 3)
+        }
+        let focusing = expectation(forNotification: NSWindow.didBecomeKeyNotification, object: focus)
+        focus.makeKeyAndOrderFront(nil)
+        await fulfillment(of: [focusing], timeout: 3)
+        XCTAssertTrue(NSApp.isActive)
+        XCTAssertTrue(NSApp.keyWindow === focus, "The unrelated window must hold focus before testing passive island states")
+
+        island.showCollapsed()
+        let panel = try XCTUnwrap(NSApp.windows.first { $0.identifier == SessionIslandController.windowID } as? SessionIslandPanel)
+        defer {
+            for sheet in panel.sheets { panel.endSheet(sheet) }
+            panel.identifier = nil
+            panel.close()
+        }
+        let controller = try XCTUnwrap(panel.contentViewController?.children.first)
+        let notch = NSApp.windows.first { $0.identifier == SessionIslandController.notchWindowID && $0.isVisible }
+        let collapsedSurface = notch ?? panel
+        XCTAssertTrue(collapsedSurface.isVisible)
+        XCTAssertEqual(panel.isVisible, notch == nil)
+        XCTAssertFalse(panel.canBecomeKey)
+        XCTAssertFalse(collapsedSurface.canBecomeKey)
+        XCTAssertFalse(island.isWorkspaceFocused)
+        XCTAssertNil(controller.viewIfLoaded?.window)
+        XCTAssertTrue(NSApp.keyWindow === focus)
+        try await Task.sleep(for: .milliseconds(120))
+        let chip = try XCTUnwrap(collapsedSurface.contentView)
+        chip.layoutSubtreeIfNeeded()
+        try attachSnapshot(chip, name: "session-island-collapsed")
+        if let notch, let screen = notch.screen {
+            XCTAssertEqual(notch.frame.maxY, screen.frame.maxY, accuracy: 1)
+        }
+
+        state.revision += 1
+        state.pendingHostKey = HostKeyConfirmation(hostId: "fixture", address: "studio.local:22", fingerprint: "SHA256:fixture")
+        model.accept(state)
+        island.showPreview()
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(panel.presentation, .preview)
+        XCTAssertTrue(controller.viewIfLoaded?.window === panel)
+        XCTAssertNil(panel.attachedSheet)
+        XCTAssertFalse(island.isWorkspaceFocused)
+        XCTAssertTrue(NSApp.keyWindow === focus)
+        if let notch {
+            XCTAssertTrue(notch.isVisible)
+            XCTAssertEqual(panel.frame.maxY, notch.frame.minY, accuracy: 1)
+            XCTAssertLessThan(panel.level.rawValue, notch.level.rawValue)
+        }
+
+        state.revision += 1
+        state.pendingHostKey = nil
+        model.accept(state)
+        if let notchView = notch?.contentView {
+            try click(NSPoint(x: 16, y: notchView.bounds.midY), in: notchView)
+        } else {
+            island.showWorkspace()
+        }
+        XCTAssertTrue(panel.canBecomeKey)
+        XCTAssertTrue(panel.isKeyWindow)
+        try await Task.sleep(for: .milliseconds(120))
+        let screen = try XCTUnwrap(panel.screen)
+        let placement = SessionIslandPlacement(screen: screen)
+        let naturalHeight = try XCTUnwrap(island.controls.preferredContentHeight)
+        XCTAssertEqual(panel.frame, placement.expandedFrame(preferredContentHeight: naturalHeight))
+        let shortView = try XCTUnwrap(panel.contentView)
+        shortView.layoutSubtreeIfNeeded()
+        try attachSnapshot(shortView, name: "session-island-short")
+
+        let originalTop = panel.frame.maxY
+        let boundsBeforeMenu = panel.frame
+        let menu = NSMenu()
+        NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: menu)
+        island.controls.setPreferredContentHeight(260)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(panel.frame, boundsBeforeMenu)
+        NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: menu)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(panel.frame, placement.expandedFrame(preferredContentHeight: 260))
+        XCTAssertEqual(panel.frame.maxY, originalTop, accuracy: 1)
+        XCTAssertTrue(controller.viewIfLoaded?.window === panel)
+        shortView.layoutSubtreeIfNeeded()
+        let workspaceView = try XCTUnwrap(controller.viewIfLoaded)
+        let viewport = try XCTUnwrap(workspaceView.superview)
+        XCTAssertEqual(workspaceView.frame, viewport.bounds)
+        let hosts = try XCTUnwrap(popUpButtons(in: shortView).first { $0.accessibilityLabel() == tr("hosts") })
+        try assertPopupHit(hosts, in: shortView, at: NSPoint(x: hosts.bounds.midX, y: 3))
+        island.controls.setPreferredContentHeight(nil)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(panel.frame, placement.expandedFrame)
+        XCTAssertEqual(panel.frame.maxY, originalTop, accuracy: 1)
+        island.controls.togglePin()
+        island.applicationDeactivated(Notification(name: NSApplication.didResignActiveNotification))
+        XCTAssertEqual(panel.presentation, .interactive)
+
+        island.controls.collapse()
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertTrue(island.controls.isPinned)
+        XCTAssertEqual(panel.presentation, .collapsed)
+        XCTAssertEqual(panel.isVisible, notch == nil)
+        XCTAssertNil(controller.viewIfLoaded?.window)
+        XCTAssertFalse(island.isWorkspaceFocused)
+        island.showWorkspace()
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertTrue(panel.contentViewController?.children.first === controller)
+        XCTAssertTrue(controller.viewIfLoaded?.window === panel)
+        island.controls.togglePin()
+        island.applicationDeactivated(Notification(name: NSApplication.didResignActiveNotification))
+        XCTAssertEqual(panel.presentation, .collapsed)
     }
 
     @MainActor
@@ -137,6 +552,15 @@ final class MenuBarTests: XCTestCase {
     }
 
     @MainActor
+    private func clickCollapsedIsland() throws {
+        let cap = NSApp.windows.first { $0.identifier == SessionIslandController.notchWindowID && $0.isVisible }
+        let capsule = NSApp.windows.first { $0.identifier == SessionIslandController.windowID && $0.isVisible }
+        let view = try XCTUnwrap((cap ?? capsule)?.contentView)
+        let x = cap == nil ? view.bounds.midX : view.bounds.minX + 16
+        try click(NSPoint(x: x, y: view.bounds.midY), in: view)
+    }
+
+    @MainActor
     func testHostsMenuKeepsItsNativeItemsDuringTrackingAndRefreshesOnReopen() async throws {
         let model = ClientModel()
         let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())
@@ -148,12 +572,12 @@ final class MenuBarTests: XCTestCase {
                                terminalPath: nil, streamHost: nil, sunshinePort: 47989)
         state.hosts = [host, other]
         model.accept(state)
-        let status = WorkspaceStatusItem(content: WorkspaceView(
+        let island = SessionIslandController(content: WorkspaceView(
             model: model, openDesktop: {}, openLocalHost: {}, openSettings: {}
         ))
-        defer { NSStatusBar.system.removeStatusItem(status.item) }
-        try XCTUnwrap(status.item.button).performClick(nil)
-        let window = try XCTUnwrap(NSApp.windows.first { $0.identifier == WorkspaceStatusItem.windowID && $0.isVisible })
+        island.showCollapsed()
+        try clickCollapsedIsland()
+        let window = try XCTUnwrap(NSApp.windows.first { $0.identifier == SessionIslandController.windowID && $0.isVisible })
         defer {
             for pending in window.sheets { window.endSheet(pending) }
             window.identifier = nil
@@ -192,6 +616,10 @@ final class MenuBarTests: XCTestCase {
                 XCTAssertNotNil(row)
                 XCTAssertNotNil(connect)
 
+                island.applicationDeactivated(Notification(name: NSApplication.didResignActiveNotification, object: NSApp))
+                XCTAssertTrue(island.controls.isInteractive, "A native menu must survive a tracking-time focus notification")
+                XCTAssertTrue(window.isVisible)
+                XCTAssertTrue(popup.window === window)
                 model.accept(updated)
                 window.contentView?.layoutSubtreeIfNeeded()
                 menu.update()
@@ -248,12 +676,12 @@ final class MenuBarTests: XCTestCase {
     }
 
     @MainActor
-    func testAddMachineKeepsKeyboardFocusThroughTrustAndStatusItemReactivation() async throws {
+    func testAddMachineKeepsKeyboardFocusThroughTrustAndIslandReactivation() async throws {
         try await exerciseMachineEditor(HostDraft())
     }
 
     @MainActor
-    func testEditMachineKeepsKeyboardFocusThroughTrustAndStatusItemReactivation() async throws {
+    func testEditMachineKeepsKeyboardFocusThroughTrustAndIslandReactivation() async throws {
         let host = HostRecord(id: "edit-fixture", host: "edit.local", port: 2222, username: "fixture",
                               terminalPath: nil, streamHost: nil, sunshinePort: 47989)
         try await exerciseMachineEditor(HostDraft(host, alias: "Editing fixture"))
@@ -263,12 +691,10 @@ final class MenuBarTests: XCTestCase {
     private func exerciseMachineEditor(_ draft: HostDraft) async throws {
         let delegate = AppDelegate()
         let model = delegate.model
-        let status = WorkspaceStatusItem(content: WorkspaceView(
+        let island = SessionIslandController(content: WorkspaceView(
             model: model, openDesktop: delegate.showDesktop, openLocalHost: delegate.showLocalHost,
             openSettings: delegate.showSettings, editor: draft
         ))
-        defer { NSStatusBar.system.removeStatusItem(status.item) }
-        let button = try XCTUnwrap(status.item.button)
         let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())
         var state = try core.snapshot()
         state.initialized = true
@@ -276,8 +702,9 @@ final class MenuBarTests: XCTestCase {
         state.deviceKey = DeviceKeyInfo(publicKeyOpenssh: "ssh-ed25519 fixture", fingerprint: "SHA256:fixture")
         model.accept(state)
         NSApp.activate(ignoringOtherApps: true)
-        button.performClick(nil)
-        let window = try XCTUnwrap(NSApp.windows.first { $0.identifier == WorkspaceStatusItem.windowID && $0.isVisible })
+        island.showCollapsed()
+        try clickCollapsedIsland()
+        let window = try XCTUnwrap(NSApp.windows.first { $0.identifier == SessionIslandController.windowID && $0.isVisible })
         defer {
             for pending in window.sheets { window.endSheet(pending) }
             window.identifier = nil
@@ -330,11 +757,11 @@ final class MenuBarTests: XCTestCase {
         XCTAssertTrue(settingsFields.contains("fixture-device-id"),
                       "SettingsView must display deviceId alongside SSH fingerprint; got \(settingsFields)")
         XCTAssertTrue(NSApp.keyWindow === settings)
-        button.performClick(nil)
+        island.toggleFromIsland()
         XCTAssertTrue(NSApp.keyWindow === sheet)
         XCTAssertTrue(port.currentEditor() === editor)
         XCTAssertEqual(editor.selectedRange(), caret)
-        button.performClick(nil)
+        island.toggleFromIsland()
         XCTAssertTrue(NSApp.keyWindow === sheet)
         XCTAssertTrue(sheet.firstResponder === editor)
         XCTAssertEqual(editor.selectedRange(), caret)
@@ -369,35 +796,134 @@ final class MenuBarTests: XCTestCase {
     }
 
     @MainActor
-    func testStatusItemKeepsOneWorkspaceThroughSettingsAndTrustSheet() async throws {
+    func testSettingsSelectionAndControlRoomKeepFocusAcrossWorkspaceUpdates() async throws {
         let delegate = AppDelegate()
         let model = delegate.model
-        let status = WorkspaceStatusItem(content: WorkspaceView(
+        let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())
+        var state = try core.snapshot()
+        state.initialized = true
+        state.deviceId = "fixturedeviceid"
+        state.deviceKey = DeviceKeyInfo(publicKeyOpenssh: "ssh-ed25519 fixture", fingerprint: "SHA256:fixture")
+        model.accept(state)
+
+        let island = delegate.sessionIsland()
+        island.showCollapsed()
+        let panel = try XCTUnwrap(NSApp.windows.first { $0.identifier == SessionIslandController.windowID })
+        defer { panel.close() }
+        let focusing = expectation(forNotification: NSWindow.didBecomeKeyNotification, object: panel)
+        try clickCollapsedIsland()
+        await fulfillment(of: [focusing], timeout: 3)
+
+        delegate.showSettings()
+        let settings = try XCTUnwrap(NSApp.windows.first { $0.identifier?.rawValue == "KiteSettings" && $0.isVisible })
+        defer { settings.close() }
+        try await Task.sleep(for: .milliseconds(100))
+        let settingsView = try XCTUnwrap(settings.contentView)
+        settingsView.layoutSubtreeIfNeeded()
+        XCTAssertTrue(NSApp.keyWindow === settings)
+        let field = try XCTUnwrap(textFields(in: settingsView).first { $0.isSelectable && $0.stringValue == "fixturedeviceid" })
+        field.selectText(nil)
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        XCTAssertTrue(settings.firstResponder === editor)
+        let selection = NSRange(location: 3, length: 6)
+        editor.setSelectedRange(selection)
+        let originalFrame = panel.frame
+
+        for index in 0..<3 {
+            state.revision += 1
+            state.agentOutput = "Streaming output while Settings is selected (index)"
+            model.accept(state)
+            island.controls.setPreferredContentHeight(CGFloat(380 + index * 20))
+            try await Task.sleep(for: .milliseconds(65))
+            XCTAssertTrue(NSApp.keyWindow === settings)
+            XCTAssertTrue(settings.firstResponder === editor)
+            XCTAssertEqual(editor.selectedRange(), selection)
+            XCTAssertEqual(panel.frame, originalFrame)
+        }
+
+        delegate.showControlRoom()
+        let room = try XCTUnwrap(NSApp.windows.first { $0.identifier?.rawValue == "KiteControlRoom" && $0.isVisible })
+        defer { if room.isVisible { room.close() } }
+        try await Task.sleep(for: .milliseconds(100))
+        let roomView = try XCTUnwrap(room.contentView)
+        roomView.layoutSubtreeIfNeeded()
+        XCTAssertTrue(NSApp.keyWindow === room)
+        let refresh = try XCTUnwrap(nativeButtons(in: roomView).first)
+        XCTAssertTrue(refresh.isEnabled)
+        refresh.performClick(nil)
+
+        let responder = try XCTUnwrap(room.firstResponder)
+        for index in 0..<3 {
+            state.revision += 1
+            state.agentOutput = "Streaming output while Control Room is selected (index)"
+            model.accept(state)
+            NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            try await Task.sleep(for: .milliseconds(65))
+            XCTAssertTrue(NSApp.keyWindow === room)
+            XCTAssertTrue(room.firstResponder === responder)
+            XCTAssertEqual(panel.frame, originalFrame)
+        }
+
+        let returnedToSettings = expectation(forNotification: NSWindow.didBecomeKeyNotification, object: settings)
+        room.performClose(nil)
+        await fulfillment(of: [returnedToSettings], timeout: 3)
+        XCTAssertTrue(NSApp.keyWindow === settings)
+        XCTAssertTrue(settings.firstResponder === editor)
+        XCTAssertEqual(editor.selectedRange(), selection)
+
+        XCTAssertFalse(delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: true))
+        XCTAssertTrue(NSApp.keyWindow === panel)
+        XCTAssertTrue(delegate.sessionIsland() === island)
+    }
+
+    @MainActor
+    private func nativeButtons(in view: NSView) -> [NSButton] {
+        if let button = view as? NSButton { return [button] }
+        return view.subviews.flatMap(nativeButtons(in:))
+    }
+
+    @MainActor
+    func testIslandKeepsOneWorkspaceThroughSettingsAndTrustSheet() async throws {
+        let delegate = AppDelegate()
+        let model = delegate.model
+        let island = SessionIslandController(content: WorkspaceView(
             model: model, openDesktop: delegate.showDesktop, openLocalHost: delegate.showLocalHost,
             openSettings: delegate.showSettings
-        ))
-        defer { NSStatusBar.system.removeStatusItem(status.item) }
-        let button = try XCTUnwrap(status.item.button)
-        let icon = try XCTUnwrap(button.image)
+        ), animateTransitions: false)
+        let icon = KiteMark.image
         XCTAssertTrue(icon.isTemplate)
         XCTAssertEqual(icon.size, NSSize(width: 17, height: 17))
-        XCTAssertFalse(NSApp.windows.contains { $0.identifier == WorkspaceStatusItem.windowID })
+        XCTAssertFalse(NSApp.windows.contains { $0.identifier == SessionIslandController.windowID })
 
-        button.performClick(nil)
-        let window = try XCTUnwrap(NSApp.windows.first { $0.identifier == WorkspaceStatusItem.windowID })
-        defer { window.close() }
+        island.showCollapsed()
+        let window = try XCTUnwrap(NSApp.windows.first { $0.identifier == SessionIslandController.windowID } as? SessionIslandPanel)
+        defer {
+            for sheet in window.sheets { window.endSheet(sheet) }
+            window.identifier = nil
+            window.close()
+        }
+        XCTAssertEqual(window.presentation, .collapsed)
+        XCTAssertFalse(window.canBecomeKey)
+        let closeMenuItem = NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        XCTAssertFalse(window.validateMenuItem(closeMenuItem))
         let content = window.contentViewController
+        try clickCollapsedIsland()
         XCTAssertTrue(window.isVisible)
         XCTAssertTrue(window.canBecomeKey)
+        XCTAssertTrue(window.validateMenuItem(closeMenuItem))
         XCTAssertEqual(window.level, .normal)
-        XCTAssertTrue(window.collectionBehavior.contains(.moveToActiveSpace))
-        XCTAssertEqual(window.frame.width, 420)
+        XCTAssertFalse(window.styleMask.contains(.titled))
+        XCTAssertFalse(window.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(window.collectionBehavior.contains(.canJoinAllSpaces))
+        XCTAssertTrue(window.collectionBehavior.contains(.fullScreenAuxiliary))
         let hostedView = try XCTUnwrap(window.contentView)
         hostedView.layoutSubtreeIfNeeded()
-        XCTAssertEqual(hostedView.bounds.width, 420)
         let screen = try XCTUnwrap(window.screen)
-        XCTAssertEqual(window.frame.maxX, screen.visibleFrame.maxX - 8, accuracy: 1)
-        XCTAssertEqual(window.frame.maxY, screen.visibleFrame.maxY - 8, accuracy: 1)
+        let placement = SessionIslandPlacement(screen: screen)
+        XCTAssertEqual(hostedView.bounds.width, placement.expandedFrame.width, accuracy: 1)
+        XCTAssertEqual(window.frame.midX, placement.expandedFrame.midX, accuracy: 1)
+        XCTAssertEqual(window.frame.maxY, placement.expandedFrame.maxY, accuracy: 1)
+        try await Task.sleep(for: .milliseconds(120))
         let anchoredFrame = window.frame
 
         delegate.showSettings()
@@ -410,9 +936,9 @@ final class MenuBarTests: XCTestCase {
         XCTAssertEqual(settings.frame.width, 420)
         XCTAssertTrue(window.isVisible, "Opening another Kite window must leave the workspace visible")
         window.setFrameOrigin(NSPoint(x: anchoredFrame.minX - 24, y: anchoredFrame.minY - 24))
-        button.performClick(nil)
-        XCTAssertTrue(window.isVisible, "Clicking the status item should refocus an unfocused workspace")
-        XCTAssertEqual(window.frame, anchoredFrame, "Refocusing the workspace should return it to the top-right anchor")
+        island.toggleFromIsland()
+        XCTAssertTrue(window.isVisible, "Clicking the island should refocus an unfocused workspace")
+        XCTAssertEqual(window.frame, anchoredFrame, "Refocusing the workspace should return it to the top-center anchor")
         settings.close()
 
         let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())
@@ -431,9 +957,9 @@ final class MenuBarTests: XCTestCase {
         XCTAssertTrue(sheet.sheetParent === window)
         XCTAssertLessThanOrEqual(sheet.frame.width, window.frame.width)
         XCTAssertTrue(window.isVisible)
-        button.performClick(nil)
+        island.toggleFromIsland()
         XCTAssertTrue(window.isVisible)
-        XCTAssertTrue(window.attachedSheet === sheet, "The status item should keep the current sheet attached")
+        XCTAssertTrue(window.attachedSheet === sheet, "The island should keep the current sheet attached")
         let trustView = try XCTUnwrap(sheet.contentView)
         trustView.layoutSubtreeIfNeeded()
         let trustFields = textFields(in: trustView).map(\.stringValue)
@@ -463,17 +989,20 @@ final class MenuBarTests: XCTestCase {
         model.draft = "Workspace draft"
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
-        button.performClick(nil)
-        XCTAssertFalse(window.isVisible)
-        button.performClick(nil)
-        XCTAssertTrue(window.isVisible)
+        island.toggleFromIsland()
+        XCTAssertEqual(window.isVisible, placement.notch == nil)
+        XCTAssertEqual(window.presentation, .collapsed)
+        XCTAssertFalse(window.canBecomeKey)
+        XCTAssertFalse(island.isWorkspaceFocused)
+        try clickCollapsedIsland()
+        XCTAssertEqual(window.presentation, .interactive)
         window.performClose(nil)
-        XCTAssertFalse(window.isVisible)
-        button.performClick(nil)
-        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(window.presentation, .collapsed)
+        try clickCollapsedIsland()
+        XCTAssertEqual(window.presentation, .interactive)
         XCTAssertTrue(window.contentViewController === content)
         XCTAssertEqual(model.draft, "Workspace draft")
-        XCTAssertEqual(NSApp.windows.filter { $0.identifier == WorkspaceStatusItem.windowID }.count, 1)
+        XCTAssertEqual(NSApp.windows.filter { $0.identifier == SessionIslandController.windowID }.count, 1)
     }
 
     @MainActor
@@ -490,7 +1019,7 @@ final class MenuBarTests: XCTestCase {
         model.accept(state)
         let workspace = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 130),
                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        workspace.identifier = WorkspaceStatusItem.windowID
+        workspace.identifier = SessionIslandController.windowID
         workspace.isReleasedWhenClosed = false
         let hosting = NSHostingController(rootView: ChatComposer(model: model).preferredColorScheme(.dark))
         hosting.sizingOptions = []
@@ -731,7 +1260,7 @@ final class MenuBarTests: XCTestCase {
         model.accept(state)
         model.draft = "状态栏收起后保留这条草稿。"
         XCTAssertEqual(sessionStatusLabel(offline.status, connection: .disconnected), tr("disconnected"))
-        let size = WorkspaceStatusItem.contentSize
+        let size = SessionIslandController.contentSize
         let chatSize = NSSize(width: size.width, height: 620)
         try await capture(WorkspaceView(model: model, openDesktop: {}, openLocalHost: {}, openSettings: {}), name: "menu-bar-list", size: size)
         try await capture(ChatPane(model: model).frame(width: chatSize.width, height: chatSize.height), name: "compact-chat", size: chatSize)
@@ -760,7 +1289,7 @@ final class MenuBarTests: XCTestCase {
             ItemInfo(id: "tool", role: .tool, blocks: [.tool(tool: tool)], intermediate: true, origin: nil),
             ItemInfo(id: "skill", role: .user, blocks: [.skillContext(name: "审查", path: "fixture/SKILL.md", content: "查阅文件。")], intermediate: false, origin: nil)
         ]
-        let size = NSSize(width: WorkspaceStatusItem.contentSize.width, height: 420)
+        let size = NSSize(width: SessionIslandController.contentSize.width, height: 420)
         let history = VStack(alignment: .leading, spacing: 12) {
             ForEach(messages, id: \.id) { MessageRow(model: model, message: $0) }
         }.padding(16).frame(width: size.width, height: size.height, alignment: .top)
@@ -789,6 +1318,11 @@ final class MenuBarTests: XCTestCase {
     private func attachSnapshot(_ view: NSView, name: String) throws {
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
         view.cacheDisplay(in: view.bounds, to: bitmap)
+        try attachSnapshot(bitmap, name: name)
+    }
+
+    @MainActor
+    private func attachSnapshot(_ bitmap: NSBitmapImageRep, name: String) throws {
         let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("build/presentation")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

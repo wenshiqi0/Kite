@@ -41,7 +41,6 @@ struct FullWidthDisclosureStyle: DisclosureGroupStyle {
 
 struct IconMenuLabel: View {
     static let sessionSort = IconMenuLabel("line.3.horizontal.decrease", textStyle: .body, color: WorkspaceView.actionTint)
-    static let moreActions = IconMenuLabel("ellipsis.circle", textStyle: .callout, color: WorkspaceView.actionTint)
     static let addToMessage = IconMenuLabel("plus.circle", textStyle: .title3)
 
     private let image: NSImage

@@ -240,39 +240,47 @@ final class InboxAndHandoffTests: XCTestCase {
     }
 
     @MainActor
-    func testStatusItemBadgeUpdatesAndRestoresTemplateIcon() throws {
+    func testIslandBadgeUsesCoreCountsAndClearsWhenInboxIsEmpty() throws {
+        let core = try InboxCoreFixture()
         let model = ClientModel()
-        let status = WorkspaceStatusItem(content: WorkspaceView(
-            model: model, openDesktop: {}, openLocalHost: {}, openSettings: {}
-        ))
-        defer { NSStatusBar.system.removeStatusItem(status.item) }
-        let button = try XCTUnwrap(status.item.button)
 
-        XCTAssertEqual(status.item.length, NSStatusItem.squareLength)
-        XCTAssertEqual(button.imagePosition, .imageOnly)
-        XCTAssertTrue(button.image?.isTemplate == true)
-        XCTAssertEqual(button.image?.size, NSSize(width: 17, height: 17))
+        func expectBadge(_ count: Int, text: String, line: UInt = #line) {
+            XCTAssertEqual(model.inboxBadgeCount, count, line: line)
+            XCTAssertEqual(SessionIslandController.badgeText(count: model.inboxBadgeCount), text, line: line)
+        }
 
-        status.updateBadge(pendingCount: 0, unreadCount: 4)
-        XCTAssertEqual(status.item.length, NSStatusItem.variableLength)
-        XCTAssertEqual(button.imagePosition, .imageLeading)
-        XCTAssertTrue(button.attributedTitle.string.contains("4"))
-        XCTAssertEqual(button.toolTip, String(format: tr("inbox_badge_unread"), 4))
+        func setPending(_ actions: [InboxPendingActionInfo]) {
+            model.accept(core.change { snapshot in
+                snapshot.pendingActions = actions
+                snapshot.pendingActionCount = UInt32(actions.count)
+            })
+        }
 
-        status.updateBadge(pendingCount: 2, unreadCount: 5)
-        XCTAssertTrue(button.attributedTitle.string.contains("2"))
-        XCTAssertEqual(button.toolTip, String(format: tr("inbox_badge_pending"), 2))
+        model.accept(try core.snapshot())
+        expectBadge(0, text: "")
 
-        status.updateBadge(pendingCount: 120, unreadCount: 120)
-        XCTAssertTrue(button.attributedTitle.string.contains("99+"))
+        core.setNotices((1...4).map { i in
+            AgentNoticeInfo(id: "notice-\(i)", hostId: i.isMultiple(of: 2) ? "h1" : "h2", sessionId: "s\(i)",
+                            title: "Completed job \(i)", kind: .completed, createdMs: Int64(i), read: false, alerted: true)
+        })
+        model.accept(try core.snapshot())
+        expectBadge(4, text: "4")
 
-        status.updateBadge(pendingCount: 0, unreadCount: 0)
-        XCTAssertEqual(status.item.length, NSStatusItem.squareLength)
-        XCTAssertEqual(button.imagePosition, .imageOnly)
-        XCTAssertEqual(button.title, "")
-        XCTAssertEqual(button.toolTip, "Kite")
-        XCTAssertTrue(button.image?.isTemplate == true)
-        XCTAssertEqual(button.image?.size, NSSize(width: 17, height: 17))
+        let actions = (1...120).map { i in
+            InboxPendingActionInfo(hostId: i.isMultiple(of: 2) ? "h1" : "h2", hostLabel: "", sessionId: "s\(i)",
+                                   sessionTitle: "Job \(i)", provider: "codex", kind: .approval, summary: "Review",
+                                   updatedMs: Int64(i))
+        }
+        setPending(Array(actions.prefix(2)))
+        expectBadge(2, text: "2")
+        setPending(actions)
+        expectBadge(120, text: "99+")
+
+        setPending([])
+        expectBadge(4, text: "4")
+        core.setNotices([])
+        model.accept(try core.snapshot())
+        expectBadge(0, text: "")
     }
 
     func testNotificationDeliveryPlannerSuppressesFocusedAndCoalescesBursts() {
@@ -308,20 +316,171 @@ final class InboxAndHandoffTests: XCTestCase {
         XCTAssertTrue(disabledPlan.deliverIDs.isEmpty)
     }
 
-    func testInboxFilterProjection() {
-        XCTAssertEqual(InboxFilterProjection.defaultFilter(pendingActionCount: 1, unreadCount: 5), .pending)
-        XCTAssertEqual(InboxFilterProjection.defaultFilter(pendingActionCount: 0, unreadCount: 2), .unread)
-        XCTAssertEqual(InboxFilterProjection.defaultFilter(pendingActionCount: 0, unreadCount: 0), .all)
-
+    func testInboxFiltersKeepExpiredActionsInNotificationHistory() {
         let notices = [
             AgentNoticeInfo(id: "1", hostId: "h1", sessionId: "s1", title: "Approve", kind: .attention, createdMs: 4, read: false, alerted: false, hostLabel: "studio"),
             AgentNoticeInfo(id: "2", hostId: "h1", sessionId: "s2", title: "Ask", kind: .question, createdMs: 3, read: true, alerted: true, hostLabel: "studio"),
             AgentNoticeInfo(id: "3", hostId: "h2", sessionId: "s3", title: "Done", kind: .completed, createdMs: 2, read: false, alerted: false, hostLabel: "mini"),
             AgentNoticeInfo(id: "4", hostId: "h2", sessionId: "s4", title: "Err", kind: .failed, createdMs: 1, read: false, alerted: false, hostLabel: "mini")
         ]
-        XCTAssertEqual(InboxFilterProjection.filteredNotices(notices, filter: .pending).map(\.id), ["1", "2", "4"])
-        XCTAssertEqual(InboxFilterProjection.filteredNotices(notices, filter: .unread).map(\.id), ["1", "3", "4"])
-        XCTAssertEqual(InboxFilterProjection.filteredNotices(notices, filter: .all).map(\.id), ["1", "2", "3", "4"])
+        let action = InboxPendingActionInfo(hostId: "h1", hostLabel: "studio", sessionId: "s1", sessionTitle: "Approve",
+                                            provider: "codex", kind: .approval, summary: "Review request", updatedMs: 5)
+        let active = InboxFilterProjection(pendingActions: [action], notices: notices)
+        XCTAssertEqual(active.rows(for: .pending), .pending([action]))
+        XCTAssertEqual(active.rows(for: .unread), .notices([notices[0], notices[2], notices[3]]))
+        XCTAssertEqual(active.rows(for: .all), .notices(notices))
+        XCTAssertEqual(InboxFilter.allCases.map { active.rows(for: $0).count }, [1, 3, 4])
+
+        let resolved = InboxFilterProjection(pendingActions: [], notices: notices)
+        XCTAssertEqual(resolved.rows(for: .pending), .pending([]))
+        XCTAssertEqual(InboxFilter.allCases.map { resolved.rows(for: $0).count }, [0, 3, 4])
+        XCTAssertEqual(InboxFilterProjection.noticeStatus(.question), tr("inbox_notice_question_history"))
+        XCTAssertEqual(InboxFilterProjection.noticeStatus(.attention), tr("inbox_notice_attention_history"))
+    }
+
+    func testEmptyInboxHasZeroRowsInEveryFilter() {
+        let empty = InboxFilterProjection(pendingActions: [], notices: [])
+        for filter in InboxFilter.allCases {
+            XCTAssertEqual(empty.rows(for: filter).count, 0)
+        }
+    }
+
+    func testInboxResolvesNotificationHarnessByHostAndSession() throws {
+        let core = try InboxCoreFixture()
+        var snapshot = try core.snapshot()
+        var remoteSession = try XCTUnwrap(snapshot.sessions.first)
+        remoteSession.provider = "claude"
+        snapshot.hostConnections = [
+            HostConnectionInfo(hostId: "h2", connection: .connected, terminalBackend: .none, resources: nil,
+                               sessions: [remoteSession], selectedSession: nil, providers: [], sessionSort: snapshot.sessionSort)
+        ]
+        var notice = AgentNoticeInfo(id: "notice", hostId: "h2", sessionId: "s1", title: "Done",
+                                    kind: .completed, createdMs: 1, read: true, alerted: true)
+        XCTAssertEqual(InboxFilterProjection.provider(for: notice, snapshot: snapshot), "claude")
+        notice.hostId = "h1"
+        XCTAssertEqual(InboxFilterProjection.provider(for: notice, snapshot: snapshot), "codex")
+        notice.hostId = "other-host"
+        XCTAssertNil(InboxFilterProjection.provider(for: notice, snapshot: snapshot))
+        notice.hostId = "h2"
+        notice.sessionId = "missing-session"
+        XCTAssertNil(InboxFilterProjection.provider(for: notice, snapshot: snapshot))
+    }
+
+    @MainActor
+    func testCompactInboxRendersPendingAndHistoryWithoutReadingNotices() async throws {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let notices = [
+            AgentNoticeInfo(id: "complete", hostId: "h1", sessionId: "s1", title: "Deploy staging completed",
+                            kind: .completed, createdMs: now - 90_000, read: false, alerted: true),
+            AgentNoticeInfo(id: "old-question", hostId: "h1", sessionId: "s1", title: "Staging configuration review",
+                            kind: .question, createdMs: now - 47_000_000, read: true, alerted: true,
+                            question: "Which environment should this deployment target?")
+        ] + (2..<200).map { index in
+            AgentNoticeInfo(id: "archived-\(index)", hostId: "h2", sessionId: "s2", title: "Completed job \(index)",
+                            kind: .completed, createdMs: now - 48_000_000 - Int64(index), read: true, alerted: true)
+        }
+        let core = try InboxCoreFixture()
+        core.setNotices(notices)
+        let notifier = MockSystemNotificationCenter()
+        let model = ClientModel(core: core, systemNotifications: notifier)
+        model.isWorkspaceSessionVisible = { _, _ in false }
+        model.accept(try core.snapshot())
+
+        let size = NSSize(width: 224, height: 320)
+        func page(_ filter: InboxFilter? = nil) -> some View {
+            let onOpen: (WorkspaceSessionKey, String?) -> Void = { _, _ in
+                XCTFail("Rendering the Inbox opened a session")
+            }
+            return Group {
+                if let filter {
+                    InboxView(model: model, initialFilter: filter, onOpenSession: onOpen)
+                } else {
+                    InboxView(model: model, onOpenSession: onOpen)
+                }
+            }
+            .id(filter)
+            .frame(width: size.width, height: size.height)
+            .background(SessionIslandStyle.background)
+            .preferredColorScheme(.dark)
+        }
+
+        let view = NSHostingView(rootView: page())
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.orderBack(nil)
+        defer { window.close() }
+
+        for _ in 0..<25 {
+            if model.notifications == notices { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(model.notifications, notices)
+        func renderedPage() throws -> Data {
+            view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(view.bounds.size, size)
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        }
+
+        try await Task.sleep(for: .milliseconds(50))
+        let openedByDefault = try renderedPage()
+        for filter in InboxFilter.allCases {
+            view.rootView = page(filter)
+            try await Task.sleep(for: .milliseconds(50))
+            let png = try renderedPage()
+            if filter == .pending {
+                XCTAssertEqual(openedByDefault, png, "An Inbox with only unread notices must open on Pending")
+            }
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = "compact-inbox-\(filter.id)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        view.rootView = page()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(try renderedPage(), openedByDefault, "Reopening the Inbox must return to Pending")
+        XCTAssertEqual(model.pendingActionCount, 0)
+        XCTAssertEqual(model.unreadCount, 1)
+        XCTAssertEqual(core.notifications(), notices)
+        XCTAssertTrue(core.calls.isEmpty)
+        XCTAssertEqual(notifier.removedAllCount, 0)
+
+        let projection = InboxFilterProjection(pendingActions: model.pendingActions, notices: model.notifications)
+        XCTAssertEqual(InboxFilter.allCases.map { projection.rows(for: $0).count }, [0, 1, 200])
+        try await verifyInboxFilterClicks(projection, width: size.width, in: window)
+    }
+
+    @MainActor
+    private func verifyInboxFilterClicks(_ projection: InboxFilterProjection, width: CGFloat, in window: NSWindow) async throws {
+        var clicks: [InboxFilter] = []
+        let size = NSSize(width: width, height: 56)
+        let strip = NSHostingView(rootView: InboxFilterStrip(projection: projection, selection: .all, compact: true) {
+            clicks.append($0)
+        }
+        .padding(.horizontal, 10)
+        .frame(width: size.width, height: size.height))
+        window.contentView = strip
+        window.setContentSize(size)
+        try await Task.sleep(for: .milliseconds(50))
+        strip.layoutSubtreeIfNeeded()
+        XCTAssertEqual(strip.bounds.size, size)
+
+        let choices = InboxFilter.allCases
+        for index in choices.indices {
+            let center = (CGFloat(index) + 0.5) / CGFloat(choices.count)
+            let point = strip.convert(NSPoint(x: strip.bounds.width * center, y: strip.bounds.midY), to: nil)
+            for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0
+                ))
+                window.sendEvent(event)
+            }
+        }
+        XCTAssertEqual(clicks, choices)
     }
 
     @MainActor
@@ -345,15 +504,15 @@ final class InboxAndHandoffTests: XCTestCase {
         }
         let notifier = MockSystemNotificationCenter()
         let model = ClientModel(core: core, systemNotifications: notifier)
-        var badges: [(Int, Int)] = []
         var focusRequests = 0
-        model.onBadgeChange = { badges.append(($0, $1)) }
         model.onRequestFocusWorkspace = { focusRequests += 1 }
         model.isWorkspaceSessionVisible = { _, _ in false }
 
         model.accept(try core.snapshot())
         try await Task.sleep(for: .milliseconds(80))
 
+        XCTAssertEqual(model.unreadCount, 1)
+        XCTAssertEqual(model.inboxBadgeCount, 1)
         XCTAssertEqual(notifier.delivered.count, 1)
         XCTAssertEqual(notifier.delivered[0].hostId, "h2")
         XCTAssertEqual(notifier.delivered[0].sessionId, "s2")
@@ -375,8 +534,9 @@ final class InboxAndHandoffTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertTrue(core.calls.contains(.markAllRead))
         XCTAssertEqual(notifier.removedAllCount, 1)
-        XCTAssertEqual(badges.last?.0, 0)
-        XCTAssertEqual(badges.last?.1, 0)
+        XCTAssertEqual(model.pendingActionCount, 0)
+        XCTAssertEqual(model.unreadCount, 0)
+        XCTAssertEqual(model.inboxBadgeCount, 0)
     }
 
     @MainActor

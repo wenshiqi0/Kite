@@ -42,7 +42,6 @@
 "clear_search" = "清除搜索";
 "session_no_preview" = "还没有消息，点击继续对话";
 "session_list_hint" = "连接机器后，新建会话或继续之前的对话。";
-"menu_bar_hint" = "收起面板后，Kite 继续在状态栏运行";
 "settings" = "设置";
 "close_window" = "关闭窗口";
 "edit_menu" = "编辑";
@@ -369,7 +368,9 @@
 "inbox_notifications" = "通知事件";
 "inbox_filter_pending" = "待处理";
 "inbox_filter_unread" = "未读";
-"inbox_filter_all" = "全部";
+"inbox_filter_all" = "全部通知";
+"inbox_notice_question_history" = "曾发出提问";
+"inbox_notice_attention_history" = "曾请求操作";
 "inbox_mark_all_read" = "全部已读";
 "inbox_pending_approval" = "待审批";
 "inbox_pending_question" = "待回答";
@@ -498,3 +499,25 @@
 "session_handoff_no_target_hosts" = "当前没有已连接的目标主机，请先连接至少一台主机。";
 "session_handoff_origin_badge" = "交接自 %@";
 "session_handoff_draft_ready" = "已交接并填入草稿，确认后可发送。";
+
+"session_island_display" = "显示器";
+"session_island_display_auto" = "自动（优先带刘海的显示器）";
+"session_island_jump" = "打开下一个进行中的会话（共 %ld 个）";
+"session_island_pin" = "固定面板";
+"session_island_unpin" = "取消固定";
+"session_island_collapse" = "收起面板";
+"session_island_all" = "活跃会话";
+"session_island_active_hint" = "进行中与待处理的会话";
+"session_island_running" = "进行中";
+"session_island_pending" = "待处理";
+"session_island_recent" = "最近";
+"session_island_allSessions" = "全部会话";
+"session_island_archived" = "已归档";
+"session_island_all_harnesses" = "全平台";
+"session_island_search" = "搜索会话或主机";
+"session_island_open_search" = "搜索会话（⌘F）";
+"session_island_close_search" = "清除并关闭搜索";
+"session_island_list_options" = "平台、排序、分组与归档";
+"session_island_just_now" = "刚刚";
+"session_island_inbox_counts" = "%ld 项待处理，%ld 条未读";
+"session_island_inbox_back_to_chat" = "返回会话";

@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     let host = LocalHostModel()
     private var startup: Task<Void, Never>?
     private var clipboard: Task<Void, Never>?
-    private var workspace: WorkspaceStatusItem?
+    private var workspace: SessionIslandController?
     private var desktopWindow: NSWindowController?
     private weak var workspaceBeforeDesktop: NSWindow?
     private var controlRoomWindow: NSWindowController?
@@ -27,24 +27,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         installMainMenu()
-        let statusItem = WorkspaceStatusItem(content: WorkspaceView(
-            model: model,
-            openDesktop: { [weak self] in self?.showDesktop() },
-            openLocalHost: { [weak self] in self?.showLocalHost() },
-            openSettings: { [weak self] in self?.showSettings() },
-            openDesktopOperate: { [weak self] in self?.showDesktopAndToggleOperate() },
-            openControlRoom: { [weak self] in self?.showControlRoom() }
-        ))
-        workspace = statusItem
-        model.onBadgeChange = { [weak statusItem] pending, unread in
-            statusItem?.updateBadge(pendingCount: pending, unreadCount: unread)
-        }
+        let island = sessionIsland()
         model.onRequestFocusWorkspace = { [weak self] in
             self?.focusWorkspace()
         }
         model.isWorkspaceSessionVisible = { [weak self] hostId, sessionId in
             guard let self,
                   self.workspace?.isWorkspaceFocused == true,
+                  self.model.navigationRequest == nil,
                   self.model.isViewingConversation else { return false }
             return self.model.snapshot?.selectedHost == hostId
                 && self.model.snapshot?.selectedSession == sessionId
@@ -55,11 +45,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             queue: .main
         ) { [weak self] note in
             MainActor.assumeIsolated {
-                guard (note.object as? NSWindow)?.identifier == WorkspaceStatusItem.windowID else { return }
+                guard (note.object as? NSWindow)?.identifier == SessionIslandController.windowID else { return }
                 self?.model.workspaceVisibilityChanged()
             }
         }
-        // These tasks belong to the app, so hiding the menu bar panel cannot
+        island.showCollapsed()
+        // These tasks belong to the app, so collapsing the island cannot
         // cancel initialization, connection recovery or clipboard monitoring.
         startup = Task {
             await model.initialize()
@@ -74,6 +65,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         clipboard = Task { await model.runClipboard() }
     }
 
+    func sessionIsland() -> SessionIslandController {
+        if let workspace { return workspace }
+        let island = SessionIslandController(content: WorkspaceView(
+            model: model,
+            openDesktop: { [weak self] in self?.showDesktop() },
+            openLocalHost: { [weak self] in self?.showLocalHost() },
+            openSettings: { [weak self] in self?.showSettings() },
+            openDesktopOperate: { [weak self] in self?.showDesktopAndToggleOperate() },
+            openControlRoom: { [weak self] in self?.showControlRoom() }
+        ))
+        workspace = island
+        return island
+    }
+
     func showDesktop() {
         if desktopWindow == nil {
             desktopWindow = makeWindow(title: tr("remote_desktop"), name: "KiteDesktop", size: NSSize(width: 1100, height: 740),
@@ -84,7 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         if desktopWindow?.window?.isKeyWindow != true {
             let keyWindow = NSApp.keyWindow
-            workspaceBeforeDesktop = keyWindow?.identifier == WorkspaceStatusItem.windowID && keyWindow?.isVisible == true ? keyWindow : nil
+            workspaceBeforeDesktop = keyWindow?.identifier == SessionIslandController.windowID && keyWindow?.isVisible == true ? keyWindow : nil
         }
         show(desktopWindow)
         model.startDesktop()
@@ -180,9 +185,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func show(_ controller: NSWindowController?) {
-        NSApp.activate(ignoringOtherApps: true)
-        controller?.showWindow(nil)
-        controller?.window?.makeKeyAndOrderFront(nil)
+        guard let window = controller?.window else { return }
+        workspace?.prepareToShowAuxiliaryWindow()
+        if !window.isKeyWindow || !window.isVisible { window.makeKeyAndOrderFront(nil) }
+        if !NSApp.isActive { NSApp.activate() }
     }
 
     private func installMainMenu() {
@@ -245,7 +251,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return true
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if workspace?.isWorkspaceFocused == true { model.workspaceVisibilityChanged() }
+    }
+
     func applicationDidResignActive(_ notification: Notification) { model.lostFocus() }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        focusWorkspace()
+        return false
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }

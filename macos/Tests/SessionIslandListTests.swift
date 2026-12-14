@@ -1,0 +1,531 @@
+import SwiftUI
+import XCTest
+@testable import Kite
+
+final class SessionIslandListTests: XCTestCase {
+    @MainActor
+    func testAlertsUseLivePendingActionsAndCompositeSessionKeys() throws {
+        let snapshot = try fixture()
+        let list = listing(snapshot)
+        XCTAssertEqual(list.rows(for: .all).map(\.id), [key("studio", "claude"), key("studio", "shared"), key("mini", "review"), key("mini", "shared")])
+        XCTAssertEqual(list.rows(for: .pending).map(\.id), [key("studio", "claude"), key("mini", "review")])
+        XCTAssertEqual(list.rows(for: .running).map(\.id), [key("studio", "shared"), key("mini", "shared")])
+        XCTAssertEqual(list.count(for: .all), 4)
+        XCTAssertEqual(list.runningCount, 2)
+        XCTAssertEqual(list.rows(for: .recent).first { $0.id == key("runner", "shared") }?.activity, .other)
+        XCTAssertEqual(list.rows(for: .recent).first { $0.id == key("runner", "shared") }?.connection, .disconnected)
+    }
+
+    @MainActor
+    func testRecentUsesLastActivityAndFiltersComposeWithSearchAndArchiveScope() throws {
+        let snapshot = try fixture()
+        let list = listing(snapshot)
+        XCTAssertEqual(list.rows(for: .recent).map(\.id), [
+            key("studio", "shared"), key("mini", "shared"), key("studio", "claude"),
+            key("mini", "review"), key("mini", "notes"), key("runner", "shared")
+        ])
+        XCTAssertEqual(list.rows(for: .allSessions).first?.id, key("mini", "notes"))
+        XCTAssertEqual(Set(list.providers), ["antigravity", "claude", "codex", "dsh", "ply"])
+
+        let brand = listing(snapshot, provider: "dsh", search: " DeepSeek ")
+        XCTAssertEqual(brand.query, "DeepSeek")
+        XCTAssertEqual(brand.rows(for: .allSessions).map(\.id), [key("mini", "review")])
+        XCTAssertEqual(brand.count(for: .pending), 1)
+        XCTAssertEqual(brand.count(for: .running), 0)
+        XCTAssertEqual(listing(snapshot, provider: "codex", search: "wen-mini").count(for: .allSessions), 0)
+        XCTAssertEqual(listing(snapshot, search: "wen-mini").rows(for: .allSessions).map(\.id), [
+            key("mini", "notes"), key("mini", "review"), key("mini", "shared"), key("mini", "child")
+        ])
+
+        let archived = listing(snapshot, archived: true, provider: "claude")
+        XCTAssertEqual(archived.rows(for: .allSessions).map(\.id), [key("mini", "archive")])
+        XCTAssertEqual(archived.count(for: .all), 0)
+        XCTAssertEqual(archived.runningCount, 0)
+        XCTAssertEqual(listing(snapshot, search: "引导文案").rows(for: .allSessions).map(\.id), [key("mini", "child")])
+    }
+
+    @MainActor
+    func testJumpWrapsAfterTheSelectedSessionAndDropsDisconnectedCandidates() throws {
+        var snapshot = try fixture()
+        let list = listing(snapshot)
+        let first = list.nextRunning(after: nil)
+        let second = list.nextRunning(after: first)
+        XCTAssertEqual(first, key("studio", "shared"))
+        XCTAssertEqual(second, key("mini", "shared"))
+        XCTAssertEqual(list.nextRunning(after: second), first)
+        XCTAssertEqual(list.nextRunning(after: key("runner", "shared")), first)
+        XCTAssertNil(listing(snapshot, provider: "ply").nextRunning(after: first))
+
+        snapshot.hostConnections[0].connection = .reconnecting
+        let reconnecting = listing(snapshot)
+        XCTAssertEqual(reconnecting.runningCount, 1)
+        XCTAssertEqual(reconnecting.nextRunning(after: first), second)
+        XCTAssertEqual(reconnecting.nextRunning(after: second), second)
+        XCTAssertEqual(reconnecting.rows(for: .pending).map(\.id), [key("mini", "review")])
+    }
+
+    @MainActor
+    func testSessionRowOpensFromItsTitleAndOuterPadding() async throws {
+        let row = try XCTUnwrap(listing(fixture()).rows(for: .running).first)
+        var opened: [WorkspaceSessionKey] = []
+        let size = NSSize(width: 320, height: 59)
+        let view = NSHostingView(rootView: SessionIslandRow(
+            model: ClientModel(), row: row, selected: false, searching: false, canHandoff: false,
+            open: { opened.append(row.id) }, handoff: {}, inspect: { _ in }
+        ).frame(width: size.width, height: size.height).preferredColorScheme(.dark))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.orderBack(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(100))
+        view.layoutSubtreeIfNeeded()
+        for point in [NSPoint(x: 95, y: 39), NSPoint(x: 309, y: 5)] {
+            try click(view.convert(point, to: nil), in: window)
+        }
+        XCTAssertEqual(opened, [row.id, row.id])
+    }
+
+    @MainActor
+    func testPreviewJumpOpensChatInTheSameIslandAndPreservesDraft() async throws {
+        var snapshot = try presentationFixture()
+        snapshot.selectedSession = "shared"
+        snapshot.sessions = snapshot.hostConnections[0].sessions
+        snapshot.conversationContext = "studio/shared"
+        let core = SessionIslandChatFixture(snapshot)
+        let model = ClientModel(core: core)
+        model.accept(snapshot)
+        let existingWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
+        let controller = SessionIslandController(content: WorkspaceView(
+            model: model, openDesktop: {}, openLocalHost: {}, openSettings: {}
+        ), animateTransitions: false)
+        controller.showCollapsed()
+        controller.showPreview()
+        let panel = try XCTUnwrap(NSApp.windows.compactMap { $0 as? SessionIslandPanel }.first {
+            !existingWindows.contains(ObjectIdentifier($0)) && $0.identifier == SessionIslandController.windowID
+        })
+        defer {
+            panel.identifier = nil
+            panel.close()
+            withExtendedLifetime(controller) {}
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        let content = try XCTUnwrap(panel.contentView)
+        content.layoutSubtreeIfNeeded()
+        XCTAssertEqual(panel.presentation, .preview)
+        XCTAssertFalse(model.isViewingConversation)
+        let workspace = try workspaceView(in: panel)
+        try clickFromWorkspaceTop(x: workspace.bounds.width - 204, down: 25, in: panel)
+        let editor = try await waitForComposer(in: panel)
+        let target = key("mini", "shared")
+        XCTAssertEqual(panel.presentation, .interactive)
+        XCTAssertEqual(core.opened, [target])
+        XCTAssertEqual(model.snapshot?.selectedHost, target.hostId)
+        XCTAssertEqual(model.snapshot?.selectedSession, target.sessionId)
+        XCTAssertEqual(model.selectedSession?.provider, "antigravity")
+        XCTAssertTrue(model.isViewingConversation)
+        XCTAssertEqual(model.chatEntries.count, 3)
+        XCTAssertTrue(editor.window === panel)
+
+        let draft = "请先把三段长视频的回归结果整理成表格。"
+        editor.insertText(draft, replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertEqual(model.draft, draft)
+        controller.collapseWorkspace(animated: false)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(panel.presentation, .collapsed)
+        XCTAssertNil(editor.window)
+        controller.showWorkspace()
+        let reopened = try await waitForComposer(in: panel)
+        XCTAssertTrue(panel.contentView === content)
+        XCTAssertTrue(reopened.window === panel)
+        XCTAssertTrue(model.isViewingConversation)
+        XCTAssertEqual(model.draft, draft)
+        XCTAssertEqual(reopened.string, draft)
+        XCTAssertEqual(core.opened, [target])
+        try attachSnapshot(content, name: "session-island-chat")
+    }
+
+    @MainActor
+    func testInlineInboxReturnsToSearchAndChatAndDoesNotReadTheHiddenConversation() async throws {
+        var snapshot = try presentationFixture()
+        snapshot.unreadCount = 2
+        let now = Int64(Date.now.timeIntervalSince1970 * 1000)
+        let notices = [
+            AgentNoticeInfo(id: "render-ready", hostId: "mini", sessionId: "shared",
+                            title: "字幕编辑器预览回归已完成", kind: .completed, createdMs: now - 360_000,
+                            read: false, alerted: true, hostLabel: "wen-mini"),
+            AgentNoticeInfo(id: "previous-question", hostId: "studio", sessionId: "shared",
+                            title: "会话面板键盘导航复查", kind: .question, createdMs: now - 2_700_000,
+                            read: false, alerted: true, question: "需要把搜索焦点移到标题吗？", hostLabel: "wen-h255"),
+            AgentNoticeInfo(id: "old-release", hostId: "runner", sessionId: "shared",
+                            title: "上周安装包检查结束", kind: .completed, createdMs: now - 7_200_000,
+                            read: true, alerted: true, hostLabel: "linux-dev")
+        ]
+        let core = SessionIslandChatFixture(snapshot, notices: notices)
+        let model = ClientModel(core: core)
+        model.accept(snapshot)
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        let controller = SessionIslandController(content: WorkspaceView(
+            model: model, openDesktop: {}, openLocalHost: {}, openSettings: {}
+        ), animateTransitions: false)
+        model.isWorkspaceSessionVisible = { [weak controller, weak model] host, session in
+            controller?.isWorkspaceFocused == true && model?.isViewingConversation == true
+                && model?.snapshot?.selectedHost == host && model?.snapshot?.selectedSession == session
+        }
+        controller.showWorkspace()
+        let panel = try XCTUnwrap(NSApp.windows.compactMap { $0 as? SessionIslandPanel }.first {
+            $0.identifier == SessionIslandController.windowID && !existing.contains(ObjectIdentifier($0))
+        })
+        defer {
+            panel.identifier = nil
+            panel.close()
+            withExtendedLifetime(controller) {}
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        let workspace = try workspaceView(in: panel)
+        let rootView = try XCTUnwrap(panel.contentView)
+        let childCount = panel.childWindows?.count ?? 0
+        XCTAssertFalse(textFields(in: workspace).contains { $0.isEditable })
+        try clickFromWorkspaceTop(x: workspace.bounds.width - 169, down: 25, in: panel)
+        try await Task.sleep(for: .milliseconds(100))
+        let searchField = try XCTUnwrap(textFields(in: workspace).first { $0.isEditable })
+        XCTAssertTrue(panel.makeFirstResponder(searchField))
+        let search = try XCTUnwrap(searchField.currentEditor() as? NSTextView)
+        search.insertText("字幕", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+        try await Task.sleep(for: .milliseconds(120))
+        let notificationsLoaded = core.notificationLoadCount
+        try clickFromWorkspaceTop(x: workspace.bounds.width - 134, down: 25, in: panel)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertGreaterThan(core.notificationLoadCount, notificationsLoaded)
+        XCTAssertTrue(panel.contentView === rootView)
+        XCTAssertEqual(panel.childWindows?.count ?? 0, childCount)
+        XCTAssertNil(panel.attachedSheet)
+        XCTAssertFalse(model.isViewingConversation)
+        try attachSnapshot(rootView, name: "session-island-inbox")
+
+        try clickFromWorkspaceTop(x: 29, down: 25, in: panel)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(textFields(in: workspace).contains { $0.stringValue == "字幕" })
+        XCTAssertFalse(model.isViewingConversation)
+        try clickFromWorkspaceTop(x: workspace.bounds.width - 204, down: 25, in: panel)
+        let composer = try await waitForComposer(in: panel)
+        let draft = "确认快捷预览的回归样本都已覆盖。"
+        XCTAssertTrue(panel.makeFirstResponder(composer))
+        composer.insertText(draft, replacementRange: NSRange(location: 0, length: 0))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.snapshot?.selectedHost, "mini")
+        XCTAssertTrue(model.isViewingConversation)
+        let reads = core.readCount
+
+        try clickFromWorkspaceTop(x: workspace.bounds.width - 112, down: 63, in: panel)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertFalse(model.isViewingConversation)
+        XCTAssertFalse(panel.firstResponder === composer)
+        XCTAssertEqual(core.readCount, reads)
+        let escape = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53
+        ))
+        panel.sendEvent(escape)
+        try await Task.sleep(for: .milliseconds(180))
+        XCTAssertTrue(model.isViewingConversation)
+        XCTAssertTrue(mountedComposer(in: panel.contentView, window: panel) === composer)
+        XCTAssertEqual(composer.string, draft)
+        XCTAssertEqual(model.draft, draft)
+        XCTAssertEqual(core.opened, [key("mini", "shared")])
+
+        try clickFromWorkspaceTop(x: 29, down: 25, in: panel)
+        try await Task.sleep(for: .milliseconds(120))
+        try clickFromWorkspaceTop(x: workspace.bounds.width - 29, down: 65, in: panel)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(textFields(in: workspace).contains { $0.isEditable })
+        let find = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber, context: nil, characters: "f", charactersIgnoringModifiers: "f",
+            isARepeat: false, keyCode: 3
+        ))
+        panel.sendEvent(find)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(textFields(in: workspace).first { $0.isEditable }?.stringValue, "")
+    }
+
+    @MainActor
+    private func workspaceView(in panel: NSWindow) throws -> NSView {
+        try XCTUnwrap(panel.contentViewController?.children.first?.viewIfLoaded)
+    }
+
+    @MainActor
+    private func clickFromWorkspaceTop(x: CGFloat, down: CGFloat, in panel: NSWindow) throws {
+        let workspace = try workspaceView(in: panel)
+        workspace.layoutSubtreeIfNeeded()
+        let y = workspace.isFlipped ? workspace.bounds.minY + down : workspace.bounds.maxY - down
+        try click(workspace.convert(NSPoint(x: workspace.bounds.minX + x, y: y), to: nil), in: panel)
+    }
+
+    @MainActor
+    private func textFields(in view: NSView) -> [NSTextField] {
+        if let field = view as? NSTextField { return [field] }
+        return view.subviews.flatMap { textFields(in: $0) }
+    }
+
+    @MainActor
+    private func click(_ point: NSPoint, in window: NSWindow) throws {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 0
+            ))
+            window.sendEvent(event)
+        }
+    }
+
+    @MainActor
+    private func waitForComposer(in window: NSWindow) async throws -> ComposerTextView {
+        for _ in 0..<40 {
+            window.contentView?.layoutSubtreeIfNeeded()
+            if let editor = mountedComposer(in: window.contentView, window: window) { return editor }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        return try XCTUnwrap(mountedComposer(in: window.contentView, window: window))
+    }
+
+    @MainActor
+    private func mountedComposer(in view: NSView?, window: NSWindow) -> ComposerTextView? {
+        if let editor = view as? ComposerTextView, editor.window === window { return editor }
+        return view?.subviews.lazy.compactMap { self.mountedComposer(in: $0, window: window) }.first
+    }
+
+    @MainActor
+    func testRendersTheSessionIslandInItsWindow() async throws {
+        let suite = "Kite.SessionIslandPresentation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ClientModel(defaults: defaults)
+        let snapshot = try presentationFixture()
+        model.accept(snapshot)
+        let existingWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
+        let controller = SessionIslandController(content: WorkspaceView(
+            model: model, openDesktop: {}, openLocalHost: {}, openSettings: {}
+        ), animateTransitions: false)
+        controller.showWorkspace()
+        let window = try XCTUnwrap(NSApp.windows.first {
+            !existingWindows.contains(ObjectIdentifier($0)) && $0.identifier == SessionIslandController.windowID && $0.isVisible
+        })
+        defer {
+            window.identifier = nil
+            window.close()
+            withExtendedLifetime(controller) {}
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        let view = try XCTUnwrap(window.contentView)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(view.bounds.width, 280)
+        XCTAssertGreaterThan(view.bounds.height, 440, "Recent includes the completed and disconnected fixture sessions")
+        try attachSnapshot(view, name: "session-island")
+        let fullHeight = window.frame.height
+        let top = window.frame.maxY
+        var shorter = snapshot
+        shorter.revision += 1
+        let visible = key("studio", "shared")
+        shorter.workspaceSessionOrder = [visible]
+        shorter.pendingActions = []
+        shorter.pendingActionCount = 0
+        for index in shorter.hostConnections.indices {
+            let host = shorter.hostConnections[index].hostId
+            shorter.hostConnections[index].sessions.removeAll {
+                key(host, $0.id) != visible
+            }
+        }
+        model.accept(shorter)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertLessThan(window.frame.height, fullHeight - 100)
+        XCTAssertEqual(window.frame.maxY, top, accuracy: 1)
+        view.layoutSubtreeIfNeeded()
+        try attachSnapshot(view, name: "session-island-one")
+        shorter.revision += 1
+        shorter.workspaceSessionOrder = []
+        for index in shorter.hostConnections.indices { shorter.hostConnections[index].sessions = [] }
+        model.accept(shorter)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertLessThan(window.frame.height, fullHeight - 100)
+        XCTAssertEqual(window.frame.maxY, top, accuracy: 1)
+    }
+
+    @MainActor
+    private func listing(_ snapshot: CoreSnapshot, archived: Bool = false, provider: String? = nil, search: String = "") -> SessionIslandList {
+        SessionIslandList(snapshot: snapshot, archived: archived, provider: provider, search: search, providerName: HarnessIcon.name(for:)) {
+            $0.host.localizedCaseInsensitiveContains($1)
+        }
+    }
+
+    private func key(_ host: String, _ session: String) -> WorkspaceSessionKey {
+        WorkspaceSessionKey(hostId: host, sessionId: session)
+    }
+
+    private func presentationFixture() throws -> CoreSnapshot {
+        var snapshot = try fixture()
+        snapshot.pendingActions = snapshot.pendingActions.filter {
+            ($0.hostId == "studio" && $0.kind == .question) || $0.hostId == "mini"
+        }
+        snapshot.pendingActionCount = UInt32(snapshot.pendingActions.count)
+        return snapshot
+    }
+
+    private func fixture() throws -> CoreSnapshot {
+        let core = try KiteCore(secretStore: SessionIslandFixtureSecrets(), observer: SessionIslandFixtureObserver())
+        var snapshot = try core.snapshot()
+        snapshot.initialized = true
+        snapshot.revision += 1
+
+        let now = Int64(Date.now.timeIntervalSince1970 * 1000)
+        func session(_ id: String, _ provider: String, _ title: String, _ preview: String, _ status: String, age: Int64) -> SessionInfo {
+            SessionInfo(id: id, provider: provider, title: title, preview: preview, cwd: nil, archived: false,
+                        updatedMs: now - age * 1000, agentId: nil, status: status, recorded: true,
+                        subagents: [], subagentsError: false)
+        }
+        func host(_ id: String, _ name: String) -> HostRecord {
+            HostRecord(id: id, host: name, port: 22, username: "fixture", terminalPath: nil, streamHost: nil, sunshinePort: 47989)
+        }
+        func action(_ host: HostRecord, _ session: SessionInfo, _ kind: InboxPendingActionKind) -> InboxPendingActionInfo {
+            InboxPendingActionInfo(hostId: host.id, hostLabel: host.host, sessionId: session.id, sessionTitle: session.title,
+                                   provider: session.provider, kind: kind, summary: session.preview, updatedMs: session.updatedMs)
+        }
+
+        let studio = host("studio", "wen-h255")
+        let mini = host("mini", "wen-mini")
+        let runner = host("runner", "linux-dev")
+        let codex = session("shared", "codex", "[验收] 会话列表与聊天切换", "已跑通会话导航，正在检查多屏和键盘焦点", "working", age: 12)
+        let claude = session("claude", "claude", "[待决] Sigma 挑战图改做 11 月回顾", "两版封面已完成，等你定下标题与主视觉", "question", age: 360)
+        let antigravity = session("shared", "antigravity", "[开发] 字幕编辑器快速预览", "已完成时间轴联动，正在回归长视频预览", "starting", age: 130)
+        let deepseek = session("review", "dsh", "[审阅] 媒体处理依赖升级", "申请读取变更记录并对比两份锁文件", "working", age: 720)
+        let notes = session("notes", "ply", "海外版演示脚本与字幕", "三段脚本和英文字幕已对齐，等下一轮彩排", "done", age: 2_520)
+        let offline = session("shared", "codex", "周五发布候选核对", "重新连接后继续检查安装包和版本说明", "question", age: 10_800)
+        var archive = session("archive", "claude", "已封存的试演记录", "归档预览", "done", age: 43_200)
+        archive.archived = true
+        var child = session("child", "ply", "核对引导文案", "页面用词检查", "working", age: 48)
+        child.delegatedChild = true
+
+        snapshot.hosts = [studio, mini, runner]
+        snapshot.hostConnections = [
+            HostConnectionInfo(hostId: studio.id, connection: .connected, terminalBackend: .herdrCore, resources: nil,
+                               sessions: [codex, claude], selectedSession: nil, providers: [], sessionSort: .title),
+            HostConnectionInfo(hostId: mini.id, connection: .connected, terminalBackend: .herdrCore, resources: nil,
+                               sessions: [antigravity, deepseek, notes, archive, child], selectedSession: nil,
+                               providers: [], sessionSort: .title),
+            HostConnectionInfo(hostId: runner.id, connection: .disconnected, terminalBackend: .none, resources: nil,
+                               sessions: [offline], selectedSession: nil, providers: [], sessionSort: .title)
+        ]
+        snapshot.workspaceSessionSort = .title
+        snapshot.workspaceSessionOrder = [
+            key("mini", "notes"), key("studio", "claude"), key("studio", "shared"), key("mini", "review"),
+            key("runner", "shared"), key("mini", "shared"), key("mini", "archive"), key("mini", "child")
+        ]
+        snapshot.pendingActions = [
+            action(studio, claude, .approval), action(studio, claude, .question),
+            action(mini, deepseek, .approval), action(runner, offline, .question)
+        ]
+        snapshot.pendingActionCount = 3
+        snapshot.selectedHost = studio.id
+        snapshot.connection = .connected
+        return snapshot
+    }
+
+    @MainActor
+    private func attachSnapshot(_ view: NSView, name: String) throws {
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("build/presentation")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try data.write(to: folder.appendingPathComponent("\(name).png"), options: .atomic)
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.png")
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}
+
+private final class SessionIslandFixtureSecrets: SecretStore, @unchecked Sendable {
+    func read(name: String) throws -> Data? { nil }
+    func write(name: String, value: Data) throws {
+        throw SecretStoreError.Failure(details: "Session island fixtures must not create identities")
+    }
+}
+
+private final class SessionIslandFixtureObserver: CoreObserver, @unchecked Sendable {
+    func stateChanged(snapshot: CoreSnapshot) {}
+}
+
+private final class SessionIslandChatFixture: KiteCore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: CoreSnapshot
+    private let notices: [AgentNoticeInfo]
+    private var opens: [WorkspaceSessionKey] = []
+    private var reads = 0
+    private var notificationLoads = 0
+
+    init(_ snapshot: CoreSnapshot, notices: [AgentNoticeInfo] = []) {
+        state = snapshot
+        self.notices = notices
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) { fatalError("The session-island fixture has no Rust handle") }
+
+    var opened: [WorkspaceSessionKey] { lock.withLock { opens } }
+    var readCount: Int { lock.withLock { reads } }
+    var notificationLoadCount: Int { lock.withLock { notificationLoads } }
+    override func snapshot() throws -> CoreSnapshot { lock.withLock { state } }
+    override func notifications() -> [AgentNoticeInfo] {
+        lock.withLock {
+            notificationLoads += 1
+            return notices
+        }
+    }
+    override func markSessionNotificationsRead(hostId: String, sessionId: String) async throws { lock.withLock { reads += 1 } }
+    override func acknowledgeNotifications(readIds: [String], alertedIds: [String]) async throws { lock.withLock { reads += readIds.count } }
+
+    override func openWorkspaceSession(hostId: String, sessionId: String) async throws {
+        try lock.withLock {
+            guard let workspace = state.hostConnections.first(where: { $0.hostId == hostId }),
+                  let session = workspace.sessions.first(where: { $0.id == sessionId }) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            opens.append(WorkspaceSessionKey(hostId: hostId, sessionId: sessionId))
+            let agent = "\(hostId)-agent"
+            state.selectedHost = hostId
+            state.selectedSession = sessionId
+            state.selectedAgent = agent
+            state.sessions = workspace.sessions
+            state.connection = workspace.connection
+            state.agents = [AgentInfo(id: agent, name: nil, agent: session.provider, title: nil, status: "idle", paneId: "fixture",
+                                      cwd: nil, canPause: false, launchPending: false, managedReady: true)]
+            state.providers = [ProviderInfo(id: session.provider, managedChat: true, models: true, attachments: true,
+                                             skills: false, usage: false, pause: false, terminal: true, release: true)]
+            state.conversationContext = "\(hostId)/\(sessionId)"
+            state.conversationAvailable = true
+            state.conversationRevision += 1
+            state.agentPause = .running
+            state.composer.ready = true
+            state.revision += 1
+        }
+    }
+
+    override func conversationSince(context: String, revision: UInt64) -> ConversationDeltaInfo {
+        guard context == "mini/shared" else {
+            return ConversationDeltaInfo(context: context, revision: revision, reset: false, edits: [])
+        }
+        let messages: [(ItemRole, String)] = [
+            (.user, "帮我检查字幕编辑器的快速预览。重点看跳转时间轴后，字幕能不能跟上画面。"),
+            (.assistant, "短视频的跳转已通过。我在 30 分钟样本中发现首帧有时会沿用上一条字幕，正在定位。"),
+            (.assistant, "已补上拖动时间轴后的刷新，接下来会用三段长视频复查。")
+        ]
+        let items = messages.enumerated().map { index, message in
+            ItemInfo(id: "preview-\(index)", role: message.0, blocks: [.text(text: message.1)], intermediate: false, origin: nil)
+        }
+        return ConversationDeltaInfo(context: context, revision: max(1, revision), reset: true,
+                                     edits: [ConversationEditInfo(at: 0, remove: 0, items: items)])
+    }
+}

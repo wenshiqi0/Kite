@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <!-- Original two-layer mark for Kite's Ply integration. -->
+  <defs>
+    <linearGradient id="ply" x1="22%" y1="16%" x2="85%" y2="100%">
+      <stop offset="0" stop-color="#E2FFEF"/>
+      <stop offset="1" stop-color="#94EDCF"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#ply)" d="M11.4 2.75a1.2 1.2 0 0 1 1.2 0l9.08 5.11a.64 .64 0 0 1 0 1.12l-9.08 5.1a1.2 1.2 0 0 1 -1.2 0l-9.08-5.1a.64 .64 0 0 1 0 -1.12z"/>
+  <path fill="#73DBC1" d="M2.2 11.31 11.4 16.5a1.2 1.2 0 0 0 1.2 0l9.2-5.19c.41-.23.92.07.92.54v3.17c0 .45-.24.86-.63 1.08l-9.49 5.35a1.2 1.2 0 0 1 -1.2 0L1.91 16.1a1.24 1.24 0 0 1 -.63 -1.08v-3.17c0-.47.51-.77.92-.54z"/>
+  <path fill="#4EBCAB" d="M12 16.66c.21 0 .42-.055.6-.16l9.2-5.19c.41-.23.92.07.92.54v3.17c0 .45-.24.86-.63 1.08l-9.49 5.35c-.18.105-.39.16-.6.16z"/>
+</svg>

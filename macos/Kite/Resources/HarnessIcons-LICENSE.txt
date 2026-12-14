@@ -1,0 +1,48 @@
+Kite macOS harness icons
+
+Codex, Claude, Antigravity, and DeepSeek use mark geometry adapted from
+Lobe Icons. The marks identify the corresponding harnesses in Kite.
+Their trademarks belong to their respective owners.
+
+Codex
+https://github.com/lobehub/lobe-icons/blob/master/src/Codex/components/Color.tsx
+Upstream blob dc5c69778956c4562fd97cf43f2fcf7a058ca9ca. Mark retained with an adjusted gradient.
+
+Claude
+https://github.com/lobehub/lobe-icons/blob/master/src/Claude/components/Mono.tsx
+Upstream blob 29c171b0826c5ce4cf78d7376e841b63b129a9ba. Mark recolored for the tile.
+
+Antigravity
+https://github.com/lobehub/lobe-icons/blob/master/src/Antigravity/components/Color.tsx
+Upstream blob b31f7315f0a77ee611ed3788a455a223e8a0171c. Mark retained with a simplified gradient.
+
+DeepSeek
+https://github.com/lobehub/lobe-icons/blob/master/src/DeepSeek/components/Mono.tsx
+Upstream blob 1cdb0898a5b051830f079d2f81040351412cbf3d. Mark recolored for the tile.
+
+Ply uses an original folded-layer mark created for Kite.
+
+Lobe Icons license
+https://github.com/lobehub/lobe-icons/blob/master/LICENSE
+
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

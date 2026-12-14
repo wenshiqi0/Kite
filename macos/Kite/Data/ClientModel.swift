@@ -175,7 +175,6 @@ final class ClientModel {
     let media = MediaReceiver()
     @ObservationIgnored private var core: KiteCore?
     @ObservationIgnored private let systemNotifications: SystemNotificationDelivering
-    @ObservationIgnored var onBadgeChange: ((Int, Int) -> Void)?
     @ObservationIgnored var onRequestFocusWorkspace: (() -> Void)?
     @ObservationIgnored var isWorkspaceSessionVisible: ((String, String) -> Bool)?
     @ObservationIgnored private(set) var isViewingConversation = false
@@ -460,13 +459,11 @@ final class ClientModel {
                 media.input.cancel()
             }
         }
-        let badgeChanged = snapshot?.pendingActionCount != next.pendingActionCount || snapshot?.unreadCount != next.unreadCount
         snapshot = next
         if changed { synchronizeConversation() }
         refreshChatPaneState()
         let enableInput = desktopOperating && NSApp.isActive && windowFocused
         if media.input.enabled != enableInput { media.input.enabled = enableInput }
-        if badgeChanged { onBadgeChange?(pendingActionCount, unreadCount) }
         if next.initialized && (lastNotificationRevision != next.notificationRevision
                                 || previousHost != next.selectedHost
                                 || previousSession != next.selectedSession) {

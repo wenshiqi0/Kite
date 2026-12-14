@@ -156,7 +156,7 @@ def package(app, output, version, commit, version_code):
         launcher.chmod(0o755)
         (stage / "README.txt").write_text(
             f"Kite {version} — macOS 14+, Apple Silicon\n\n"
-            "Mount the DMG, quit the installed Kite, then open Install Kite.command. Kite runs from the menu bar.\n"
+            "Mount the DMG, quit the installed Kite, then open Install Kite.command. Click the Kite icon at the top of the screen to open your sessions.\n"
             "Installation reuses this Mac's pinned signing certificate and Keychain helper. Existing SSH keys, hosts and trust records remain on this Mac.\n"
             "This package is not Developer ID signed or notarized. macOS may require allowing the installer in System Settings > Privacy & Security.\n\n"
             "First setup only: create or choose a persistent Code Signing certificate in Keychain Access, then run scripts/configure-signing.sh <certificate-SHA-1>.\n"

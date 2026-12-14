@@ -1,0 +1,177 @@
+import SwiftUI
+import XCTest
+@testable import Kite
+
+final class WorkspaceMoreMenuTests: XCTestCase {
+    @MainActor
+    func testMoreMenuTracksNativeSubmenuAcrossSnapshotsAndRunsActionsAfterClosing() async throws {
+        let core = try KiteCore(secretStore: MoreMenuSecrets(), observer: MoreMenuObserver())
+        var state = try core.snapshot()
+        state.initialized = true
+        state.connection = .connected
+        let delegate = AppDelegate()
+        let model = delegate.model
+        model.accept(state)
+        let controller = delegate.sessionIsland()
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        if !NSApp.isActive {
+            let active = expectation(forNotification: NSApplication.didBecomeActiveNotification, object: NSApp)
+            NSApp.activate()
+            await fulfillment(of: [active], timeout: 3)
+        }
+        controller.showCollapsed()
+        let window = try XCTUnwrap(NSApp.windows.first {
+            $0.identifier == SessionIslandController.windowID && !existing.contains(ObjectIdentifier($0))
+        })
+        defer {
+            window.identifier = nil
+            window.close()
+            withExtendedLifetime(delegate) {}
+        }
+        let sourceKey = expectation(forNotification: NSWindow.didBecomeKeyNotification, object: window)
+        controller.showWorkspace()
+        await fulfillment(of: [sourceKey], timeout: 3)
+        XCTAssertTrue(NSApp.isActive)
+        XCTAssertTrue(NSApp.keyWindow === window)
+        try await Task.sleep(for: .milliseconds(130))
+        let view = try XCTUnwrap(window.contentView)
+        view.layoutSubtreeIfNeeded()
+
+        let island = controller.controls
+        let firstDisplay = SessionIslandDisplayOption(id: try XCTUnwrap(island.currentDisplayID), name: "Built-in Display")
+        let otherDisplay = SessionIslandDisplayOption(id: .max, name: "External Display")
+        let extraDisplay = SessionIslandDisplayOption(id: .max - 1, name: "Another Display")
+        island.displayOptions = [firstDisplay, otherDisplay]
+        let selected = expectation(description: "Display action ran after tracking")
+        island.onSelectDisplay = { id in
+            XCTAssertEqual(id, otherDisplay.id)
+            island.selectedDisplayID = id
+            island.currentDisplayID = id
+            selected.fulfill()
+        }
+        defer { island.onSelectDisplay = nil }
+
+        let popup = try XCTUnwrap(morePopup(in: view))
+        let menu = try XCTUnwrap(popup.menu)
+        XCTAssertTrue(popup.pullsDown)
+        XCTAssertNotNil(popup.image)
+        XCTAssertGreaterThanOrEqual(popup.bounds.width, IconControl.hitSize)
+        XCTAssertGreaterThanOrEqual(popup.bounds.height, IconControl.hitSize)
+
+        var changed = state
+        changed.revision += 1
+        changed.connection = .failed
+        changed.failure = FailureInfo(kind: .hostKeyChanged, details: "Fixture key changed",
+                                      username: "fixture", trustedFingerprint: "old", presentedFingerprint: "new")
+        var cleared = changed
+        cleared.revision += 1
+        cleared.failure = nil
+        let snapshots = [changed, cleared]
+        let began = expectation(forNotification: NSMenu.didBeginTrackingNotification, object: menu)
+        let ended = expectation(forNotification: NSMenu.didEndTrackingNotification, object: menu)
+        let tracking = TrackingSequence()
+        let displayTimer = Timer(timeInterval: 0.10, repeats: true) { timer in
+            MainActor.assumeIsolated {
+                do {
+                    if tracking.items == nil {
+                        let chooser = try XCTUnwrap(menu.item(withTitle: tr("session_island_display")))
+                        let submenu = try XCTUnwrap(chooser.submenu)
+                        tracking.items = (
+                            chooser, submenu, try XCTUnwrap(submenu.item(withTitle: otherDisplay.name)),
+                            try XCTUnwrap(menu.item(withTitle: tr("open_desktop")))
+                        )
+                        XCTAssertEqual(submenu.item(withTitle: firstDisplay.name)?.state, .on)
+                        island.displayOptions.append(extraDisplay)
+                    }
+                    let items = try XCTUnwrap(tracking.items)
+                    view.layoutSubtreeIfNeeded()
+                    menu.update()
+                    XCTAssertTrue(self.morePopup(in: view) === popup)
+                    XCTAssertTrue(popup.menu === menu)
+                    XCTAssertTrue(menu.item(withTitle: tr("session_island_display")) === items.chooser)
+                    XCTAssertTrue(items.chooser.submenu === items.submenu)
+                    XCTAssertTrue(items.submenu.item(withTitle: otherDisplay.name) === items.display)
+                    XCTAssertNil(items.submenu.item(withTitle: extraDisplay.name))
+                    XCTAssertTrue(items.desktop.isEnabled)
+
+                    if snapshots.indices.contains(tracking.nextSnapshot) {
+                        let snapshot = snapshots[tracking.nextSnapshot]
+                        tracking.nextSnapshot += 1
+                        model.accept(snapshot)
+                        XCTAssertEqual(model.snapshot?.revision, snapshot.revision)
+                        return
+                    }
+                    items.submenu.performActionForItem(at: items.submenu.index(of: items.display))
+                    XCTAssertNil(island.selectedDisplayID)
+                } catch {
+                    XCTFail("The actively tracked display submenu was unavailable: \(error)")
+                    selected.fulfill()
+                }
+                timer.invalidate()
+                menu.cancelTrackingWithoutAnimation()
+            }
+        }
+        RunLoop.main.add(displayTimer, forMode: .eventTracking)
+        defer { displayTimer.invalidate() }
+        popup.performClick(nil)
+        await fulfillment(of: [began, ended, selected], timeout: 3)
+        XCTAssertEqual(island.currentDisplayID, otherDisplay.id)
+
+        let roomID = NSUserInterfaceItemIdentifier("KiteControlRoom")
+        let roomKey = expectation(forNotification: NSWindow.didBecomeKeyNotification, object: nil) { note in
+            (note.object as? NSWindow)?.identifier == roomID
+        }
+        let roomTimer = Timer(timeInterval: 0.10, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                defer { menu.cancelTrackingWithoutAnimation() }
+                let submenu = menu.item(withTitle: tr("session_island_display"))?.submenu
+                XCTAssertEqual(submenu?.item(withTitle: otherDisplay.name)?.state, .on)
+                XCTAssertEqual(submenu?.item(withTitle: firstDisplay.name)?.state, .off)
+                XCTAssertNotNil(submenu?.item(withTitle: extraDisplay.name))
+                XCTAssertEqual(menu.item(withTitle: tr("open_desktop"))?.isEnabled, false)
+                guard let room = menu.item(withTitle: tr("control_room_title")) else {
+                    XCTFail("The Control Room was unavailable in the reopened menu")
+                    return
+                }
+                menu.performActionForItem(at: menu.index(of: room))
+                XCTAssertFalse(NSApp.windows.contains { $0.identifier == roomID && $0.isVisible })
+            }
+        }
+        RunLoop.main.add(roomTimer, forMode: .eventTracking)
+        defer { roomTimer.invalidate() }
+        popup.performClick(nil)
+        await fulfillment(of: [roomKey], timeout: 3)
+        let auxiliary = try XCTUnwrap(NSApp.windows.first { $0.identifier == roomID })
+        defer { auxiliary.close() }
+        var later = cleared
+        later.revision += 1
+        later.agentOutput = "Another workspace update"
+        model.accept(later)
+        try await Task.sleep(for: .milliseconds(140))
+        XCTAssertTrue(auxiliary.isVisible)
+        XCTAssertTrue(NSApp.keyWindow === auxiliary)
+    }
+
+    @MainActor
+    private func morePopup(in view: NSView) -> NSPopUpButton? {
+        if let popup = view as? NSPopUpButton, popup.accessibilityLabel() == tr("more_actions") { return popup }
+        return view.subviews.lazy.compactMap { self.morePopup(in: $0) }.first
+    }
+
+    @MainActor
+    private final class TrackingSequence {
+        var nextSnapshot = 0
+        var items: (chooser: NSMenuItem, submenu: NSMenu, display: NSMenuItem, desktop: NSMenuItem)?
+    }
+}
+
+private final class MoreMenuSecrets: SecretStore, @unchecked Sendable {
+    func read(name: String) throws -> Data? { nil }
+    func write(name: String, value: Data) throws {
+        throw SecretStoreError.Failure(details: "Menu fixtures must not create identities")
+    }
+}
+
+private final class MoreMenuObserver: CoreObserver, @unchecked Sendable {
+    func stateChanged(snapshot: CoreSnapshot) {}
+}
