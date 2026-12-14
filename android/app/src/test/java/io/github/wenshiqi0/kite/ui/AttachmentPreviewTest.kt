@@ -31,4 +31,20 @@ class AttachmentPreviewTest {
         assertEquals(AttachmentPreviewKind.Other,attachmentPreviewKind("application/zip","archive.zip"))
         assertEquals("0:00",previewTime(-10));assertEquals("1:05",previewTime(65000))
     }
+
+    @Test fun svgWorksWithTypedAndOlderGenericAttachments() {
+        for ((mime, name) in listOf(
+            " Image/SVG+XML; charset=UTF-8" to "diagram",
+            "application/octet-stream" to "diagram.SVG",
+            "text/xml" to "diagram.svg",
+            "image/*" to "diagram.svg",
+        )) {
+            assertTrue(isSvgAttachment(mime, name))
+            assertEquals(AttachmentPreviewKind.Image, attachmentPreviewKind(mime, name))
+            assertEquals(Mark.Image, attachmentMark(mime, name))
+        }
+        assertFalse(isSvgAttachment("application/xml", "diagram.xml"))
+        assertEquals(AttachmentPreviewKind.Audio, attachmentPreviewKind("application/octet-stream", "voice.weba"))
+        assertEquals(AttachmentPreviewKind.Video, attachmentPreviewKind("application/ogg", "clip.ogv"))
+    }
 }

@@ -13,12 +13,12 @@ enum ChatAttachmentKind {
         let mime = chatAttachmentMIME(file.mime)
         let ext = (file.name as NSString).pathExtension.lowercased()
         let generic = mime.isEmpty || mime == "application/octet-stream"
-        if mime.hasPrefix("image/") || generic && ["png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "avif"].contains(ext) {
+        if isSVGChatAttachment(file) || mime.hasPrefix("image/") || generic && ["png", "jpg", "jpeg", "jfif", "webp", "gif", "bmp", "heic", "heif", "avif", "ico", "tif", "tiff"].contains(ext) {
             self = .image
-        } else if mime.hasPrefix("audio/") || generic && ["mp3", "m4a", "aac", "wav", "ogg", "opus", "flac", "amr"].contains(ext) {
-            self = .audio
-        } else if mime.hasPrefix("video/") || generic && ["mp4", "webm", "mov", "mkv", "m4v", "3gp"].contains(ext) {
+        } else if mime.hasPrefix("video/") || (generic || mime == "application/ogg") && ["mp4", "webm", "mov", "mkv", "m4v", "3gp", "3g2", "avi", "mpeg", "mpg", "ogv"].contains(ext) {
             self = .video
+        } else if mime.hasPrefix("audio/") || mime == "application/ogg" || generic && ["mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac", "amr", "aif", "aiff", "caf", "weba"].contains(ext) {
+            self = .audio
         } else if mime.hasPrefix("text/") || ["application/json", "application/xml", "application/yaml"].contains(mime)
                     || ["txt", "md", "log", "json", "yaml", "yml", "csv", "tsv", "xml", "html", "css", "js", "ts", "py", "rs", "kt", "sh", "toml", "ini", "conf"].contains(ext) {
             self = .text
@@ -40,6 +40,12 @@ enum ChatAttachmentKind {
 
 private func chatAttachmentMIME(_ value: String) -> String {
     (value.components(separatedBy: ";").first ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+}
+
+private func isSVGChatAttachment(_ file: AttachmentInfo) -> Bool {
+    let mime = chatAttachmentMIME(file.mime)
+    return mime == "image/svg+xml" || (file.name as NSString).pathExtension.lowercased() == "svg"
+        && ["", "application/octet-stream", "application/xml", "text/xml", "text/plain", "image/*"].contains(mime)
 }
 
 func isInlineChatAttachment(_ file: AttachmentInfo) -> Bool {
@@ -201,6 +207,7 @@ private struct ChatAttachmentThumbnail: View {
                             Image(decorative: image, scale: 1).resizable()
                                 .aspectRatio(contentMode: square ? .fill : .fit)
                                 .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+                                .background(isSVGChatAttachment(file) ? Color.white : Color.clear)
                         } else {
                             Label(file.name, systemImage: "photo").lineLimit(2).font(.caption)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -225,7 +232,7 @@ private struct ChatAttachmentThumbnail: View {
                     guard model.destination == target else { throw CancellationError() }
                     return try await model.loadChatAttachment(context: target.conversation, id: file.id)
                 }
-                let image = await decodeChatAttachmentImage(data, maxPixels: 720)
+                let image = await decodeChatAttachmentImage(data, file: file, maxPixels: 720)
                 try Task.checkCancellation()
                 guard model.destination == target else { return }
                 loaded = (request, .success(image))
@@ -274,9 +281,16 @@ final class ChatAttachmentThumbnailDownloads {
     }
 }
 
-private func decodeChatAttachmentImage(_ data: Data, maxPixels: Int) async -> CGImage? {
-    guard !Task.isCancelled,
-          let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+func decodeChatAttachmentImage(_ data: Data, file: AttachmentInfo, maxPixels: Int) async -> CGImage? {
+    guard !Task.isCancelled else { return nil }
+    let imageData: Data
+    if isSVGChatAttachment(file) {
+        guard let png = renderAttachmentSvg(bytes: data, maxPixels: UInt32(maxPixels)) else { return nil }
+        imageData = png
+    } else {
+        imageData = data
+    }
+    guard let source = CGImageSourceCreateWithData(imageData as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
     let options: [CFString: Any] = [
         kCGImageSourceCreateThumbnailFromImageAlways: true,
         kCGImageSourceCreateThumbnailWithTransform: true,
@@ -284,6 +298,19 @@ private func decodeChatAttachmentImage(_ data: Data, maxPixels: Int) async -> CG
         kCGImageSourceThumbnailMaxPixelSize: maxPixels
     ]
     return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+}
+
+private func chatAttachmentGIFAnimation(_ data: Data, file: AttachmentInfo) -> Data? {
+    guard chatAttachmentMIME(file.mime) == "image/gif" || (file.name as NSString).pathExtension.lowercased() == "gif",
+          let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+          let type = CGImageSourceGetType(source), type as String == UTType.gif.identifier,
+          let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let width = info[kCGImagePropertyPixelWidth] as? Int,
+          let height = info[kCGImagePropertyPixelHeight] as? Int,
+          (1...2048).contains(width), (1...2048).contains(height) else { return nil }
+    let frames = CGImageSourceGetCount(source)
+    guard frames > 1, frames <= 32_000_000 / (width * height) else { return nil }
+    return data
 }
 
 struct ChatAttachmentText {
@@ -353,7 +380,8 @@ private final class ChatAttachmentMediaFile {
         let manager = FileManager.default
         let directory = manager.temporaryDirectory.appendingPathComponent("kite-preview-\(UUID().uuidString)", isDirectory: true)
         try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let ext = UTType(mimeType: chatAttachmentMIME(file.mime))?.preferredFilenameExtension
+        let mime = chatAttachmentMIME(file.mime)
+        let ext = (["application/octet-stream", "application/ogg"].contains(mime) ? nil : UTType(mimeType: mime)?.preferredFilenameExtension)
             ?? (chatAttachmentSaveName(file.name) as NSString).pathExtension
         let validExtension = !ext.isEmpty && ext.utf8.count <= 12 && ext.utf8.allSatisfy {
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
@@ -383,7 +411,7 @@ private struct ChatAttachmentPreview: View {
     }
 
     private enum Content {
-        case image(CGImage), text(ChatAttachmentText), media(ChatAttachmentMediaFile), unsupported, failed
+        case image(CGImage, animation: Data?), text(ChatAttachmentText), media(ChatAttachmentMediaFile), unsupported, failed
     }
 
     var body: some View {
@@ -421,8 +449,9 @@ private struct ChatAttachmentPreview: View {
             }
         case .loaded(_, .unsupported):
             Label(tr("chat_attachment_unsupported"), systemImage: "doc").foregroundStyle(.secondary)
-        case .loaded(_, .image(let image)):
-            ChatAttachmentImagePreview(image: image, name: selection.file.name)
+        case .loaded(_, .image(let image, let animation)):
+            ChatAttachmentImagePreview(image: image, name: selection.file.name,
+                                       svg: isSVGChatAttachment(selection.file), animation: animation)
         case .loaded(_, .text(let value)):
             if value.text.isEmpty {
                 Text(tr("chat_attachment_empty_text")).foregroundStyle(.secondary)
@@ -467,7 +496,9 @@ private struct ChatAttachmentPreview: View {
         let kind = ChatAttachmentKind(file)
         switch kind {
         case .image:
-            if let image = await decodeChatAttachmentImage(data, maxPixels: 4096) { return .image(image) }
+            if let image = await decodeChatAttachmentImage(data, file: file, maxPixels: 4096) {
+                return .image(image, animation: chatAttachmentGIFAnimation(data, file: file))
+            }
         case .text:
             return .text(ChatAttachmentText(data: data))
         case .audio, .video:
@@ -518,6 +549,8 @@ private func writeChatAttachment(_ data: Data, to url: URL) async throws {
 private struct ChatAttachmentImagePreview: View {
     let image: CGImage
     let name: String
+    let svg: Bool
+    let animation: Data?
     @State private var zoom = CGFloat(1)
     @GestureState private var magnification = CGFloat(1)
 
@@ -530,8 +563,15 @@ private struct ChatAttachmentImagePreview: View {
                 let fit = min(viewport.width / width, viewport.height / height)
                 let scale = fit * min(8, max(1, zoom * magnification))
                 ScrollView([.horizontal, .vertical]) {
-                    Image(image, scale: 1, label: Text(verbatim: name)).resizable()
+                    Group {
+                        if let animation {
+                            ChatAttachmentAnimatedImage(data: animation).accessibilityLabel(name)
+                        } else {
+                            Image(image, scale: 1, label: Text(verbatim: name)).resizable()
+                        }
+                    }
                         .frame(width: width * scale, height: height * scale)
+                        .background(svg ? Color.white : Color.clear)
                         .frame(minWidth: viewport.width, minHeight: viewport.height)
                 }
                 .simultaneousGesture(MagnifyGesture()
@@ -546,6 +586,24 @@ private struct ChatAttachmentImagePreview: View {
                     .help(tr("chat_attachment_zoom_in")).accessibilityLabel(tr("chat_attachment_zoom_in")).disabled(zoom >= 8)
             }.buttonStyle(.borderless)
         }
+    }
+}
+
+private struct ChatAttachmentAnimatedImage: NSViewRepresentable {
+    let data: Data
+
+    func makeNSView(context: Context) -> NSImageView {
+        let view = NSImageView()
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.image = NSImage(data: data)
+        view.animates = true
+        return view
+    }
+
+    func updateNSView(_ view: NSImageView, context: Context) {}
+
+    static func dismantleNSView(_ view: NSImageView, coordinator: Void) {
+        view.animates = false
     }
 }
 

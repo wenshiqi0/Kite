@@ -564,11 +564,15 @@ internal sealed class MainWindow : Window
     {
         // Preserve unchanged rows and the reader's scroll position. The ListBox virtualizes controls.
         int prefix = 0;
-        while (prefix < messages.Count && prefix < conversation.Items.Count && messages[prefix].Item.GetRawText() == conversation.Items[prefix].GetRawText()) ++prefix;
+        while (prefix < messages.Count && prefix < conversation.Items.Count && messages[prefix].Context == conversation.Context && messages[prefix].Item.GetRawText() == conversation.Items[prefix].GetRawText()) ++prefix;
         int oldCount = messages.Count;
         bool follow = oldCount == 0 || FindScroll(chat) is { } scroll && scroll.VerticalOffset >= scroll.ScrollableHeight - 2;
         while (messages.Count > prefix) messages.RemoveAt(messages.Count - 1);
-        foreach (var item in conversation.Items.Skip(prefix)) { string origin = conversation.Context; messages.Add(new ChatRow(item, (id, name) => SaveAttachment(origin, id, name), origin)); }
+        foreach (var item in conversation.Items.Skip(prefix))
+        {
+            string origin = conversation.Context;
+            messages.Add(new ChatRow(item, file => OpenAttachment(origin, file), origin));
+        }
         if (follow && messages.Count > 0) chat.ScrollIntoView(messages[^1]);
     }
     private static ScrollViewer? FindScroll(DependencyObject parent) { for (int n = 0; n < VisualTreeHelper.GetChildrenCount(parent); n++) { var child = VisualTreeHelper.GetChild(parent, n); if (child is ScrollViewer scroll) return scroll; if (FindScroll(child) is { } found) return found; } return null; }
@@ -1074,10 +1078,21 @@ internal sealed class MainWindow : Window
         string host = HostId, agent = AgentId; var dialog = new OpenFileDialog { Multiselect = true, Title = "添加附件" }; if (dialog.ShowDialog(this) != true) return;
         foreach (string path in dialog.FileNames) { string mime = Path.GetExtension(path).ToLowerInvariant() switch { ".png" => "image/png", ".jpg" or ".jpeg" => "image/jpeg", ".webp" => "image/webp", ".wav" => "audio/wav", ".mp3" => "audio/mpeg", ".txt" or ".md" => "text/plain", _ => "application/octet-stream" }; await Core.Call(new { op = "upload_attachment", host_id = host, agent_id = agent, local_path = path, name = Path.GetFileName(path), mime, retry_id = (string?)null }); }
     }
-    private async Task SaveAttachment(string origin, string id, string name)
+    private async Task OpenAttachment(string origin, ChatAttachmentFile file)
     {
-        var dialog = new SaveFileDialog { FileName = Path.GetFileName(name), Title = "保存附件" }; if (dialog.ShowDialog(this) != true) return;
-        string path = dialog.FileName; var value = await Core.Call(new { op = "attachment", context = origin, id }); await File.WriteAllBytesAsync(path, Convert.FromBase64String(value.Text()));
+        if (origin != conversation.Context) return;
+        async Task<byte[]> Load()
+        {
+            var value = await Core.Call(new { op = "attachment", context = origin, id = file.Id });
+            return Convert.FromBase64String(value.Text());
+        }
+
+        if (file.Kind == AttachmentPreviewKind.Other)
+        {
+            await ChatAttachmentPreview.Save(this, file.Name, Load);
+            return;
+        }
+        new ChatAttachmentPreview(file, Load) { Owner = this }.ShowDialog();
     }
     private Task OpenControlRoom()
     {

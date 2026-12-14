@@ -7,7 +7,7 @@ using System.Windows.Media;
 
 namespace Kite;
 
-internal sealed record ChatRow(JsonElement Item, Func<string, string, Task>? Save, string Context);
+internal sealed record ChatRow(JsonElement Item, Func<ChatAttachmentFile, Task>? OpenAttachment, string Context);
 
 public sealed class ChatItemControl : ContentControl
 {
@@ -45,9 +45,10 @@ public sealed class ChatItemControl : ContentControl
             var file = block.Field("Attachment").Field("file");
             if (file.ValueKind == JsonValueKind.Object)
             {
-                string id = file.Text("id"), name = file.Text("name");
-                if (row.Save is { } save) panel.Children.Add(Ui.Button("↓ " + name, () => save(id, name)));
-                else panel.Children.Add(Ui.Label(name, 12, Ui.Muted));
+                var attachment = new ChatAttachmentFile(file.Text("id"), file.Text("name"), file.Text("mime"));
+                if (row.OpenAttachment is { } open)
+                    panel.Children.Add(Ui.Button((attachment.Kind == AttachmentPreviewKind.Other ? "↓ " : "") + attachment.Name, () => open(attachment)));
+                else panel.Children.Add(Ui.Label(attachment.Name, 12, Ui.Muted));
             }
             var reply = block.Field("QuestionReply").Field("reply");
             if (reply.ValueKind == JsonValueKind.Object) panel.Children.Add(Markdown(reply.Text("question") + "\n\n" + reply.Text("answer")));

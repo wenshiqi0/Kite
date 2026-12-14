@@ -178,6 +178,51 @@ class WorkspaceRefinementPresentationTest {
             }
         } finally { directory.deleteRecursively() }
     }
+    @Test fun svgRendersInChatAndOpensTheImagePreview() {
+        val context = test.targetContext
+        val conversation = "owned-svg-preview"
+        fun sha(bytes: ByteArray) = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val directory = File(context.filesDir, "message-attachments/${sha(conversation.toByteArray())}").apply { mkdirs() }
+        val bytes = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 40">
+            <style>.diagram { fill: #d73162 }</style>
+            <path class="diagram" d="M0 0h80v40H0z"/>
+            <text x="8" y="24" fill="white">Kite SVG</text>
+        </svg>""".toByteArray()
+        val file = AttachmentInfo("5".repeat(32), "owned-diagram.SVG", "application/octet-stream", bytes.size.toULong(), false)
+        File(directory, file.id).writeBytes(bytes)
+        File(directory, "${file.id}.sha256").writeText(sha(bytes))
+        fun coloredPixels(): Int {
+            val capture = test.uiAutomation.takeScreenshot()
+            try {
+                val pixels = IntArray(capture.width * capture.height)
+                capture.getPixels(pixels, 0, capture.width, 0, 0, capture.width, capture.height)
+                return pixels.count { it == android.graphics.Color.rgb(215, 49, 98) }
+            } finally { capture.recycle() }
+        }
+        try {
+            overlay({
+                val activity = LocalActivity.current as MainActivity
+                val vm = androidx.compose.runtime.remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+                Column(Modifier.fillMaxWidth().safeDrawingPadding().padding(12.dp)) {
+                    MessageAttachments(vm, listOf(file), {}, {}, conversation)
+                }
+            }) {
+                waitFor("SVG renders in the chat image grid") { find(description = file.name) != null && coloredPixels() > 1000 }
+                val thumbnailPixels = coloredPixels()
+                val thumbnail = requireNotNull(find(description = file.name))
+                assertTrue(actionNode(thumbnail, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                waitFor("SVG renders at full preview size") {
+                    find(text = context.getString(R.string.attachment_save))?.isEnabled == true && coloredPixels() > thumbnailPixels
+                }
+                screenshot("svg-attachment-preview.png")
+                assertArrayEquals(bytes, File(directory, file.id).readBytes())
+                val close = requireNotNull(find(text = context.getString(R.string.dismiss)))
+                assertTrue(actionNode(close, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                waitFor("SVG preview closes") { find(text = context.getString(R.string.attachment_save)) == null }
+            }
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun nativeAudioVideoAndTextAttachmentsOpenWithoutAutoplay() {
         // MediaController is a separate native window above the Compose dialog.
         val service = test.uiAutomation.serviceInfo
