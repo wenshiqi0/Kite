@@ -176,11 +176,15 @@ internal fun AssociatedTasks(
                             val roleLabel = subagentRoleLabel(task.role, task.label)
                             val source = listOfNotNull(
                                 task.machine,
-                                task.provider?.let { providerLabel(it) },
                                 roleLabel,
                                 task.task.takeIf { task.sessionId != null && it.isNotBlank() },
                             ).joinToString(" · ")
-                            if (source.isNotEmpty()) Text(source, fontSize = 10.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (task.provider != null || source.isNotEmpty()) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    task.provider?.let { HarnessIcon(it, Modifier.size(14.dp)) }
+                                    if (source.isNotEmpty()) Text(source, fontSize = 10.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
                             if (task.name.isNotBlank() && task.name != associatedTaskTitle(task)) Text(task.name, fontSize = 10.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         SessionStatusBadge(sessionStatus(if (failed && task.sessionId == null && task.status in listOf("working", "blocked", "question", "starting")) "unknown" else task.status, task.connected ?: connected))

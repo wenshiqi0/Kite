@@ -231,7 +231,8 @@ private fun SessionDrawerRow(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(sessionTitle(session), fontSize = 14.sp, fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Text(providerLabel(session.provider) + " · " + host.host, fontSize = 10.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    HarnessIcon(session.provider, Modifier.size(15.dp))
+                    Text(host.host, fontSize = 10.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     SessionStatusBadge(sessionStatus(status, connected))
                 }
                 session.gitWorkspace?.let { ws ->
@@ -360,14 +361,17 @@ internal fun sessionSortLabel(order: SessionSortOrder): Int = when (order) {
 }
 
 @Composable
+internal fun sessionStatusColor(status: SessionStatus) = when (status) {
+    SessionStatus.Running, SessionStatus.Starting -> KiteColors.Accent
+    SessionStatus.Question, SessionStatus.Attention, SessionStatus.Paused -> KiteColors.Warning
+    SessionStatus.Completed -> KiteColors.Success
+    SessionStatus.Failed -> MaterialTheme.colorScheme.error
+    else -> KiteColors.Muted
+}
+
+@Composable
 internal fun SessionStatusBadge(status: SessionStatus) {
-    val color = when (status) {
-        SessionStatus.Running, SessionStatus.Starting -> KiteColors.Accent
-        SessionStatus.Question, SessionStatus.Attention, SessionStatus.Paused -> KiteColors.Warning
-        SessionStatus.Completed -> KiteColors.Success
-        SessionStatus.Failed -> MaterialTheme.colorScheme.error
-        else -> KiteColors.Muted
-    }
+    val color = sessionStatusColor(status)
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Box(Modifier.size(6.dp).background(color, RoundedCornerShape(3.dp)))
         Text(stringResource(status.label), fontSize = 10.sp, color = color)

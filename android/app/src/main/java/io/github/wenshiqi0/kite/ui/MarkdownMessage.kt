@@ -62,6 +62,32 @@ import org.commonmark.node.Paragraph
 /** Presentation only: original Markdown remains in the shared message history. */
 @Composable
 fun MarkdownMessage(text: String, modifier: Modifier = Modifier, color: Color = KiteColors.Text, size: Float = 16f, streaming: Boolean = false, attachments: List<AttachmentInfo> = emptyList(), onInspect: () -> Unit = {}, onAttachmentClick: (AttachmentInfo) -> Unit = {}) {
+    val context = LocalContext.current
+    // Split only parsed GFM tables. Literal pipes, code fences and links stay in
+    // the normal Markwon rendering and never become separate chat messages.
+    val rendered = if ('|' in text && '\n' in text) {
+        remember(context, text, streaming) { displayMarkdown(MarkdownRenderer.get(context), text, streaming) }
+    } else null
+    val parsed = remember(context, rendered) { rendered?.let { MarkdownRenderer.get(context).toMarkdown(it) } }
+    if (parsed != null && hasMarkdownTable(parsed)) {
+        MarkdownWithTables(parsed, modifier, color, size, attachments, onInspect, onAttachmentClick)
+    } else {
+        MarkdownBody(text, parsed, modifier, color, size, streaming, attachments, onInspect, onAttachmentClick)
+    }
+}
+
+@Composable
+internal fun MarkdownBody(
+    text: String,
+    parsed: Spanned?,
+    modifier: Modifier,
+    color: Color,
+    size: Float,
+    streaming: Boolean,
+    attachments: List<AttachmentInfo>,
+    onInspect: () -> Unit,
+    onAttachmentClick: (AttachmentInfo) -> Unit,
+) {
     AndroidView(
         factory = { MarkdownTextView(it) },
         onReset = { it.resetForReuse() },
@@ -69,10 +95,20 @@ fun MarkdownMessage(text: String, modifier: Modifier = Modifier, color: Color = 
             if (it.currentTextColor != color.toArgb()) it.setTextColor(color.toArgb())
             it.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
             it.onInspect = onInspect
-            it.bind(text, streaming, attachments, onAttachmentClick)
+            if (parsed != null) it.bindParsed(parsed, attachments, onAttachmentClick)
+            else it.bind(text, streaming, attachments, onAttachmentClick)
         },
         modifier = modifier,
     )
+}
+
+private fun displayMarkdown(markdown: Markwon, value: String, streaming: Boolean): String {
+    val display = normalizeCjkStrong(value)
+    val tail = display.substringAfterLast("\n\n")
+    // Stabilize a leading strong span during delivery without altering code blocks.
+    val partialStrong = streaming && tail.startsWith("**") && tail.length > 2 &&
+        !tail[2].isWhitespace() && tail.indexOf("**", 2) < 0 && markdown.parse(display).lastChild is Paragraph
+    return if (partialStrong) display + "**" else display
 }
 
 /** Styled control labels keep their parent's selection action and original wire value. */
@@ -107,6 +143,7 @@ class MarkdownTextView(context: Context) : TextView(context) {
     private var widthLimit = 0
     private var source: String? = null
     private var renderedSource: String? = null
+    private var boundSpans: Spanned? = null
     private var streaming = false
     private var attachments = emptyList<AttachmentInfo>()
     private var onAttachmentClick: (AttachmentInfo) -> Unit = {}
@@ -138,22 +175,31 @@ class MarkdownTextView(context: Context) : TextView(context) {
         if (source == value && streaming == inProgress) return
         source = value
         streaming = inProgress
-        val display=normalizeCjkStrong(value)
-        val tail=display.substringAfterLast("\n\n")
-        // Stabilize a leading strong span during delivery. Code blocks and
-        // escaped/literal markers keep their original CommonMark behavior.
-        val partialStrong=inProgress && tail.startsWith("**") && tail.length>2 && !tail[2].isWhitespace() && tail.indexOf("**",2)<0 && markdown.parse(display).lastChild is Paragraph
-        val rendered = if (partialStrong) display + "**" else display
+        val rendered = displayMarkdown(markdown, value, inProgress)
         // The response phase can change while the visible Markdown stays identical.
         // Retain the selectable text and its layout across those updates.
         if (renderedSource == rendered) return
-        val parsed = markdown.toMarkdown(rendered)
+        boundSpans = null
+        applyMarkdown(markdown.toMarkdown(rendered))
+        renderedSource = rendered
+    }
+
+    internal fun bindParsed(parsed: Spanned, files: List<AttachmentInfo>, onFileClick: (AttachmentInfo) -> Unit) {
+        attachments = files
+        onAttachmentClick = onFileClick
+        if (boundSpans === parsed) return
+        source = null
+        renderedSource = null
+        boundSpans = parsed
+        applyMarkdown(parsed)
+    }
+
+    private fun applyMarkdown(parsed: Spanned) {
         tableRows = parsed.getSpans(0, parsed.length, MarkdownTableRow::class.java)
         // setText can immediately lay out the new spans. Use the previous constraint,
         // since the last message in this recycled view may have been a single word.
         if (tableRows.isNotEmpty() && widthLimit > 0) measureTables()
         markdown.setParsedMarkdown(this, parsed)
-        renderedSource = rendered
         (text as? Spanned)?.let { body ->
             body.getSpans(0, body.length, CompactCodeSpan::class.java).forEach { it.drawCompactBackground = true }
         }

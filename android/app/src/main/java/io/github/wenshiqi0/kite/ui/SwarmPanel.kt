@@ -351,8 +351,6 @@ private fun SwarmPanelHeader(
     onClose: () -> Unit,
     onRefresh: () -> Unit,
 ) {
-    val closeDesc = stringResource(if (splitMode) R.string.swarm_collapse_panel else R.string.swarm_close_panel)
-    val refreshDesc = stringResource(R.string.swarm_refresh)
     val readySnap = snapshot?.takeIf { it.status == SwarmStatusInfo.READY }
     val ready = readySnap != null
     val active = readySnap?.counts?.active?.toInt() ?: 0
@@ -360,6 +358,46 @@ private fun SwarmPanelHeader(
     val killed = readySnap?.counts?.killed?.toInt() ?: 0
     val finished = readySnap?.finished == true
 
+    val meta = if (readySnap != null) {
+        val countsText = if (killed > 0) {
+            stringResource(R.string.swarm_meta_counts_with_killed, active, waiting, killed)
+        } else {
+            stringResource(R.string.swarm_meta_counts, active, waiting)
+        }
+        buildString {
+            append(countsText)
+            if (readySnap.currentMember.isNotBlank()) {
+                append(" · ")
+                append(stringResource(R.string.swarm_meta_you, readySnap.currentMember))
+            }
+        }
+    } else null
+    SwarmHeader(
+        title = readySnap?.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.swarm_panel_title),
+        meta = meta,
+        working = ready && active > 0 && !finished,
+        splitMode = splitMode,
+        onClose = onClose,
+        loading = loading,
+        onRefresh = onRefresh,
+    ) {
+        SwarmLiveBadge(ready = ready, finished = finished, failed = snapshot == null && error != null)
+    }
+}
+
+@Composable
+internal fun SwarmHeader(
+    title: String,
+    meta: String?,
+    working: Boolean,
+    splitMode: Boolean,
+    onClose: () -> Unit,
+    loading: Boolean = false,
+    onRefresh: (() -> Unit)? = null,
+    badge: @Composable () -> Unit = {},
+) {
+    val closeDesc = stringResource(if (splitMode) R.string.swarm_collapse_panel else R.string.swarm_close_panel)
+    val refreshDesc = stringResource(R.string.swarm_refresh)
     Column(Modifier.fillMaxWidth().background(KiteColors.Surface)) {
         Row(
             modifier = Modifier
@@ -376,14 +414,14 @@ private fun SwarmPanelHeader(
             }
             SwarmBeeSprite(
                 name = "coordinator",
-                state = if (ready && active > 0 && !finished) BeeVisualState.Working else BeeVisualState.Waiting,
+                state = if (working) BeeVisualState.Working else BeeVisualState.Waiting,
                 width = 28.dp,
             )
             Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = readySnap?.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.swarm_panel_title),
+                        text = title,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = KiteColors.Text,
@@ -391,21 +429,9 @@ private fun SwarmPanelHeader(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    SwarmLiveBadge(ready = ready, finished = finished, failed = snapshot == null && error != null)
+                    badge()
                 }
-                if (readySnap != null) {
-                    val countsText = if (killed > 0) {
-                        stringResource(R.string.swarm_meta_counts_with_killed, active, waiting, killed)
-                    } else {
-                        stringResource(R.string.swarm_meta_counts, active, waiting)
-                    }
-                    val meta = buildString {
-                        append(countsText)
-                        if (readySnap.currentMember.isNotBlank()) {
-                            append(" · ")
-                            append(stringResource(R.string.swarm_meta_you, readySnap.currentMember))
-                        }
-                    }
+                if (meta != null) {
                     Text(
                         text = meta,
                         fontSize = 11.sp,
@@ -421,7 +447,7 @@ private fun SwarmPanelHeader(
                     strokeWidth = 1.8.dp,
                     color = KiteColors.Accent,
                 )
-            } else {
+            } else if (onRefresh != null) {
                 IconButton(
                     onClick = onRefresh,
                     modifier = Modifier.semantics { contentDescription = refreshDesc },
@@ -456,7 +482,7 @@ private fun SwarmLiveBadge(ready: Boolean, finished: Boolean, failed: Boolean = 
 }
 
 @Composable
-private fun SwarmCenteredState(
+internal fun SwarmCenteredState(
     title: String,
     body: String,
     watching: Boolean,
@@ -512,10 +538,10 @@ private fun SwarmCenteredState(
 }
 
 @Composable
-private fun SwarmTabRow(
+internal fun SwarmTabRow(
     selected: SwarmTab,
     alertCount: Int,
-    messageCount: Int,
+    messageCount: Int?,
     memberCount: Int,
     onSelect: (SwarmTab) -> Unit,
 ) {
@@ -534,7 +560,7 @@ private fun SwarmTabRow(
             onClick = { onSelect(SwarmTab.Overview) },
             modifier = Modifier.weight(1f),
         )
-        SwarmTabButton(
+        if (messageCount != null) SwarmTabButton(
             label = stringResource(R.string.swarm_tab_board),
             badge = if (messageCount > 0) messageCount.toString() else null,
             badgeWarn = false,
@@ -581,6 +607,7 @@ private fun SwarmTabButton(
                 Text(
                     text = badge,
                     fontSize = 10.sp,
+                    lineHeight = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (badgeWarn) KiteColors.Warning else KiteColors.Muted,
                     modifier = Modifier
@@ -828,7 +855,7 @@ private fun SwarmGoalProgressCard(snapshot: SwarmSnapshotInfo) {
 }
 
 @Composable
-private fun SwarmProgressRing(done: Int, total: Int, running: Int) {
+internal fun SwarmProgressRing(done: Int, total: Int, running: Int) {
     val safeTotal = total.coerceAtLeast(1)
     val doneFrac = (done.toFloat() / safeTotal).coerceIn(0f, 1f)
     val runFrac = (running.toFloat() / safeTotal).coerceIn(0f, 1f - doneFrac)

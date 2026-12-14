@@ -173,6 +173,10 @@
     <string name="clipboard_sync_description">操作远端桌面时，在本机与当前主机之间自动同步复制的文本。</string>
     <string name="clipboard_sync_unavailable">剪贴板暂不可用，恢复连接后会自动重试。</string>
     <string name="approval_original">请求原文</string>
+    <string name="table_expand">查看完整表格</string>
+    <string name="table_size">%1$d 行 · %2$d 列</string>
+    <string name="table_scroll_hint">左右滑动查看更多列</string>
+    <string name="chat_show_title">查看完整标题</string>
     <string name="more_actions">更多操作</string>
     <string name="compose_add">添加附件或 Skill</string>
     <string name="skills_title">选择 Skills</string>
@@ -284,6 +288,11 @@
     <string name="tool_group_failed">%1$d 次失败</string>
     <string name="expand_tool_group">展开 %1$d 次工具调用</string>
     <string name="collapse_tool_group">收起 %1$d 次工具调用</string>
+    <string name="tool_mcp_action">调用外部工具</string>
+    <string name="tool_desktop_screenshot">获取桌面截图</string>
+    <string name="tool_desktop_click">点击桌面</string>
+    <string name="tool_desktop_input">桌面输入</string>
+    <string name="tool_desktop_status">查看桌面状态</string>
     <string name="tool_arguments">输入</string>
     <string name="tool_output">输出</string>
 
@@ -669,6 +678,14 @@
     <string name="handoff_session_send_confirm_title">确认立即发送交接任务</string>
     <string name="handoff_session_send_confirm_body">将在 %1$s 使用 %2$s 创建新会话并立即发送当前交接说明。确定继续？</string>
     <string name="handoff_session_no_connected_hosts">当前没有已连接的可用主机。</string>
+    <string name="codex_swarm_title">Codex 子代理</string>
+    <string name="codex_swarm_counts">%1$d 个子代理 · %2$d 运行中 · %3$d 已完成</string>
+    <string name="codex_swarm_empty">当前会话还没有子代理</string>
+    <string name="codex_swarm_hint">Codex 创建原生子代理后，这里会自动显示任务状态和只读记录。Kite 委派的子会话可在「关联任务」中查看。</string>
+    <string name="codex_swarm_failed">暂时无法更新子代理状态，恢复后会自动刷新。</string>
+    <string name="codex_swarm_unavailable">子代理状态不可用</string>
+    <string name="codex_swarm_parent">主会话</string>
+    <string name="codex_swarm_hive_hint">点按成员查看记录，点中心返回聊天</string>
     <string name="swarm_panel_title">Antigravity Swarm</string>
     <string name="swarm_open_panel">打开 Swarm 编排面板</string>
     <string name="swarm_close_panel">返回聊天</string>

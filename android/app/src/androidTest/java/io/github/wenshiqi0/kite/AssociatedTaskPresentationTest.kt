@@ -310,6 +310,67 @@ class AssociatedTaskPresentationTest {
         screenshot("associated-task-expansion-history.png")
     }
 
+    @Test fun chatHeaderLeavesRoomForTheTitleAndOpensNativeCodexSwarm() = withRelatedTaskWorkspace { _, vm ->
+        @Suppress("UNCHECKED_CAST")
+        val display = vm.engine.javaClass.getDeclaredField("current").apply { isAccessible = true }.get(vm.engine) as MutableStateFlow<CoreSnapshot?>
+        val saved = requireNotNull(display.value)
+        val title = "优化 Android 聊天布局和原生子代理任务状态，检查所有屏幕尺寸的可读性"
+        val native = listOf(
+            task.copy(id = "a", name = "Scout", task = "review", status = "working"),
+            task.copy(id = "b", parentId = "a", name = "Scout", task = "review/layout", status = "blocked"),
+            task.copy(id = "c", name = "Checks", task = "tests", status = "done"),
+            task.copy(id = "acp", name = "External worker", hostId = "other", sessionId = "remote"),
+        )
+        val session = saved.sessions.single().copy(title = title, subagents = native)
+        main { display.value = saved.copy(sessions = listOf(session), unreadCount = 12u) }
+        waitFor("The new title, icon and bee are visible") {
+            find(text = title) != null && find(description = "Codex") != null && find(description = "打开 Swarm 编排面板") != null
+        }
+        val density = test.targetContext.resources.displayMetrics.density
+        val titleBounds = bounds(text = title)
+        assertTrue("Title keeps usable width: $titleBounds", titleBounds.width() / density >= 130f)
+        assertTrue(titleBounds.right <= bounds(description = "打开 Swarm 编排面板").left)
+        screenshot("chat-title.png")
+        click(text = title)
+        waitFor("Full title can be read in its own window") { find(text = title) != null && find(text = "关闭") != null }
+        click(text = "关闭")
+        click(description = "更多操作")
+        waitFor("All secondary actions remain reachable") { find(text = "新建会话") != null }
+        if (test.targetContext.resources.configuration.screenWidthDp < 600) {
+            assertNotNull(find(text = "总控台"))
+            assertNotNull(find(text = "接管桌面"))
+        }
+        test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+        click(description = "打开 Swarm 编排面板")
+        waitFor("Only native Codex threads are counted") {
+            find(text = "3 个子代理 · 1 运行中 · 1 已完成") != null && find(text = "蜂巢视图") != null
+        }
+        SystemClock.sleep(550)
+        screenshot("codex-swarm-overview.png")
+        assertNull(find(text = "留言板"))
+        assertNull(vm.swarmSnapshot)
+        assertNull(vm.swarmError)
+        click(text = "成员")
+        waitFor("All status types in the native list") {
+            // Only the Members tab lists the completed worker's nickname.
+            find(text = "Checks") != null && find(text = "review/layout") != null &&
+                find(text = "待处理") != null && find(text = "已完成") != null
+        }
+        assertNull(find(text = "External worker"))
+        screenshot("codex-swarm-members.png")
+        click(text = "review/layout")
+        waitFor("Member opens its own read-only inspector") { find(text = "只读记录") != null }
+        assertNull(find(text = "打开并接管子会话"))
+        click(description = "关闭")
+        waitFor("Member inspector dismissed") { find(text = "Codex 子代理") != null }
+        main { display.value = saved.copy(sessions = listOf(session.copy(subagents = native.takeLast(1)))) }
+        waitFor("Live empty state explains native workers") { find(text = "当前会话还没有子代理") != null }
+        main { display.value = saved.copy(sessions = listOf(session.copy(provider = "claude"))) }
+        waitFor("Switching harness hides the panel and entry") {
+            !vm.swarmPanelOpen && find(text = title) != null && find(description = "打开 Swarm 编排面板") == null
+        }
+    }
+
     private fun withRelatedTaskWorkspace(check: (MainActivity, HostCheckViewModel) -> Unit) {
         assumeTrue(InstrumentationRegistry.getArguments().getString("qa_native_history") == "true")
         val activity = test.startActivitySync(Intent(test.targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
@@ -389,8 +450,11 @@ class AssociatedTaskPresentationTest {
 
     private fun waitFor(label: String, condition: () -> Boolean) {
         val end = SystemClock.uptimeMillis() + 15000
-        while (!condition() && SystemClock.uptimeMillis() < end) SystemClock.sleep(60)
-        assertTrue(label, condition())
+        while (SystemClock.uptimeMillis() < end) {
+            if (condition()) return
+            SystemClock.sleep(60)
+        }
+        fail(label)
     }
 
     private fun waitForStableMessage() {

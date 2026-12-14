@@ -29,11 +29,11 @@ internal fun InboxBadgeButton(
     } else {
         stringResource(R.string.inbox_title)
     }
-    IconButton(
-        onClick = onClick,
-        modifier = modifier.semantics { contentDescription = description },
-    ) {
-        Box(modifier = Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+    Box(modifier.size(48.dp), contentAlignment = Alignment.Center) {
+        IconButton(
+            onClick = onClick,
+            modifier = Modifier.semantics { contentDescription = description },
+        ) {
             ProductIcon(
                 mark = Mark.Bell,
                 color = when {
@@ -43,26 +43,29 @@ internal fun InboxBadgeButton(
                 },
                 modifier = Modifier.size(21.dp),
             )
-            if (badge.visible) {
-                val pillColor = if (badge.urgent) KiteColors.Warning else KiteColors.Accent
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .heightIn(min = 16.dp)
-                        .widthIn(min = 16.dp)
-                        .background(pillColor, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = badge.label,
-                        color = KiteColors.OnAccent,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                    )
-                }
-            }
         }
+        if (badge.visible) InboxCount(badge, Modifier.align(Alignment.TopEnd).padding(end = 3.dp, top = 2.dp))
+    }
+}
+
+@Composable
+internal fun InboxCount(badge: InboxBadge, modifier: Modifier = Modifier) {
+    val pillColor = if (badge.urgent) KiteColors.Warning else KiteColors.Accent
+    Box(
+        modifier = modifier
+            .heightIn(min = 16.dp)
+            .widthIn(min = 16.dp)
+            .background(pillColor, RoundedCornerShape(8.dp))
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = badge.label,
+            color = KiteColors.OnAccent,
+            fontSize = 9.sp,
+            lineHeight = 12.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+        )
     }
 }
