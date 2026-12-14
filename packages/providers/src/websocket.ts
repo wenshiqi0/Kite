@@ -2,7 +2,6 @@ import { createHash, randomBytes } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import { Readable } from "node:stream";
 import { check } from "@kite/protocol";
-import { lines } from "@kite/runtime";
 import { RpcClient } from "@kite/runtime/rpc";
 
 const LIMIT = 2 * 1024 * 1024;
@@ -173,22 +172,47 @@ export function websocketRpc(path: string): RpcClient {
 export async function websocketProxy(
   path: string,
   source: ReadableStream<Uint8Array> = Bun.stdin.stream(),
-  output: (data: Buffer) => void = (data) => {
-    process.stdout.write(data);
-  },
+  output: (data: Buffer) => unknown = (data) =>
+    new Promise<void>((resolve, reject) => {
+      process.stdout.write(data, (error) => (error ? reject(error) : resolve()));
+    }),
 ): Promise<void> {
+  const reader = source.getReader();
   const connection = new WebSocketConnection(path);
+  let closing = false;
+  const input = (async () => {
+    let pending = Buffer.alloc(0);
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      pending = Buffer.concat([pending, value]);
+      let at = pending.indexOf(10);
+      while (at >= 0) {
+        check(at <= LIMIT, "line exceeds limit");
+        await connection.send(1, Buffer.from(pending.subarray(0, at)));
+        pending = pending.subarray(at + 1);
+        at = pending.indexOf(10);
+      }
+      check(pending.length <= LIMIT, "line exceeds limit");
+    }
+    if (closing) return;
+    check(pending.length === 0, "incomplete JSONL record");
+    await connection.send(8, Buffer.alloc(0));
+  })();
+  const receive = (async () => {
+    for await (const message of connection.messages())
+      await output(Buffer.concat([message, Buffer.from("\n")]));
+  })();
+  const inputDone = input.catch(() => {});
+  const receiveDone = receive.catch(() => {});
   try {
-    const input = (async () => {
-      for await (const line of lines(source, LIMIT)) await connection.send(1, Buffer.from(line));
-      await connection.send(8, Buffer.alloc(0));
-    })();
-    const receive = (async () => {
-      for await (const message of connection.messages())
-        output(Buffer.concat([message, Buffer.from("\n")]));
-    })();
     await Promise.race([input, receive]);
   } finally {
+    closing = true;
     connection.close();
+    // The client may keep stdin open after the backend disconnects.
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+    await Promise.all([inputDone, receiveDone]);
   }
 }
