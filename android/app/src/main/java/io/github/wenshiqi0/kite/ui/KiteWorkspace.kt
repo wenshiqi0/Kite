@@ -909,7 +909,16 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             }
         }
     }
-    if(noticeCenter&&!hideChrome)AgentNotificationCenter(vm,onOpen={id->noticeCenter=false;vm.openAgentNotification(id)},onClose={noticeCenter=false},onOpenTarget={hostId,sessionId->noticeCenter=false;vm.openInboxTarget(hostId,sessionId)})
+    if (noticeCenter && !hideChrome) {
+        val inbox by vm.engine.notificationInbox.collectAsState()
+        AgentNotificationCenter(
+            vm = vm,
+            state = state,
+            inbox = inbox,
+            onOpen = { id -> noticeCenter = false; vm.openAgentNotification(id) },
+            onClose = { noticeCenter = false },
+        )
+    }
     if (modelSettings && state != null && providerInfo?.models == true && !hideChrome) {
         ModelSettingsDialog(onClose = { modelSettings = false }) {
             ComposerSettings(vm, agent, state.composer)

@@ -16,7 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.sp
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.AgentNoticeInfo
 import io.github.wenshiqi0.kite.core.AgentNoticeKind
+import io.github.wenshiqi0.kite.core.CoreSnapshot
 import io.github.wenshiqi0.kite.core.InboxPendingActionInfo
 import io.github.wenshiqi0.kite.core.InboxPendingActionKind
 import io.github.wenshiqi0.kite.data.SystemPush
@@ -39,6 +40,8 @@ import java.util.Date
 @Composable
 fun AgentNotificationCenter(
     vm: HostCheckViewModel,
+    state: CoreSnapshot?,
+    inbox: List<AgentNoticeInfo>,
     onOpen: (String) -> Unit,
     onClose: () -> Unit,
     onOpenTarget: (String, String) -> Unit = { hostId, sessionId ->
@@ -47,8 +50,6 @@ fun AgentNotificationCenter(
     },
 ) {
     val context = LocalContext.current
-    val inbox by vm.engine.notificationInbox.collectAsState()
-    val state by vm.engine.state.collectAsState()
     val pendingActions = state?.pendingActions.orEmpty()
     val pendingCount = state?.pendingActionCount?.toInt() ?: pendingActions.size
     val unreadCount = state?.unreadCount?.toInt() ?: inbox.count { !it.read }
@@ -62,22 +63,22 @@ fun AgentNotificationCenter(
 
     val filteredNotices = remember(selectedFilter, inbox) { filterInboxNotices(selectedFilter, inbox) }
     val showPending = showPendingActionsSection(selectedFilter, pendingActions.size)
-    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.86f).dp
     val settingsLabel = stringResource(R.string.inbox_settings)
     val closeLabel = stringResource(R.string.dismiss)
 
     ModalBottomSheet(
         onDismissRequest = onClose,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        // Keep the expanded anchor independent of the sheet offset as a fling settles.
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom) },
         containerColor = KiteColors.Surface,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = maxSheetHeight)
+                .fillMaxHeight(0.86f)
                 .padding(horizontal = 16.dp)
-                .navigationBarsPadding()
-                .imePadding(),
+                .nestedScroll(SheetListScrollBoundary),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
@@ -227,7 +228,7 @@ fun AgentNotificationCenter(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f, fill = false),
+                        .weight(1f),
                     contentPadding = PaddingValues(bottom = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
