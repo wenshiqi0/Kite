@@ -156,7 +156,7 @@ internal fun CodexSwarmPanel(
                     items(swarm.alerts, key = { it.task.id }) { CodexMemberRow(it, onInspect) }
                 }
                 if (swarm.active > 0) {
-                    item { Text(stringResource(R.string.swarm_running_tasks, swarm.active), fontSize = 13.sp, color = KiteColors.Accent) }
+                    item { Text(stringResource(R.string.swarm_running_tasks, swarm.active), fontSize = 13.sp, color = KiteColors.Running) }
                     items(members.filter { it.running }, key = { it.task.id }) { CodexMemberRow(it, onInspect) }
                 }
             }

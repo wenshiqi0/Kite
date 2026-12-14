@@ -7,6 +7,11 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// One set of sRGB role values for all native clients. No runtime file access.
+val clientColors = groovy.json.JsonSlurper().parseText(
+    providers.fileContents(rootProject.layout.projectDirectory.file("../kite.colors.json")).asText.get(),
+) as Map<*, *>
+
 val minSdkVersion = 26
 val appVersion = Properties().apply {
     rootProject.file("version.properties").inputStream().use(::load)
@@ -25,6 +30,15 @@ android {
 
     defaultConfig {
         applicationId = "io.github.wenshiqi0.kite"
+        for ((role, color) in clientColors) {
+            require(role is String && role.matches(Regex("[A-Z][A-Za-z]+")))
+            require(color is String && color.matches(Regex("#[0-9a-fA-F]{6}"))) { "Invalid sRGB color for $role" }
+            val key = role.replace(Regex("([a-z])([A-Z])"), "$1_$2")
+            buildConfigField("int", "COLOR_${key.uppercase()}", "0xFF${color.drop(1)}")
+            if (role in setOf("Background", "Surface", "Link")) {
+                resValue("color", "kite_${key.lowercase()}", color)
+            }
+        }
         minSdk {
             version = release(minSdkVersion)
         }
@@ -65,6 +79,8 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
+        resValues = true
     }
 
     compileOptions {

@@ -16,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -226,13 +227,13 @@ private fun SessionDrawerRow(
         selected && state?.approval != null -> "blocked"
         else -> session.status
     }
-    Surface(color = if (selected) KiteColors.AccentSurface else Color.Transparent, shape = RoundedCornerShape(9.dp), modifier = Modifier.fillMaxWidth()) {
+    Surface(color = if (selected) KiteColors.Selected else Color.Transparent, shape = RoundedCornerShape(9.dp), modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().semantics { this.selected = selected }.clickable(enabled = !vm.sessionBusy) { open(host.id, session.id) }.padding(start = 12.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(sessionTitle(session), fontSize = 14.sp, fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                     HarnessIcon(session.provider, Modifier.size(15.dp))
-                    Text(host.host, fontSize = 10.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    Text(host.host, fontSize = 11.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     SessionStatusBadge(sessionStatus(status, connected))
                 }
                 session.gitWorkspace?.let { ws ->
@@ -336,20 +337,28 @@ private fun GitWorkspaceBadgeRow(ws: GitWorkspaceInfo) {
 /** A 40dp visual field keeps a 48dp touch row; creation shares its row. */
 @Composable
 internal fun SessionSearchRow(query: String, change: (String) -> Unit, create: () -> Unit, canCreate: Boolean) {
+    var focused by remember { mutableStateOf(false) }
     val searchLabel = stringResource(R.string.search_sessions)
     val createLabel = stringResource(R.string.new_session)
     Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp).height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-        Surface(Modifier.weight(1f).height(40.dp), color = KiteColors.Raised, shape = RoundedCornerShape(8.dp)) {
+        Surface(
+            modifier = Modifier.weight(1f).height(40.dp),
+            color = KiteColors.Field,
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(1.dp, if (focused) KiteColors.Focus else KiteColors.Outline),
+        ) {
             Row(Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ProductIcon(Mark.Search, modifier = Modifier.size(17.dp))
                 androidx.compose.foundation.text.BasicTextField(query, change, singleLine = true,
                     textStyle = LocalTextStyle.current.copy(color = KiteColors.Text, fontSize = 13.sp),
-                    cursorBrush = androidx.compose.ui.graphics.SolidColor(KiteColors.Accent),
-                    modifier = Modifier.weight(1f).semantics { contentDescription = searchLabel },
+                    cursorBrush = androidx.compose.ui.graphics.SolidColor(KiteColors.Focus),
+                    modifier = Modifier.weight(1f).onFocusChanged { focused = it.isFocused }.semantics { contentDescription = searchLabel },
                     decorationBox = { field -> Box(contentAlignment = Alignment.CenterStart) { if (query.isEmpty()) Text(searchLabel, fontSize = 13.sp, color = KiteColors.Muted); field() } })
             }
         }
-        IconButton(onClick = create, enabled = canCreate, modifier = Modifier.size(48.dp).semantics { contentDescription = createLabel }) { ProductIcon(Mark.Plus, color = if (canCreate) KiteColors.Accent else KiteColors.Muted) }
+        IconButton(onClick = create, enabled = canCreate, modifier = Modifier.size(48.dp).semantics { contentDescription = createLabel }) {
+            PrimaryActionIcon(Mark.Plus, canCreate, 30.dp)
+        }
     }
 }
 
@@ -360,12 +369,11 @@ internal fun sessionSortLabel(order: SessionSortOrder): Int = when (order) {
     SessionSortOrder.TITLE -> R.string.sort_title
 }
 
-@Composable
 internal fun sessionStatusColor(status: SessionStatus) = when (status) {
-    SessionStatus.Running, SessionStatus.Starting -> KiteColors.Accent
+    SessionStatus.Running, SessionStatus.Starting -> KiteColors.Running
     SessionStatus.Question, SessionStatus.Attention, SessionStatus.Paused -> KiteColors.Warning
     SessionStatus.Completed -> KiteColors.Success
-    SessionStatus.Failed -> MaterialTheme.colorScheme.error
+    SessionStatus.Failed -> KiteColors.Error
     else -> KiteColors.Muted
 }
 
@@ -374,7 +382,7 @@ internal fun SessionStatusBadge(status: SessionStatus) {
     val color = sessionStatusColor(status)
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Box(Modifier.size(6.dp).background(color, RoundedCornerShape(3.dp)))
-        Text(stringResource(status.label), fontSize = 10.sp, color = color)
+        Text(stringResource(status.label), fontSize = 11.sp, color = color)
     }
 }
 

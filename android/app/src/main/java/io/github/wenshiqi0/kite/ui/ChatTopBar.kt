@@ -162,7 +162,7 @@ internal fun ChatTopBar(
         if (syncing) {
             LinearProgressIndicator(
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(2.dp),
-                color = KiteColors.Accent,
+                color = KiteColors.Running,
             )
         } else {
             HorizontalDivider(Modifier.align(Alignment.BottomCenter), thickness = .5.dp, color = KiteColors.Line)

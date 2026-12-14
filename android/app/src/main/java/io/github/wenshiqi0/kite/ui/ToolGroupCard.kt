@@ -18,11 +18,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -37,24 +39,41 @@ fun ToolGroupCard(group: ChatEntry.Work, working: Boolean, inspect: () -> Unit, 
     val calls = group.calls
     val running = calls.lastOrNull { it.tool?.complete == false }
     val failed = calls.count { it.tool?.failed == true }
-    val colour = if (failed > 0 && running == null) MaterialTheme.colorScheme.error else KiteColors.Muted
+    val executing = running != null && working
+    val (status, color) = when {
+        executing -> stringResource(R.string.tool_group_running) to KiteColors.Running
+        failed > 0 -> stringResource(R.string.tool_group_failed, failed) to KiteColors.Error
+        running != null -> stringResource(R.string.tool_group_pending) to KiteColors.Muted
+        else -> stringResource(R.string.tool_group_completed) to KiteColors.Success
+    }
     val toggle = stringResource(if (expanded) R.string.collapse_tool_group else R.string.expand_tool_group, calls.size)
-    Surface(color = KiteColors.Raised, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, KiteColors.Line), modifier = Modifier.fillMaxWidth()) {
+    Surface(
+        color = if (executing) KiteColors.RunningSurface else KiteColors.ToolSurface,
+        contentColor = KiteColors.Text,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, if (executing) KiteColors.Running.copy(alpha = .25f) else KiteColors.Line),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
         Column {
             Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = toggle) { if (!expanded) inspect(); expanded = !expanded }.semantics { contentDescription = toggle }.padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (running != null && working) CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 1.5.dp)
-                else ProductIcon(if (running != null) Mark.Chat else if (failed > 0) Mark.Terminal else Mark.Check, colour, Modifier.size(17.dp))
+                if (executing) CircularProgressIndicator(Modifier.size(17.dp), color = color, strokeWidth = 1.5.dp)
+                else ProductIcon(if (failed > 0) Mark.Terminal else if (running != null) Mark.Chat else Mark.Check, color, Modifier.size(17.dp))
                 Column(Modifier.weight(1f).padding(start = 10.dp)) {
                     Text(stringResource(R.string.tool_group_count, calls.size), fontSize = 13.sp, color = KiteColors.Text)
-                    val status = if (running != null && working) stringResource(R.string.tool_group_running) else if (failed > 0) stringResource(R.string.tool_group_failed, failed) else if (running != null) stringResource(R.string.tool_group_pending) else stringResource(R.string.tool_group_completed)
                     val current = running ?: calls.lastOrNull { it.tool?.failed == true } ?: calls.lastOrNull()
                     val summary = current?.tool?.let { it.summary.ifBlank { toolActionLabel(it) } }
-                    Text(status + summary?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(), fontSize = 11.sp, color = colour, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        buildAnnotatedString {
+                            withStyle(SpanStyle(color = color)) { append(status) }
+                            if (!summary.isNullOrBlank()) append(" · $summary")
+                        },
+                        fontSize = 11.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 if (shouldShowDesktopTakeoverChip(calls.any { it.tool?.computer == true }, desktopEnabled)) {
                     DesktopTakeoverChip(onClick = desktop, modifier = Modifier.padding(start = 6.dp))
                 }
-                ProductIcon(Mark.Chevron, colour, Modifier.padding(horizontal = 10.dp).size(16.dp).rotate(if (expanded) 180f else 0f))
+                ProductIcon(Mark.Chevron, KiteColors.Muted, Modifier.padding(horizontal = 10.dp).size(16.dp).rotate(if (expanded) 180f else 0f))
             }
             if (expanded) {
                 HorizontalDivider(color = KiteColors.Line)
@@ -66,8 +85,8 @@ fun ToolGroupCard(group: ChatEntry.Work, working: Boolean, inspect: () -> Unit, 
                         else Row(Modifier.fillMaxWidth().clickable { inspect(); selectedCall = message.id }.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             ProductIcon(if (tool.computer) Mark.Monitor else Mark.Terminal, if (tool.failed) MaterialTheme.colorScheme.error else KiteColors.Muted, Modifier.size(16.dp))
                             Text(toolActionLabel(tool) + tool.summary.takeIf { it.isNotBlank() && it != tool.label }?.let { " · $it" }.orEmpty(), fontSize = 12.sp, color = KiteColors.Text, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 8.dp))
-                            if (!tool.complete && working) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.dp)
-                            else if (tool.complete && !tool.failed) ProductIcon(Mark.Check, KiteColors.Muted, Modifier.size(13.dp))
+                            if (!tool.complete && working) CircularProgressIndicator(Modifier.size(12.dp), color = KiteColors.Running, strokeWidth = 1.dp)
+                            else if (tool.complete && !tool.failed) ProductIcon(Mark.Check, KiteColors.Success, Modifier.size(13.dp))
                         }
                     }
                 }

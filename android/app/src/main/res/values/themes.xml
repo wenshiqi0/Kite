@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Kite.Base" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#111316</item>
-        <item name="android:statusBarColor">#111316</item>
-        <item name="android:navigationBarColor">#111316</item>
+        <item name="android:windowBackground">@color/kite_background</item>
+        <item name="android:statusBarColor">@color/kite_surface</item>
+        <item name="android:navigationBarColor">@color/kite_surface</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:colorAccent">#9BBEF5</item>
+        <item name="android:colorAccent">@color/kite_link</item>
     </style>
     <style name="Theme.Kite" parent="Theme.Kite.Base" />
 </resources>

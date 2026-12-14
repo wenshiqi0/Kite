@@ -123,7 +123,7 @@ internal fun AssociatedTasks(
                 ) {
                     stagePills.forEach { pill ->
                         val color = when (pill.tone) {
-                            WorkflowStageTone.ACCENT -> KiteColors.Accent
+                            WorkflowStageTone.ACCENT -> KiteColors.Running
                             WorkflowStageTone.WARNING -> KiteColors.Warning
                             WorkflowStageTone.SUCCESS -> KiteColors.Success
                             WorkflowStageTone.ERROR -> MaterialTheme.colorScheme.error
@@ -143,8 +143,8 @@ internal fun AssociatedTasks(
                     }
                 }
             } else {
-                if (active > 0) Text(stringResource(R.string.associated_tasks_active, active), color = KiteColors.Accent, fontSize = 11.sp)
-                if (completed > 0) Text(stringResource(R.string.associated_tasks_completed, completed), color = KiteColors.Muted, fontSize = 11.sp)
+                if (active > 0) Text(stringResource(R.string.associated_tasks_active, active), color = KiteColors.Running, fontSize = 11.sp)
+                if (completed > 0) Text(stringResource(R.string.associated_tasks_completed, completed), color = KiteColors.Success, fontSize = 11.sp)
             }
         }
         if (expanded) {

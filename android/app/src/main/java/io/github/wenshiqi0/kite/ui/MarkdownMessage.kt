@@ -22,6 +22,7 @@ import android.text.style.StrikethroughSpan
 import android.text.style.URLSpan
 import android.text.style.ClickableSpan
 import android.view.View
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -61,7 +62,7 @@ import org.commonmark.node.Paragraph
 
 /** Presentation only: original Markdown remains in the shared message history. */
 @Composable
-fun MarkdownMessage(text: String, modifier: Modifier = Modifier, color: Color = KiteColors.Text, size: Float = 16f, streaming: Boolean = false, attachments: List<AttachmentInfo> = emptyList(), onInspect: () -> Unit = {}, onAttachmentClick: (AttachmentInfo) -> Unit = {}) {
+fun MarkdownMessage(text: String, modifier: Modifier = Modifier, color: Color = LocalContentColor.current, size: Float = 16f, streaming: Boolean = false, attachments: List<AttachmentInfo> = emptyList(), onInspect: () -> Unit = {}, onAttachmentClick: (AttachmentInfo) -> Unit = {}) {
     val context = LocalContext.current
     // Split only parsed GFM tables. Literal pipes, code fences and links stay in
     // the normal Markwon rendering and never become separate chat messages.
@@ -127,9 +128,9 @@ fun markdownLabel(context: Context, source: String): AnnotatedString {
             val style = when (span) {
                 is StrongEmphasisSpan -> SpanStyle(fontWeight = FontWeight.Bold)
                 is EmphasisSpan -> SpanStyle(fontStyle = FontStyle.Italic)
-                is CodeSpan -> SpanStyle(fontFamily = FontFamily.Monospace, fontSize = .9.em, background = KiteColors.Raised)
+                is CodeSpan -> SpanStyle(fontFamily = FontFamily.Monospace, fontSize = .9.em, color = KiteColors.Code, background = KiteColors.CodeSurface)
                 is StrikethroughSpan -> SpanStyle(textDecoration = TextDecoration.LineThrough)
-                is URLSpan -> SpanStyle(textDecoration = TextDecoration.Underline)
+                is URLSpan -> SpanStyle(color = KiteColors.Link, textDecoration = TextDecoration.Underline)
                 else -> continue
             }
             addStyle(style, text.getSpanStart(span), text.getSpanEnd(span))
@@ -153,7 +154,7 @@ class MarkdownTextView(context: Context) : TextView(context) {
         includeFontPadding = false
         setLineSpacing(0f, 1.3f)
         setTextIsSelectable(true)
-        setTextColor(0xFFE5E9EE.toInt())
+        setTextColor(KiteColors.Text.toArgb())
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
     }
     override fun onSelectionChanged(selStart: Int, selEnd: Int) {
@@ -270,7 +271,7 @@ class MarkdownTextView(context: Context) : TextView(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        val background = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = KiteColors.Raised.toArgb() }
+        val background = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = KiteColors.CodeSurface.toArgb() }
         val saved = canvas.save()
         canvas.translate(totalPaddingLeft.toFloat(), totalPaddingTop.toFloat())
         val radius = 3 * resources.displayMetrics.density
@@ -286,7 +287,7 @@ internal class InlineAttachmentSpan(private val index: Int) : ClickableSpan() {
         (widget as? MarkdownTextView)?.openAttachment(index)
     }
     override fun updateDrawState(paint: TextPaint) {
-        paint.color = KiteColors.Accent.toArgb()
+        paint.color = KiteColors.Link.toArgb()
         paint.isUnderlineText = true
     }
 }
@@ -319,7 +320,7 @@ object MarkdownRenderer {
 
     private fun create(context: Context): Markwon = Markwon.builder(context)
         .usePlugin(StrikethroughPlugin.create())
-        .usePlugin(TaskListPlugin.create(0xFF9BBEF5.toInt(), 0xFF9AA4B1.toInt(), 0xFF102039.toInt()))
+        .usePlugin(TaskListPlugin.create(KiteColors.Link.toArgb(), KiteColors.Muted.toArgb(), KiteColors.OnAccent.toArgb()))
         .usePlugin(MarkdownTablePlugin(context))
         .usePlugin(MovementMethodPlugin.create(TableAwareMovementMethod.create()))
         .usePlugin(object : AbstractMarkwonPlugin() {
@@ -336,11 +337,13 @@ object MarkdownRenderer {
                 }
             }
             override fun configureTheme(builder: MarkwonTheme.Builder) {
-                builder.linkColor(0xFF9BBEF5.toInt())
+                builder.linkColor(KiteColors.Link.toArgb())
+                    .isLinkUnderlined(true)
                     .codeTypeface(Typeface.MONOSPACE)
-                    .codeTextColor(0xFFE5E9EE.toInt())
-                    .codeBackgroundColor(0xFF23272D.toInt())
-                    .codeBlockBackgroundColor(0xFF23272D.toInt())
+                    .codeTextColor(KiteColors.Code.toArgb())
+                    .codeBackgroundColor(KiteColors.CodeSurface.toArgb())
+                    .codeBlockTextColor(KiteColors.Text.toArgb())
+                    .codeBlockBackgroundColor(KiteColors.ToolSurface.toArgb())
                     .headingBreakHeight(0)
                     .headingTextSizeMultipliers(floatArrayOf(1.5f, 1.3f, 1.15f, 1.05f, 1f, 1f))
             }

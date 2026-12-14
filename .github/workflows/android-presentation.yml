@@ -5,6 +5,11 @@ on:
   pull_request:
     paths:
       - '.github/workflows/android-presentation.yml'
+      - 'kite.colors.json'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/theme/Theme.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/ChatEntryContent.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/ComposerActionButton.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/ChatDraftField.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/Item*.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/Markdown*.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/Attachment*.kt'
@@ -113,6 +118,9 @@ jobs:
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#wideTableOpensScrollableViewerWithoutLosingOtherMarkdown'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#mcpToolCardUsesTheOperationAndKeepsTheOriginalFailureInDetails'
             io.github.wenshiqi0.kite.NativePresentationTest
+            'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#humanAndAgentShareContentRendererInsideDistinctBubbles'
+            'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#composerStopsActiveWorkAndKeepsTheNormalSendActionWhenIdle'
+            'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#answeredQuestionsKeepPromptsAboveDistinctAnswerPanels'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#documentReferencesStayInsideProseAndOpenTheOriginalText'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#mixedItemBlocksRenderInOrderWithoutHidingTextOrTools'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#toolMediaUsesFullWidthAndImagesFormCompactAlbums'

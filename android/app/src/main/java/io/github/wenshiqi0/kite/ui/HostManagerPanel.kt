@@ -116,12 +116,7 @@ internal fun HostConnectionCard(host: HostRecord, status: ConnectionStatus, enab
         ConnectionStatus.FAILED -> R.string.host_failed
         ConnectionStatus.DISCONNECTED -> R.string.host_not_connected
     })
-    val color = when (status) {
-        ConnectionStatus.CONNECTED -> KiteColors.Success
-        ConnectionStatus.FAILED -> MaterialTheme.colorScheme.error
-        ConnectionStatus.CONNECTING, ConnectionStatus.RECONNECTING, ConnectionStatus.AWAITING_TRUST -> KiteColors.Warning
-        ConnectionStatus.DISCONNECTED -> KiteColors.Muted
-    }
+    val color = connectionStatusColor(status)
     val editLabel = stringResource(R.string.host_edit_named, host.host)
     val openLabel = stringResource(R.string.host_open_named, host.host)
     Card(onClick = activate, enabled = enabled, modifier = Modifier.fillMaxWidth().semantics { contentDescription = openLabel; this.selected = selected },

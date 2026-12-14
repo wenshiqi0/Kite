@@ -47,7 +47,7 @@ fun ComposerSettings(vm: HostCheckViewModel, agent: AgentInfo?, composer: Compos
     if (!composer.ready) {
         var details by remember { mutableStateOf(false) }
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (composer.loading) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
+            if (composer.loading) CircularProgressIndicator(Modifier.size(14.dp), color = KiteColors.Running, strokeWidth = 1.5.dp)
             Text(stringResource(if (composer.loading) R.string.composer_loading else R.string.composer_backend_unavailable), fontSize = 12.sp, color = KiteColors.Muted, modifier = Modifier.weight(1f).padding(start = if (composer.loading) 8.dp else 0.dp))
             if (!composer.loading) TextButton(onClick = vm::reloadComposer) { Text(stringResource(R.string.retry)) }
             if (composer.details.isNotBlank()) IconButton(onClick = { details = true }, modifier = Modifier.size(36.dp)) { ProductIcon(Mark.More, modifier = Modifier.size(17.dp)) }
@@ -198,14 +198,14 @@ private fun speedLabel(value: String, fallback: String): String = when (value) {
                         Column(Modifier.widthIn(max = 154.dp).padding(start = 9.dp, top = 9.dp, bottom = 9.dp)) {
                             Text(upload.file.name, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (upload.failed) TextButton(onClick = { vm.retryAttachment(upload) }, enabled = !vm.sending, contentPadding = PaddingValues(0.dp), modifier = Modifier.height(24.dp)) { Text(stringResource(R.string.attachment_retry), fontSize = 11.sp, color = MaterialTheme.colorScheme.error) }
-                            else Text(stringResource(if (upload.ready) R.string.attachment_ready else R.string.attachment_uploading, if (upload.file.size > 0u) (upload.sent * 100u / upload.file.size).toInt() else 0), fontSize = 11.sp, color = KiteColors.Muted)
+                            else Text(stringResource(if (upload.ready) R.string.attachment_ready else R.string.attachment_uploading, if (upload.file.size > 0u) (upload.sent * 100u / upload.file.size).toInt() else 0), fontSize = 11.sp, color = if (upload.ready) KiteColors.Success else KiteColors.Running)
                         }
                         IconButton(onClick = { vm.removeAttachment(upload) }, enabled = !vm.sending && (upload.ready || upload.failed), modifier = Modifier.size(40.dp)) { ProductIcon(Mark.Close, modifier = Modifier.size(14.dp)) }
                     }
                 }
             }
         }
-        if (vm.copyingAttachments) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp))
+        if (vm.copyingAttachments) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), color = KiteColors.Running)
         if (files.any { it.file.mime.startsWith("audio/") }) Text(stringResource(R.string.audio_attachment_hint), color = KiteColors.Muted, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
     }
     preview?.let { upload -> AttachmentPreview(vm, vm.engine.timeline.context, upload.file, onExternalActivityChanged, localFile = java.io.File(upload.localPath)) { preview = null } }

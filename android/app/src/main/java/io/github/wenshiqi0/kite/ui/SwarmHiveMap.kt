@@ -323,10 +323,10 @@ internal fun HiveMap(
                             if (thread.state == "done") 1f else 0f
                         }
                         val (fill, accent) = when (thread.state) {
-                            "needs", "waiting" -> Color(0xFF2B241A) to KiteColors.Warning
-                            "stuck" -> Color(0xFF2F1E20) to Color(0xFFFFAAA3)
-                            "running" -> Color(0xFF1D2736) to KiteColors.Accent
-                            "done" -> Color(0xFF1C2922) to KiteColors.Success
+                            "needs", "waiting" -> KiteColors.WarningSurface to KiteColors.Warning
+                            "stuck" -> KiteColors.ErrorSurface to KiteColors.Error
+                            "running" -> KiteColors.RunningSurface to KiteColors.Running
+                            "done" -> KiteColors.SuccessSurface to KiteColors.Success
                             else -> KiteColors.Surface to KiteColors.Line
                         }
                         add(PositionedCell(thread, cx, cy, frac, accent, fill, thread.bees))
@@ -472,11 +472,11 @@ internal fun HiveMap(
                                         val mx = (sx + ex) / 2f - vy * 12f * d
                                         val my = (sy + ey) / 2f + vx * 12f * d
                                         val beamPath = Path().apply { moveTo(sx, sy); quadraticTo(mx, my, ex, ey) }
-                                        drawPath(beamPath, color = KiteColors.Accent.copy(alpha = 0.55f), style = Stroke(1.8f * d, cap = StrokeCap.Round))
+                                        drawPath(beamPath, color = KiteColors.Running.copy(alpha = 0.55f), style = Stroke(1.8f * d, cap = StrokeCap.Round))
                                         val inv = 1f - beamT
                                         val px = inv * inv * sx + 2f * inv * beamT * mx + beamT * beamT * ex
                                         val py = inv * inv * sy + 2f * inv * beamT * my + beamT * beamT * ey
-                                        drawCircle(KiteColors.Accent, radius = 3.2f * d, center = Offset(px, py))
+                                        drawCircle(KiteColors.Running, radius = 3.2f * d, center = Offset(px, py))
                                     }
                                 }
                             }
@@ -675,7 +675,7 @@ private fun HiveSelectedThreadCard(
                             Text(
                                 text = detail,
                                 fontSize = 11.sp,
-                                color = if (!task.liveActivity.isNullOrBlank()) KiteColors.Accent else KiteColors.Muted,
+                                color = if (!task.liveActivity.isNullOrBlank()) KiteColors.Running else KiteColors.Muted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -695,7 +695,7 @@ private fun HiveSelectedThreadCard(
 
 internal fun taskStateColor(state: String): Color = when (state) {
     "done" -> KiteColors.Success
-    "running" -> KiteColors.Accent
+    "running" -> KiteColors.Running
     "blocked" -> KiteColors.Warning
     else -> KiteColors.Muted
 }

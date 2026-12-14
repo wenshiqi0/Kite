@@ -81,7 +81,7 @@ internal fun ControlRoomSheet(
                     modifier = Modifier.semantics { contentDescription = refreshLabel },
                 ) {
                     if (refreshing) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = KiteColors.Accent)
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = KiteColors.Running)
                     } else {
                         ProductIcon(Mark.Refresh, KiteColors.Text, Modifier.size(18.dp))
                     }
@@ -177,7 +177,7 @@ private fun FleetSummaryStrip(summary: ControlRoomSummaryInfo) {
             FleetMetricCard(
                 label = stringResource(R.string.control_room_fleet_working),
                 value = summary.workingSessions.toInt().toString(),
-                accent = if (summary.workingSessions > 0u) KiteColors.Accent else KiteColors.Muted,
+                accent = if (summary.workingSessions > 0u) KiteColors.Running else KiteColors.Muted,
                 modifier = Modifier.weight(1f),
             )
             FleetMetricCard(
@@ -278,12 +278,7 @@ private fun ControlRoomHostCard(
     onConnectHost: () -> Unit,
 ) {
     val connected = host.connection == ConnectionStatus.CONNECTED
-    val statusColor = when (host.connection) {
-        ConnectionStatus.CONNECTED -> KiteColors.Success
-        ConnectionStatus.FAILED -> MaterialTheme.colorScheme.error
-        ConnectionStatus.CONNECTING, ConnectionStatus.RECONNECTING, ConnectionStatus.AWAITING_TRUST -> KiteColors.Warning
-        ConnectionStatus.DISCONNECTED -> KiteColors.Muted
-    }
+    val statusColor = connectionStatusColor(host.connection)
     val statusText = stringResource(
         when (host.connection) {
             ConnectionStatus.CONNECTED -> R.string.host_online

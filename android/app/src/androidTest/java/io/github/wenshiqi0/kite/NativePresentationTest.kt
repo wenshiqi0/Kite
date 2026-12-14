@@ -17,6 +17,8 @@ import io.github.wenshiqi0.kite.media.RemoteTextBuffer
 import android.view.MotionEvent
 import android.view.inputmethod.EditorInfo
 import android.os.SystemClock
+import androidx.compose.ui.graphics.toArgb
+import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import io.github.wenshiqi0.kite.ui.MarkdownRenderer
 import io.github.wenshiqi0.kite.ui.MarkdownTextView
 import io.github.wenshiqi0.kite.ui.markdownLabel
@@ -224,7 +226,7 @@ class NativePresentationTest {
         }
         val file = File(instrumentation.targetContext.getExternalFilesDir(null), "markdown-validation.png")
         val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap); canvas.drawColor(0xFF111316.toInt()); view.draw(canvas)
+        val canvas = Canvas(bitmap); canvas.drawColor(KiteColors.Background.toArgb()); view.draw(canvas)
         file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }; bitmap.recycle()
         measureText(view, 420)
         assertTrue(view.measuredHeight > height)
@@ -275,7 +277,11 @@ class NativePresentationTest {
             }
             assertTrue("Long code still wraps within the text column", view.layout.lineCount > 6)
             val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap); canvas.drawColor(0xFF191C20.toInt()); view.draw(canvas)
+            val canvas = Canvas(bitmap); canvas.drawColor(KiteColors.AssistantBubble.toArgb()); view.draw(canvas)
+            val pixels = IntArray(bitmap.width * bitmap.height)
+            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+            assertTrue("Inline code foreground", pixels.contains(KiteColors.Code.toArgb()))
+            assertTrue("Inline code background", pixels.contains(KiteColors.CodeSurface.toArgb()))
             if (scale == 1f && width == 320 || scale == 2f && width == 240) {
                 File(instrumentation.targetContext.getExternalFilesDir(null), "inline-code-${width}-${scale}.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
             }
@@ -290,6 +296,10 @@ class NativePresentationTest {
         val links = text.getSpans(0, text.length, URLSpan::class.java)
         assertEquals(1, links.size)
         assertEquals("https://example.com", links.single().url)
+        val paint = android.text.TextPaint()
+        links.single().updateDrawState(paint)
+        assertTrue(paint.isUnderlineText)
+        assertEquals(KiteColors.Link.toArgb(), paint.color)
         assertEquals("local blocked web", text.toString())
     }
 
@@ -376,7 +386,7 @@ class NativePresentationTest {
         val root = activity.findViewById<FrameLayout>(android.R.id.content)
         try {
             onMain {
-                overlay = ScrollView(activity).apply { setBackgroundColor(0xFF111316.toInt()) }
+                overlay = ScrollView(activity).apply { setBackgroundColor(KiteColors.Background.toArgb()) }
                 view = MarkdownTextView(activity)
                 val pad = (20 * activity.resources.displayMetrics.density).toInt()
                 view.setPadding(pad, pad, pad, pad)

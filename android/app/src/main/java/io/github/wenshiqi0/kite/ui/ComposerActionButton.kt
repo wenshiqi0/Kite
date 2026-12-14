@@ -30,9 +30,12 @@ fun ComposerActionButton(
     IconButton(
         onClick = if (interrupt) onInterrupt else onSend,
         enabled = enabled,
-        modifier = Modifier.semantics { contentDescription = description },
+        modifier = Modifier.size(48.dp).semantics { contentDescription = description },
     ) {
-        if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-        else ProductIcon(if (interrupt) Mark.Stop else Mark.Send, if (enabled) KiteColors.Accent else KiteColors.Muted)
+        when {
+            busy -> CircularProgressIndicator(Modifier.size(20.dp), color = KiteColors.Running, strokeWidth = 2.dp)
+            interrupt -> ProductIcon(Mark.Stop, if (enabled) KiteColors.Link else KiteColors.Muted)
+            else -> PrimaryActionIcon(Mark.Send, enabled, 36.dp)
+        }
     }
 }

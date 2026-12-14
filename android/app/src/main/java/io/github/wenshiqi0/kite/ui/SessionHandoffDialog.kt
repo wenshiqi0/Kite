@@ -219,7 +219,7 @@ internal fun SessionHandoffDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.5.dp, color = KiteColors.Accent)
+                                CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.5.dp, color = KiteColors.Running)
                                 Text(stringResource(R.string.handoff_session_loading), fontSize = 11.sp, color = KiteColors.Muted)
                             }
                         }
@@ -401,7 +401,7 @@ internal fun SessionHandoffDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp, color = KiteColors.Accent)
+                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp, color = KiteColors.Running)
                         Text(stringResource(R.string.handoff_session_sending), fontSize = 11.sp, color = KiteColors.Muted)
                     }
                 }

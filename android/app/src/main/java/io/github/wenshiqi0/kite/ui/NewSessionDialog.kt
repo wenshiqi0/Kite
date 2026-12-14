@@ -24,6 +24,12 @@ import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
+@Composable
+internal fun newSessionButtonColors() = ButtonDefaults.buttonColors(
+    containerColor = KiteColors.Action,
+    contentColor = KiteColors.OnAction,
+)
+
 /**
  * New Session creation dialog integrating host recommendation, provider selection,
  * and Project Git Worktree discovery / creation / safe linked removal.
@@ -167,7 +173,8 @@ internal fun NewSessionDialog(
             }
         },
         confirmButton = {
-            TextButton(
+            Button(
+                colors = newSessionButtonColors(),
                 onClick = onConfirm,
                 enabled = !vm.creatingAgent && !vm.sessionBusy && !worktreeBusy && providers.any { it.id == provider },
             ) {
@@ -296,7 +303,7 @@ internal fun WorktreeSelectorSection(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp, color = KiteColors.Accent)
+                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp, color = KiteColors.Running)
                     Text(stringResource(R.string.worktree_loading), fontSize = 11.sp, color = KiteColors.Muted)
                 }
             }

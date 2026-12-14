@@ -433,7 +433,7 @@ internal fun SwarmBeeEntryButton(
             Box(
                 Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 1.dp)
                     .widthIn(min = 16.dp)
-                    .background(if (hasAlert) KiteColors.Warning else KiteColors.Success, RoundedCornerShape(8.dp))
+                    .background(if (hasAlert) KiteColors.Warning else KiteColors.Running, RoundedCornerShape(8.dp))
                     .padding(horizontal = 4.dp, vertical = 1.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -443,7 +443,7 @@ internal fun SwarmBeeEntryButton(
                         activeCount > 0 -> activeCount.toString()
                         else -> "!"
                     },
-                    color = KiteColors.OnAccent,
+                    color = if (hasAlert) KiteColors.OnWarning else KiteColors.OnAccent,
                     fontSize = 9.sp,
                     lineHeight = 12.sp,
                     maxLines = 1,

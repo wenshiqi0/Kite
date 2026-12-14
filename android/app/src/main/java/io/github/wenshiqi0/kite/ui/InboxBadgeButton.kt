@@ -61,7 +61,7 @@ internal fun InboxCount(badge: InboxBadge, modifier: Modifier = Modifier) {
     ) {
         Text(
             text = badge.label,
-            color = KiteColors.OnAccent,
+            color = if (badge.urgent) KiteColors.OnWarning else KiteColors.OnAccent,
             fontSize = 9.sp,
             lineHeight = 12.sp,
             fontWeight = FontWeight.Bold,

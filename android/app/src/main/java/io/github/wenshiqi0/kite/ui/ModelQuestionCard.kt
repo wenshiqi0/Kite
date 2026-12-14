@@ -41,7 +41,7 @@ fun ModelQuestionCard(vm: HostCheckViewModel, question: QuestionInfo, enabled: B
     Surface(color = KiteColors.Raised, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, KiteColors.Line), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.model_question_title), fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                Text(stringResource(R.string.model_question_title), color = KiteColors.Warning, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
                 if (expanded) {
                     if (question.fields.size > 1) Text(stringResource(R.string.question_progress, page + 1, question.fields.size), color = KiteColors.Muted, fontSize = 12.sp)
                     TextButton(onClick = { focus.clearFocus(); if (onDismiss != null) onDismiss() else expanded = false }) {
@@ -64,7 +64,7 @@ fun ModelQuestionCard(vm: HostCheckViewModel, question: QuestionInfo, enabled: B
                         val customParts = if (field.multiSelect) selectedParts.filter { it !in optionLabels } else listOfNotNull(values[field.id]?.takeIf { it.isNotEmpty() && it !in optionLabels })
                         field.options.forEach { option ->
                             val selected = if (field.multiSelect) option.label in selectedOptions else values[field.id] == option.label
-                            Surface(color = if (selected) KiteColors.AccentSurface else KiteColors.Surface, shape = RoundedCornerShape(10.dp), border = if (selected) BorderStroke(1.dp, KiteColors.Accent) else null, modifier = Modifier.fillMaxWidth().clickable(enabled = interactive && !vm.answeringQuestion) {
+                            Surface(color = if (selected) KiteColors.Selected else KiteColors.Surface, shape = RoundedCornerShape(10.dp), border = if (selected) BorderStroke(1.dp, KiteColors.Accent) else null, modifier = Modifier.fillMaxWidth().clickable(enabled = interactive && !vm.answeringQuestion) {
                                 if (field.multiSelect) {
                                     val nextOptions = if (selected) selectedOptions - option.label else selectedOptions + option.label
                                     vm.setQuestionValue(question.id, field.id, (nextOptions + customParts).joinToString("\n"))

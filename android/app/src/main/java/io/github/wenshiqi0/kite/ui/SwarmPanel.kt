@@ -243,7 +243,7 @@ internal fun AntigravitySwarmPanel(
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         SwarmBeeSprite("coordinator", BeeVisualState.Working, width = 48.dp)
-                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = KiteColors.Accent)
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = KiteColors.Running)
                     }
                 }
             } else {
@@ -445,7 +445,7 @@ internal fun SwarmHeader(
                 CircularProgressIndicator(
                     modifier = Modifier.padding(horizontal = 12.dp).size(16.dp),
                     strokeWidth = 1.8.dp,
-                    color = KiteColors.Accent,
+                    color = KiteColors.Running,
                 )
             } else if (onRefresh != null) {
                 IconButton(
@@ -463,7 +463,7 @@ internal fun SwarmHeader(
 @Composable
 private fun SwarmLiveBadge(ready: Boolean, finished: Boolean, failed: Boolean = false) {
     val (dotColor, textRes) = when {
-        failed -> KiteColors.Warning to R.string.swarm_member_status_issue
+        failed -> KiteColors.Error to R.string.swarm_member_status_issue
         !ready -> KiteColors.Accent to R.string.swarm_watching
         finished -> KiteColors.Muted to R.string.swarm_finished
         else -> KiteColors.Success to R.string.swarm_live
@@ -867,7 +867,7 @@ internal fun SwarmProgressRing(done: Int, total: Int, running: Int) {
                 drawArc(KiteColors.Success, startAngle = -90f, sweepAngle = 360f * doneFrac, useCenter = false, style = stroke)
             }
             if (runFrac > 0f) {
-                drawArc(KiteColors.Accent, startAngle = -90f + 360f * doneFrac, sweepAngle = 360f * runFrac, useCenter = false, style = stroke)
+                drawArc(KiteColors.Running, startAngle = -90f + 360f * doneFrac, sweepAngle = 360f * runFrac, useCenter = false, style = stroke)
             }
         }
         Text(
@@ -893,7 +893,7 @@ private fun SwarmTaskListCard(
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(KiteColors.Accent))
+                Box(Modifier.size(8.dp).clip(CircleShape).background(KiteColors.Running))
                 Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = KiteColors.Text)
             }
             tasks.forEach { task ->
@@ -952,7 +952,7 @@ private fun SwarmTaskRow(
                 Text(
                     text = line,
                     fontSize = 11.sp,
-                    color = if (!task.liveActivity.isNullOrBlank()) KiteColors.Accent else KiteColors.Muted,
+                    color = if (!task.liveActivity.isNullOrBlank()) KiteColors.Running else KiteColors.Muted,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1052,7 +1052,7 @@ private fun SwarmBoardTab(
                             onValueChange = { query = it },
                             singleLine = true,
                             textStyle = TextStyle(color = KiteColors.Text, fontSize = 13.sp),
-                            cursorBrush = SolidColor(KiteColors.Accent),
+                            cursorBrush = SolidColor(KiteColors.Focus),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -1157,7 +1157,7 @@ private fun SwarmBoardTab(
                             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                                 TextButton(onClick = onLoadEarlier, enabled = !loadingEarlier) {
                                     if (loadingEarlier) {
-                                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
+                                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp, color = KiteColors.Running)
                                         Spacer(Modifier.width(6.dp))
                                     }
                                     Text(stringResource(R.string.swarm_board_load_earlier, snapshot.messagesOffset.toInt()), fontSize = 12.sp)
@@ -1320,7 +1320,7 @@ private fun SwarmBoardMessageCard(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(Color(0xFF1C2922))
+                                .background(KiteColors.SuccessSurface)
                                 .padding(horizontal = 5.dp, vertical = 1.dp),
                         )
                     }
@@ -1509,10 +1509,10 @@ private fun SwarmMemberCard(
 ) {
     val visual = beeVisualState(member.status, member.killed, member.parked)
     val (statusText, statusColor) = when (member.status) {
-        "working" -> stringResource(R.string.swarm_member_status_working) to KiteColors.Success
+        "working" -> stringResource(R.string.swarm_member_status_working) to KiteColors.Running
         "waiting_on" -> stringResource(R.string.swarm_member_status_waiting_on, member.waitingOn ?: "coordinator") to KiteColors.Warning
         "needs_you" -> stringResource(R.string.swarm_member_status_needs_you) to KiteColors.Warning
-        "issue" -> stringResource(R.string.swarm_member_status_issue) to Color(0xFFFFAAA3)
+        "issue" -> stringResource(R.string.swarm_member_status_issue) to KiteColors.Error
         "killed" -> stringResource(R.string.swarm_member_status_killed) to KiteColors.Muted
         else -> stringResource(R.string.swarm_member_status_waiting) to KiteColors.Muted
     }
@@ -1616,7 +1616,7 @@ private fun SwarmMemberCard(
                     Text(
                         text = member.activity,
                         fontSize = 11.sp,
-                        color = KiteColors.Accent,
+                        color = KiteColors.Running,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1624,7 +1624,7 @@ private fun SwarmMemberCard(
                     Text(
                         text = issueText,
                         fontSize = 11.sp,
-                        color = KiteColors.Warning,
+                        color = KiteColors.Error,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1750,7 +1750,7 @@ internal fun SwarmMemberInspector(
                         fontSize = 12.sp,
                         color = KiteColors.Muted,
                     )
-                    if (loading) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                    if (loading) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = KiteColors.Running)
                     TextButton(onClick = { refresh++ }, enabled = connected && !loading) {
                         Text(stringResource(R.string.associated_task_refresh))
                     }
@@ -1775,6 +1775,7 @@ internal fun SwarmMemberInspector(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxSize()
+                            .background(KiteColors.Background)
                             .semantics { contentDescription = historyDesc },
                         state = scroll,
                         contentPadding = PaddingValues(vertical = 8.dp),
@@ -1787,7 +1788,7 @@ internal fun SwarmMemberInspector(
                         ) { entry ->
                             ChatEntryContent(entry, working = connected && member.status == "working", desktopEnabled = false) { files, markdown ->
                                 if (markdown != null) MarkdownMessage(markdown)
-                                else files.forEach { file -> Text(file.name, fontSize = 13.sp, color = KiteColors.Muted) }
+                                else files.forEach { file -> Text(file.name, fontSize = 13.sp) }
                             }
                         }
                     }
