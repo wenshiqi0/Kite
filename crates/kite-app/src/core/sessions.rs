@@ -1132,6 +1132,7 @@ impl AppCore {
                 .agents
                 .retain(|a| a.terminal_id != agent.terminal_id && !record.matches(a));
             state.snapshot.agents.push(agent.clone());
+            c.invalidate_provider_scan();
             self.update_session_rows(&mut state.snapshot, c, c.generation);
             state.snapshot.failure = None;
             if let Some(live) = state.live.get_mut(&key) {
@@ -1179,6 +1180,7 @@ impl AppCore {
             let c = core.connection()?;
             let before = core.snapshot();
             let catalog = Repository::new(&c.ssh).archive(&id, archived).await?;
+            c.invalidate_provider_scan();
             core.apply_session_archive(&c.host.id, &id, archived, &catalog, &before)?;
             let agents = core.snapshot().agents;
             drop(_guard);
@@ -1199,6 +1201,7 @@ impl AppCore {
             let catalog = Repository::new(&c.ssh)
                 .archive_and_release(&id, c.terminal_path_arg())
                 .await?;
+            c.invalidate_provider_scan();
             let shared_active = |record: &Record| {
                 catalog.sessions.iter().any(|other| {
                     other.id != record.id
@@ -1351,6 +1354,7 @@ impl AppCore {
                     .remove(&pane_key(&connection.host.id, &record.terminal_id));
                 core.persist_pauses()?;
             }
+            connection.invalidate_provider_scan();
             core.refresh_resources(&connection, core.generation.load(Ordering::SeqCst))
                 .await;
             Ok(())
@@ -1496,6 +1500,7 @@ impl AppCore {
                 // the local preference could not be saved.
                 core.report(&error);
             }
+            c.invalidate_provider_scan();
             core.install_catalog(&c.host.id, &catalog)?;
             lock(&core.session_book)
                 .selected

@@ -90,3 +90,83 @@ test("rejects line breaks inside a JSONL message", async () => {
     server.close();
   }
 });
+
+test("websocketProxy exits cleanly when upstream closes while stdin stays open and flushes large output", async () => {
+  const path = join(root, "close-stdin-open.sock"),
+    sourceModule = join(import.meta.dir, "../src/websocket.ts"),
+    largePayload = JSON.stringify({ data: "x".repeat(256 * 1024) });
+  let receivedClientFrame = false;
+  const server = await peer(path, (s) => {
+    s.once("data", () => {
+      receivedClientFrame = true;
+      const body = Buffer.from(largePayload);
+      const header = Buffer.alloc(10);
+      header[0] = 0x81;
+      header[1] = 127;
+      header.writeBigUInt64BE(BigInt(body.length), 2);
+      s.write(Buffer.concat([header, body]));
+      s.write(frame(8, Buffer.alloc(0)));
+    });
+  });
+  try {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `import { websocketProxy } from ${JSON.stringify(sourceModule)}; await websocketProxy(${JSON.stringify(path)});`,
+      ],
+      { stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      child.stdin.write('{"method":"ping"}\n');
+      await child.stdin.flush();
+      // Keep child.stdin intentionally open and delay stdout reading to exercise backpressure.
+      await Bun.sleep(50);
+      const stdoutPromise = new Response(child.stdout).text();
+      const stderrPromise = new Response(child.stderr).text();
+      const exit = await Promise.race([child.exited, Bun.sleep(2000).then(() => "still open")]);
+      expect(exit).toBe(0);
+      expect(await stderrPromise).toBe("");
+      expect(await stdoutPromise).toBe(`${largePayload}\n`);
+      expect(receivedClientFrame).toBe(true);
+    } finally {
+      if (child.exitCode === null) child.kill();
+      await child.exited;
+    }
+  } finally {
+    server.close();
+  }
+});
+
+test("websocketProxy exits promptly when upstream drops abruptly while stdin stays open", async () => {
+  const path = join(root, "abrupt-close.sock"),
+    sourceModule = join(import.meta.dir, "../src/websocket.ts");
+  const server = await peer(path, (s) => {
+    s.write(frame(1, Buffer.from('{"event":"before-drop"}')));
+    s.end();
+  });
+  try {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `import { websocketProxy } from ${JSON.stringify(sourceModule)}; await websocketProxy(${JSON.stringify(path)});`,
+      ],
+      { stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      const stdoutPromise = new Response(child.stdout).text();
+      const stderrPromise = new Response(child.stderr).text();
+      const exit = await Promise.race([child.exited, Bun.sleep(2000).then(() => "still open")]);
+      expect(exit).not.toBe("still open");
+      expect(exit).not.toBe(0);
+      expect(await stdoutPromise).toBe('{"event":"before-drop"}\n');
+      expect(await stderrPromise).toContain("backend disconnected");
+    } finally {
+      if (child.exitCode === null) child.kill();
+      await child.exited;
+    }
+  } finally {
+    server.close();
+  }
+});

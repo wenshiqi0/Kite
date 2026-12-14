@@ -79,13 +79,14 @@ impl Journal {
             .map_err(|_| Error::Protocol("notification journal locked"))?
             .event(id))
     }
-    fn ingest(&self, facts: &[Fact], now: i64) -> Result<()> {
+    fn ingest(&self, facts: &[Fact], now: i64) -> Result<bool> {
         let mut guard = self
             .ledger
             .lock()
             .map_err(|_| Error::Protocol("notification journal locked"))?;
         let mut next = guard.clone();
-        if next.observe(facts, now) {
+        let changed = next.observe(facts, now);
+        if changed {
             let bytes = serde_json::to_vec(&next)?;
             if bytes.len() > 4 * 1024 * 1024 {
                 return Err(Error::Protocol("notification journal too large"));
@@ -106,7 +107,7 @@ impl Journal {
             *guard = next;
         }
         self.last_scan.store(now.max(0) as u64, Ordering::Relaxed);
-        Ok(())
+        Ok(changed)
     }
 }
 fn source_to_fact(source: SourceFact) -> Fact {
@@ -224,10 +225,59 @@ async fn subscribe(node: &std::sync::Weak<Node>, wake: &tokio::sync::Notify) -> 
     }
 }
 
+const ACTIVE_SCAN_INTERVAL: Duration = Duration::from_secs(2);
+const IDLE_SESSIONS_MAX_INTERVAL: Duration = Duration::from_secs(15);
+const IDLE_EMPTY_MAX_INTERVAL: Duration = Duration::from_secs(30);
+const WAKE_DEBOUNCE: Duration = Duration::from_millis(200);
+
+fn has_active_work(facts: &[Fact]) -> bool {
+    facts.iter().any(|fact| {
+        matches!(
+            fact.status.as_str(),
+            "working" | "blocked" | "question" | "pending" | "starting" | "running"
+        ) || !fact.questions.is_empty()
+            || fact.interaction.is_some()
+    })
+}
+
+#[derive(Debug, Default)]
+struct ScanBackoff {
+    idle_streak: u32,
+}
+
+impl ScanBackoff {
+    fn reset(&mut self) {
+        self.idle_streak = 0;
+    }
+
+    fn next_interval(
+        &mut self,
+        scan_ok: bool,
+        changed: bool,
+        has_facts: bool,
+        active_work: bool,
+        core_connected: bool,
+    ) -> Duration {
+        if scan_ok && (changed || active_work) {
+            self.idle_streak = 0;
+            return ACTIVE_SCAN_INTERVAL;
+        }
+        let max_interval = if scan_ok && !has_facts && core_connected {
+            IDLE_EMPTY_MAX_INTERVAL
+        } else {
+            IDLE_SESSIONS_MAX_INTERVAL
+        };
+        let shift = self.idle_streak.min(4);
+        self.idle_streak = self.idle_streak.saturating_add(1);
+        let secs = ACTIVE_SCAN_INTERVAL.as_secs().saturating_mul(1u64 << shift);
+        Duration::from_secs(secs).min(max_interval)
+    }
+}
+
 pub(super) fn start(node: &Arc<Node>) -> Watch {
+    let wake = node.notification_wake.clone();
     let node = Arc::downgrade(node);
     Watch(tokio::spawn(async move {
-        let wake = Arc::new(tokio::sync::Notify::new());
         let subscriber = node.clone();
         let events = wake.clone();
         let _subscription = Watch(tokio::spawn(async move {
@@ -246,12 +296,17 @@ pub(super) fn start(node: &Arc<Node>) -> Watch {
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
         }));
+        let mut backoff = ScanBackoff::default();
         loop {
             let Some(node) = node.upgrade() else { return };
             let observation = node.observation_gate.read().await;
             if node.draining() {
                 return;
             }
+            let core_connected = node
+                .notifications
+                .as_ref()
+                .is_some_and(|journal| journal.core_connected.load(Ordering::Relaxed));
             let result = async {
                 let config = node.config.current()?;
                 let mut command = Command::new(&config.bun);
@@ -266,23 +321,36 @@ pub(super) fn start(node: &Arc<Node>) -> Watch {
                     return Err(Error::Protocol("notification fact capacity exceeded"));
                 }
                 let facts: Vec<_> = source.facts.into_iter().map(source_to_fact).collect();
+                let has_facts = !facts.is_empty();
+                let active_work = has_active_work(&facts);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis()
                     .min(i64::MAX as u128) as i64;
-                node.notification_journal()?.ingest(&facts, now)
+                let changed = node.notification_journal()?.ingest(&facts, now)?;
+                Ok::<_, Error>((changed, has_facts, active_work))
             }
             .await;
-            if result.is_err() {
-                log::debug!("notification fact scan unavailable");
-            }
+            let delay = match result {
+                Ok((changed, has_facts, active_work)) => {
+                    backoff.next_interval(true, changed, has_facts, active_work, core_connected)
+                }
+                Err(_) => {
+                    log::debug!("notification fact scan unavailable");
+                    backoff.next_interval(false, false, false, false, core_connected)
+                }
+            };
             drop(observation);
             drop(node);
-            // Harnesses and app-server changes can occur without a PTY event.
+            // Harnesses and app-server changes can occur without a PTY event, so keep a
+            // bounded fallback poll while backing off aggressively when idle.
             tokio::select! {
-                _=wake.notified()=>tokio::time::sleep(Duration::from_millis(200)).await,
-                _=tokio::time::sleep(Duration::from_secs(2))=>{}
+                _ = wake.notified() => {
+                    backoff.reset();
+                    tokio::time::sleep(WAKE_DEBOUNCE).await;
+                }
+                _ = tokio::time::sleep(delay) => {}
             }
         }
     }))
@@ -456,5 +524,88 @@ mod tests {
             .map(|e| e.kind)
             .collect();
         assert_eq!(claude_kinds, vec![Kind::Question, Kind::Completed]);
+    }
+
+    #[test]
+    fn idle_backoff_expands_when_empty_and_resets_on_active_work_or_wake() {
+        let mut backoff = ScanBackoff::default();
+        let intervals: Vec<Duration> = (0..6)
+            .map(|_| backoff.next_interval(true, false, false, false, true))
+            .collect();
+        assert_eq!(
+            intervals,
+            vec![
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(16),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            ]
+        );
+        // Active work immediately returns to 2s cadence.
+        assert_eq!(
+            backoff.next_interval(true, false, true, true, true),
+            Duration::from_secs(2)
+        );
+        // Idle with unarchived sessions caps at 15s.
+        let session_intervals: Vec<Duration> = (0..5)
+            .map(|_| backoff.next_interval(true, false, true, false, true))
+            .collect();
+        assert_eq!(
+            session_intervals,
+            vec![
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(15),
+                Duration::from_secs(15),
+            ]
+        );
+        // Explicit wake reset returns next idle probe to 2s.
+        backoff.reset();
+        assert_eq!(
+            backoff.next_interval(true, false, false, false, true),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn active_work_detection_tracks_status_questions_and_interactions() {
+        use kite_agent::notifications::{Interaction, InteractionKind};
+
+        let base = Fact {
+            session_id: "s".into(),
+            title: "t".into(),
+            source: "src".into(),
+            status: "idle".into(),
+            revision: 1,
+            questions: Vec::new(),
+            questions_known: true,
+            lifecycle: false,
+            terminal: None,
+            interaction: None,
+        };
+        assert!(!has_active_work(&[]));
+        assert!(!has_active_work(std::slice::from_ref(&base)));
+
+        let mut working = base.clone();
+        working.status = "working".into();
+        assert!(has_active_work(&[working]));
+
+        let mut with_question = base.clone();
+        with_question.questions = vec!["q1".into()];
+        assert!(has_active_work(&[with_question]));
+
+        let mut with_interaction = base;
+        with_interaction.interaction = Some(Interaction {
+            kind: InteractionKind::Approval,
+            id: "a1".into(),
+            turn_id: None,
+            command: None,
+            cwd: None,
+            question: None,
+        });
+        assert!(has_active_work(&[with_interaction]));
     }
 }

@@ -3,6 +3,14 @@ use super::*;
 use tokio::task::JoinHandle;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(30);
+const WAKE_COOLDOWN: Duration = Duration::from_secs(2);
+
+fn wake_cooldown_delay(
+    last_scan_finished: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> Duration {
+    WAKE_COOLDOWN.saturating_sub(now.saturating_duration_since(last_scan_finished))
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Fact {
@@ -117,6 +125,7 @@ pub(super) async fn scan(node: &Node) -> Result<crate::SessionCleanup> {
                         );
                     }
                     if pruned > 0 {
+                        node.backend_cache.invalidate();
                         log::info!("pruned {pruned} stale Codex registries/sockets");
                     }
                     if failed > 0 {
@@ -167,6 +176,7 @@ pub(super) async fn scan(node: &Node) -> Result<crate::SessionCleanup> {
         match sync {
             Ok(value) => {
                 if let Some(count) = value["archived"].as_u64().filter(|&n| n > 0) {
+                    node.backend_cache.invalidate();
                     log::info!("synced {count} Codex archives");
                 }
                 if let Some(count) = value["failed"].as_u64().filter(|&n| n > 0) {
@@ -175,6 +185,9 @@ pub(super) async fn scan(node: &Node) -> Result<crate::SessionCleanup> {
             }
             Err(error) => log::debug!("Codex archive sync unavailable: {error}"),
         }
+    }
+    if result.reclaimed > 0 {
+        node.backend_cache.invalidate();
     }
     node.lifecycle_last_scan.store(now_ms(), Ordering::Relaxed);
     Ok(result)
@@ -203,11 +216,18 @@ pub(super) fn start(node: &Arc<Node>) -> Watch {
                 log::debug!("session lifecycle facts unavailable");
             }
             drop(observation);
-            tokio::select! {
-                _ = tokio::time::sleep(SCAN_INTERVAL) => {},
-                _ = node.lifecycle_wake.notified() => {},
-            }
+            let finished = tokio::time::Instant::now();
+            let woken = tokio::select! {
+                _ = tokio::time::sleep(SCAN_INTERVAL) => false,
+                _ = node.lifecycle_wake.notified() => true,
+            };
             drop(node);
+            if woken {
+                let delay = wake_cooldown_delay(finished, tokio::time::Instant::now());
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
         }
     }))
 }
@@ -295,6 +315,8 @@ mod tests {
             lifecycle_reclaimed: AtomicU64::new(0),
             lifecycle_scan: Mutex::new(()),
             lifecycle_wake: tokio::sync::Notify::new(),
+            notification_wake: Arc::new(tokio::sync::Notify::new()),
+            backend_cache: Default::default(),
             resources: super::super::resources::Resources::open(
                 root.path(),
                 crate::resources::DEFAULT_AGENT_MEMORY_LIMIT,
@@ -331,5 +353,22 @@ mod tests {
         assert!(root.path().join("archive-synced").exists());
         assert_eq!(node.lifecycle_reclaimed.load(Ordering::Relaxed), 1);
         assert!(node.lifecycle_last_scan.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn wake_cooldown_coalesces_bursts_without_delaying_after_quiet_period() {
+        let base = tokio::time::Instant::now();
+        assert_eq!(
+            wake_cooldown_delay(base, base + Duration::from_millis(250)),
+            Duration::from_millis(1750)
+        );
+        assert_eq!(
+            wake_cooldown_delay(base, base + Duration::from_secs(2)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            wake_cooldown_delay(base, base + Duration::from_secs(5)),
+            Duration::ZERO
+        );
     }
 }

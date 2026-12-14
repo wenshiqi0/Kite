@@ -379,10 +379,33 @@ export async function main(argv: string[]): Promise<void> {
       throw new Error("unsupported host action");
   }
 }
-if (import.meta.main)
+async function flushStream(stream: NodeJS.WriteStream): Promise<void> {
+  if (stream.writableEnded || stream.destroyed) return;
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      stream.off("error", done);
+      stream.off("close", done);
+      resolve();
+    };
+    stream.once("error", done);
+    stream.once("close", done);
+    stream.end(done);
+  });
+}
+if (import.meta.main) {
+  const argv = process.argv.slice(2);
   try {
-    await main(process.argv.slice(2));
+    await main(argv);
+    if (argv[0] === "proxy") {
+      await flushStream(process.stdout);
+      process.exit(typeof process.exitCode === "number" ? process.exitCode : 0);
+    }
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : "host adapter failed"}\n`);
     process.exitCode = 1;
+    if (argv[0] === "proxy") {
+      await Promise.all([flushStream(process.stdout), flushStream(process.stderr)]);
+      process.exit(1);
+    }
   }
+}

@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 import { budgetCommand, ready, scopeName } from "@kite/platform";
 import {
@@ -21,6 +21,7 @@ import {
 import {
   atomic,
   home,
+  locked,
   privateDir,
   processArgv,
   readJson,
@@ -34,6 +35,7 @@ import { listening, nativeModelId, requestJson } from "@kite/runtime/socket";
 import { historyRows } from "./managed-history";
 import { connectNative } from "./native";
 export const HARNESS_STARTUP_TIMEOUT_EXIT = 124;
+const resolveExecutable = (name: string) => Bun.which(name, { PATH: process.env.PATH ?? "" });
 export const harnessRoot = () => {
   const path = process.env.KITE_HARNESS_STATE_DIR || join(home(), ".local/state/kite/harnesses");
   check(isAbsolute(path), "harness state directory must be absolute");
@@ -114,15 +116,39 @@ export function configuration(provider: ManagedProvider): {
     "invalid harness command",
   );
   const executable =
-    Bun.which(string(command[0])) ??
-    (provider === "antigravity" && !override ? Bun.which(join(home(), ".local/bin/agy")) : null);
+    resolveExecutable(string(command[0])) ??
+    (provider === "antigravity" && !override
+      ? resolveExecutable(join(home(), ".local/bin/agy"))
+      : null);
   check(executable, "harness executable unavailable");
   return { command: [executable, ...command.slice(1)], model, route };
 }
-async function modelIds(
+export const PROBE_CACHE_TTL_MS = 5 * 60 * 1000;
+export const PROBE_INVENTORY_CACHE_TTL_MS = 10 * 60 * 1000;
+const PROBE_LOCK_TIMEOUT_MS = 45_000;
+const PROBE_ENV_KEYS = new Set([
+  "HOME",
+  "PATH",
+  "DEEPSEEK_API_KEY",
+  "MIMO_API_KEY",
+  "DSH_HOME",
+  "GEMINI_API_KEY",
+  "AGY_ADC_AUTH",
+  "HTTP_PROXY",
+  "http_proxy",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+  "NO_PROXY",
+  "no_proxy",
+]);
+const inFlightProbes = new Map<string, Promise<Json[]>>();
+
+function healthEndpoint(
   provider: Exclude<ManagedProvider, "antigravity">,
   model: string,
-): Promise<Set<string>> {
+): { key: string; endpoint: string } {
   const prefix = `KITE_${provider.toUpperCase()}`,
     key = process.env[model.startsWith("mimo-") ? "MIMO_API_KEY" : "DEEPSEEK_API_KEY"];
   check(key, "harness model credential unavailable");
@@ -142,6 +168,13 @@ async function modelIds(
         (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))),
     "invalid harness health URL",
   );
+  return { key, endpoint };
+}
+async function modelIds(
+  provider: Exclude<ManagedProvider, "antigravity">,
+  model: string,
+): Promise<Set<string>> {
+  const { key, endpoint } = healthEndpoint(provider, model);
   const rows = object(
     await requestJson(endpoint, {
       headers: {
@@ -191,60 +224,143 @@ async function probe(provider: ManagedProvider): Promise<void> {
   });
   native.close();
 }
-export async function providers({ checkAntigravityAuth = true } = {}): Promise<Json[]> {
-  const values = Object.fromEntries(
-    Object.entries(process.env).filter(
-      ([key]) =>
-        key.startsWith("KITE_") ||
-        [
-          "PATH",
-          "DEEPSEEK_API_KEY",
-          "MIMO_API_KEY",
-          "DSH_HOME",
-          "GEMINI_API_KEY",
-          "AGY_ADC_AUTH",
-        ].includes(key),
-    ),
+function fileFingerprint(path: string): ObjectValue | null {
+  try {
+    const info = statSync(path);
+    let target = path;
+    try {
+      target = realpathSync(path);
+    } catch {
+      /* keep original path if realpath fails */
+    }
+    return {
+      path,
+      realpath: target,
+      dev: info.dev,
+      ino: info.ino,
+      mode: info.mode,
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      ctimeMs: info.ctimeMs,
+    };
+  } catch {
+    return null;
+  }
+}
+function providerFingerprint(p: (typeof PROVIDERS)[number]): Json {
+  if (isManagedProvider(p)) {
+    try {
+      const conf = configuration(p);
+      const script =
+        conf.command.length > 1 && isAbsolute(string(conf.command[1]))
+          ? fileFingerprint(string(conf.command[1]))
+          : null;
+      return {
+        enabled: true,
+        command: conf.command,
+        model: conf.model,
+        route: conf.route,
+        binary: fileFingerprint(string(conf.command[0])),
+        ...(script ? { script } : {}),
+      };
+    } catch {
+      return { enabled: false };
+    }
+  }
+  const executable = resolveExecutable(p);
+  return { binary: executable ? fileFingerprint(executable) : null };
+}
+function probeCacheFile(checkAntigravityAuth: boolean): string {
+  const env = Object.entries(process.env)
+    .filter(([key]) => key.startsWith("KITE_") || PROBE_ENV_KEYS.has(key))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const binaries = PROVIDERS.map((p) => [p, providerFingerprint(p)]);
+  const key = sha256(
+    JSON.stringify({
+      version: 2,
+      platform: process.platform,
+      mode: checkAntigravityAuth ? "live" : "inventory",
+      env,
+      binaries,
+    }),
   );
-  const key = sha256(JSON.stringify(Object.entries(values).sort()));
-  const file = join(harnessRoot(), `probe-${checkAntigravityAuth ? "" : "inventory-"}${key}.json`);
+  return join(harnessRoot(), `probe-${checkAntigravityAuth ? "" : "inventory-"}${key}.json`);
+}
+function readCachedProviders(file: string, ttlMs: number): Json[] | null {
   try {
     const value = object(readJson(file));
-    if (Date.now() - Number(value.at) < 20000) return array(value.rows);
+    const age = Date.now() - Number(value.at);
+    if (Number.isFinite(age) && age >= 0 && age < ttlMs) return array(value.rows);
   } catch {
     /* probe current configuration */
   }
-  const rows = await Promise.all(
-    PROVIDERS.map(async (p) => {
-      try {
-        // Passive session refresh must not trigger operating-system credential prompts.
-        if (p === "antigravity" && !checkAntigravityAuth) configuration(p);
-        else if (isManagedProvider(p)) await probe(p);
-        else if (!Bun.which(p)) return null;
-        if (p === "codex" && process.platform === "darwin") {
-          const version = (await run(["codex", "--version"], { timeout: 10000 })).stdout.toString();
-          const match = /(\d+)\.(\d+)\.(\d+)/.exec(version);
-          if (!match || (Number(match[1]) === 0 && Number(match[2]) < 166)) return null;
-        }
-        return {
-          id: p,
-          managed_chat: p !== "claude",
-          models: p !== "claude",
-          attachments: p !== "claude",
-          skills: p === "codex" || p === "antigravity",
-          usage: p === "codex" || p === "antigravity",
-          pause: process.platform === "linux" && (p === "codex" || p === "claude"),
-          terminal: p === "codex" || p === "claude",
-          release: p !== "claude",
-        };
-      } catch {
-        return null;
-      }
-    }),
-  );
-  const result = rows.filter((r) => r !== null);
-  atomic(file, { at: Date.now(), rows: result });
-  return result;
+  return null;
+}
+export async function providers({
+  checkAntigravityAuth = true,
+  cacheTtlMs,
+}: {
+  checkAntigravityAuth?: boolean;
+  cacheTtlMs?: number;
+} = {}): Promise<Json[]> {
+  const ttlMs =
+    cacheTtlMs ?? (checkAntigravityAuth ? PROBE_CACHE_TTL_MS : PROBE_INVENTORY_CACHE_TTL_MS);
+  const file = probeCacheFile(checkAntigravityAuth);
+  const cached = readCachedProviders(file, ttlMs);
+  if (cached) return cached;
+  const existing = inFlightProbes.get(file);
+  if (existing) return existing;
+  const runProbe: Promise<Json[]> = locked(
+    `${file}.lock`,
+    async () => {
+      const fresh = readCachedProviders(file, ttlMs);
+      if (fresh) return fresh;
+      const rows = await Promise.all(
+        PROVIDERS.map(async (p) => {
+          try {
+            // Passive scans validate static configuration only; never cold-spawn
+            // managed ACP handshakes or OS credential prompts on background polls.
+            if (isManagedProvider(p)) {
+              if (!checkAntigravityAuth) {
+                const conf = configuration(p);
+                if (p !== "antigravity") healthEndpoint(p, conf.model);
+              } else {
+                await probe(p);
+              }
+            } else if (!resolveExecutable(p)) return null;
+            if (p === "codex" && process.platform === "darwin") {
+              const version = (
+                await run(["codex", "--version"], { timeout: 10000 })
+              ).stdout.toString();
+              const match = /(\d+)\.(\d+)\.(\d+)/.exec(version);
+              if (!match || (Number(match[1]) === 0 && Number(match[2]) < 166)) return null;
+            }
+            return {
+              id: p,
+              managed_chat: p !== "claude",
+              models: p !== "claude",
+              attachments: p !== "claude",
+              skills: p === "codex" || p === "antigravity",
+              usage: p === "codex" || p === "antigravity",
+              pause: process.platform === "linux" && (p === "codex" || p === "claude"),
+              terminal: p === "codex" || p === "claude",
+              release: p !== "claude",
+            };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      const result = rows.filter((r) => r !== null);
+      atomic(file, { at: Date.now(), rows: result });
+      return result;
+    },
+    PROBE_LOCK_TIMEOUT_MS,
+  ).finally(() => {
+    if (inFlightProbes.get(file) === runProbe) inFlightProbes.delete(file);
+  });
+  inFlightProbes.set(file, runProbe);
+  return runProbe;
 }
 export function harnessAgent(info: HarnessInfo, state: ObjectValue): ObjectValue {
   const terminal = `kite-harness-${info.thread}`;

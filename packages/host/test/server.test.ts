@@ -2135,3 +2135,126 @@ test("Antigravity ask_question projects live async questions, controls, and unwr
     if (startTicks(pid)) process.kill(pid, "SIGTERM");
   }
 }, 15_000);
+
+test("harness-scan keeps ply and dsh passive without spawning ACP processes", async () => {
+  const home = fresh();
+  const launches = join(home, "managed-probe-launches");
+  const trap = join(home, "managed-trap.ts");
+  writeFileSync(
+    trap,
+    `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(launches)}, "spawned\\n");
+process.exit(1);
+`,
+  );
+  const scan = await command(home, ["harness-scan"], undefined, {
+    DEEPSEEK_API_KEY: "owned-fixture",
+    KITE_ENABLE_PLY: "1",
+    KITE_PLY_MODEL: "deepseek-v4-flash",
+    KITE_PLY_COMMAND: JSON.stringify([process.execPath, trap, "ply"]),
+    KITE_ENABLE_DSH: "1",
+    KITE_DSH_MODEL: "deepseek-v4-flash",
+    KITE_DSH_COMMAND: JSON.stringify([process.execPath, trap, "dsh"]),
+  });
+  expect(scan.code, scan.stderr.toString()).toBe(0);
+  const ids = array(object(parse(scan.stdout.toString())).providers).map((row) => object(row).id);
+  expect(ids).toContain("ply");
+  expect(ids).toContain("dsh");
+  expect(existsSync(launches)).toBe(false);
+});
+
+test("host proxy exits cleanly when the Codex WebSocket server closes while stdin stays open", async () => {
+  const home = fresh();
+  const stateDir = privateDir(join(home, ".local/state/kite/codex"));
+  const socketDir = privateDir(join(home, "sock"));
+  const serverScript = join(home, "fake-codex-ws.ts");
+  writeFileSync(
+    serverScript,
+    `import { createHash } from "node:crypto";
+import { chmodSync } from "node:fs";
+import { createServer } from "node:net";
+
+const mode = process.argv[2];
+const socketPath = process.argv[4].replace(/^unix:\\/\\//, "");
+const largePayload = JSON.stringify({ ok: true, blob: "z".repeat(256 * 1024) });
+const server = createServer((socket) => {
+  let header = Buffer.alloc(0);
+  const onHandshake = (data: Buffer) => {
+    header = Buffer.concat([header, data]);
+    if (!header.includes("\\r\\n\\r\\n")) return;
+    socket.off("data", onHandshake);
+    const key = /Sec-WebSocket-Key: ([^\\r]+)/.exec(header.toString())?.[1] ?? "";
+    const accept = createHash("sha1")
+      .update(\`\${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11\`)
+      .digest("base64");
+    socket.write(
+      \`HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: \${accept}\\r\\n\\r\\n\`,
+    );
+    socket.once("data", () => {
+      const body = Buffer.from(largePayload);
+      const frame = Buffer.alloc(10);
+      frame[0] = 0x81;
+      frame[1] = 127;
+      frame.writeBigUInt64BE(BigInt(body.length), 2);
+      socket.write(Buffer.concat([frame, body]));
+      if (mode === "clean") socket.write(Buffer.from([0x88, 0x00]));
+      else socket.end();
+    });
+  };
+  socket.on("data", onHandshake);
+  socket.on("error", () => {});
+});
+server.listen(socketPath, () => {
+  chmodSync(socketPath, 0o600);
+  process.stdout.write("ready\\n");
+});
+setInterval(() => {}, 1000);
+`,
+  );
+
+  for (const mode of ["clean", "abrupt"] as const) {
+    const pane = `hc:proxy-${mode}`;
+    const socket = join(socketDir, `${mode}.sock`);
+    const owner = Bun.spawn(
+      [process.execPath, serverScript, mode, "app-server", `unix://${socket}`],
+      { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      const readyReader = owner.stdout.getReader();
+      expect((await readyReader.read()).done).toBe(false);
+      readyReader.releaseLock();
+      const ticks = startTicks(owner.pid);
+      check(ticks, "fake codex owner process ticks unavailable");
+      writeFileSync(
+        join(stateDir, `${sha256(pane).slice(0, 20)}.json`),
+        JSON.stringify({ protocol: 1, pane, pid: owner.pid, start_ticks: ticks, socket }),
+      );
+      const child = Bun.spawn([process.execPath, cli, "proxy", "--pane", pane], {
+        env: env(home),
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      try {
+        child.stdin.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n');
+        await child.stdin.flush();
+        // Keep stdin open and delay stdout consumption to verify non-truncating flush + clean exit.
+        await Bun.sleep(50);
+        const stdoutPromise = new Response(child.stdout).text();
+        const stderrPromise = new Response(child.stderr).text();
+        const exit = await Promise.race([child.exited, Bun.sleep(3000).then(() => "still open")]);
+        expect(exit).toBe(mode === "clean" ? 0 : 1);
+        const stdout = await stdoutPromise;
+        expect(stdout).toBe(`${JSON.stringify({ ok: true, blob: "z".repeat(256 * 1024) })}\n`);
+        if (mode === "clean") expect(await stderrPromise).toBe("");
+        else expect(await stderrPromise).toContain("backend disconnected");
+      } finally {
+        if (child.exitCode === null) child.kill();
+        await child.exited;
+      }
+    } finally {
+      owner.kill("SIGKILL");
+      await owner.exited;
+    }
+  }
+}, 15_000);
