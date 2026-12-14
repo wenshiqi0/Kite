@@ -504,6 +504,8 @@ mod tests {
             lifecycle_reclaimed: AtomicU64::new(0),
             lifecycle_scan: Mutex::new(()),
             lifecycle_wake: tokio::sync::Notify::new(),
+            notification_wake: Arc::new(tokio::sync::Notify::new()),
+            backend_cache: Default::default(),
             resources: Resources::open_with_sampler(root, 10 * GIB, false).unwrap(),
             account_usage: Default::default(),
             permits: Arc::new(Semaphore::new(4)),

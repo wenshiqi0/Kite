@@ -7,7 +7,14 @@ use tokio::{
     sync::Mutex,
 };
 
-pub async fn server<R, W>(mut input: R, output: W, mut command: Command) -> Result<()>
+const INPUT_WAKE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub async fn server<R, W>(
+    mut input: R,
+    output: W,
+    mut command: Command,
+    input_wake: Option<Arc<tokio::sync::Notify>>,
+) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -31,9 +38,19 @@ where
     let output_task = tokio::spawn(copy_output(stdout, writer.clone(), wire::OUTPUT));
     let error_task = tokio::spawn(copy_output(stderr, writer.clone(), wire::STDERR));
     let mut input_task = tokio::spawn(async move {
+        let mut last_wake: Option<std::time::Instant> = None;
         while let Some((kind, data)) = wire::read(&mut input).await? {
             match kind {
-                wire::INPUT => stdin.write_all(&data).await?,
+                wire::INPUT => {
+                    if !data.is_empty()
+                        && let Some(wake) = &input_wake
+                        && last_wake.is_none_or(|at| at.elapsed() >= INPUT_WAKE_MIN_INTERVAL)
+                    {
+                        last_wake = Some(std::time::Instant::now());
+                        wake.notify_one();
+                    }
+                    stdin.write_all(&data).await?;
+                }
                 wire::EOF if data.is_empty() => {
                     stdin.shutdown().await?;
                     return Ok::<bool, Error>(true);
@@ -64,6 +81,34 @@ where
     )
     .await
 }
+pub async fn write_cached<R, W>(
+    mut input: R,
+    mut output: W,
+    stdout: &[u8],
+    stderr: &[u8],
+    exit_code: i32,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    for chunk in stdout.chunks(wire::FRAME) {
+        wire::write(&mut output, wire::OUTPUT, chunk).await?;
+    }
+    for chunk in stderr.chunks(wire::FRAME) {
+        wire::write(&mut output, wire::STDERR, chunk).await?;
+    }
+    wire::write(&mut output, wire::EXIT, &exit_code.to_be_bytes()).await?;
+    let _ = output.shutdown().await;
+    // Give the client a brief window to finish sending wire::EOF and close cleanly
+    // so fast cache hits do not race into EPIPE on the client's stdin half.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+        while matches!(wire::read(&mut input).await, Ok(Some(_))) {}
+    })
+    .await;
+    Ok(())
+}
+
 async fn copy_output<R, W>(mut source: R, output: Arc<Mutex<W>>, kind: u8) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -143,7 +188,7 @@ mod tests {
         let (input, output) = tokio::io::split(server_side);
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "cat; printf diagnostic >&2; exit 17"]);
-        let task = tokio::spawn(server(input, output, cmd));
+        let task = tokio::spawn(server(input, output, cmd, None));
         wire::write(&mut client, wire::INPUT, b"binary\0input")
             .await
             .unwrap();
@@ -165,5 +210,61 @@ mod tests {
         task.await.unwrap().unwrap();
         assert_eq!(out, b"binary\0input");
         assert_eq!(err, b"diagnostic");
+    }
+
+    #[tokio::test]
+    async fn write_cached_preserves_chunked_output_stderr_and_exit_code() {
+        let (mut client, server_side) = tokio::io::duplex(256 * 1024);
+        let (input, output) = tokio::io::split(server_side);
+        let payload = vec![b'x'; wire::FRAME + 17];
+        let payload_copy = payload.clone();
+        let task =
+            tokio::spawn(
+                async move { write_cached(input, output, &payload_copy, b"warn", 3).await },
+            );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut frames = 0usize;
+        loop {
+            let (kind, bytes) = wire::read(&mut client).await.unwrap().unwrap();
+            match kind {
+                wire::OUTPUT => {
+                    frames += 1;
+                    out.extend(bytes);
+                }
+                wire::STDERR => err.extend(bytes),
+                wire::EXIT => {
+                    assert_eq!(bytes, 3i32.to_be_bytes());
+                    break;
+                }
+                _ => panic!("unexpected frame"),
+            }
+        }
+        task.await.unwrap().unwrap();
+        assert_eq!(frames, 2);
+        assert_eq!(out, payload);
+        assert_eq!(err, b"warn");
+    }
+
+    #[tokio::test]
+    async fn server_with_input_wake_notifies_on_client_input_frames() {
+        let (mut client, server_side) = tokio::io::duplex(4096);
+        let (input, output) = tokio::io::split(server_side);
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null"]);
+        let task = tokio::spawn(server(input, output, cmd, Some(wake.clone())));
+        let notified = wake.notified();
+        wire::write(&mut client, wire::INPUT, br#"{"method":"turn/start"}"#)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+            .await
+            .expect("wire::INPUT should wake notification observer");
+        wire::write(&mut client, wire::EOF, &[]).await.unwrap();
+        let (kind, bytes) = wire::read(&mut client).await.unwrap().unwrap();
+        assert_eq!(kind, wire::EXIT);
+        assert_eq!(bytes, 0i32.to_be_bytes());
+        task.await.unwrap().unwrap();
     }
 }

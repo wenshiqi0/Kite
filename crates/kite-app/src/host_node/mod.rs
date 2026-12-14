@@ -24,6 +24,7 @@ use tokio::{
 mod account_usage;
 mod acp;
 mod bridge;
+mod cache;
 mod configuration;
 mod desktop;
 mod docs;
@@ -209,6 +210,8 @@ struct Node {
     lifecycle_reclaimed: AtomicU64,
     lifecycle_scan: Mutex<()>,
     lifecycle_wake: tokio::sync::Notify,
+    notification_wake: Arc<tokio::sync::Notify>,
+    backend_cache: cache::BackendCache,
     resources: resources::Resources,
     account_usage: account_usage::AccountUsageCache,
     permits: Arc<Semaphore>,
@@ -660,6 +663,8 @@ async fn serve_runtime(mut config: Config, activated: Option<(PathBuf, bool)>) -
         lifecycle_reclaimed: AtomicU64::new(0),
         lifecycle_scan: Mutex::new(()),
         lifecycle_wake: tokio::sync::Notify::new(),
+        notification_wake: Arc::new(tokio::sync::Notify::new()),
+        backend_cache: cache::BackendCache::default(),
         resources,
         account_usage: Default::default(),
         permits: Arc::new(Semaphore::new(64)),
@@ -740,21 +745,73 @@ impl Node {
         let request: NodeRequest = serde_json::from_value(value)?;
         self.requests.fetch_add(1, Ordering::Relaxed);
         if request.method == "backend" || request.method == "terminal-api" {
-            let command = self.command(&request);
-            match command {
-                Ok(command) => {
+            let prepared = self.command_with_config(&request);
+            match prepared {
+                Ok((config, command)) => {
+                    if let Some(policy) = cache::policy_for_request(&request) {
+                        let key = cache::CacheKey::new(
+                            &self.config.bun,
+                            &self.config.backend,
+                            &config,
+                            &request.args,
+                        );
+                        let mut pending = Some(command);
+                        match self
+                            .backend_cache
+                            .get_or_run(key, policy, || {
+                                let command = pending
+                                    .take()
+                                    .unwrap_or_else(|| self.build_command(&config, &request));
+                                async move {
+                                    self.backend_calls.fetch_add(1, Ordering::Relaxed);
+                                    cache::capture_command(command, policy.timeout()).await
+                                }
+                            })
+                            .await
+                        {
+                            Ok(response) => {
+                                json_line(&mut write, &json!({"ok":true})).await?;
+                                return bridge::write_cached(
+                                    read,
+                                    write,
+                                    &response.stdout,
+                                    &response.stderr,
+                                    response.exit_code,
+                                )
+                                .await;
+                            }
+                            Err(error) => {
+                                return json_line(
+                                    &mut write,
+                                    &json!({"ok":false,"error":error.to_string()}),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    let mutates = cache::mutates_backend_state(&request);
+                    if mutates {
+                        self.backend_cache.invalidate();
+                    }
+                    let is_proxy = request.method == "backend"
+                        && request.args.first().map(String::as_str) == Some("proxy");
+                    if is_proxy {
+                        self.notification_wake.notify_one();
+                    }
                     self.backend_calls.fetch_add(1, Ordering::Relaxed);
                     json_line(&mut write, &json!({"ok":true})).await?;
-                    let result = bridge::server(read, write, command).await;
-                    if result.is_ok()
-                        && request.args.first().is_some_and(|action| {
-                            action == "catalog-write"
-                                || action == "session-facts"
-                                || action == "session-delete"
-                                || action == "session-archive-release"
-                        })
-                    {
-                        self.lifecycle_wake.notify_one();
+                    let input_wake = is_proxy.then(|| self.notification_wake.clone());
+                    let result = bridge::server(read, write, command, input_wake).await;
+                    if mutates {
+                        self.backend_cache.invalidate();
+                    }
+                    if result.is_ok() {
+                        if wakes_lifecycle(&request) {
+                            self.lifecycle_wake.notify_one();
+                        }
+                        if wakes_notifications(&request) {
+                            self.notification_wake.notify_one();
+                        }
                     }
                     result
                 }
@@ -771,9 +828,7 @@ impl Node {
             json_line(&mut write, &response).await
         }
     }
-    fn command(&self, request: &NodeRequest) -> Result<Command> {
-        let config = self.config.current()?;
-        validate_args(&config, request)?;
+    fn build_command(&self, config: &Config, request: &NodeRequest) -> Command {
         let mut command = Command::new(&self.config.bun);
         command.arg(&self.config.backend);
         if request.method == "terminal-api" {
@@ -787,7 +842,13 @@ impl Node {
                 if cfg!(target_os = "linux") { "1" } else { "0" },
             )
             .env("KITE_HOST_BACKEND_PATH", &self.config.backend);
-        Ok(command)
+        command
+    }
+    fn command_with_config(&self, request: &NodeRequest) -> Result<(Config, Command)> {
+        let config = self.config.current()?;
+        validate_args(&config, request)?;
+        let command = self.build_command(&config, request);
+        Ok((config, command))
     }
     async fn control(&self, request: &NodeRequest) -> Result<Value> {
         let _registration = if matches!(
@@ -820,7 +881,11 @@ impl Node {
                     .env("KITE_HOST_BACKEND_PATH", &self.config.backend);
                 Ok(serde_json::from_slice(&bounded_output(command).await?)?)
             }
-            "sessions-release-archived" => Ok(serde_json::to_value(lifecycle::scan(self).await?)?),
+            "sessions-release-archived" => {
+                let cleanup = lifecycle::scan(self).await?;
+                self.backend_cache.invalidate();
+                Ok(serde_json::to_value(cleanup)?)
+            }
             "resources" => Ok(serde_json::to_value(self.resources.profile(self).await)?),
             "resource-history" => Ok(self.resources.history().await),
             "resource-placement" => Ok(json!({"score": self.resources.placement().await})),
@@ -828,8 +893,16 @@ impl Node {
                 self.account_usage.read(account_usage::fetch(self)).await?,
             )?),
             "worktrees-list" => worktrees::list(&self.config.current()?, &request.params).await,
-            "worktrees-create" => worktrees::create(&self.config.current()?, &request.params).await,
-            "worktrees-remove" => worktrees::remove(&self.config.current()?, &request.params).await,
+            "worktrees-create" => {
+                let result = worktrees::create(&self.config.current()?, &request.params).await;
+                self.backend_cache.invalidate();
+                result
+            }
+            "worktrees-remove" => {
+                let result = worktrees::remove(&self.config.current()?, &request.params).await;
+                self.backend_cache.invalidate();
+                result
+            }
             "session-handoff-brief" => {
                 handoff::brief(&self.config.current()?, &request.params).await
             }
@@ -844,22 +917,30 @@ impl Node {
                     .await?,
             )?),
             "resource-admit" => {
-                self.resources
+                let result = self
+                    .resources
                     .admit(
                         self,
                         request.params["pane"].as_str().unwrap_or_default(),
                         u32::try_from(request.params["pid"].as_u64().unwrap_or(0))
                             .map_err(|_| Error::Protocol("invalid resource pid"))?,
                     )
-                    .await
+                    .await?;
+                self.backend_cache.invalidate();
+                self.notification_wake.notify_one();
+                Ok(result)
             }
             "resource-ready" => {
-                self.resources
+                let result = self
+                    .resources
                     .ready(
                         u32::try_from(request.params["pid"].as_u64().unwrap_or(0))
                             .map_err(|_| Error::Protocol("invalid resource pid"))?,
                     )
-                    .await
+                    .await?;
+                self.backend_cache.invalidate();
+                self.notification_wake.notify_one();
+                Ok(result)
             }
             "desktop-handoff" => desktop::handoff(&self.config.current()?).await,
             "desktop" => {
@@ -976,6 +1057,7 @@ impl Node {
                 .await;
                 // A start may change service state even if the caller sees a timeout.
                 *self.services.lock().await = None;
+                self.backend_cache.invalidate();
                 result.map_err(|_| Error::Protocol("service startup timed out"))??;
                 Ok(json!({"requested":name}))
             }
@@ -1242,6 +1324,32 @@ fn is_allowed_terminal_path(config: &Config, arg: &str) -> bool {
         return false;
     };
     trusted_hc_candidates(config).contains(&requested)
+}
+
+fn wakes_lifecycle(request: &NodeRequest) -> bool {
+    request.method == "backend"
+        && request.args.first().is_some_and(|action| {
+            matches!(
+                action.as_str(),
+                "catalog-write" | "session-delete" | "session-archive-release"
+            )
+        })
+}
+
+fn wakes_notifications(request: &NodeRequest) -> bool {
+    request.method == "backend"
+        && request.args.first().is_some_and(|action| {
+            matches!(
+                action.as_str(),
+                "catalog-write"
+                    | "session-open"
+                    | "session-delete"
+                    | "session-archive-release"
+                    | "ensure"
+                    | "bind"
+                    | "proxy"
+            )
+        })
 }
 
 fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
@@ -1598,6 +1706,211 @@ mod tests {
         assert_eq!(bytes.len(), 6 * 1024 * 1024 + 8);
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         assert!(bytes[8..].iter().all(|b| *b == 0));
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[test]
+    fn session_facts_does_not_wake_lifecycle_while_mutations_do() {
+        let req = |action: &str| NodeRequest {
+            method: "backend".into(),
+            args: vec![action.into()],
+            params: json!({}),
+        };
+        assert!(!wakes_lifecycle(&req("session-facts")));
+        assert!(!wakes_lifecycle(&req("catalog-read")));
+        assert!(!wakes_lifecycle(&req("harness-scan")));
+        assert!(wakes_lifecycle(&req("catalog-write")));
+        assert!(wakes_lifecycle(&req("session-delete")));
+        assert!(wakes_lifecycle(&req("session-archive-release")));
+        assert!(wakes_notifications(&req("session-open")));
+        assert!(wakes_notifications(&req("proxy")));
+        assert!(!wakes_notifications(&req("session-facts")));
+    }
+
+    #[tokio::test]
+    async fn cached_readonly_backend_requests_coalesce_and_invalidate_over_real_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config(root.path());
+        cfg.bun = PathBuf::from("/usr/bin/python3");
+        let path = cfg.socket.clone();
+        let backend = cfg.backend.clone();
+        let counter_file = root.path().join("invocations.log");
+        let state_file = root.path().join("catalog-version.txt");
+        fs::write(&state_file, "v1").unwrap();
+        let task = tokio::spawn(serve(cfg));
+        for _ in 0..80 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Only this owned adapter fixture is replaced; no production node is used.
+        fs::write(
+            &backend,
+            format!(
+                concat!(
+                    "import json, sys, time\n",
+                    "from pathlib import Path\n",
+                    "action = sys.argv[1]\n",
+                    "if action in ('catalog-read', 'harness-scan', 'session-facts', 'catalog-write'):\n",
+                    "    with open({counter:?}, 'a') as f:\n",
+                    "        f.write(action + '\\n')\n",
+                    "    if action == 'harness-scan':\n",
+                    "        time.sleep(0.05)\n",
+                    "        print(json.dumps({{'providers': [{{'id': 'codex'}}], 'agents': []}}))\n",
+                    "    elif action == 'catalog-read':\n",
+                    "        v = Path({state:?}).read_text().strip()\n",
+                    "        print(json.dumps({{'version': v, 'sessions': []}}))\n",
+                    "    elif action == 'session-facts':\n",
+                    "        print(json.dumps({{'facts': []}}))\n",
+                    "    elif action == 'catalog-write':\n",
+                    "        _ = sys.stdin.read()\n",
+                    "        Path({state:?}).write_text('v2')\n",
+                    "        print(json.dumps({{'version': 'v2', 'sessions': []}}))\n",
+                    "else:\n",
+                    "    print(json.dumps({{'facts': []}}))\n"
+                ),
+                counter = counter_file.to_string_lossy(),
+                state = state_file.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let call_backend = |socket: PathBuf, args: Vec<String>, stdin_bytes: Vec<u8>| async move {
+            let stream = UnixStream::connect(&socket).await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let request = NodeRequest {
+                method: "backend".into(),
+                args,
+                params: json!({}),
+            };
+            json_line(&mut write, &request).await.unwrap();
+            let mut read = tokio::io::BufReader::new(read);
+            assert_eq!(read_json(&mut read).await.unwrap()["ok"], true);
+            if !stdin_bytes.is_empty() {
+                wire::write(&mut write, wire::INPUT, &stdin_bytes)
+                    .await
+                    .unwrap();
+            }
+            wire::write(&mut write, wire::EOF, &[]).await.unwrap();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            loop {
+                let (kind, data) = wire::read(&mut read).await.unwrap().unwrap();
+                match kind {
+                    wire::OUTPUT => out.extend_from_slice(&data),
+                    wire::STDERR => err.extend_from_slice(&data),
+                    wire::EXIT => {
+                        assert_eq!(
+                            data,
+                            0_i32.to_be_bytes(),
+                            "backend stderr: {}",
+                            String::from_utf8_lossy(&err)
+                        );
+                        break;
+                    }
+                    _ => panic!("unexpected frame"),
+                }
+            }
+            String::from_utf8(out).unwrap()
+        };
+
+        // 4 concurrent harness-scan requests should single-flight into 1 backend spawn.
+        let mut joins = Vec::new();
+        for _ in 0..4 {
+            joins.push(tokio::spawn(call_backend(
+                path.clone(),
+                vec!["harness-scan".into()],
+                Vec::new(),
+            )));
+        }
+        for join in joins {
+            let out = join.await.unwrap();
+            assert!(out.contains("\"codex\""));
+        }
+
+        // Two sequential catalog-read calls should hit cache on the second call.
+        let r1 = call_backend(path.clone(), vec!["catalog-read".into()], Vec::new()).await;
+        let r2 = call_backend(path.clone(), vec!["catalog-read".into()], Vec::new()).await;
+        assert!(r1.contains("\"v1\""));
+        assert_eq!(r1, r2);
+
+        // Mutating catalog-write invalidates cache so next catalog-read sees v2.
+        let w = call_backend(path.clone(), vec!["catalog-write".into()], b"{}".to_vec()).await;
+        assert!(w.contains("\"v2\""));
+        let r3 = call_backend(path.clone(), vec!["catalog-read".into()], Vec::new()).await;
+        assert!(r3.contains("\"v2\""));
+
+        let invocations: Vec<String> = fs::read_to_string(&counter_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            invocations
+                .iter()
+                .filter(|a| a.as_str() == "harness-scan")
+                .count(),
+            1
+        );
+        assert_eq!(
+            invocations
+                .iter()
+                .filter(|a| a.as_str() == "catalog-read")
+                .count(),
+            2
+        );
+        assert_eq!(
+            invocations
+                .iter()
+                .filter(|a| a.as_str() == "catalog-write")
+                .count(),
+            1
+        );
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn cached_backend_error_returns_structured_rejection_instead_of_dropping_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config(root.path());
+        cfg.bun = PathBuf::from("/usr/bin/python3");
+        let path = cfg.socket.clone();
+        let backend = cfg.backend.clone();
+        let task = tokio::spawn(serve(cfg));
+        for _ in 0..80 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fs::write(
+            &backend,
+            "import sys\nsys.stdout.buffer.write(b'x' * (5 * 1024 * 1024))\nsys.stdout.buffer.flush()\n",
+        )
+        .unwrap();
+
+        let stream = UnixStream::connect(&path).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let request = NodeRequest {
+            method: "backend".into(),
+            args: vec!["catalog-read".into()],
+            params: json!({}),
+        };
+        json_line(&mut write, &request).await.unwrap();
+        let mut read = tokio::io::BufReader::new(read);
+        let ack = read_json(&mut read).await.unwrap();
+        assert_eq!(ack["ok"], false);
+        assert!(
+            ack["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("process output too large")),
+            "unexpected ack: {ack}"
+        );
+
         task.abort();
         let _ = task.await;
     }

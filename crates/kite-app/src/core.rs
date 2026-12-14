@@ -369,6 +369,29 @@ pub struct LegacyImport {
     pub host: Option<Host>,
     pub trusted_keys: Vec<(String, String)>,
 }
+const PROVIDER_SCAN_INTERVAL: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+struct ProviderScanState {
+    generation: u64,
+    last_scan: Option<Instant>,
+    harness_agents: Vec<Agent>,
+}
+
+impl ProviderScanState {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_scan = None;
+    }
+
+    fn finish_scan(&mut self, started_generation: u64, at: Instant, harness_agents: Vec<Agent>) {
+        if self.generation == started_generation {
+            self.last_scan = Some(at);
+            self.harness_agents = harness_agents;
+        }
+    }
+}
+
 struct Connected {
     machine: Option<String>,
     generation: u64,
@@ -378,11 +401,31 @@ struct Connected {
     version: Option<String>,
     path: Option<String>,
     capability: Option<String>,
+    provider_scan: Mutex<ProviderScanState>,
 }
 impl Connected {
     fn terminal_path_arg(&self) -> &str {
         self.path.as_deref().unwrap_or("none")
     }
+    fn invalidate_provider_scan(&self) {
+        lock(&self.provider_scan).invalidate();
+    }
+}
+
+fn should_scan_providers(
+    force: bool,
+    last_scan: Option<Instant>,
+    now: Instant,
+    has_cached_harness_agents: bool,
+    has_pending_starts: bool,
+    has_active_harness_session: bool,
+    interval: Duration,
+) -> bool {
+    force
+        || has_cached_harness_agents
+        || has_pending_starts
+        || has_active_harness_session
+        || last_scan.is_none_or(|t| now.saturating_duration_since(t) >= interval)
 }
 struct DesktopJob {
     cancel: watch::Sender<bool>,
@@ -469,17 +512,62 @@ async fn dispatch<T: Send + 'static>(
 
 impl AppCore {
     async fn fetch_agents(&self, c: &Connected) -> Result<Vec<Agent>, AppError> {
-        let (agents, scan) = tokio::join!(c.terminal.agents(), providers::scan(&c.ssh));
-        let mut agents = agents?;
-        let scan = scan?;
+        self.fetch_agents_inner(c, true).await
+    }
+
+    async fn fetch_agents_for_poll(&self, c: &Connected) -> Result<Vec<Agent>, AppError> {
+        self.fetch_agents_inner(c, false).await
+    }
+
+    async fn fetch_agents_inner(
+        &self,
+        c: &Connected,
+        force_provider_scan: bool,
+    ) -> Result<Vec<Agent>, AppError> {
+        let (started_generation, last_scan, cached_harness_agents) = {
+            let guard = lock(&c.provider_scan);
+            (
+                guard.generation,
+                guard.last_scan,
+                guard.harness_agents.clone(),
+            )
+        };
+        let has_pending_starts = !lock(&self.agent_starts).is_empty();
+        let has_active_harness_session = self
+            .snapshot()
+            .sessions
+            .iter()
+            .any(|s| !s.archived && providers::harness_owner(&s.provider));
+        let run_provider_scan = should_scan_providers(
+            force_provider_scan,
+            last_scan,
+            Instant::now(),
+            !cached_harness_agents.is_empty(),
+            has_pending_starts,
+            has_active_harness_session,
+            PROVIDER_SCAN_INTERVAL,
+        );
+        let (agents, harness_agents) = if run_provider_scan {
+            let (agents, scan) = tokio::join!(c.terminal.agents(), providers::scan(&c.ssh));
+            let agents = agents?;
+            let scan = scan?;
+            {
+                let mut guard = lock(&c.provider_scan);
+                guard.finish_scan(started_generation, Instant::now(), scan.agents.clone());
+            }
+            if self.generation.load(Ordering::SeqCst) == c.generation
+                && self.snapshot().providers != scan.providers
+            {
+                self.update(|s| s.providers = scan.providers);
+            }
+            (agents, scan.agents)
+        } else {
+            (c.terminal.agents().await?, cached_harness_agents)
+        };
+        let mut agents = agents;
         // Discover Kite-managed harnesses through their owner inventory.
         agents.retain(|agent| !agent.agent.as_deref().is_some_and(providers::harness_owner));
-        agents.extend(scan.agents);
-        if self.generation.load(Ordering::SeqCst) == c.generation
-            && self.snapshot().providers != scan.providers
-        {
-            self.update(|s| s.providers = scan.providers);
-        }
+        agents.extend(harness_agents);
         Ok(agents)
     }
 
@@ -1019,6 +1107,7 @@ impl AppCore {
             version,
             path,
             capability,
+            provider_scan: Mutex::new(ProviderScanState::default()),
         })
     }
     async fn prepare_agent(&self, c: &Connected) -> Result<Vec<Agent>, AppError> {
@@ -1126,6 +1215,9 @@ impl AppCore {
             let network_changed = self.network_revision.load(Ordering::SeqCst) != network_revision;
             let unreachable = if network_changed {
                 network_revision = self.network_revision.load(Ordering::SeqCst);
+                if initial_agents.is_none() {
+                    connection.invalidate_provider_scan();
+                }
                 !self.network_available.load(Ordering::SeqCst)
                     || !recovery::probe(&connection.ssh).await
             } else {
@@ -1163,7 +1255,7 @@ impl AppCore {
                 Ok(Ok(initial))
             } else {
                 tokio::select! {
-                    result = tokio::time::timeout(Duration::from_secs(55), self.fetch_agents(&connection)) => result,
+                    result = tokio::time::timeout(Duration::from_secs(55), self.fetch_agents_for_poll(&connection)) => result,
                     _ = self.network_wake.notified() => continue,
                 }
             };
@@ -3775,5 +3867,98 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(core.snapshot().connection, ConnectionPhase::Disconnected);
+    }
+
+    #[test]
+    fn provider_scan_is_decoupled_from_idle_two_second_polls() {
+        let now = Instant::now();
+        let interval = PROVIDER_SCAN_INTERVAL;
+        // Initial scan (no previous timestamp) runs immediately.
+        assert!(should_scan_providers(
+            false, None, now, false, false, false, interval
+        ));
+        // Within 120s on an idle host (no harness agents/sessions/pending starts), skip scan.
+        assert!(!should_scan_providers(
+            false,
+            Some(now),
+            now + Duration::from_secs(2),
+            false,
+            false,
+            false,
+            interval
+        ));
+        assert!(!should_scan_providers(
+            false,
+            Some(now),
+            now + Duration::from_secs(119),
+            false,
+            false,
+            false,
+            interval
+        ));
+        // Periodic refresh triggers once interval elapses.
+        assert!(should_scan_providers(
+            false,
+            Some(now),
+            now + Duration::from_secs(120),
+            false,
+            false,
+            false,
+            interval
+        ));
+        // Explicit force, active harness agents, pending starts, or unarchived harness sessions always scan.
+        assert!(should_scan_providers(
+            true,
+            Some(now),
+            now + Duration::from_secs(1),
+            false,
+            false,
+            false,
+            interval
+        ));
+        assert!(should_scan_providers(
+            false,
+            Some(now),
+            now + Duration::from_secs(1),
+            true,
+            false,
+            false,
+            interval
+        ));
+        assert!(should_scan_providers(
+            false,
+            Some(now),
+            now + Duration::from_secs(1),
+            false,
+            true,
+            false,
+            interval
+        ));
+        assert!(should_scan_providers(
+            false,
+            Some(now),
+            now + Duration::from_secs(1),
+            false,
+            false,
+            true,
+            interval
+        ));
+    }
+
+    #[test]
+    fn provider_scan_invalidation_during_inflight_scan_keeps_cache_invalidated() {
+        let mut state = ProviderScanState::default();
+        let now = Instant::now();
+        let started_gen = state.generation;
+        // Session mutation invalidates while an older scan is in flight.
+        state.invalidate();
+        assert!(state.last_scan.is_none());
+        // Older scan finishing must not overwrite last_scan and suppress the follow-up scan.
+        state.finish_scan(started_gen, now, Vec::new());
+        assert!(state.last_scan.is_none());
+        // A scan started after invalidation updates last_scan normally.
+        let next_gen = state.generation;
+        state.finish_scan(next_gen, now, Vec::new());
+        assert_eq!(state.last_scan, Some(now));
     }
 }

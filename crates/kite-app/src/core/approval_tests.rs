@@ -449,6 +449,7 @@ impl Fixture {
             version: Some("fixture".into()),
             path: Some("/fixture/herdr-core".into()),
             capability: None,
+            provider_scan: Mutex::new(ProviderScanState::default()),
         });
         core.chat_clients
             .lock()
