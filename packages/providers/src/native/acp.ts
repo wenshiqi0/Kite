@@ -72,6 +72,12 @@ export function sanitizedProxyEnv(source: NodeJS.ProcessEnv = process.env): Node
   return env;
 }
 
+interface PromptTurn {
+  ids: Set<number>;
+  done: PromiseWithResolvers<void>;
+  error?: unknown;
+}
+
 /** The stdio, turn and interaction mechanics shared by the ACP providers. */
 export abstract class AcpAdapter implements NativeAdapter {
   models: Model[] = [];
@@ -83,7 +89,7 @@ export abstract class AcpAdapter implements NativeAdapter {
   protected readonly splitMessagesAtTools: boolean = false;
   protected supportsSessionClose = false;
   private cancelled = false;
-  private promptId: number | undefined;
+  private active: PromptTurn | undefined;
   private content: ObjectValue[] = [];
   private message = "";
   private tools = new Map<string, ObjectValue>();
@@ -114,7 +120,7 @@ export abstract class AcpAdapter implements NativeAdapter {
     }
   }
   protected async restart(command: string[]): Promise<void> {
-    check(this.promptId === undefined, "ACP session is busy");
+    check(!this.active, "ACP session is busy");
     await this.closeSessionGracefully();
     const previous = this.rpc;
     previous.close();
@@ -179,8 +185,16 @@ export abstract class AcpAdapter implements NativeAdapter {
   prepare(): void {
     this.cancelled = false;
   }
-  async steer(): Promise<boolean> {
+  async steer(_blocks: NativeBlock[]): Promise<boolean> {
     return false;
+  }
+  protected steerPrompt(blocks: NativeBlock[]): boolean {
+    const turn = this.active;
+    if (!turn?.ids.size || this.cancelled) return false;
+    // A prompt RPC covers execution, not just submission. Waiting here would
+    // block the owner's serialized interrupt and permission requests.
+    void this.sendPrompt(turn, blocks);
+    return true;
   }
   protected checkCancellation(): void {
     if (this.cancelled) throw new TurnCancelled();
@@ -191,29 +205,48 @@ export abstract class AcpAdapter implements NativeAdapter {
   }
   protected async prompt(blocks: NativeBlock[], requireReply = false): Promise<void> {
     this.checkCancellation();
-    this.startMessage();
     this.tools.clear();
+    const turn: PromptTurn = { ids: new Set(), done: Promise.withResolvers<void>() };
+    this.active = turn;
     try {
+      void this.sendPrompt(turn, blocks);
+      await turn.done.promise;
+      check(!requireReply || this.content.length > 0, "ACP agent did not complete its turn");
+    } finally {
+      this.active = undefined;
+      this.permissions.clear();
+    }
+  }
+  private async sendPrompt(turn: PromptTurn, blocks: NativeBlock[]): Promise<void> {
+    let requestId: number | undefined;
+    try {
+      this.startMessage();
       const reply = object(
         await this.rpc.call(
           "session/prompt",
           json({ sessionId: this.session, prompt: blocks }),
           this.promptTimeout,
           (id) => {
-            this.promptId = id;
+            requestId = id;
+            turn.ids.add(id);
             if (this.cancelled) this.cancel();
           },
           () => this.cancel(),
         ),
       );
       if (reply.stopReason === "cancelled") throw new TurnCancelled();
-      check(
-        reply.stopReason === "end_turn" && (!requireReply || this.content.length > 0),
-        "ACP agent did not complete its turn",
-      );
+      check(reply.stopReason === "end_turn", "ACP agent did not complete its turn");
+    } catch (error) {
+      turn.error ??= error;
     } finally {
-      this.promptId = undefined;
-      this.permissions.clear();
+      // agy returns end_turn for a superseded prompt while its successor is
+      // still streaming. Keep the session's tools and approvals live until all
+      // overlapping RPCs have settled, including on failure or cancellation.
+      if (requestId !== undefined) turn.ids.delete(requestId);
+      if (!turn.ids.size) {
+        if (turn.error !== undefined) turn.done.reject(turn.error);
+        else turn.done.resolve();
+      }
     }
   }
   private update(value: RpcMessage): void {
@@ -233,7 +266,7 @@ export abstract class AcpAdapter implements NativeAdapter {
       return;
     }
     this.onUpdate(update, sessionId);
-    if (this.promptId === undefined) return;
+    if (!this.active?.ids.size) return;
     if (update.sessionUpdate === "agent_message_chunk" && update.content) {
       const content = object(update.content);
       this.content = appendContent(this.content, content);
@@ -300,7 +333,7 @@ export abstract class AcpAdapter implements NativeAdapter {
     const params = object(value.params),
       id = value.id;
     check(typeof id === "string" || typeof id === "number", "invalid permission identity");
-    if (this.promptId === undefined || params.sessionId !== this.session || this.cancelled) {
+    if (!this.active?.ids.size || params.sessionId !== this.session || this.cancelled) {
       this.rpc.write({ id, result: { outcome: { outcome: "cancelled" } } });
       return;
     }
@@ -329,9 +362,19 @@ export abstract class AcpAdapter implements NativeAdapter {
   }
   cancel(): void {
     this.cancelled = true;
-    if (this.promptId === undefined) return;
-    if (this.promptTimeout === null) this.rpc.cancel(this.promptId, () => this.sendCancellation());
-    else this.sendCancellation();
+    if (!this.active?.ids.size) return;
+    if (this.promptTimeout !== null) {
+      this.sendCancellation();
+      return;
+    }
+    // Each RPC needs its cancellation deadline, but session/cancel covers all of them.
+    let sent = false;
+    for (const id of this.active.ids) {
+      this.rpc.cancel(id, () => {
+        if (!sent) this.sendCancellation();
+        sent = true;
+      });
+    }
   }
   private sendCancellation(): void {
     for (const id of this.permissions)

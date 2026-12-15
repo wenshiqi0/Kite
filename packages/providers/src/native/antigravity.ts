@@ -609,6 +609,9 @@ export class Antigravity extends AcpAdapter {
       ? { ...tool, rawInput: { ...input, command: input.CommandLine } }
       : tool;
   }
+  override async steer(blocks: NativeBlock[]): Promise<boolean> {
+    return this.steerPrompt(promptForAntigravity(blocks));
+  }
   async run(blocks: NativeBlock[], model: string, effort: string): Promise<undefined> {
     this.checkCancellation();
     await this.select("model", model);

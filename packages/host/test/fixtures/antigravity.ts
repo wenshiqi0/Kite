@@ -268,11 +268,26 @@ for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
       const promptBlocks = array(p.prompt);
       appendFileSync(promptTrace, `${JSON.stringify(promptBlocks)}\n`);
       const prompt = object(promptBlocks[0]);
+      // agy acknowledges the previous RPC as soon as the next prompt takes
+      // over the running turn. Later updates belong to the same session.
+      if (pending !== undefined) {
+        reply(pending, { stopReason: "end_turn" });
+        pending = undefined;
+      }
       update({
         sessionUpdate: "agent_thought_chunk",
         content: { type: "text", text: "PRIVATE_FIXTURE_THOUGHT" },
       });
-      if (prompt.text === "diff") {
+      if (prompt.text === "hold" || prompt.text === "/kite\n\nhold") {
+        pending = value.id;
+        update({
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: prompt.text === "hold" ? "Still working" : "Updated plan",
+          },
+        });
+      } else if (prompt.text === "diff") {
         const tool = {
           toolCallId: "fixture-diff-tool",
           title: "Edit README.md\nsecond line should not bloat tool name",

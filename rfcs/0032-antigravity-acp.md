@@ -12,6 +12,12 @@ Android、macOS 和 Windows 从主机发布的目录选择 Antigravity，复用�
 
 选择随下一条消息生效。切换时先等待旧原生进程退出（支持 `session/close` 时先优雅关闭会话），再以同一原生 sessionId 恢复上下文，保留模型、思考与执行模式；权限选择随恢复记录持久化。排队消息各自保留权限设置，选择 Turbo 不会批准前一轮已挂起的审批，也不改变全局配置或其他会话。已有上下文若不能恢复，停止该轮并保留历史。
 
+## 运行中追加消息
+
+原生请求仍在执行、模型与思考强度及会话设置一致、且没有排在前面的输入时，Kite 按 [Google ACP 的 Steering 约定](https://antigravity.google/docs/ide/extensions/acp/) 立即向同一会话再发一条 `session/prompt`。其他情况沿用原有队列，以保留消息顺序和各自的配置。
+
+在本地模拟模型上验证了 `agy 1.5.31` 的行为。收到补充消息后，`agy` 可先对旧请求返回 `end_turn`，随后继续输出。Kite 保留工具和审批状态，等同一轮的所有请求都返回才收尾。中断时对整个会话发送一次 `session/cancel`。
+
 ## 套餐余量监控
 
 Antigravity 复用现有账户额度通道（`account/read` 与 `account/rateLimits/read`，不阻塞聊天轮次）。账号等级取自 ACP 响应 `_meta.antigravity.tier.name`。主机按需调用官方只读命令 `agy -p /usage --output-format json`（不创建对话、不消耗模型轮次），将各模型分组（如 Gemini Models、Claude and GPT models、Gemini 4 Argon）的周期窗口、剩余比例、已用比例与重置时间按原分组顺序投影到统一 `AccountUsage` 模型；使用 Gemini API key 或未登录时显式返回不可用原因，客户端不伪造 0% 或 100%。
