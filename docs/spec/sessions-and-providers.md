@@ -59,7 +59,9 @@
 - 初始化、配置和提交确认使用有界请求超时。Codex `turn/start` 返回启动确认，`turn/completed` 报告原生执行结果。观察超时只结束本次观察。
 - 覆盖整轮的原生 RPC 由适配器显式选择执行时限策略。采用固定运行上限时，记录该 provider 的产品依据。
 - Owner 根据原生结果、原生连接断开或显式取消收尾。收到显式中断后，等待对应的原生回复或关闭原生连接，再接受下一轮。
-- 受管 harness owner 在 `working`/`blocked` 状态异常终止（如 OOM、SIGKILL、磁盘满或 `state.json` 损坏）且确认原进程与 `owner.sock` 均已失效后，冷启动打开会话必须在 `owner.lock` 下原子幂等收尾：截断 `history.jsonl` 尾部残缺行、将尾部流式检查点折叠为 `response_item`、补写携带错误说明的 `task_aborted` 事件并清空 `queued.json`（严禁静默重放崩溃前排队输入或审批），保留 `native.json` 恢复原生上下文，并向客户端、ACP 与通知日志显式暴露前次异常中断。若原 owner 进程仍存活但 `owner.sock` 不可达，必须 fail-closed 拒绝启动第二个 owner。
+- 受管 harness owner 在 `working`/`blocked` 状态异常终止（如 OOM、SIGKILL、磁盘满或 `state.json` 损坏）且确认原进程与 `owner.sock` 均已失效后，冷启动打开会话必须在 `owner.lock` 下原子幂等收尾：截断 `history.jsonl` 尾部残缺行、将尾部流式检查点折叠为 `response_item`、补写携带具体归因的 `task_aborted` 事件并清空 `queued.json`（严禁静默重放崩溃前排队输入或审批），保留 `native.json` 恢复原生上下文，并向客户端、ACP 与通知日志显式暴露前次异常中断。若原 owner 进程仍存活但 `owner.sock` 不可达，必须 fail-closed 拒绝启动第二个 owner。
+- **崩溃归因与单次恢复上下文注入**：受管 owner 在 `turn/start` 时尽力记录当前 cgroup scope 诊断基线（`state.json` `turn_baseline`）；冷启动收尾按有界超时依次诊断 Linux cgroup/journald OOM（`code: "oom_killed"`，含内存上限与峰值）、状态目录 `statfs` 磁盘耗尽（`code: "disk_full"`）或通用异常中断，并将无提示词泄漏的结构化 `recovery_context` 持久化到 `state.json`。恢复后的首个 `turn/start` 在通过校验与会话配置后、派发到原生适配器前，向原生输入末尾追加一次性 `<kite-recovery-context>` 文本块并立即从内存与 `state.json` 清除（不写入 `history.jsonl`，不破坏 Antigravity Skill 改写或问题回复信封，排队续轮与后续轮次绝不重复注入）。
+- **存活会话子进程 OOM 感知（配合 Linux `OOMPolicy=continue`）**：每轮结束前仅核对本会话 `budget_unit` 自身 `memory.events` `oom_kill` 增量（排除同 slice 兄弟会话误报）。若本轮正常完成但发生子进程 OOM，在 `task_complete` 前写入可展开的 `cgroup_oom` 诊断工具条目（不向正常完成的 `task_complete` 附加 `error`，保持完成态与通知去重），同时记录一次性 `child_oom` 恢复提示供下一轮提醒模型降低并发或内存占用；若本轮失败，则直接在 `task_complete.payload.error` 补充 `code: "oom_killed"` 归因。
 
 ---
 

@@ -12,6 +12,7 @@ import {
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { currentScopeOomBaseline, readScopeOomKills, type ScopeOomBaseline } from "@kite/platform";
 import {
   array,
   check,
@@ -37,7 +38,15 @@ import {
   harnessInfo,
   migrationContext,
 } from "./harness";
-import { INTERRUPTED_ERROR_DEFAULT } from "./harness-recovery";
+import {
+  formatChildOomNotice,
+  formatFailedChildOomError,
+  formatRecoveryContextBlock,
+  INTERRUPTED_ERROR_DEFAULT,
+  type RecoveryContext,
+  sanitizeErrorObject,
+  sanitizeRecoveryContext,
+} from "./harness-recovery";
 import { contentFingerprint, projectContent } from "./media";
 import { approvalFields, permissionValues } from "./permissions";
 import { nativeInput } from "./uploads";
@@ -53,6 +62,10 @@ type Stream = {
   unsavedBytes: number;
 };
 type Queued = [NativeBlock[], string, string, Record<string, string>];
+export interface OwnerResourceDeps {
+  currentScopeOomBaseline?: () => ScopeOomBaseline | null;
+  readScopeOomKills?: (budgetUnit: string) => number | null;
+}
 function askQuestionFields(
   name: Json | undefined,
   rawArgs: Json | undefined,
@@ -113,6 +126,9 @@ export class Owner {
   private lastStatus: "completed" | "failed" | "interrupted" | undefined;
   private lastError: ObjectValue | undefined;
   private recoveredInterruption = false;
+  private pendingRecoveryContext: RecoveryContext | undefined;
+  private turnBaseline: ScopeOomBaseline | undefined;
+  private readonly resourceDeps: Required<OwnerResourceDeps>;
   private preservedSettings: Record<string, string> | undefined;
   private revision = 0;
   private lastSettingsJson = "";
@@ -128,7 +144,14 @@ export class Owner {
   private stateDirty: string | undefined;
   private checkpointTimer: ReturnType<typeof setTimeout> | undefined;
   private tail: Promise<unknown> = Promise.resolve();
-  constructor(readonly path: string) {
+  constructor(
+    readonly path: string,
+    deps?: OwnerResourceDeps,
+  ) {
+    this.resourceDeps = {
+      currentScopeOomBaseline: deps?.currentScopeOomBaseline ?? (() => currentScopeOomBaseline()),
+      readScopeOomKills: deps?.readScopeOomKills ?? ((unit) => readScopeOomKills(unit)),
+    };
     this.info = harnessInfo(readJson(join(path, "session.json")));
     const saved = join(path, "native.json");
     this.saved = existsSync(saved) ? readJson(saved, RPC_LIMIT) : undefined;
@@ -170,17 +193,10 @@ export class Owner {
           this.lastTurn = id;
           this.lastStatus = savedLast;
         }
-        if (
-          previous.last_error &&
-          typeof previous.last_error === "object" &&
-          !Array.isArray(previous.last_error)
-        ) {
-          const err = object(previous.last_error);
-          if (typeof err.message === "string" && err.message.length > 0) {
-            this.lastError = err;
-          }
-        }
+        const savedError = sanitizeErrorObject(previous.last_error);
+        if (savedError) this.lastError = savedError;
         this.recoveredInterruption = previous.interrupted_recovery === true;
+        this.pendingRecoveryContext = sanitizeRecoveryContext(previous.recovery_context);
       } catch {
         /* ignore unreadable previous state on cold start */
       }
@@ -252,6 +268,13 @@ export class Owner {
     }
     return out;
   }
+  private captureTurnBaseline(): ScopeOomBaseline | undefined {
+    try {
+      return this.resourceDeps.currentScopeOomBaseline() ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
   private state(status: string): void {
     this.revision++;
     if (this.turn) this.lastTurn = this.turn;
@@ -268,6 +291,8 @@ export class Owner {
       ...(terminalMeta && this.lastStatus ? { last_turn_status: this.lastStatus } : {}),
       ...(terminalMeta && this.lastError ? { last_error: this.lastError } : {}),
       ...(terminalMeta && this.recoveredInterruption ? { interrupted_recovery: true } : {}),
+      ...(this.pendingRecoveryContext ? { recovery_context: this.pendingRecoveryContext } : {}),
+      ...(this.turn && this.turnBaseline ? { turn_baseline: this.turnBaseline } : {}),
       ...(Object.keys(sessionSettings).length ? { session_settings: sessionSettings } : {}),
     });
   }
@@ -499,6 +524,91 @@ export class Owner {
   ): void {
     let errorObj =
       error && typeof error === "object" && !Array.isArray(error) ? object(error) : undefined;
+    const baseline = this.turnBaseline;
+    this.turnBaseline = undefined;
+    let childOomKills = 0;
+    if (baseline?.budget_unit && baseline.scope_oom_kills !== null) {
+      try {
+        const current = this.resourceDeps.readScopeOomKills(baseline.budget_unit);
+        if (current !== null && current > baseline.scope_oom_kills) {
+          childOomKills = current - baseline.scope_oom_kills;
+        }
+      } catch {
+        /* live scope OOM read is strictly best-effort */
+      }
+    }
+    const memoryLimitBytes = baseline?.memory_limit_bytes ?? undefined;
+    if (childOomKills > 0) {
+      const childOomContext: RecoveryContext = {
+        cause: "child_oom",
+        oom_events: childOomKills,
+        ...(memoryLimitBytes ? { memory_limit_bytes: memoryLimitBytes } : {}),
+      };
+      if (status === "failed") {
+        const isDiskError =
+          typeof errorObj?.message === "string" &&
+          errorObj.message.startsWith("Cannot persist harness");
+        if (!isDiskError) {
+          errorObj = {
+            code: "oom_killed",
+            message: formatFailedChildOomError(childOomKills, memoryLimitBytes),
+          };
+          error = errorObj;
+        }
+        this.pendingRecoveryContext = childOomContext;
+      } else {
+        const summary = formatChildOomNotice(childOomKills, memoryLimitBytes);
+        const callId = `${turn}:cgroup_oom`;
+        const args = JSON.stringify({
+          oomKills: childOomKills,
+          ...(memoryLimitBytes ? { memoryLimitBytes } : {}),
+          unit: baseline?.budget_unit,
+        });
+        try {
+          this.flushStream();
+          this.record(callId, {
+            type: "function_call",
+            call_id: callId,
+            name: "cgroup_oom",
+            arguments: args,
+          });
+          this.record(`${callId}:result`, {
+            type: "function_call_output",
+            call_id: callId,
+            output: [{ type: "text", text: summary }],
+            failed: true,
+          });
+        } catch {
+          /* best-effort diagnostic tool notice; never block turn completion */
+        }
+        this.notify("item/started", {
+          turnId: turn,
+          item: {
+            id: callId,
+            type: "commandExecution",
+            name: "cgroup_oom",
+            command: "cgroup_oom",
+          },
+        });
+        this.notify("item/completed", {
+          turnId: turn,
+          item: {
+            id: callId,
+            type: "commandExecution",
+            status: "failed",
+            aggregatedOutput: summary,
+            _meta: { outputTruncated: false },
+          },
+        });
+        this.pendingRecoveryContext = childOomContext;
+      }
+    } else if (recoveredInterruption) {
+      this.pendingRecoveryContext = {
+        cause: "interrupted",
+        ...(this.pending.size > 0 ? { was_blocked: true } : {}),
+        ...(this.queued.length > 0 ? { discarded_queued: this.queued.length } : {}),
+      };
+    }
     const boundaryType: "task_complete" | "task_aborted" =
       status === "interrupted" ? "task_aborted" : "task_complete";
     const boundaryFailed = status === "failed" || (status === "interrupted" && Boolean(errorObj));
@@ -567,7 +677,21 @@ export class Owner {
       while (true) {
         let [blocks, model, effort, settings] = current;
         await this.adapter.configure?.(settings);
-        if (JSON.stringify(this.activeSettings()) !== this.lastSettingsJson) {
+        if (this.turn !== turn) return;
+        if (this.cancelled) throw new TurnCancelled();
+        let stateSynced = false;
+        if (this.pendingRecoveryContext) {
+          const recovery = this.pendingRecoveryContext;
+          this.pendingRecoveryContext = undefined;
+          blocks = [...blocks, { type: "text", text: formatRecoveryContextBlock(recovery) }];
+          try {
+            this.state(this.pending.size ? "blocked" : "working");
+            stateSynced = true;
+          } catch {
+            /* retain in-memory clear; finish() will sync state.json */
+          }
+        }
+        if (!stateSynced && JSON.stringify(this.activeSettings()) !== this.lastSettingsJson) {
           this.state(this.pending.size ? "blocked" : "working");
         }
         if (this.migration) {
@@ -581,9 +705,11 @@ export class Owner {
           this.migration = undefined;
         }
         const output = await this.adapter.run(blocks, model, effort);
+        if (this.turn !== turn) return;
         this.flushStream();
         if (output !== undefined) this.message("assistant", output);
         const next = await this.serialize(() => {
+          if (this.turn !== turn) return undefined;
           const pending = !this.cancelled ? this.queued[0] : undefined;
           if (pending) {
             const remaining = this.queued.slice(1);
@@ -601,7 +727,8 @@ export class Owner {
         current = next;
       }
     } catch (error) {
-      await this.serialize(() =>
+      await this.serialize(() => {
+        if (this.turn !== turn) return;
         this.finish(
           turn,
           error instanceof TurnCancelled ? "interrupted" : "failed",
@@ -613,8 +740,8 @@ export class Owner {
                     ? "Harness turn timed out; inspect the conversation before continuing"
                     : "Harness turn failed; inspect the conversation before retrying",
               },
-        ),
-      );
+        );
+      });
     }
   }
   request(method: string, p: ObjectValue): Promise<Json> {
@@ -813,6 +940,7 @@ export class Owner {
     const turn = crypto.randomUUID();
     this.turnBoundary(turn, "task_started");
     this.turn = turn;
+    this.turnBaseline = this.captureTurnBaseline();
     try {
       this.state("working");
       this.stateDirty = undefined;

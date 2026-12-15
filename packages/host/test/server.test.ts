@@ -2426,7 +2426,15 @@ test("Antigravity recovers from SIGKILL mid-turn with torn history and queued in
     expect(turns[0]).toMatchObject({ id: turn2.id, status: "interrupted" });
     expect(string(object(turns[0]?.error).message)).toContain("while awaiting approval");
 
-    // 5. Next turn resumes seamlessly in the SAME native Antigravity session (recovered via session/load).
+    // 5. Next turn resumes seamlessly in the SAME native Antigravity session (recovered via session/load),
+    // receives one-shot trailing <kite-recovery-context> without polluting history.jsonl, and drops it on turn 2.
+    expect(
+      object(parse(readFileSync(join(path, "state.json"), "utf8"))).recovery_context,
+    ).toMatchObject({
+      cause: "interrupted",
+      was_blocked: true,
+      discarded_queued: 1,
+    });
     await rpc2.call("turn/start", {
       threadId: thread,
       model: "gemini-flash",
@@ -2434,12 +2442,40 @@ test("Antigravity recovers from SIGKILL mid-turn with torn history and queued in
       input: [{ type: "text", text: "continue" }],
     });
     await waitStatus(path, "done");
+    const promptsAfterFirst = readFileSync(join(home, "agy-fixture-prompts"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => array(parse(line)).map(object));
+    const firstRecoveredPrompt = promptsAfterFirst.at(-1);
+    expect(firstRecoveredPrompt).toHaveLength(2);
+    expect(firstRecoveredPrompt?.[0]).toEqual({ type: "text", text: "continue" });
+    expect(string(firstRecoveredPrompt?.[1]?.text)).toContain("<kite-recovery-context>");
+    expect(string(firstRecoveredPrompt?.[1]?.text)).toContain("pending a user permission decision");
+    expect(string(firstRecoveredPrompt?.[1]?.text)).toContain("1 queued follow-up message(s)");
+    expect(
+      object(parse(readFileSync(join(path, "state.json"), "utf8"))).recovery_context,
+    ).toBeUndefined();
     const historyAfter = readFileSync(join(path, "history.jsonl"), "utf8");
     expect(historyAfter).toContain("Restored true gemini-flash high default");
+    expect(historyAfter).not.toContain("<kite-recovery-context>");
     const methodsAfterLoad = readFileSync(join(home, "agy-fixture-methods"), "utf8");
     expect(methodsAfterLoad.match(/^session\/new$/gm)).toHaveLength(1);
     expect(methodsAfterLoad).toContain("session/load");
     const resumesBefore = methodsAfterLoad.match(/^session\/resume$/gm)?.length ?? 0;
+
+    // Subsequent clean turn MUST NOT re-inject <kite-recovery-context>.
+    await rpc2.call("turn/start", {
+      threadId: thread,
+      model: "gemini-flash",
+      effort: "high",
+      input: [{ type: "text", text: "diff" }],
+    });
+    await waitStatus(path, "done");
+    const promptsAfterSecond = readFileSync(join(home, "agy-fixture-prompts"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => array(parse(line)).map(object));
+    expect(promptsAfterSecond.at(-1)).toEqual([{ type: "text", text: "diff" }]);
 
     // 5b. Exercise standard session/resume recovery (session still in session/list, without OMIT_FROM_LIST).
     const turn4 = object(
@@ -2625,6 +2661,52 @@ for (const provider of ["ply", "dsh"] as const) {
         input: [{ type: "text", text: "post-recovery prompt" }],
       });
       await waitStatus(path, "done");
+      const firstRows = readFileSync(join(path, "history.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => object(parse(line)));
+      // User history row is clean (never polluted with <kite-recovery-context>),
+      // while native fixture echo proves Ply/DSH received the trailing one-shot recovery block on turn 1.
+      const userRows = firstRows.filter(
+        (entry) =>
+          entry.type === "response_item" &&
+          object(entry.payload).type === "message" &&
+          object(entry.payload).role === "user",
+      );
+      expect(JSON.stringify(userRows)).toContain("post-recovery prompt");
+      expect(JSON.stringify(userRows)).not.toContain("<kite-recovery-context>");
+      const assistantAfterFirst = firstRows.findLast(
+        (entry) =>
+          entry.type === "response_item" &&
+          object(entry.payload).type === "message" &&
+          object(entry.payload).role === "assistant",
+      );
+      expect(JSON.stringify(assistantAfterFirst)).toContain("<kite-recovery-context>");
+      expect(
+        object(parse(readFileSync(join(path, "state.json"), "utf8"))).recovery_context,
+      ).toBeUndefined();
+
+      // Turn 2 after recovery MUST NOT re-inject <kite-recovery-context>.
+      await rpc2.call("turn/start", {
+        threadId: thread,
+        model,
+        effort: "high",
+        input: [{ type: "text", text: "second clean prompt" }],
+      });
+      await waitStatus(path, "done");
+      const secondRows = readFileSync(join(path, "history.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => object(parse(line)));
+      const assistantAfterSecond = secondRows.findLast(
+        (entry) =>
+          entry.type === "response_item" &&
+          object(entry.payload).type === "message" &&
+          object(entry.payload).role === "assistant",
+      );
+      expect(JSON.stringify(assistantAfterSecond)).toContain("second clean prompt");
+      expect(JSON.stringify(assistantAfterSecond)).not.toContain("<kite-recovery-context>");
+
       const history = readFileSync(join(path, "history.jsonl"), "utf8");
       expect(history).toContain("post-recovery prompt");
       expect(history).toContain('"type":"task_aborted"');

@@ -80,6 +80,7 @@ import {
   inspectHistoryTail,
   isRecordedOwnerLive,
   readStateFile,
+  sanitizeErrorObject,
   socketListening,
 } from "./harness-recovery";
 import { historyFiles, questionRecords } from "./history";
@@ -792,13 +793,16 @@ function replaceManagedTerminalControl(
   controls: string,
   turnId: string,
   status: "done" | "failed" | "cancelled",
+  error?: unknown,
 ): string {
+  const sanitizedError = status !== "done" ? sanitizeErrorObject(error, 512) : undefined;
   const terminal = JSON.stringify({
     type: "event_msg",
     payload: {
       type: status === "cancelled" ? "task_aborted" : "task_complete",
       turn_id: turnId,
       failed: status !== "done",
+      ...(sanitizedError ? { error: sanitizedError } : {}),
     },
   });
   const kept = controls.split("\n").filter((line) => {
@@ -1087,7 +1091,9 @@ export async function notificationFacts(binary: string, forSessions = false): Pr
                 turnId = tail.lastBoundary.turnId;
               }
             }
-            const controls = turnId ? replaceManagedTerminalControl("", turnId, "cancelled") : "";
+            const controls = turnId
+              ? replaceManagedTerminalControl("", turnId, "cancelled", state.last_error)
+              : "";
             const revision =
               typeof state.revision === "number" && Number.isSafeInteger(state.revision)
                 ? state.revision + 1
@@ -1137,7 +1143,12 @@ export async function notificationFacts(binary: string, forSessions = false): Pr
                     : undefined
               : undefined;
         if (typeof state.turn_id === "string" && state.turn_id && terminalStatus) {
-          controls = replaceManagedTerminalControl(controls, state.turn_id, terminalStatus);
+          controls = replaceManagedTerminalControl(
+            controls,
+            state.turn_id,
+            terminalStatus,
+            state.last_error,
+          );
         }
       } catch {
         known = false;
