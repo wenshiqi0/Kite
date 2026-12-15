@@ -1076,6 +1076,13 @@ impl AppCore {
         c: &Arc<Connected>,
         id: &str,
     ) -> Result<(), AppError> {
+        if let Some(record) = self.session_record(&c.host.id, id)
+            && !providers::registered(&record.provider)
+        {
+            return Err(AppError::State(
+                "provider is not supported by this client version".into(),
+            ));
+        }
         let key = ConversationKey::new(&c.host.id, id);
         let agent = match Repository::new(&c.ssh)
             .resume(id, c.terminal_path_arg())

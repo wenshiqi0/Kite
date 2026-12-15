@@ -72,6 +72,7 @@
 ### 4.1 统一目录与能力对齐（RFC 0021 / 0023）
 
 - 主机探测并发布经过验证的可用 provider 目录，Rust 将其转换为能力快照驱动客户端选项；未验证可用的 provider 不在新建入口展示。
+- **前向兼容与未知 Provider 隔离（严禁整包拒收）**：客户端与主机交换的 provider 目录、运行中 harness 清单（`harness-scan`）与会话目录（`catalog-read` / `sessions.json`）**必须**采用逐项校验与前向兼容策略：遇到符合规范标识语法（`^[a-z][a-z0-9_-]{0,63}$`）但当前版本尚未注册的未知 provider ID，或新增的可选 JSON 扩展字段时，**必须**按项跳过未知 provider 能力/运行中 owner，或以原 ID 只读/不透明记录保留会话目录，**不得**因单个未知 provider 整包拒绝整个发现响应或导致已注册 provider 的支持全部失效。仅对 JSON 损坏、数量/体积越界、重复 provider ID、非法标识语法，以及已注册 provider 的非法字段或句柄（如已注册 harness owner 未使用 `kite-harness-*` 句柄，或 `codex`/`claude` 混入 harness 清单）执行 fail-closed 拒绝。显式写/执行入口（新建会话、恢复会话、交接目标选择等）**必须**拒绝未注册 provider，不得误判为其他 provider 或在宿主机启动旧客户端无法控制的进程。
 - 原生模型列表、思考强度、视觉/附件模态与权限配置必须从各自真实后端查询，并贯通同一客户端控件（harness 采用下拉选择器）；不得把适配器缺口伪装成 provider 原生不支持。
 - **受管会话系统提示词与 Kite MCP 注入（[RFC 0035](../../rfcs/0035-provider-system-prompt-and-mcp.md)、[RFC 0039](../../rfcs/0039-shared-memory-v2.md)）**：Kite 在启动或恢复受管模型会话时，通过各 provider 原生非破坏通道统一追加全局 Kite 系统提示词（子任务派发走 `kite acp` v2 / `kite_session_*`、宿主机与桌面走 Kite、共享记忆写入纪律与负向排除、澄清优先使用结构化提问工具）并注入会话级 `kite` / `kite_acp` MCP 服务（显式透传 `KITE_SESSION_ID`）；当本机已配置 Outline 共享知识库且可定位 `kite-setup` 时，同时条件注入 `knowledge` MCP，并在存在本地索引缓存（`~/.cache/kite/knowledge-index.json`）时零网络阻塞附加当前项目与 `global` 的有界记忆索引摘要（硬限 20 条 / 3072 字节）；只读探针不预加载 MCP，不得覆写用户全局配置或污染可见聊天历史。
 - Kite 在启动或恢复会话、生成系统提示词时，用 `statfs` 查询工作目录所在文件系统。仅当用户**可用空间不超过 20 GiB** 时，Kite 在提示词末尾、共享记忆索引之外追加一行固定的 `WARNING`，由模型决定如何处理。空间充足或读取失败时，提示词保持原样。Kite 不扫描目录、不轮询磁盘。
