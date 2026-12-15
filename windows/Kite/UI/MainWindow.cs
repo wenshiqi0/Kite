@@ -644,7 +644,12 @@ internal sealed class MainWindow : Window
     private Task EditHost() { if (ResourceHost is { } host) new HostEditor(this, Core, host).ShowDialog(); return Task.CompletedTask; }
     private async Task RemoveHost() { if (ResourceHost is { } host && MessageBox.Show(this, $"移除 {host.Title} 及本机保存的信任、配对记录？", "移除主机", MessageBoxButton.YesNo) == MessageBoxResult.Yes) await Core.Call(new { op = "remove_host", host_id = host.id }); }
     private Task SessionMenu() { if (sessions.SelectedItem is ListBoxItem item && item.ContextMenu is { } menu) { menu.PlacementTarget = item; menu.IsOpen = true; } return Task.CompletedTask; }
-    private static string ProviderLabel(string id) => id == "antigravity" ? "Antigravity" : id;
+    private static string ProviderLabel(string id) => id.ToLowerInvariant() switch
+    {
+        "antigravity" => "Antigravity",
+        "pi" => "Pi",
+        _ => id,
+    };
     private async Task CreateSession()
     {
         string recommended = (await Core.Call(new { op = "recommend_session_host" })).Text();

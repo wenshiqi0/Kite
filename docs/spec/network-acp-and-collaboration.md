@@ -18,7 +18,7 @@
 - **无平行模型循环**：Kite 网络 ACP 仅作为现有主机唯一 owner 的客户端代理，绝不在网络层新增独立模型循环。
 - **支持范围**：
   - 协议操作：`initialize`、`session/list`、`session/new`、`session/resume`、`session/prompt`（`text` / `resource_link`）、`session/cancel`、进度推送与双向审批。
-  - 服务端可用 provider 范围为已验证的 `CHAT_PROVIDERS`（`codex`、`ply`、`dsh`、`antigravity`）；`claude` 暂不作为被调用端。
+  - 服务端可用 provider 范围为已验证的 `CHAT_PROVIDERS`（`codex`、`ply`、`dsh`、`antigravity`、`pi`）；`claude` 暂不作为被调用端。
   - `loadSession = false`，不宣称 ACP 完整历史重放；正常历史读取仍走原主机连接。
   - `mcpServers` 必须为空，不允许调用方注入外部 MCP server。
 - **认证与传输安全**：
@@ -60,11 +60,11 @@
 - 可选 `delegation` 在目录写入和 CAS 更新间保留，支持按父机器、父会话、标签和状态筛选。单执行主机对每组父机器与父会话最多保留 16 个未释放子会话。旧记录沿用独立会话语义。遇到格式合法但当前适配器不认识的 provider 时，读取隔离该条目，后续目录写回完整保留其原始 JSON。
 - `kite acp spawn` 和 `kite_session_spawn` 通过本机目录核实受管会话 ID 或 Codex 原生线程 ID，自动绑定实际父会话。调用参数与托管父会话冲突或托管身份无法核实时，拒绝创建。外部调用方可提供完整父引用；显式创建独立会话时，独立会话选项与父引用互斥。
 - 会话和轮次可选模型及思考强度需通过 owner 目录验证。服务档位使用目标 Codex 模型公布的值。附件为执行主机上的本地文件引用，路径和 cwd 均需经过真实路径白名单校验。显式声明写入的会话在同一真实 cwd 竞争写锁时返回冲突，Git 工作区可查询分支与工作树路径。
-- CLI/MCP 从本机目录核实父会话后，会进一步从本机权威运行态核验父会话当前生效权限（Antigravity `tool_permission = turbo`、Ply `approval_mode = bypass | auto`、Codex 经 `pid`/`start_ticks` 绑定核实的单轮 `approvalPolicy = never` 或 live/config `approval_policy = never`，以及本机核实的 `auto` / `isolated_auto` 派生父会话）：
-  - **已核实的 Turbo / Full-Auto 父会话**：未显式指定更严策略时，默认继承 `policy: "auto"` 并记录 `inheritedFromParent: true`（显式指定 `human_in_the_loop` / `strict` / `isolated_auto` 时按显式更严策略执行且不设 `inheritedFromParent`）；执行主机在 `auto` 策略下复用对应 provider 的会话级自动档位（Antigravity `turbo`、Codex `approvalPolicy: "never"` 并自动放行匹配审批、Ply `bypass`/`auto`），**不强制要求独立 Git linked worktree**，但仍强制保留工作区 `realpath` 白名单与 `writeLock` 防踩踏校验。
+- CLI/MCP 从本机目录核实父会话后，会进一步从本机权威运行态核验父会话当前生效权限（Antigravity / Pi `tool_permission = turbo`、Ply `approval_mode = bypass | auto`、Codex 经 `pid`/`start_ticks` 绑定核实的单轮 `approvalPolicy = never` 或 live/config `approval_policy = never`，以及本机核实的 `auto` / `isolated_auto` 派生父会话）：
+  - **已核实的 Turbo / Full-Auto 父会话**：未显式指定更严策略时，默认继承 `policy: "auto"` 并记录 `inheritedFromParent: true`（显式指定 `human_in_the_loop` / `strict` / `isolated_auto` 时按显式更严策略执行且不设 `inheritedFromParent`）；执行主机在 `auto` 策略下复用对应 provider 的会话级自动档位（Antigravity / Pi `turbo`、Codex `approvalPolicy: "never"` 并自动放行匹配审批、Ply `bypass`/`auto`），**不强制要求独立 Git linked worktree**，但仍强制保留工作区 `realpath` 白名单与 `writeLock` 防踩踏校验。
   - **严格非提权边界（Hard Non-Escalation）**：普通人工审批父会话默认保持 `human_in_the_loop`；`strict` 父会话默认保持 `strict`；外部父引用、独立会话（`--standalone`）及未核实请求保持 `strict` 且绝不设置 `inheritedFromParent`。上述非 Turbo/非自动父会话、独立会话与外部调用方**均禁止**在 `spawn` 或 `submit` 中提权到 `auto`（`strict` 父会话同时禁止提权到 `isolated_auto`）；执行端 `/acp` `session/new` 亦强制双向核验 `policy === "auto"` 必须具备合法 `inheritedFromParent: true` 与 `parent`，`_kite/session/submit` 仅允许基础策略已为 `auto` / `isolated_auto` 的会话继续使用 `auto`。
   - `strict` 只有显式白名单中的完整命令及匹配的 cwd 可以获得一次许可；`human_in_the_loop` 在派生会话中由直接父任务逐项审批，无需执行主机上有在线用户。仅独立会话的人工审批需要执行主机上的 Kite Node 可达；`isolated_auto` 继续校验明确声明的独立 Git linked worktree 及已知活动会话的目录重叠。
-- 远程 `strict` 和 `human_in_the_loop` 轮次显式采用 Antigravity 的常规权限档位，或已公布的 Ply `ask` 档位。兼容的短任务同样采用严格审批。
+- 远程 `strict` 和 `human_in_the_loop` 轮次显式采用 Antigravity / Pi 的常规权限档位（`default`），或已公布的 Ply `ask` 档位。兼容的短任务同样采用严格审批。
 - Rust Core 将已认证机器身份和会话 ID 用于统一投影 Codex 原生后代及派生会话（附带 `delegation_policy`、`inherited_from_parent`、`role`、`label` 与多 Agent 阶段汇总 `workflow_summary`）。离线的派生任务标记为离线。打开目标会话绑定主机与会话后统一发布选中状态。查看子任务不会把它的提问或审批交给用户。
 
 ### 2.3 独立网关的版本

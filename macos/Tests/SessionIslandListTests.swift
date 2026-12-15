@@ -45,6 +45,28 @@ final class SessionIslandListTests: XCTestCase {
     }
 
     @MainActor
+    func testPiProviderIsListedAndSearchableByDisplayName() throws {
+        var snapshot = try fixture()
+        var piSession = try XCTUnwrap(snapshot.hostConnections[0].sessions.first)
+        piSession.id = "pi-session"
+        piSession.provider = "pi"
+        piSession.title = "验证 RPC 会话"
+        piSession.preview = "检查流式事件与模型切换"
+        piSession.status = "idle"
+        piSession.archived = false
+        piSession.delegatedChild = false
+        snapshot.hostConnections[0].sessions.append(piSession)
+        snapshot.workspaceSessionOrder.append(key("studio", "pi-session"))
+
+        let list = listing(snapshot)
+        XCTAssertTrue(list.providers.contains("pi"))
+
+        let filtered = listing(snapshot, provider: "pi", search: " Pi ")
+        XCTAssertEqual(filtered.query, "Pi")
+        XCTAssertEqual(filtered.rows(for: .allSessions).map(\.id), [key("studio", "pi-session")])
+    }
+
+    @MainActor
     func testJumpWrapsAfterTheSelectedSessionAndDropsDisconnectedCandidates() throws {
         var snapshot = try fixture()
         let list = listing(snapshot)

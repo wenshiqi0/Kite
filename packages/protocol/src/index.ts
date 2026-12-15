@@ -37,7 +37,7 @@ export const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{1
 export const SESSION_ID = /^[a-f0-9]{32,64}$/;
 export const MAX_FILE = 25 * 1024 * 1024;
 export const RPC_LIMIT = 40 * 1024 * 1024;
-const MANAGED_PROVIDERS = ["dsh", "ply", "antigravity"] as const;
+const MANAGED_PROVIDERS = ["dsh", "ply", "antigravity", "pi"] as const;
 export type ManagedProvider = (typeof MANAGED_PROVIDERS)[number];
 export const PROVIDERS = ["codex", "claude", ...MANAGED_PROVIDERS] as const;
 export type Provider = (typeof PROVIDERS)[number];
@@ -334,6 +334,7 @@ export interface NativeOptions {
   cwd: string;
   model: string;
   route: string;
+  stateDir?: string;
   saved?: Json;
   inspect?: boolean;
   event: (event: ObjectValue) => void;

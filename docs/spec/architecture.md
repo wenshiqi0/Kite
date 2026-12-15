@@ -123,7 +123,7 @@ target/                  构建输出（不提交）
 | `@kite/runtime` | 文件原子写入、锁、进程/socket/RPC 原语、与具体认证厂商解耦的网络 ACP WebSocket 服务端与客户端传输机制 | `@kite/protocol` |
 | `@kite/auth` | 可插拔网络 ACP 服务端鉴权、对端解析与节点发现注册表（`AuthRegistry`），内置 Token（loopback + SSH 转发）与默认启用的 Tailscale LocalAPI 实现 | `@kite/protocol`、`@kite/runtime` |
 | `@kite/platform` | 宿主系统机制：Linux cgroup v2 资源采集与预算执行、X11 桌面观测/输入/启动适配、系统服务探测 | `@kite/protocol`、`@kite/runtime` |
-| `@kite/providers` | 会话目录与恢复锁、统一 owner 生命周期（`HarnessLifecycle`）、Codex/Claude/DSH/Ply/Antigravity 适配器、附件与历史投影、网络 ACP 网关逻辑（`KiteAcp`） | `@kite/protocol`、`@kite/runtime`、`@kite/platform` |
+| `@kite/providers` | 会话目录与恢复锁、统一 owner 生命周期（`HarnessLifecycle`）、Codex/Claude/DSH/Ply/Antigravity/Pi 适配器、附件与历史投影、网络 ACP 网关逻辑（`KiteAcp`） | `@kite/protocol`、`@kite/runtime`、`@kite/platform` |
 | `@kite/host` | 主机适配器统一 CLI 入口（含 `acp`、`proxy`、会话/历史/桌面/资源子命令） | `@kite/protocol`、`@kite/runtime`、`@kite/auth`、`@kite/platform`、`@kite/providers` |
 | `@kite/linux-host` | Linux 用户级安装器、打包器与 Docker 部署脚本 | `@kite/protocol`、`@kite/runtime` |
 

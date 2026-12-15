@@ -85,7 +85,7 @@ internal static class Strings
     public const string TerminalBackendNone = "独立 Harness";
     public const string TerminalBackendNoneHint = "无 Herdr 运行模式：独立 Harness、远程桌面、Worktree 与通知正常可用。";
     public const string RuntimeBackendPrefix = "运行后端：";
-    public const string HerdrOptionalHint = "未安装 Herdr Core 时，仍可使用 Antigravity / Ply / DSH 等独立 Harness 连接。";
+    public const string HerdrOptionalHint = "未安装 Herdr Core 时，仍可使用 Antigravity / Pi / Ply / DSH 等独立 Harness 连接。";
     public const string ControlRoomUpdatedPrefix = "查询时间 · ";
 
     public const string GroupByProject = "按项目分组";
@@ -205,6 +205,7 @@ internal static class Strings
         "codex" => "Codex",
         "claude" => "Claude",
         "antigravity" => "Antigravity",
+        "pi" => "Pi",
         _ => id,
     };
 

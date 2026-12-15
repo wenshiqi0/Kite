@@ -201,6 +201,7 @@ final class ControlRoomAndWorktreeTests: XCTestCase {
         XCTAssertEqual(accountUsageProviderName("codex"), "Codex")
         XCTAssertEqual(accountUsageProviderName("claude"), "Claude")
         XCTAssertEqual(accountUsageProviderName("antigravity"), "Antigravity")
+        XCTAssertEqual(accountUsageProviderName("pi"), "Pi")
     }
 
     func testControlRoomTelemetryFormatting() {

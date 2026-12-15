@@ -400,7 +400,14 @@ export function sessionTerminators(binary: string): Record<Provider, SessionTerm
       return undefined;
     },
   };
-  return { codex: terminal, claude: terminal, dsh: managed, ply: managed, antigravity: managed };
+  return {
+    codex: terminal,
+    claude: terminal,
+    dsh: managed,
+    ply: managed,
+    antigravity: managed,
+    pi: managed,
+  };
 }
 export async function sessionDelete(
   id: string,

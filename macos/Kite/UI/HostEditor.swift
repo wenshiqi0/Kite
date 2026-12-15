@@ -112,7 +112,11 @@ struct TrustSheet: View {
 }
 
 func providerLabel(_ id: String) -> String {
-    id == "antigravity" ? "Antigravity" : id
+    switch id.lowercased() {
+    case "antigravity": "Antigravity"
+    case "pi": "Pi"
+    default: id
+    }
 }
 
 struct SessionEditor: View {

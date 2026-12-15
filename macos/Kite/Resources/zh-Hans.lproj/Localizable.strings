@@ -439,7 +439,7 @@
 "terminal_backend_herdr_core" = "herdr-core";
 "terminal_backend_none" = "独立 Harness";
 "terminal_backend_none_hint" = "无 Herdr 运行模式：独立 Harness、远程桌面、Worktree 与通知正常可用。";
-"terminal_optional_hint" = "未安装 Herdr Core 时，仍可使用 Antigravity / Ply / DSH 等独立 Harness 连接。";
+"terminal_optional_hint" = "未安装 Herdr Core 时，仍可使用 Antigravity / Pi / Ply / DSH 等独立 Harness 连接。";
 
 "group_by_project" = "按项目分组";
 "project_group_other" = "其他会话";

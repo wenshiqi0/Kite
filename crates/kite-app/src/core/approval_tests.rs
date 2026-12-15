@@ -33,6 +33,7 @@ enum DeletionReply {
 }
 struct Peer {
     agent: Value,
+    providers: Arc<Mutex<Vec<providers::Provider>>>,
     catalog: Arc<Mutex<Value>>,
     deletion_reply: Arc<Mutex<DeletionReply>>,
     opened: Arc<Mutex<Value>>,
@@ -170,10 +171,11 @@ impl server::Handler for Peer {
             let managed = self.agent["agent"]
                 .as_str()
                 .is_some_and(providers::harness_owner);
+            let providers = lock(&self.providers).clone();
             return finish(
                 session,
                 channel,
-                json!({"providers":[],"agents":if managed {vec![self.agent.clone()]} else {vec![]}}),
+                json!({"providers":providers,"agents":if managed {vec![self.agent.clone()]} else {vec![]}}),
             );
         }
         assert!(
@@ -352,6 +354,7 @@ struct Fixture {
     core: Arc<AppCore>,
     client: Arc<ChatClient>,
     agent: Agent,
+    providers: Arc<Mutex<Vec<providers::Provider>>>,
     catalog: Arc<Mutex<Value>>,
     deletion_reply: Arc<Mutex<DeletionReply>>,
     opened: Arc<Mutex<Value>>,
@@ -374,6 +377,8 @@ impl Fixture {
         let seen = Arc::new(Mutex::new(vec![]));
         let on_turn: OnTurn = Arc::new(Mutex::new(None));
         let on_turn_request = on_turn.clone();
+        let providers_list = Arc::new(Mutex::new(Vec::<providers::Provider>::new()));
+        let shared_providers = providers_list.clone();
         let catalog = Arc::new(Mutex::new(json!({"revision":1,"now_ms":1,"sessions":[]})));
         let shared_catalog = catalog.clone();
         let deletion_reply = Arc::new(Mutex::new(DeletionReply::default()));
@@ -388,6 +393,7 @@ impl Fixture {
             while let Ok((socket, _)) = listener.accept().await {
                 let handler = Peer {
                     agent: native_agent.clone(),
+                    providers: shared_providers.clone(),
                     catalog: shared_catalog.clone(),
                     deletion_reply: shared_deletion_reply.clone(),
                     opened: shared_opened.clone(),
@@ -474,6 +480,7 @@ impl Fixture {
             core,
             client,
             agent,
+            providers: providers_list,
             catalog,
             deletion_reply,
             opened,
@@ -602,7 +609,7 @@ async fn failed_terminal_reads_still_publish_rpc_approvals_and_completed_turns()
 
 #[tokio::test]
 async fn interruption_reaches_each_managed_owner_and_rejects_stale_or_paused_controls() {
-    for provider in ["codex", "dsh", "ply", "antigravity"] {
+    for provider in ["codex", "dsh", "ply", "antigravity", "pi"] {
         let fixture = Fixture::start(provider).await;
         let id = fixture.agent.terminal_id.clone();
         let key = ConversationKey::new("owned-host", &id);
@@ -655,7 +662,7 @@ async fn interruption_reaches_each_managed_owner_and_rejects_stale_or_paused_con
 
 #[tokio::test]
 async fn approval_reaches_managed_owner_when_herdr_has_no_agent() {
-    for provider in ["ply", "dsh", "codex", "antigravity"] {
+    for provider in ["ply", "dsh", "codex", "antigravity", "pi"] {
         for choice in [0, 1] {
             let fixture = Fixture::start(provider).await;
             let request = fixture.client.runtime().approval().unwrap().id;
@@ -1688,5 +1695,98 @@ async fn realtime_stream_watcher_publishes_deltas_wakes_history_and_recovers_aft
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn pi_provider_discovery_session_creation_activation_and_swarm_guard() {
+    let fixture = Fixture::start("pi").await;
+    let core = &fixture.core;
+    let pi_provider = providers::Provider {
+        id: "pi".into(),
+        managed_chat: true,
+        models: true,
+        attachments: true,
+        skills: true,
+        usage: false,
+        pause: false,
+        terminal: false,
+        release: true,
+    };
+    *lock(&fixture.providers) = vec![pi_provider.clone()];
+
+    // Provider discovery via harness-scan populates snapshot.providers and discovers the pi harness agent.
+    let discovered = core.fetch_agents(&fixture.connection).await.unwrap();
+    assert_eq!(core.snapshot().providers, vec![pi_provider.clone()]);
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].agent.as_deref(), Some("pi"));
+    assert_eq!(discovered[0].pane_id, format!("kite-harness-{THREAD}"));
+
+    // Creating a pi session persists it in the catalog and auto-activates it as a managed provider.
+    let opened_agent = json!({
+        "terminal_id": format!("kite-harness-{NEW_THREAD}"),
+        "pane_id": format!("kite-harness-{NEW_THREAD}"),
+        "workspace_id": "kite-harness",
+        "tab_id": "kite-harness:1",
+        "agent": "pi",
+        "agent_status": "working",
+        "revision": 1,
+        "launch_pending": true
+    });
+    *lock(&fixture.opened) = opened_agent;
+    core.create_session("pi".into(), "/home/fixture/repo".into(), "Pi Task".into())
+        .await
+        .unwrap();
+
+    let snapshot = core.snapshot();
+    let session_id = snapshot.selected_session.clone().unwrap();
+    let session = snapshot
+        .sessions
+        .iter()
+        .find(|row| row.id == session_id)
+        .unwrap();
+    assert_eq!(session.provider, "pi");
+    assert_eq!(session.title, "Pi Task");
+    assert_eq!(
+        snapshot.selected_agent.as_deref(),
+        Some(format!("kite-harness-{NEW_THREAD}").as_str())
+    );
+
+    // Once the pi harness reports its thread, the managed composer connects to it.
+    let mut ready_agent = fixture.agent.clone();
+    ready_agent.terminal_id = format!("kite-harness-{NEW_THREAD}");
+    ready_agent.pane_id = format!("kite-harness-{NEW_THREAD}");
+    ready_agent.agent_session.as_mut().unwrap().value = NEW_THREAD.into();
+    let mut catalog: kite_agent::sessions::Catalog =
+        serde_json::from_value(lock(&fixture.catalog).clone()).unwrap();
+    catalog.revision += 1;
+    let row = catalog
+        .sessions
+        .iter_mut()
+        .find(|r| r.id == session_id)
+        .unwrap();
+    row.terminal_id = ready_agent.terminal_id.clone();
+    row.reference = ready_agent.agent_session.clone();
+    *lock(&fixture.catalog) = serde_json::to_value(&catalog).unwrap();
+    core.install_catalog("owned-host", &catalog).unwrap();
+    let conversation = ConversationKey::new("owned-host", &session_id);
+    core.select(Some(conversation.clone()), |s| {
+        s.agents = vec![ready_agent.clone()];
+    });
+    core.refresh_composer(&fixture.connection, &conversation, &ready_agent, 0)
+        .await;
+    assert!(core.snapshot().composer.ready);
+
+    // Pi must not falsely claim Antigravity-only Swarm support.
+    let swarm_err = core
+        .antigravity_swarm("owned-host".into(), session_id, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        swarm_err
+            .to_string()
+            .contains("swarm panel is only available for Antigravity sessions"),
+        "unexpected swarm error: {swarm_err}"
+    );
     fixture.stop().await;
 }

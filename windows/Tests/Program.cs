@@ -304,6 +304,9 @@ using (var doc = JsonDocument.Parse("""
     Check(origin is not null && origin.FromSessionId == "s1" && origin.FromProvider == "antigravity", "parse handoff origin");
     string badge = origin!.FormatBadgeText(_ => "wen-h255");
     Check(badge == "交接自 wen-h255 · Antigravity", "format handoff origin badge");
+    Check(Strings.ProviderUsageName("pi") == "Pi", "pi provider usage name");
+    Check(Strings.ProviderUsageName("PI") == "Pi", "pi provider usage name case-insensitive");
+    Check(Strings.FormatHandoffOriginBadge("wen-h255", "pi") == "交接自 wen-h255 · Pi", "format pi handoff origin badge");
 }
 
 using (var doc = JsonDocument.Parse("""

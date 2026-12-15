@@ -94,12 +94,18 @@ export function configuration(provider: ManagedProvider): {
   const prefix = `KITE_${provider.toUpperCase()}`;
   check(process.env[`KITE_ENABLE_${provider.toUpperCase()}`] === "1", "harness is not enabled");
   const model =
-    provider === "antigravity" ? "" : process.env[`${prefix}_MODEL`] || "deepseek-v4-flash";
+    provider === "antigravity"
+      ? ""
+      : provider === "pi"
+        ? process.env[`${prefix}_MODEL`] || ""
+        : process.env[`${prefix}_MODEL`] || "deepseek-v4-flash";
   const route =
     provider === "antigravity"
       ? ""
-      : process.env[`${prefix}_PROVIDER`] ||
-        (provider === "dsh" ? "deepseek-official" : "deepseek");
+      : provider === "pi"
+        ? process.env[`${prefix}_PROVIDER`] || ""
+        : process.env[`${prefix}_PROVIDER`] ||
+          (provider === "dsh" ? "deepseek-official" : "deepseek");
   const override = process.env[`${prefix}_COMMAND`];
   const command = override
     ? array(parse(override)).map(string)
@@ -107,15 +113,17 @@ export function configuration(provider: ManagedProvider): {
       ? ["dsh", "--profile", "acp"]
       : provider === "antigravity"
         ? ["agy", "acp"]
-        : [
-            "ply",
-            "acp",
-            "--approval-mode",
-            "ask",
-            "--model",
-            model,
-            ...(process.env.KITE_PLY_PROVIDER ? ["--mimo-provider", route] : []),
-          ];
+        : provider === "pi"
+          ? ["pi", "--mode", "rpc"]
+          : [
+              "ply",
+              "acp",
+              "--approval-mode",
+              "ask",
+              "--model",
+              model,
+              ...(process.env.KITE_PLY_PROVIDER ? ["--mimo-provider", route] : []),
+            ];
   check(
     command.length > 0 &&
       command.length <= 24 &&
@@ -126,7 +134,9 @@ export function configuration(provider: ManagedProvider): {
     resolveExecutable(string(command[0])) ??
     (provider === "antigravity" && !override
       ? resolveExecutable(join(home(), ".local/bin/agy"))
-      : null);
+      : provider === "pi" && !override
+        ? resolveExecutable(join(home(), ".local/bin/pi"))
+        : null);
   check(executable, "harness executable unavailable");
   return { command: [executable, ...command.slice(1)], model, route };
 }
@@ -141,6 +151,15 @@ const PROBE_ENV_KEYS = new Set([
   "DSH_HOME",
   "GEMINI_API_KEY",
   "AGY_ADC_AUTH",
+  "PI_CODING_AGENT_DIR",
+  "PI_CODING_AGENT_SESSION_DIR",
+  "PI_OFFLINE",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_OAUTH_TOKEN",
+  "ANTHROPIC_AUTH_TOKEN",
+  "AWS_PROFILE",
+  "AWS_REGION",
   "HTTP_PROXY",
   "http_proxy",
   "HTTPS_PROXY",
@@ -153,7 +172,7 @@ const PROBE_ENV_KEYS = new Set([
 const inFlightProbes = new Map<string, Promise<Json[]>>();
 
 function healthEndpoint(
-  provider: Exclude<ManagedProvider, "antigravity">,
+  provider: Exclude<ManagedProvider, "antigravity" | "pi">,
   model: string,
 ): { key: string; endpoint: string } {
   const prefix = `KITE_${provider.toUpperCase()}`,
@@ -178,7 +197,7 @@ function healthEndpoint(
   return { key, endpoint };
 }
 async function modelIds(
-  provider: Exclude<ManagedProvider, "antigravity">,
+  provider: Exclude<ManagedProvider, "antigravity" | "pi">,
   model: string,
 ): Promise<Set<string>> {
   const { key, endpoint } = healthEndpoint(provider, model);
@@ -203,7 +222,8 @@ export async function connectHarness(provider: ManagedProvider, options: NativeO
   // session nor a resume is allowed to race the model availability check.
   let catalog: Set<string> | undefined;
   const native = await connectNative(provider, options, async () => {
-    if (provider !== "antigravity") catalog = await modelIds(provider, options.model);
+    if (provider !== "antigravity" && provider !== "pi")
+      catalog = await modelIds(provider, options.model);
   });
   try {
     const available = catalog;
@@ -330,7 +350,7 @@ export async function providers({
             if (isManagedProvider(p)) {
               if (!checkAntigravityAuth) {
                 const conf = configuration(p);
-                if (p !== "antigravity") healthEndpoint(p, conf.model);
+                if (p !== "antigravity" && p !== "pi") healthEndpoint(p, conf.model);
               } else {
                 await probe(p);
               }
@@ -347,7 +367,7 @@ export async function providers({
               managed_chat: p !== "claude",
               models: p !== "claude",
               attachments: p !== "claude",
-              skills: p === "codex" || p === "antigravity",
+              skills: p === "codex" || p === "antigravity" || p === "pi",
               usage: p === "codex" || p === "antigravity",
               pause: process.platform === "linux" && (p === "codex" || p === "claude"),
               terminal: p === "codex" || p === "claude",

@@ -1189,6 +1189,27 @@ test("acpTurnSettings distinguishes auto vs isolated_auto for Antigravity, Ply, 
     tool_permission: "default",
   });
 
+  expect(acpTurnSettings("pi", agyDefault, "auto")).toEqual({
+    tool_permission: "turbo",
+  });
+  expect(() => acpTurnSettings("pi", agyDefault, "isolated_auto")).toThrow("isolated automatic");
+  expect(acpTurnSettings("pi", agyDefault, "human_in_the_loop")).toEqual({
+    tool_permission: "default",
+  });
+  expect(
+    acpTurnSettings(
+      "pi",
+      [
+        {
+          id: "tool_permission",
+          currentValue: "turbo",
+          options: [{ value: "default" }, { value: "turbo" }],
+        },
+      ],
+      "isolated_auto",
+    ),
+  ).toEqual({ tool_permission: "turbo" });
+
   const plyAuto = [
     {
       id: "approval_mode",

@@ -1,6 +1,7 @@
 import type { ManagedProvider, NativeAdapter, NativeOptions } from "@kite/protocol";
 import { Antigravity } from "./antigravity";
 import { Dsh } from "./dsh";
+import { Pi } from "./pi";
 import { Ply } from "./ply";
 export function connectNative(
   provider: ManagedProvider,
@@ -14,5 +15,7 @@ export function connectNative(
       return new Ply(options).initialize(checkModels);
     case "antigravity":
       return new Antigravity(options).initialize();
+    case "pi":
+      return new Pi(options).initialize();
   }
 }

@@ -9,12 +9,17 @@ final class HarnessIconTests: XCTestCase {
             "claude": "Claude",
             "antigravity": "Antigravity",
             "dsh": "DeepSeek",
-            "ply": "Ply"
+            "ply": "Ply",
+            "pi": "Pi"
         ]
         for (provider, name) in names {
             XCTAssertEqual(HarnessIcon.name(for: provider), name)
             XCTAssertEqual(HarnessIcon.name(for: " \(provider.uppercased())\n"), name)
         }
+        XCTAssertEqual(providerLabel("antigravity"), "Antigravity")
+        XCTAssertEqual(providerLabel("pi"), "Pi")
+        XCTAssertEqual(providerLabel("PI"), "Pi")
+        XCTAssertEqual(accountUsageProviderName("pi"), "Pi")
     }
 
     func testUnknownProviderKeepsItsName() {
@@ -24,7 +29,7 @@ final class HarnessIconTests: XCTestCase {
 
     @MainActor
     func testAppBundlesAllHarnessIconsAndTheirLicense() {
-        let assets = ["HarnessCodex", "HarnessClaude", "HarnessAntigravity", "HarnessDeepSeek", "HarnessPly"]
+        let assets = ["HarnessCodex", "HarnessClaude", "HarnessAntigravity", "HarnessDeepSeek", "HarnessPly", "HarnessPi"]
         for name in assets {
             XCTAssertNotNil(NSImage(named: NSImage.Name(name)), "Missing app asset \(name)")
         }

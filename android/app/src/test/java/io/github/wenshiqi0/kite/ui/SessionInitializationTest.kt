@@ -6,7 +6,7 @@ import org.junit.Test
 
 class SessionInitializationTest {
     @Test fun newDraftIsEditableOnlyAfterTheDestinationHasItsOwnDraftKey() {
-        for (provider in listOf("codex", "antigravity", "dsh", "ply", "claude")) {
+        for (provider in listOf("codex", "antigravity", "dsh", "ply", "pi", "claude")) {
             val target = NewSessionTarget("mini", provider, setOf("old"))
             assertFalse(target.ownsDraft("mini", "old", provider, "mini/old"))
             assertFalse(target.ownsDraft("other", "new", provider, "other/new"))
@@ -49,8 +49,12 @@ class SessionInitializationTest {
         val dsh = agent().copy(agent = "dsh")
         assertFalse(sessionStartupPhase(false,true,dsh,false,false,managedChat=true).canSubmit)
         assertTrue(sessionStartupPhase(false,true,dsh,true,false,managedChat=true).canSubmit)
+        val pi = agent().copy(agent = "pi")
+        assertFalse(sessionStartupPhase(false,true,pi,false,false,managedChat=true).canSubmit)
+        assertTrue(sessionStartupPhase(false,true,pi,true,false,managedChat=true).canSubmit)
         val claude = agent().copy(agent = "claude")
         assertTrue(sessionStartupPhase(false,true,claude,false,false,managedChat=false).canSubmit)
         assertFalse(sessionStartupPhase(false,false,dsh,true,false,managedChat=true).canSubmit)
+        assertFalse(sessionStartupPhase(false,false,pi,true,false,managedChat=true).canSubmit)
     }
 }

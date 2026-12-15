@@ -51,7 +51,7 @@
   - 逐 owner 的 transient scope（`kite-agent-*.scope`）在创建时**必须**显式声明 `OOMPolicy=continue`（保持内核 `memory.oom.group=0`），确保触达共享硬上限时仅由内核 OOM killer 终止超额子进程，保留 `harness-owner` / provider 主进程与会话树，避免 `DefaultOOMPolicy=stop` 级联撕毁整个会话范围；父级 `kite-agents.slice` 的分层 `memory.events`（`oom_kill`）继续如实上报 OOM 事实。
   - 对不支持 scope 级 `OOMPolicy` 的旧版 systemd（`< 253`），仅在 D-Bus 明确返回 `OOMPolicy` 不受支持错误时回退省略该属性，其他失败继续 fail-closed；已创建的既有 scope 保持其创建期策略直至 owner 重启。
   - `@kite/platform` 提供零抛错、非 Linux 安全空操作的 OOM 诊断原语：轮次开始时以零子进程方式采样本 scope 及父 slice 的 `memory.events`（`oom_kill`）与有效限额基线；运行期仅读取当前 `budget_unit` scope 自身的 `memory.events` 以识别子进程 OOM（隔离同 slice 兄弟会话）；冷恢复时结合 `kite-agents.slice` 计数增量与有界超时（2s）的 `journalctl --user -u <budget_unit> -o json`（核验 `SD_MESSAGE_UNIT_OUT_OF_MEMORY` / `UNIT_RESULT=oom-kill` 与 `MEMORY_PEAK`）精准归因并排除兄弟会话 OOM、旧轮次残留与重启计数归零误报，在 journald 不可用时保守回退至 slice 增量。
-  - **非 root `oom_score_adj` 工程边界**：Linux 用户级 `systemd --user` 默认运行在非 root 且无 `CAP_SYS_RESOURCE` 权限下（Debian/Ubuntu 实测继承 `DefaultOOMScoreAdjust=200`），进程无法向下调低自身 `oom_score_adj`（即使降至 `0` 也返回 `EACCES`），`.scope` 单元亦不提供 `OOMScoreAdjust=`；而向上调高 `oom_score_adj` 会随 `fork`/`exec` 单向棘轮继承且第三方 provider（`agy`/`codex`/`claude`/`ply`/`dsh`）直接拉起工具子 shell，无法在不侵入工具环境或引入竞态 `/proc` 轮询的前提下稳定区分 provider 主进程与高内存构建子进程。因此 Kite **不得**在非 root 宿主机注入脆弱的 `oom_score_adj` / shell 包装 hack，而是依靠内核 cgroup v2 按 RSS 比例的原生 OOM 评分 + `OOMPolicy=continue` + OOM 诊断与一次性恢复上下文保护会话。
+  - **非 root `oom_score_adj` 工程边界**：Linux 用户级 `systemd --user` 默认运行在非 root 且无 `CAP_SYS_RESOURCE` 权限下（Debian/Ubuntu 实测继承 `DefaultOOMScoreAdjust=200`），进程无法向下调低自身 `oom_score_adj`（即使降至 `0` 也返回 `EACCES`），`.scope` 单元亦不提供 `OOMScoreAdjust=`；而向上调高 `oom_score_adj` 会随 `fork`/`exec` 单向棘轮继承且第三方 provider（`agy`/`codex`/`claude`/`ply`/`dsh`/`pi`）直接拉起工具子 shell，无法在不侵入工具环境或引入竞态 `/proc` 轮询的前提下稳定区分 provider 主进程与高内存构建子进程。因此 Kite **不得**在非 root 宿主机注入脆弱的 `oom_score_adj` / shell 包装 hack，而是依靠内核 cgroup v2 按 RSS 比例的原生 OOM 评分 + `OOMPolicy=continue` + OOM 诊断与一次性恢复上下文保护会话。
   - 正常退出、空闲释放、会话删除与孤儿清理仍由 `CollectMode=inactive-or-failed` 及显式 `KillUnit`（`killScope` / `reapOrphans`）保障。
 - 已有进程迁移保守预留旧内存账目；系统严重压力或未落实限额时拒绝新启动，且不自动重放任务。
 - 限额修改原子持久化；调低至当前实际用量以下时拒绝；安全调低前先回收缓存并核验总量。
@@ -68,7 +68,7 @@
 ## 5. Agent 通知与多端回访（RFC 0017）
 
 - Rust 持有通知事件身份、主机持久日志、移动端接收游标、去重逻辑、跨主机实时待处理动作聚合与目标主机/会话验证；原生层负责系统通知渠道、权限与点击导航。
-- 宿主机 `notificationFacts` 覆盖 `codex`、`antigravity`、`ply`、`dsh` 与 `claude`，准确识别完成、审批、提问与失败终态而不丢失挂起交互。
+- 宿主机 `notificationFacts` 覆盖 `codex`、`antigravity`、`ply`、`dsh`、`pi` 与 `claude`，准确识别完成、审批、提问与失败终态而不丢失挂起交互。
 - 主机推送同时支持 FCM HTTP v1（`channel: "fcm"`，保持向后兼容）与无 GMS 自建 HTTP 通道（`channel: "ntfy"` / `"unifiedpush"`，严格校验 `https://` 或环回/Tailscale `http://`，`ntfy` 必须包含非空 topic 路径，有界重试与 404/410 自动清理）；Android 端内置零三方依赖的原生 `UnifiedPushReceiver` / `UnifiedPushConnector`（支持 distributor 发现、常量时间 token 校验、64 KiB UTF-8 截断保护与冷启动等待 `KiteCore` 初始化后调用 `receive_push_payload` 原子落盘），冷唤醒全流程无需预先建立 SSH 连接即可持久化并弹出仅导航通知。主机侧隐私策略与可选 Bearer 凭据存放于私有 `0600` 非符号链接 `~/.config/kite/push.json`（经 `kite-setup push` 配置与诊断），默认 `generic` 锁屏安全模式，严禁在任何推送载荷或状态日志中携带提示词、消息正文、终端输出、命令参数或密钥。
 - 点击通知**仅导航打开对应主机与会话**，绝不自动执行审批、跳过问题或发送消息。
 - 后台保活连接收到的通知与进程被系统回收后的系统推送（如 FCM / `ntfy` / `unifiedpush`）必须分别验收，不能混作同一完成状态。
@@ -77,7 +77,7 @@
 
 ## 6. 统一 Agent 文档与 Linux X11 桌面控制（RFC 0019）
 
-- Agent 能力经统一 `kite docs`、CLI 与标准 MCP（`kite mcp`）暴露，服务任意兼容 harness（Codex、Claude、DSH、Antigravity 等），不绑定特定 harness 私有命名空间或提示词插值。
+- Agent 能力经统一 `kite docs`、CLI 与标准 MCP（`kite mcp`）暴露，服务任意兼容 harness（Codex、Claude、DSH、Antigravity、Pi 等），不绑定特定 harness 私有命名空间或提示词插值。
 - 文档正文仅维护一份于 [docs/agent/](../agent/index.md)，薄发现文件位于 [skills/kite/SKILL.md](../../skills/kite/SKILL.md)；按主题及调用方显式传入的 revision 渐进返回，不得维护全局“已读”状态假定。
 - Linux X11 桌面动作由应用层校验与选择目标，Bun/TypeScript 平台适配器实现具体观测、输入与 `argv` 级进程启动（禁止经 shell 自动解释命令）。
 - 截图保存为私有制品并以标准 PNG 图像块返回，不得用 base64 文本消耗模型上下文；无视觉能力的消费者必须如实声明限制。
