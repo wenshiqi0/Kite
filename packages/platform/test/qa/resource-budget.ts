@@ -6,6 +6,7 @@ import { check, object, parse } from "@kite/protocol";
 import { run } from "@kite/runtime";
 import {
   attachScope,
+  busArgs,
   prepareMemoryLimit,
   proc,
   reclaimableMemory,
@@ -25,8 +26,56 @@ const child = Bun.spawn([helper, join(root, "cache")], {
   stderr: "inherit",
   detached: true,
 });
-let scope = "";
+let scope = "",
+  oomScope = "";
+let oomParent: Bun.Subprocess<"pipe", "pipe", "inherit"> | undefined;
 const call = (...args: string[]) => run(["systemctl", "--user", ...args]);
+const showUnit = async (target: string): Promise<Record<string, string>> => {
+  const result = await run(
+    [
+      "systemctl",
+      "--user",
+      "show",
+      target,
+      "-p",
+      "LoadState",
+      "-p",
+      "ActiveState",
+      "-p",
+      "SubState",
+      "-p",
+      "Result",
+      "-p",
+      "OOMPolicy",
+      "-p",
+      "Delegate",
+      "-p",
+      "ControlGroup",
+    ],
+    { allowFailure: true },
+  );
+  return Object.fromEntries(
+    result.stdout
+      .toString()
+      .trim()
+      .split("\n")
+      .filter((s) => s.includes("="))
+      .map((s) => {
+        const at = s.indexOf("=");
+        return [s.slice(0, at), s.slice(at + 1)];
+      }),
+  );
+};
+const readEvents = (dir: string): Record<string, number> =>
+  Object.fromEntries(
+    readFileSync(`${dir}/memory.events`, "utf8")
+      .trim()
+      .split("\n")
+      .map((s) => {
+        const [k, v] = s.split(" ");
+        return [k, Number(v)];
+      }),
+  );
 try {
   const reader = child.stdout.getReader();
   let buffered = "";
@@ -128,29 +177,162 @@ try {
   const code = await child.exited;
   clearTimeout(timeout);
   reader.releaseLock();
-  const events = Object.fromEntries(
-    readFileSync(`${parent}/memory.events`, "utf8")
-      .trim()
-      .split("\n")
-      .map((s) => s.split(" ")),
-  );
+  const events = readEvents(parent);
   check(
-    code !== 0 && Number(events.oom_kill) > 0,
+    code !== 0 && (events.oom_kill ?? 0) > 0,
     "disposable allocation was not bounded by the kernel",
   );
+  const sliceOomBefore = events.oom_kill ?? 0;
+
+  // Stage 2: non-Core scope (Delegate=no, OOMPolicy=continue) must isolate
+  // child OOM kills without stopping the surviving parent or breaking cleanup.
+  const survivorScript = [
+    "echo ready",
+    "while IFS= read -r cmd; do",
+    '  case "$cmd" in',
+    "    hog)",
+    '      "$1" "$2" >/dev/null <<EOF',
+    "oom",
+    "EOF",
+    '      echo "hog_rc=$?"',
+    "      ;;",
+    "    orphan)",
+    "      sleep 60 </dev/null >/dev/null 2>&1 &",
+    '      echo "orphan_pid=$!"',
+    "      ;;",
+    "    ping)",
+    "      echo pong",
+    "      ;;",
+    "  esac",
+    "done",
+  ].join("\n");
+  oomParent = Bun.spawn(["/bin/sh", "-c", survivorScript, "sh", helper, join(root, "oom-cache")], {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "inherit",
+    detached: true,
+  });
+  const oomReader = oomParent.stdout.getReader();
+  let oomBuffered = "";
+  const oomLine = async (stage: string) => {
+    while (!oomBuffered.includes("\n")) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const value = await Promise.race([
+        oomReader.read(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`OOM survivor timed out at ${stage}`)), 10_000);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      check(!value.done, `OOM survivor exited prematurely during ${stage}`);
+      oomBuffered += Buffer.from(value.value).toString();
+    }
+    const end = oomBuffered.indexOf("\n"),
+      result = oomBuffered.slice(0, end);
+    oomBuffered = oomBuffered.slice(end + 1);
+    return result;
+  };
+  check((await oomLine("startup")) === "ready", "OOM survivor failed to start");
+  const parentFact = proc(oomParent.pid);
+  oomScope = scopeName("kite-harness-qa", oomParent.pid, parentFact.started);
+  await attachScope(oomScope, [parentFact], false, unit);
+  const oomScopeCgroup = proc(oomParent.pid).cgroup;
+  check(
+    oomScopeCgroup.includes(`/${unit}/`) && oomScopeCgroup.endsWith(`/${oomScope}`),
+    "non-Core scope adoption failed",
+  );
+  const oomScopeInfoBefore = await showUnit(oomScope);
+  check(oomScopeInfoBefore.Delegate === "no", "non-Core scope unexpectedly enabled Delegate");
+  check(
+    oomScopeInfoBefore.OOMPolicy === "continue",
+    `expected OOMPolicy=continue on non-Core scope, got ${oomScopeInfoBefore.OOMPolicy}`,
+  );
+  const oomScopeDir = `/sys/fs/cgroup${oomScopeCgroup}`;
+  check(
+    readFileSync(`${oomScopeDir}/memory.oom.group`, "utf8").trim() === "0",
+    "expected memory.oom.group=0 under OOMPolicy=continue",
+  );
+  oomParent.stdin.write("hog\n");
+  const hogReport = await oomLine("hog");
+  check(hogReport === "hog_rc=137", `expected child OOM SIGKILL (137), got ${hogReport}`);
+  await Bun.sleep(1500);
+  check(oomParent.exitCode === null, "surviving parent exited after child OOM");
+  oomParent.stdin.write("ping\n");
+  check((await oomLine("ping")) === "pong", "surviving parent stopped responding after child OOM");
+  const oomScopeInfoAfter = await showUnit(oomScope);
+  check(
+    oomScopeInfoAfter.ActiveState === "active" &&
+      oomScopeInfoAfter.SubState === "running" &&
+      oomScopeInfoAfter.Result === "success" &&
+      proc(oomParent.pid).cgroup === oomScopeCgroup,
+    "scope did not remain active and running after child OOM",
+  );
+  const scopeEvents = readEvents(oomScopeDir),
+    sliceEventsAfter = readEvents(parent);
+  check(
+    (scopeEvents.oom_kill ?? 0) >= 1 && (scopeEvents.oom_group_kill ?? 0) === 0,
+    "scope memory.events did not reflect isolated single-process OOM kill",
+  );
+  check(
+    (sliceEventsAfter.oom_kill ?? 0) > sliceOomBefore,
+    "parent slice hierarchical memory.events oom_kill did not increment",
+  );
+
+  oomParent.stdin.write("orphan\n");
+  const orphanLine = await oomLine("orphan");
+  const orphanPid = Number(orphanLine.replace(/^orphan_pid=/, ""));
+  check(Number.isSafeInteger(orphanPid) && orphanPid > 1, `invalid orphan PID: ${orphanLine}`);
+  const procsBeforeKill = readFileSync(`${oomScopeDir}/cgroup.procs`, "utf8").trim().split(/\s+/);
+  check(
+    procsBeforeKill.includes(String(oomParent.pid)) && procsBeforeKill.includes(String(orphanPid)),
+    "orphan process was not tracked in OOMPolicy=continue scope",
+  );
+  oomReader.releaseLock();
+  await run(busArgs("KillUnit", "ssi", oomScope, "all", 15));
+  const killTimer = setTimeout(() => oomParent?.kill("SIGKILL"), 5000);
+  await oomParent.exited;
+  clearTimeout(killTimer);
+  const orphanDeadline = Date.now() + 3000;
+  let orphanDead = false;
+  while (Date.now() < orphanDeadline) {
+    try {
+      proc(orphanPid);
+      await Bun.sleep(50);
+    } catch {
+      orphanDead = true;
+      break;
+    }
+  }
+  check(orphanDead, "orphan process survived post-OOM KillUnit");
+  const collectDeadline = Date.now() + 3000;
+  let collected = false;
+  while (Date.now() < collectDeadline) {
+    if ((await showUnit(oomScope)).LoadState === "not-found") {
+      collected = true;
+      break;
+    }
+    await Bun.sleep(50);
+  }
+  check(collected, "CollectMode=inactive-or-failed did not unload scope after post-OOM KillUnit");
+
   console.log(
     JSON.stringify(
       object(
         parse(
           JSON.stringify({
+            isolated_fixture: true,
             kernel_enforced: true,
             late_process_adopted: true,
-            oom_kills: Number(events.oom_kill),
+            oom_kills: sliceEventsAfter.oom_kill ?? 0,
             limit_bytes: residentLimit,
             cached_bytes_before_shrink: cached.cache,
             resident_bytes_before_shrink: cached.resident,
             resident_bytes_after_allocation: allocated.resident,
             cache_reclaimed_before_shrink: true,
+            oom_policy_continue_verified: true,
+            oom_parent_survived: true,
+            oom_group_kill: scopeEvents.oom_group_kill ?? 0,
+            slice_oom_kills_incremented: (sliceEventsAfter.oom_kill ?? 0) > sliceOomBefore,
+            post_oom_kill_and_collect_verified: true,
           }),
         ),
       ),
@@ -158,7 +340,9 @@ try {
   );
 } finally {
   if (child.exitCode === null) child.kill("SIGKILL");
+  if (oomParent && oomParent.exitCode === null) oomParent.kill("SIGKILL");
   if (scope) await call("stop", scope).catch(() => {});
+  if (oomScope) await call("stop", oomScope).catch(() => {});
   await call("stop", unit).catch(() => {});
   await call("reset-failed", unit).catch(() => {});
   await call("revert", unit).catch(() => {});

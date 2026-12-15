@@ -1,6 +1,6 @@
 # 主机节点、资源预算与运维能力规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-11
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-15
 > 相关提案：[RFC 0014](../../rfcs/0014-linux-host-node.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0017](../../rfcs/0017-agent-notifications.md)、[RFC 0018](../../rfcs/0018-live-node-upgrade.md)、[RFC 0019](../../rfcs/0019-agent-docs-and-linux-desktop.md)、[RFC 0022](../../rfcs/0022-host-resources-and-agent-budget.md)、[RFC 0028-docker](../../rfcs/0028-docker-linux-host.md)、[RFC 0029](../../rfcs/0029-macos-host.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. 主机节点架构（Linux & macOS）
@@ -45,7 +45,12 @@
   - 所有受管 provider 及本地工具子进程的实际常驻内存计入共享 agent 预算；
   - 可回收的未映射文件缓存和内核缓存独立展示，**不计入**面板用量、预警、启动准入或调低校验；
   - 控制服务本身不计入 agent 预算；
-  - 内核硬上限保持不高于设定预算，随常驻分配自动回收缓存，不因缓存放宽实际内存上限。
+  - 内核硬上限保持不高于设定预算，随常驻分配自动回收缓存，不因缓存放宽实际内存上限；
+  - `kite-agents.slice` 维持 `MemorySwapMax=0`（与 `memory.reclaim` 的 `swappiness=0` 一致），禁止受管子进程借主机 swap 绕过共享内存预算或引发磁盘抖动与整机 PSI 卡顿。
+- **Scope OOM 隔离与回收**：
+  - 逐 owner 的 transient scope（`kite-agent-*.scope`）在创建时**必须**显式声明 `OOMPolicy=continue`（保持内核 `memory.oom.group=0`），确保触达共享硬上限时仅由内核 OOM killer 终止超额子进程，保留 `harness-owner` / provider 主进程与会话树，避免 `DefaultOOMPolicy=stop` 级联撕毁整个会话范围；父级 `kite-agents.slice` 的分层 `memory.events`（`oom_kill`）继续如实上报 OOM 事实。
+  - 对不支持 scope 级 `OOMPolicy` 的旧版 systemd（`< 253`），仅在 D-Bus 明确返回 `OOMPolicy` 不受支持错误时回退省略该属性，其他失败继续 fail-closed；已创建的既有 scope 保持其创建期策略直至 owner 重启。
+  - 正常退出、空闲释放、会话删除与孤儿清理仍由 `CollectMode=inactive-or-failed` 及显式 `KillUnit`（`killScope` / `reapOrphans`）保障。
 - 已有进程迁移保守预留旧内存账目；系统严重压力或未落实限额时拒绝新启动，且不自动重放任务。
 - 限额修改原子持久化；调低至当前实际用量以下时拒绝；安全调低前先回收缓存并核验总量。
 

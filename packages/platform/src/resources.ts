@@ -209,8 +209,8 @@ export function liveLegacy(
 async function command(args: string[]): Promise<string> {
   return (await run(args, { timeout: 8000 })).stdout.toString().trim();
 }
-const bus = (method: string, signature: string, ...args: (string | number)[]) =>
-  command([
+export function busArgs(method: string, signature: string, ...args: (string | number)[]): string[] {
+  return [
     "busctl",
     "--user",
     "--timeout=5",
@@ -221,7 +221,78 @@ const bus = (method: string, signature: string, ...args: (string | number)[]) =>
     method,
     signature,
     ...args.map(String),
-  ]);
+  ];
+}
+const bus = (method: string, signature: string, ...args: (string | number)[]) =>
+  command(busArgs(method, signature, ...args));
+export function startTransientScopeArgs(
+  unit: string,
+  pids: number[],
+  options: { core: boolean; slice?: string | undefined; oomPolicy?: "continue" | undefined },
+): (string | number)[] {
+  const properties: (string | number)[][] = [];
+  if (options.core) {
+    // Reattaching a Core terminal to a running owner can introduce a
+    // second shell. systemd requires delegation at scope creation time
+    // to attach it later. The hard ceiling stays on the parent slice.
+    properties.push(["Delegate", "b", "true"]);
+  }
+  properties.push(
+    ["Description", "s", "Kite managed agent"],
+    ["Slice", "s", options.slice ?? SLICE],
+    ["CollectMode", "s", "inactive-or-failed"],
+  );
+  if (options.oomPolicy) {
+    // Keep memory.oom.group=0 and prevent systemd from tearing down the whole
+    // agent scope when a heavy child tool process is OOM-killed.
+    properties.push(["OOMPolicy", "s", options.oomPolicy]);
+  }
+  properties.push(["PIDs", "au", pids.length, ...pids]);
+  return [unit, "fail", properties.length, ...properties.flat(), 0];
+}
+export function isUnsupportedOomPolicyError(stderr: string): boolean {
+  return (
+    /\bOOMPolicy\b/.test(stderr) &&
+    /(cannot set property|unknown property|propertyreadonly|not supported)/i.test(stderr)
+  );
+}
+export type BusRunner = (args: string[]) => Promise<{ code: number; stderr: Buffer }>;
+export async function startTransientScope(
+  unit: string,
+  pids: number[],
+  core: boolean,
+  slice = SLICE,
+  execBus: BusRunner = (args) => run(args, { timeout: 8000, allowFailure: true }),
+): Promise<void> {
+  const invoke = (oomPolicy?: "continue") =>
+    execBus(
+      busArgs(
+        "StartTransientUnit",
+        "ssa(sv)a(sa(sv))",
+        ...startTransientScopeArgs(unit, pids, { core, slice, oomPolicy }),
+      ),
+    );
+  const first = await invoke("continue");
+  if (first.code === 0) return;
+  const stderr = first.stderr.toString().trim();
+  if (isUnsupportedOomPolicyError(stderr)) {
+    // Scope OOMPolicy= was added in systemd 253; retry without it on older
+    // Linux hosts rather than failing agent startup.
+    const retry = await invoke(undefined);
+    if (retry.code === 0) return;
+    const retryError = retry.stderr.toString().trim();
+    throw new Error(
+      retryError
+        ? `systemd StartTransientUnit failed for ${unit}: ${retryError.slice(0, 200)}`
+        : `systemd StartTransientUnit failed for ${unit}`,
+    );
+  }
+  throw new Error(
+    stderr
+      ? `systemd StartTransientUnit failed for ${unit}: ${stderr.slice(0, 200)}`
+      : `systemd StartTransientUnit failed for ${unit}`,
+  );
+}
 async function group(unit: string): Promise<string | undefined> {
   const result = await run(
     ["systemctl", "--user", "show", unit, "-p", "ControlGroup", "-p", "LoadState"],
@@ -272,32 +343,9 @@ export async function attachScope(
     } catch {
       throw new Error(`systemd AttachProcessesToUnit failed for ${unit}`);
     }
-  } else
-    await bus(
-      "StartTransientUnit",
-      "ssa(sv)a(sa(sv))",
-      unit,
-      "fail",
-      // Reattaching a Core terminal to a running owner can introduce a
-      // second shell. systemd requires delegation at scope creation time
-      // to attach it later. The hard ceiling stays on the parent slice.
-      core ? 5 : 4,
-      ...(core ? ["Delegate", "b", "true"] : []),
-      "Description",
-      "s",
-      "Kite managed agent",
-      "Slice",
-      "s",
-      slice,
-      "CollectMode",
-      "s",
-      "inactive-or-failed",
-      "PIDs",
-      "au",
-      pids.length,
-      ...pids,
-      0,
-    );
+  } else {
+    await startTransientScope(unit, pids, core, slice);
+  }
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
     const pending = pids.filter((pid) => {

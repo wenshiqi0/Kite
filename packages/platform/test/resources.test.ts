@@ -2,7 +2,16 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cpuTopology, MIN_CGROUP, prepareMemoryLimit, reclaimableMemory } from "../src/resources";
+import {
+  cpuTopology,
+  isUnsupportedOomPolicyError,
+  MIN_CGROUP,
+  prepareMemoryLimit,
+  reclaimableMemory,
+  SLICE,
+  startTransientScope,
+  startTransientScopeArgs,
+} from "../src/resources";
 
 const MIB = 1024 * 1024;
 
@@ -127,4 +136,203 @@ test("cpuTopology separates physical cores from logical threads via sysfs and cp
   } finally {
     rmSync(root, { recursive: true });
   }
+});
+
+test("startTransientScopeArgs encodes OOMPolicy=continue and exact property counts", () => {
+  expect(
+    startTransientScopeArgs("kite-agent-101-202.scope", [101, 202], {
+      core: false,
+      oomPolicy: "continue",
+    }),
+  ).toEqual([
+    "kite-agent-101-202.scope",
+    "fail",
+    5,
+    "Description",
+    "s",
+    "Kite managed agent",
+    "Slice",
+    "s",
+    SLICE,
+    "CollectMode",
+    "s",
+    "inactive-or-failed",
+    "OOMPolicy",
+    "s",
+    "continue",
+    "PIDs",
+    "au",
+    2,
+    101,
+    202,
+    0,
+  ]);
+
+  expect(
+    startTransientScopeArgs("kite-agent-303-404.scope", [303], {
+      core: true,
+      slice: "kite-custom.slice",
+      oomPolicy: "continue",
+    }),
+  ).toEqual([
+    "kite-agent-303-404.scope",
+    "fail",
+    6,
+    "Delegate",
+    "b",
+    "true",
+    "Description",
+    "s",
+    "Kite managed agent",
+    "Slice",
+    "s",
+    "kite-custom.slice",
+    "CollectMode",
+    "s",
+    "inactive-or-failed",
+    "OOMPolicy",
+    "s",
+    "continue",
+    "PIDs",
+    "au",
+    1,
+    303,
+    0,
+  ]);
+
+  expect(
+    startTransientScopeArgs("kite-agent-505-606.scope", [505], {
+      core: false,
+    }),
+  ).toEqual([
+    "kite-agent-505-606.scope",
+    "fail",
+    4,
+    "Description",
+    "s",
+    "Kite managed agent",
+    "Slice",
+    "s",
+    SLICE,
+    "CollectMode",
+    "s",
+    "inactive-or-failed",
+    "PIDs",
+    "au",
+    1,
+    505,
+    0,
+  ]);
+
+  expect(
+    startTransientScopeArgs("kite-agent-707-808.scope", [707], {
+      core: true,
+    }),
+  ).toEqual([
+    "kite-agent-707-808.scope",
+    "fail",
+    5,
+    "Delegate",
+    "b",
+    "true",
+    "Description",
+    "s",
+    "Kite managed agent",
+    "Slice",
+    "s",
+    SLICE,
+    "CollectMode",
+    "s",
+    "inactive-or-failed",
+    "PIDs",
+    "au",
+    1,
+    707,
+    0,
+  ]);
+});
+
+test("isUnsupportedOomPolicyError matches only OOMPolicy property rejection", () => {
+  expect(
+    isUnsupportedOomPolicyError("Call failed: Cannot set property OOMPolicy, or unknown property."),
+  ).toBe(true);
+  expect(
+    isUnsupportedOomPolicyError("org.freedesktop.DBus.Error.PropertyReadOnly: OOMPolicy"),
+  ).toBe(true);
+  expect(isUnsupportedOomPolicyError("Unknown property 'OOMPolicy'")).toBe(true);
+  expect(
+    isUnsupportedOomPolicyError("Call failed: Unit kite-agent-1-2.scope already exists."),
+  ).toBe(false);
+  expect(
+    isUnsupportedOomPolicyError("Call failed: Cannot set property Delegate, or unknown property."),
+  ).toBe(false);
+  expect(isUnsupportedOomPolicyError("Call failed: Access denied")).toBe(false);
+  expect(isUnsupportedOomPolicyError("")).toBe(false);
+});
+
+test("startTransientScope sets OOMPolicy=continue and falls back only on systemd < 253 rejection", async () => {
+  const calls: string[][] = [];
+  await startTransientScope("kite-agent-10-20.scope", [10], false, SLICE, async (args) => {
+    calls.push(args);
+    return { code: 0, stderr: Buffer.alloc(0) };
+  });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toContain("OOMPolicy");
+  expect(calls[0]).toContain("continue");
+  expect(calls[0]).not.toContain("Delegate");
+
+  const coreCalls: string[][] = [];
+  await startTransientScope("kite-agent-11-22.scope", [11], true, SLICE, async (args) => {
+    coreCalls.push(args);
+    return { code: 0, stderr: Buffer.alloc(0) };
+  });
+  expect(coreCalls).toHaveLength(1);
+  expect(coreCalls[0]).toContain("Delegate");
+  expect(coreCalls[0]).toContain("OOMPolicy");
+  expect(coreCalls[0]).toContain("continue");
+
+  const fallbackCalls: string[][] = [];
+  await startTransientScope("kite-agent-30-40.scope", [30], true, SLICE, async (args) => {
+    fallbackCalls.push(args);
+    if (fallbackCalls.length === 1) {
+      return {
+        code: 1,
+        stderr: Buffer.from("Call failed: Cannot set property OOMPolicy, or unknown property.\n"),
+      };
+    }
+    return { code: 0, stderr: Buffer.alloc(0) };
+  });
+  expect(fallbackCalls).toHaveLength(2);
+  expect(fallbackCalls[0]).toContain("OOMPolicy");
+  expect(fallbackCalls[0]).toContain("Delegate");
+  expect(fallbackCalls[1]).not.toContain("OOMPolicy");
+  expect(fallbackCalls[1]).toContain("Delegate");
+  expect(fallbackCalls[1]).toContain("5");
+
+  const failClosedCalls: string[][] = [];
+  await expect(
+    startTransientScope("kite-agent-50-60.scope", [50], false, SLICE, async (args) => {
+      failClosedCalls.push(args);
+      return {
+        code: 1,
+        stderr: Buffer.from("Call failed: Unit kite-agent-50-60.scope already exists.\n"),
+      };
+    }),
+  ).rejects.toThrow("systemd StartTransientUnit failed for kite-agent-50-60.scope");
+  expect(failClosedCalls).toHaveLength(1);
+
+  const retryFailCalls: string[][] = [];
+  await expect(
+    startTransientScope("kite-agent-70-80.scope", [70], false, SLICE, async (args) => {
+      retryFailCalls.push(args);
+      if (retryFailCalls.length === 1) {
+        return {
+          code: 1,
+          stderr: Buffer.from("Call failed: Cannot set property OOMPolicy, or unknown property.\n"),
+        };
+      }
+      return { code: 1, stderr: Buffer.from("Call failed: No such process\n") };
+    }),
+  ).rejects.toThrow("systemd StartTransientUnit failed for kite-agent-70-80.scope: Call failed");
+  expect(retryFailCalls).toHaveLength(2);
 });
