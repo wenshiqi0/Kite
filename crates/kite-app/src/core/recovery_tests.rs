@@ -56,6 +56,7 @@ enum PeerMode {
     HerdrCore,
     NoHerdr,
     SessionHandoff,
+    FutureProvider,
 }
 struct Peer {
     mode: PeerMode,
@@ -112,7 +113,7 @@ impl server::Handler for Peer {
                 "workspace.create",
                 "turn/start",
             ],
-            PeerMode::HerdrCore | PeerMode::NoHerdr => &[
+            PeerMode::HerdrCore | PeerMode::NoHerdr | PeerMode::FutureProvider => &[
                 "session-open",
                 "agent.start",
                 "workspace.create",
@@ -175,7 +176,7 @@ impl server::Handler for Peer {
                     "terminalBackend": "herdr_core", "terminalBridgeApi": 2
                 })
                 .to_string(),
-                PeerMode::NoHerdr => json!({
+                PeerMode::NoHerdr | PeerMode::FutureProvider => json!({
                     "api": 1,
                     "backendProtocol": 6,
                     "harnessApi": 2,
@@ -322,6 +323,81 @@ impl server::Handler for Peer {
                             "value": "00000000-0000-0000-0000-000000000001"
                         }
                     }]
+                })
+                .to_string()
+            } else if self.mode == PeerMode::FutureProvider {
+                json!({
+                    "providers": [
+                        {
+                            "id": "codex",
+                            "managed_chat": true,
+                            "models": true,
+                            "attachments": true,
+                            "skills": true,
+                            "usage": true,
+                            "pause": true,
+                            "terminal": true,
+                            "release": true
+                        },
+                        {
+                            "id": "antigravity",
+                            "managed_chat": true,
+                            "models": true,
+                            "attachments": true,
+                            "skills": true,
+                            "usage": true,
+                            "pause": false,
+                            "terminal": false,
+                            "release": true
+                        },
+                        {
+                            "id": "pi",
+                            "managed_chat": true,
+                            "models": true,
+                            "attachments": true,
+                            "skills": true,
+                            "usage": false,
+                            "pause": false,
+                            "terminal": false,
+                            "release": true
+                        },
+                        {
+                            "id": "future_acme",
+                            "managed_chat": true,
+                            "models": true,
+                            "future_flag": true
+                        }
+                    ],
+                    "agents": [
+                        {
+                            "terminal_id": "kite-harness-antigravity-1",
+                            "name": "Antigravity",
+                            "agent": "antigravity",
+                            "title": "Harness task",
+                            "agent_status": "idle",
+                            "workspace_id": "kite-harness",
+                            "tab_id": "kite-harness:1",
+                            "pane_id": "kite-harness-antigravity-1",
+                            "cwd": "/home/fixture/workspace/Kite",
+                            "revision": 1,
+                            "launch_pending": false,
+                            "interactive_ready": true,
+                            "state_change_seq": 1,
+                            "agent_session": {
+                                "source": "kite:harness",
+                                "agent": "antigravity",
+                                "kind": "id",
+                                "value": "00000000-0000-0000-0000-000000000001"
+                            }
+                        },
+                        {
+                            "terminal_id": "kite-harness-future-1",
+                            "pane_id": "kite-harness-future-1",
+                            "agent": "future_acme",
+                            "agent_status": "working",
+                            "future_field": true
+                        }
+                    ]
                 })
                 .to_string()
             } else if self.mode == PeerMode::SessionHandoff {
@@ -589,7 +665,17 @@ impl Fixture {
             None,
             1,
         );
-        let catalog = json!({"revision":1,"now_ms":1,"sessions":[record]});
+        let mut sessions = vec![record];
+        if mode == PeerMode::FutureProvider {
+            sessions.push(kite_agent::sessions::Record::draft(
+                "f".repeat(32),
+                "future_acme".into(),
+                "Future provider session".into(),
+                Some("/home/fixture/workspace/Kite".into()),
+                2,
+            ));
+        }
+        let catalog = json!({"revision":1,"now_ms":2,"sessions":sessions});
         let seen = Arc::new(Mutex::new(vec![]));
         let push_registrations = Arc::new(Mutex::new(vec![]));
         let worktree_requests = Arc::new(Mutex::new(vec![]));
@@ -653,7 +739,10 @@ impl Fixture {
                     username: "fixture".into(),
                     terminal_path: match mode {
                         PeerMode::CoreBridge => Some("/owned/herdr-core".into()),
-                        PeerMode::HerdrCore | PeerMode::NoHerdr | PeerMode::SessionHandoff => None,
+                        PeerMode::HerdrCore
+                        | PeerMode::NoHerdr
+                        | PeerMode::SessionHandoff
+                        | PeerMode::FutureProvider => None,
                     },
                     stream_host: None,
                     sunshine_port: 47989,
@@ -1529,4 +1618,41 @@ async fn cross_host_session_handoff_prepares_drafts_and_sends_once_when_explicit
     client.disconnect_all().await.unwrap();
     src_listener.abort();
     dst_listener.abort();
+}
+
+#[tokio::test]
+async fn future_host_provider_is_ignored_without_hiding_known_harnesses() {
+    let f = Fixture::with_mode(false, PeerMode::FutureProvider).await;
+    f.core.restore_connection().await.unwrap();
+    until(|| {
+        let s = f.core.snapshot();
+        s.connection == ConnectionPhase::Connected && !s.providers.is_empty()
+    })
+    .await;
+
+    let snapshot = f.core.snapshot();
+    assert!(snapshot.failure.is_none());
+    let provider_ids: Vec<&str> = snapshot.providers.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(provider_ids, vec!["codex", "antigravity", "pi"]);
+    assert_eq!(snapshot.agents.len(), 1);
+    assert_eq!(snapshot.agents[0].terminal_id, "kite-harness-antigravity-1");
+
+    // Unknown saved catalog records remain visible with their original provider ID,
+    // while explicit activation/resume refuses unsupported providers without starting host work.
+    let future_session = snapshot
+        .sessions
+        .iter()
+        .find(|row| row.id == "f".repeat(32))
+        .expect("saved future-provider session should remain in catalog");
+    assert_eq!(future_session.provider, "future_acme");
+    assert_eq!(future_session.status, "saved");
+
+    let err = f.core.resume_session("f".repeat(32)).await.unwrap_err();
+    assert!(err.to_string().contains("not supported"));
+    assert!(
+        !lock(&f.seen).iter().any(|cmd| cmd.contains("session-open")),
+        "resuming an unsupported future provider must not invoke session-open on the host"
+    );
+
+    f.stop().await;
 }
