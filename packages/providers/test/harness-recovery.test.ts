@@ -1307,7 +1307,7 @@ test("Enhancement 2: one-shot recovery context injects trailing block on turn 1 
   const uploadDir = privateDir(join(uploadRoot(), uploadId));
   const imagePath = join(uploadDir, "shot.png");
   const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
-  writeFileSync(imagePath, pngBytes);
+  writeFileSync(imagePath, pngBytes, { mode: 0o600 });
 
   const receivedRuns: NativeBlock[][] = [];
   let stateDuringFirstRun: ObjectValue | undefined;
