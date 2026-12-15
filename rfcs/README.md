@@ -56,6 +56,7 @@
 | [0039](0039-shared-memory-v2.md) | 共享记忆 v2（结构化契约、跨 Provider 注入、本地 CJK 混合检索与 Dream 整理） | 已实现 | 升级 Outline `knowledge` MCP v2（`list_index`/`search`/`read`/`submit`/`deprecate`）、纯 Rust 本地 CJK BM25+RRF 混合检索、`dream` 离线整理及全 provider 条件注入与有界索引 |
 | [0040](0040-project-workspaces-and-display-slots.md) | 项目级 Git Worktree 工作区与命名多 Display Slot 架构 | 已采纳，实施中 | Layer A（`~/.config/kite/workspaces.json`、`kite-setup workspaces`、`kite-node worktrees`、`git_workspace` 与多端项目分组/选择器）已实现；Layer B（命名多 Display Slot）为规划草案 |
 | [0041](0041-runtime-identity-and-herdr-core.md) | 会话身份与终端解耦及 Herdr Core 迁移 | 已实施 | Core 终端桥接、无终端模式、原生线程身份与恢复 |
+| [0042](0042-pi-rpc.md) | Pi RPC 接入 | 已实现 | 官方 `pi --mode rpc`（严格 LF JSONL）、运行期扩展 MCP/审批与 `tool_permission`、`steer`/`abort` 与会话恢复 |
 
 ---
 

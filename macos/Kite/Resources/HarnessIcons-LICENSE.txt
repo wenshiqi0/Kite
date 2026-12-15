@@ -21,6 +21,7 @@ https://github.com/lobehub/lobe-icons/blob/master/src/DeepSeek/components/Mono.t
 Upstream blob 1cdb0898a5b051830f079d2f81040351412cbf3d. Mark recolored for the tile.
 
 Ply uses an original folded-layer mark created for Kite.
+Pi uses an original geometric pi mark created for Kite.
 
 Lobe Icons license
 https://github.com/lobehub/lobe-icons/blob/master/LICENSE

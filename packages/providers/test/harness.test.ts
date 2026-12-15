@@ -61,7 +61,7 @@ async function withEnv<T>(
   }
 }
 
-test("passive providers scan skips live ACP probes for ply, dsh and antigravity while validating static config", async () => {
+test("passive providers scan skips live ACP/RPC probes for ply, dsh, antigravity, and pi while validating static config", async () => {
   const dir = freshDir("kite-harness-passive-");
   const stateDir = join(dir, "state");
   const binDir = join(dir, "bin");
@@ -88,17 +88,30 @@ process.exit(1);
     KITE_DSH_COMMAND: JSON.stringify([process.execPath, trap, "dsh"]),
     KITE_ENABLE_ANTIGRAVITY: "1",
     KITE_ANTIGRAVITY_COMMAND: JSON.stringify([process.execPath, trap, "antigravity"]),
+    KITE_ENABLE_PI: "1",
+    KITE_PI_COMMAND: JSON.stringify([process.execPath, trap, "pi"]),
   };
 
   await withEnv(baseEnv, async () => {
     const rows = (await providers({ checkAntigravityAuth: false })).map(object);
-    expect(rows.map((r) => r.id).sort()).toEqual(["antigravity", "dsh", "ply"]);
+    expect(rows.map((r) => r.id).sort()).toEqual(["antigravity", "dsh", "pi", "ply"]);
+    expect(rows.find((r) => r.id === "pi")).toEqual({
+      id: "pi",
+      managed_chat: true,
+      models: true,
+      attachments: true,
+      skills: true,
+      usage: false,
+      pause: false,
+      terminal: false,
+      release: true,
+    });
     expect(existsSync(launches)).toBe(false);
   });
 
   await withEnv({ ...baseEnv, DEEPSEEK_API_KEY: undefined }, async () => {
     const rows = (await providers({ checkAntigravityAuth: false })).map(object);
-    expect(rows.map((r) => r.id)).toEqual(["antigravity"]);
+    expect(rows.map((r) => r.id).sort()).toEqual(["antigravity", "pi"]);
     expect(existsSync(launches)).toBe(false);
   });
 
@@ -106,16 +119,19 @@ process.exit(1);
     { ...baseEnv, KITE_PLY_PROVIDER: "custom-route", KITE_PLY_HEALTH_URL: undefined },
     async () => {
       const rows = (await providers({ checkAntigravityAuth: false })).map(object);
-      expect(rows.map((r) => r.id).sort()).toEqual(["antigravity", "dsh"]);
+      expect(rows.map((r) => r.id).sort()).toEqual(["antigravity", "dsh", "pi"]);
       expect(existsSync(launches)).toBe(false);
     },
   );
 
-  await withEnv({ ...baseEnv, KITE_ENABLE_PLY: "0", KITE_ENABLE_DSH: "0" }, async () => {
-    const rows = (await providers({ checkAntigravityAuth: false })).map(object);
-    expect(rows.map((r) => r.id)).toEqual(["antigravity"]);
-    expect(existsSync(launches)).toBe(false);
-  });
+  await withEnv(
+    { ...baseEnv, KITE_ENABLE_PLY: "0", KITE_ENABLE_DSH: "0", KITE_ENABLE_PI: "0" },
+    async () => {
+      const rows = (await providers({ checkAntigravityAuth: false })).map(object);
+      expect(rows.map((r) => r.id)).toEqual(["antigravity"]);
+      expect(existsSync(launches)).toBe(false);
+    },
+  );
 });
 
 test("providers cache honors extended TTL and invalidates immediately on binary or script changes", async () => {
@@ -164,6 +180,7 @@ process.exit(await child.exited);
       KITE_PLY_COMMAND: JSON.stringify([process.execPath, wrapper]),
       KITE_ENABLE_DSH: "0",
       KITE_ENABLE_ANTIGRAVITY: "0",
+      KITE_ENABLE_PI: "0",
     };
 
     const launchCount = () =>
@@ -214,6 +231,7 @@ process.exit(await child.exited);
       KITE_ENABLE_PLY: "0",
       KITE_ENABLE_DSH: "0",
       KITE_ENABLE_ANTIGRAVITY: "0",
+      KITE_ENABLE_PI: "0",
     };
     await withEnv(passiveEnv, async () => {
       expect((await providers({ checkAntigravityAuth: false })).map((r) => object(r).id)).toEqual(
@@ -279,6 +297,7 @@ process.exit(await child.exited);
       KITE_PLY_COMMAND: JSON.stringify([process.execPath, wrapper]),
       KITE_ENABLE_DSH: "0",
       KITE_ENABLE_ANTIGRAVITY: "0",
+      KITE_ENABLE_PI: "0",
     };
 
     // 1. In-process single-flight coalescing.
@@ -309,6 +328,7 @@ process.exit(await child.exited);
       KITE_PLY_COMMAND: JSON.stringify([process.execPath, wrapper]),
       KITE_ENABLE_DSH: "0",
       KITE_ENABLE_ANTIGRAVITY: "0",
+      KITE_ENABLE_PI: "0",
     };
     const children = Array.from({ length: 4 }, () =>
       Bun.spawn(

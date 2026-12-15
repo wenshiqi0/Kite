@@ -238,7 +238,7 @@ export function acpTurnSettings(
   const isolated = policy === "isolated_auto";
   const automatic = isolated || policy === "auto";
   const mode =
-    provider === "antigravity"
+    provider === "antigravity" || provider === "pi"
       ? (["tool_permission", "default", ["turbo"]] as const)
       : provider === "ply"
         ? (["approval_mode", "ask", ["bypass", "auto"]] as const)

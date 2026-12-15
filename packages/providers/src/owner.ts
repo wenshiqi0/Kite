@@ -221,6 +221,7 @@ export class Owner {
       cwd: this.info.cwd,
       model: this.info.model,
       route: this.info.route,
+      stateDir: this.path,
       event: (v: ObjectValue) => this.event(v),
       permission: (v: ObjectValue) => this.permission(v),
       persist: (v: Json) => {

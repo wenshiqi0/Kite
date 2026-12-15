@@ -35,6 +35,7 @@ import {
   codexLifecycleFact,
   type HarnessLifecycle,
   type LifecycleFact,
+  lifecycleAdapters,
   lifecycleReap,
   managedLifecycleFact,
   notificationFacts,
@@ -1197,4 +1198,82 @@ console.log(JSON.stringify({jsonrpc:"2.0",id:req.id,result:{terminals:${JSON.str
     if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
   }
+});
+
+test("managedLifecycleFact enforces Pi restorable persistence semantics matching Antigravity", async () => {
+  expect(lifecycleAdapters("unused").pi).toBeDefined();
+  const thread = crypto.randomUUID();
+  const dir = privateDir(harnessDirectory(thread));
+  const record: SessionRecord = {
+    id: "d".repeat(32),
+    provider: "pi",
+    title: "Pi session",
+    cwd: root,
+    pane_id: `kite-harness-${thread}`,
+    reference: { source: "kite:harness", agent: "pi", kind: "id", value: thread },
+  };
+  writeFileSync(
+    join(dir, "session.json"),
+    JSON.stringify({
+      id: record.id,
+      thread,
+      provider: "pi",
+      route: "",
+      cwd: root,
+      title: record.title,
+      command: ["/usr/bin/pi", "--mode", "rpc"],
+      model: "",
+    }),
+  );
+  const ticks = startTicks(process.pid);
+  writeFileSync(
+    join(dir, "state.json"),
+    JSON.stringify({
+      protocol: 2,
+      status: "idle",
+      revision: 1,
+      pid: process.pid,
+      start_ticks: ticks,
+    }),
+  );
+  // Empty idle Pi session without history.jsonl is safe to release.
+  expect((await managedLifecycleFact(record)).persisted).toBe(true);
+
+  // Once history.jsonl exists, Pi requires native.json restorable === true.
+  writeFileSync(
+    join(dir, "history.jsonl"),
+    '{"id":"1","type":"event_msg","payload":{"type":"task_started"}}\n',
+  );
+  writeFileSync(
+    join(dir, "state.json"),
+    JSON.stringify({
+      protocol: 2,
+      status: "done",
+      revision: 2,
+      pid: process.pid,
+      start_ticks: ticks,
+    }),
+  );
+  writeFileSync(
+    join(dir, "native.json"),
+    JSON.stringify({
+      sessionId: "pi-1",
+      hasHistory: false,
+      restorable: false,
+      toolPermission: "turbo",
+    }),
+  );
+  expect((await managedLifecycleFact(record)).persisted).toBe(false);
+
+  writeFileSync(
+    join(dir, "native.json"),
+    JSON.stringify({
+      sessionId: "pi-1",
+      sessionFile: join(dir, "pi-sessions", "pi-1.jsonl"),
+      hasHistory: true,
+      restorable: true,
+      toolPermission: "turbo",
+    }),
+  );
+  expect((await managedLifecycleFact(record)).persisted).toBe(true);
 });

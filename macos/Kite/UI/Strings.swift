@@ -184,6 +184,7 @@ func accountUsageProviderName(_ id: String) -> String {
     case "codex": "Codex"
     case "claude": "Claude"
     case "antigravity": "Antigravity"
+    case "pi": "Pi"
     default: providerLabel(id)
     }
 }

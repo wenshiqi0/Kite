@@ -731,4 +731,45 @@ mod tests {
         assert!(legacy_record.handoff.is_none());
         assert!(legacy_record.delegation.is_none());
     }
+
+    #[test]
+    fn pi_harness_session_matches_and_attaches_kite_harness_runtime() {
+        let thread = "12345678-1234-1234-1234-123456789abc";
+        let reference = AgentSession {
+            source: "kite:harness".into(),
+            agent: "pi".into(),
+            kind: "id".into(),
+            value: thread.into(),
+        };
+        let mut record = Record::draft(
+            history::key(&reference),
+            "pi".into(),
+            "Pi session".into(),
+            Some("/home/user/Kite".into()),
+            42,
+        );
+        record.reference = Some(reference.clone());
+
+        let pi_agent: Agent = serde_json::from_value(serde_json::json!({
+            "terminal_id": format!("kite-harness-{thread}"),
+            "agent": "pi",
+            "agent_status": "idle",
+            "workspace_id": "kite-harness",
+            "tab_id": "kite-harness:1",
+            "pane_id": format!("kite-harness-{thread}"),
+            "revision": 1,
+            "agent_session": {
+                "source": "kite:harness",
+                "agent": "pi",
+                "kind": "id",
+                "value": thread
+            }
+        }))
+        .unwrap();
+        assert!(record.matches(&pi_agent));
+        let runtime = runtime_from_agent(&pi_agent, None).unwrap();
+        assert_eq!(runtime.backend, RuntimeBackend::KiteHarness);
+        assert_eq!(runtime.handle, format!("kite-harness-{thread}"));
+        assert_eq!(runtime.workspace_id.as_deref(), Some("kite-harness"));
+    }
 }

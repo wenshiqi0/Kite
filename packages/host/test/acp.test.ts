@@ -289,6 +289,9 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
   const plyBypassThread = "55ed3f7b-e252-4bb4-b641-3f57f8a7ccd2";
   const autoParentThread = "66ed3f7b-e252-4bb4-b641-3f57f8a7ccd2";
   const strictParentThread = "77ed3f7b-e252-4bb4-b641-3f57f8a7ccd2";
+  const piTurboThread = "88ed3f7b-e252-4bb4-b641-3f57f8a7ccd2";
+  const piNativeThread = "99ed3f7b-e252-4bb4-b641-3f57f8a7ccd2";
+  const piDefaultThread = "aaed3f7b-e252-4bb4-b641-3f57f8a7ccd2";
   const machine = "parent-host";
   const ids = {
     codex: "1".repeat(32),
@@ -298,6 +301,9 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
     plyBypass: "5".repeat(32),
     autoParent: "6".repeat(32),
     strictParent: "7".repeat(32),
+    piTurbo: "8".repeat(32),
+    piNative: "9".repeat(32),
+    piDefault: "a".repeat(32),
   };
   const shareDir = join(f.root, ".local/share/kite");
   const harnessDir = (thread: string) => join(f.root, ".local/state/kite/harnesses", thread);
@@ -384,6 +390,39 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
             value: strictParentThread,
           },
         },
+        {
+          id: ids.piTurbo,
+          title: "Pi Turbo Parent",
+          provider: "pi",
+          reference: {
+            source: "kite:harness",
+            agent: "pi",
+            kind: "id",
+            value: piTurboThread,
+          },
+        },
+        {
+          id: ids.piNative,
+          title: "Pi Native Turbo Parent",
+          provider: "pi",
+          reference: {
+            source: "kite:harness",
+            agent: "pi",
+            kind: "id",
+            value: piNativeThread,
+          },
+        },
+        {
+          id: ids.piDefault,
+          title: "Pi Default Parent",
+          provider: "pi",
+          reference: {
+            source: "kite:harness",
+            agent: "pi",
+            kind: "id",
+            value: piDefaultThread,
+          },
+        },
       ],
     }),
     { mode: 0o600 },
@@ -446,6 +485,49 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
       session_settings: { approval_mode: "bypass" },
     }),
   );
+  mkdirSync(harnessDir(piTurboThread), { recursive: true });
+  writeFileSync(
+    join(harnessDir(piTurboThread), "state.json"),
+    JSON.stringify({
+      protocol: 2,
+      status: "working",
+      revision: 1,
+      pid: process.pid,
+      start_ticks: startTicks(process.pid),
+      session_settings: { tool_permission: "turbo" },
+    }),
+  );
+  mkdirSync(harnessDir(piNativeThread), { recursive: true });
+  writeFileSync(
+    join(harnessDir(piNativeThread), "native.json"),
+    JSON.stringify({
+      sessionId: "pi-native-1",
+      hasHistory: true,
+      restorable: true,
+      toolPermission: "turbo",
+    }),
+  );
+  mkdirSync(harnessDir(piDefaultThread), { recursive: true });
+  writeFileSync(
+    join(harnessDir(piDefaultThread), "state.json"),
+    JSON.stringify({
+      protocol: 2,
+      status: "working",
+      revision: 2,
+      pid: process.pid,
+      start_ticks: startTicks(process.pid),
+      session_settings: { tool_permission: "default" },
+    }),
+  );
+  writeFileSync(
+    join(harnessDir(piDefaultThread), "native.json"),
+    JSON.stringify({
+      sessionId: "pi-native-2",
+      hasHistory: true,
+      restorable: true,
+      toolPermission: "turbo",
+    }),
+  );
 
   const baseEnv: NodeJS.ProcessEnv = { ...process.env, HOME: f.root, KITE_ACP_MACHINE: machine };
   delete baseEnv.CODEX_THREAD_ID;
@@ -495,6 +577,18 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
   // 4. Ply Bypass parent -> child defaults to auto + inheritedFromParent: true.
   expect(await spawn({ KITE_SESSION_ID: ids.plyBypass })).toMatchObject({ code: 0 });
   expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
+
+  // 4b. Pi Turbo / native.json Turbo / Default parent permission inheritance matches Antigravity.
+  expect(await spawn({ KITE_SESSION_ID: ids.piTurbo })).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
+  expect(await spawn({ KITE_SESSION_ID: ids.piNative })).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
+  expect(await spawn({ KITE_SESSION_ID: ids.piDefault })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  const piDefaultEsc = await spawn({ KITE_SESSION_ID: ids.piDefault }, "--policy", "auto");
+  expect(piDefaultEsc.code).not.toBe(0);
+  expect(piDefaultEsc.error).toContain("requires a verified local parent");
 
   // 5. Explicit stricter override on Turbo parent honors stricter policy without inheritance.
   expect(
@@ -1005,6 +1099,7 @@ test("ACP serve validates auth modes and defaults to auto loopback + best-effort
     KITE_AGENT_RESOURCE_CONTROL: "0",
     KITE_ENABLE_DSH: "0",
     KITE_ENABLE_ANTIGRAVITY: "0",
+    KITE_ENABLE_PI: "0",
     KITE_TAILSCALE_DISCOVER: "0",
   };
   const invalidAuth = Bun.spawn(

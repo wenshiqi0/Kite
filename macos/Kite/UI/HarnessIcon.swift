@@ -72,6 +72,10 @@ struct HarnessIcon: View {
         "ply": Style(
             name: "Ply", asset: "HarnessPly", tint: color(0x78D6C2),
             background: [color(0x217E72), color(0x14534F)], markScale: 0.77
+        ),
+        "pi": Style(
+            name: "Pi", asset: "HarnessPi", tint: color(0xC4ADFF),
+            background: [color(0x6246E5), color(0x3D259E)], markScale: 0.74
         )
     ]
 

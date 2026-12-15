@@ -336,7 +336,7 @@ export async function managedLifecycleFact(record: SessionRecord): Promise<Lifec
       : Boolean(saved);
   const empty = state.status === "idle" && !existsSync(join(path, "history.jsonl"));
   const restorable =
-    record.provider === "antigravity"
+    record.provider === "antigravity" || record.provider === "pi"
       ? empty || (hasContext && object(saved).restorable === true)
       : existsSync(context)
         ? hasContext
@@ -456,6 +456,7 @@ export function lifecycleAdapters(binary: string): Partial<Record<Provider, Harn
     dsh: managed,
     ply: managed,
     antigravity: managed,
+    pi: managed,
   };
 }
 export async function lifecycleFact(

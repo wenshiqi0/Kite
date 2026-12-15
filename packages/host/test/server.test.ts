@@ -53,6 +53,7 @@ const env = (home: string, extra: NodeJS.ProcessEnv = {}) => ({
   KITE_ENABLE_DSH: "0",
   KITE_ENABLE_PLY: "0",
   KITE_ENABLE_ANTIGRAVITY: "0",
+  KITE_ENABLE_PI: "0",
   KITE_HARNESS_STATE_DIR: join(home, "harnesses"),
   ...extra,
 });
@@ -2719,3 +2720,190 @@ for (const provider of ["ply", "dsh"] as const) {
     }
   }, 15_000);
 }
+
+test("Pi host lifecycle: scan, open, models/skills/approval/cancel, cold-start resume, and delete", async () => {
+  const home = fresh(),
+    id = "c".repeat(32),
+    provider = "pi";
+  const configured = {
+    KITE_ENABLE_PI: "1",
+    KITE_PI_COMMAND: JSON.stringify([
+      process.execPath,
+      resolve("packages/host/test/fixtures/pi.ts"),
+      "--mode",
+      "rpc",
+    ]),
+  };
+  const scan = async (extra: NodeJS.ProcessEnv) => {
+    const result = await command(home, ["harness-scan"], undefined, extra);
+    expect(result.code, result.stderr.toString()).toBe(0);
+    return array(object(parse(result.stdout.toString())).providers).map(object);
+  };
+  expect((await scan({ ...configured, KITE_ENABLE_PI: "0" })).some((r) => r.id === provider)).toBe(
+    false,
+  );
+  expect(
+    (
+      await scan({
+        ...configured,
+        KITE_PI_COMMAND: JSON.stringify([join(home, "missing-pi"), "--mode", "rpc"]),
+      })
+    ).some((r) => r.id === provider),
+  ).toBe(false);
+  expect((await scan(configured)).find((r) => r.id === provider)).toMatchObject({
+    id: "pi",
+    managed_chat: true,
+    models: true,
+    attachments: true,
+    skills: true,
+    usage: false,
+    pause: false,
+    terminal: false,
+    release: true,
+  });
+  // Passive harness-scan never cold-spawns Pi.
+  expect(existsSync(join(home, "pi-fixture-launches.jsonl"))).toBe(false);
+
+  expect(
+    (
+      await command(
+        home,
+        ["catalog-write"],
+        JSON.stringify({ revision: 0, sessions: [row(id, provider)] }),
+      )
+    ).code,
+  ).toBe(0);
+  const open = (extra: NodeJS.ProcessEnv = configured) =>
+    command(home, ["session-open", "--id", id, "--terminal-path", "unused"], undefined, extra);
+  expect((await open({ ...configured, KITE_FIXTURE_PI_EMPTY_MODELS: "1" })).code).not.toBe(0);
+
+  const reference = (value: Awaited<ReturnType<typeof open>>) => {
+    expect(value.code, value.stderr.toString()).toBe(0);
+    return object(object(object(parse(value.stdout.toString())).agent).agent_session);
+  };
+  const [first, second] = await Promise.all([open(), open()]);
+  const ref = reference(first);
+  expect(reference(second)).toEqual(ref);
+  expect(ref).toMatchObject({ agent: "pi", source: "kite:harness", kind: "id" });
+
+  const thread = string(ref.value),
+    path = join(home, "harnesses", thread);
+  const currentPid = () =>
+    Number(object(parse(readFileSync(join(path, "state.json"), "utf8"))).pid);
+  let pid = currentPid();
+  let permission: import("@kite/protocol").RpcMessage | undefined;
+  const client = () =>
+    new RpcProcess(
+      [process.execPath, cli, "proxy", "--pane", `kite-harness-${thread}`],
+      home,
+      () => {},
+      (message) => {
+        permission = message;
+      },
+      env(home, configured),
+    );
+  let rpc = client();
+  try {
+    await rpc.call("initialize", {});
+    const models = array(object(await rpc.call("model/list", {})).data).map(object);
+    expect(models.find((m) => m.model === "google-ai-ultra/gemini-4-neon")).toMatchObject({
+      displayName: "Gemini 4 Neon (google-ai-ultra)",
+      inputModalities: ["text", "image"],
+      isDefault: true,
+    });
+    const config = object(object(await rpc.call("config/read", {})).config);
+    expect(config.session_settings).toMatchObject([
+      { id: "tool_permission", currentValue: "turbo" },
+    ]);
+    const skills = object(await rpc.call("skills/list", { cwds: [home], forceReload: true }));
+    expect(array(object(array(skills.data)[0]).skills).map((entry) => object(entry).name)).toEqual([
+      "skill:kite",
+      "fix-tests",
+      "mcp",
+    ]);
+
+    // Switch to default tool_permission -> approve prompt blocks on confirmation -> decline
+    await rpc.call("turn/start", {
+      threadId: thread,
+      model: "openai/gpt-6.3-astra",
+      effort: "xhigh",
+      sessionSettings: { tool_permission: "default" },
+      input: [{ type: "text", text: "approve" }],
+    });
+    await waitStatus(path, "blocked");
+    for (let i = 0; !permission && i < 100; i++) await sleep(20);
+    check(permission, "Pi permission not delivered");
+    expect(object(permission.params).command).toBe("printf kite-pi-fixture");
+    rpc.write({ id: string(permission.id), result: { decision: "decline" } });
+    await waitStatus(path, "done");
+
+    const saved = object(parse(readFileSync(join(path, "native.json"), "utf8")));
+    expect(saved).toMatchObject({ hasHistory: true, restorable: true, toolPermission: "default" });
+    expect(existsSync(string(saved.sessionFile))).toBe(true);
+
+    const lifecycle = await command(
+      home,
+      ["lifecycle-facts", "--terminal-path", "unused"],
+      undefined,
+      configured,
+    );
+    expect(lifecycle.code).toBe(0);
+    expect(array(object(parse(lifecycle.stdout.toString())).facts)).toMatchObject([
+      { session_id: id, idle: true, persisted: true },
+    ]);
+
+    const history = await command(
+      home,
+      ["harness-history", "--thread", thread],
+      undefined,
+      configured,
+    );
+    expect(history.code).toBe(0);
+    const headerEnd = history.stdout.indexOf(10, history.stdout.indexOf(10) + 1);
+    const transcript = gunzipSync(history.stdout.subarray(headerEnd + 1)).toString();
+    expect(transcript).toMatch(
+      /Checking[\s\S]*"type":"function_call"[\s\S]*Tool execution declined by user[\s\S]*Continued/,
+    );
+    expect(transcript).toContain('"exitCode":1');
+    expect(transcript).not.toContain("PRIVATE_PI_THOUGHT");
+
+    // Cold-start owner restart resumes the exact Pi sessionFile and preserves toolPermission
+    rpc.close();
+    process.kill(pid, "SIGTERM");
+    for (let i = 0; i < 100 && startTicks(pid); i++) await sleep(20);
+    expect(reference(await open())).toEqual(ref);
+    pid = currentPid();
+    rpc = client();
+    await rpc.call("initialize", {});
+    await rpc.call("turn/start", {
+      threadId: thread,
+      model: "openai/gpt-6.3-astra",
+      effort: "xhigh",
+      input: [
+        { type: "text", text: "$skill:kite\n\ncontinue" },
+        { type: "skill", name: "skill:kite", path: "/skills/kite/SKILL.md" },
+      ],
+    });
+    await waitStatus(path, "done");
+    expect(readFileSync(join(path, "history.jsonl"), "utf8")).toContain(
+      "Restored true openai/gpt-6.3-astra xhigh images=0 msg=/skill:kite",
+    );
+
+    // Cleanly stop owner and delete Pi session from catalog
+    rpc.close();
+    process.kill(pid, "SIGTERM");
+    for (let i = 0; i < 100 && startTicks(pid); i++) await sleep(20);
+    const deleted = await command(home, [
+      "session-delete",
+      "--id",
+      id,
+      "--terminal-path",
+      "unused",
+    ]);
+    expect(deleted.code, deleted.stderr.toString()).toBe(0);
+    expect(object(parse(deleted.stdout.toString())).sessions).toEqual([]);
+  } finally {
+    rpc.close();
+    if (startTicks(pid)) process.kill(pid, "SIGTERM");
+  }
+}, 15_000);

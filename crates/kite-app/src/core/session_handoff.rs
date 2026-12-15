@@ -395,8 +395,23 @@ mod tests {
         bad_cwd.target_cwd = Some("../escape".into());
         assert!(validate_execute_request(&bad_cwd).is_err());
 
-        let mut bad_provider = base;
+        let mut bad_provider = base.clone();
         bad_provider.target_provider = "unknown".into();
         assert!(validate_execute_request(&bad_provider).is_err());
+
+        let mut pi_target = base;
+        pi_target.target_provider = "pi".into();
+        assert!(validate_execute_request(&pi_target).is_ok());
+
+        let pi_brief = serde_json::to_vec(&json!({
+            "session_id": "s-pi",
+            "title": "Pi task",
+            "provider": "pi",
+            "captured_ms": 10
+        }))
+        .unwrap();
+        let parsed =
+            parse_session_handoff_brief("h1".into(), "wen-t10".into(), "s-pi", &pi_brief).unwrap();
+        assert_eq!(parsed.source_provider, "pi");
     }
 }

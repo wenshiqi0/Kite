@@ -931,4 +931,36 @@ mod tests {
         let oversized = vec![b' '; MAX_SWARM_BYTES + 1];
         assert!(parse_swarm_snapshot(&oversized).is_err());
     }
+
+    #[test]
+    fn harness_thread_resolution_rejects_non_antigravity_providers_including_pi() {
+        let thread = "12345678-1234-1234-1234-123456789abc";
+        let mut agy = kite_agent::sessions::Record::draft(
+            "agy-1".into(),
+            "antigravity".into(),
+            "AGY".into(),
+            None,
+            1,
+        );
+        agy.reference = Some(kite_terminal::api::AgentSession {
+            source: "kite:harness".into(),
+            agent: "antigravity".into(),
+            kind: "id".into(),
+            value: thread.into(),
+        });
+        assert_eq!(
+            harness_thread_for_antigravity(&agy).as_deref(),
+            Some(thread)
+        );
+
+        let mut pi =
+            kite_agent::sessions::Record::draft("pi-1".into(), "pi".into(), "Pi".into(), None, 1);
+        pi.reference = Some(kite_terminal::api::AgentSession {
+            source: "kite:harness".into(),
+            agent: "pi".into(),
+            kind: "id".into(),
+            value: thread.into(),
+        });
+        assert!(harness_thread_for_antigravity(&pi).is_none());
+    }
 }

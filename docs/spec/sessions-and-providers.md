@@ -1,7 +1,7 @@
 # 会话图谱、Provider 接入与交互规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-11
-> 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-15
+> 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)、[RFC 0042](../../rfcs/0042-pi-rpc.md)
 
 ## 1. 会话图谱与核心模型（RFC 0027）
 
@@ -12,7 +12,7 @@
 - **引用与分叉**：活引用仅存在于 Kite 目录叠加层；进入 provider 的引用必须是带来源标记的快照。分叉能力按 provider 真实公布呈现（Codex 按轮、Claude 整会话、ACP 快照拷贝），无能力时不显示入口。
 - **本机订阅状态**：阅读状态、置顶、静音归本机 `Subscription`，不回写主机目录。`conversation_revision` 仅是进程内展示增量版本，不得持久化为阅读游标；阅读游标必须基于稳定的 provider Item ID、内容摘要及已验证通知位置。
 - **原始历史只读保留**：任何情况下不得移动或改写 provider 的原始历史文件。
-- **会话身份与终端运行时解耦（RFC 0041）**：`SessionRecord` 通过 `record.id` 和 provider 原生引用标识会话。原生 Codex 和 Claude ID 使用 `kite:codex` 和 `kite:claude`，持久化旧引用在读取时归一化并沿用已有历史缓存键。受管 Antigravity / Ply / DSH 使用 `kite:harness`。可选 `RuntimeAttachment` 标识当前终端或 owner。
+- **会话身份与终端运行时解耦（RFC 0041）**：`SessionRecord` 通过 `record.id` 和 provider 原生引用标识会话。原生 Codex 和 Claude ID 使用 `kite:codex` 和 `kite:claude`，持久化旧引用在读取时归一化并沿用已有历史缓存键。受管 Antigravity / Ply / DSH / Pi 使用 `kite:harness`。可选 `RuntimeAttachment` 标识当前终端或 owner。
 - **项目级 Git Worktree 关联（RFC 0040）**：`Record` / `ConversationSession` 携带可选 `git_workspace { repo_name, repo_root, branch, linked, write_locked }`，由宿主机 `session-facts` 采集并在客户端 `SessionBook` 持久化缓存，用于跨重连与重启保持项目归组与分支状态。新建会话的 Worktree 选择器默认折叠，用户展开后才读取清单，切换执行主机时恢复折叠。
 - **跨主机/跨 Provider 会话交接与多 Agent 阶段投影**：`Record` / `ConversationSession` 支持可选 `handoff: SessionHandoffOrigin { from_host_id?, from_machine?, from_session_id, from_provider, from_title?, handed_off_at_ms }`（跨目录 CAS 写回保留）与 Rust 实时计算的 `workflow_summary: WorkflowStageSummary { total, running, waiting_approval, waiting_question, completed, failed }`。交接分两步：`prepare_session_handoff(host_id, session_id)` 只读采集 `<= 64 KiB` 结构化交接摘要（含 `git_workspace`、有界 `git status` / `diff --stat` 与脱敏近期摘要，不启动模型）；`execute_session_handoff(request)` 校验目标主机在线与 provider 可用后创建持久化来源的新会话并切换选中，默认 `send_immediately = false` 仅返回 `initial_draft` 绝不发消息，仅在显式 `send_immediately = true` 时执行单次提交且断线绝不重放。
 
@@ -76,7 +76,7 @@
 - **受管会话系统提示词与 Kite MCP 注入（[RFC 0035](../../rfcs/0035-provider-system-prompt-and-mcp.md)、[RFC 0039](../../rfcs/0039-shared-memory-v2.md)）**：Kite 在启动或恢复受管模型会话时，通过各 provider 原生非破坏通道统一追加全局 Kite 系统提示词（子任务派发走 `kite acp` v2 / `kite_session_*`、宿主机与桌面走 Kite、共享记忆写入纪律与负向排除、澄清优先使用结构化提问工具）并注入会话级 `kite` / `kite_acp` MCP 服务（显式透传 `KITE_SESSION_ID`）；当本机已配置 Outline 共享知识库且可定位 `kite-setup` 时，同时条件注入 `knowledge` MCP，并在存在本地索引缓存（`~/.cache/kite/knowledge-index.json`）时零网络阻塞附加当前项目与 `global` 的有界记忆索引摘要（硬限 20 条 / 3072 字节）；只读探针不预加载 MCP，不得覆写用户全局配置或污染可见聊天历史。
 - Kite 在启动或恢复会话、生成系统提示词时，用 `statfs` 查询工作目录所在文件系统。仅当用户**可用空间不超过 20 GiB** 时，Kite 在提示词末尾、共享记忆索引之外追加一行固定的 `WARNING`，由模型决定如何处理。空间充足或读取失败时，提示词保持原样。Kite 不扫描目录、不轮询磁盘。
 - 当前已注册 provider 分为两类（见 [packages/protocol/src/index.ts](../../packages/protocol/src/index.ts)）：
-  - **结构化聊天 provider（`CHAT_PROVIDERS`）**：`codex`、`dsh`、`ply`、`antigravity`
+  - **结构化聊天 provider（`CHAT_PROVIDERS`）**：`codex`、`dsh`、`ply`、`antigravity`、`pi`
   - **终端型 provider**：`claude`（属于 `PROVIDERS`，未连接时明确显示待连接状态）
 
 ### 4.2 各 Provider 关键规则
@@ -87,6 +87,7 @@
 | **DSH** | 显式环境变量启用，经鉴权模型健康探测与原生协议连接（[RFC 0021](../../rfcs/0021-dsh-provider.md)） | 模型列表与健康探测结果取交集校验；内部规范化到统一聊天事件，不向 DSH 发送 Codex 私有 RPC。 |
 | **Ply** | 独立 ACP v1 插件 `ply acp`（[RFC 0025](../../rfcs/0025-ply-acp.md)） | Ply 0.1.0 未声明 stdio 支持且关闭 HTTP 和 SSE 时使用空 `mcpServers`，避免因不支持外部 MCP 服务而启动失败。恢复仅保存原生 `sessionId`，私有快照留存 Ply；支持模型、思考强度、工具事件、权限与取消。 |
 | **Antigravity** | 显式启用 `agy acp`（[RFC 0032](../../rfcs/0032-antigravity-acp.md)） | 以已鉴权的 `session/list` 为发现依据；持久保存原生 ID 冷启动恢复，归档释放前确认原生上下文可查询。<br>`session/prompt` 持续等待原生结果。显式中断发送 `session/cancel`，若 5 秒内没有该轮响应，则关闭原生连接并向进程组发送终止信号。继续会话沿用原生 `sessionId`。<br>权限面板提供独立 `tool_permission`（`default` / `turbo` 对应 `--dangerously-skip-permissions`），随下一条消息生效；切换时等旧进程退出并以同一原生 `sessionId` 恢复，不批准已挂起审批，不改全局配置。 |
+| **Pi** | 显式启用官方 `pi --mode rpc`（严格 LF 分帧 JSONL，[RFC 0042](../../rfcs/0042-pi-rpc.md)） | 仅由 `KITE_ENABLE_PI=1` 开启，直接驱动未修改的官方 `@earendil-works/pi-coding-agent`，复用主机 Pi 认证存储与订阅/API key；通过 RPC `get_available_models` 与 `get_state` 发现模型（`${provider}/${id}` 与按模型映射的思考强度），只读探针附加 `--no-session`。<br>每个活跃会话在私有临时目录注入 `--append-system-prompt` 与运行期 `--extension`（经 `pi.registerMcpServer` 挂载会话级 Kite MCP，并经 `pi.on("tool_call")` 读取 `policy.json` 实现 `tool_permission` 热切换：默认 `turbo`，切回 `default` 后对写/执行类工具经 `extension_ui_request` / `extension_ui_response` 触发审批），不修改用户 `~/.pi/agent/` 全局配置。<br>支持图片附件、Skills（`get_commands` 映射并在提交时改写为 `/skill:<name>`）、运行中 `steer` 及 `clear_queue` + `abort`（5 秒兜底关闭）。原生会话文件存于 `<stateDir>/pi-sessions`，经 `--session` + `native.json` 冷启动恢复且归档释放前校验 `restorable === true`，历史会话文件缺失时 fail-closed 报错并保留 Kite 历史。明确声明 `usage: false`、`pause: false`、`terminal: false`。 |
 | **Claude** | Herdr Core 终端集成与 `--resume` 路径 | 历史读取为有界尾部，不宣称具备与 Codex 同等的结构化历史/模型设置能力；未连接时明确展示待连接状态。 |
 
 ---
@@ -95,7 +96,7 @@
 
 - 会话权限设置放在模型浮层中，只展示后端真实公布或本机管理约束（如 Codex `configRequirements/read`）允许的参数，按主机与会话保存，随下一条消息生效。
 - 排队消息各自保留提交时的权限设置，新策略不回溯污染前一轮，也不自动批准已挂起审批。
-- 权限应答查询**统一实时 agent 清单**（涵盖 Core 终端与独立 owner 托管的 DSH / Ply / Antigravity），校验主机、会话、请求与选项身份，不重发应答。
+- 权限应答查询**统一实时 agent 清单**（涵盖 Core 终端与独立 owner 托管的 DSH / Ply / Antigravity / Pi），校验主机、会话、请求与选项身份，不重发应答。
 - 审批卡必须展示具体操作类型、完整命令、实际工作目录和结构化参数，明确区分“允许一次”与“拒绝”；“允许一次”不修改会话策略。
 
 ---

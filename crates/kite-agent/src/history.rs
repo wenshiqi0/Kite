@@ -672,4 +672,44 @@ mod transport_tests {
             assert_eq!(read("kite:harness", "id").source, "kite:harness");
         }
     }
+
+    #[test]
+    fn pi_harness_projected_history_decodes_messages_and_controls() {
+        let reference = AgentSession {
+            source: "kite:harness".into(),
+            agent: "pi".into(),
+            kind: "id".into(),
+            value: "12345678-1234-1234-1234-123456789abc".into(),
+        };
+        let controls = br#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","failed":false}}
+"#;
+        let display = br#"{"type":"kite_history_page","start":"1:1:0:1","end":"1:1:1:1","has_older":false,"has_newer":false}
+{"type":"response_item","payload":{"id":"pi-msg-1","type":"message","role":"assistant","content":[{"type":"text","text":"Hello from Pi"}]}}
+"#;
+        let mut framed = format!("kite-codex-history-v2\n{}\n", controls.len()).into_bytes();
+        framed.extend_from_slice(controls);
+        framed.extend_from_slice(display);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&framed).unwrap();
+        let mut stdout = b"kite-history-v1\npi-stamp-1\n".to_vec();
+        stdout.extend_from_slice(&encoder.finish().unwrap());
+
+        let parsed = response(
+            &reference,
+            None,
+            kite_ssh::ExecOutput {
+                stdout,
+                stderr: Vec::new(),
+                exit_status: Some(0),
+            },
+        );
+        assert!(parsed.available);
+        assert!(parsed.problem.is_empty());
+        assert_eq!(parsed.stamp, "pi-stamp-1");
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].id, "pi-msg-1");
+        assert_eq!(parsed.items[0].role, crate::Role::Assistant);
+        assert_eq!(parsed.items[0].text(), "Hello from Pi");
+        assert!(parsed.page.is_some());
+    }
 }

@@ -2,6 +2,7 @@ package io.github.wenshiqi0.kite.ui
 
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -32,14 +33,19 @@ import androidx.compose.ui.window.DialogProperties
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.*
 
-@Composable fun providerLabel(provider: String): String = when (provider) {
-    "codex" -> stringResource(R.string.provider_codex)
-    "claude" -> stringResource(R.string.provider_claude)
-    "dsh" -> stringResource(R.string.provider_dsh)
-    "ply" -> stringResource(R.string.provider_ply)
-    "antigravity" -> stringResource(R.string.provider_antigravity)
-    else -> provider
+@StringRes
+internal fun providerLabelRes(provider: String): Int? = when (provider) {
+    "codex" -> R.string.provider_codex
+    "claude" -> R.string.provider_claude
+    "dsh" -> R.string.provider_dsh
+    "ply" -> R.string.provider_ply
+    "antigravity" -> R.string.provider_antigravity
+    "pi" -> R.string.provider_pi
+    else -> null
 }
+
+@Composable fun providerLabel(provider: String): String =
+    providerLabelRes(provider)?.let { stringResource(it) } ?: provider
 @Composable fun sessionTitle(session: SessionInfo): String = session.title.ifBlank { providerLabel(session.provider) + " · " + stringResource(R.string.new_session_short) }
 
 private data class DrawerSession(val host: HostRecord, val session: SessionInfo, val connected: Boolean) {

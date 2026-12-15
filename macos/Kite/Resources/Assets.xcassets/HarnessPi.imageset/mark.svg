@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <!-- Original geometric pi mark for Kite's Pi integration. -->
+  <defs>
+    <linearGradient id="pi" x1="12%" y1="0%" x2="88%" y2="100%">
+      <stop offset="0" stop-color="#FAF7FF"/>
+      <stop offset="1" stop-color="#DDD0FF"/>
+    </linearGradient>
+  </defs>
+  <path fill="#B49BFF" d="M13.6 6.2H16.8V15.1C16.8 15.98 17.52 16.7 18.4 16.7H18.9C19.78 16.7 20.5 17.42 20.5 18.3C20.5 19.18 19.78 19.9 18.9 19.9H18.4C15.75 19.9 13.6 17.75 13.6 15.1Z"/>
+  <path fill="#D4C2FF" d="M6.2 6.2H9.4V18.3C9.4 19.18 8.68 19.9 7.8 19.9C6.92 19.9 6.2 19.18 6.2 18.3Z"/>
+  <path fill="url(#pi)" d="M4.0 4.3H19.8C20.68 4.3 21.4 5.02 21.4 5.9C21.4 6.78 20.68 7.5 19.8 7.5H4.0C3.12 7.5 2.4 6.78 2.4 5.9C2.4 5.02 3.12 4.3 4.0 4.3Z"/>
+</svg>

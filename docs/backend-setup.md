@@ -2,7 +2,7 @@
 
 Codex plan allowance uses the selected conversation’s existing app-server owner. With Codex 0.164.0 and a ChatGPT account, no additional credential or service is needed. API-key-only or unavailable allowance receives an explicit explanation. See [Plan allowance](account-usage.md) for the left-hand model-picker entry and refresh behavior.
 
-Kite connects to the [Linux desktop host node](linux-desktop.md). SSH authenticates the client—using keyless Tailscale SSH (`kite-auth`) by default when available, or falling back automatically to the client's `ssh-ed25519` key with strict host-fingerprint pinning for LAN/non-Tailscale or standard `sshd` hosts—and carries requests into Kite Node, which forwards Herdr API, Codex/Antigravity chat, sessions/history and attachments. Node installs its matching private adapter as `~/.local/lib/kite/host.js`. Sunshine sends video/input over the private network, with its control requests tunneled over SSH. Codex shares the session's existing private app-server owner. The desktop panel can close while Node and agents continue. No public API port or global Codex daemon change is required.
+Kite connects to the [Linux desktop host node](linux-desktop.md). SSH authenticates the client—using keyless Tailscale SSH (`kite-auth`) by default when available, or falling back automatically to the client's `ssh-ed25519` key with strict host-fingerprint pinning for LAN/non-Tailscale or standard `sshd` hosts—and carries requests into Kite Node, which forwards Herdr API, Codex/Antigravity/Pi chat, sessions/history and attachments. Node installs its matching private adapter as `~/.local/lib/kite/host.js`. Sunshine sends video/input over the private network, with its control requests tunneled over SSH. Codex shares the session's existing private app-server owner. The desktop panel can close while Node and agents continue. No public API port or global Codex daemon change is required.
 
 This guide covers the current Android Alpha's supported host path: **Linux with an active X11 desktop**, with SSH, Herdr Core and Sunshine running as the same user. Automatic capture-size discovery currently requires Linux `/proc`, `ss` and `xrandr`. Wayland, Windows and macOS host discovery are not implemented in this Alpha, even where upstream herdr or Sunshine support them.
 
@@ -66,6 +66,68 @@ Set `KITE_ANTIGRAVITY_COMMAND` in the existing `environment` object in `~/.confi
 The proxy allows Xfce settings and the Secret Service methods used to find and read accessible credentials. It rejects the method that opens an unlock dialog. Tools that call the desktop bus directly need their services in the allowlist. Kite desktop tools use the host node's X11 connection.
 
 The launch command applies when a Kite-managed Antigravity process starts, including for quota queries. An existing owner picks up the command the next time it is started. When authentication is needed, run `agy acp --login` directly in the host terminal.
+
+## Pi
+
+Kite drives the unmodified official Pi CLI (`@earendil-works/pi-coding-agent`) over `pi --mode rpc` (JSONL on stdin/stdout), so Pi's own subscriptions and API keys work directly on the host without copying credentials. See [RFC 0042](../rfcs/0042-pi-rpc.md) for protocol and lifecycle details.
+
+### 1. Install Pi on the host
+
+Install the official Pi CLI under the account that runs Kite Node using either the official installer or npm (Node.js 22.19+):
+
+```bash
+# Official installer (pins dependencies; updates via `pi update`)
+curl -fsSL https://pi.dev/install.sh | sh
+
+# Or install from npm
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+
+# Verify installation
+pi --version
+```
+
+### 2. Sign in to one or more Pi providers
+
+Sign in on the host so Pi stores credentials in `~/.pi/agent/auth.json` (or `$PI_CODING_AGENT_DIR/auth.json`). Add `--no-browser` on headless/remote machines to complete sign-in from another browser:
+
+```bash
+# Google AI Ultra plan
+pi auth login google-ai-ultra
+
+# Other subscriptions (examples)
+pi auth login openai          # ChatGPT plan
+pi auth login openai-codex    # Codex on ChatGPT plan
+pi auth login github-copilot  # GitHub Copilot
+
+# Or store a provider API key
+pi auth login google --api-key
+```
+
+Verify that Pi sees your configured provider and models with `pi auth check --provider google-ai-ultra` or `pi --list-models`.
+
+### 3. Enable Pi in Kite Node
+
+In the host's private `~/.config/kite/node.json`, add `"KITE_ENABLE_PI": "1"` to the existing `environment` object:
+
+```json
+{
+  "environment": {
+    "KITE_ENABLE_PI": "1"
+  }
+}
+```
+
+Optional environment variables supported in `node.json` `environment` (and host probe):
+
+- `KITE_PI_COMMAND`: JSON argv override when `pi` is outside `PATH` and `~/.local/bin/pi` (default `["pi", "--mode", "rpc"]`), e.g. `["/absolute/path/to/pi","--mode","rpc"]`.
+- `KITE_PI_PROVIDER`: optional default provider filter for new sessions (e.g. `"google-ai-ultra"`).
+- `KITE_PI_MODEL`: optional default model for new sessions (accepts `"provider/id"` such as `"google-ai-ultra/gemini-4-neon"` or a bare model ID).
+- `PI_CODING_AGENT_DIR`: optional custom Pi config/auth directory (defaults to `~/.pi/agent`).
+- API keys such as `GEMINI_API_KEY`, `OPENAI_API_KEY`, and `ANTHROPIC_API_KEY` are also accepted in `node.json` `environment` if you authenticate via environment variables instead of `pi auth login`.
+
+### 4. Start a Pi session
+
+Refresh the host connection and choose **Pi** in **New session**. Models (`provider/id`), thinking levels, image attachments, skills (`/skill:<name>`), mid-turn steering (`steer`), and per-session `tool_permission` (`turbo` auto-approve by default, or `default` to prompt on mutating tools without restarting Pi) are served from Pi RPC. Kite injects its global system prompt (`--append-system-prompt`) and session-scoped Kite MCP servers (`--extension`) per session without modifying `~/.pi/agent/mcp.json` or `AGENTS.md`, and persists each Pi session under `~/.local/state/kite/harnesses/<thread>/pi-sessions` for resume across reconnects and restarts. Plan allowance (`usage`) monitoring is not currently provided by Pi RPC and is hidden for Pi sessions.
 
 ## Sessions and model questions
 

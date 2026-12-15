@@ -1404,6 +1404,27 @@ class WorkspaceRefinementPresentationTest {
         }
     }
 
+    @Test fun verifiedPiShowsItsNameAndSubmitsItsProviderId() {
+        val selected = java.util.concurrent.atomic.AtomicReference("")
+        val codex = ProviderInfo("codex", true, true, true, true, true, true, true, true)
+        val pi = ProviderInfo("pi", true, true, true, true, false, false, false, true)
+        overlay({ HarnessChoices(listOf(codex), "codex", selected::set) }) {
+            waitFor("Codex appears") { find(text = "Codex") != null }
+            val dropdown = requireNotNull(find(text = "Codex"))
+            assertTrue(actionNode(dropdown, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            assertNull(find(text = "Pi"))
+        }
+        overlay({ HarnessChoices(listOf(codex, pi), "codex", selected::set) }) {
+            waitFor("Codex appears") { find(text = "Codex") != null }
+            val dropdown = requireNotNull(find(text = "Codex"))
+            assertTrue(actionNode(dropdown, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Pi appears in the verified catalogue") { find(text = "Pi") != null }
+            val option = requireNotNull(find(text = "Pi"))
+            assertTrue(actionNode(option, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Pi's provider ID is submitted") { selected.get() == "pi" }
+        }
+    }
+
     @Test fun approvalShowsActualOperationAndSendsOneExplicitChoice() {
         val selected=java.util.concurrent.atomic.AtomicInteger(-1)
         val approval=ApprovalInfo("owned-approval","",null,"df -h\nfree -h","/home/owned",listOf(ApprovalChoice("Yes"),ApprovalChoice("No")),"bash",emptyList())

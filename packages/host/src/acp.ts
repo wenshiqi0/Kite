@@ -632,14 +632,17 @@ async function inspectParentAutoPermission(caller: SessionRecord): Promise<boole
       if (existsSync(statePath)) {
         const state = object(readJson(statePath));
         const settings = optionalObject(state.session_settings);
-        if (caller.provider === "antigravity" && typeof settings.tool_permission === "string") {
+        if (
+          (caller.provider === "antigravity" || caller.provider === "pi") &&
+          typeof settings.tool_permission === "string"
+        ) {
           return settings.tool_permission === "turbo";
         }
         if (caller.provider === "ply" && typeof settings.approval_mode === "string") {
           return settings.approval_mode === "bypass" || settings.approval_mode === "auto";
         }
       }
-      if (caller.provider === "antigravity") {
+      if (caller.provider === "antigravity" || caller.provider === "pi") {
         const nativePath = join(dir, "native.json");
         if (existsSync(nativePath)) {
           const saved = object(readJson(nativePath));

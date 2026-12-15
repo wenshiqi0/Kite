@@ -121,7 +121,7 @@ fn source_to_fact(source: SourceFact) -> Fact {
         Vec::new()
     };
     let terminal = kite_agent::notifications::terminal_from_controls(source.controls.as_bytes());
-    // Managed harness providers (`antigravity`/`ply`/`dsh`) record both a terminal
+    // Managed harness providers (`antigravity`/`ply`/`dsh`/`pi`) record both a terminal
     // `failed: true` event_msg and `state.status = "failed"`. Normalizing status to
     // `"done"` when the terminal record already represents `Kind::Failed` prevents
     // emitting duplicate Failed notices for the same turn or stale Failed alerts on restart.
@@ -391,16 +391,15 @@ mod tests {
     }
 
     #[test]
-    fn managed_harness_failed_turn_emits_single_failed_event_and_all_five_providers_map_accurately()
-    {
+    fn managed_harness_failed_turn_emits_single_failed_event_and_all_providers_map_accurately() {
         use kite_agent::notifications::{Interaction, InteractionKind, Kind};
 
         let temporary = tempfile::tempdir().unwrap();
         let journal = Journal::open(temporary.path(), "node").unwrap();
 
-        // Managed harness (`antigravity`/`ply`/`dsh`): working -> failed with terminal failed:true
+        // Managed harness (`antigravity`/`ply`/`dsh`/`pi`): working -> failed with terminal failed:true
         // must emit exactly ONE Kind::Failed (never Completed, never duplicate Failed).
-        for provider in ["antigravity", "ply", "dsh"] {
+        for provider in ["antigravity", "ply", "dsh", "pi"] {
             let sid = format!("sess-{provider}");
             let src = format!("kite-harness-{provider}:hash");
             let working = source_to_fact(SourceFact {
@@ -509,7 +508,7 @@ mod tests {
         journal.ingest(&[claude_done], 23).unwrap();
 
         let events = journal.page(Some("node:0")).unwrap().events;
-        for provider in ["antigravity", "ply", "dsh"] {
+        for provider in ["antigravity", "ply", "dsh", "pi"] {
             let sid = format!("sess-{provider}");
             let kinds: Vec<_> = events
                 .iter()

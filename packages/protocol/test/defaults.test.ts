@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { preferredProviderSelection, RUNTIME_DEFAULTS, runtimeDefaults } from "../src/index";
+import {
+  isChatProvider,
+  isManagedProvider,
+  preferredProviderSelection,
+  RUNTIME_DEFAULTS,
+  runtimeDefaults,
+} from "../src/index";
 
 test("top-level kite.defaults.json sets Neon XHigh subtask and Codex 6.2 max defaults", () => {
   expect(RUNTIME_DEFAULTS).toEqual({
@@ -32,9 +38,21 @@ test("top-level kite.defaults.json sets Neon XHigh subtask and Codex 6.2 max def
     effort: "max",
   });
   expect(preferredProviderSelection("ply", true)).toBeUndefined();
+  expect(preferredProviderSelection("pi", true)).toBeUndefined();
+  expect(isManagedProvider("pi")).toBe(true);
+  expect(isChatProvider("pi")).toBe(true);
 });
 
 test("runtimeDefaults validates provider names and rejects unknown fields", () => {
+  expect(
+    runtimeDefaults({
+      subtask: { provider: "pi", model: "google-ai-ultra/gemini-4-neon", effort: "high" },
+      providers: { pi: { model: "openai/gpt-6.3-astra", effort: "xhigh" } },
+    }),
+  ).toEqual({
+    subtask: { provider: "pi", model: "google-ai-ultra/gemini-4-neon", effort: "high" },
+    providers: { pi: { model: "openai/gpt-6.3-astra", effort: "xhigh" } },
+  });
   expect(() =>
     runtimeDefaults({
       subtask: { provider: "unknown", model: "x" },
