@@ -1,6 +1,6 @@
 # 会话图谱、Provider 接入与交互规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-15
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-16
 > 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)、[RFC 0042](../../rfcs/0042-pi-rpc.md)
 
 ## 1. 会话图谱与核心模型（RFC 0027）
@@ -74,6 +74,7 @@
 - 主机探测并发布经过验证的可用 provider 目录，Rust 将其转换为能力快照驱动客户端选项；未验证可用的 provider 不在新建入口展示。
 - **前向兼容与未知 Provider 隔离（严禁整包拒收）**：客户端与主机交换的 provider 目录、运行中 harness 清单（`harness-scan`）与会话目录（`catalog-read` / `sessions.json`）**必须**采用逐项校验与前向兼容策略：遇到符合规范标识语法（`^[a-z][a-z0-9_-]{0,63}$`）但当前版本尚未注册的未知 provider ID，或新增的可选 JSON 扩展字段时，**必须**按项跳过未知 provider 能力/运行中 owner，或以原 ID 只读/不透明记录保留会话目录，**不得**因单个未知 provider 整包拒绝整个发现响应或导致已注册 provider 的支持全部失效。仅对 JSON 损坏、数量/体积越界、重复 provider ID、非法标识语法，以及已注册 provider 的非法字段或句柄（如已注册 harness owner 未使用 `kite-harness-*` 句柄，或 `codex`/`claude` 混入 harness 清单）执行 fail-closed 拒绝。显式写/执行入口（新建会话、恢复会话、交接目标选择等）**必须**拒绝未注册 provider，不得误判为其他 provider 或在宿主机启动旧客户端无法控制的进程。
 - 原生模型列表、思考强度、视觉/附件模态与权限配置必须从各自真实后端查询，并贯通同一客户端控件（harness 采用下拉选择器）；不得把适配器缺口伪装成 provider 原生不支持。
+- **流式输出优先与统一实时事件合同（能走流式尽可能走流式）**：凡上游 provider/CLI 协议原生支持公开回复增量流式输出（如 Codex `app-server`、Antigravity / Ply / DSH 的 ACP `agent_message_chunk`、Pi RPC `text_delta` 等），Kite 适配器、受管 owner、Rust Core 与原生客户端**必须**默认全链路透传实时流式增量，**不得**人为缓冲为整轮结束后一次性返回，也**不得**仅依赖慢速历史轮询充当常规回复通道。所有托管 provider owner 推送流式回复时**必须**遵循一致的生命周期事件合同：`turn/started` →（每条公开助手消息开始）`item/started`（`type: "agentMessage"`）→ `item/agentMessage/delta` →（消息收束落盘时）`item/completed`（`type: "agentMessage"`）→ `turn/completed`，并保持实时 `itemId` 与持久化历史记录 ID 一致，确保本端发起、切回活跃会话、断线重连及跨端/子任务旁观场景均可实时流式渲染且不与持久化历史重复。私有推理流（如 Codex `analysis`、ACP `agent_thought_chunk`、Pi `thinking_*`）保持私有，不进入公开聊天流。仅当上游协议确实不提供增量流式能力（如仅支持有界终端尾部的终端型路径）时，才允许降级为块级完成事件或历史轮询，并须在对应 provider 规范中显式说明局限。
 - **受管会话系统提示词与 Kite MCP 注入（[RFC 0035](../../rfcs/0035-provider-system-prompt-and-mcp.md)、[RFC 0039](../../rfcs/0039-shared-memory-v2.md)）**：Kite 在启动或恢复受管模型会话时，通过各 provider 原生非破坏通道统一追加全局 Kite 系统提示词（子任务派发走 `kite acp` v2 / `kite_session_*`、宿主机与桌面走 Kite、共享记忆写入纪律与负向排除、澄清优先使用结构化提问工具）并注入会话级 `kite` / `kite_acp` MCP 服务（显式透传 `KITE_SESSION_ID`）；当本机已配置 Outline 共享知识库且可定位 `kite-setup` 时，同时条件注入 `knowledge` MCP，并在存在本地索引缓存（`~/.cache/kite/knowledge-index.json`）时零网络阻塞附加当前项目与 `global` 的有界记忆索引摘要（硬限 20 条 / 3072 字节）；只读探针不预加载 MCP，不得覆写用户全局配置或污染可见聊天历史。
 - Kite 在启动或恢复会话、生成系统提示词时，用 `statfs` 查询工作目录所在文件系统。仅当用户**可用空间不超过 20 GiB** 时，Kite 在提示词末尾、共享记忆索引之外追加一行固定的 `WARNING`，由模型决定如何处理。空间充足或读取失败时，提示词保持原样。Kite 不扫描目录、不轮询磁盘。
 - 当前已注册 provider 分为两类（见 [packages/protocol/src/index.ts](../../packages/protocol/src/index.ts)）：
@@ -121,5 +122,6 @@
 ### 6.3 完整会话与界面稳定性（RFC 0013）
 
 - 长会话由 Rust 管理完整消息、持久缓存与独立后台回填；冷启动先展示最新页，状态快照不携带正文，原生按 `conversation_revision` 增量维护展示镜像并采用虚拟渲染，滚动不得触发历史网络请求或淘汰逻辑消息。
+- 具备实时流式能力的受管 provider（涵盖 Codex 与受管 harness owner）统一经 Rust `RuntimeState` 接收增量并按有界帧间隔合并推送 `ConversationDelta`，按稳定 `itemId` 与持久化历史平滑对齐；流式增长期间不得重置阅读锚点或打断文本选择。
 - 传输断开或重试时，Rust 取消同步并使待答/输入授权失效，但保留已保存会话的消息对象、版本与展示身份；同一会话全量同步复用未变行和工具分组标识。
 - Android 连接状态使用固定高度单一提示条，错误详情移入诊断弹窗；视口几何与底部锚点在测量阶段统一处理，阅读历史时保持原有阅读锚点（不受连接提示、关联任务、输入区及键盘高度变化扰动）。
