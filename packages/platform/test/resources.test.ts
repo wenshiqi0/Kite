@@ -2,7 +2,20 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cpuTopology, MIN_CGROUP, prepareMemoryLimit, reclaimableMemory } from "../src/resources";
+import {
+  cpuTopology,
+  currentScopeOomBaseline,
+  diagnoseScopeOom,
+  isUnsupportedOomPolicyError,
+  MIN_CGROUP,
+  parseScopeOomJournal,
+  prepareMemoryLimit,
+  readScopeOomKills,
+  reclaimableMemory,
+  SLICE,
+  startTransientScope,
+  startTransientScopeArgs,
+} from "../src/resources";
 
 const MIB = 1024 * 1024;
 
@@ -126,5 +139,696 @@ test("cpuTopology separates physical cores from logical threads via sysfs and cp
     });
   } finally {
     rmSync(root, { recursive: true });
+  }
+});
+
+test("startTransientScopeArgs encodes OOMPolicy=continue and exact property counts", () => {
+  expect(
+    startTransientScopeArgs("kite-agent-101-202.scope", [101, 202], {
+      core: false,
+      oomPolicy: "continue",
+    }),
+  ).toEqual([
+    "kite-agent-101-202.scope",
+    "fail",
+    5,
+    "Description",
+    "s",
+    "Kite managed agent",
+    "Slice",
+    "s",
+    SLICE,
+    "CollectMode",
+    "s",
+    "inactive-or-failed",
+    "OOMPolicy",
+    "s",
+    "continue",
+    "PIDs",
+    "au",
+    2,
+    101,
+    202,
+    0,
+  ]);
+
+  expect(
+    startTransientScopeArgs("kite-agent-303-404.scope", [303], {
+      core: true,
+      slice: "kite-custom.slice",
+      oomPolicy: "continue",
+    }),
+  ).toEqual([
+    "kite-agent-303-404.scope",
+    "fail",
+    6,
+    "Delegate",
+    "b",
+    "true",
+    "Description",
+    "s",
+    "Kite managed agent",
+    "Slice",
+    "s",
+    "kite-custom.slice",
+    "CollectMode",
+    "s",
+    "inactive-or-failed",
+    "OOMPolicy",
+    "s",
+    "continue",
+    "PIDs",
+    "au",
+    1,
+    303,
+    0,
+  ]);
+
+  expect(
+    startTransientScopeArgs("kite-agent-505-606.scope", [505], {
+      core: false,
+    }),
+  ).toEqual([
+    "kite-agent-505-606.scope",
+    "fail",
+    4,
+    "Description",
+    "s",
+    "Kite managed agent",
+    "Slice",
+    "s",
+    SLICE,
+    "CollectMode",
+    "s",
+    "inactive-or-failed",
+    "PIDs",
+    "au",
+    1,
+    505,
+    0,
+  ]);
+
+  expect(
+    startTransientScopeArgs("kite-agent-707-808.scope", [707], {
+      core: true,
+    }),
+  ).toEqual([
+    "kite-agent-707-808.scope",
+    "fail",
+    5,
+    "Delegate",
+    "b",
+    "true",
+    "Description",
+    "s",
+    "Kite managed agent",
+    "Slice",
+    "s",
+    SLICE,
+    "CollectMode",
+    "s",
+    "inactive-or-failed",
+    "PIDs",
+    "au",
+    1,
+    707,
+    0,
+  ]);
+});
+
+test("isUnsupportedOomPolicyError matches only OOMPolicy property rejection", () => {
+  expect(
+    isUnsupportedOomPolicyError("Call failed: Cannot set property OOMPolicy, or unknown property."),
+  ).toBe(true);
+  expect(
+    isUnsupportedOomPolicyError("org.freedesktop.DBus.Error.PropertyReadOnly: OOMPolicy"),
+  ).toBe(true);
+  expect(isUnsupportedOomPolicyError("Unknown property 'OOMPolicy'")).toBe(true);
+  expect(
+    isUnsupportedOomPolicyError("Call failed: Unit kite-agent-1-2.scope already exists."),
+  ).toBe(false);
+  expect(
+    isUnsupportedOomPolicyError("Call failed: Cannot set property Delegate, or unknown property."),
+  ).toBe(false);
+  expect(isUnsupportedOomPolicyError("Call failed: Access denied")).toBe(false);
+  expect(isUnsupportedOomPolicyError("")).toBe(false);
+});
+
+test("startTransientScope sets OOMPolicy=continue and falls back only on systemd < 253 rejection", async () => {
+  const calls: string[][] = [];
+  await startTransientScope("kite-agent-10-20.scope", [10], false, SLICE, async (args) => {
+    calls.push(args);
+    return { code: 0, stderr: Buffer.alloc(0) };
+  });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toContain("OOMPolicy");
+  expect(calls[0]).toContain("continue");
+  expect(calls[0]).not.toContain("Delegate");
+
+  const coreCalls: string[][] = [];
+  await startTransientScope("kite-agent-11-22.scope", [11], true, SLICE, async (args) => {
+    coreCalls.push(args);
+    return { code: 0, stderr: Buffer.alloc(0) };
+  });
+  expect(coreCalls).toHaveLength(1);
+  expect(coreCalls[0]).toContain("Delegate");
+  expect(coreCalls[0]).toContain("OOMPolicy");
+  expect(coreCalls[0]).toContain("continue");
+
+  const fallbackCalls: string[][] = [];
+  await startTransientScope("kite-agent-30-40.scope", [30], true, SLICE, async (args) => {
+    fallbackCalls.push(args);
+    if (fallbackCalls.length === 1) {
+      return {
+        code: 1,
+        stderr: Buffer.from("Call failed: Cannot set property OOMPolicy, or unknown property.\n"),
+      };
+    }
+    return { code: 0, stderr: Buffer.alloc(0) };
+  });
+  expect(fallbackCalls).toHaveLength(2);
+  expect(fallbackCalls[0]).toContain("OOMPolicy");
+  expect(fallbackCalls[0]).toContain("Delegate");
+  expect(fallbackCalls[1]).not.toContain("OOMPolicy");
+  expect(fallbackCalls[1]).toContain("Delegate");
+  expect(fallbackCalls[1]).toContain("5");
+
+  const failClosedCalls: string[][] = [];
+  await expect(
+    startTransientScope("kite-agent-50-60.scope", [50], false, SLICE, async (args) => {
+      failClosedCalls.push(args);
+      return {
+        code: 1,
+        stderr: Buffer.from("Call failed: Unit kite-agent-50-60.scope already exists.\n"),
+      };
+    }),
+  ).rejects.toThrow("systemd StartTransientUnit failed for kite-agent-50-60.scope");
+  expect(failClosedCalls).toHaveLength(1);
+
+  const retryFailCalls: string[][] = [];
+  await expect(
+    startTransientScope("kite-agent-70-80.scope", [70], false, SLICE, async (args) => {
+      retryFailCalls.push(args);
+      if (retryFailCalls.length === 1) {
+        return {
+          code: 1,
+          stderr: Buffer.from("Call failed: Cannot set property OOMPolicy, or unknown property.\n"),
+        };
+      }
+      return { code: 1, stderr: Buffer.from("Call failed: No such process\n") };
+    }),
+  ).rejects.toThrow("systemd StartTransientUnit failed for kite-agent-70-80.scope: Call failed");
+  expect(retryFailCalls).toHaveLength(2);
+});
+
+test("currentScopeOomBaseline reads scope and slice OOM counters, falls back to budget.json, and fails safe", () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-oom-baseline-"));
+  try {
+    const cgRoot = join(root, "cgroup");
+    const unit = "kite-agent-101-2020.scope";
+    const cgRel = `/user.slice/user-1000.slice/user@1000.service/kite.slice/${SLICE}/${unit}`;
+    const sliceDir = join(
+      cgRoot,
+      `/user.slice/user-1000.slice/user@1000.service/kite.slice/${SLICE}`,
+    );
+    const scopeDir = join(sliceDir, unit);
+    mkdirSync(scopeDir, { recursive: true });
+    writeFileSync(join(sliceDir, "memory.events"), "low 0\nhigh 1\nmax 10\noom 3\noom_kill 3\n");
+    writeFileSync(join(sliceDir, "memory.max"), String(10 * 1024 * MIB));
+    writeFileSync(join(scopeDir, "memory.events"), "low 0\noom_kill 1\noom_group_kill 0\n");
+
+    const procCg = join(root, "self-cgroup");
+    writeFileSync(procCg, `0::${cgRel}\n`);
+
+    expect(
+      currentScopeOomBaseline({
+        cgroupRoot: cgRoot,
+        procSelfCgroup: procCg,
+        nowMs: 1700000000123,
+        platform: "linux",
+      }),
+    ).toEqual({
+      budget_unit: unit,
+      slice_oom_kills: 3,
+      scope_oom_kills: 1,
+      memory_limit_bytes: 10 * 1024 * MIB,
+      sampled_at_ms: 1700000000123,
+    });
+
+    // Falls back to budget.json limit_bytes when memory.max is "max".
+    writeFileSync(join(sliceDir, "memory.max"), "max\n");
+    const ledgerPath = join(root, "budget.json");
+    writeFileSync(
+      ledgerPath,
+      JSON.stringify({ version: 1, legacy: {}, units: {}, limit_bytes: 8 * 1024 * MIB }),
+    );
+    expect(
+      currentScopeOomBaseline({
+        cgroupRoot: cgRoot,
+        procSelfCgroup: procCg,
+        budgetLedgerPath: ledgerPath,
+        nowMs: 1700000000456,
+        platform: "linux",
+      })?.memory_limit_bytes,
+    ).toBe(8 * 1024 * MIB);
+
+    // Returns null outside kite-agent-*.scope, on non-Linux, or on missing /proc/self/cgroup.
+    const appProcCg = join(root, "app-cgroup");
+    writeFileSync(
+      appProcCg,
+      "0::/user.slice/user-1000.slice/user@1000.service/app.slice/kite-node.service\n",
+    );
+    expect(
+      currentScopeOomBaseline({ cgroupRoot: cgRoot, procSelfCgroup: appProcCg, platform: "linux" }),
+    ).toBeNull();
+    expect(
+      currentScopeOomBaseline({ cgroupRoot: cgRoot, procSelfCgroup: procCg, platform: "darwin" }),
+    ).toBeNull();
+    expect(
+      currentScopeOomBaseline({
+        cgroupRoot: cgRoot,
+        procSelfCgroup: join(root, "missing"),
+        platform: "linux",
+      }),
+    ).toBeNull();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("readScopeOomKills reads only the target scope and excludes sibling scopes and parent slice", () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-scope-oom-kills-"));
+  try {
+    const cgRoot = join(root, "cgroup");
+    const sliceDir = join(
+      cgRoot,
+      `/user.slice/user-1000.slice/user@1000.service/kite.slice/${SLICE}`,
+    );
+    const targetUnit = "kite-agent-201-3030.scope";
+    const siblingUnit = "kite-agent-202-4040.scope";
+    mkdirSync(join(sliceDir, targetUnit), { recursive: true });
+    mkdirSync(join(sliceDir, siblingUnit), { recursive: true });
+    writeFileSync(join(sliceDir, "memory.events"), "oom_kill 9\n");
+    writeFileSync(join(sliceDir, targetUnit, "memory.events"), "oom_kill 0\n");
+    writeFileSync(join(sliceDir, siblingUnit, "memory.events"), "oom_kill 9\n");
+
+    const procCg = join(root, "self-cgroup");
+    writeFileSync(
+      procCg,
+      `0::/user.slice/user-1000.slice/user@1000.service/kite.slice/${SLICE}/${targetUnit}\n`,
+    );
+
+    expect(
+      readScopeOomKills(targetUnit, {
+        cgroupRoot: cgRoot,
+        procSelfCgroup: procCg,
+        platform: "linux",
+      }),
+    ).toBe(0);
+    expect(
+      readScopeOomKills(siblingUnit, {
+        cgroupRoot: cgRoot,
+        procSelfCgroup: procCg,
+        platform: "linux",
+      }),
+    ).toBe(9);
+    expect(readScopeOomKills(targetUnit, { sliceDir, platform: "linux" })).toBe(0);
+
+    writeFileSync(join(sliceDir, targetUnit, "memory.events"), "oom_kill 2\n");
+    expect(readScopeOomKills(targetUnit, { sliceDir, platform: "linux" })).toBe(2);
+
+    // Rejects invalid unit names, traversal, non-Linux, and missing scope cleanly.
+    expect(readScopeOomKills("../kite-agents.slice", { sliceDir, platform: "linux" })).toBeNull();
+    expect(readScopeOomKills("--all", { sliceDir, platform: "linux" })).toBeNull();
+    expect(readScopeOomKills("kite-agent-999-1.scope", { sliceDir, platform: "linux" })).toBeNull();
+    expect(readScopeOomKills(targetUnit, { sliceDir, platform: "darwin" })).toBeNull();
+
+    // Cgroup-namespaced user manager mounted at "/" (/app.slice/... or /kite.slice/...).
+    const nsRoot = join(root, "ns-cgroup");
+    const nsScopeDir = join(nsRoot, "kite.slice", SLICE, targetUnit);
+    mkdirSync(nsScopeDir, { recursive: true });
+    writeFileSync(join(nsScopeDir, "memory.events"), "oom_kill 4\n");
+    const nsProcCg = join(root, "ns-self-cgroup");
+    writeFileSync(nsProcCg, "0::/app.slice/kite-node.service\n");
+    expect(
+      readScopeOomKills(targetUnit, {
+        cgroupRoot: nsRoot,
+        procSelfCgroup: nsProcCg,
+        platform: "linux",
+      }),
+    ).toBe(4);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("parseScopeOomJournal handles systemd JSON, plain-text peak units, and timestamp/baseline filtering", () => {
+  const continueRootOomJson = [
+    JSON.stringify({
+      MESSAGE: "Started kite-agent-10-20.scope - Kite managed agent.",
+      MESSAGE_ID: "39f53479d3a045ac8e11786248231fbf",
+      __REALTIME_TIMESTAMP: "1797306562590614",
+    }),
+    JSON.stringify({
+      MESSAGE: "kite-agent-10-20.scope: A process of this unit has been killed by the OOM killer.",
+      MESSAGE_ID: "fe6faa94e7774663a0da52717891d8ef",
+      __REALTIME_TIMESTAMP: "1797306563012049",
+    }),
+    JSON.stringify({
+      MESSAGE: "kite-agent-10-20.scope: Consumed 32ms CPU time, 64.2M memory peak.",
+      MESSAGE_ID: "ae8f7b866b0347b9af31fe1c80b127c0",
+      MEMORY_PEAK: "67354624",
+      __REALTIME_TIMESTAMP: "1797306563012102",
+    }),
+  ].join("\n");
+
+  expect(parseScopeOomJournal(continueRootOomJson, { sinceMs: 1797306562000 })).toEqual({
+    entryCount: 3,
+    totalOomEvents: 1,
+    recentOomEvents: 1,
+    unitFailedOomKill: false,
+    memoryPeakBytes: 67354624,
+    hasTimestamps: true,
+    oomDetected: true,
+  });
+
+  // Prior-turn OOM before sinceMs is ignored.
+  expect(parseScopeOomJournal(continueRootOomJson, { sinceMs: 1797306570000 })).toEqual({
+    entryCount: 3,
+    totalOomEvents: 1,
+    recentOomEvents: 0,
+    unitFailedOomKill: false,
+    memoryPeakBytes: 67354624,
+    hasTimestamps: true,
+    oomDetected: false,
+  });
+
+  // OOMPolicy=stop emits UNIT_RESULT=oom-kill.
+  const stopOomJson = [
+    JSON.stringify({
+      MESSAGE: "kite-agent-10-20.scope: A process of this unit has been killed by the OOM killer.",
+      MESSAGE_ID: "fe6faa94e7774663a0da52717891d8ef",
+      __REALTIME_TIMESTAMP: "1797306564000000",
+    }),
+    JSON.stringify({
+      MESSAGE: "kite-agent-10-20.scope: Failed with result 'oom-kill'.",
+      MESSAGE_ID: "d9b373ed55a64feb8242e02dbe79a49c",
+      UNIT_RESULT: "oom-kill",
+      __REALTIME_TIMESTAMP: "1797306564000500",
+    }),
+    JSON.stringify({
+      MESSAGE: "kite-agent-10-20.scope: Consumed 106ms CPU time, 64.2M memory peak.",
+      MESSAGE_ID: "ae8f7b866b0347b9af31fe1c80b127c0",
+      MEMORY_PEAK: "67342336",
+      __REALTIME_TIMESTAMP: "1797306564001000",
+    }),
+  ].join("\n");
+  const stopParsed = parseScopeOomJournal(stopOomJson, { sinceMs: 1797306563000 });
+  expect(stopParsed.oomDetected).toBe(true);
+  expect(stopParsed.unitFailedOomKill).toBe(true);
+  expect(stopParsed.memoryPeakBytes).toBe(67342336);
+
+  // Older systemd (<256) / plain-text fallback without MEMORY_PEAK structured field.
+  const plainText = [
+    "Dec 15 04:30:29 wen-mini systemd[835]: kite-agent-1-2.scope: A process of this unit has been killed by the OOM killer.",
+    "Dec 15 04:30:29 wen-mini systemd[835]: kite-agent-1-2.scope: Consumed 12min 32s CPU time, 9.6G memory peak.",
+  ].join("\n");
+  const plainParsed = parseScopeOomJournal(plainText);
+  expect(plainParsed.oomDetected).toBe(true);
+  expect(plainParsed.memoryPeakBytes).toBe(Math.round(9.6 * 1024 * 1024 * 1024));
+  // Plain-text baselineScopeOomKills guard prevents stale prior-turn false positive.
+  expect(parseScopeOomJournal(plainText, { baselineScopeOomKills: 1 }).oomDetected).toBe(false);
+
+  // journalctl banner/separator lines do not count as unit entries.
+  expect(
+    parseScopeOomJournal("-- Boot 33ea5ef4efd64bf9ace5d9024a7357bf --\n-- No entries --\n"),
+  ).toEqual({
+    entryCount: 0,
+    totalOomEvents: 0,
+    recentOomEvents: 0,
+    unitFailedOomKill: false,
+    memoryPeakBytes: null,
+    hasTimestamps: false,
+    oomDetected: false,
+  });
+});
+
+test("diagnoseScopeOom confirms per-scope OOM, blocks sibling/stale/reboot false positives, and falls back when journalctl is unavailable", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-diagnose-oom-"));
+  try {
+    const sliceDir = join(root, SLICE);
+    mkdirSync(sliceDir, { recursive: true });
+    const limit = 10 * 1024 * MIB;
+    writeFileSync(join(sliceDir, "memory.max"), String(limit));
+    writeFileSync(join(sliceDir, "memory.events"), "oom_kill 5\n");
+
+    const unit = "kite-agent-401-5050.scope";
+    const oomJournal = Buffer.from(
+      [
+        JSON.stringify({
+          MESSAGE: `Started ${unit} - Kite managed agent.`,
+          MESSAGE_ID: "39f53479d3a045ac8e11786248231fbf",
+          __REALTIME_TIMESTAMP: "1797306560000000",
+        }),
+        JSON.stringify({
+          MESSAGE: `${unit}: A process of this unit has been killed by the OOM killer.`,
+          MESSAGE_ID: "fe6faa94e7774663a0da52717891d8ef",
+          __REALTIME_TIMESTAMP: "1797306563000000",
+        }),
+        JSON.stringify({
+          MESSAGE: `${unit}: Consumed 32ms CPU time, 9.6G memory peak.`,
+          MESSAGE_ID: "ae8f7b866b0347b9af31fe1c80b127c0",
+          MEMORY_PEAK: "10307921510",
+          __REALTIME_TIMESTAMP: "1797306563000100",
+        }),
+      ].join("\n"),
+    );
+
+    // 1. Confirmed OOM via scope_journal + slice delta.
+    const journalCalls: string[][] = [];
+    const confirmed = await diagnoseScopeOom(
+      {
+        budget_unit: unit,
+        slice_oom_kills: 4,
+        scope_oom_kills: 0,
+        memory_limit_bytes: limit,
+        started_at_ms: 1797306561000,
+      },
+      {
+        sliceDir,
+        platform: "linux",
+        execJournal: async (args) => {
+          journalCalls.push(args);
+          return { code: 0, stdout: oomJournal };
+        },
+      },
+    );
+    expect(journalCalls).toHaveLength(1);
+    expect(journalCalls[0]).toEqual([
+      "journalctl",
+      "--user",
+      "-q",
+      "-u",
+      unit,
+      "-n",
+      "30",
+      "--no-pager",
+      "-o",
+      "json",
+    ]);
+    expect(confirmed).toEqual({
+      oom_detected: true,
+      source: "scope_journal",
+      budget_unit: unit,
+      oom_events: 1,
+      unit_failed_oom_kill: false,
+      memory_peak_bytes: 10307921510,
+      memory_limit_bytes: limit,
+      slice_oom_delta: 1,
+    });
+
+    // 2. Pre-upgrade session without baseline still confirms OOM & reads slice memory.max.
+    const preUpgrade = await diagnoseScopeOom(
+      { budget_unit: unit },
+      {
+        sliceDir,
+        platform: "linux",
+        execJournal: async () => ({ code: 0, stdout: oomJournal }),
+      },
+    );
+    expect(preUpgrade.oom_detected).toBe(true);
+    expect(preUpgrade.source).toBe("scope_journal");
+    expect(preUpgrade.memory_limit_bytes).toBe(limit);
+    expect(preUpgrade.memory_peak_bytes).toBe(10307921510);
+
+    // 3. Sibling scope OOM false-positive guard: slice delta > 0, but THIS scope journal has only Started.
+    const siblingOnly = await diagnoseScopeOom(
+      {
+        budget_unit: unit,
+        slice_oom_kills: 2,
+        scope_oom_kills: 0,
+        memory_limit_bytes: limit,
+        started_at_ms: 1797306561000,
+      },
+      {
+        sliceDir,
+        platform: "linux",
+        execJournal: async () => ({
+          code: 0,
+          stdout: Buffer.from(
+            JSON.stringify({
+              MESSAGE: `Started ${unit} - Kite managed agent.`,
+              MESSAGE_ID: "39f53479d3a045ac8e11786248231fbf",
+              __REALTIME_TIMESTAMP: "1797306560000000",
+            }),
+          ),
+        }),
+      },
+    );
+    expect(siblingOnly.oom_detected).toBe(false);
+    expect(siblingOnly.source).toBe("none");
+    expect(siblingOnly.slice_oom_delta).toBe(3);
+
+    // 4. Prior-turn OOM false-positive guard: slice delta === 0 and OOM happened before turn start.
+    const staleTurn = await diagnoseScopeOom(
+      {
+        budget_unit: unit,
+        slice_oom_kills: 5,
+        scope_oom_kills: 1,
+        memory_limit_bytes: limit,
+        started_at_ms: 1797306563010,
+      },
+      {
+        sliceDir,
+        platform: "linux",
+        execJournal: async () => ({ code: 0, stdout: oomJournal }),
+      },
+    );
+    expect(staleTurn.oom_detected).toBe(false);
+    expect(staleTurn.source).toBe("none");
+    expect(staleTurn.slice_oom_delta).toBe(0);
+
+    // 5. Host reboot mid-turn (current slice oom_kill reset below baseline).
+    writeFileSync(join(sliceDir, "memory.events"), "oom_kill 0\n");
+    const rebooted = await diagnoseScopeOom(
+      {
+        budget_unit: unit,
+        slice_oom_kills: 5,
+        scope_oom_kills: 0,
+        memory_limit_bytes: limit,
+        started_at_ms: 1797306561000,
+      },
+      {
+        sliceDir,
+        platform: "linux",
+        execJournal: async () => ({ code: 1, stdout: Buffer.alloc(0) }),
+      },
+    );
+    expect(rebooted.oom_detected).toBe(false);
+    expect(rebooted.source).toBe("none");
+    expect(rebooted.slice_oom_delta).toBeNull();
+
+    // 6. journalctl unavailable/empty falls back to slice_counter when slice delta > 0.
+    writeFileSync(join(sliceDir, "memory.events"), "oom_kill 7\n");
+    const fallback = await diagnoseScopeOom(
+      {
+        budget_unit: unit,
+        slice_oom_kills: 5,
+        scope_oom_kills: 0,
+        memory_limit_bytes: limit,
+        started_at_ms: 1797306561000,
+      },
+      {
+        sliceDir,
+        platform: "linux",
+        execJournal: async () => {
+          throw new Error("ENOENT");
+        },
+      },
+    );
+    expect(fallback).toEqual({
+      oom_detected: true,
+      source: "slice_counter",
+      budget_unit: unit,
+      oom_events: 2,
+      unit_failed_oom_kill: false,
+      memory_peak_bytes: null,
+      memory_limit_bytes: limit,
+      slice_oom_delta: 2,
+    });
+
+    // 6b. journalctl banner-only output ("-- No entries --") still falls back to slice_counter.
+    const bannerFallback = await diagnoseScopeOom(
+      {
+        budget_unit: unit,
+        slice_oom_kills: 5,
+        scope_oom_kills: 0,
+        memory_limit_bytes: limit,
+        started_at_ms: 1797306561000,
+      },
+      {
+        sliceDir,
+        platform: "linux",
+        execJournal: async () => ({ code: 0, stdout: Buffer.from("-- No entries --\n") }),
+      },
+    );
+    expect(bannerFallback).toEqual({
+      oom_detected: true,
+      source: "slice_counter",
+      budget_unit: unit,
+      oom_events: 2,
+      unit_failed_oom_kill: false,
+      memory_peak_bytes: null,
+      memory_limit_bytes: limit,
+      slice_oom_delta: 2,
+    });
+
+    // 6c. Cgroup-namespaced user manager mounted at "/" resolves kite.slice/kite-agents.slice.
+    const nsRoot = join(root, "ns-cgroup");
+    const nsSliceDir = join(nsRoot, "kite.slice", SLICE);
+    mkdirSync(nsSliceDir, { recursive: true });
+    writeFileSync(join(nsSliceDir, "memory.max"), String(limit));
+    writeFileSync(join(nsSliceDir, "memory.events"), "oom_kill 3\n");
+    const nsProcCg = join(root, "ns-self-cgroup");
+    writeFileSync(nsProcCg, "0::/app.slice/kite-node.service\n");
+    const nsDiag = await diagnoseScopeOom(
+      { budget_unit: unit, slice_oom_kills: 2, scope_oom_kills: 0 },
+      {
+        cgroupRoot: nsRoot,
+        procSelfCgroup: nsProcCg,
+        platform: "linux",
+        execJournal: async () => ({ code: 0, stdout: Buffer.from("-- No entries --\n") }),
+      },
+    );
+    expect(nsDiag.oom_detected).toBe(true);
+    expect(nsDiag.source).toBe("slice_counter");
+    expect(nsDiag.slice_oom_delta).toBe(1);
+    expect(nsDiag.memory_limit_bytes).toBe(limit);
+
+    // 7. Invalid unit name and non-Linux never invoke journalctl.
+    let called = 0;
+    const neverRun = async () => {
+      called += 1;
+      return { code: 0, stdout: oomJournal };
+    };
+    expect(
+      (
+        await diagnoseScopeOom(
+          { budget_unit: "--user" },
+          { sliceDir, platform: "linux", execJournal: neverRun },
+        )
+      ).oom_detected,
+    ).toBe(false);
+    expect(
+      (
+        await diagnoseScopeOom(
+          { budget_unit: unit },
+          { sliceDir, platform: "darwin", execJournal: neverRun },
+        )
+      ).oom_detected,
+    ).toBe(false);
+    expect(called).toBe(0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

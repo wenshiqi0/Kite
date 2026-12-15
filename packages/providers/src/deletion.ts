@@ -38,6 +38,12 @@ import {
 import { api, backendRpc, ownerLock, readRegistry, registryPath, sameReference } from "./codex";
 import { codexThread } from "./codex-storage";
 import { harnessDirectory, harnessInfo, newHarnessThread } from "./harness";
+import {
+  hasLiveHarnessProcess,
+  isRecordedOwnerLive,
+  readStateFile,
+  socketListening,
+} from "./harness-recovery";
 import { sessionForUpdate } from "./retired-owner";
 import { detectTerminalBackend, isDirectCodexHandle } from "./terminal-backend";
 
@@ -350,18 +356,28 @@ export function sessionTerminators(binary: string): Record<Provider, SessionTerm
         info.id === record.id && info.thread === ref.value && info.provider === record.provider,
         "harness session identity changed",
       );
-      const stateFile = join(path, "state.json");
-      if (!existsSync(stateFile)) {
-        check(!(await listening(join(path, "owner.sock"))), "harness identity unavailable");
+      const stateFile = readStateFile(path);
+      if (!stateFile.exists) {
+        check(!(await socketListening(join(path, "owner.sock"))), "harness identity unavailable");
+        check(!hasLiveHarnessProcess(ref.value), "harness identity unavailable");
         return;
       }
-      const state = object(readJson(stateFile)),
-        pid = Number(state.pid),
-        ticks = string(state.start_ticks);
-      if (!live(pid, ticks)) {
-        check(!(await listening(join(path, "owner.sock"))), "harness owner identity changed");
+      const state = stateFile.valid ? stateFile.value : undefined;
+      const pid = state && typeof state.pid === "number" ? state.pid : undefined;
+      const ticks = state && typeof state.start_ticks === "string" ? state.start_ticks : undefined;
+      if (!state || pid === undefined || ticks === undefined) {
+        check(!(await socketListening(join(path, "owner.sock"))), "harness owner identity changed");
+        check(!hasLiveHarnessProcess(ref.value), "harness owner identity changed");
         return;
       }
+      if (!isRecordedOwnerLive(state, ref.value)) {
+        check(!(await socketListening(join(path, "owner.sock"))), "harness owner identity changed");
+        return;
+      }
+      check(
+        Number.isSafeInteger(pid) && pid > 1 && ticks.length > 0 && live(pid, ticks),
+        "harness owner identity changed",
+      );
       const args = processArgv(pid),
         unit = scopeName(string(record.pane_id), pid, ticks);
       check(

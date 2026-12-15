@@ -17,6 +17,7 @@ import {
 } from "@kite/protocol";
 import { run, sleep } from "@kite/runtime";
 import { optionalObject } from "@kite/runtime/socket";
+import { RECOVERY_CONTEXT_OPEN } from "../harness-recovery";
 import {
   antigravitySessionMeta,
   antigravitySystemPromptAppendSupported,
@@ -100,7 +101,7 @@ function unwrapQuestionReply(text: string): string {
   }
 }
 
-function promptForAntigravity(blocks: NativeBlock[]): NativeBlock[] {
+export function promptForAntigravity(blocks: NativeBlock[]): NativeBlock[] {
   return promptWithSkills(blocks).map((block) =>
     block.type === "text" ? { ...block, text: unwrapQuestionReply(block.text) } : block,
   );
@@ -117,7 +118,7 @@ function promptWithSkills(blocks: NativeBlock[]): NativeBlock[] {
   const output: NativeBlock[] = [];
   for (const block of blocks) {
     if (block.type === "skill") continue;
-    if (!rewritten && block.type === "text") {
+    if (!rewritten && block.type === "text" && !block.text.startsWith(RECOVERY_CONTEXT_OPEN)) {
       rewritten = true;
       if (block.text === mentions) {
         output.push({ type: "text", text: slashMentions });

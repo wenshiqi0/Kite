@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   mkdtempSync,
@@ -2258,3 +2259,463 @@ setInterval(() => {}, 1000);
     }
   }
 }, 15_000);
+
+test("Antigravity recovers from SIGKILL mid-turn with torn history and queued input, preserves native session and fails closed if owner is still alive or native context missing", async () => {
+  const home = fresh(),
+    id = "e".repeat(32);
+  const configured = {
+    KITE_ENABLE_ANTIGRAVITY: "1",
+    KITE_FIXTURE_AGY_SIGNED_IN: "1",
+    KITE_FIXTURE_AGY_ENABLE_LOAD: "1",
+    KITE_ANTIGRAVITY_COMMAND: JSON.stringify([
+      process.execPath,
+      resolve("packages/host/test/fixtures/antigravity.ts"),
+    ]),
+  };
+  expect(
+    (
+      await command(
+        home,
+        ["catalog-write"],
+        JSON.stringify({ revision: 0, sessions: [row(id, "antigravity")] }),
+      )
+    ).code,
+  ).toBe(0);
+  const open = (extra: Record<string, string> = {}) =>
+    command(home, ["session-open", "--id", id, "--terminal-path", "unused"], undefined, {
+      ...configured,
+      ...extra,
+    });
+  const opened = await open();
+  expect(opened.code, opened.stderr.toString()).toBe(0);
+  const agent = object(object(parse(opened.stdout.toString())).agent);
+  const ref = object(agent.agent_session);
+  const thread = string(ref.value);
+  const path = join(home, "harnesses", thread);
+  const currentPid = () =>
+    Number(object(parse(readFileSync(join(path, "state.json"), "utf8"))).pid);
+  let pid = currentPid();
+  const rpcs: RpcProcess[] = [];
+  const connect = (
+    extra: Record<string, string> = {},
+    onEvent: (msg: import("@kite/protocol").RpcMessage) => void = () => {},
+  ) => {
+    const client = new RpcProcess(
+      [process.execPath, cli, "proxy", "--pane", `kite-harness-${thread}`],
+      home,
+      onEvent,
+      () => {},
+      env(home, { ...configured, ...extra }),
+    );
+    rpcs.push(client);
+    return client;
+  };
+  let liveDecoy: Bun.Subprocess | undefined;
+  try {
+    // 1. Complete Turn 1 so native.json has restorable: true and toolPermission: "default".
+    const rpc1 = connect();
+    await rpc1.call("initialize", {});
+    await rpc1.call("turn/start", {
+      threadId: thread,
+      model: "gemini-flash",
+      effort: "high",
+      sessionSettings: { mode: "plan", tool_permission: "default" },
+      input: [{ type: "text", text: "diff" }],
+    });
+    await waitStatus(path, "done");
+    const savedBefore = object(parse(readFileSync(join(path, "native.json"), "utf8")));
+    expect(savedBefore).toMatchObject({
+      hasHistory: true,
+      restorable: true,
+      toolPermission: "default",
+    });
+
+    // 2. Start Turn 2 ("approve" -> blocks on approval) + queue Turn 3, then SIGKILL harness-owner (simulating OOM).
+    const turn2 = object(
+      object(
+        await rpc1.call("turn/start", {
+          threadId: thread,
+          model: "gemini-flash",
+          effort: "high",
+          sessionSettings: { mode: "plan", tool_permission: "default" },
+          input: [{ type: "text", text: "approve" }],
+        }),
+      ).turn,
+    );
+    await waitStatus(path, "blocked");
+    await rpc1.call("turn/start", {
+      threadId: thread,
+      model: "gemini-flash",
+      effort: "high",
+      input: [{ type: "text", text: "QUEUED_MUST_NOT_REPLAY" }],
+    });
+    expect(array(parse(readFileSync(join(path, "queued.json"), "utf8")))).toHaveLength(1);
+
+    rpc1.close();
+    process.kill(pid, "SIGKILL");
+    for (let i = 0; i < 100 && startTicks(pid); i++) await sleep(20);
+    // Simulate torn ENOSPC trailing line in history.jsonl while state.json is stuck at "blocked".
+    appendFileSync(join(path, "history.jsonl"), '{"id":"torn-oom","type":"response_item"');
+    expect(object(parse(readFileSync(join(path, "state.json"), "utf8"))).status).toBe("blocked");
+
+    // 3. notification-facts immediately reports the dead interrupted session (read-only) to unstick notifications.json.
+    const deadNotice = await command(
+      home,
+      ["notification-facts", "--terminal-path", "unused"],
+      undefined,
+      configured,
+    );
+    expect(deadNotice.code, deadNotice.stderr.toString()).toBe(0);
+    const deadFact = array(object(parse(deadNotice.stdout.toString())).facts)
+      .map(object)
+      .find((entry) => entry.session_id === id);
+    expect(deadFact).toMatchObject({ status: "cancelled", lifecycle: true });
+    expect(string(deadFact?.controls)).toContain('"type":"task_aborted"');
+    expect(string(deadFact?.controls)).toContain(`"turn_id":"${turn2.id}"`);
+    // Still untouched on disk until session-open runs recovery.
+    expect(object(parse(readFileSync(join(path, "state.json"), "utf8"))).status).toBe("blocked");
+
+    // 4. Cold-start recovery via session-open (also exercising session/load via OMIT_FROM_LIST=1).
+    const recovered = await open({ KITE_FIXTURE_AGY_OMIT_FROM_LIST: "1" });
+    expect(recovered.code, recovered.stderr.toString()).toBe(0);
+    const recoveredAgent = object(object(parse(recovered.stdout.toString())).agent);
+    expect(recoveredAgent.agent_session).toEqual(ref);
+    expect(recoveredAgent.agent_status).toBe("idle");
+    pid = currentPid();
+
+    // native.json preserved; queued.json cleared and never replayed.
+    expect(object(parse(readFileSync(join(path, "native.json"), "utf8")))).toMatchObject({
+      sessionId: savedBefore.sessionId,
+      toolPermission: "default",
+    });
+    expect(parse(readFileSync(join(path, "queued.json"), "utf8"))).toEqual([]);
+    expect(readFileSync(join(home, "agy-fixture-prompts"), "utf8")).not.toContain(
+      "QUEUED_MUST_NOT_REPLAY",
+    );
+
+    // harness-history projects inline task_aborted error mentioning approval & queued message.
+    const histRes = await command(
+      home,
+      ["harness-history", "--thread", thread],
+      undefined,
+      configured,
+    );
+    expect(histRes.code, histRes.stderr.toString()).toBe(0);
+    const headerEnd = histRes.stdout.indexOf(10, histRes.stdout.indexOf(10) + 1);
+    const transcript = gunzipSync(histRes.stdout.subarray(headerEnd + 1)).toString();
+    expect(transcript).toContain('"type":"task_aborted"');
+    expect(transcript).toContain("while awaiting approval");
+    expect(transcript).toContain("1 queued message(s) were not sent");
+
+    // thread/resume delivers deduplicatable "error" notification with turnId and returns resumable "idle".
+    const events: import("@kite/protocol").RpcMessage[] = [];
+    const rpc2 = connect({ KITE_FIXTURE_AGY_OMIT_FROM_LIST: "1" }, (msg) => events.push(msg));
+    await rpc2.call("initialize", {});
+    const resumed = object(await rpc2.call("thread/resume", { threadId: thread }));
+    expect(object(resumed.thread).status).toEqual({ type: "idle" });
+    for (let i = 0; i < 50 && !events.some((e) => e.method === "error"); i++) await sleep(10);
+    const errEvent = events.find((e) => e.method === "error");
+    expect(errEvent).toBeDefined();
+    expect(object(errEvent?.params)).toMatchObject({
+      willRetry: false,
+      turnId: turn2.id,
+    });
+    const turns = array(
+      object(await rpc2.call("thread/turns/list", { threadId: thread, limit: 1 })).data,
+    ).map(object);
+    expect(turns[0]).toMatchObject({ id: turn2.id, status: "interrupted" });
+    expect(string(object(turns[0]?.error).message)).toContain("while awaiting approval");
+
+    // 5. Next turn resumes seamlessly in the SAME native Antigravity session (recovered via session/load),
+    // receives one-shot trailing <kite-recovery-context> without polluting history.jsonl, and drops it on turn 2.
+    expect(
+      object(parse(readFileSync(join(path, "state.json"), "utf8"))).recovery_context,
+    ).toMatchObject({
+      cause: "interrupted",
+      was_blocked: true,
+      discarded_queued: 1,
+    });
+    await rpc2.call("turn/start", {
+      threadId: thread,
+      model: "gemini-flash",
+      effort: "high",
+      input: [{ type: "text", text: "continue" }],
+    });
+    await waitStatus(path, "done");
+    const promptsAfterFirst = readFileSync(join(home, "agy-fixture-prompts"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => array(parse(line)).map(object));
+    const firstRecoveredPrompt = promptsAfterFirst.at(-1);
+    expect(firstRecoveredPrompt).toHaveLength(2);
+    expect(firstRecoveredPrompt?.[0]).toEqual({ type: "text", text: "continue" });
+    expect(string(firstRecoveredPrompt?.[1]?.text)).toContain("<kite-recovery-context>");
+    expect(string(firstRecoveredPrompt?.[1]?.text)).toContain("pending a user permission decision");
+    expect(string(firstRecoveredPrompt?.[1]?.text)).toContain("1 queued follow-up message(s)");
+    expect(
+      object(parse(readFileSync(join(path, "state.json"), "utf8"))).recovery_context,
+    ).toBeUndefined();
+    const historyAfter = readFileSync(join(path, "history.jsonl"), "utf8");
+    expect(historyAfter).toContain("Restored true gemini-flash high default");
+    expect(historyAfter).not.toContain("<kite-recovery-context>");
+    const methodsAfterLoad = readFileSync(join(home, "agy-fixture-methods"), "utf8");
+    expect(methodsAfterLoad.match(/^session\/new$/gm)).toHaveLength(1);
+    expect(methodsAfterLoad).toContain("session/load");
+    const resumesBefore = methodsAfterLoad.match(/^session\/resume$/gm)?.length ?? 0;
+
+    // Subsequent clean turn MUST NOT re-inject <kite-recovery-context>.
+    await rpc2.call("turn/start", {
+      threadId: thread,
+      model: "gemini-flash",
+      effort: "high",
+      input: [{ type: "text", text: "diff" }],
+    });
+    await waitStatus(path, "done");
+    const promptsAfterSecond = readFileSync(join(home, "agy-fixture-prompts"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => array(parse(line)).map(object));
+    expect(promptsAfterSecond.at(-1)).toEqual([{ type: "text", text: "diff" }]);
+
+    // 5b. Exercise standard session/resume recovery (session still in session/list, without OMIT_FROM_LIST).
+    const turn4 = object(
+      object(
+        await rpc2.call("turn/start", {
+          threadId: thread,
+          model: "gemini-flash",
+          effort: "high",
+          input: [{ type: "text", text: "approve" }],
+        }),
+      ).turn,
+    );
+    await waitStatus(path, "blocked");
+    rpc2.close();
+    process.kill(pid, "SIGKILL");
+    for (let i = 0; i < 100 && startTicks(pid); i++) await sleep(20);
+    const recoveredResume = await open();
+    expect(recoveredResume.code, recoveredResume.stderr.toString()).toBe(0);
+    expect(object(object(parse(recoveredResume.stdout.toString())).agent).agent_status).toBe(
+      "idle",
+    );
+    pid = currentPid();
+    const rpc3 = connect();
+    await rpc3.call("initialize", {});
+    const turnsAfterResume = array(
+      object(await rpc3.call("thread/turns/list", { threadId: thread, limit: 1 })).data,
+    ).map(object);
+    expect(turnsAfterResume[0]).toMatchObject({ id: turn4.id, status: "interrupted" });
+    await rpc3.call("turn/start", {
+      threadId: thread,
+      model: "gemini-flash",
+      effort: "high",
+      input: [{ type: "text", text: "continue" }],
+    });
+    await waitStatus(path, "done");
+    const methodsAfterResume = readFileSync(join(home, "agy-fixture-methods"), "utf8");
+    expect(methodsAfterResume.match(/^session\/new$/gm)).toHaveLength(1);
+    expect(methodsAfterResume.match(/^session\/resume$/gm)?.length ?? 0).toBe(resumesBefore + 1);
+    rpc3.close();
+
+    // 6. Fail-closed guard: if recorded PID is still alive without owner.sock, session-open MUST fail.
+    process.kill(pid, "SIGTERM");
+    for (let i = 0; i < 100 && startTicks(pid); i++) await sleep(20);
+    liveDecoy = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000);"], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const decoyTicks = startTicks(liveDecoy.pid);
+    check(decoyTicks, "decoy process ticks unavailable");
+    writeFileSync(
+      join(path, "state.json"),
+      JSON.stringify({
+        protocol: 2,
+        status: "working",
+        revision: 99,
+        pid: liveDecoy.pid,
+        start_ticks: decoyTicks,
+        turn_id: "turn-alive-guard",
+      }),
+    );
+    const blockedByLive = await open();
+    expect(blockedByLive.code).toBe(1);
+    expect(blockedByLive.stderr.toString()).toContain("existing harness owner is unavailable");
+    liveDecoy.kill("SIGKILL");
+    await liveDecoy.exited;
+    liveDecoy = undefined;
+
+    // 7. Fail-closed guard: genuinely missing Antigravity native context still fails cold-start after recovery.
+    rmSync(join(home, "agy-fixture-session"));
+    const missingNative = await open({ KITE_FIXTURE_AGY_OMIT_FROM_LIST: "1" });
+    expect(missingNative.code).not.toBe(0);
+  } finally {
+    for (const rpc of rpcs) rpc.close();
+    if (liveDecoy && liveDecoy.exitCode === null) {
+      liveDecoy.kill("SIGKILL");
+      await liveDecoy.exited;
+    }
+    if (startTicks(pid)) process.kill(pid, "SIGKILL");
+  }
+}, 20_000);
+
+for (const provider of ["ply", "dsh"] as const) {
+  test(`${provider} recovers cleanly from SIGKILL mid-turn with torn history and queued input`, async () => {
+    const home = fresh(),
+      id = (provider === "ply" ? "1" : "2").repeat(32),
+      health = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: () => Response.json({ data: [{ id: "fixture-model" }] }),
+      });
+    const upper = provider.toUpperCase(),
+      extra: NodeJS.ProcessEnv = {
+        DEEPSEEK_API_KEY: "owned-fixture",
+        [`KITE_ENABLE_${upper}`]: "1",
+        [`KITE_${upper}_COMMAND`]: JSON.stringify([process.execPath, fixture, provider]),
+        [`KITE_${upper}_MODEL`]: "fixture-model",
+        [`KITE_${upper}_PROVIDER`]: "fixture",
+        [`KITE_${upper}_HEALTH_URL`]: `http://127.0.0.1:${health.port}/models`,
+      };
+    let ownerPid: number | undefined;
+    const rpcs: RpcProcess[] = [];
+    try {
+      expect(
+        (
+          await command(
+            home,
+            ["catalog-write"],
+            JSON.stringify({ version: 1, revision: 0, sessions: [row(id, provider)] }),
+          )
+        ).code,
+      ).toBe(0);
+      const open = () =>
+        command(home, ["session-open", "--id", id, "--terminal-path", "unused"], undefined, extra);
+      const opened = await open();
+      expect(opened.code, opened.stderr.toString()).toBe(0);
+      const agent = object(object(parse(opened.stdout.toString())).agent);
+      const thread = string(object(agent.agent_session).value);
+      const path = join(home, "harnesses", thread);
+      ownerPid = Number(object(parse(readFileSync(join(path, "state.json"), "utf8"))).pid);
+
+      const rpc1 = new RpcProcess(
+        [process.execPath, cli, "proxy", "--pane", `kite-harness-${thread}`],
+        home,
+        () => {},
+        () => {},
+        env(home, extra),
+      );
+      rpcs.push(rpc1);
+      await rpc1.call("initialize", {});
+      const model = string(object(array(object(await rpc1.call("model/list", {})).data)[0]).model);
+      const blockedTurn = object(
+        object(
+          await rpc1.call("turn/start", {
+            threadId: thread,
+            model,
+            effort: "high",
+            input: [{ type: "text", text: "wait then approve" }],
+          }),
+        ).turn,
+      );
+      await waitStatus(path, "blocked");
+      await rpc1.call("turn/start", {
+        threadId: thread,
+        model,
+        effort: "high",
+        input: [{ type: "text", text: "QUEUED_PRE_CRASH_NEVER_REPLAY" }],
+      });
+      rpc1.close();
+
+      // SIGKILL owner mid-turn and corrupt tail of history.jsonl.
+      process.kill(ownerPid, "SIGKILL");
+      for (let i = 0; i < 100 && startTicks(ownerPid); i++) await sleep(20);
+      appendFileSync(join(path, "history.jsonl"), '{"id":"torn-line"');
+
+      // Reopen recovers without bricking, clears queued.json, preserves native.json, and continues same session.
+      const reopened = await open();
+      expect(reopened.code, reopened.stderr.toString()).toBe(0);
+      const reopenedAgent = object(object(parse(reopened.stdout.toString())).agent);
+      expect(reopenedAgent.pane_id).toBe(agent.pane_id);
+      expect(reopenedAgent.agent_status).toBe("idle");
+      ownerPid = Number(object(parse(readFileSync(join(path, "state.json"), "utf8"))).pid);
+      expect(parse(readFileSync(join(path, "queued.json"), "utf8"))).toEqual([]);
+
+      const rpc2 = new RpcProcess(
+        [process.execPath, cli, "proxy", "--pane", `kite-harness-${thread}`],
+        home,
+        () => {},
+        () => {},
+        env(home, extra),
+      );
+      rpcs.push(rpc2);
+      await rpc2.call("initialize", {});
+      const turns = array(
+        object(await rpc2.call("thread/turns/list", { threadId: thread, limit: 1 })).data,
+      ).map(object);
+      expect(turns[0]).toMatchObject({ id: blockedTurn.id, status: "interrupted" });
+
+      await rpc2.call("turn/start", {
+        threadId: thread,
+        model,
+        effort: "high",
+        input: [{ type: "text", text: "post-recovery prompt" }],
+      });
+      await waitStatus(path, "done");
+      const firstRows = readFileSync(join(path, "history.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => object(parse(line)));
+      // User history row is clean (never polluted with <kite-recovery-context>),
+      // while native fixture echo proves Ply/DSH received the trailing one-shot recovery block on turn 1.
+      const userRows = firstRows.filter(
+        (entry) =>
+          entry.type === "response_item" &&
+          object(entry.payload).type === "message" &&
+          object(entry.payload).role === "user",
+      );
+      expect(JSON.stringify(userRows)).toContain("post-recovery prompt");
+      expect(JSON.stringify(userRows)).not.toContain("<kite-recovery-context>");
+      const assistantAfterFirst = firstRows.findLast(
+        (entry) =>
+          entry.type === "response_item" &&
+          object(entry.payload).type === "message" &&
+          object(entry.payload).role === "assistant",
+      );
+      expect(JSON.stringify(assistantAfterFirst)).toContain("<kite-recovery-context>");
+      expect(
+        object(parse(readFileSync(join(path, "state.json"), "utf8"))).recovery_context,
+      ).toBeUndefined();
+
+      // Turn 2 after recovery MUST NOT re-inject <kite-recovery-context>.
+      await rpc2.call("turn/start", {
+        threadId: thread,
+        model,
+        effort: "high",
+        input: [{ type: "text", text: "second clean prompt" }],
+      });
+      await waitStatus(path, "done");
+      const secondRows = readFileSync(join(path, "history.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => object(parse(line)));
+      const assistantAfterSecond = secondRows.findLast(
+        (entry) =>
+          entry.type === "response_item" &&
+          object(entry.payload).type === "message" &&
+          object(entry.payload).role === "assistant",
+      );
+      expect(JSON.stringify(assistantAfterSecond)).toContain("second clean prompt");
+      expect(JSON.stringify(assistantAfterSecond)).not.toContain("<kite-recovery-context>");
+
+      const history = readFileSync(join(path, "history.jsonl"), "utf8");
+      expect(history).toContain("post-recovery prompt");
+      expect(history).toContain('"type":"task_aborted"');
+      expect(history).not.toContain("native-2:QUEUED_PRE_CRASH_NEVER_REPLAY");
+      expect(history).not.toContain('"id":"torn-line"');
+    } finally {
+      for (const rpc of rpcs) rpc.close();
+      if (ownerPid && startTicks(ownerPid)) process.kill(ownerPid, "SIGKILL");
+      health.stop(true);
+    }
+  }, 15_000);
+}

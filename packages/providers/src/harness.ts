@@ -32,6 +32,13 @@ import {
   startTicks,
 } from "@kite/runtime";
 import { listening, nativeModelId, requestJson } from "@kite/runtime/socket";
+import {
+  hasLiveHarnessProcess,
+  isRecordedOwnerLive,
+  readStateFile,
+  recoverInterruptedHarness,
+  socketListening,
+} from "./harness-recovery";
 import { historyRows } from "./managed-history";
 import { connectNative } from "./native";
 export const HARNESS_STARTUP_TIMEOUT_EXIT = 124;
@@ -423,42 +430,6 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
   const conf = configuration(record.provider),
     thread = reference?.value ?? newHarnessThread(record.id),
     path = privateDir(harnessDirectory(thread));
-  if (await listening(join(path, "owner.sock"))) {
-    const info = harnessInfo(readJson(join(path, "session.json")));
-    check(
-      info.id === record.id && info.provider === record.provider && info.thread === thread,
-      "harness identity mismatch",
-    );
-    const state = object(readJson(join(path, "state.json")));
-    if (state.protocol === 2) return harnessAgent(info, state);
-    check(
-      !["working", "blocked"].includes(String(state.status)),
-      "legacy harness turn is active; finish it before migration",
-    );
-    const pid = Number(state.pid),
-      ticks = string(state.start_ticks);
-    check(startTicks(pid) === ticks, "harness owner identity changed");
-    const argv = processArgv(pid);
-    check(
-      argv.includes(thread) &&
-        argv.some((arg) => basename(arg).startsWith("kite_harness_runtime.")),
-      "legacy owner identity mismatch",
-    );
-    process.kill(pid, "SIGTERM");
-    for (let i = 0; i < 80 && startTicks(pid) === ticks; i++) await sleep(50);
-    check(startTicks(pid) !== ticks, "legacy owner did not stop");
-  }
-  if (existsSync(join(path, "state.json"))) {
-    const old = object(readJson(join(path, "state.json")));
-    check(
-      typeof old.pid !== "number" || startTicks(old.pid) !== old.start_ticks,
-      "existing harness owner is unavailable; inspect it before restoring",
-    );
-    check(
-      !["working", "blocked"].includes(String(old.status)),
-      "harness owner was interrupted; inspect history before restoring",
-    );
-  }
   const info: HarnessInfo = {
     id: record.id,
     thread,
@@ -467,7 +438,62 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
     title: record.title,
     ...conf,
   };
-  atomic(join(path, "session.json"), info);
+  const existing = await locked(join(path, "owner.lock"), async (): Promise<ObjectValue | null> => {
+    if (await socketListening(join(path, "owner.sock"))) {
+      const savedInfo = harnessInfo(readJson(join(path, "session.json")));
+      check(
+        savedInfo.id === record.id &&
+          savedInfo.provider === record.provider &&
+          savedInfo.thread === thread,
+        "harness identity mismatch",
+      );
+      const state = object(readJson(join(path, "state.json")));
+      if (state.protocol === 2) return harnessAgent(savedInfo, state);
+      check(
+        !["working", "blocked"].includes(String(state.status)),
+        "legacy harness turn is active; finish it before migration",
+      );
+      const pid = Number(state.pid),
+        ticks = string(state.start_ticks);
+      check(startTicks(pid) === ticks, "harness owner identity changed");
+      const argv = processArgv(pid);
+      check(
+        argv.includes(thread) &&
+          argv.some((arg) => basename(arg).startsWith("kite_harness_runtime.")),
+        "legacy owner identity mismatch",
+      );
+      process.kill(pid, "SIGTERM");
+      for (let i = 0; i < 80 && startTicks(pid) === ticks; i++) await sleep(50);
+      check(startTicks(pid) !== ticks, "legacy owner did not stop");
+    }
+    const sessionFile = join(path, "session.json");
+    if (existsSync(sessionFile)) {
+      const savedInfo = harnessInfo(readJson(sessionFile));
+      check(
+        savedInfo.id === record.id &&
+          savedInfo.provider === record.provider &&
+          savedInfo.thread === thread,
+        "harness identity mismatch",
+      );
+    }
+    const stateFile = readStateFile(path);
+    if (stateFile.exists) {
+      const ownerAlive =
+        stateFile.valid && stateFile.value
+          ? isRecordedOwnerLive(stateFile.value, thread)
+          : hasLiveHarnessProcess(thread);
+      check(!ownerAlive, "existing harness owner is unavailable; inspect it before restoring");
+    } else if (existsSync(join(path, "history.jsonl")) || existsSync(join(path, "queued.json"))) {
+      check(
+        !hasLiveHarnessProcess(thread),
+        "existing harness owner is unavailable; inspect it before restoring",
+      );
+    }
+    await recoverInterruptedHarness(path, stateFile);
+    atomic(sessionFile, info);
+    return null;
+  });
+  if (existing) return existing;
   let command = selfCommand("harness-owner", thread);
   const budgeted = process.env.KITE_AGENT_RESOURCE_CONTROL === "1";
   if (budgeted) command = budgetCommand(`kite-harness-${thread}`, command);
@@ -487,7 +513,7 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
       child.exitCode === null && child.signalCode === null,
       "harness owner initialization failed",
     );
-    if (await listening(join(path, "owner.sock"))) {
+    if (await socketListening(join(path, "owner.sock"))) {
       if (budgeted) {
         const ticks = startTicks(child.pid);
         check(ticks, "harness owner exited");

@@ -16,6 +16,12 @@ import { within } from "./acp-backend";
 import { delegatedInteraction, recentTurns } from "./acp-state";
 import { backendRpc, readRegistry, registryPath } from "./codex";
 import { harnessDirectory, harnessInfo } from "./harness";
+import {
+  hasLiveHarnessProcess,
+  isRecordedOwnerLive,
+  readStateFile,
+  socketListening,
+} from "./harness-recovery";
 
 export async function ownerPresent(record: SessionRecord): Promise<boolean> {
   if (record.provider === "codex") {
@@ -33,10 +39,7 @@ export async function ownerPresent(record: SessionRecord): Promise<boolean> {
     return true;
   }
   if (!record.reference) return false;
-  const path = harnessDirectory(record.reference.value),
-    statePath = join(path, "state.json");
-  check(existsSync(statePath), "managed owner state unavailable");
-  const state = object(readJson(statePath));
+  const path = harnessDirectory(record.reference.value);
   const info = harnessInfo(readJson(join(path, "session.json")));
   check(
     info.id === record.id &&
@@ -44,11 +47,23 @@ export async function ownerPresent(record: SessionRecord): Promise<boolean> {
       info.provider === record.provider,
     "managed owner identity changed",
   );
-  check(
-    typeof state.pid === "number" && typeof state.start_ticks === "string",
-    "invalid managed owner record",
-  );
-  return startTicks(state.pid) === state.start_ticks;
+  const stateFile = readStateFile(path);
+  if (!stateFile.exists) {
+    check(!(await socketListening(join(path, "owner.sock"))), "managed owner state unavailable");
+    check(!hasLiveHarnessProcess(record.reference.value), "managed owner state unavailable");
+    return false;
+  }
+  if (
+    !stateFile.valid ||
+    !stateFile.value ||
+    typeof stateFile.value.pid !== "number" ||
+    typeof stateFile.value.start_ticks !== "string"
+  ) {
+    check(!(await socketListening(join(path, "owner.sock"))), "invalid managed owner record");
+    check(!hasLiveHarnessProcess(record.reference.value), "invalid managed owner record");
+    return false;
+  }
+  return isRecordedOwnerLive(stateFile.value, record.reference.value);
 }
 
 export const terminalState = (status: string): RemoteSessionState =>
@@ -67,30 +82,43 @@ export async function inspectOwner(record: SessionRecord): Promise<OwnerStatus> 
   if (!present && record.archived) return { state: "released" };
   const previous = recentTurns(record)[0];
   if (record.reference?.source === "kite:harness") {
-    const state = object(readJson(join(harnessDirectory(record.reference.value), "state.json")));
-    const id = optionalString(state.turn_id);
-    const status = optionalString(state.status);
-    const pending = present ? delegatedInteraction(record) : undefined;
-    if (present && ["working", "blocked"].includes(status)) {
-      check(id, "managed active turn identity unavailable");
-      return {
-        state:
-          pending?.kind === "question"
-            ? "waiting_question"
-            : status === "blocked"
-              ? "waiting_approval"
-              : "working",
-        activeTurnId: id,
-      };
+    const stateFile = readStateFile(harnessDirectory(record.reference.value));
+    if (!stateFile.exists || !stateFile.valid || !stateFile.value) {
+      check(!present, "managed owner state unavailable");
+    } else {
+      const state = stateFile.value;
+      const id = optionalString(state.turn_id);
+      const status = optionalString(state.status);
+      const pending = present ? delegatedInteraction(record) : undefined;
+      if (present && ["working", "blocked"].includes(status)) {
+        check(id, "managed active turn identity unavailable");
+        return {
+          state:
+            pending?.kind === "question"
+              ? "waiting_question"
+              : status === "blocked"
+                ? "waiting_approval"
+                : "working",
+          activeTurnId: id,
+        };
+      }
+      check(
+        ["working", "blocked", "failed", "idle", "done", "cancelled"].includes(status),
+        "managed owner status unavailable",
+      );
+      const savedLast = optionalString(state.last_turn_status);
+      const last =
+        status === "done"
+          ? "completed"
+          : status === "cancelled"
+            ? "interrupted"
+            : status === "idle"
+              ? savedLast === "completed" || savedLast === "failed" || savedLast === "interrupted"
+                ? savedLast
+                : undefined
+              : "failed";
+      if (last && id) return { state: terminalState(last), lastTurnId: id, lastTurnStatus: last };
     }
-    check(
-      ["working", "blocked", "failed", "idle", "done", "cancelled"].includes(status),
-      "managed owner status unavailable",
-    );
-    const last =
-      status === "done" ? "completed" : status === "cancelled" ? "interrupted" : "failed";
-    if (status !== "idle" && id)
-      return { state: terminalState(last), lastTurnId: id, lastTurnStatus: last };
   } else if (record.provider === "codex" && present && record.reference && record.pane_id) {
     const threadId = record.reference.value;
     const thread = object(

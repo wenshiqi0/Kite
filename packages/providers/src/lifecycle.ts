@@ -76,6 +76,13 @@ import {
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
 import { type SessionTerminator, sessionTerminators } from "./deletion";
 import { harnessAgents, harnessDirectory, harnessInfo } from "./harness";
+import {
+  inspectHistoryTail,
+  isRecordedOwnerLive,
+  readStateFile,
+  sanitizeErrorObject,
+  socketListening,
+} from "./harness-recovery";
 import { historyFiles, questionRecords } from "./history";
 import { pruneRetiredOwner, sessionForUpdate } from "./retired-owner";
 import { codexSubagents } from "./subagents";
@@ -786,13 +793,16 @@ function replaceManagedTerminalControl(
   controls: string,
   turnId: string,
   status: "done" | "failed" | "cancelled",
+  error?: unknown,
 ): string {
+  const sanitizedError = status !== "done" ? sanitizeErrorObject(error, 512) : undefined;
   const terminal = JSON.stringify({
     type: "event_msg",
     payload: {
       type: status === "cancelled" ? "task_aborted" : "task_complete",
       turn_id: turnId,
       failed: status !== "done",
+      ...(sanitizedError ? { error: sanitizedError } : {}),
     },
   });
   const kept = controls.split("\n").filter((line) => {
@@ -1048,6 +1058,66 @@ export async function notificationFacts(binary: string, forSessions = false): Pr
         /* stale direct Codex owner */
       }
     }
+    if (
+      !agent &&
+      !forSessions &&
+      record.reference?.source === "kite:harness" &&
+      isManagedProvider(record.reference.agent)
+    ) {
+      try {
+        const ref = record.reference;
+        const dir = harnessDirectory(ref.value);
+        const stateFile = readStateFile(dir);
+        const state = stateFile.valid ? stateFile.value : undefined;
+        const stateStatus = state ? optionalString(state.status) : "";
+        if (
+          state &&
+          (stateStatus === "working" ||
+            stateStatus === "blocked" ||
+            state.interrupted_recovery === true)
+        ) {
+          const info = harnessInfo(readJson(join(dir, "session.json")));
+          if (
+            info.id === record.id &&
+            info.thread === ref.value &&
+            info.provider === record.provider &&
+            !isRecordedOwnerLive(state, ref.value) &&
+            !(await socketListening(join(dir, "owner.sock")))
+          ) {
+            let turnId = optionalString(state.turn_id);
+            if (!turnId) {
+              const tail = inspectHistoryTail(join(dir, "history.jsonl"));
+              if (tail.lastBoundary?.type === "task_started") {
+                turnId = tail.lastBoundary.turnId;
+              }
+            }
+            const controls = turnId
+              ? replaceManagedTerminalControl("", turnId, "cancelled", state.last_error)
+              : "";
+            const revision =
+              typeof state.revision === "number" && Number.isSafeInteger(state.revision)
+                ? state.revision + 1
+                : 1;
+            facts.push({
+              session_id: record.id,
+              title: [...record.title].slice(0, 160).join(""),
+              source: `kite-harness-${ref.value}:${sha256(JSON.stringify(ref))}`,
+              status: "cancelled",
+              revision,
+              thread: ref.value,
+              controls,
+              controls_known: false,
+              lifecycle: true,
+              ...(record.delegation ? { delegation: json(record.delegation) } : {}),
+              ...(record.handoff ? { handoff: json(record.handoff) } : {}),
+            });
+          }
+        }
+      } catch {
+        /* ignore unreadable harness state during passive notification scan */
+      }
+      continue;
+    }
     if (!agent || agent.launch_pending) continue;
     let pending = delegatedInteraction(record);
     const reference = record.reference;
@@ -1060,12 +1130,25 @@ export async function notificationFacts(binary: string, forSessions = false): Pr
         if (existsSync(historyPath)) controls = (await questionRecords(historyPath)).toString();
         const state = object(readJson(join(dir, "state.json")));
         const stateStatus = String(state.status);
-        if (
-          typeof state.turn_id === "string" &&
-          state.turn_id &&
-          (stateStatus === "done" || stateStatus === "failed" || stateStatus === "cancelled")
-        ) {
-          controls = replaceManagedTerminalControl(controls, state.turn_id, stateStatus);
+        const terminalStatus: "done" | "failed" | "cancelled" | undefined =
+          stateStatus === "done" || stateStatus === "failed" || stateStatus === "cancelled"
+            ? stateStatus
+            : stateStatus === "idle"
+              ? state.last_turn_status === "completed"
+                ? "done"
+                : state.last_turn_status === "failed"
+                  ? "failed"
+                  : state.last_turn_status === "interrupted"
+                    ? "cancelled"
+                    : undefined
+              : undefined;
+        if (typeof state.turn_id === "string" && state.turn_id && terminalStatus) {
+          controls = replaceManagedTerminalControl(
+            controls,
+            state.turn_id,
+            terminalStatus,
+            state.last_error,
+          );
         }
       } catch {
         known = false;

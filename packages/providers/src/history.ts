@@ -5,6 +5,7 @@ import {
   openSync,
   readSync,
   realpathSync,
+  rmSync,
   statSync,
 } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -312,6 +313,14 @@ function encodeControls(rows: ObjectValue[]): Buffer {
   return result;
 }
 
+export async function invalidateQuestionCache(file: string): Promise<void> {
+  if (!existsSync(file)) return;
+  const cache = join(privateDir(join(stateDir(), "history")), `${sha256(realpathSync(file))}.json`);
+  await locked(`${cache}.lock`, () => {
+    rmSync(cache, { force: true });
+  });
+}
+
 export async function questionRecords(file: string): Promise<Buffer> {
   const cache = join(privateDir(join(stateDir(), "history")), `${sha256(realpathSync(file))}.json`);
   return locked(`${cache}.lock`, () => {
@@ -321,7 +330,7 @@ export async function questionRecords(file: string): Promise<Buffer> {
       const size = Number(stat.size);
       const reader = new HistoryReader(fd, size);
       const stamp = `${stat.mtimeNs}:${stat.ctimeNs}`;
-      const identity = { version: 6, device: String(stat.dev), inode: String(stat.ino) };
+      const identity = { version: 7, device: String(stat.dev), inode: String(stat.ino) };
       let offset = 0,
         rows: ObjectValue[] = [];
       if (existsSync(cache)) {
@@ -374,7 +383,7 @@ export async function questionRecords(file: string): Promise<Buffer> {
               payload: {
                 type: p.type,
                 turn_id: String(p.turn_id || row.start),
-                failed: p.error != null,
+                failed: p.failed === true || p.error != null,
               },
             };
             keep = true;
