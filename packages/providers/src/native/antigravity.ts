@@ -1,3 +1,5 @@
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import {
   array,
   check,
@@ -31,6 +33,7 @@ const USAGE_TIMEOUT_MS = 20_000;
 const SKIP_PERMISSIONS = "--dangerously-skip-permissions";
 const COMMAND_WAIT_MS = 400;
 const MAX_COMMANDS = 512;
+const MCP_OUTPUT_PREVIEW_BYTES = 16 * 1024;
 const THINKING_LEVEL_ORDER = new Map(
   ["low", "medium", "high", "xhigh", "max"].map((level, index) => [level, index]),
 );
@@ -105,6 +108,126 @@ export function promptForAntigravity(blocks: NativeBlock[]): NativeBlock[] {
   return promptWithSkills(blocks).map((block) =>
     block.type === "text" ? { ...block, text: unwrapQuestionReply(block.text) } : block,
   );
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
+function trimIncompleteUtf8(buf: Buffer): Buffer {
+  const end = buf.length;
+  let index = end - 1;
+  while (index >= 0 && index >= end - 4) {
+    const byte = buf[index];
+    if (byte === undefined || (byte & 0xc0) !== 0x80) break;
+    index--;
+  }
+  if (index < 0) return buf;
+  const lead = buf[index];
+  if (lead === undefined) return buf;
+  const expected =
+    (lead & 0x80) === 0
+      ? 1
+      : (lead & 0xe0) === 0xc0
+        ? 2
+        : (lead & 0xf0) === 0xe0
+          ? 3
+          : (lead & 0xf8) === 0xf0
+            ? 4
+            : 1;
+  return index + expected > end ? buf.subarray(0, index) : buf;
+}
+
+function spilledToolOutputPath(block: ObjectValue): string | undefined {
+  if (block.type !== "resource_link") return undefined;
+  const uri = optionalString(block.uri).trim();
+  if (!uri.startsWith("file:")) return undefined;
+  let path: string;
+  try {
+    path = fileURLToPath(uri);
+  } catch {
+    return undefined;
+  }
+  const name = optionalString(block.name || block.title).trim();
+  if (
+    name === "mcp_tool_output" ||
+    /(?:^|\/)\.system_generated\/steps\/\d+\/output\.txt$/i.test(path.replaceAll("\\", "/"))
+  ) {
+    return path;
+  }
+  return undefined;
+}
+
+function previewSpilledToolOutput(
+  filePath: string,
+  name: string,
+  maxBytes = MCP_OUTPUT_PREVIEW_BYTES,
+): ObjectValue {
+  try {
+    const fd = openSync(filePath, "r");
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile()) {
+        return {
+          type: "text",
+          text: `[MCP tool output unavailable (${name || "output"}): ${filePath}]`,
+          _kite_literal: true,
+        };
+      }
+      if (info.size === 0) return { type: "text", text: "", _kite_literal: true };
+      const limit = Math.min(info.size, maxBytes);
+      const buffer = Buffer.allocUnsafe(limit);
+      let offset = 0;
+      while (offset < limit) {
+        const read = readSync(fd, buffer, offset, limit - offset, offset);
+        if (read <= 0) break;
+        offset += read;
+      }
+      const chunk = buffer.subarray(0, offset);
+      if (chunk.includes(0)) {
+        return {
+          type: "text",
+          text: `[MCP tool output (binary, ${formatByteSize(info.size)}): ${filePath}]`,
+          _kite_literal: true,
+        };
+      }
+      if (info.size > offset) {
+        const safe = trimIncompleteUtf8(chunk);
+        const preview = safe.toString("utf8");
+        return {
+          type: "text",
+          text: `${preview}\n\n[output truncated: showing first ${formatByteSize(safe.length)} of ${formatByteSize(info.size)}; full file: ${filePath}]`,
+          _kite_literal: true,
+        };
+      }
+      return { type: "text", text: chunk.toString("utf8"), _kite_literal: true };
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return {
+      type: "text",
+      text: `[MCP tool output unavailable (${name || "output"}): ${filePath}]`,
+      _kite_literal: true,
+    };
+  }
+}
+
+export function projectAntigravityToolContent(
+  blocks: ObjectValue[],
+  maxBytes = MCP_OUTPUT_PREVIEW_BYTES,
+): ObjectValue[] {
+  return blocks.map((block) => {
+    const spilled = spilledToolOutputPath(block);
+    if (!spilled) return block;
+    return previewSpilledToolOutput(
+      spilled,
+      optionalString(block.name || block.title).trim(),
+      maxBytes,
+    );
+  });
 }
 
 function promptWithSkills(blocks: NativeBlock[]): NativeBlock[] {
@@ -602,6 +725,9 @@ export class Antigravity extends AcpAdapter {
     super.readConfig(value);
     this.currentModel = this.setting("model")?.currentValue ?? "";
     this.currentEffort = this.setting("thought_level")?.currentValue ?? "";
+  }
+  protected override toolContent(value: Json | undefined): ObjectValue[] {
+    return projectAntigravityToolContent(super.toolContent(value));
   }
   protected override permissionTool(tool: ObjectValue): ObjectValue {
     const input = optionalObject(tool.rawInput);

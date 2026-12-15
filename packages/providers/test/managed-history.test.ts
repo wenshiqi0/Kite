@@ -10,9 +10,12 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { type ObjectValue, object, parse, type SessionRecord, string } from "@kite/protocol";
+import { lines as readLines } from "@kite/runtime";
 import { historyTurn } from "../src/acp-history";
 import { catalogWrite } from "../src/catalog";
 import { sessionHandoffBrief } from "../src/handoff";
@@ -235,4 +238,86 @@ test("a failed final write releases the live turn and retries only its history",
   owner["retryTerminal"]();
   expect(historyTurn(record, "t")).toMatchObject({ reply: "retained", lastTurnStatus: "failed" });
   expect(lines()).toHaveLength(3);
+});
+
+test("streamed owner lifecycle emits item/started, deltas, item/completed and replays active stream on thread/resume", async () => {
+  const sockPath = join(path, "resume-stream.sock");
+  const server = createServer((socket) => owner.attach(socket));
+  await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+  const connectClient = async () => {
+    const socket = createConnection(sockPath);
+    await new Promise<void>((resolve, reject) => {
+      socket.once("connect", resolve);
+      socket.once("error", reject);
+    });
+    const received: ObjectValue[] = [];
+    void (async () => {
+      try {
+        for await (const line of readLines(
+          Readable.toWeb(socket) as ReadableStream<Uint8Array>,
+          1024 * 1024,
+        )) {
+          received.push(object(parse(line)));
+        }
+      } catch {
+        /* socket closed on teardown */
+      }
+    })();
+    const send = (msg: ObjectValue) => socket.write(`${JSON.stringify(msg)}\n`);
+    return { socket, received, send };
+  };
+
+  const clientA = await connectClient();
+  const clientB = await connectClient();
+  try {
+    // Emit initial streamed chunks while clientA is attached (before clientB calls thread/resume).
+    update("Hello ", "Hello ", "reply-1");
+    await Bun.sleep(20);
+    expect(clientA.received.map((m) => m.method)).toEqual([
+      "item/started",
+      "item/agentMessage/delta",
+    ]);
+
+    // Mid-stream observer reconnects via thread/resume: only clientB receives turn/started + item/started prefix.
+    const aCountBeforeResume = clientA.received.length;
+    clientB.received.length = 0;
+    clientB.send({ id: "r1", method: "thread/resume", params: { threadId: thread } });
+    for (let i = 0; i < 50 && !clientB.received.some((m) => m.id === "r1"); i++)
+      await Bun.sleep(10);
+
+    expect(clientA.received).toHaveLength(aCountBeforeResume);
+    expect(clientB.received.map((m) => m.method ?? "reply")).toEqual([
+      "turn/started",
+      "item/started",
+      "reply",
+    ]);
+    expect(object(object(clientB.received[1]?.params).item)).toMatchObject({
+      type: "agentMessage",
+      text: "Hello ",
+    });
+
+    // Subsequent delta and turn completion reach both clients cleanly.
+    update("Hello world", "world", "reply-1");
+    owner["finish"]("t", "completed");
+    for (let i = 0; i < 50 && !clientB.received.some((m) => m.method === "turn/completed"); i++)
+      await Bun.sleep(10);
+
+    expect(clientB.received.map((m) => m.method ?? "reply")).toEqual([
+      "turn/started",
+      "item/started",
+      "reply",
+      "item/agentMessage/delta",
+      "item/completed",
+      "turn/completed",
+    ]);
+    const completed = clientB.received.find((m) => m.method === "item/completed");
+    expect(object(object(completed?.params).item)).toMatchObject({
+      type: "agentMessage",
+      text: "Hello world",
+    });
+  } finally {
+    clientA.socket.destroy();
+    clientB.socket.destroy();
+    server.close();
+  }
 });
