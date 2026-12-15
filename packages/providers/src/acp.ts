@@ -380,6 +380,7 @@ export class KiteAcp implements AcpConnection {
             controlMethods: this.options.placement
               ? [...ACP_CONTROL_METHODS, ACP_PLACEMENT_METHOD]
               : ACP_CONTROL_METHODS,
+            workspaces: [...this.control.paths.configuredRoots()],
             newSessionProviders: [...(this.options.newSessionProviders ?? CHAT_PROVIDERS)],
             resumedSessionProviders: [...CHAT_PROVIDERS],
           },

@@ -783,6 +783,8 @@ test("MCP keeps status and cancel available during multi-peer waits and closes l
   const created: ObjectValue[] = [];
   const answered: ObjectValue[] = [];
   const waits: (() => void)[] = [];
+  const listed: ObjectValue[] = [];
+  const reads: ObjectValue[] = [];
   let waiting = 0,
     closed = 0;
   const serve = (winner: boolean) => {
@@ -824,6 +826,14 @@ test("MCP keeps status and cancel available during multi-peer waits and closes l
             if (message.method === "session/new") {
               created.push(object(message.params));
               send({ id: requestId, result: { sessionId: id } });
+            }
+            if (message.method === "session/list") {
+              listed.push(object(message.params));
+              send({ id: requestId, result: { sessions: [] } });
+            }
+            if (message.method === "_kite/session/read") {
+              reads.push(object(message.params));
+              send({ id: requestId, result: { sessionId: id, turns: [], truncated: false } });
             }
             if (message.method === "_kite/session/wait_any") {
               waiting++;
@@ -908,6 +918,19 @@ test("MCP keeps status and cancel available during multi-peer waits and closes l
     expect(tools.find((tool) => tool.name === "kite_remote_task")?.description).toContain(
       "Deprecated. Reserved for existing automation.",
     );
+    const listSchema = object(tools.find((tool) => tool.name === "kite_session_list")?.inputSchema);
+    expect(object(listSchema.properties)).toHaveProperty("query");
+    const readSchema = object(tools.find((tool) => tool.name === "kite_session_read")?.inputSchema);
+    expect(object(readSchema.properties)).toHaveProperty("recentTurns");
+    call(16, "kite_session_list", { peer: "b", includeArchived: true, query: "mcap #792" });
+    call(17, "kite_session_read", { peer: "b", sessionId: id, recentTurns: 6, maxBytes: 32768 });
+    await until(() => responses.has(16) && responses.has(17));
+    expect(object(responses.get(16)).isError).toBe(false);
+    expect(object(responses.get(17)).isError).toBe(false);
+    expect(listed[0]).toMatchObject({
+      _meta: { kite: { includeArchived: true, query: "mcap #792" } },
+    });
+    expect(reads[0]).toMatchObject({ sessionId: id, recentTurns: 6, maxBytes: 32768 });
     const reply = { peer: "b", sessionId: id, questionId: "form", answers: ["staging"] };
     call(12, "kite_session_answer", reply);
     call(13, "kite_session_answer", { ...reply, parent: caller.managed });

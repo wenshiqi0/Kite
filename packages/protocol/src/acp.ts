@@ -4,6 +4,7 @@ export const ACP_MESSAGE_LIMIT = 2 * 1024 * 1024;
 export const ACP_QUEUE_LIMIT = 4 * 1024 * 1024;
 export const ACP_READ_LIMIT = 256 * 1024;
 export const ACP_READ_DEFAULT = 64 * 1024;
+export const ACP_READ_MAX_RECENT_TURNS = 16;
 export const ACP_MAX_CHILDREN_PER_PARENT = 16;
 export const ACP_MAX_WAIT_SESSIONS = 16;
 export const ACP_MAX_PLACEMENT_PEERS = 16;

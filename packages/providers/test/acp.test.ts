@@ -14,7 +14,9 @@ import {
 import { ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
 import { type AcpBackend, type AcpRepository, KiteAcp, kiteAcpConnector } from "../src/acp";
 import { selectModel } from "../src/acp-backend";
+import { historyRecentTurns, historyTurn } from "../src/acp-history";
 import { acpTurnSettings } from "../src/acp-owner";
+import { saveTurn } from "../src/acp-state";
 import { catalogRead } from "../src/catalog";
 
 const directories: string[] = [];
@@ -1758,4 +1760,666 @@ test("nested reviews need no human endpoint and only the immediate parent relays
   f.finish(leaf);
   f.finish(middle);
   client.close();
+});
+
+test("read-only observation exposes non-workspace and deleted-worktree sessions while writes stay confined", async () => {
+  const f = controlFixture();
+  const outside = directory();
+  const removedWorktree = join(f.root, "removed-worktree");
+  mkdirSync(removedWorktree);
+  rmSync(removedWorktree, { recursive: true, force: true });
+
+  const inWsId = "1".repeat(32);
+  const homeId = "2".repeat(32);
+  const deletedWtId = "3".repeat(32);
+  const claudeId = "4".repeat(32);
+  const missingId = "5".repeat(32);
+
+  const inWsRecord: SessionRecord = {
+    id: inWsId,
+    provider: "antigravity",
+    title: "Older workspace task",
+    preview: "completed in workspace",
+    cwd: f.root,
+    archived: false,
+    created_ms: 1000,
+    updated_ms: 1000,
+    reference: null,
+  };
+  const homeRecord: SessionRecord = {
+    id: homeId,
+    provider: "antigravity",
+    title: "Continue MCAP #792 on mini",
+    preview: "04:30 interrupted and recovered",
+    cwd: outside,
+    archived: true,
+    created_ms: 2000,
+    updated_ms: 3000,
+    reference: null,
+  };
+  const deletedWtRecord: SessionRecord = {
+    id: deletedWtId,
+    provider: "codex",
+    title: "Finished linked worktree review",
+    preview: "merged PR #776",
+    cwd: removedWorktree,
+    archived: true,
+    created_ms: 1500,
+    updated_ms: 2000,
+    reference: null,
+  };
+  const claudeRecord: SessionRecord = {
+    id: claudeId,
+    provider: "claude",
+    title: "Unsupported provider row",
+    preview: "ignored",
+    cwd: f.root,
+    archived: false,
+    created_ms: 4000,
+    updated_ms: 4000,
+    reference: null,
+  };
+  f.records.push(inWsRecord, homeRecord, deletedWtRecord, claudeRecord);
+
+  saveTurn(
+    homeRecord,
+    {
+      turnId: "turn-home",
+      user: "Check MCAP #792 status",
+      reply: "All lanes are green.",
+      tools: [],
+      stopReason: "end_turn",
+      lastTurnStatus: "completed",
+      truncated: false,
+      updatedAt: "2026-12-15T02:57:00.000Z",
+    },
+    f.root,
+  );
+  saveTurn(
+    deletedWtRecord,
+    {
+      turnId: "turn-wt",
+      reply: "Worktree review passed.",
+      tools: [],
+      stopReason: "end_turn",
+      lastTurnStatus: "completed",
+      truncated: false,
+      updatedAt: "2026-12-15T02:00:00.000Z",
+    },
+    f.root,
+  );
+
+  const client = await f.client();
+
+  // initialize advertises configured workspaces for callers.
+  const probeOutputs: RpcMessage[] = [];
+  const probeAgent = kiteAcpConnector({
+    machine: "fixture",
+    workspaces: [f.root],
+    terminalPath: "none",
+    defaultProvider: "codex",
+    repository: { list: async () => f.records, create: async () => inWsRecord },
+  })((msg) => probeOutputs.push(msg));
+  await probeAgent.receive({ id: 1, method: "initialize", params: { protocolVersion: 1 } });
+  const initMeta = object(object(object(probeOutputs[0]?.result)._meta).kite);
+  expect(array(initMeta.workspaces)).toEqual([f.root]);
+  probeAgent.close();
+
+  // session/list returns newest-first with preview, inWorkspace, and cwdExists flags.
+  const listedAll = await client.call("session/list", {
+    _meta: { kite: { includeArchived: true } },
+  });
+  const sessions = array(listedAll.sessions).map(object);
+  expect(sessions.map((s) => s.sessionId)).toEqual([homeId, deletedWtId, inWsId]);
+  expect(object(object(sessions[0]?._meta).kite)).toMatchObject({
+    inWorkspace: false,
+    cwdExists: true,
+    preview: "04:30 interrupted and recovered",
+    archived: true,
+  });
+  expect(object(object(sessions[1]?._meta).kite)).toMatchObject({
+    inWorkspace: false,
+    cwdExists: false,
+    preview: "merged PR #776",
+    archived: true,
+  });
+  expect(object(object(sessions[2]?._meta).kite)).toMatchObject({
+    inWorkspace: true,
+    cwdExists: true,
+    preview: "completed in workspace",
+    archived: false,
+  });
+
+  // query filters case-insensitively across title, preview, cwd, label, role, and ID.
+  const byQuery = await client.call("session/list", {
+    _meta: { kite: { includeArchived: true, query: "mcap #792" } },
+  });
+  expect(array(byQuery.sessions).map((s) => object(s).sessionId)).toEqual([homeId]);
+  const byPreview = await client.call("session/list", {
+    _meta: { kite: { includeArchived: true, query: "PR #776" } },
+  });
+  expect(array(byPreview.sessions).map((s) => object(s).sessionId)).toEqual([deletedWtId]);
+
+  // Read-only status, read, and wait_any succeed on both non-workspace and deleted-worktree sessions.
+  expect(await client.call("_kite/session/status", { sessionId: homeId })).toMatchObject({
+    sessionId: homeId,
+    cwd: outside,
+    inWorkspace: false,
+    cwdExists: true,
+  });
+  expect(await client.call("_kite/session/read", { sessionId: homeId })).toMatchObject({
+    sessionId: homeId,
+    turnId: "turn-home",
+    user: "Check MCAP #792 status",
+    reply: "All lanes are green.",
+  });
+  expect(await client.call("_kite/session/read", { sessionId: deletedWtId })).toMatchObject({
+    sessionId: deletedWtId,
+    turnId: "turn-wt",
+    reply: "Worktree review passed.",
+  });
+  expect(
+    await client.call("_kite/session/wait_any", {
+      sessionIds: [homeId, deletedWtId],
+      timeoutMs: 1000,
+    }),
+  ).toMatchObject({ timedOut: false });
+
+  // Writes and execution remain strictly confined to configured workspaces with actionable errors.
+  await expect(
+    client.call("session/new", {
+      cwd: outside,
+      mcpServers: [],
+      _meta: { kite: { provider: "codex", controlPlaneVersion: 2 } },
+    }),
+  ).rejects.toThrow(`outside configured workspaces (allowed roots: ${f.root})`);
+  await expect(
+    client.call("_kite/session/submit", { sessionId: homeId, prompt: f.prompt }),
+  ).rejects.toThrow(`outside configured workspaces: ${outside}`);
+  await expect(
+    client.call("_kite/session/submit", { sessionId: deletedWtId, prompt: f.prompt }),
+  ).rejects.toThrow("does not exist");
+  await expect(client.call("_kite/session/release", { sessionId: homeId })).rejects.toThrow(
+    "outside configured workspaces",
+  );
+  // Releasing a deleted-worktree session that lived inside configured roots is allowed.
+  expect(await client.call("_kite/session/release", { sessionId: deletedWtId })).toMatchObject({
+    sessionId: deletedWtId,
+    released: true,
+  });
+
+  // Clear error messages distinguish missing sessions and unsupported providers.
+  await expect(client.call("_kite/session/read", { sessionId: missingId })).rejects.toThrow(
+    "session not found",
+  );
+  await expect(client.call("_kite/session/read", { sessionId: claudeId })).rejects.toThrow(
+    'provider "claude" is not supported by ACP',
+  );
+
+  client.close();
+});
+
+test("read recovers live in-progress turns, crashed/incomplete turns, and bounded multi-turn recentTurns", async () => {
+  // 1. Live gateway-owned in-progress turn returns partial reply & tools instead of empty shell.
+  const f = controlFixture();
+  const client = await f.client();
+  const created = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: { kite: { provider: "codex", controlPlaneVersion: 2 } },
+  });
+  const id = string(created.sessionId);
+  const first = await client.call("_kite/session/submit", {
+    sessionId: id,
+    prompt: [{ type: "text", text: "First turn request" }],
+  });
+  const run1 = f.runs.get(id);
+  run1?.send({
+    method: "item/agentMessage/delta",
+    params: { itemId: "m1", delta: "Working on step 1..." },
+  });
+  run1?.send({
+    method: "item/completed",
+    params: {
+      item: {
+        id: "t1",
+        type: "commandExecution",
+        command: "cargo test",
+        exitCode: 0,
+        aggregatedOutput: "ok 12 tests",
+      },
+    },
+  });
+  const liveRead = await client.call("_kite/session/read", { sessionId: id });
+  expect(liveRead).toMatchObject({
+    sessionId: id,
+    turnId: first.turnId,
+    state: "working",
+    completed: false,
+    stopReason: "in_progress",
+    lastTurnStatus: "in_progress",
+    user: "First turn request",
+    reply: "Working on step 1...",
+  });
+  expect(array(liveRead.tools)[0]).toMatchObject({
+    command: "cargo test",
+    status: "completed",
+    output: "ok 12 tests",
+  });
+  f.finish(id);
+
+  // Start a second turn and verify recentTurns merges completed + live turns chronologically.
+  const second = await client.call("_kite/session/submit", {
+    sessionId: id,
+    prompt: [{ type: "text", text: "Second turn request" }],
+  });
+  f.runs.get(id)?.send({
+    method: "item/agentMessage/delta",
+    params: { itemId: "m2", delta: "Second turn partial progress" },
+  });
+  const multi = await client.call("_kite/session/read", { sessionId: id, recentTurns: 4 });
+  expect(multi).toMatchObject({
+    sessionId: id,
+    state: "working",
+    completed: false,
+    turnId: second.turnId,
+  });
+  const multiTurns = array(multi.turns).map(object);
+  expect(multiTurns).toHaveLength(2);
+  expect(multiTurns[0]).toMatchObject({
+    turnId: first.turnId,
+    completed: true,
+    user: "First turn request",
+    reply: "Working on step 1...",
+  });
+  expect(multiTurns[1]).toMatchObject({
+    turnId: second.turnId,
+    completed: false,
+    status: "in_progress",
+    user: "Second turn request",
+    reply: "Second turn partial progress",
+  });
+
+  // Invalid recentTurns parameters are rejected.
+  await expect(
+    client.call("_kite/session/read", { sessionId: id, turnId: first.turnId, recentTurns: 2 }),
+  ).rejects.toThrow("cannot be combined");
+  await expect(
+    client.call("_kite/session/read", { sessionId: id, recentTurns: 0 }),
+  ).rejects.toThrow("limit");
+  await expect(
+    client.call("_kite/session/read", { sessionId: id, recentTurns: 17 }),
+  ).rejects.toThrow("limit");
+
+  f.finish(id);
+  client.close();
+
+  // 2. Native history recovery: crashed managed harness turn (missing task_complete) + Codex custom tools.
+  const homeDir = directory();
+  const previousHome = process.env.HOME;
+  const previousCodexHome = process.env.CODEX_HOME;
+  process.env.HOME = homeDir;
+  process.env.CODEX_HOME = join(homeDir, ".codex");
+  try {
+    const thread = "67969c63-78df-a349-afe7-21a97706ead9";
+    const hdir = join(homeDir, ".local/state/kite/harnesses", thread);
+    mkdirSync(hdir, { recursive: true });
+    writeFileSync(
+      join(hdir, "history.jsonl"),
+      `${[
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "turn-1" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "text", text: "Fix MCAP #792" }],
+          },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "c1",
+            name: "run_command",
+            arguments: JSON.stringify({ command: "cargo test -p mcap" }),
+          },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "c1",
+            exitCode: 0,
+            output: "all 42 tests passed",
+          },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "PR #792 pushed and CI green." }],
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "turn-1" },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "turn-2-crashed" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "text", text: "Deploy STG lane and verify" }],
+          },
+        }),
+        JSON.stringify({
+          id: "msg-crash",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "STG lane updated; starting 7 acceptance cases..." }],
+          },
+        }),
+      ].join("\n")}\n`,
+    );
+    const crashedRecord: SessionRecord = {
+      id: "7".repeat(32),
+      provider: "antigravity",
+      title: "MCAP #792",
+      preview: "",
+      cwd: homeDir,
+      archived: true,
+      created_ms: 1000,
+      updated_ms: 2000,
+      reference: { source: "kite:harness", agent: "antigravity", kind: "id", value: thread },
+    };
+
+    // Single-turn recovery with includeIncomplete returns the crashed trailing turn with output.
+    const crashed = historyTurn(crashedRecord, undefined, {
+      includeIncomplete: true,
+      incompleteStatus: "interrupted",
+    });
+    expect(crashed).toMatchObject({
+      turnId: "turn-2-crashed",
+      completed: false,
+      lastTurnStatus: "interrupted",
+      stopReason: "cancelled",
+      user: "Deploy STG lane and verify",
+      reply: "STG lane updated; starting 7 acceptance cases...",
+    });
+
+    // Multi-turn recovery returns both completed turn-1 (with tools) and crashed turn-2 in order.
+    const historyList = historyRecentTurns(crashedRecord, 5, {
+      includeIncomplete: true,
+      incompleteStatus: "interrupted",
+    });
+    expect(historyList).toHaveLength(2);
+    expect(historyList[0]).toMatchObject({
+      turnId: "turn-1",
+      completed: true,
+      user: "Fix MCAP #792",
+      reply: "PR #792 pushed and CI green.",
+    });
+    expect(historyList[0]?.tools[0]).toMatchObject({
+      command: "cargo test -p mcap",
+      status: "completed",
+      output: "all 42 tests passed",
+    });
+    expect(historyList[1]).toMatchObject({
+      turnId: "turn-2-crashed",
+      completed: false,
+      user: "Deploy STG lane and verify",
+      reply: "STG lane updated; starting 7 acceptance cases...",
+    });
+
+    // Enforce strict maxBytes wire budget in recentTurns mode on large payloads.
+    const bigAgent = kiteAcpConnector({
+      machine: "fixture",
+      workspaces: [f.root],
+      terminalPath: "none",
+      defaultProvider: "antigravity",
+      stateDirectory: directory(),
+      repository: { list: async () => [crashedRecord], create: async () => crashedRecord },
+      inspect: async () => ({ state: "released" }),
+    });
+    const out: RpcMessage[] = [];
+    const conn = bigAgent((m) => out.push(m));
+    await conn.receive({ id: 1, method: "initialize", params: { protocolVersion: 1 } });
+    await conn.receive({
+      id: 2,
+      method: "_kite/session/read",
+      params: { sessionId: crashedRecord.id, recentTurns: 4, maxBytes: 700 },
+    });
+    const bounded = object(out.at(-1)?.result);
+    expect(Buffer.byteLength(JSON.stringify(bounded))).toBeLessThanOrEqual(700);
+    expect(bounded.cwd).toBe(homeDir);
+    expect(bounded.inWorkspace).toBe(false);
+    conn.close();
+
+    // External-client-owned active working turn reads live kite_stream checkpoints from history.jsonl.
+    const liveThread = "2652bd2a-7065-1761-0c46-aa894dc1c28b";
+    const liveHdir = join(homeDir, ".local/state/kite/harnesses", liveThread);
+    mkdirSync(liveHdir, { recursive: true });
+    writeFileSync(
+      join(liveHdir, "history.jsonl"),
+      `${[
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "live-turn-1" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "text", text: "Monitor rollout" }],
+          },
+        }),
+        JSON.stringify({
+          id: "stream-1",
+          type: "kite_stream",
+          payload: { prefix: [], text: "Rollout 1/2 pods ready..." },
+        }),
+        JSON.stringify({
+          id: "stream-1",
+          type: "kite_stream",
+          payload: { text: " checking health." },
+        }),
+      ].join("\n")}\n`,
+    );
+    const liveRecord: SessionRecord = {
+      id: "9".repeat(32),
+      provider: "antigravity",
+      title: "Live interactive session",
+      preview: "",
+      cwd: homeDir,
+      archived: false,
+      created_ms: 1000,
+      updated_ms: 3000,
+      reference: { source: "kite:harness", agent: "antigravity", kind: "id", value: liveThread },
+    };
+    const liveOut: RpcMessage[] = [];
+    const liveConn = kiteAcpConnector({
+      machine: "fixture",
+      workspaces: [f.root],
+      terminalPath: "none",
+      defaultProvider: "antigravity",
+      stateDirectory: directory(),
+      repository: { list: async () => [liveRecord], create: async () => liveRecord },
+      inspect: async () => ({ state: "working", activeTurnId: "live-turn-1" }),
+    })((m) => liveOut.push(m));
+    await liveConn.receive({ id: 1, method: "initialize", params: { protocolVersion: 1 } });
+    await liveConn.receive({
+      id: 2,
+      method: "_kite/session/read",
+      params: { sessionId: liveRecord.id },
+    });
+    expect(object(liveOut.at(-1)?.result)).toMatchObject({
+      sessionId: liveRecord.id,
+      turnId: "live-turn-1",
+      state: "working",
+      completed: false,
+      stopReason: "in_progress",
+      user: "Monitor rollout",
+      reply: "Rollout 1/2 pods ready... checking health.",
+    });
+    liveConn.close();
+
+    // Empty crashed trailing turn falls back to last completed turn for single-turn read,
+    // while recentTurns still surfaces the empty trailing turn's user prompt.
+    const emptyCrashThread = "3652bd2a-7065-1761-0c46-aa894dc1c28b";
+    const emptyHdir = join(homeDir, ".local/state/kite/harnesses", emptyCrashThread);
+    mkdirSync(emptyHdir, { recursive: true });
+    writeFileSync(
+      join(emptyHdir, "history.jsonl"),
+      `${[
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "done-1" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "Done 1" }],
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "done-1" },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "empty-crash-2" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "text", text: "Do step 2" }],
+          },
+        }),
+      ].join("\n")}\n`,
+    );
+    const emptyCrashRecord: SessionRecord = {
+      id: "a".repeat(32),
+      provider: "antigravity",
+      title: "Empty crash",
+      preview: "",
+      cwd: homeDir,
+      archived: true,
+      created_ms: 1000,
+      updated_ms: 3000,
+      reference: {
+        source: "kite:harness",
+        agent: "antigravity",
+        kind: "id",
+        value: emptyCrashThread,
+      },
+    };
+    expect(
+      historyTurn(emptyCrashRecord, undefined, {
+        includeIncomplete: true,
+        incompleteStatus: "interrupted",
+      }),
+    ).toMatchObject({ turnId: "done-1", reply: "Done 1", completed: true });
+    const emptyCrashRecent = historyRecentTurns(emptyCrashRecord, 4, {
+      includeIncomplete: true,
+      incompleteStatus: "interrupted",
+    });
+    expect(emptyCrashRecent.map((t) => t.turnId)).toEqual(["done-1", "empty-crash-2"]);
+    expect(emptyCrashRecent[1]?.user).toBe("Do step 2");
+
+    // Codex rollout with user before task_started and custom_tool_call / custom_tool_call_output.
+    const codexThreadId = "019a2773-6a91-7da3-844c-bfbd233f151b";
+    const codexDir = join(homeDir, ".codex/sessions/2026/12/15");
+    mkdirSync(codexDir, { recursive: true });
+    writeFileSync(
+      join(codexDir, `rollout-2026-12-15T09-00-00-${codexThreadId}.jsonl`),
+      `${[
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "Audit release status" }],
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "codex-turn-1" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "custom_tool_call",
+            call_id: "ct1",
+            name: "shell",
+            input: JSON.stringify({ cmd: "git status -sb" }),
+          },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "custom_tool_call_output",
+            call_id: "ct1",
+            output: [{ type: "input_text", text: "## main" }],
+          },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Working tree is clean." }],
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "codex-turn-1" },
+        }),
+      ].join("\n")}\n`,
+    );
+    const codexRecord: SessionRecord = {
+      id: "8".repeat(32),
+      provider: "codex",
+      title: "Codex audit",
+      preview: "",
+      cwd: homeDir,
+      archived: false,
+      created_ms: 1000,
+      updated_ms: 2000,
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: codexThreadId },
+    };
+    const codexTurns = historyRecentTurns(codexRecord, 4, { includeIncomplete: true });
+    expect(codexTurns).toHaveLength(1);
+    expect(codexTurns[0]).toMatchObject({
+      turnId: "codex-turn-1",
+      user: "Audit release status",
+      reply: "Working tree is clean.",
+      completed: true,
+    });
+    expect(codexTurns[0]?.tools[0]).toMatchObject({
+      command: "git status -sb",
+      status: "completed",
+      output: "## main",
+    });
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousCodexHome;
+  }
 });

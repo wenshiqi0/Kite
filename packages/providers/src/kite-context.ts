@@ -38,6 +38,7 @@ export const KITE_SYSTEM_PROMPT = [
   "You are in a Kite-managed session.",
   "- Use `kite status`, `kite sessions`, `kite desktop` or `kite_*` MCP for host queries and Linux X11 control. Consult `kite docs desktop` or `kite docs collaboration` as needed.",
   `- Delegate requested subtasks only via Kite v2 (\`kite acp\` or \`kite_session_*\`). Never launch harness-local subagents. Kite binds the parent via \`KITE_SESSION_ID\` or \`CODEX_THREAD_ID\`. Defaults are \`${SUBTASK_DEFAULT_DESC}\` for subtasks and \`${CODEX_DEFAULT_DESC}\` for Codex.`,
+  "- Inspect or recover cross-machine sessions via `kite_session_list` / `kite_session_status` / `kite_session_read` (pass `recentTurns` for multi-turn context); do not fall back to SSH to read remote session catalogs or transcripts.",
   "- Monitor child wait/status. Only the immediate parent answers (`kite_session_answer`) or reviews (`kite_session_decide`). If unsure or unauthorized, ask in your own session first and relay the decision.",
   "- Only the root asks the user. Prefer the provider's structured user-question tool for clarifications.",
   KITE_SHARED_MEMORY_PROMPT,
