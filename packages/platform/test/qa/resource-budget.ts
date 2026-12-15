@@ -7,8 +7,10 @@ import { run } from "@kite/runtime";
 import {
   attachScope,
   busArgs,
+  diagnoseScopeOom,
   prepareMemoryLimit,
   proc,
+  readScopeOomKills,
   reclaimableMemory,
   scopeName,
 } from "../../src/index";
@@ -27,8 +29,10 @@ const child = Bun.spawn([helper, join(root, "cache")], {
   detached: true,
 });
 let scope = "",
-  oomScope = "";
+  oomScope = "",
+  sigkillScope = "";
 let oomParent: Bun.Subprocess<"pipe", "pipe", "inherit"> | undefined;
+let sigkillSibling: Bun.Subprocess<"ignore", "ignore", "inherit"> | undefined;
 const call = (...args: string[]) => run(["systemctl", "--user", ...args]);
 const showUnit = async (target: string): Promise<Record<string, string>> => {
   const result = await run(
@@ -184,6 +188,43 @@ try {
   );
   const sliceOomBefore = events.oom_kill ?? 0;
 
+  // Verify Enhancement 1 cold-start OOM diagnosis on Stage 1's dead OOM scope.
+  await Bun.sleep(300);
+  const stage1Diag = await diagnoseScopeOom(
+    {
+      budget_unit: scope,
+      slice_oom_kills: 0,
+      scope_oom_kills: 0,
+      memory_limit_bytes: residentLimit,
+    },
+    { sliceDir: parent },
+  );
+  check(
+    stage1Diag.oom_detected &&
+      stage1Diag.source === "scope_journal" &&
+      stage1Diag.memory_peak_bytes !== null &&
+      stage1Diag.memory_peak_bytes > 0 &&
+      stage1Diag.memory_limit_bytes === residentLimit,
+    `Stage 1 cold-start OOM diagnosis failed: ${JSON.stringify(stage1Diag)}`,
+  );
+
+  // Start a non-OOM sibling scope BEFORE Stage 2's child OOM so the parent slice
+  // oom_kill increments while this sibling is alive (false-positive guard check).
+  sigkillSibling = Bun.spawn(["sleep", "60"], {
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "inherit",
+    detached: true,
+  });
+  const sigkillFact = proc(sigkillSibling.pid);
+  sigkillScope = scopeName("kite-harness-qa-sigkill", sigkillSibling.pid, sigkillFact.started);
+  await attachScope(sigkillScope, [sigkillFact], false, unit);
+  const sigkillStartedAtMs = Date.now();
+  check(
+    readScopeOomKills(sigkillScope, { sliceDir: parent }) === 0,
+    "sibling scope started with non-zero oom_kill counter",
+  );
+
   // Stage 2: non-Core scope (Delegate=no, OOMPolicy=continue) must isolate
   // child OOM kills without stopping the surviving parent or breaking cleanup.
   const survivorScript = [
@@ -251,6 +292,10 @@ try {
     readFileSync(`${oomScopeDir}/memory.oom.group`, "utf8").trim() === "0",
     "expected memory.oom.group=0 under OOMPolicy=continue",
   );
+  check(
+    readScopeOomKills(oomScope, { sliceDir: parent }) === 0,
+    "non-Core scope started with non-zero oom_kill counter",
+  );
   oomParent.stdin.write("hog\n");
   const hogReport = await oomLine("hog");
   check(hogReport === "hog_rc=137", `expected child OOM SIGKILL (137), got ${hogReport}`);
@@ -266,6 +311,12 @@ try {
       proc(oomParent.pid).cgroup === oomScopeCgroup,
     "scope did not remain active and running after child OOM",
   );
+  const liveScopeOomKills = readScopeOomKills(oomScope, { sliceDir: parent });
+  const liveSiblingOomKills = readScopeOomKills(sigkillScope, { sliceDir: parent });
+  check(
+    liveScopeOomKills !== null && liveScopeOomKills >= 1 && liveSiblingOomKills === 0,
+    `expected scope-only oom_kill isolation (target=${liveScopeOomKills}, sibling=${liveSiblingOomKills})`,
+  );
   const scopeEvents = readEvents(oomScopeDir),
     sliceEventsAfter = readEvents(parent);
   check(
@@ -275,6 +326,28 @@ try {
   check(
     (sliceEventsAfter.oom_kill ?? 0) > sliceOomBefore,
     "parent slice hierarchical memory.events oom_kill did not increment",
+  );
+
+  // Stage 3: plain SIGKILL of sibling scope despite slice oom_kill delta >= 1 must NOT diagnose OOM.
+  sigkillSibling.kill("SIGKILL");
+  await sigkillSibling.exited;
+  await Bun.sleep(300);
+  const sigkillDiag = await diagnoseScopeOom(
+    {
+      budget_unit: sigkillScope,
+      slice_oom_kills: sliceOomBefore,
+      scope_oom_kills: 0,
+      memory_limit_bytes: residentLimit,
+      started_at_ms: sigkillStartedAtMs,
+    },
+    { sliceDir: parent },
+  );
+  check(
+    !sigkillDiag.oom_detected &&
+      sigkillDiag.source === "none" &&
+      sigkillDiag.slice_oom_delta !== null &&
+      sigkillDiag.slice_oom_delta >= 1,
+    `sibling SIGKILL scope falsely diagnosed as OOM: ${JSON.stringify(sigkillDiag)}`,
   );
 
   oomParent.stdin.write("orphan\n");
@@ -333,6 +406,10 @@ try {
             oom_group_kill: scopeEvents.oom_group_kill ?? 0,
             slice_oom_kills_incremented: (sliceEventsAfter.oom_kill ?? 0) > sliceOomBefore,
             post_oom_kill_and_collect_verified: true,
+            live_scope_oom_kills_isolated: true,
+            cold_start_oom_diagnosis_verified: true,
+            cold_start_oom_peak_bytes: stage1Diag.memory_peak_bytes,
+            sibling_sigkill_false_positive_blocked: true,
           }),
         ),
       ),
@@ -341,8 +418,10 @@ try {
 } finally {
   if (child.exitCode === null) child.kill("SIGKILL");
   if (oomParent && oomParent.exitCode === null) oomParent.kill("SIGKILL");
+  if (sigkillSibling && sigkillSibling.exitCode === null) sigkillSibling.kill("SIGKILL");
   if (scope) await call("stop", scope).catch(() => {});
   if (oomScope) await call("stop", oomScope).catch(() => {});
+  if (sigkillScope) await call("stop", sigkillScope).catch(() => {});
   await call("stop", unit).catch(() => {});
   await call("reset-failed", unit).catch(() => {});
   await call("revert", unit).catch(() => {});

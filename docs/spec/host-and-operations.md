@@ -47,9 +47,11 @@
   - 控制服务本身不计入 agent 预算；
   - 内核硬上限保持不高于设定预算，随常驻分配自动回收缓存，不因缓存放宽实际内存上限；
   - `kite-agents.slice` 维持 `MemorySwapMax=0`（与 `memory.reclaim` 的 `swappiness=0` 一致），禁止受管子进程借主机 swap 绕过共享内存预算或引发磁盘抖动与整机 PSI 卡顿。
-- **Scope OOM 隔离与回收**：
+- **Scope OOM 隔离、诊断与回收**：
   - 逐 owner 的 transient scope（`kite-agent-*.scope`）在创建时**必须**显式声明 `OOMPolicy=continue`（保持内核 `memory.oom.group=0`），确保触达共享硬上限时仅由内核 OOM killer 终止超额子进程，保留 `harness-owner` / provider 主进程与会话树，避免 `DefaultOOMPolicy=stop` 级联撕毁整个会话范围；父级 `kite-agents.slice` 的分层 `memory.events`（`oom_kill`）继续如实上报 OOM 事实。
   - 对不支持 scope 级 `OOMPolicy` 的旧版 systemd（`< 253`），仅在 D-Bus 明确返回 `OOMPolicy` 不受支持错误时回退省略该属性，其他失败继续 fail-closed；已创建的既有 scope 保持其创建期策略直至 owner 重启。
+  - `@kite/platform` 提供零抛错、非 Linux 安全空操作的 OOM 诊断原语：轮次开始时以零子进程方式采样本 scope 及父 slice 的 `memory.events`（`oom_kill`）与有效限额基线；运行期仅读取当前 `budget_unit` scope 自身的 `memory.events` 以识别子进程 OOM（隔离同 slice 兄弟会话）；冷恢复时结合 `kite-agents.slice` 计数增量与有界超时（2s）的 `journalctl --user -u <budget_unit> -o json`（核验 `SD_MESSAGE_UNIT_OUT_OF_MEMORY` / `UNIT_RESULT=oom-kill` 与 `MEMORY_PEAK`）精准归因并排除兄弟会话 OOM、旧轮次残留与重启计数归零误报，在 journald 不可用时保守回退至 slice 增量。
+  - **非 root `oom_score_adj` 工程边界**：Linux 用户级 `systemd --user` 默认运行在非 root 且无 `CAP_SYS_RESOURCE` 权限下（Debian/Ubuntu 实测继承 `DefaultOOMScoreAdjust=200`），进程无法向下调低自身 `oom_score_adj`（即使降至 `0` 也返回 `EACCES`），`.scope` 单元亦不提供 `OOMScoreAdjust=`；而向上调高 `oom_score_adj` 会随 `fork`/`exec` 单向棘轮继承且第三方 provider（`agy`/`codex`/`claude`/`ply`/`dsh`）直接拉起工具子 shell，无法在不侵入工具环境或引入竞态 `/proc` 轮询的前提下稳定区分 provider 主进程与高内存构建子进程。因此 Kite **不得**在非 root 宿主机注入脆弱的 `oom_score_adj` / shell 包装 hack，而是依靠内核 cgroup v2 按 RSS 比例的原生 OOM 评分 + `OOMPolicy=continue` + OOM 诊断与一次性恢复上下文保护会话。
   - 正常退出、空闲释放、会话删除与孤儿清理仍由 `CollectMode=inactive-or-failed` 及显式 `KillUnit`（`killScope` / `reapOrphans`）保障。
 - 已有进程迁移保守预留旧内存账目；系统严重压力或未落实限额时拒绝新启动，且不自动重放任务。
 - 限额修改原子持久化；调低至当前实际用量以下时拒绝；安全调低前先回收缓存并核验总量。

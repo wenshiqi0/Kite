@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { cpus, loadavg } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { check, integer, type Json, object, type SessionRecord, string } from "@kite/protocol";
 import {
   atomic,
@@ -20,7 +20,12 @@ import {
 } from "@kite/runtime";
 import { darwinProcess, darwinProcessIds } from "@kite/runtime/darwin";
 export const SLICE = "kite-agents.slice",
-  MIN_CGROUP = 16 * 1024 * 1024;
+  MIN_CGROUP = 16 * 1024 * 1024,
+  SCOPE_UNIT_RE = /^kite-agent-\d+-\d+\.scope$/;
+const SD_MESSAGE_UNIT_OUT_OF_MEMORY = "fe6faa94e7774663a0da52717891d8ef",
+  OOM_JOURNAL_TIMEOUT_MS = 2000,
+  OOM_JOURNAL_LINES = 30,
+  OOM_JOURNAL_BYTES = 256 * 1024;
 export interface ProcessFact {
   pid: number;
   ppid: number;
@@ -457,7 +462,7 @@ export async function configure(
 export async function reclaimCache(unit: string): Promise<void> {
   if (process.platform === "darwin") return;
   const path = await group(unit);
-  if (!path || !/^kite-agent-\d+-\d+\.scope$/.test(unit) || !path.includes(`/${SLICE}/`)) return;
+  if (!path || !SCOPE_UNIT_RE.test(unit) || !path.includes(`/${SLICE}/`)) return;
   try {
     const stats = pairs(join(path, "memory.stat")),
       size = (stats.file || 0) - (stats.shmem || 0);
@@ -470,10 +475,7 @@ export async function killScope(unit: string): Promise<void> {
   check(process.platform === "linux", "kernel resource scopes are unavailable on this host");
   const path = await group(unit);
   if (!path) return;
-  check(
-    /^kite-agent-\d+-\d+\.scope$/.test(unit) && path.includes(`/${SLICE}/`),
-    "unmanaged resource scope",
-  );
+  check(SCOPE_UNIT_RE.test(unit) && path.includes(`/${SLICE}/`), "unmanaged resource scope");
   await bus("KillUnit", "ssi", unit, "all", 15);
   const populated = () => {
     try {
@@ -608,6 +610,405 @@ export async function userManagerCgroup(
   const marker = current?.indexOf("/app.slice/") ?? -1;
   if (current && marker >= 0) return current.slice(0, marker);
   return lookup();
+}
+export interface ScopeOomBaseline {
+  budget_unit: string;
+  slice_oom_kills: number | null;
+  scope_oom_kills: number | null;
+  memory_limit_bytes: number | null;
+  sampled_at_ms: number;
+}
+export interface ScopeProbeOptions {
+  cgroupRoot?: string | undefined;
+  procSelfCgroup?: string | undefined;
+  budgetLedgerPath?: string | undefined;
+  nowMs?: number | undefined;
+  platform?: NodeJS.Platform | undefined;
+}
+export interface ScopeOomKillReadOptions {
+  cgroupRoot?: string | undefined;
+  procSelfCgroup?: string | undefined;
+  sliceDir?: string | undefined;
+  platform?: NodeJS.Platform | undefined;
+}
+export interface ParseScopeOomJournalOptions {
+  sinceMs?: number | null | undefined;
+  baselineScopeOomKills?: number | null | undefined;
+}
+export interface ScopeOomJournalSummary {
+  entryCount: number;
+  totalOomEvents: number;
+  recentOomEvents: number;
+  unitFailedOomKill: boolean;
+  memoryPeakBytes: number | null;
+  hasTimestamps: boolean;
+  oomDetected: boolean;
+}
+export interface ScopeOomDiagnosisInput {
+  budget_unit: string;
+  slice_oom_kills?: number | null | undefined;
+  scope_oom_kills?: number | null | undefined;
+  memory_limit_bytes?: number | null | undefined;
+  started_at_ms?: number | null | undefined;
+}
+export interface ScopeOomDiagnosis {
+  oom_detected: boolean;
+  source: "scope_journal" | "slice_counter" | "none";
+  budget_unit: string;
+  oom_events: number;
+  unit_failed_oom_kill: boolean;
+  memory_peak_bytes: number | null;
+  memory_limit_bytes: number | null;
+  slice_oom_delta: number | null;
+}
+export type JournalRunner = (args: string[]) => Promise<{ code: number; stdout: Buffer }>;
+export interface DiagnoseScopeOomOptions {
+  cgroupRoot?: string | undefined;
+  procSelfCgroup?: string | undefined;
+  sliceDir?: string | undefined;
+  budgetLedgerPath?: string | undefined;
+  execJournal?: JournalRunner | undefined;
+  lookupManager?: (() => Promise<string>) | undefined;
+  platform?: NodeJS.Platform | undefined;
+}
+function readCgroupV2Path(procPath = "/proc/self/cgroup"): string | null {
+  try {
+    const raw = readFileSync(procPath, "utf8");
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("0::")) continue;
+      const value = trimmed.slice(3).trim();
+      if (value.startsWith("/") && !value.split("/").includes("..")) return value;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function deriveUserManagerCgroupSync(selfCgroup: string | null): string | null {
+  if (selfCgroup) {
+    const service = selfCgroup.match(/^(.*\/user@\d+\.service)(?:\/|$)/);
+    if (service?.[1] && !service[1].split("/").includes("..")) return service[1];
+    for (const marker of ["/app.slice/", "/kite.slice/"]) {
+      const idx = selfCgroup.indexOf(marker);
+      if (idx >= 0) return selfCgroup.slice(0, idx) || "/";
+    }
+  }
+  const uid = process.getuid?.();
+  return typeof uid === "number" ? `/user.slice/user-${uid}.slice/user@${uid}.service` : null;
+}
+function readOomKills(dir: string): number | null {
+  try {
+    const raw = readFileSync(join(dir, "memory.events"), "utf8").trim();
+    for (const line of raw.split("\n")) {
+      const [key, val] = line.trim().split(/\s+/);
+      if (key === "oom_kill") {
+        const n = Number(val);
+        return Number.isSafeInteger(n) && n >= 0 ? n : null;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function readMemoryLimit(dir: string): number | null {
+  try {
+    const raw = readFileSync(join(dir, "memory.max"), "utf8").trim();
+    if (!raw || raw === "max") return null;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+function readBudgetLedgerLimit(budgetPath?: string): number | null {
+  try {
+    const file = budgetPath ?? join(home(), ".local/state/kite/resources", "budget.json");
+    if (!existsSync(file)) return null;
+    const raw = object(readJson(file));
+    const n = Number(raw.limit_bytes);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+function parseHumanBytes(raw: string): number | null {
+  const match = raw.trim().match(/^([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE]?)(?:i?B)?$/i);
+  if (!match?.[1]) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const unit = (match[2] ?? "").toUpperCase();
+  const multipliers: Record<string, number> = {
+    "": 1,
+    K: 1024,
+    M: 1024 ** 2,
+    G: 1024 ** 3,
+    T: 1024 ** 4,
+    P: 1024 ** 5,
+    E: 1024 ** 6,
+  };
+  const multiplier = multipliers[unit];
+  if (!multiplier) return null;
+  const bytes = Math.round(amount * multiplier);
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+}
+/** Best-effort synchronous cgroup OOM baseline for the current agent scope. Never throws. */
+export function currentScopeOomBaseline(options?: ScopeProbeOptions): ScopeOomBaseline | null {
+  try {
+    if ((options?.platform ?? process.platform) !== "linux") return null;
+    const cgPath = readCgroupV2Path(options?.procSelfCgroup);
+    if (!cgPath) return null;
+    const unit = basename(cgPath);
+    if (!SCOPE_UNIT_RE.test(unit)) return null;
+    const cgroupRoot = options?.cgroupRoot ?? "/sys/fs/cgroup";
+    const scopeDir = join(cgroupRoot, cgPath);
+    const sliceDir = dirname(scopeDir);
+    return {
+      budget_unit: unit,
+      slice_oom_kills: readOomKills(sliceDir),
+      scope_oom_kills: readOomKills(scopeDir),
+      memory_limit_bytes:
+        readMemoryLimit(sliceDir) ?? readBudgetLedgerLimit(options?.budgetLedgerPath),
+      sampled_at_ms: options?.nowMs ?? Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+/** Read only the target scope's own memory.events oom_kill counter (excludes siblings). Never throws. */
+export function readScopeOomKills(
+  budgetUnit: string,
+  options?: ScopeOomKillReadOptions,
+): number | null {
+  try {
+    if ((options?.platform ?? process.platform) !== "linux") return null;
+    if (!SCOPE_UNIT_RE.test(budgetUnit)) return null;
+    const cgroupRoot = options?.cgroupRoot ?? "/sys/fs/cgroup";
+    let scopeDir: string | null = null;
+    if (options?.sliceDir) {
+      scopeDir = join(options.sliceDir, budgetUnit);
+    } else {
+      const selfCg = readCgroupV2Path(options?.procSelfCgroup);
+      if (selfCg?.endsWith(`/${budgetUnit}`)) {
+        scopeDir = join(cgroupRoot, selfCg);
+      } else {
+        const manager = deriveUserManagerCgroupSync(selfCg);
+        if (manager) scopeDir = join(cgroupRoot, manager, "kite.slice", SLICE, budgetUnit);
+      }
+    }
+    return scopeDir ? readOomKills(scopeDir) : null;
+  } catch {
+    return null;
+  }
+}
+/** Parse journalctl (-o json or plain text) lines for a single managed scope unit. */
+export function parseScopeOomJournal(
+  stdout: string,
+  options?: ParseScopeOomJournalOptions,
+): ScopeOomJournalSummary {
+  let entryCount = 0,
+    totalOomEvents = 0,
+    recentOomEvents = 0,
+    unitFailedOomKill = false,
+    memoryPeakBytes: number | null = null,
+    hasTimestamps = false;
+  const sinceMs = options?.sinceMs ?? null;
+  const baselineScopeOomKills = options?.baselineScopeOomKills ?? null;
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || /^--\s.+\s--$/.test(line)) continue;
+    let message = line,
+      messageId = "",
+      unitResult = "",
+      tsMs: number | null = null,
+      peakField = Number.NaN;
+    if (line.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        message = typeof parsed.MESSAGE === "string" ? parsed.MESSAGE : "";
+        messageId = typeof parsed.MESSAGE_ID === "string" ? parsed.MESSAGE_ID : "";
+        unitResult = typeof parsed.UNIT_RESULT === "string" ? parsed.UNIT_RESULT : "";
+        const rawTs = parsed.__REALTIME_TIMESTAMP;
+        const tsUs =
+          typeof rawTs === "string" || typeof rawTs === "number" ? Number(rawTs) : Number.NaN;
+        if (Number.isFinite(tsUs) && tsUs > 0) {
+          tsMs = Math.floor(tsUs / 1000);
+          hasTimestamps = true;
+        }
+        const rawPeak = parsed.MEMORY_PEAK;
+        peakField =
+          typeof rawPeak === "string" || typeof rawPeak === "number" ? Number(rawPeak) : Number.NaN;
+      } catch {
+        /* fall back to plain-text parsing of the raw line */
+      }
+    }
+    entryCount += 1;
+    const withinWindow = sinceMs === null || tsMs === null || tsMs >= sinceMs - 50;
+    const isOomEvent =
+      messageId === SD_MESSAGE_UNIT_OUT_OF_MEMORY || /killed by the OOM killer/i.test(message);
+    if (isOomEvent) {
+      totalOomEvents += 1;
+      if (withinWindow) recentOomEvents += 1;
+    }
+    const isUnitFailedOom =
+      unitResult === "oom-kill" || /Failed with result ['"]oom-kill['"]/i.test(message);
+    if (isUnitFailedOom && withinWindow) unitFailedOomKill = true;
+    if (Number.isSafeInteger(peakField) && peakField > 0) {
+      memoryPeakBytes = peakField;
+    } else if (message) {
+      const peakMatch = message.match(
+        /\b([0-9]+(?:\.[0-9]+)?\s*[KMGTPE]?(?:i?B)?)\s+memory peak\b/i,
+      );
+      if (peakMatch?.[1]) {
+        const parsedBytes = parseHumanBytes(peakMatch[1]);
+        if (parsedBytes !== null) memoryPeakBytes = parsedBytes;
+      }
+    }
+  }
+  const oomDetected =
+    unitFailedOomKill ||
+    (hasTimestamps && sinceMs !== null
+      ? recentOomEvents > 0
+      : baselineScopeOomKills !== null
+        ? totalOomEvents > baselineScopeOomKills
+        : totalOomEvents > 0);
+  return {
+    entryCount,
+    totalOomEvents,
+    recentOomEvents,
+    unitFailedOomKill,
+    memoryPeakBytes,
+    hasTimestamps,
+    oomDetected,
+  };
+}
+/** Cold-start OOM diagnosis combining slice memory.events delta and bounded per-scope journald lookup. Never throws. */
+export async function diagnoseScopeOom(
+  input: ScopeOomDiagnosisInput,
+  options?: DiagnoseScopeOomOptions,
+): Promise<ScopeOomDiagnosis> {
+  const empty = (
+    memoryLimitBytes: number | null = input.memory_limit_bytes ?? null,
+    sliceDelta: number | null = null,
+    memoryPeakBytes: number | null = null,
+  ): ScopeOomDiagnosis => ({
+    oom_detected: false,
+    source: "none",
+    budget_unit: input.budget_unit,
+    oom_events: 0,
+    unit_failed_oom_kill: false,
+    memory_peak_bytes: memoryPeakBytes,
+    memory_limit_bytes: memoryLimitBytes,
+    slice_oom_delta: sliceDelta,
+  });
+  try {
+    if ((options?.platform ?? process.platform) !== "linux") return empty();
+    if (!SCOPE_UNIT_RE.test(input.budget_unit)) return empty();
+    const cgroupRoot = options?.cgroupRoot ?? "/sys/fs/cgroup";
+    let sliceDir: string | null = options?.sliceDir ?? null;
+    if (!sliceDir) {
+      const selfCg = readCgroupV2Path(options?.procSelfCgroup);
+      let manager = deriveUserManagerCgroupSync(selfCg);
+      let candidate = manager ? join(cgroupRoot, manager, "kite.slice", SLICE) : null;
+      if (!candidate || !existsSync(candidate)) {
+        try {
+          const lookedUp = options?.lookupManager
+            ? await options.lookupManager()
+            : await run(["systemctl", "--user", "show", "-p", "ControlGroup", "--value"], {
+                timeout: OOM_JOURNAL_TIMEOUT_MS,
+                allowFailure: true,
+              }).then((r) => (r.code === 0 ? r.stdout.toString("utf8").trim() : ""));
+          if (lookedUp.startsWith("/") && !lookedUp.split("/").includes("..")) {
+            manager = lookedUp;
+            candidate = join(cgroupRoot, manager, "kite.slice", SLICE);
+          }
+        } catch {
+          /* user manager cgroup lookup unavailable */
+        }
+      }
+      sliceDir = candidate;
+    }
+    const currentSliceOom = sliceDir ? readOomKills(sliceDir) : null;
+    const sliceDelta =
+      currentSliceOom !== null &&
+      input.slice_oom_kills != null &&
+      currentSliceOom >= input.slice_oom_kills
+        ? currentSliceOom - input.slice_oom_kills
+        : null;
+    const memoryLimitBytes =
+      input.memory_limit_bytes ??
+      (sliceDir ? readMemoryLimit(sliceDir) : null) ??
+      readBudgetLedgerLimit(options?.budgetLedgerPath);
+    const execJournal: JournalRunner =
+      options?.execJournal ??
+      ((args) =>
+        run(args, {
+          timeout: OOM_JOURNAL_TIMEOUT_MS,
+          limit: OOM_JOURNAL_BYTES,
+          allowFailure: true,
+        }));
+    let journalOk = false,
+      journalStdout = "";
+    try {
+      const res = await execJournal([
+        "journalctl",
+        "--user",
+        "-q",
+        "-u",
+        input.budget_unit,
+        "-n",
+        String(OOM_JOURNAL_LINES),
+        "--no-pager",
+        "-o",
+        "json",
+      ]);
+      journalOk = res.code === 0;
+      journalStdout = res.stdout.toString("utf8");
+    } catch {
+      /* journalctl unavailable, timed out, or exceeded output cap */
+    }
+    const parsed = journalOk
+      ? parseScopeOomJournal(journalStdout, {
+          sinceMs: input.started_at_ms,
+          baselineScopeOomKills: input.scope_oom_kills,
+        })
+      : null;
+    const journalHasUnitEntries = Boolean(parsed && parsed.entryCount > 0);
+    if (
+      parsed?.oomDetected &&
+      (sliceDelta === null || sliceDelta > 0 || parsed.unitFailedOomKill)
+    ) {
+      return {
+        oom_detected: true,
+        source: "scope_journal",
+        budget_unit: input.budget_unit,
+        oom_events: Math.max(1, parsed.recentOomEvents || parsed.totalOomEvents),
+        unit_failed_oom_kill: parsed.unitFailedOomKill,
+        memory_peak_bytes: parsed.memoryPeakBytes,
+        memory_limit_bytes: memoryLimitBytes,
+        slice_oom_delta: sliceDelta,
+      };
+    }
+    if (journalHasUnitEntries) {
+      return empty(memoryLimitBytes, sliceDelta, parsed?.memoryPeakBytes ?? null);
+    }
+    if (sliceDelta !== null && sliceDelta > 0) {
+      return {
+        oom_detected: true,
+        source: "slice_counter",
+        budget_unit: input.budget_unit,
+        oom_events: sliceDelta,
+        unit_failed_oom_kill: false,
+        memory_peak_bytes: null,
+        memory_limit_bytes: memoryLimitBytes,
+        slice_oom_delta: sliceDelta,
+      };
+    }
+    return empty(memoryLimitBytes, sliceDelta);
+  } catch {
+    return empty();
+  }
 }
 function parseCpuList(text: string): string | null {
   const ids: number[] = [];
