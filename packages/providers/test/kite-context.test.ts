@@ -19,6 +19,10 @@ const diskWarning = "- WARNING — The workspace disk has 20 GiB or less availab
 test("KITE_SYSTEM_PROMPT covers subtasks, runtime defaults, host/desktop, shared memory, and structured questions", () => {
   expect(KITE_SYSTEM_PROMPT).toContain("kite acp");
   expect(KITE_SYSTEM_PROMPT).toContain("kite_session_*");
+  expect(KITE_SYSTEM_PROMPT).toContain("kite_session_list");
+  expect(KITE_SYSTEM_PROMPT).toContain("kite_session_read");
+  expect(KITE_SYSTEM_PROMPT).toContain("recentTurns");
+  expect(KITE_SYSTEM_PROMPT).toContain("do not fall back to SSH");
   expect(KITE_SYSTEM_PROMPT).toContain("kite_session_answer");
   expect(KITE_SYSTEM_PROMPT).toContain("kite_session_decide");
   expect(KITE_SYSTEM_PROMPT).toContain("Only the root asks the user");

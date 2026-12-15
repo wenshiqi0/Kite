@@ -51,8 +51,8 @@
 - 网关在 ACP v1 `initialize` 的 `_meta.kite` 发布 `controlPlaneVersion: 2` 与 `controlMethods`。CLI 和 MCP 提供 `spawn`、`send`、`answer`、`decide`、`status`、`read`、`list`、`wait_any`、`cancel`、`release`。Agent 发起的新任务统一使用 v2。同步 `kite acp task` 和 `kite_remote_task` 保留给已有自动化。
 - `send` 通过既有 owner 启动一轮，收到 owner 确认后即可返回稳定 `turnId`。可短等至多 30 秒。关闭提交连接或等待超时只结束当前等待。恢复时以 `status` 的活跃或最近轮次和 `read` 返回为准。投递结果不明确时先查事实再决定是否发送。
 - 子任务的结构化问题经 `status` 和 `wait_any` 交给直接父会话。父任务有把握时直接答复，遇到不确定的决策时在自己的会话中提问，获得答复后再逐级回传。CLI/MCP 从本机核实调用者，执行端 `_kite/session/answer` 匹配已记录的直接父会话与当前 `questionId`。阻塞表单使用原请求 ID，异步表单按 call ID 关联，轮次结束后通过原会话续答。父任务在已有授权范围内处理独立审批请求，使用 `_kite/session/decide` 匹配当前 `approvalId` 并选择 provider 提供的单次决定。超出授权或有疑问时逐级提问，只有根任务向用户提问。普通答复不能作出审批，断线不重放。
-- `status`、`list` 和 `wait_any` 读取 owner 的活动、交互和终态。单次等待至多 60 秒，支持状态 `revision` 游标。跨 peer 聚合由 CLI/MCP 并发发起，首个就绪结果返回后关闭其他观察连接。MCP 对读取、取消、等待和提交分别限制并发。
-- `read` 按轮次取回公开回复与工具摘要，默认预算 64 KiB，响应硬上限 256 KiB。裁剪保留尾部并设置 `truncated`。可从近期持久化投影或有轮次标记的有界原始历史中读取。历史轮次超过窗口时返回不可用。
+- `status`、`list` 和 `wait_any` 读取 owner 的活动、交互和终态。单次等待至多 60 秒，支持状态 `revision` 游标。跨 peer 聚合由 CLI/MCP 并发发起，首个就绪结果返回后关闭其他观察连接。MCP 对读取、取消、等待和提交分别限制并发。只读观测接口（`list` / `status` / `read` / `wait_any`）面向已认证同用户暴露所有受支持 `CHAT_PROVIDERS` 会话（含默认建在 `$HOME` 或原 worktree 已删除的历史会话，且在目录不存在或位于 `--workspace` 外时不触碰其工作目录文件系统），并显式返回 `inWorkspace`、`cwdExists` 与 `preview`；`list` 默认按最近更新时间倒序排列并支持 `query` 过滤。写/执行类操作（`spawn` / `submit` / `session/new` / `session/resume` / `attachment`）与 `cancel`/`release` 仍严格受 `--workspace` 白名单约束（其中 `cancel`/`release` 允许回收位于 `--workspace` 内但工作目录已删除的会话），并在 `initialize` `_meta.kite.workspaces` 及越界报错中明确给出允许的根目录列表。
+- `read` 按轮次取回公开回复与工具摘要，默认预算 64 KiB，响应硬上限 256 KiB。裁剪保留尾部并设置 `truncated`。除已完成的近期持久化投影与原始历史轮次外，还支持回读进行中（`working`）轮次的实时阶段输出、崩溃/未闭合最后一轮已落盘回复（标记 `completed: false`），以及通过 `recentTurns`（1–16，与 `turnId` 互斥）按时间顺序取回最近多轮用户消息、回复与工具摘要用于跨机上下文交接。历史轮次超过窗口时返回不可用。
 - `cancel` 按目标会话显式中断当前轮次。空闲可直接返回当前终态。`release` 对活跃任务默认返回保留状态，调用方可显式请求先取消。回收前由既有生命周期适配器验证 owner 身份、空闲状态和持久化，保留目录与原始历史。
 
 ### 2.2 目录、工作区和人工介入

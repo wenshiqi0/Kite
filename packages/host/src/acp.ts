@@ -46,6 +46,7 @@ import {
   ACP_PLACEMENT_METHOD,
   ACP_QUEUE_LIMIT,
   ACP_READ_LIMIT,
+  ACP_READ_MAX_RECENT_TURNS,
   acpLimit,
   acpMessage,
   acpSessionId,
@@ -313,7 +314,11 @@ const operations = {
         ...textField,
         description: "Optional execution peer. The result identifies the selected peer.",
       },
-      cwd: textField,
+      cwd: {
+        ...textField,
+        description:
+          "Absolute working directory on the executing host. Must reside inside the target host's configured ACP --workspace roots (typically /home/<user>/workspace or a subdirectory, not the home root).",
+      },
       provider: {
         ...choices(...CHAT_PROVIDERS),
         description: `Optional provider (defaults to ${RUNTIME_DEFAULTS.subtask.provider}).`,
@@ -376,19 +381,34 @@ const operations = {
   },
   read: {
     method: "_kite/session/read",
-    description: "Read a bounded public reply and tool summaries.",
+    description:
+      "Read a bounded public reply and tool summaries for a session (supports completed, crashed/incomplete, and in-progress turns, including sessions outside configured workspaces). Pass recentTurns (1-16) for multi-turn handoff context instead of SSHing to inspect remote transcripts.",
     schema: schema(["peer", "sessionId"], {
       ...targetFields,
-      turnId: textField,
+      turnId: {
+        ...textField,
+        description: "Optional specific turn ID. Mutually exclusive with recentTurns.",
+      },
+      recentTurns: {
+        ...limit(ACP_READ_MAX_RECENT_TURNS, 1),
+        description:
+          "Optional number of recent chronological turns (1-16, including user prompts and assistant replies) for cross-machine context recovery or handoff. Mutually exclusive with turnId.",
+      },
       maxBytes: limit(ACP_READ_LIMIT, 1),
       includeToolSummaries: boolField,
     }),
   },
   list: {
     method: "session/list",
-    description: "List one page of workload sessions and their lineage.",
+    description:
+      "List one page of sessions sorted by most recently updated first (includes read-only visibility into sessions outside configured workspaces). Use query to filter by title, preview, cwd, label, role, or ID instead of SSHing to run `kite sessions`.",
     schema: schema(["peer"], {
       ...peerField,
+      query: {
+        ...textField,
+        description:
+          "Optional case-insensitive substring filter matching session title, preview, cwd, label, role, or ID.",
+      },
       parentSessionId: textField,
       parentMachine: textField,
       label: textField,
@@ -894,7 +914,7 @@ async function mcp(catalog: PeerCatalog): Promise<void> {
         serverInfo: { name: "kite-acp", version: "1" },
         capabilities: { tools: {} },
         instructions:
-          "Use kite_session_* for every new remote task, including short tasks. kite_session_spawn binds the active Kite parent automatically. Leave parent unset when working in a Kite session. Set standalone only for an independent session requested by the user. External callers can supply parent. Recover with kite_session_list, submit with kite_session_send, and inspect with kite_session_status, kite_session_wait_any, and kite_session_read. Use kite_session_answer for waiting_question and kite_session_decide for waiting_approval. The direct parent handles both, asks in its own session only when uncertain or missing authority, then relays the result to the child. kite_remote_task is reserved for existing automation. If a peer lacks session control v2, report that its gateway needs updating.",
+          "Use kite_session_* for every new remote task, including short tasks. Also use kite_session_list, kite_session_status, and kite_session_read (pass recentTurns for multi-turn handoff or read live/crashed turns) to inspect or recover cross-machine sessions instead of reading remote session catalogs or transcripts over SSH. kite_session_spawn binds the active Kite parent automatically (leave parent unset in a Kite session; pass a cwd inside the target host's configured --workspace roots). Set standalone only for an independent session requested by the user. Recover and search with kite_session_list (supports query and newest-first ordering), submit with kite_session_send, and inspect with kite_session_status, kite_session_wait_any, and kite_session_read. Use kite_session_answer for waiting_question and kite_session_decide for waiting_approval. The direct parent handles both, asks in its own session only when uncertain or missing authority, then relays the result to the child. kite_remote_task is reserved for existing automation. If a peer lacks session control v2, report that its gateway needs updating.",
       };
     }
     check(initialized, "initialize MCP first");
@@ -1051,8 +1071,10 @@ export async function acpMain(argv: string[]): Promise<void> {
         approval: { type: "string" },
         decision: { type: "string" },
         turn: { type: "string" },
+        "recent-turns": { type: "string" },
         "max-bytes": { type: "string" },
         "no-tools": { type: "boolean" },
+        query: { type: "string" },
         state: { type: "string", multiple: true },
         "include-archived": { type: "boolean" },
         cursor: { type: "string" },
@@ -1300,6 +1322,7 @@ export async function acpMain(argv: string[]): Promise<void> {
       case "read":
         Object.assign(args, {
           turnId: values.turn,
+          recentTurns: numeric(values["recent-turns"]),
           maxBytes: numeric(values["max-bytes"]),
           includeToolSummaries: values["no-tools"] ? false : undefined,
         });
@@ -1307,6 +1330,7 @@ export async function acpMain(argv: string[]): Promise<void> {
       case "list":
         delete args.sessionId;
         Object.assign(args, {
+          query: values.query,
           parentMachine: values["parent-machine"],
           parentSessionId: values["parent-session"],
           label: values.label,

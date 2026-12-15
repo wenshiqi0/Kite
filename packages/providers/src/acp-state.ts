@@ -26,10 +26,31 @@ export type TurnResult = {
   lastTurnStatus: string;
   truncated: boolean;
   updatedAt: string;
+  user?: string;
+  completed?: boolean;
   selection?: SessionSelection;
   followUps?: FollowUps;
 };
+export type ConversationTurn = {
+  turnId?: string;
+  user?: string;
+  reply: string;
+  tools: ObjectValue[];
+  stopReason: string;
+  lastTurnStatus: string;
+  completed: boolean;
+  truncated: boolean;
+  updatedAt: string;
+};
 const RECENT_TURNS = 8;
+
+export function headText(text: string, bytes: number): string {
+  if (Buffer.byteLength(text) <= bytes) return text;
+  const encoded = Buffer.from(text);
+  let end = bytes;
+  while (end > 0 && ((encoded[end] ?? 0) & 0xc0) === 0x80) end--;
+  return encoded.subarray(0, end).toString();
+}
 
 export function tailText(text: string, bytes: number): string {
   if (Buffer.byteLength(text) <= bytes) return text;
@@ -51,24 +72,53 @@ function fitText(text: string, budget: number): string {
   return tailText(text, lo);
 }
 
+function fitHeadText(text: string, budget: number): string {
+  let lo = 0,
+    hi = Math.min(Buffer.byteLength(text), budget);
+  while (lo < hi) {
+    const middle = Math.ceil((lo + hi) / 2);
+    if (wireBytes(headText(text, middle)) - 2 <= budget) lo = middle;
+    else hi = middle - 1;
+  }
+  return headText(text, lo);
+}
+
 export function boundedTurn(
   sessionId: string,
   turn: TurnResult,
   maxBytes: number,
   includeTools: boolean,
+  extra?: ObjectValue,
 ) {
-  const { tools, reply, selection: _selection, followUps: _forms, ...meta } = turn;
+  const {
+    tools,
+    reply,
+    user,
+    completed: _completed,
+    selection: _selection,
+    followUps: _forms,
+    ...meta
+  } = turn;
   const result = {
     sessionId,
     ...meta,
+    ...extra,
+    ...(user ? { user: "" } : {}),
     reply: "",
     ...(includeTools ? { tools: [] as ObjectValue[] } : {}),
   };
   // Reserve the JSON-RPC envelope and request ID within the hard upper bound.
   const budget = Math.max(0, Math.min(maxBytes, ACP_READ_LIMIT - 2048) - wireBytes(result));
   let remaining = budget;
+  if (user && "user" in result) {
+    const userBudget = Math.min(remaining, Math.max(256, Math.floor(budget / 5)));
+    const retainedUser = fitHeadText(user, userBudget);
+    result.user = retainedUser;
+    remaining -= wireBytes(retainedUser) - 2;
+    result.truncated ||= retainedUser !== user;
+  }
   if (result.tools) {
-    let toolBytes = reply ? Math.floor(budget / 3) : budget;
+    let toolBytes = reply ? Math.floor(remaining / 3) : remaining;
     for (const tool of tools.toReversed()) {
       const base = { ...tool, output: "" };
       const overhead = wireBytes(base) + 1;
@@ -84,9 +134,105 @@ export function boundedTurn(
     }
     result.truncated ||= result.tools.length !== tools.length;
   }
-  result.reply = fitText(reply, remaining);
+  result.reply = fitText(reply, Math.max(0, remaining));
   result.truncated ||= result.reply !== reply;
   return result;
+}
+
+export function boundedRecentTurns(
+  envelope: ObjectValue,
+  turns: ConversationTurn[],
+  maxBytes: number,
+  includeTools: boolean,
+): ObjectValue {
+  const base: ObjectValue = {
+    ...envelope,
+    truncated: turns.some((turn) => turn.truncated),
+    turns: [] as ObjectValue[],
+  };
+  const totalLimit = Math.min(maxBytes, ACP_READ_LIMIT - 2048);
+  let remaining = Math.max(0, totalLimit - wireBytes(base));
+  const kept: ObjectValue[] = [];
+  let truncated = Boolean(base.truncated);
+
+  // Allocate newest-first so the latest turn always gets priority under tight byte budgets.
+  const newestFirst = [...turns].reverse();
+  for (let index = 0; index < newestFirst.length; index++) {
+    const turn = newestFirst[index];
+    if (!turn) continue;
+    const remainingTurns = newestFirst.length - index;
+    const shell: ObjectValue = {
+      ...(turn.turnId ? { turnId: turn.turnId } : {}),
+      status: turn.lastTurnStatus,
+      stopReason: turn.stopReason,
+      completed: turn.completed,
+      updatedAt: turn.updatedAt,
+      ...(turn.user ? { user: "" } : {}),
+      reply: "",
+      ...(includeTools ? { tools: [] as ObjectValue[] } : {}),
+    };
+    const shellBytes = wireBytes(shell) + 1;
+    if (shellBytes > remaining) {
+      truncated = true;
+      break;
+    }
+    // Give the latest turn up to 60% of remaining budget (or 100% if sole turn); spread the rest.
+    const share =
+      remainingTurns === 1
+        ? remaining
+        : index === 0
+          ? Math.max(Math.floor(remaining * 0.55), Math.floor(remaining / remainingTurns))
+          : Math.floor(remaining / remainingTurns);
+    let turnBudget = Math.max(0, Math.min(remaining, share) - shellBytes);
+    let turnTruncated = turn.truncated;
+
+    if (turn.user) {
+      const userCap = Math.min(turnBudget, Math.max(256, Math.floor(turnBudget / 4)));
+      const retainedUser = fitHeadText(turn.user, userCap);
+      shell.user = retainedUser;
+      const used = wireBytes(retainedUser) - 2;
+      turnBudget = Math.max(0, turnBudget - used);
+      turnTruncated ||= retainedUser !== turn.user;
+    }
+
+    if (includeTools && Array.isArray(shell.tools)) {
+      let toolBudget = turn.reply ? Math.floor(turnBudget / 3) : turnBudget;
+      for (const tool of turn.tools.toReversed()) {
+        const toolBase = { ...tool, output: "" };
+        const overhead = wireBytes(toolBase) + 1;
+        if (overhead > toolBudget) break;
+        const output = typeof tool.output === "string" ? tool.output : "";
+        const retained = fitText(output, toolBudget - overhead);
+        const entry = { ...toolBase, output: retained };
+        const bytes = wireBytes(entry) + 1;
+        shell.tools.unshift(entry);
+        toolBudget -= bytes;
+        turnBudget = Math.max(0, turnBudget - bytes);
+        turnTruncated ||= retained !== output;
+      }
+      turnTruncated ||= shell.tools.length !== turn.tools.length;
+    }
+
+    const retainedReply = fitText(turn.reply, turnBudget);
+    shell.reply = retainedReply;
+    turnTruncated ||= retainedReply !== turn.reply;
+
+    const entryBytes = wireBytes(shell) + 1;
+    if (entryBytes > remaining) {
+      truncated = true;
+      break;
+    }
+    remaining -= entryBytes;
+    truncated ||= turnTruncated;
+    kept.unshift(shell);
+  }
+
+  if (kept.length !== turns.length) truncated = true;
+  return {
+    ...envelope,
+    truncated,
+    turns: kept,
+  };
 }
 
 const fileFor = (id: string, suffix: string, directory?: string) => {
@@ -109,6 +255,7 @@ export function recentTurns(record: SessionRecord, directory?: string): TurnResu
     );
     return {
       turnId: row.turnId,
+      ...(typeof row.user === "string" ? { user: row.user } : {}),
       reply: row.reply,
       stopReason: row.stopReason,
       lastTurnStatus: row.lastTurnStatus,

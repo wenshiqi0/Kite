@@ -39,6 +39,13 @@ export function within(root: string, path: string): boolean {
   return child !== ".." && !child.startsWith("../") && !isAbsolute(child);
 }
 
+export interface CwdStatus {
+  cwd: string;
+  cwdExists: boolean;
+  inWorkspace: boolean;
+  lexicalInWorkspace: boolean;
+}
+
 export class WorkspacePaths {
   private roots: string[];
   constructor(workspaces: string[]) {
@@ -48,17 +55,20 @@ export class WorkspacePaths {
     );
     this.roots = workspaces.map((path) => realpathSync(path));
   }
+  configuredRoots(): readonly string[] {
+    return [...this.roots];
+  }
   private resolve(path: string): string {
     check(isAbsolute(path) && !path.split("/").includes(".."), "invalid absolute ACP path");
     let actual: string;
     try {
       actual = realpathSync(path);
     } catch {
-      throw new Error("ACP path unavailable");
+      throw new Error("ACP path unavailable (path does not exist or is inaccessible)");
     }
     check(
       this.roots.some((root) => within(root, actual)),
-      "ACP path is outside configured workspaces",
+      `ACP path is outside configured workspaces (allowed roots: ${this.roots.join(", ")})`,
     );
     return actual;
   }
@@ -66,6 +76,26 @@ export class WorkspacePaths {
     const actual = this.resolve(path);
     check(statSync(actual).isDirectory(), "ACP working directory must be a directory");
     return actual;
+  }
+  inspectCwd(path: string | null | undefined): CwdStatus {
+    if (!path || !isAbsolute(path) || path.split("/").includes("..")) {
+      return { cwd: path ?? "", cwdExists: false, inWorkspace: false, lexicalInWorkspace: false };
+    }
+    const lexicalInWorkspace = this.roots.some((root) => within(root, path));
+    try {
+      const actual = realpathSync(path);
+      if (!statSync(actual).isDirectory()) {
+        return { cwd: path, cwdExists: false, inWorkspace: false, lexicalInWorkspace };
+      }
+      return {
+        cwd: actual,
+        cwdExists: true,
+        inWorkspace: this.roots.some((root) => within(root, actual)),
+        lexicalInWorkspace,
+      };
+    } catch {
+      return { cwd: path, cwdExists: false, inWorkspace: false, lexicalInWorkspace };
+    }
   }
   prompt(value: unknown): ObjectValue[] {
     const blocks = array(value).map(object);

@@ -26,6 +26,7 @@ import {
   ACP_MAX_WAIT_SESSIONS,
   ACP_READ_DEFAULT,
   ACP_READ_LIMIT,
+  ACP_READ_MAX_RECENT_TURNS,
   acpCommands,
   acpLimit,
   acpSessionId,
@@ -41,7 +42,7 @@ import {
   WorkspacePaths,
   within,
 } from "./acp-backend";
-import { historyTurn } from "./acp-history";
+import { historyRecentTurns, historyTurn } from "./acp-history";
 import {
   acpTurnSettings,
   gitWorkspace,
@@ -53,9 +54,12 @@ import {
 import { answerQuestion, type ParentQuestion, parentQuestion } from "./acp-questions";
 import {
   acpStateDir,
+  boundedRecentTurns,
   boundedTurn,
+  type ConversationTurn,
   type DelegatedInteraction,
   delegatedInteraction,
+  headText,
   recentTurns,
   saveTurn,
   type TurnResult,
@@ -97,6 +101,7 @@ interface Turn {
   selected: SelectedModel;
   policy: SessionDelegation["policy"];
   commands: string[];
+  userText: string;
   backend?: AcpBackend;
   id?: string;
   updatedAt: string;
@@ -116,6 +121,8 @@ interface Turn {
 interface SessionStatus extends OwnerStatus, SessionSelection {
   sessionId: string;
   cwd: string;
+  inWorkspace: boolean;
+  cwdExists: boolean;
   provider: string;
   updatedAt: string;
   revision: string;
@@ -174,17 +181,33 @@ export class AcpControl {
     if (turn) turn.updatedAt = now();
     for (const wake of this.waiters) wake();
   }
-  private async record(id: string): Promise<SessionRecord> {
+  private observable(row: SessionRecord): boolean {
+    return isChatProvider(row.provider);
+  }
+  private async observableRecord(id: string): Promise<SessionRecord> {
     const row = (await this.repo.list()).find((entry) => entry.id === id);
-    check(row && this.visible(row), "session unavailable in configured workspaces");
+    check(row, "session not found");
+    check(this.observable(row), `session provider "${row.provider}" is not supported by ACP`);
     return row;
   }
-  private visible(row: SessionRecord): boolean {
-    try {
-      return isChatProvider(row.provider) && !!this.paths.cwd(row.cwd ?? "");
-    } catch {
-      return false;
-    }
+  private async executableRecord(id: string): Promise<SessionRecord> {
+    const row = await this.observableRecord(id);
+    const cwdInfo = this.paths.inspectCwd(row.cwd);
+    check(cwdInfo.cwdExists, `session working directory does not exist: ${row.cwd || "(empty)"}`);
+    check(
+      cwdInfo.inWorkspace,
+      `session working directory is outside configured workspaces: ${cwdInfo.cwd} (allowed roots: ${this.paths.configuredRoots().join(", ")})`,
+    );
+    return row;
+  }
+  private async releasableRecord(id: string): Promise<SessionRecord> {
+    const row = await this.observableRecord(id);
+    const cwdInfo = this.paths.inspectCwd(row.cwd);
+    check(
+      cwdInfo.inWorkspace || (!cwdInfo.cwdExists && cwdInfo.lexicalInWorkspace),
+      `session working directory is outside configured workspaces: ${cwdInfo.cwd || "(empty)"} (allowed roots: ${this.paths.configuredRoots().join(", ")})`,
+    );
+    return row;
   }
   private async ownerStatus(record: SessionRecord): Promise<OwnerStatus> {
     const turn = this.turns.get(record.id);
@@ -218,9 +241,12 @@ export class AcpControl {
         : delegatedInteraction(record, this.directory())
       : followUp;
     const select = turn?.id ? turn.selected : (last?.selection ?? record.acp_selection ?? {});
+    const cwdInfo = this.paths.inspectCwd(record.cwd);
     const state = {
       sessionId: record.id,
-      cwd: this.paths.cwd(string(record.cwd)),
+      cwd: cwdInfo.cwd,
+      inWorkspace: cwdInfo.inWorkspace,
+      cwdExists: cwdInfo.cwdExists,
       provider: record.provider,
       ...select,
       ...(last ? { lastTurnId: last.turnId, lastTurnStatus: last.lastTurnStatus } : {}),
@@ -236,11 +262,12 @@ export class AcpControl {
     return { ...state, revision };
   }
   async status(id: string): Promise<Json> {
-    const record = await this.record(id);
-    const [status, git] = await Promise.all([
-      this.snapshot(record),
-      gitWorkspace(this.paths.cwd(string(record.cwd))).catch(() => undefined),
-    ]);
+    const record = await this.observableRecord(id);
+    const status = await this.snapshot(record);
+    const git =
+      status.cwdExists && status.inWorkspace
+        ? await gitWorkspace(status.cwd).catch(() => undefined)
+        : undefined;
     return json({
       ...status,
       writeLock: record.delegation?.writeLock ?? false,
@@ -432,18 +459,42 @@ export class AcpControl {
     const parentMachine =
       filter.parentMachine === undefined ? undefined : boundedString(filter.parentMachine, 128);
     const label = filter.label === undefined ? undefined : boundedString(filter.label, 120);
+    const query =
+      filter.query === undefined
+        ? undefined
+        : boundedString(filter.query, 200).trim().toLowerCase();
     const includeArchived =
       filter.includeArchived === undefined ? false : boolean(filter.includeArchived);
     const states = filter.states === undefined ? [] : array(filter.states).map(remoteSessionState);
     check(states.length <= 6, "too many session states");
-    const rows = (await this.repo.list()).filter(
-      (r) =>
-        this.visible(r) &&
-        (includeArchived || !r.archived) &&
-        (!parentId || r.delegation?.parent?.sessionId === parentId) &&
-        (!parentMachine || r.delegation?.parent?.machine === parentMachine) &&
-        (!label || r.delegation?.label === label),
-    );
+    const rows = (await this.repo.list())
+      .filter((r) => {
+        if (!this.observable(r)) return false;
+        if (!includeArchived && r.archived) return false;
+        if (parentId && r.delegation?.parent?.sessionId !== parentId) return false;
+        if (parentMachine && r.delegation?.parent?.machine !== parentMachine) return false;
+        if (label && r.delegation?.label !== label) return false;
+        if (query) {
+          const haystack = [
+            r.id,
+            r.title,
+            r.preview,
+            r.cwd,
+            r.delegation?.label,
+            r.delegation?.role,
+          ]
+            .filter(Boolean)
+            .join("\n")
+            .toLowerCase();
+          if (!haystack.includes(query)) return false;
+        }
+        return true;
+      })
+      .sort(
+        (left, right) =>
+          (Number(right.updated_ms) || 0) - (Number(left.updated_ms) || 0) ||
+          right.id.localeCompare(left.id),
+      );
     const cursor = optionalString(params.cursor) || "0";
     check(/^\d{1,6}$/.test(cursor) && Number(cursor) <= rows.length, "invalid session cursor");
     const start = Number(cursor),
@@ -452,15 +503,21 @@ export class AcpControl {
     for (let offset = start; offset < end; offset += 8) {
       const page = await Promise.all(
         rows.slice(offset, Math.min(offset + 8, end)).map(async (row) => {
-          const cwd = this.paths.cwd(string(row.cwd));
+          const cwdInfo = this.paths.inspectCwd(row.cwd);
           const [status, git] = await Promise.all([
             this.snapshot(row).catch(() => undefined),
-            gitWorkspace(cwd).catch(() => undefined),
+            cwdInfo.cwdExists && cwdInfo.inWorkspace
+              ? gitWorkspace(cwdInfo.cwd).catch(() => undefined)
+              : Promise.resolve(undefined),
           ]);
           if (states.length && (!status || !states.includes(status.state))) return;
+          const preview =
+            typeof row.preview === "string" && row.preview.trim()
+              ? headText(row.preview.trim(), 300)
+              : undefined;
           return {
             sessionId: row.id,
-            cwd,
+            cwd: cwdInfo.cwd,
             title: row.title,
             updatedAt: status?.updatedAt ?? new Date(Number(row.updated_ms) || 0).toISOString(),
             _meta: {
@@ -468,6 +525,9 @@ export class AcpControl {
                 machine: this.options.machine,
                 provider: row.provider,
                 archived: row.archived === true,
+                inWorkspace: cwdInfo.inWorkspace,
+                cwdExists: cwdInfo.cwdExists,
+                ...(preview ? { preview } : {}),
                 ...(status
                   ? {
                       state: status.state,
@@ -514,7 +574,7 @@ export class AcpControl {
   }
 
   private async directChild(params: ObjectValue): Promise<SessionRecord> {
-    const record = await this.record(acpSessionId(params.sessionId));
+    const record = await this.executableRecord(acpSessionId(params.sessionId));
     const caller = sessionParent(params.parent);
     const parent = record.delegation?.parent;
     check(
@@ -891,6 +951,7 @@ export class AcpControl {
         const open = turn.followUps.filter((f) => f.questionId !== turn.answering);
         result = {
           turnId: turn.id,
+          ...(turn.userText ? { user: turn.userText } : {}),
           reply: [...turn.messages.values()].join(""),
           tools: [...turn.tools.values()],
           stopReason: stopReason(status),
@@ -937,7 +998,7 @@ export class AcpControl {
     let turn: Turn | undefined;
     let handedOff = false;
     try {
-      const record = await this.record(id);
+      const record = await this.executableRecord(id);
       check(!record.archived, "remote session is archived");
       const basePolicy = record.delegation?.policy ?? "strict";
       const policy = params.policy === undefined ? basePolicy : delegationPolicy(params.policy);
@@ -966,10 +1027,19 @@ export class AcpControl {
         followUps = last.followUps.forms.slice(1);
       }
       check(this.turns.size < MAX_ACTIVE_TURNS, "gateway active session limit reached");
+      const userText = headText(
+        input
+          .map((block) => optionalString(block.text))
+          .filter(Boolean)
+          .join("\n")
+          .trim(),
+        16 * 1024,
+      );
       const current: Turn = {
         record,
         policy,
         commands,
+        userText,
         cancelRequested: false,
         updatedAt: now(),
         selected: { model: "", effort: "" },
@@ -1094,29 +1164,211 @@ export class AcpControl {
     }
   }
 
+  private liveTurnSnapshot(turn: Turn): TurnResult | undefined {
+    if (!turn.id) return undefined;
+    return {
+      turnId: turn.id,
+      ...(turn.userText ? { user: turn.userText } : {}),
+      reply: [...turn.messages.values()].join(""),
+      tools: [...turn.tools.values()],
+      stopReason: "in_progress",
+      lastTurnStatus: "in_progress",
+      completed: false,
+      truncated: turn.truncated,
+      updatedAt: turn.updatedAt,
+    };
+  }
+
   async read(params: ObjectValue): Promise<Json> {
-    const record = await this.record(acpSessionId(params.sessionId));
+    const record = await this.observableRecord(acpSessionId(params.sessionId));
     const turnId = params.turnId === undefined ? undefined : boundedString(params.turnId, 128);
+    const recentCount =
+      params.recentTurns === undefined
+        ? undefined
+        : acpLimit(params.recentTurns, 0, ACP_READ_MAX_RECENT_TURNS, 1);
+    check(!(turnId && recentCount !== undefined), "turnId and recentTurns cannot be combined");
     const max = acpLimit(params.maxBytes, ACP_READ_DEFAULT, ACP_READ_LIMIT, 1);
     const includeTools =
       params.includeToolSummaries === undefined ? true : boolean(params.includeToolSummaries);
     const turns = recentTurns(record, this.directory());
+    const liveTurn = this.turns.get(record.id);
+
+    if (recentCount !== undefined) {
+      const status = await this.snapshot(record);
+      const incompleteStatus = status.activeTurnId
+        ? "in_progress"
+        : status.lastTurnStatus === "failed" || status.state === "failed"
+          ? "failed"
+          : "interrupted";
+      const fromHistory = historyRecentTurns(record, recentCount, {
+        includeIncomplete: true,
+        incompleteStatus,
+      });
+      const merged: ConversationTurn[] = [...fromHistory];
+      const indexByTurnId = new Map<string, number>();
+      for (let i = 0; i < merged.length; i++) {
+        const tid = merged[i]?.turnId;
+        if (tid) indexByTurnId.set(tid, i);
+      }
+      for (const saved of [...turns].reverse()) {
+        const entry: ConversationTurn = {
+          turnId: saved.turnId,
+          ...(saved.user ? { user: saved.user } : {}),
+          reply: saved.reply,
+          tools: saved.tools,
+          stopReason: saved.stopReason,
+          lastTurnStatus: saved.lastTurnStatus,
+          completed: saved.completed ?? true,
+          truncated: saved.truncated,
+          updatedAt: saved.updatedAt,
+        };
+        const existingIndex = indexByTurnId.get(saved.turnId);
+        if (existingIndex === undefined) {
+          indexByTurnId.set(saved.turnId, merged.length);
+          merged.push(entry);
+        } else if (!merged[existingIndex]?.reply && entry.reply) {
+          merged[existingIndex] = {
+            ...entry,
+            ...(merged[existingIndex]?.user && !entry.user
+              ? { user: merged[existingIndex]?.user }
+              : {}),
+          };
+        }
+      }
+      const liveSnapshot = liveTurn ? this.liveTurnSnapshot(liveTurn) : undefined;
+      if (liveSnapshot) {
+        const liveEntry: ConversationTurn = {
+          turnId: liveSnapshot.turnId,
+          ...(liveSnapshot.user ? { user: liveSnapshot.user } : {}),
+          reply: liveSnapshot.reply,
+          tools: liveSnapshot.tools,
+          stopReason: liveSnapshot.stopReason,
+          lastTurnStatus: liveSnapshot.lastTurnStatus,
+          completed: false,
+          truncated: liveSnapshot.truncated,
+          updatedAt: liveSnapshot.updatedAt,
+        };
+        const existingIndex = indexByTurnId.get(liveSnapshot.turnId);
+        if (existingIndex === undefined) merged.push(liveEntry);
+        else merged[existingIndex] = liveEntry;
+      }
+      const selected = merged.slice(-recentCount);
+      const latest = selected.at(-1);
+      return boundedRecentTurns(
+        {
+          sessionId: record.id,
+          title: record.title,
+          cwd: status.cwd,
+          inWorkspace: status.inWorkspace,
+          cwdExists: status.cwdExists,
+          state: status.state,
+          completed: !status.activeTurnId && (latest?.completed ?? true),
+          ...(latest?.turnId
+            ? { turnId: latest.turnId }
+            : status.activeTurnId
+              ? { turnId: status.activeTurnId }
+              : {}),
+          ...(latest
+            ? { stopReason: latest.stopReason, lastTurnStatus: latest.lastTurnStatus }
+            : {}),
+          updatedAt: status.updatedAt,
+        },
+        selected,
+        max,
+        includeTools,
+      );
+    }
+
     if (turnId) {
-      const saved = turns.find((result) => result.turnId === turnId) ?? historyTurn(record, turnId);
+      const saved = turns.find((result) => result.turnId === turnId);
       if (saved) return boundedTurn(record.id, saved, max, includeTools);
+      const liveSnapshot = liveTurn?.id === turnId ? this.liveTurnSnapshot(liveTurn) : undefined;
+      const status = await this.snapshot(record);
+      if (liveSnapshot) {
+        return boundedTurn(record.id, liveSnapshot, max, includeTools, {
+          state: status.state,
+          completed: false,
+        });
+      }
+      const incompleteStatus =
+        status.activeTurnId === turnId
+          ? "in_progress"
+          : status.lastTurnStatus === "failed" || status.state === "failed"
+            ? "failed"
+            : "interrupted";
+      const fromHistory = historyTurn(record, turnId, {
+        includeIncomplete: true,
+        incompleteStatus,
+      });
+      if (fromHistory) {
+        return boundedTurn(
+          record.id,
+          fromHistory,
+          max,
+          includeTools,
+          fromHistory.completed === false || status.activeTurnId === turnId
+            ? { state: status.state, completed: false }
+            : undefined,
+        );
+      }
+      check(status.activeTurnId === turnId, "turn result is unavailable");
+      return {
+        sessionId: record.id,
+        turnId: status.activeTurnId,
+        state: status.state,
+        completed: false,
+      };
     }
+
     const status = await this.snapshot(record);
-    if (!turnId && !status.activeTurnId) {
-      const saved =
-        turns.find((result) => result.turnId === status.lastTurnId) ??
-        historyTurn(record, status.lastTurnId) ??
-        turns[0];
-      if (saved) return boundedTurn(record.id, saved, max, includeTools);
+    if (status.activeTurnId) {
+      const liveSnapshot =
+        liveTurn?.id === status.activeTurnId ? this.liveTurnSnapshot(liveTurn) : undefined;
+      if (liveSnapshot) {
+        return boundedTurn(record.id, liveSnapshot, max, includeTools, {
+          state: status.state,
+          completed: false,
+        });
+      }
+      const inFlight = historyTurn(record, status.activeTurnId, {
+        includeIncomplete: true,
+        incompleteStatus: "in_progress",
+      });
+      if (inFlight) {
+        return boundedTurn(record.id, inFlight, max, includeTools, {
+          state: status.state,
+          completed: false,
+        });
+      }
+      return {
+        sessionId: record.id,
+        turnId: status.activeTurnId,
+        state: status.state,
+        completed: false,
+      };
     }
-    check(!turnId || status.activeTurnId === turnId, "turn result is unavailable");
+
+    const incompleteStatus =
+      status.lastTurnStatus === "failed" || status.state === "failed" ? "failed" : "interrupted";
+    const saved =
+      turns.find((result) => result.turnId === status.lastTurnId) ??
+      historyTurn(record, status.lastTurnId, {
+        includeIncomplete: true,
+        incompleteStatus,
+      }) ??
+      turns[0];
+    if (saved) {
+      return boundedTurn(
+        record.id,
+        saved,
+        max,
+        includeTools,
+        saved.completed === false ? { state: status.state, completed: false } : undefined,
+      );
+    }
     return {
       sessionId: record.id,
-      turnId: status.activeTurnId,
+      ...(status.lastTurnId ? { turnId: status.lastTurnId } : {}),
       state: status.state,
       completed: false,
     };
@@ -1145,9 +1397,10 @@ export class AcpControl {
         const sessions = await Promise.all(
           ids.map((id) => {
             const record = records.find((row) => row.id === id);
+            check(record, "wait session not found");
             check(
-              record && this.visible(record),
-              "wait session unavailable in configured workspaces",
+              this.observable(record),
+              `wait session provider "${record.provider}" is not supported by ACP`,
             );
             return this.snapshot(record);
           }),
@@ -1170,7 +1423,7 @@ export class AcpControl {
   }
 
   async cancel(id: string): Promise<Json> {
-    const record = await this.record(id);
+    const record = await this.releasableRecord(id);
     const turn = this.turns.get(id);
     if (turn && !turn.id) {
       turn.cancelRequested = true;
@@ -1221,7 +1474,7 @@ export class AcpControl {
   async release(params: ObjectValue): Promise<Json> {
     const id = acpSessionId(params.sessionId);
     const force = params.forceCancel === undefined ? false : boolean(params.forceCancel);
-    let record = await this.record(id);
+    let record = await this.releasableRecord(id);
     const current = await this.snapshot(record);
     if (current.state === "released") return json({ ...current, released: true });
     const followUp = current.state === "waiting_question" && !current.activeTurnId;
@@ -1241,14 +1494,14 @@ export class AcpControl {
             reason: "cancellation_pending",
           };
         await sleep(100);
-        record = await this.record(id);
+        record = await this.releasableRecord(id);
         status = await this.ownerStatus(record);
       } while (isActive(status.state) || this.turns.has(id));
     }
     const unlock = this.sessionLease(id);
     try {
-      await this.reclaim(await this.record(id));
-      return json({ ...(await this.snapshot(await this.record(id))), released: true });
+      await this.reclaim(await this.releasableRecord(id));
+      return json({ ...(await this.snapshot(await this.releasableRecord(id))), released: true });
     } finally {
       unlock();
     }
