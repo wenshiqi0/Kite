@@ -208,7 +208,7 @@ export class Dsh implements NativeAdapter {
     return value.accepted === true;
   }
   alive(): boolean {
-    return this.rpc?.child.exitCode === null;
+    return Boolean(this.rpc?.alive());
   }
   prepare(): void {
     this.cancelled = false;

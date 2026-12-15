@@ -37,6 +37,7 @@ import {
   harnessInfo,
   migrationContext,
 } from "./harness";
+import { INTERRUPTED_ERROR_DEFAULT } from "./harness-recovery";
 import { contentFingerprint, projectContent } from "./media";
 import { approvalFields, permissionValues } from "./permissions";
 import { nativeInput } from "./uploads";
@@ -110,6 +111,9 @@ export class Owner {
   private turn: string | undefined;
   private lastTurn: string | undefined;
   private lastStatus: "completed" | "failed" | "interrupted" | undefined;
+  private lastError: ObjectValue | undefined;
+  private recoveredInterruption = false;
+  private preservedSettings: Record<string, string> | undefined;
   private revision = 0;
   private lastSettingsJson = "";
   private cancelled = false;
@@ -117,7 +121,11 @@ export class Owner {
   private saved: Json | undefined;
   private migration: string | undefined;
   private stream: Stream | undefined;
-  private missingTerminal: string | undefined;
+  private missingTerminal:
+    | { turn: string; type: "task_complete" | "task_aborted"; failed: boolean; error?: ObjectValue }
+    | undefined;
+  private queuedDirty = false;
+  private stateDirty: string | undefined;
   private checkpointTimer: ReturnType<typeof setTimeout> | undefined;
   private tail: Promise<unknown> = Promise.resolve();
   constructor(readonly path: string) {
@@ -129,13 +137,50 @@ export class Owner {
     if (existsSync(stateFile)) {
       try {
         const previous = object(readJson(stateFile));
+        if (
+          typeof previous.revision === "number" &&
+          Number.isSafeInteger(previous.revision) &&
+          previous.revision >= 0
+        ) {
+          this.revision = previous.revision;
+        }
+        if (
+          previous.session_settings &&
+          typeof previous.session_settings === "object" &&
+          !Array.isArray(previous.session_settings)
+        ) {
+          const settings: Record<string, string> = {};
+          for (const [key, value] of Object.entries(previous.session_settings)) {
+            if (typeof value === "string") settings[key] = value;
+          }
+          if (Object.keys(settings).length) this.preservedSettings = settings;
+        }
         const id = optionalString(previous.turn_id);
         const status = optionalString(previous.status);
+        const savedLast = optionalString(previous.last_turn_status);
         if (id && (status === "done" || status === "failed" || status === "cancelled")) {
           this.lastTurn = id;
           this.lastStatus =
             status === "done" ? "completed" : status === "cancelled" ? "interrupted" : "failed";
+        } else if (
+          id &&
+          status === "idle" &&
+          (savedLast === "completed" || savedLast === "failed" || savedLast === "interrupted")
+        ) {
+          this.lastTurn = id;
+          this.lastStatus = savedLast;
         }
+        if (
+          previous.last_error &&
+          typeof previous.last_error === "object" &&
+          !Array.isArray(previous.last_error)
+        ) {
+          const err = object(previous.last_error);
+          if (typeof err.message === "string" && err.message.length > 0) {
+            this.lastError = err;
+          }
+        }
+        this.recoveredInterruption = previous.interrupted_recovery === true;
       } catch {
         /* ignore unreadable previous state on cold start */
       }
@@ -149,6 +194,10 @@ export class Owner {
   async initialize(): Promise<void> {
     this.state("idle");
     await this.connect();
+    this.preservedSettings = undefined;
+    if (JSON.stringify(this.activeSettings()) !== this.lastSettingsJson) {
+      this.state("idle");
+    }
   }
   private async connect(): Promise<void> {
     const conf = {
@@ -191,7 +240,8 @@ export class Owner {
       this.send(client, { method, params: { threadId: this.info.thread, ...params } });
   }
   private activeSettings(): Record<string, string> {
-    const out: Record<string, string> = {};
+    const out: Record<string, string> =
+      !this.native && this.preservedSettings ? { ...this.preservedSettings } : {};
     for (const entry of this.native?.settings ?? []) {
       out[entry.id] = entry.currentValue;
     }
@@ -207,6 +257,7 @@ export class Owner {
     if (this.turn) this.lastTurn = this.turn;
     const sessionSettings = this.activeSettings();
     this.lastSettingsJson = JSON.stringify(sessionSettings);
+    const terminalMeta = !this.turn;
     atomic(join(this.path, "state.json"), {
       protocol: 2,
       status,
@@ -214,6 +265,9 @@ export class Owner {
       pid: process.pid,
       start_ticks: startTicks(process.pid),
       turn_id: this.lastTurn ?? null,
+      ...(terminalMeta && this.lastStatus ? { last_turn_status: this.lastStatus } : {}),
+      ...(terminalMeta && this.lastError ? { last_error: this.lastError } : {}),
+      ...(terminalMeta && this.recoveredInterruption ? { interrupted_recovery: true } : {}),
       ...(Object.keys(sessionSettings).length ? { session_settings: sessionSettings } : {}),
     });
   }
@@ -253,7 +307,11 @@ export class Owner {
         fsyncSync(fd);
       } catch (error) {
         // The sole writer must not leave a partial JSON line before a retry.
-        ftruncateSync(fd, size);
+        try {
+          ftruncateSync(fd, size);
+        } catch {
+          /* preserve the original write failure */
+        }
         throw error;
       }
     } finally {
@@ -412,49 +470,96 @@ export class Owner {
     }
   }
   private retryTerminal(): void {
-    if (!this.missingTerminal) return;
-    // Retry only the uncommitted history, never the model request or an approval.
-    this.turnBoundary(this.missingTerminal, "task_complete", true);
-    this.missingTerminal = undefined;
+    if (this.missingTerminal) {
+      // Retry only the uncommitted history, never the model request or an approval.
+      this.turnBoundary(
+        this.missingTerminal.turn,
+        this.missingTerminal.type,
+        this.missingTerminal.failed,
+        this.missingTerminal.error,
+      );
+      this.missingTerminal = undefined;
+    }
+    if (this.queuedDirty) {
+      atomic(join(this.path, "queued.json"), this.queued);
+      this.queuedDirty = false;
+    }
+    if (this.stateDirty && !this.turn) {
+      const pendingStatus = this.stateDirty;
+      this.state(pendingStatus);
+      this.stateDirty = undefined;
+    }
   }
 
-  private finish(turn: string, status: string, error: Json = null): void {
+  private finish(
+    turn: string,
+    status: string,
+    error: Json = null,
+    recoveredInterruption = false,
+  ): void {
+    let errorObj =
+      error && typeof error === "object" && !Array.isArray(error) ? object(error) : undefined;
+    const boundaryType: "task_complete" | "task_aborted" =
+      status === "interrupted" ? "task_aborted" : "task_complete";
+    const boundaryFailed = status === "failed" || (status === "interrupted" && Boolean(errorObj));
     try {
-      this.turnBoundary(
-        turn,
-        status === "interrupted" ? "task_aborted" : "task_complete",
-        status === "failed",
-      );
+      this.turnBoundary(turn, boundaryType, boundaryFailed, errorObj);
     } catch {
-      this.missingTerminal = turn;
-      status = "failed";
-      error = {
+      const diskError = {
         message: "Cannot persist harness history; check free disk space before continuing",
       };
+      this.missingTerminal = {
+        turn,
+        type: "task_complete",
+        failed: true,
+        error: diskError,
+      };
+      status = "failed";
+      error = diskError;
+      errorObj = diskError;
+      recoveredInterruption = false;
     }
     this.lastTurn = turn;
     this.lastStatus =
       status === "failed" ? "failed" : status === "interrupted" ? "interrupted" : "completed";
+    this.lastError = errorObj;
+    this.recoveredInterruption = recoveredInterruption;
     this.turn = undefined;
     for (const id of this.pending.keys()) this.notify("serverRequest/resolved", { requestId: id });
     this.pending.clear();
-    const hadQueue = this.queued.length > 0;
+    if (this.queued.length > 0) this.queuedDirty = true;
     this.queued = [];
+    const diskStatus =
+      status === "failed" ? "failed" : status === "interrupted" ? "cancelled" : "done";
     try {
-      if (hadQueue) atomic(join(this.path, "queued.json"), []);
-      this.state(status === "failed" ? "failed" : status === "interrupted" ? "cancelled" : "done");
+      if (this.queuedDirty) {
+        atomic(join(this.path, "queued.json"), []);
+        this.queuedDirty = false;
+      }
+      this.state(diskStatus);
+      this.stateDirty = undefined;
     } catch {
       // Disk errors may also prevent publishing state. Release the live turn
       // and tell attached clients instead of rejecting the detached run task.
+      const diskError = {
+        message: "Cannot persist harness state; check free disk space before continuing",
+      };
       this.lastStatus = "failed";
+      this.lastError = diskError;
+      this.recoveredInterruption = false;
+      this.stateDirty = "failed";
       status = "failed";
-      error = { message: "Cannot persist harness state; check free disk space before continuing" };
+      error = diskError;
     }
     this.notify("turn/completed", { turn: { id: turn, status, error } });
   }
-  private turnBoundary(turn: string, type: string, failed = false): void {
+  private turnBoundary(turn: string, type: string, failed = false, error?: ObjectValue): void {
     this.flushStream();
-    this.record(`${turn}:${type}`, { type, turn_id: turn, failed }, "event_msg");
+    this.record(
+      `${turn}:${type}`,
+      { type, turn_id: turn, failed, ...(error ? { error } : {}) },
+      "event_msg",
+    );
   }
   private async run(first: Queued, turn: string): Promise<void> {
     let current = first;
@@ -479,9 +584,12 @@ export class Owner {
         this.flushStream();
         if (output !== undefined) this.message("assistant", output);
         const next = await this.serialize(() => {
-          const pending = !this.cancelled ? this.queued.shift() : undefined;
+          const pending = !this.cancelled ? this.queued[0] : undefined;
           if (pending) {
-            atomic(join(this.path, "queued.json"), this.queued);
+            const remaining = this.queued.slice(1);
+            atomic(join(this.path, "queued.json"), remaining);
+            this.queued = remaining;
+            this.queuedDirty = false;
             this.selection = [pending[1], pending[2], pending[3]];
             this.adapter.prepare();
             return pending;
@@ -541,10 +649,23 @@ export class Owner {
   }
   private async requestLocked(method: string, p: ObjectValue): Promise<Json> {
     if (method === "initialize") {
+      try {
+        this.retryTerminal();
+      } catch {
+        /* disk may still be full; turn/start will enforce persistence */
+      }
       if (!this.adapter.alive()) {
         check(!this.turn, "native turn disconnected");
         this.adapter.close();
         await this.connect();
+        try {
+          if (!this.turn && JSON.stringify(this.activeSettings()) !== this.lastSettingsJson) {
+            this.state(this.stateDirty ?? "idle");
+            this.stateDirty = undefined;
+          }
+        } catch {
+          /* retain stateDirty until disk recovers */
+        }
       }
       return { serverInfo: { name: "kite-harness", version: "2" } };
     }
@@ -562,24 +683,56 @@ export class Owner {
     if (method === "thread/loaded/list") return { data: [this.info.thread] };
     check(p.threadId === this.info.thread, "harness thread mismatch");
     if (method === "thread/resume") {
+      if (!this.turn) {
+        try {
+          this.retryTerminal();
+        } catch {
+          /* keep dirty state for later retry */
+        }
+      }
       this.offerPermission();
-      if (object(readJson(join(this.path, "state.json"))).status === "failed") {
+      if (!this.turn && this.lastStatus === "failed") {
         this.notify("error", {
           willRetry: false,
-          error: { message: "The previous harness turn failed; inspect history before retrying" },
+          ...(this.lastTurn ? { turnId: this.lastTurn } : {}),
+          error: this.lastError ?? {
+            message: "The previous harness turn failed; inspect history before retrying",
+          },
         });
         return { thread: { id: this.info.thread, status: { type: "systemError" } } };
+      }
+      if (!this.turn && this.recoveredInterruption) {
+        this.notify("error", {
+          willRetry: false,
+          ...(this.lastTurn ? { turnId: this.lastTurn } : {}),
+          error: this.lastError ?? { message: INTERRUPTED_ERROR_DEFAULT },
+        });
+        return { thread: { id: this.info.thread, status: { type: "idle" } } };
       }
       return {
         thread: { id: this.info.thread, status: { type: this.turn ? "active" : "idle" } },
       };
     }
     if (method === "thread/turns/list") {
+      if (!this.turn) {
+        try {
+          this.retryTerminal();
+        } catch {
+          /* best-effort disk heal */
+        }
+      }
       return {
         data: this.turn
           ? [{ id: this.turn, status: "inProgress", items: [] }]
           : this.lastTurn && this.lastStatus
-            ? [{ id: this.lastTurn, status: this.lastStatus, items: [] }]
+            ? [
+                {
+                  id: this.lastTurn,
+                  status: this.lastStatus,
+                  items: [],
+                  ...(this.lastError ? { error: this.lastError } : {}),
+                },
+              ]
             : [],
         nextCursor: null,
       };
@@ -587,8 +740,14 @@ export class Owner {
     if (method === "turn/interrupt") {
       check(this.turn && p.turnId === this.turn, "turn expired");
       this.cancelled = true;
+      if (this.queued.length > 0) this.queuedDirty = true;
       this.queued = [];
-      atomic(join(this.path, "queued.json"), []);
+      try {
+        atomic(join(this.path, "queued.json"), []);
+        this.queuedDirty = false;
+      } catch {
+        this.queuedDirty = true;
+      }
       this.adapter.cancel();
       return {};
     }
@@ -632,8 +791,9 @@ export class Owner {
           Buffer.byteLength(JSON.stringify(pending)) <= 36 * 1024 * 1024,
           "pending input exceeds limit",
         );
-        this.queued = pending;
         atomic(join(this.path, "queued.json"), pending);
+        this.queued = pending;
+        this.queuedDirty = false;
       }
       this.appends++;
       this.message("user", prompt);
@@ -648,11 +808,14 @@ export class Owner {
     this.selection = [model, effort, settings];
     this.cancelled = false;
     this.appends = 0;
+    this.lastError = undefined;
+    this.recoveredInterruption = false;
     const turn = crypto.randomUUID();
     this.turnBoundary(turn, "task_started");
     this.turn = turn;
     try {
       this.state("working");
+      this.stateDirty = undefined;
       this.message("user", prompt, `${turn}:user`);
     } catch (error) {
       this.finish(turn, "failed", { message: "Cannot persist harness input" });
@@ -715,8 +878,22 @@ export class Owner {
   }
   close(): void {
     try {
-      this.retryTerminal();
-      this.flushStream();
+      if (this.turn) {
+        this.finish(
+          this.turn,
+          "interrupted",
+          {
+            message:
+              "The previous harness turn was interrupted when the owner process stopped; inspect history before continuing",
+          },
+          true,
+        );
+      } else {
+        this.retryTerminal();
+        this.flushStream();
+      }
+    } catch {
+      /* best-effort persistence on shutdown; always release native runtime and clients */
     } finally {
       this.native?.close();
       for (const client of this.clients) client.destroy();
