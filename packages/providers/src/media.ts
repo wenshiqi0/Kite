@@ -245,8 +245,11 @@ export function projectContent(value: Json | undefined, cwd = ""): ObjectValue[]
     const block = optionalObject(value);
     if (block.type === "tool_result")
       return [{ ...block, content: projectContent(block.content, cwd) }];
-    if (["text", "input_text", "output_text"].includes(optionalString(block.type)))
+    if (["text", "input_text", "output_text"].includes(optionalString(block.type))) {
+      if (block._kite_literal === true)
+        return [{ type: "text", text: optionalString(block.text), _kite_literal: true }];
       return markdown(optionalString(block.text), cwd);
+    }
     if (
       [
         "image",

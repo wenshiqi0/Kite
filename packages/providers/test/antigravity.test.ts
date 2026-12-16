@@ -1,10 +1,24 @@
 import { expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { object, parse } from "@kite/protocol";
+import { Readable } from "node:stream";
+import { pathToFileURL } from "node:url";
+import { array, check, type ObjectValue, object, parse, string } from "@kite/protocol";
+import { lines } from "@kite/runtime";
+import { historyProjection } from "../src/history";
+import { projectContent } from "../src/media";
 import { sanitizedProxyEnv } from "../src/native/acp";
-import { Antigravity } from "../src/native/antigravity";
+import { Antigravity, projectAntigravityToolContent } from "../src/native/antigravity";
 import { Owner } from "../src/owner";
 
 test("keeps the SOCKS fallback unless both protocols have HTTP proxies", () => {
@@ -186,6 +200,200 @@ test("Antigravity applies bundled gemini-4-neon xhigh default on new sessions wh
   } finally {
     agy.close();
     await agy.rpc.child.exited;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("projectAntigravityToolContent bounds spilled MCP resource links while preserving real media", () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-agy-spill-"));
+  const previousHome = process.env.HOME;
+  process.env.HOME = root;
+  try {
+    const stepDir = join(root, ".system_generated", "steps", "6");
+    mkdirSync(stepDir, { recursive: true });
+
+    // Oversized UTF-8 text cut across a 3-byte CJK char must stay valid UTF-8 and literal.
+    const readme = join(root, "README.md");
+    writeFileSync(readme, "# Doc\n");
+    const bigFile = join(stepDir, "output.txt");
+    const bigContent = `{"link":"[README.md](${pathToFileURL(readme).href})","text":"${"汉".repeat(120)}"}`;
+    writeFileSync(bigFile, bigContent);
+    const [bigPreview] = projectAntigravityToolContent(
+      [{ type: "resource_link", uri: pathToFileURL(bigFile).href, name: "mcp_tool_output" }],
+      100,
+    );
+    check(bigPreview, "expected bounded preview block");
+    expect(bigPreview.type).toBe("text");
+    expect(bigPreview._kite_literal).toBe(true);
+    const bigText = string(bigPreview.text);
+    expect(bigText).not.toContain("\uFFFD");
+    expect(bigText).toContain("[output truncated:");
+    expect(bigText).toContain(bigFile);
+    const projectedBig = projectContent([bigPreview], root);
+    expect(projectedBig.every((block) => block.type === "text")).toBe(true);
+
+    // Small file fits without truncation notice.
+    const smallFile = join(root, "small-mcp.json");
+    writeFileSync(smallFile, '{"ok":true}');
+    const [smallPreview] = projectAntigravityToolContent([
+      { type: "resource_link", uri: pathToFileURL(smallFile).href, name: "mcp_tool_output" },
+    ]);
+    expect(smallPreview).toEqual({ type: "text", text: '{"ok":true}', _kite_literal: true });
+
+    // Binary file returns a safe summary instead of raw bytes.
+    const binFile = join(root, "bin-mcp.dat");
+    writeFileSync(binFile, Buffer.from([0x89, 0x50, 0x00, 0x47]));
+    const [binPreview] = projectAntigravityToolContent([
+      { type: "resource_link", uri: pathToFileURL(binFile).href, name: "mcp_tool_output" },
+    ]);
+    expect(string(binPreview?.text)).toContain("binary");
+
+    // Missing file degrades gracefully.
+    const missing = join(stepDir, "missing.txt");
+    const [missingPreview] = projectAntigravityToolContent([
+      { type: "resource_link", uri: pathToFileURL(missing).href, name: "mcp_tool_output" },
+    ]);
+    expect(string(missingPreview?.text)).toContain("unavailable");
+
+    // Genuine media resource_link is untouched so media.ts still projects it as kite_attachment.
+    const png = join(root, "shot.png");
+    writeFileSync(png, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0]));
+    const mediaLink = {
+      type: "resource_link",
+      uri: pathToFileURL(png).href,
+      name: "shot.png",
+      mimeType: "image/png",
+    };
+    expect(projectAntigravityToolContent([mediaLink])).toEqual([mediaLink]);
+    expect(projectContent([mediaLink], root)[0]?.type).toBe("kite_attachment");
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity owner emits full streaming lifecycle and keeps spilled mcp_tool_output as bounded text", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-agy-mcp-stream-"));
+  const previousHome = process.env.HOME;
+  process.env.HOME = root;
+  const threadId = crypto.randomUUID();
+  writeFileSync(
+    join(root, "session.json"),
+    JSON.stringify({
+      id: "b".repeat(32),
+      thread: threadId,
+      provider: "antigravity",
+      cwd: root,
+      model: "gemini-pro",
+      command: [
+        "env",
+        `HOME=${root}`,
+        "KITE_FIXTURE_AGY_SIGNED_IN=1",
+        process.execPath,
+        resolve("packages/host/test/fixtures/antigravity.ts"),
+      ],
+    }),
+  );
+  const owner = new Owner(root);
+  const sockPath = join(root, "mcp-spill.sock");
+  const server = createServer((socket) => owner.attach(socket));
+  await new Promise<void>((resolveListen) => server.listen(sockPath, resolveListen));
+  const socket = createConnection(sockPath);
+  await new Promise<void>((resolveConnect, rejectConnect) => {
+    socket.once("connect", resolveConnect);
+    socket.once("error", rejectConnect);
+  });
+  const notifications: { method: string; params: ObjectValue }[] = [];
+  void (async () => {
+    try {
+      for await (const line of lines(
+        Readable.toWeb(socket) as ReadableStream<Uint8Array>,
+        1024 * 1024,
+      )) {
+        const msg = object(parse(line));
+        if (typeof msg.method === "string") {
+          notifications.push({ method: msg.method, params: object(msg.params ?? {}) });
+        }
+      }
+    } catch {
+      /* socket closed on teardown */
+    }
+  })();
+  try {
+    await owner.initialize();
+    const started = object(
+      await owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        input: [{ type: "text", text: "mcp-spill" }],
+      }),
+    );
+    const turnId = string(object(started.turn).id);
+    const deadline = performance.now() + 10_000;
+    while (performance.now() < deadline) {
+      if (notifications.some((n) => n.method === "turn/completed")) break;
+      await Bun.sleep(20);
+    }
+
+    const methods = notifications.map((n) => {
+      if (n.method === "item/started" || n.method === "item/completed") {
+        const item = object(n.params.item);
+        return `${n.method}:${string(item.type)}`;
+      }
+      return n.method;
+    });
+    expect(methods).toEqual([
+      "turn/started",
+      "item/started:commandExecution",
+      "item/completed:commandExecution",
+      "item/started:agentMessage",
+      "item/agentMessage/delta",
+      "item/agentMessage/delta",
+      "item/completed:agentMessage",
+      "turn/completed",
+    ]);
+    expect(object(notifications[0]?.params.turn).id).toBe(turnId);
+    const completedMsg = notifications.find(
+      (n) => n.method === "item/completed" && object(n.params.item).type === "agentMessage",
+    );
+    expect(object(completedMsg?.params.item).text).toBe("MCP done");
+
+    // Verify tool output in history.jsonl and projected history has bounded text and ZERO attachments.
+    const historyFile = join(root, "history.jsonl");
+    const rawRows = readFileSync(historyFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => object(parse(line)));
+    const toolOut = rawRows.find(
+      (row) => row.type === "response_item" && object(row.payload).type === "function_call_output",
+    );
+    const outputBlocks = array(object(toolOut?.payload).output).map(object);
+    expect(outputBlocks).toHaveLength(1);
+    expect(outputBlocks[0]?.type).toBe("text");
+    expect(string(outputBlocks[0]?.text)).toContain("[output truncated:");
+    expect(string(outputBlocks[0]?.text)).not.toContain("\uFFFD");
+    expect(Buffer.byteLength(string(outputBlocks[0]?.text))).toBeLessThan(18 * 1024);
+
+    // Re-running historyProjection must preserve literal text without creating kite_attachment.
+    const projectedBuf = await historyProjection(historyFile);
+    const firstNl = projectedBuf.indexOf(10);
+    const secondNl = projectedBuf.indexOf(10, firstNl + 1);
+    const controlsLen = Number(projectedBuf.subarray(firstNl + 1, secondNl).toString());
+    const projectedText = projectedBuf.subarray(secondNl + 1 + controlsLen).toString();
+    expect(projectedText).not.toContain("kite_attachment");
+    expect(projectedText).not.toContain("mcp_tool_output");
+
+    // No stray copy created in uploads/.
+    const uploadsDir = join(root, ".local", "share", "kite", "uploads");
+    expect(existsSync(uploadsDir) ? readdirSync(uploadsDir) : []).toHaveLength(0);
+  } finally {
+    socket.destroy();
+    server.close();
+    owner.close();
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
     rmSync(root, { recursive: true, force: true });
   }
 });

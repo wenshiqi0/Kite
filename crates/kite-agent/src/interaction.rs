@@ -247,6 +247,7 @@ impl RuntimeState {
             entry.analysis = analysis;
             entry.intermediate = intermediate;
             entry.completed = false;
+            entry.turn = self.current_turn;
             if analysis {
                 entry.complete_prefix = false;
                 entry.capped = false;
@@ -1361,6 +1362,46 @@ mod tests {
         state.disconnected();
         assert_eq!(state.phase(), Activity::Failed);
         assert!(state.streamed_messages().is_empty());
+        assert!(state.history_revision() > history_before);
+    }
+
+    #[test]
+    fn mid_stream_resume_replays_prefix_and_continues_streaming_deltas() {
+        let mut state = RuntimeState::default();
+        // A delta arriving before thread/resume is ignored until the full prefix arrives.
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"turn-1","itemId":"m-1","delta":"stale"}}),
+            "t",
+        );
+        assert!(state.streamed_messages().is_empty());
+
+        // Managed Owner thread/resume replays turn/started + item/started with the full prefix so far.
+        state.ingest(
+            &json!({"method":"turn/started","params":{"threadId":"t","turn":{"id":"turn-1"}}}),
+            "t",
+        );
+        state.ingest(
+            &json!({"method":"item/started","params":{"threadId":"t","turnId":"turn-1","item":{"id":"m-1","type":"agentMessage","text":"Hello "}}}),
+            "t",
+        );
+        assert_eq!(state.phase(), Activity::Responding);
+        assert_eq!(state.streamed_messages().len(), 1);
+        assert_eq!(state.streamed_messages()[0].text, "Hello ");
+        assert!(state.streamed_messages()[0].active);
+
+        // Subsequent deltas append cleanly and item/completed marks it done and wakes history.
+        state.ingest(
+            &json!({"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"turn-1","itemId":"m-1","delta":"world"}}),
+            "t",
+        );
+        assert_eq!(state.streamed_messages()[0].text, "Hello world");
+
+        let history_before = state.history_revision();
+        state.ingest(
+            &json!({"method":"item/completed","params":{"threadId":"t","turnId":"turn-1","item":{"id":"m-1","type":"agentMessage","text":"Hello world"}}}),
+            "t",
+        );
+        assert!(!state.streamed_messages()[0].active);
         assert!(state.history_revision() > history_before);
     }
 }

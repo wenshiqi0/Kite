@@ -1,5 +1,6 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { array, check, type Json, object, parse, string } from "@kite/protocol";
 import { home, lines } from "@kite/runtime";
 
@@ -372,6 +373,54 @@ for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "Pick deployment targets\n- [1] STG\n- [2] PRD" },
         });
+        writeFileSync(nativeFile, sid, { mode: 0o600 });
+        reply(value.id, { stopReason: "end_turn" });
+      } else if (prompt.text === "mcp-spill") {
+        const stepDir = join(
+          home(),
+          ".gemini",
+          "antigravity-cli",
+          "brain",
+          sid,
+          ".system_generated",
+          "steps",
+          "6",
+        );
+        mkdirSync(stepDir, { recursive: true });
+        const readme = join(home(), "README.md");
+        writeFileSync(readme, "# Fixture Readme\n", { mode: 0o600 });
+        const spilled = join(stepDir, "output.txt");
+        const body = JSON.stringify({
+          summary: `See [README.md](${pathToFileURL(readme).href})`,
+          padding: "中文内容".repeat(2500),
+        });
+        writeFileSync(spilled, body, { mode: 0o600 });
+        update({
+          sessionUpdate: "tool_call",
+          status: "in_progress",
+          toolCallId: "fixture-mcp-spill",
+          title: "MCP Tool search",
+          kind: "other",
+          rawInput: { ServerName: "knowledge", ToolName: "search" },
+        });
+        update({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "fixture-mcp-spill",
+          status: "completed",
+          content: [
+            {
+              type: "content",
+              content: {
+                type: "resource_link",
+                uri: pathToFileURL(spilled).href,
+                name: "mcp_tool_output",
+              },
+            },
+          ],
+          rawOutput: { saved: true },
+        });
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "MCP " } });
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } });
         writeFileSync(nativeFile, sid, { mode: 0o600 });
         reply(value.id, { stopReason: "end_turn" });
       } else if (prompt.text === "cancel") pending = value.id;

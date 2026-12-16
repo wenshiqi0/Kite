@@ -300,7 +300,7 @@ export abstract class AcpAdapter implements NativeAdapter {
       const tool = { ...previous, ...update };
       this.tools.set(id, tool);
       if (tool.status !== "completed" && tool.status !== "failed") return;
-      const output = toolContentBlocks(tool.content);
+      const output = this.toolContent(tool.content);
       // ACP allows any JSON value in rawOutput. Only objects can carry an exit code.
       const rawOutput = tool.rawOutput;
       this.options.event({
@@ -318,6 +318,9 @@ export abstract class AcpAdapter implements NativeAdapter {
         },
       });
     }
+  }
+  protected toolContent(value: Json | undefined): ObjectValue[] {
+    return toolContentBlocks(value);
   }
   protected permissionTool(tool: ObjectValue): ObjectValue {
     return tool;

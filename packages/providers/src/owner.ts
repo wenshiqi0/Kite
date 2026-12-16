@@ -55,6 +55,7 @@ import { nativeInput } from "./uploads";
 // long-running message needs durable, bounded progress before its final row.
 const CHECKPOINT_MS = 500;
 const CHECKPOINT_BYTES = 64 * 1024;
+const STREAM_RESUME_MAX_BYTES = 512 * 1024;
 type Stream = {
   id: string;
   content: Json[];
@@ -137,6 +138,7 @@ export class Owner {
   private saved: Json | undefined;
   private migration: string | undefined;
   private stream: Stream | undefined;
+  private startedMessages = new Set<string>();
   private missingTerminal:
     | { turn: string; type: "task_complete" | "task_aborted"; failed: boolean; error?: ObjectValue }
     | undefined;
@@ -252,9 +254,11 @@ export class Owner {
     }
     socket.write(line);
   }
+  private notifyClient(socket: Socket, method: string, params: ObjectValue): void {
+    this.send(socket, { method, params: { threadId: this.info.thread, ...params } });
+  }
   private notify(method: string, params: ObjectValue): void {
-    for (const client of this.clients)
-      this.send(client, { method, params: { threadId: this.info.thread, ...params } });
+    for (const client of this.clients) this.notifyClient(client, method, params);
   }
   private activeSettings(): Record<string, string> {
     const out: Record<string, string> =
@@ -371,8 +375,15 @@ export class Owner {
     this.checkpointTimer = undefined;
     const pending = this.stream;
     if (!pending) return;
-    this.persistMessage(pending.id, "assistant", pending.content);
+    const content = this.persistMessage(pending.id, "assistant", pending.content);
     this.stream = undefined;
+    if (content.length) {
+      const text = textContent(pending.content) || textContent(content);
+      this.notify("item/completed", {
+        ...(this.turn ? { turnId: this.turn } : {}),
+        item: { id: pending.id, type: "agentMessage", text },
+      });
+    }
   }
 
   private checkpoint(): void {
@@ -397,6 +408,13 @@ export class Owner {
 
   private streamMessage(id: string, value: Json | undefined, delta: string): void {
     if (this.stream && this.stream.id !== id) this.flushStream();
+    if (!this.startedMessages.has(id)) {
+      this.startedMessages.add(id);
+      this.notify("item/started", {
+        ...(this.turn ? { turnId: this.turn } : {}),
+        item: { id, type: "agentMessage", text: "" },
+      });
+    }
     if (!Array.isArray(value) || optionalObject(value.at(-1)).type !== "text") {
       // Capture media while its source still exists. The adapter supplies the
       // complete ordered block list including any pending text for this ID.
@@ -636,6 +654,7 @@ export class Owner {
     this.lastError = errorObj;
     this.recoveredInterruption = recoveredInterruption;
     this.turn = undefined;
+    this.startedMessages.clear();
     for (const id of this.pending.keys()) this.notify("serverRequest/resolved", { requestId: id });
     this.pending.clear();
     if (this.queued.length > 0) this.queuedDirty = true;
@@ -745,7 +764,7 @@ export class Owner {
       });
     }
   }
-  request(method: string, p: ObjectValue): Promise<Json> {
+  request(method: string, p: ObjectValue, socket?: Socket): Promise<Json> {
     if (method === "account/read") {
       return this.native?.account
         ? this.native.account()
@@ -771,11 +790,11 @@ export class Owner {
     }
     return this.serialize(() =>
       ["initialize", "turn/start"].includes(method)
-        ? locked(join(this.path, "owner.lock"), () => this.requestLocked(method, p))
-        : this.requestLocked(method, p),
+        ? locked(join(this.path, "owner.lock"), () => this.requestLocked(method, p, socket))
+        : this.requestLocked(method, p, socket),
     );
   }
-  private async requestLocked(method: string, p: ObjectValue): Promise<Json> {
+  private async requestLocked(method: string, p: ObjectValue, socket?: Socket): Promise<Json> {
     if (method === "initialize") {
       try {
         this.retryTerminal();
@@ -836,6 +855,18 @@ export class Owner {
           error: this.lastError ?? { message: INTERRUPTED_ERROR_DEFAULT },
         });
         return { thread: { id: this.info.thread, status: { type: "idle" } } };
+      }
+      if (this.turn && socket) {
+        this.notifyClient(socket, "turn/started", { turn: { id: this.turn } });
+        if (this.stream) {
+          const text = textContent(this.stream.content);
+          if (Buffer.byteLength(text) <= STREAM_RESUME_MAX_BYTES) {
+            this.notifyClient(socket, "item/started", {
+              turnId: this.turn,
+              item: { id: this.stream.id, type: "agentMessage", text },
+            });
+          }
+        }
       }
       return {
         thread: { id: this.info.thread, status: { type: this.turn ? "active" : "idle" } },
@@ -950,6 +981,7 @@ export class Owner {
       this.finish(turn, "failed", { message: "Cannot persist harness input" });
       throw error;
     }
+    this.notify("turn/started", { turn: { id: turn } });
     queueMicrotask(() => {
       void this.run([blocks, model, effort, settings], turn);
     });
@@ -987,7 +1019,11 @@ export class Owner {
               await this.response(value);
               continue;
             }
-            const result = await this.request(string(value.method), optionalObject(value.params));
+            const result = await this.request(
+              string(value.method),
+              optionalObject(value.params),
+              socket,
+            );
             if (value.id !== undefined) this.send(socket, { id: value.id, result });
           } catch {
             if (value.id !== undefined)
