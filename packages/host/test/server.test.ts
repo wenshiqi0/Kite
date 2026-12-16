@@ -1215,7 +1215,7 @@ test("Antigravity discovery stays passive and authenticated opens restore the sa
     command(home, ["session-open", "--id", id, "--terminal-path", "unused"], undefined, extra);
   const unauthenticated = await open({ ...signedIn, KITE_FIXTURE_AGY_SIGNED_IN: "0" });
   expect(unauthenticated.code).not.toBe(0);
-  expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual(["initialize", "session/list"]);
+  expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual(["initialize", "session/new"]);
   const reference = (value: Awaited<ReturnType<typeof open>>) => {
     expect(value.code, value.stderr.toString()).toBe(0);
     return object(object(object(parse(value.stdout.toString())).agent).agent_session);
@@ -1323,12 +1323,13 @@ test("Antigravity discovery stays passive and authenticated opens restore the sa
       "Restored true gemini-flash high plan",
     );
     const methods = readFileSync(trace, "utf8").trim().split("\n");
-    expect(methods.filter((method) => method === "session/new")).toHaveLength(1);
+    expect(methods.filter((method) => method === "session/new")).toHaveLength(2);
     expect(methods.filter((method) => method === "session/resume")).toHaveLength(2);
     const sessionCalls = readFileSync(join(home, "agy-fixture-sessions"), "utf8")
       .trim()
       .split("\n")
       .map((line) => object(parse(line)));
+    expect(sessionCalls.filter((call) => call.method === "session/new")).toHaveLength(1);
     expect(sessionCalls.length).toBeGreaterThanOrEqual(3);
     for (const call of sessionCalls) {
       const params = object(call.params);

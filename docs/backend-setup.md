@@ -63,7 +63,7 @@ Set `KITE_ANTIGRAVITY_COMMAND` in the existing `environment` object in `~/.confi
 }
 ```
 
-The proxy allows Xfce settings and the Secret Service methods used to find and read accessible credentials. It rejects the method that opens an unlock dialog. Tools that call the desktop bus directly need their services in the allowlist. Kite desktop tools use the host node's X11 connection.
+The proxy allows Xfce settings and the Secret Service methods used to find, read, update, and clear accessible credentials (so refreshed OAuth tokens persist instead of triggering a refresh on every launch). It still rejects the prompt method that opens an unlock dialog. Tools that call the desktop bus directly need their services in the allowlist. Kite desktop tools use the host node's X11 connection.
 
 The launch command applies when a Kite-managed Antigravity process starts, including for quota queries. An existing owner picks up the command the next time it is started. When authentication is needed, run `agy acp --login` directly in the host terminal.
 
