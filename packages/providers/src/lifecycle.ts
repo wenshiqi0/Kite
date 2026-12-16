@@ -77,6 +77,7 @@ import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storag
 import { type SessionTerminator, sessionTerminators } from "./deletion";
 import { harnessAgents, harnessDirectory, harnessInfo } from "./harness";
 import {
+  hasMissingNativeContext,
   inspectHistoryTail,
   isRecordedOwnerLive,
   readStateFile,
@@ -327,6 +328,7 @@ export async function managedLifecycleFact(record: SessionRecord): Promise<Lifec
   }
   const queued = join(path, "queued.json"),
     context = join(path, "native.json"),
+    historyPath = join(path, "history.jsonl"),
     queueEmpty = !existsSync(queued) || same(readJson(queued, 36 * 1024 * 1024), []);
   const saved = existsSync(context) ? readJson(context, RPC_LIMIT) : null;
   const hasContext = Array.isArray(saved)
@@ -334,10 +336,24 @@ export async function managedLifecycleFact(record: SessionRecord): Promise<Lifec
     : saved && typeof saved === "object"
       ? Object.keys(saved).length > 0
       : Boolean(saved);
-  const empty = state.status === "idle" && !existsSync(join(path, "history.jsonl"));
-  const restorable =
-    record.provider === "antigravity" || record.provider === "pi"
-      ? empty || (hasContext && object(saved).restorable === true)
+  const missingNativeContext = hasMissingNativeContext(path, state);
+  const empty = !missingNativeContext && state.status === "idle" && !existsSync(historyPath);
+  const savedObj =
+    saved && typeof saved === "object" && !Array.isArray(saved) ? object(saved) : undefined;
+  const antigravityNoNativeHistory =
+    !missingNativeContext &&
+    record.provider === "antigravity" &&
+    state.protocol === 2 &&
+    queueEmpty &&
+    ["idle", "cancelled", "failed"].includes(String(state.status)) &&
+    state.last_turn_status !== "completed" &&
+    state.native_delivered === false &&
+    ((!existsSync(context) && state.native_created === false) ||
+      (hasContext && savedObj?.hasHistory === false && savedObj?.restorable === false));
+  const restorable = missingNativeContext
+    ? false
+    : record.provider === "antigravity" || record.provider === "pi"
+      ? empty || antigravityNoNativeHistory || (hasContext && savedObj?.restorable === true)
       : existsSync(context)
         ? hasContext
         : empty;

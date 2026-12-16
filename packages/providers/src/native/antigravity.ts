@@ -17,14 +17,22 @@ import {
   string,
   UUID,
 } from "@kite/protocol";
-import { run, sleep } from "@kite/runtime";
+import { sleep } from "@kite/runtime";
 import { optionalObject } from "@kite/runtime/socket";
 import {
+  type AntigravityCatalogSnapshot,
   antigravityToolPermissionSetting,
   isHarnessStateDirManaged,
+  normalizeAntigravityCwd,
   writeAntigravityCatalogCache,
+  writeAntigravitySkillsCache,
 } from "../antigravity-catalog";
-import { RECOVERY_CONTEXT_OPEN } from "../harness-recovery";
+import {
+  capturePinnedCwdIdentity,
+  type PinnedCwdIdentity,
+  RECOVERY_CONTEXT_OPEN,
+  verifyPinnedCwdIdentity,
+} from "../harness-recovery";
 import {
   antigravityMcpServers,
   antigravitySessionMeta,
@@ -417,14 +425,117 @@ function decodeUsageResponse(stdout: string, stderr: string, code: number): Obje
   };
 }
 
-export async function readAntigravityUsage(command: string[], cwd: string): Promise<ObjectValue> {
-  const { stdout, stderr, code } = await run(usageCommand(command), {
+function readBoundedStream(
+  stream: ReadableStream<Uint8Array>,
+  limit: number,
+): { promise: Promise<Buffer>; cancel: () => void } {
+  const reader = stream.getReader();
+  const promise = (async () => {
+    const rows: Uint8Array[] = [];
+    let count = 0;
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        count += chunk.value.byteLength;
+        check(count <= limit, "stream exceeds limit");
+        rows.push(chunk.value);
+      }
+      return Buffer.concat(rows);
+    } catch (error) {
+      await reader.cancel().catch(() => {});
+      throw error;
+    } finally {
+      reader.releaseLock();
+    }
+  })();
+  void promise.catch(() => {});
+  return {
+    promise,
+    cancel: () => {
+      void reader.cancel().catch(() => {});
+    },
+  };
+}
+
+export async function readAntigravityUsage(
+  command: string[],
+  cwd: string,
+  signal?: AbortSignal,
+  timeoutMs = USAGE_TIMEOUT_MS,
+): Promise<ObjectValue> {
+  if (signal?.aborted) {
+    throw new Error("Antigravity quota read aborted");
+  }
+  const child = Bun.spawn(usageCommand(command), {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
     cwd,
     env: sanitizedProxyEnv(),
-    timeout: USAGE_TIMEOUT_MS,
-    allowFailure: true,
+    detached: true,
   });
-  return decodeUsageResponse(stdout.toString(), stderr.toString(), code);
+  const stdoutRead = readBoundedStream(child.stdout, 4 * 1024 * 1024);
+  const stderrRead = readBoundedStream(child.stderr, 65536);
+
+  const killGroupAndCloseStreams = () => {
+    // Unconditionally signal the detached process group so descendants holding
+    // stdout/stderr open after the direct child exits are terminated too.
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      /* ESRCH when process group already exited */
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* child already exited */
+      }
+    }
+    stdoutRead.cancel();
+    stderrRead.cancel();
+  };
+
+  let rejectControl: ((error: Error) => void) | undefined;
+  const controlPromise = new Promise<never>((_, reject) => {
+    rejectControl = reject;
+  });
+  void controlPromise.catch(() => {});
+
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    killGroupAndCloseStreams();
+    rejectControl?.(new Error("Antigravity quota read timed out"));
+  }, timeoutMs);
+
+  const onAbort = () => {
+    killGroupAndCloseStreams();
+    rejectControl?.(new Error("Antigravity quota read aborted"));
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted) onAbort();
+
+  const execution = Promise.all([stdoutRead.promise, stderrRead.promise, child.exited]);
+  void execution.catch(() => {});
+
+  try {
+    const [stdout, stderr, code] = await Promise.race([execution, controlPromise]);
+    if (signal?.aborted) {
+      throw new Error("Antigravity quota read aborted");
+    }
+    if (timedOut) {
+      throw new Error("Antigravity quota read timed out");
+    }
+    return decodeUsageResponse(stdout.toString(), stderr.toString(), code);
+  } catch (error) {
+    killGroupAndCloseStreams();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 function selection(row: ObjectValue): SessionSetting {
@@ -500,13 +611,17 @@ export class Antigravity extends AcpAdapter {
   protected override readonly splitMessagesAtTools = true;
   private hasHistory = false;
   private turbo: boolean;
+  private readonly sessionCwd: string;
+  private readonly sessionCwdIdentity: PinnedCwdIdentity | undefined;
   private plan: string | undefined;
   private supportsLoad = false;
   private supportsSystemPromptAppend = false;
   private commandsBySession = new Map<string, AntigravitySkill[]>();
   private usageRequest: Promise<ObjectValue> | undefined;
+  private closeController = new AbortController();
   private isNewSession = false;
-  private skillsCacheSynced = false;
+  private initialCatalog: Omit<AntigravityCatalogSnapshot, "skills"> | undefined;
+  private persistedSkillsJson = "";
 
   constructor(options: NativeOptions) {
     const saved = options.saved === undefined ? undefined : object(options.saved);
@@ -520,20 +635,46 @@ export class Antigravity extends AcpAdapter {
       : policy === undefined
         ? true
         : policy === "turbo";
-    super({ ...options, command: permissionCommand(options.command, turbo) }, null);
+    const pinnedIdentity = capturePinnedCwdIdentity(options.cwd);
+    const normalizedCwd = pinnedIdentity?.cwd ?? normalizeAntigravityCwd(options.cwd);
+    super(
+      {
+        ...options,
+        cwd: normalizedCwd || options.cwd,
+        command: permissionCommand(options.command, turbo),
+      },
+      null,
+    );
     this.turbo = turbo;
+    this.sessionCwd = normalizedCwd;
+    this.sessionCwdIdentity = pinnedIdentity;
+  }
+
+  private verifySessionCwdIdentity(): void {
+    if (!this.sessionCwdIdentity) return;
+    verifyPinnedCwdIdentity(this.sessionCwdIdentity);
+  }
+
+  protected override verifyCwd(): void {
+    this.verifySessionCwdIdentity();
   }
 
   async initialize(): Promise<this> {
     try {
+      this.checkCancellation();
       this.session = "";
       this.commandsBySession.clear();
+      this.isNewSession = false;
+      this.initialCatalog = undefined;
+      this.persistedSkillsJson = "";
       const hello = await this.handshake("Antigravity ACP Server");
+      this.checkCancellation();
       const caps = object(hello.agentCapabilities),
         sessions = object(caps.sessionCapabilities);
       check(sessions.list && sessions.resume, "Antigravity ACP session capabilities unavailable");
       this.supportsLoad = caps.loadSession === true || Boolean(sessions.load);
       this.supportsSystemPromptAppend = antigravitySystemPromptAppendSupported(caps);
+      this.verifySessionCwdIdentity();
       if (this.options.inspect) {
         // initialize succeeds when signed out. Listing checks the CLI's auth without starting a turn.
         await this.list();
@@ -543,6 +684,7 @@ export class Antigravity extends AcpAdapter {
       const sessionId = saved && string(saved.sessionId);
       if (sessionId !== undefined) check(UUID.test(sessionId), "invalid Antigravity session ID");
       const listed = sessionId ? await this.listed(sessionId) : false;
+      this.checkCancellation();
       const useLoad = Boolean(
         sessionId && saved?.hasHistory === true && !listed && this.supportsLoad,
       );
@@ -552,9 +694,9 @@ export class Antigravity extends AcpAdapter {
         saved?.hasHistory !== true || listed || useLoad,
         "saved Antigravity session is missing",
       );
+      this.verifySessionCwdIdentity();
       const method = useLoad ? "session/load" : sessionId ? "session/resume" : "session/new";
       this.isNewSession = method === "session/new";
-      this.skillsCacheSynced = false;
       const meta = antigravitySessionMeta(this.supportsSystemPromptAppend, {
         cwd: this.options.cwd,
       });
@@ -570,6 +712,7 @@ export class Antigravity extends AcpAdapter {
           20_000,
         ),
       );
+      this.checkCancellation();
       const id =
         useLoad && result.sessionId === undefined ? string(sessionId) : string(result.sessionId);
       check(UUID.test(id) && (!sessionId || id === sessionId), "Antigravity session ID mismatch");
@@ -579,6 +722,7 @@ export class Antigravity extends AcpAdapter {
       if (method === "session/new" && preferred) {
         if (this.setting("model")?.options.some((option) => option.value === preferred.model)) {
           await this.select("model", preferred.model);
+          this.checkCancellation();
           if (
             preferred.effort &&
             this.setting("thought_level")?.options.some(
@@ -586,6 +730,7 @@ export class Antigravity extends AcpAdapter {
             )
           ) {
             await this.select("thought_level", preferred.effort);
+            this.checkCancellation();
           }
         }
       }
@@ -601,29 +746,62 @@ export class Antigravity extends AcpAdapter {
         this.setting("thought_level"),
         optionalObject(caps.promptCapabilities).image === true,
       );
+      this.checkCancellation();
       if (this.isNewSession) {
+        const mode = this.setting("mode");
+        this.initialCatalog = {
+          models: this.models.map((item) => ({
+            ...item,
+            inputModalities: [...item.inputModalities],
+            supportedReasoningEfforts: item.supportedReasoningEfforts.map((entry) => ({
+              ...entry,
+            })),
+          })),
+          currentModel: this.currentModel,
+          currentEffort: this.currentEffort,
+          ...(mode
+            ? {
+                mode: {
+                  ...mode,
+                  options: mode.options.map((option) => ({ ...option })),
+                },
+              }
+            : {}),
+          ...(this.plan ? { plan: this.plan } : {}),
+        };
         const skills = this.commandsBySession.get(this.session) ?? [];
-        this.skillsCacheSynced = skills.length > 0;
-        this.persistCatalogCache(skills);
+        this.persistInitialCatalogCache(skills);
       }
+      check(!this.closeController.signal.aborted, "Antigravity adapter closed");
       this.persist(listed || useLoad);
       return this;
     } catch (error) {
       this.close();
+      this.checkCancellation();
       throw error;
     }
   }
 
-  private persistCatalogCache(skills: AntigravitySkill[]): void {
-    if (!isHarnessStateDirManaged(this.options.stateDir)) return;
-    writeAntigravityCatalogCache(this.options.command, {
-      models: this.models,
-      currentModel: this.currentModel,
-      currentEffort: this.currentEffort,
-      mode: this.setting("mode"),
-      plan: this.plan,
-      skills,
-    });
+  private persistInitialCatalogCache(skills: AntigravitySkill[]): void {
+    if (!this.initialCatalog || !isHarnessStateDirManaged(this.options.stateDir)) return;
+    try {
+      this.verifySessionCwdIdentity();
+    } catch {
+      return;
+    }
+    writeAntigravityCatalogCache(
+      this.options.command,
+      {
+        ...this.initialCatalog,
+        ...(skills.length > 0 ? { skills } : {}),
+      },
+      process.env,
+      this.sessionCwd,
+      this.sessionCwdIdentity,
+    );
+    if (skills.length > 0) {
+      this.persistedSkillsJson = JSON.stringify(skills);
+    }
   }
 
   protected override onUpdate(update: ObjectValue, sessionId: string): void {
@@ -632,12 +810,27 @@ export class Antigravity extends AcpAdapter {
       this.commandsBySession.set(sessionId, skills);
       if (
         this.isNewSession &&
-        !this.skillsCacheSynced &&
+        this.initialCatalog &&
+        skills.length > 0 &&
         sessionId === this.session &&
-        this.models.length > 0
+        isHarnessStateDirManaged(this.options.stateDir)
       ) {
-        this.skillsCacheSynced = true;
-        this.persistCatalogCache(skills);
+        try {
+          this.verifySessionCwdIdentity();
+        } catch {
+          return;
+        }
+        const encoded = JSON.stringify(skills);
+        if (encoded !== this.persistedSkillsJson) {
+          writeAntigravitySkillsCache(
+            this.options.command,
+            skills,
+            process.env,
+            this.sessionCwd,
+            this.sessionCwdIdentity,
+          );
+          this.persistedSkillsJson = encoded;
+        }
       }
     }
   }
@@ -653,10 +846,11 @@ export class Antigravity extends AcpAdapter {
     array(result.sessions);
     return result;
   }
-  private async listed(sessionId: string): Promise<boolean> {
+  private async listed(sessionId: string, respectCancellation = true): Promise<boolean> {
     const deadline = performance.now() + SESSION_LIST_TIMEOUT_MS;
     let cursor = "";
     for (let page = 0; page < 20; page++) {
+      if (respectCancellation) this.checkCancellation();
       const remaining = deadline - performance.now();
       if (remaining <= 0) return false;
       const result = await this.list(cursor, remaining);
@@ -668,6 +862,7 @@ export class Antigravity extends AcpAdapter {
     return false;
   }
   private persist(restorable: boolean): void {
+    if (this.closeController.signal.aborted) return;
     this.hasHistory ||= restorable;
     const saved = {
       sessionId: this.session,
@@ -694,17 +889,34 @@ export class Antigravity extends AcpAdapter {
     };
   }
   async rateLimits(): Promise<ObjectValue> {
+    this.verifySessionCwdIdentity();
     if (!this.usageRequest) {
-      this.usageRequest = readAntigravityUsage(this.options.command, this.options.cwd).finally(
-        () => {
-          this.usageRequest = undefined;
-        },
-      );
+      this.usageRequest = readAntigravityUsage(
+        this.options.command,
+        this.options.cwd,
+        this.closeController.signal,
+      ).finally(() => {
+        this.usageRequest = undefined;
+      });
     }
     return this.usageRequest;
   }
   async skills(cwds: string[]): Promise<ObjectValue> {
-    if (this.session && !this.commandsBySession.has(this.session)) {
+    this.verifySessionCwdIdentity();
+    const matchesSession = cwds.map((cwd) => {
+      if (!this.sessionCwdIdentity) {
+        return normalizeAntigravityCwd(cwd) === this.sessionCwd;
+      }
+      const target = capturePinnedCwdIdentity(cwd);
+      return (
+        target !== undefined &&
+        target.cwd === this.sessionCwdIdentity.cwd &&
+        target.dev === this.sessionCwdIdentity.dev &&
+        target.ino === this.sessionCwdIdentity.ino &&
+        target.birthtimeNs === this.sessionCwdIdentity.birthtimeNs
+      );
+    });
+    if (this.session && !this.commandsBySession.has(this.session) && matchesSession.some(Boolean)) {
       const deadline = performance.now() + COMMAND_WAIT_MS;
       while (
         this.session &&
@@ -713,17 +925,21 @@ export class Antigravity extends AcpAdapter {
       ) {
         await sleep(25);
       }
+      this.verifySessionCwdIdentity();
     }
     const items = (this.session ? this.commandsBySession.get(this.session) : undefined) ?? [];
     return {
-      data: cwds.map((cwd) => ({
+      data: cwds.map((cwd, index) => ({
         cwd,
-        skills: items.map((item) => ({ ...item })),
-        errors: [],
+        skills: matchesSession[index] ? items.map((item) => ({ ...item })) : [],
+        errors: matchesSession[index]
+          ? []
+          : [{ message: "skills are only available for the session working directory" }],
       })),
     };
   }
   override async configure(values: Record<string, string>): Promise<void> {
+    this.checkCancellation();
     const selected = permissionValues(values, this.settings);
     const mode = selected.mode ?? this.setting("mode")?.currentValue;
     if (
@@ -732,13 +948,31 @@ export class Antigravity extends AcpAdapter {
     ) {
       // agy exposes this policy as a launch flag, not an ACP config option. Resume
       // the same native conversation between turns; never approve pending requests.
+      const previousTurbo = this.turbo;
       const turbo = selected.tool_permission === "turbo";
-      await this.restart(permissionCommand(this.options.command, turbo));
-      this.turbo = turbo;
-      await this.initialize();
+      await this.withCancelAbort(async () => {
+        try {
+          this.checkCancellation();
+          this.verifySessionCwdIdentity();
+          await this.restart(permissionCommand(this.options.command, turbo));
+          this.checkCancellation();
+          this.turbo = turbo;
+          await this.initialize();
+        } catch (error) {
+          this.turbo = previousTurbo;
+          throw error;
+        }
+      });
     }
     this.checkCancellation();
-    if (mode) await this.select("mode", mode);
+    if (mode) {
+      await this.withCancelAbort(() => this.select("mode", mode));
+    }
+    this.checkCancellation();
+  }
+  override close(): void {
+    this.closeController.abort();
+    super.close();
   }
   protected override readConfig(value: Json | undefined): void {
     super.readConfig(value);
@@ -759,6 +993,7 @@ export class Antigravity extends AcpAdapter {
   }
   async run(blocks: NativeBlock[], model: string, effort: string): Promise<undefined> {
     this.checkCancellation();
+    this.verifySessionCwdIdentity();
     await this.select("model", model);
     check(this.currentModel === model, "Antigravity model selection did not apply");
     if (effort) {
@@ -773,7 +1008,11 @@ export class Antigravity extends AcpAdapter {
       await this.prompt(promptForAntigravity(blocks));
     } finally {
       // Only release an archived owner after ACP can find its native context.
-      this.persist(await this.listed(this.session).catch(() => false));
+      // Ignore turn cancellation here so a cleanly interrupted turn still verifies persistence,
+      // and never clobber saved state after permanent adapter close().
+      if (!this.closeController.signal.aborted) {
+        this.persist(await this.listed(this.session, false).catch(() => false));
+      }
     }
     return undefined;
   }

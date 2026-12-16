@@ -37,6 +37,9 @@ export class Dsh implements NativeAdapter {
   private content = new Map<string, ObjectValue[]>();
   private message = "";
   private tools = new Map<string, ObjectValue>();
+  get child(): Bun.Subprocess<"pipe", "pipe", "ignore"> | undefined {
+    return this.rpc?.child;
+  }
   get settings() {
     return permissionSettings(this.config);
   }
@@ -113,7 +116,7 @@ export class Dsh implements NativeAdapter {
       (v) => this.request(v),
     );
     for (let i = 0; i < 400 && !existsSync(output); i++) {
-      check(this.rpc.child.exitCode === null, "DSH exited during startup");
+      check(this.rpc.alive(), "DSH exited during startup");
       await sleep(50);
     }
     const hello = object(
@@ -228,6 +231,7 @@ export class Dsh implements NativeAdapter {
           json({ sessionId: this.session, prompt: blocks }),
           3600000,
           () => {
+            this.options.onDeliver?.();
             if (this.cancelled) this.cancel();
           },
         ),

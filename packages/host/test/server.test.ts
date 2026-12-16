@@ -1682,11 +1682,11 @@ test("Antigravity exposes skills, tier, diff tool output, effort labels and sess
     expect(models.find((model) => model.model === "gemini-flash")).toMatchObject({
       defaultReasoningEffort: "medium",
     });
-    const skills = object(await rpc.call("skills/list", { cwds: [home], forceReload: true }));
+    const skills = object(await rpc.call("skills/list", { cwds: [root, home], forceReload: true }));
     expect(skills).toEqual({
       data: [
         {
-          cwd: home,
+          cwd: root,
           skills: [
             {
               name: "compact",
@@ -1702,6 +1702,11 @@ test("Antigravity exposes skills, tier, diff tool output, effort labels and sess
             },
           ],
           errors: [],
+        },
+        {
+          cwd: home,
+          skills: [],
+          errors: [{ message: "skills are only available for the session working directory" }],
         },
       ],
     });

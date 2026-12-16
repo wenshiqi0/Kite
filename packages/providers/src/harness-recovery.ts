@@ -6,12 +6,15 @@ import {
   fstatSync,
   fsyncSync,
   ftruncateSync,
+  lstatSync,
   openSync,
   readSync,
+  realpathSync,
   type StatsFs,
   statfsSync,
+  statSync,
 } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import {
   diagnoseScopeOom,
   processes,
@@ -75,6 +78,278 @@ export interface HistoryBoundary {
   turnId: string;
   failed: boolean;
   error?: ObjectValue;
+  start?: number;
+}
+
+export interface PinnedCwdIdentity {
+  cwd: string;
+  dev?: string;
+  ino?: string;
+  birthtimeNs?: string;
+}
+
+const BIGINT_ID_RE = /^\d+$/;
+
+function positiveBigIntString(value: unknown): string | undefined {
+  if (typeof value !== "string" || !BIGINT_ID_RE.test(value)) return undefined;
+  try {
+    return BigInt(value) > 0n ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function hasAnyPinnedCwdField(state: ObjectValue | undefined): boolean {
+  if (!state) return false;
+  return (
+    state.resolved_cwd !== undefined ||
+    state.resolved_cwd_dev !== undefined ||
+    state.resolved_cwd_ino !== undefined ||
+    state.resolved_cwd_birthtime_ns !== undefined
+  );
+}
+
+export function hasMalformedPinnedCwdFields(
+  state: ObjectValue | undefined,
+  pinned: PinnedCwdIdentity | undefined,
+): boolean {
+  if (!state) return false;
+  if (!pinned) return hasAnyPinnedCwdField(state);
+  if (
+    (state.resolved_cwd_dev !== undefined || state.resolved_cwd_ino !== undefined) &&
+    (pinned.dev === undefined || pinned.ino === undefined)
+  ) {
+    return true;
+  }
+  if (state.resolved_cwd_birthtime_ns !== undefined && pinned.birthtimeNs === undefined) {
+    return true;
+  }
+  return false;
+}
+
+export function sanitizePinnedCwdIdentity(
+  state: ObjectValue | undefined,
+): PinnedCwdIdentity | undefined {
+  if (!state) return undefined;
+  const cwd = state.resolved_cwd;
+  if (typeof cwd !== "string" || !isAbsolute(cwd) || cwd.includes("\0")) return undefined;
+  const dev =
+    typeof state.resolved_cwd_dev === "string" && BIGINT_ID_RE.test(state.resolved_cwd_dev)
+      ? state.resolved_cwd_dev
+      : undefined;
+  const ino =
+    typeof state.resolved_cwd_ino === "string" && BIGINT_ID_RE.test(state.resolved_cwd_ino)
+      ? state.resolved_cwd_ino
+      : undefined;
+  const birthtimeNs = positiveBigIntString(state.resolved_cwd_birthtime_ns);
+  return {
+    cwd,
+    ...(dev !== undefined && ino !== undefined ? { dev, ino } : {}),
+    ...(birthtimeNs !== undefined ? { birthtimeNs } : {}),
+  };
+}
+
+export function capturePinnedCwdIdentity(rawCwd: string): PinnedCwdIdentity | undefined {
+  try {
+    const real = realpathSync(rawCwd);
+    const st = lstatSync(real, { bigint: true });
+    if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
+    if (realpathSync(real) !== real) return undefined;
+    const birthtimeNs =
+      typeof st.birthtimeNs === "bigint" && st.birthtimeNs > 0n
+        ? st.birthtimeNs.toString()
+        : undefined;
+    return {
+      cwd: real,
+      dev: st.dev.toString(),
+      ino: st.ino.toString(),
+      ...(birthtimeNs !== undefined ? { birthtimeNs } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function verifyPinnedCwdIdentity(identity: PinnedCwdIdentity): void;
+export function verifyPinnedCwdIdentity(
+  pinnedCwd: string,
+  expectedDev?: string,
+  expectedIno?: string,
+  expectedBirthtimeNs?: string,
+): void;
+export function verifyPinnedCwdIdentity(
+  target: string | PinnedCwdIdentity,
+  expectedDev?: string,
+  expectedIno?: string,
+  expectedBirthtimeNs?: string,
+): void {
+  const pinnedCwd = typeof target === "string" ? target : target.cwd;
+  const dev = typeof target === "string" ? expectedDev : target.dev;
+  const ino = typeof target === "string" ? expectedIno : target.ino;
+  const birthtimeNs = typeof target === "string" ? expectedBirthtimeNs : target.birthtimeNs;
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(pinnedCwd, { bigint: true });
+  } catch {
+    throw new Error("pinned session working directory unavailable");
+  }
+  check(!st.isSymbolicLink() && st.isDirectory(), "pinned session working directory unavailable");
+  let actualReal: string;
+  try {
+    actualReal = realpathSync(pinnedCwd);
+  } catch {
+    throw new Error("pinned session working directory unavailable");
+  }
+  check(actualReal === pinnedCwd, "pinned session working directory unavailable");
+  if (dev !== undefined || ino !== undefined) {
+    check(
+      dev !== undefined &&
+        ino !== undefined &&
+        st.dev.toString() === dev &&
+        st.ino.toString() === ino,
+      "pinned session working directory unavailable",
+    );
+  }
+  if (birthtimeNs !== undefined) {
+    check(
+      typeof st.birthtimeNs === "bigint" &&
+        st.birthtimeNs > 0n &&
+        st.birthtimeNs.toString() === birthtimeNs,
+      "pinned session working directory unavailable",
+    );
+  }
+}
+
+const LEGACY_STATUSES = new Set([
+  "idle",
+  "working",
+  "blocked",
+  "done",
+  "failed",
+  "error",
+  "cancelled",
+  "interrupted",
+]);
+
+const PROTOCOL2_STATUSES = new Set(["idle", "working", "blocked", "done", "failed", "cancelled"]);
+
+export function isValidProtocol2State(state: ObjectValue | undefined): boolean {
+  if (!state) return false;
+  return (
+    state.protocol === 2 &&
+    typeof state.status === "string" &&
+    PROTOCOL2_STATUSES.has(state.status) &&
+    typeof state.revision === "number" &&
+    Number.isSafeInteger(state.revision) &&
+    state.revision >= 0 &&
+    typeof state.pid === "number" &&
+    Number.isSafeInteger(state.pid) &&
+    state.pid >= 0 &&
+    typeof state.start_ticks === "string"
+  );
+}
+
+export function isLegacyPreProtocol2State(state: ObjectValue | undefined): boolean {
+  if (!state) return false;
+  const status = state.status;
+  if (typeof status !== "string" || !LEGACY_STATUSES.has(status)) return false;
+  if (state.protocol === 1) return true;
+  if (state.protocol !== undefined) return false;
+  return (
+    typeof state.revision === "number" &&
+    Number.isSafeInteger(state.revision) &&
+    state.revision >= 0 &&
+    typeof state.pid === "number" &&
+    Number.isSafeInteger(state.pid) &&
+    state.pid >= 0 &&
+    typeof state.start_ticks === "string" &&
+    (state.turn_id === undefined || state.turn_id === null || typeof state.turn_id === "string")
+  );
+}
+
+export function historyHasAnyMessageOrTurn(historyPath: string): boolean {
+  if (!existsSync(historyPath)) return false;
+  const fd = openSync(historyPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return false;
+    for (const raw of reverseRawLines(fd, stat.size)) {
+      if (raw.oversized) continue;
+      let row: ObjectValue;
+      try {
+        row = object(parse(raw.bytes.toString("utf8")));
+      } catch {
+        continue;
+      }
+      if (row.type === "response_item" || row.type === "event_msg" || row.type === "kite_stream") {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function historyHasAssistantOrCompletedTurn(historyPath: string): boolean {
+  if (!existsSync(historyPath)) return false;
+  const fd = openSync(historyPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return false;
+    for (const raw of reverseRawLines(fd, stat.size)) {
+      if (raw.oversized) continue;
+      let row: ObjectValue;
+      try {
+        row = object(parse(raw.bytes.toString("utf8")));
+      } catch {
+        continue;
+      }
+      if (row.type === "event_msg") {
+        const payload = optionalObject(row.payload);
+        if (payload.type === "task_complete" && payload.failed !== true && payload.error == null) {
+          return true;
+        }
+      } else if (row.type === "response_item") {
+        const payload = optionalObject(row.payload);
+        if (payload.type === "message" && payload.role === "assistant") {
+          return true;
+        }
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function hasCompletedProtocol2History(
+  path: string,
+  state: ObjectValue | undefined,
+): boolean {
+  if (!isValidProtocol2State(state) || state?.legacy_migration_pending === true) return false;
+  const status = optionalString(state?.status);
+  const lastTurnStatus = optionalString(state?.last_turn_status);
+  if (status === "done" || lastTurnStatus === "completed") return true;
+  return historyHasAssistantOrCompletedTurn(join(path, "history.jsonl"));
+}
+
+export function hasMissingNativeContext(path: string, state: ObjectValue | undefined): boolean {
+  if (existsSync(join(path, "native.json"))) return false;
+  if (state?.protocol === 2 && (state.native_created === true || state.native_delivered === true)) {
+    return true;
+  }
+  if (isValidProtocol2State(state)) {
+    return hasCompletedProtocol2History(path, state);
+  }
+  if (isLegacyPreProtocol2State(state)) {
+    return false;
+  }
+  return historyHasAnyMessageOrTurn(join(path, "history.jsonl"));
 }
 
 export interface HistoryTailInspection {
@@ -231,6 +506,34 @@ export function isRecordedOwnerLive(state: ObjectValue, thread: string): boolean
   return hasLiveHarnessProcess(thread);
 }
 
+export function historyHasCompletedTurn(historyPath: string): boolean {
+  if (!existsSync(historyPath)) return false;
+  const fd = openSync(historyPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return false;
+    for (const raw of reverseRawLines(fd, stat.size)) {
+      if (raw.oversized) continue;
+      let row: ObjectValue;
+      try {
+        row = object(parse(raw.bytes.toString("utf8")));
+      } catch {
+        continue;
+      }
+      if (row.type !== "event_msg") continue;
+      const payload = optionalObject(row.payload);
+      if (payload.type === "task_complete" && payload.failed !== true && payload.error == null) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function inspectHistoryTail(historyPath: string): HistoryTailInspection {
   if (!existsSync(historyPath)) {
     return { exists: false, size: 0, validEnd: 0, truncated: false };
@@ -313,6 +616,7 @@ export function inspectHistoryTail(historyPath: string): HistoryTailInspection {
               type,
               turnId,
               failed: payload.failed === true || payload.error != null,
+              start: raw.start,
               ...(error ? { error } : {}),
             };
             break;
@@ -339,17 +643,193 @@ export function inspectHistoryTail(historyPath: string): HistoryTailInspection {
   }
 }
 
-function inspectQueue(path: string): { exists: boolean; dirty: boolean; count: number } {
+interface QueueInspection {
+  exists: boolean;
+  dirty: boolean;
+  count: number;
+  corrupt: boolean;
+  entryTexts: Array<string | undefined>;
+}
+
+function blocksToText(blocks: unknown): string | undefined {
+  if (typeof blocks === "string") return blocks;
+  if (!Array.isArray(blocks)) return undefined;
+  const parts: string[] = [];
+  for (const item of blocks) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const row = object(item);
+    if (row.type === "text" && typeof row.text === "string") {
+      parts.push(row.text);
+    }
+  }
+  return parts.length > 0 ? parts.join("\n") : undefined;
+}
+
+function extractQueuedEntryText(entry: unknown): string | undefined {
+  if (typeof entry === "string") return entry;
+  if (Array.isArray(entry)) return blocksToText(entry[0]);
+  if (entry && typeof entry === "object") {
+    const row = object(entry);
+    if (typeof row.text === "string") return row.text;
+    if (typeof row.prompt === "string") return row.prompt;
+    return blocksToText(row.input ?? row.content ?? row.blocks);
+  }
+  return undefined;
+}
+
+function inspectQueue(path: string): QueueInspection {
   const file = join(path, "queued.json");
-  if (!existsSync(file)) return { exists: false, dirty: false, count: 0 };
+  if (!existsSync(file)) {
+    return { exists: false, dirty: false, count: 0, corrupt: false, entryTexts: [] };
+  }
   try {
     const parsed = readJson(file, 36 * 1024 * 1024);
     if (Array.isArray(parsed)) {
-      return { exists: true, dirty: parsed.length > 0, count: parsed.length };
+      return {
+        exists: true,
+        dirty: parsed.length > 0,
+        count: parsed.length,
+        corrupt: false,
+        entryTexts: parsed.map(extractQueuedEntryText),
+      };
     }
-    return { exists: true, dirty: true, count: 0 };
+    return { exists: true, dirty: true, count: 0, corrupt: true, entryTexts: [] };
   } catch {
-    return { exists: true, dirty: true, count: 0 };
+    return { exists: true, dirty: true, count: 0, corrupt: true, entryTexts: [] };
+  }
+}
+
+function isSucceededTaskCompletePayload(payload: ObjectValue): boolean {
+  return payload.type === "task_complete" && payload.failed !== true && payload.error == null;
+}
+
+function findTurnStartOffset(
+  historyPath: string,
+  scanEnd: number,
+  turnId: string,
+): number | undefined {
+  if (!existsSync(historyPath) || scanEnd <= 0 || !turnId) return undefined;
+  const fd = openSync(historyPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return undefined;
+    const limit = Math.min(stat.size, scanEnd);
+    for (const raw of reverseRawLines(fd, limit)) {
+      if (raw.oversized) continue;
+      let row: ObjectValue;
+      try {
+        row = object(parse(raw.bytes.toString("utf8")));
+      } catch {
+        continue;
+      }
+      if (row.type !== "event_msg") continue;
+      const payload = optionalObject(row.payload);
+      const type = optionalString(payload.type);
+      if (type === "task_started" && optionalString(payload.turn_id) === turnId) {
+        return raw.start;
+      }
+      if (isSucceededTaskCompletePayload(payload)) {
+        return undefined;
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function computeLegacyMigrationByteLimit(
+  historyPath: string,
+  preAbortedEnd: number,
+  queue: QueueInspection,
+  turnStartOffset: number | undefined,
+  closedTurnId: string | undefined,
+  isAbortedTurn = false,
+): number {
+  if (!existsSync(historyPath) || preAbortedEnd <= 0) return 0;
+  if (!queue.dirty) return preAbortedEnd;
+  if (queue.corrupt) {
+    return turnStartOffset !== undefined ? turnStartOffset : preAbortedEnd;
+  }
+  const remaining = [...queue.entryTexts];
+  if (remaining.length === 0) return preAbortedEnd;
+  const fd = openSync(historyPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return 0;
+    const scanEnd = Math.min(stat.size, preAbortedEnd);
+    // Compute protectedEndOffset strictly BEFORE the uncompleted/aborted/failed turn's task_started
+    // so assistant/tool records inside that unfinished turn can never shield discarded queued items.
+    const protectedScanEnd =
+      turnStartOffset !== undefined ? Math.min(scanEnd, turnStartOffset) : scanEnd;
+    let protectedEndOffset = 0;
+    for (const raw of reverseRawLines(fd, protectedScanEnd)) {
+      if (raw.oversized) continue;
+      let row: ObjectValue;
+      try {
+        row = object(parse(raw.bytes.toString("utf8")));
+      } catch {
+        continue;
+      }
+      if (row.type === "event_msg" && isSucceededTaskCompletePayload(optionalObject(row.payload))) {
+        protectedEndOffset = raw.end;
+        break;
+      }
+      if (turnStartOffset === undefined) {
+        if (row.type === "kite_stream") {
+          protectedEndOffset = raw.end;
+          break;
+        }
+        if (row.type === "response_item") {
+          const payload = optionalObject(row.payload);
+          if (
+            (payload.type === "message" && payload.role === "assistant") ||
+            payload.type === "function_call" ||
+            payload.type === "function_call_output"
+          ) {
+            protectedEndOffset = raw.end;
+            break;
+          }
+        }
+      }
+    }
+    const minOffset = Math.max(turnStartOffset ?? 0, protectedEndOffset);
+    let earliestQueuedStart: number | undefined;
+    for (const raw of reverseRawLines(fd, scanEnd)) {
+      if (raw.start < minOffset || remaining.length === 0) break;
+      if (raw.oversized) continue;
+      let row: ObjectValue;
+      try {
+        row = object(parse(raw.bytes.toString("utf8")));
+      } catch {
+        continue;
+      }
+      if (row.type !== "response_item") continue;
+      const payload = optionalObject(row.payload);
+      if (payload.type !== "message" || payload.role !== "user") continue;
+      if (closedTurnId && row.id === `${closedTurnId}:user`) continue;
+      const rowText = blocksToText(payload.content);
+      const matchIdx = rowText !== undefined ? remaining.lastIndexOf(rowText) : -1;
+      if (matchIdx >= 0) {
+        remaining.length = matchIdx;
+        earliestQueuedStart = raw.start;
+      } else if (remaining[remaining.length - 1] === undefined) {
+        remaining.pop();
+        earliestQueuedStart = raw.start;
+      }
+    }
+    if (earliestQueuedStart !== undefined) {
+      return isAbortedTurn && turnStartOffset !== undefined
+        ? Math.min(earliestQueuedStart, turnStartOffset)
+        : earliestQueuedStart;
+    }
+    return turnStartOffset !== undefined ? turnStartOffset : scanEnd;
+  } catch {
+    return turnStartOffset !== undefined ? turnStartOffset : preAbortedEnd;
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -733,7 +1213,12 @@ export async function recoverInterruptedHarness(
   const oldTurnId = old ? optionalString(old.turn_id) : "";
   const wasActive = oldStatus === "working" || oldStatus === "blocked";
   const wasBlocked = oldStatus === "blocked";
-  const stateCorrupt = stateFile.exists && !stateFile.valid;
+  const oldIsValidProtocol2 = isValidProtocol2State(old);
+  const stateCorrupt =
+    stateFile.exists &&
+    (!stateFile.valid || (!oldIsValidProtocol2 && !isLegacyPreProtocol2State(old)));
+  const missingNativeBeforeRecovery = hasMissingNativeContext(path, old);
+  const completedProtocol2BeforeRecovery = hasCompletedProtocol2History(path, old);
 
   const queue = inspectQueue(path);
   const tail = inspectHistoryTail(historyPath);
@@ -750,6 +1235,74 @@ export async function recoverInterruptedHarness(
       materializedStream: false,
       discardedQueued: 0,
     };
+  }
+
+  const prevRevision =
+    old &&
+    typeof old.revision === "number" &&
+    Number.isSafeInteger(old.revision) &&
+    old.revision >= 0
+      ? old.revision
+      : 0;
+  const alreadyProtectedOnDisk =
+    stateFile.exists &&
+    stateFile.valid &&
+    old?.protocol === 2 &&
+    (old.native_created === true || old.native_delivered === true);
+  let writeAheadPersistedMissingNative = false;
+  let writeAheadRevision = prevRevision;
+  if (missingNativeBeforeRecovery && tail.exists && tail.truncated && !alreadyProtectedOnDisk) {
+    // Write-ahead ordering: durably persist missing-native-context protection in state.json
+    // STRICTLY BEFORE truncating history.jsonl, so EACCES or SIGKILL between truncate and
+    // final state write can never erase the only evidence (e.g. a no-LF assistant/message row).
+    writeAheadRevision = prevRevision + 1;
+    if (oldIsValidProtocol2 && old) {
+      atomic(join(path, "state.json"), {
+        ...old,
+        revision: writeAheadRevision,
+        native_created: true,
+        native_delivered: true,
+      });
+    } else {
+      const preservedPinned = sanitizePinnedCwdIdentity(old);
+      const oldMalformedPinned = hasMalformedPinnedCwdFields(old, preservedPinned);
+      const rawPinned: ObjectValue = {};
+      if (old && oldMalformedPinned) {
+        for (const key of [
+          "resolved_cwd",
+          "resolved_cwd_dev",
+          "resolved_cwd_ino",
+          "resolved_cwd_birthtime_ns",
+        ] as const) {
+          if (old[key] !== undefined) rawPinned[key] = old[key];
+        }
+      }
+      atomic(join(path, "state.json"), {
+        protocol: 2,
+        status: "idle",
+        revision: writeAheadRevision,
+        pid: old && typeof old.pid === "number" && Number.isSafeInteger(old.pid) ? old.pid : 0,
+        start_ticks: old && typeof old.start_ticks === "string" ? old.start_ticks : "",
+        turn_id: oldTurnId || null,
+        ...(oldMalformedPinned
+          ? rawPinned
+          : {
+              ...(preservedPinned ? { resolved_cwd: preservedPinned.cwd } : {}),
+              ...(preservedPinned?.dev !== undefined && preservedPinned.ino !== undefined
+                ? {
+                    resolved_cwd_dev: preservedPinned.dev,
+                    resolved_cwd_ino: preservedPinned.ino,
+                  }
+                : {}),
+              ...(preservedPinned?.birthtimeNs !== undefined
+                ? { resolved_cwd_birthtime_ns: preservedPinned.birthtimeNs }
+                : {}),
+            }),
+        native_created: true,
+        native_delivered: true,
+      });
+    }
+    writeAheadPersistedMissingNative = true;
   }
 
   let truncatedBytes = 0;
@@ -784,6 +1337,21 @@ export async function recoverInterruptedHarness(
     });
     materializedStream = true;
   }
+
+  const preAbortedHistoryEnd = existsSync(historyPath) ? statSync(historyPath).size : 0;
+  const trailingFailedOrAborted =
+    tail.lastBoundary?.type === "task_aborted" ||
+    (tail.lastBoundary?.type === "task_complete" && tail.lastBoundary.failed);
+  const migrationScanEnd =
+    trailingFailedOrAborted && tail.lastBoundary?.start !== undefined
+      ? tail.lastBoundary.start
+      : preAbortedHistoryEnd;
+  const uncompletedTurnStartOffset =
+    tail.lastBoundary?.type === "task_started"
+      ? tail.lastBoundary.start
+      : trailingFailedOrAborted && tail.lastBoundary?.turnId
+        ? findTurnStartOffset(historyPath, migrationScanEnd, tail.lastBoundary.turnId)
+        : undefined;
 
   const preservedRecoveryContext = sanitizeRecoveryContext(old?.recovery_context);
   let finalStatus: "idle" | "done" | "failed" | "cancelled";
@@ -942,32 +1510,165 @@ export async function recoverInterruptedHarness(
     finalStatus = "idle";
   }
 
-  if (queue.dirty) {
-    atomic(join(path, "queued.json"), []);
-  }
-
-  if (needsStateRepair || closedTurnId !== undefined) {
-    const prevRevision =
-      old &&
-      typeof old.revision === "number" &&
-      Number.isSafeInteger(old.revision) &&
-      old.revision >= 0
-        ? old.revision
-        : 0;
+  // Write-ahead ordering: persist repaired state.json (including bounded legacy_migration_bytes)
+  // STRICTLY BEFORE clearing queued.json so a SIGKILL between writes can never drop the queue
+  // boundary and replay discarded queued prompts on re-entry.
+  const oldIsLegacyProtocol = isLegacyPreProtocol2State(old);
+  const mustPersistMissingNativeAfterTruncate =
+    missingNativeBeforeRecovery && truncatedBytes > 0 && !writeAheadPersistedMissingNative;
+  if (
+    needsStateRepair ||
+    closedTurnId !== undefined ||
+    (oldIsLegacyProtocol && queue.dirty) ||
+    mustPersistMissingNativeAfterTruncate
+  ) {
+    const baseRevision = writeAheadPersistedMissingNative ? writeAheadRevision : prevRevision;
     const preservedSettings = sanitizeSettings(old?.session_settings);
+    let preservedPinnedCwd = sanitizePinnedCwdIdentity(old);
+    const oldHasMalformedPinned = hasMalformedPinnedCwdFields(old, preservedPinnedCwd);
+    const rawMalformedPinnedFields: ObjectValue = {};
+    if (old && oldHasMalformedPinned) {
+      for (const key of [
+        "resolved_cwd",
+        "resolved_cwd_dev",
+        "resolved_cwd_ino",
+        "resolved_cwd_birthtime_ns",
+      ] as const) {
+        if (old[key] !== undefined) rawMalformedPinnedFields[key] = old[key];
+      }
+    }
+    const oldIsPrePinningProtocol2 =
+      oldIsValidProtocol2 &&
+      old?.native_created === undefined &&
+      old?.native_delivered === undefined &&
+      old?.legacy_migration_pending === undefined;
+    if (
+      !preservedPinnedCwd &&
+      !hasAnyPinnedCwdField(old) &&
+      (oldIsLegacyProtocol || oldIsPrePinningProtocol2)
+    ) {
+      try {
+        const sessionFile = join(path, "session.json");
+        if (existsSync(sessionFile)) {
+          const sessionObj = object(readJson(sessionFile));
+          if (typeof sessionObj.cwd === "string" && sessionObj.cwd) {
+            preservedPinnedCwd = capturePinnedCwdIdentity(sessionObj.cwd);
+          }
+        }
+      } catch {
+        /* ignore unreadable session.json during legacy upgrade */
+      }
+    }
+    let nativeCreated =
+      oldIsValidProtocol2 && typeof old?.native_created === "boolean"
+        ? old.native_created
+        : old?.protocol === 2 && old.native_created === true
+          ? true
+          : undefined;
+    let nativeDelivered =
+      oldIsValidProtocol2 && typeof old?.native_delivered === "boolean"
+        ? old.native_delivered
+        : old?.protocol === 2 && old.native_delivered === true
+          ? true
+          : undefined;
+    let legacyMigrationPending = oldIsValidProtocol2 && old?.legacy_migration_pending === true;
+    let legacyMigrationBytes = legacyMigrationPending
+      ? nonNegativeInt(old?.legacy_migration_bytes)
+      : undefined;
+    const nativePath = join(path, "native.json");
+    if (oldIsLegacyProtocol && !existsSync(nativePath) && existsSync(historyPath)) {
+      nativeCreated = false;
+      nativeDelivered = false;
+      const migrationLimit = computeLegacyMigrationByteLimit(
+        historyPath,
+        migrationScanEnd,
+        queue,
+        uncompletedTurnStartOffset,
+        closedTurnId ?? (trailingFailedOrAborted ? tail.lastBoundary?.turnId : undefined),
+        trailingFailedOrAborted,
+      );
+      if (migrationLimit > 0) {
+        legacyMigrationPending = true;
+        legacyMigrationBytes = migrationLimit;
+      }
+    }
+    if (legacyMigrationPending) {
+      nativeDelivered = false;
+    }
+    if (existsSync(nativePath)) {
+      nativeCreated = true;
+      if (!legacyMigrationPending && nativeDelivered === undefined) {
+        try {
+          const savedNative = readJson(nativePath, RPC_LIMIT);
+          if (
+            savedNative &&
+            typeof savedNative === "object" &&
+            !Array.isArray(savedNative) &&
+            object(savedNative).hasHistory === true
+          ) {
+            nativeDelivered = true;
+          }
+        } catch {
+          /* ignore unreadable native.json; nativeCreated stays true */
+        }
+      }
+    }
+    if (nativeDelivered === true) {
+      nativeCreated = true;
+    }
+    if (
+      !legacyMigrationPending &&
+      !oldIsLegacyProtocol &&
+      (missingNativeBeforeRecovery ||
+        completedProtocol2BeforeRecovery ||
+        hasMissingNativeContext(path, old) ||
+        hasCompletedProtocol2History(path, old) ||
+        ((nativeCreated === undefined || nativeDelivered === undefined) &&
+          (finalStatus === "done" ||
+            finalLastTurnStatus === "completed" ||
+            historyHasAssistantOrCompletedTurn(historyPath) ||
+            (!existsSync(nativePath) && historyHasAnyMessageOrTurn(historyPath)))))
+    ) {
+      nativeCreated = true;
+      nativeDelivered = true;
+    }
     atomic(join(path, "state.json"), {
       protocol: 2,
       status: finalStatus,
-      revision: prevRevision + 1,
+      revision: baseRevision + 1,
       pid: old && typeof old.pid === "number" && Number.isSafeInteger(old.pid) ? old.pid : 0,
       start_ticks: old && typeof old.start_ticks === "string" ? old.start_ticks : "",
       turn_id: finalTurnId ?? null,
+      ...(oldHasMalformedPinned
+        ? rawMalformedPinnedFields
+        : {
+            ...(preservedPinnedCwd ? { resolved_cwd: preservedPinnedCwd.cwd } : {}),
+            ...(preservedPinnedCwd?.dev !== undefined && preservedPinnedCwd.ino !== undefined
+              ? {
+                  resolved_cwd_dev: preservedPinnedCwd.dev,
+                  resolved_cwd_ino: preservedPinnedCwd.ino,
+                }
+              : {}),
+            ...(preservedPinnedCwd?.birthtimeNs !== undefined
+              ? { resolved_cwd_birthtime_ns: preservedPinnedCwd.birthtimeNs }
+              : {}),
+          }),
+      ...(nativeCreated !== undefined ? { native_created: nativeCreated } : {}),
+      ...(nativeDelivered !== undefined ? { native_delivered: nativeDelivered } : {}),
+      ...(legacyMigrationPending ? { legacy_migration_pending: true } : {}),
+      ...(legacyMigrationPending && legacyMigrationBytes !== undefined
+        ? { legacy_migration_bytes: legacyMigrationBytes }
+        : {}),
       ...(finalLastTurnStatus ? { last_turn_status: finalLastTurnStatus } : {}),
       ...(finalError ? { last_error: finalError } : {}),
       ...(interruptedRecovery ? { interrupted_recovery: true } : {}),
       ...(finalRecoveryContext ? { recovery_context: finalRecoveryContext } : {}),
       ...(preservedSettings ? { session_settings: preservedSettings } : {}),
     });
+  }
+
+  if (queue.dirty) {
+    atomic(join(path, "queued.json"), []);
   }
 
   return {

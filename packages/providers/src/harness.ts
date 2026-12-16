@@ -1,4 +1,13 @@
-import { closeSync, existsSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 import { budgetCommand, ready, scopeName } from "@kite/platform";
 import {
@@ -33,14 +42,20 @@ import {
 } from "@kite/runtime";
 import { listening, nativeModelId, requestJson } from "@kite/runtime/socket";
 import {
+  hasAnyPinnedCwdField,
   hasLiveHarnessProcess,
+  hasMalformedPinnedCwdFields,
+  isLegacyPreProtocol2State,
   isRecordedOwnerLive,
+  isValidProtocol2State,
+  type PinnedCwdIdentity,
   readStateFile,
   recoverInterruptedHarness,
+  sanitizePinnedCwdIdentity,
   socketListening,
 } from "./harness-recovery";
 import { historyRows } from "./managed-history";
-import { connectNative } from "./native";
+import { connectNative, waitForAdapterExit } from "./native";
 export const HARNESS_STARTUP_TIMEOUT_EXIT = 124;
 const resolveExecutable = (name: string) => Bun.which(name, { PATH: process.env.PATH ?? "" });
 export const harnessRoot = () => {
@@ -246,6 +261,7 @@ export async function connectHarness(
     return native;
   } catch (error) {
     native.close();
+    await waitForAdapterExit(native);
     throw error;
   }
 }
@@ -398,6 +414,49 @@ export async function providers({
   inFlightProbes.set(file, runProbe);
   return runProbe;
 }
+export function effectiveHarnessCwd(info: HarnessInfo, state?: ObjectValue): string {
+  const pinned = sanitizePinnedCwdIdentity(state);
+  return pinned?.cwd ?? info.cwd;
+}
+export function pinnedHarnessCwd(record: SessionRecord): PinnedCwdIdentity | undefined {
+  const ref = record.reference;
+  if (ref?.source !== "kite:harness" || !UUID.test(ref.value)) return undefined;
+  const dir = harnessDirectory(ref.value);
+  const stateFile = readStateFile(dir);
+  if (!stateFile.exists) {
+    if (existsSync(join(dir, "owner.sock"))) {
+      throw new Error("pinned session working directory unavailable");
+    }
+    return undefined;
+  }
+  if (!stateFile.valid || !stateFile.value) {
+    throw new Error("pinned session working directory unavailable");
+  }
+  const state = stateFile.value;
+  const pinned = sanitizePinnedCwdIdentity(state);
+  if (!pinned) {
+    if (hasAnyPinnedCwdField(state)) {
+      throw new Error("pinned session working directory unavailable");
+    }
+    if (!isValidProtocol2State(state) && !isLegacyPreProtocol2State(state)) {
+      throw new Error("pinned session working directory unavailable");
+    }
+    if (
+      state.protocol === 2 &&
+      (state.native_created !== undefined ||
+        state.native_delivered !== undefined ||
+        state.legacy_migration_pending !== undefined) &&
+      existsSync(dir)
+    ) {
+      throw new Error("pinned session working directory unavailable");
+    }
+    return undefined;
+  }
+  if (hasMalformedPinnedCwdFields(state, pinned)) {
+    throw new Error("pinned session working directory unavailable");
+  }
+  return pinned;
+}
 export function harnessAgent(info: HarnessInfo, state: ObjectValue): ObjectValue {
   const terminal = `kite-harness-${info.thread}`;
   return {
@@ -408,7 +467,7 @@ export function harnessAgent(info: HarnessInfo, state: ObjectValue): ObjectValue
     name: info.title,
     title: null,
     agent: info.provider,
-    cwd: info.cwd,
+    cwd: effectiveHarnessCwd(info, state),
     agent_status: state.status ?? "idle",
     revision: state.revision ?? 1,
     state_change_seq: state.revision ?? 1,
@@ -561,12 +620,38 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
     `Timed out waiting for ${record.provider} during session initialization. Check the host's network and proxy.`,
   );
 }
-export function migrationContext(path: string): string | undefined {
+export function migrationContext(path: string, byteLimit?: number): string | undefined {
   const file = join(path, "history.jsonl");
   if (!existsSync(file)) return undefined;
-  const raw = readFileSync(file);
-  check(raw.length <= 2 * 1024 * 1024, "migration context exceeds limit");
+  let raw: Buffer;
+  if (byteLimit !== undefined) {
+    check(
+      Number.isSafeInteger(byteLimit) && byteLimit >= 0,
+      "invalid migration context byte limit",
+    );
+    if (byteLimit === 0) return undefined;
+    const fd = openSync(file, "r");
+    try {
+      const size = fstatSync(fd).size;
+      const limit = Math.min(size, byteLimit);
+      check(limit <= 2 * 1024 * 1024, "migration context exceeds limit");
+      raw = Buffer.allocUnsafe(limit);
+      let offset = 0;
+      while (offset < limit) {
+        const n = readSync(fd, raw, offset, limit - offset, offset);
+        if (n <= 0) break;
+        offset += n;
+      }
+      if (offset < limit) raw = raw.subarray(0, offset);
+    } finally {
+      closeSync(fd);
+    }
+  } else {
+    check(statSync(file).size <= 2 * 1024 * 1024, "migration context exceeds limit");
+    raw = readFileSync(file);
+  }
   const previous = historyRows(raw.toString().split("\n"), true, true).map((row) => row.payload);
+  if (previous.length === 0 && byteLimit !== undefined) return undefined;
   const result = JSON.stringify(previous);
   check(Buffer.byteLength(result) <= 512 * 1024, "migration context exceeds limit");
   return result;

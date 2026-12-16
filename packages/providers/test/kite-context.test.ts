@@ -256,13 +256,186 @@ test("antigravityMcpServers omits entries identically configured in global mcp_c
     "kite_acp",
   ]);
 
-  // Respects --include-default-customizations=false by keeping all injections.
+  // Respects --include-default-customizations and --include_default_customizations false/0 variants.
+  for (const command of [
+    ["agy", "acp", "--include-default-customizations=false"],
+    ["agy", "acp", "--include-default-customizations=FALSE"],
+    ["agy", "acp", "--include-default-customizations=0"],
+    ["agy", "acp", "--include-default-customizations", "False"],
+    ["agy", "acp", "--include-default-customizations", "0"],
+    ["agy", "acp", "--include_default_customizations=false"],
+    ["agy", "acp", "--include_default_customizations=0"],
+    ["agy", "acp", "--include_default_customizations", "FALSE"],
+    ["agy", "acp", "--include_default_customizations", "0"],
+  ]) {
+    expect(antigravityMcpServers(env, opts(fullGlobal, command)).map((s) => s.name)).toEqual([
+      "kite",
+      "kite_acp",
+      "knowledge",
+    ]);
+  }
+  // Last --include-default-customizations flag wins.
   expect(
     antigravityMcpServers(
       env,
-      opts(fullGlobal, ["agy", "acp", "--include-default-customizations=false"]),
-    ).map((s) => s.name),
-  ).toEqual(["kite", "kite_acp", "knowledge"]);
+      opts(fullGlobal, [
+        "agy",
+        "acp",
+        "--include-default-customizations=false",
+        "--include-default-customizations=true",
+      ]),
+    ),
+  ).toEqual([]);
+
+  // Non-stdio transport or override fields fail open, while explicit type: "stdio" matches.
+  const transportAndOverrideGlobal = JSON.stringify({
+    mcpServers: {
+      kite: { command: "/home/u/.local/bin/kite", args: ["mcp"], type: "stdio" },
+      kite_acp: { command: "/home/u/.local/bin/kite", args: ["acp", "mcp"], cwd: "/tmp/other" },
+      knowledge: {
+        command: "/home/u/.local/bin/kite-setup",
+        args: ["outline", "mcp"],
+        type: "http",
+      },
+    },
+  });
+  expect(antigravityMcpServers(env, opts(transportAndOverrideGlobal)).map((s) => s.name)).toEqual([
+    "kite_acp",
+    "knowledge",
+  ]);
+
+  for (const field of [
+    { url: "https://example.com/mcp" },
+    { httpUrl: "https://example.com/mcp" },
+    { serverUrl: "https://example.com/mcp" },
+    { cwd: "/other" },
+    { type: "sse" },
+    { type: "" },
+  ]) {
+    const configWithOverride = JSON.stringify({
+      mcpServers: {
+        kite: { command: "/home/u/.local/bin/kite", args: ["mcp"], ...field },
+        kite_acp: { command: "/home/u/.local/bin/kite", args: ["acp", "mcp"] },
+        knowledge: { command: "/home/u/.local/bin/kite-setup", args: ["outline", "mcp"] },
+      },
+    });
+    expect(antigravityMcpServers(env, opts(configWithOverride)).map((s) => s.name)).toEqual([
+      "kite",
+    ]);
+  }
+
+  // Extra or non-string env keys (such as stale OUTLINE_URL / OUTLINE_API_KEY) fail open.
+  const staleEnvGlobal = JSON.stringify({
+    mcpServers: {
+      kite: { command: "/home/u/.local/bin/kite", args: ["mcp"], env: { DEBUG: 1 } },
+      kite_acp: {
+        command: "/home/u/.local/bin/kite",
+        args: ["acp", "mcp"],
+        env: { EXTRA_FLAG: "1" },
+      },
+      knowledge: {
+        command: "/home/u/.local/bin/kite-setup",
+        args: ["outline", "mcp"],
+        env: { OUTLINE_URL: "https://stale.example", OUTLINE_API_KEY: "stale_key" },
+      },
+    },
+  });
+  expect(antigravityMcpServers(env, opts(staleEnvGlobal)).map((s) => s.name)).toEqual([
+    "kite",
+    "kite_acp",
+    "knowledge",
+  ]);
+  // Extra env key matching process env still deduplicates.
+  const matchingExtraEnvGlobal = JSON.stringify({
+    mcpServers: {
+      kite: { command: "/home/u/.local/bin/kite", args: ["mcp"], env: { EXTRA_FLAG: "1" } },
+      kite_acp: { command: "/home/u/.local/bin/kite", args: ["acp", "mcp"] },
+      knowledge: { command: "/home/u/.local/bin/kite-setup", args: ["outline", "mcp"] },
+    },
+  });
+  expect(antigravityMcpServers({ ...env, EXTRA_FLAG: "1" }, opts(matchingExtraEnvGlobal))).toEqual(
+    [],
+  );
+  // Stale KITE_SESSION_ID in global config fails open even when session env omits KITE_SESSION_ID.
+  const staleSessionIdGlobal = JSON.stringify({
+    mcpServers: {
+      kite: {
+        command: "/home/u/.local/bin/kite",
+        args: ["mcp"],
+        env: { KITE_SESSION_ID: "stale" },
+      },
+      kite_acp: { command: "/home/u/.local/bin/kite", args: ["acp", "mcp"] },
+      knowledge: { command: "/home/u/.local/bin/kite-setup", args: ["outline", "mcp"] },
+    },
+  });
+  expect(antigravityMcpServers({}, opts(staleSessionIdGlobal)).map((s) => s.name)).toEqual([
+    "kite",
+  ]);
+
+  // Last absolute --gemini-dir / --gemini_dir wins.
+  const lookedUpPaths: string[] = [];
+  const multiDirResult = antigravityMcpServers(env, {
+    command: [
+      "agy",
+      "acp",
+      "--gemini-dir",
+      "/first/gemini",
+      "--gemini_dir=/second/gemini",
+      "--gemini-dir",
+      "relative/ignored",
+    ],
+    which: () => null,
+    exists: (p) => existing.has(p),
+    homeDir: "/home/u",
+    readText: (p) => {
+      lookedUpPaths.push(p);
+      return p === "/second/gemini/config/mcp_config.json" ? fullGlobal : null;
+    },
+  });
+  expect(lookedUpPaths).toEqual(["/second/gemini/config/mcp_config.json"]);
+  expect(multiDirResult).toEqual([]);
+
+  // When options.homeDir is omitted, env / /usr/bin/env HOME=/abs/path locates mcp_config.json.
+  for (const command of [
+    ["env", "HOME=/isolated/home", "agy", "acp"],
+    ["/usr/bin/env", "-u", "FOO", "BAR=1", "HOME=/first/home", "HOME=/isolated/home", "agy", "acp"],
+  ]) {
+    const paths: string[] = [];
+    const deduped = antigravityMcpServers(
+      { ...env, KITE_CLI_PATH: "/custom/kite", KITE_DISABLE_KNOWLEDGE_MCP: "1" },
+      {
+        command,
+        exists: (p) => p === "/custom/kite",
+        readText: (p) => {
+          paths.push(p);
+          return p === "/isolated/home/.gemini/config/mcp_config.json"
+            ? JSON.stringify({
+                mcpServers: {
+                  kite: { command: "/custom/kite", args: ["mcp"] },
+                  kite_acp: { command: "/custom/kite", args: ["acp", "mcp"] },
+                },
+              })
+            : null;
+        },
+      },
+    );
+    expect(paths).toEqual(["/isolated/home/.gemini/config/mcp_config.json"]);
+    expect(deduped).toEqual([]);
+  }
+  // HOME=... appearing after the command executable is NOT treated as an env assignment.
+  const nonEnvPaths: string[] = [];
+  antigravityMcpServers(
+    { ...env, KITE_CLI_PATH: "/custom/kite", KITE_DISABLE_KNOWLEDGE_MCP: "1" },
+    {
+      command: ["env", "agy", "HOME=/wrong/home"],
+      exists: (p) => p === "/custom/kite",
+      readText: (p) => {
+        nonEnvPaths.push(p);
+        return null;
+      },
+    },
+  );
+  expect(nonEnvPaths[0]).not.toBe("/wrong/home/.gemini/config/mcp_config.json");
 
   // Malformed JSON fails open and keeps all injections.
   expect(antigravityMcpServers(env, opts("{bad json")).map((s) => s.name)).toEqual([
@@ -270,6 +443,147 @@ test("antigravityMcpServers omits entries identically configured in global mcp_c
     "kite_acp",
     "knowledge",
   ]);
+});
+
+test("antigravityMcpServers evaluates full env wrapper semantics and fails open on unknown flags", () => {
+  const existing = new Set([
+    "/home/u/.local/bin/kite",
+    "/home/u/.local/bin/kite-setup",
+    "/home/u/.config/kite/outline.json",
+  ]);
+  const baseEnv = {
+    HOME: "/home/u",
+    KITE_SESSION_ID: "a".repeat(32),
+    OUTLINE_URL: "https://outline.example",
+    OUTLINE_API_KEY: "ol_secret_123",
+  };
+  const globalWithoutEnv = JSON.stringify({
+    mcpServers: {
+      kite: { command: "/home/u/.local/bin/kite", args: ["mcp"] },
+      kite_acp: { command: "/home/u/.local/bin/kite", args: ["acp", "mcp"] },
+      knowledge: { command: "/home/u/.local/bin/kite-setup", args: ["outline", "mcp"] },
+    },
+  });
+  const runWith = (
+    command: string[],
+    configText: string = globalWithoutEnv,
+    env: NodeJS.ProcessEnv = baseEnv,
+  ) => {
+    const readPaths: string[] = [];
+    const servers = antigravityMcpServers(env, {
+      command,
+      which: () => null,
+      exists: (p) => existing.has(p),
+      homeDir: undefined,
+      readText: (p) => {
+        readPaths.push(p);
+        return p === "/isolated/.gemini/config/mcp_config.json" ? configText : null;
+      },
+    });
+    return { servers, readPaths };
+  };
+
+  // Repro 1: `-u KITE_SESSION_ID` (and `-uNAME`, `--unset=NAME`, `--unset NAME`) strips KITE_SESSION_ID
+  // from child env, so global kite/kite_acp do NOT inherit it and must still be injected,
+  // while knowledge still inherits OUTLINE_URL + OUTLINE_API_KEY and deduplicates.
+  for (const command of [
+    ["/usr/bin/env", "-u", "KITE_SESSION_ID", "HOME=/isolated", "agy", "acp"],
+    ["/usr/bin/env", "-uKITE_SESSION_ID", "HOME=/isolated", "agy", "acp"],
+    ["/usr/bin/env", "--unset=KITE_SESSION_ID", "HOME=/isolated", "agy", "acp"],
+    ["/usr/bin/env", "--unset", "KITE_SESSION_ID", "HOME=/isolated", "agy", "acp"],
+  ]) {
+    const { servers, readPaths } = runWith(command);
+    expect(readPaths).toEqual(["/isolated/.gemini/config/mcp_config.json"]);
+    expect(servers.map((s) => s.name)).toEqual(["kite", "kite_acp"]);
+  }
+
+  // Repro 2: `KITE_SESSION_ID=other` overrides child env to a different value -> kite/kite_acp injected.
+  for (const command of [
+    ["/usr/bin/env", "HOME=/isolated", "KITE_SESSION_ID=other", "agy", "acp"],
+    ["/usr/bin/env", "--", "HOME=/isolated", "KITE_SESSION_ID=other", "agy", "acp"],
+  ]) {
+    const { servers, readPaths } = runWith(command);
+    expect(readPaths).toEqual(["/isolated/.gemini/config/mcp_config.json"]);
+    expect(servers.map((s) => s.name)).toEqual(["kite", "kite_acp"]);
+  }
+
+  // Repro 3: `-i` / `--ignore-environment` / `-` clears KITE_SESSION_ID + OUTLINE_* -> all 3 injected.
+  for (const command of [
+    ["/usr/bin/env", "-i", "HOME=/isolated", "agy", "acp"],
+    ["/usr/bin/env", "--ignore-environment", "HOME=/isolated", "agy", "acp"],
+    ["/usr/bin/env", "-", "HOME=/isolated", "agy", "acp"],
+    ["/usr/bin/env", "-iu", "UNUSED", "HOME=/isolated", "agy", "acp"],
+  ]) {
+    const { servers, readPaths } = runWith(command);
+    expect(readPaths).toEqual(["/isolated/.gemini/config/mcp_config.json"]);
+    expect(servers.map((s) => s.name)).toEqual(["kite", "kite_acp", "knowledge"]);
+  }
+
+  // `-u OUTLINE_URL` / `-u OUTLINE_API_KEY` prevents knowledge deduplication while keeping kite deduped.
+  for (const command of [
+    ["/usr/bin/env", "-u", "OUTLINE_URL", "HOME=/isolated", "agy", "acp"],
+    ["/usr/bin/env", "-u", "OUTLINE_API_KEY", "HOME=/isolated", "agy", "acp"],
+    ["/usr/bin/env", "HOME=/isolated", "OUTLINE_URL=https://other.example", "agy", "acp"],
+  ]) {
+    const { servers, readPaths } = runWith(command);
+    expect(readPaths).toEqual(["/isolated/.gemini/config/mcp_config.json"]);
+    expect(servers.map((s) => s.name)).toEqual(["knowledge"]);
+  }
+
+  // Global entry explicitly setting the required env still deduplicates even when wrapper unset it.
+  const explicitGlobal = JSON.stringify({
+    mcpServers: {
+      kite: {
+        command: "/home/u/.local/bin/kite",
+        args: ["mcp"],
+        env: { KITE_SESSION_ID: baseEnv.KITE_SESSION_ID },
+      },
+      kite_acp: {
+        command: "/home/u/.local/bin/kite",
+        args: ["acp", "mcp"],
+        env: { KITE_SESSION_ID: baseEnv.KITE_SESSION_ID },
+      },
+      knowledge: {
+        command: "/home/u/.local/bin/kite-setup",
+        args: ["outline", "mcp"],
+        env: { OUTLINE_URL: baseEnv.OUTLINE_URL, OUTLINE_API_KEY: baseEnv.OUTLINE_API_KEY },
+      },
+    },
+  });
+  expect(
+    runWith(["/usr/bin/env", "-i", "HOME=/isolated", "agy", "acp"], explicitGlobal).servers,
+  ).toEqual([]);
+
+  // `--` separator still applies assignments and deduplicates when child inherits everything needed.
+  expect(runWith(["/usr/bin/env", "--", "HOME=/isolated", "agy", "acp"]).servers).toEqual([]);
+
+  // Unknown/complex flags (`-S`, `--split-string`, `-C`, `--chdir`, `-P`) or malformed `-u` or cleared HOME fail open.
+  for (const command of [
+    ["/usr/bin/env", "-S", "HOME=/isolated agy acp"],
+    ["/usr/bin/env", "--split-string=HOME=/isolated agy acp"],
+    ["/usr/bin/env", "-C", "/isolated", "agy", "acp"],
+    ["/usr/bin/env", "--chdir=/isolated", "agy", "acp"],
+    ["/usr/bin/env", "-P", "/usr/bin", "agy", "acp"],
+    ["/usr/bin/env", "-u"],
+    ["/usr/bin/env", "--unset"],
+    ["/usr/bin/env", "--unset="],
+    ["/usr/bin/env", "-u", "HOME", "agy", "acp"],
+    ["/usr/bin/env", "-i", "agy", "acp"],
+    ["/usr/bin/env", "HOME=relative/dir", "agy", "acp"],
+  ]) {
+    const readPaths: string[] = [];
+    const servers = antigravityMcpServers(baseEnv, {
+      command,
+      which: () => null,
+      exists: (p) => existing.has(p),
+      readText: (p) => {
+        readPaths.push(p);
+        return explicitGlobal;
+      },
+    });
+    expect(readPaths).toEqual([]);
+    expect(servers.map((s) => s.name)).toEqual(["kite", "kite_acp", "knowledge"]);
+  }
 });
 
 test("renderProjectMemoryIndex filters project + global, enforces caps, and fails open", () => {
