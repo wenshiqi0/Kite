@@ -162,6 +162,21 @@ function update(value: Json) {
   send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: value } });
 }
 const enableLoad = process.env.KITE_FIXTURE_AGY_ENABLE_LOAD === "1";
+let booted = false;
+async function ensureBooted(id: Json | undefined, cwd: Json | undefined): Promise<boolean> {
+  if (booted) return true;
+  if (cwd === home() && process.env.KITE_FIXTURE_AGY_SLOW_LOGIN === "1") await Bun.sleep(4200);
+  if (process.env.KITE_FIXTURE_AGY_SIGNED_IN !== "1") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32000, message: "Authentication required" },
+    });
+    return false;
+  }
+  booted = true;
+  return true;
+}
 
 for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
   const value = object(parse(line)),
@@ -190,21 +205,13 @@ for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
       });
       break;
     case "session/list":
-      if (p.cwd === home() && process.env.KITE_FIXTURE_AGY_SLOW_LOGIN === "1")
-        await Bun.sleep(4200);
-      if (process.env.KITE_FIXTURE_AGY_SIGNED_IN !== "1")
-        send({
-          jsonrpc: "2.0",
-          id: value.id,
-          error: { code: -32000, message: "Authentication required" },
-        });
-      else
-        reply(value.id, {
-          sessions:
-            existsSync(nativeFile) && process.env.KITE_FIXTURE_AGY_OMIT_FROM_LIST !== "1"
-              ? [{ sessionId: readFileSync(nativeFile, "utf8") }]
-              : [],
-        });
+      if (!(await ensureBooted(value.id, p.cwd))) break;
+      reply(value.id, {
+        sessions:
+          existsSync(nativeFile) && process.env.KITE_FIXTURE_AGY_OMIT_FROM_LIST !== "1"
+            ? [{ sessionId: readFileSync(nativeFile, "utf8") }]
+            : [],
+      });
       break;
     case "session/load":
       appendFileSync(sessionTrace, `${JSON.stringify({ method: value.method, params: p })}\n`);
@@ -236,6 +243,7 @@ for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
       break;
     case "session/resume":
     case "session/new":
+      if (value.method === "session/new" && !(await ensureBooted(value.id, p.cwd))) break;
       appendFileSync(sessionTrace, `${JSON.stringify({ method: value.method, params: p })}\n`);
       sid = value.method === "session/resume" ? string(p.sessionId) : crypto.randomUUID();
       reply(value.id, {

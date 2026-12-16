@@ -217,14 +217,23 @@ async function modelIds(
   check(ids.has(model), "harness model unavailable");
   return ids;
 }
-export async function connectHarness(provider: ManagedProvider, options: NativeOptions) {
+export async function connectHarness(
+  provider: ManagedProvider,
+  options: NativeOptions,
+  signal?: AbortSignal,
+) {
   // Validate the route alongside the local CLI handshake. Neither a new
   // session nor a resume is allowed to race the model availability check.
   let catalog: Set<string> | undefined;
-  const native = await connectNative(provider, options, async () => {
-    if (provider !== "antigravity" && provider !== "pi")
-      catalog = await modelIds(provider, options.model);
-  });
+  const native = await connectNative(
+    provider,
+    options,
+    async () => {
+      if (provider !== "antigravity" && provider !== "pi")
+        catalog = await modelIds(provider, options.model);
+    },
+    signal,
+  );
   try {
     const available = catalog;
     if (available) {

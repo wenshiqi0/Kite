@@ -15,6 +15,12 @@ import { Readable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { array, check, type ObjectValue, object, parse, string } from "@kite/protocol";
 import { lines } from "@kite/runtime";
+import {
+  antigravityCatalogCachePath,
+  clearAntigravityCatalogCache,
+  readAntigravityCatalogCache,
+  writeAntigravityCatalogCache,
+} from "../src/antigravity-catalog";
 import { historyProjection } from "../src/history";
 import { projectContent } from "../src/media";
 import { sanitizedProxyEnv } from "../src/native/acp";
@@ -119,7 +125,7 @@ test("Antigravity steers a running owner, keeps streaming and cancels the latest
     ]);
     expect(new Set(messages.map((row) => row.id)).size).toBe(messages.length);
     expect(history).toContain("Restored");
-    expect(read("agy-fixture-methods").match(/^session\/list$/gm)).toHaveLength(2);
+    expect(read("agy-fixture-methods").match(/^session\/list$/gm)).toHaveLength(1);
 
     const next = await start("hold");
     await waitFor(() => read("agy-fixture-prompts").trim().split("\n").length === 4);
@@ -397,3 +403,223 @@ test("Antigravity owner emits full streaming lifecycle and keeps spilled mcp_too
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Antigravity catalog cache ignores KITE_SESSION_ID, enforces TTL, and respects command changes", () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-agy-catalog-cache-"));
+  try {
+    const cmd = [process.execPath, resolve("packages/host/test/fixtures/antigravity.ts")];
+    const baseEnv = {
+      KITE_HARNESS_STATE_DIR: root,
+      HOME: root,
+      KITE_SESSION_ID: "a".repeat(32),
+    };
+    const otherSessionEnv = { ...baseEnv, KITE_SESSION_ID: "b".repeat(32) };
+    expect(antigravityCatalogCachePath(cmd, baseEnv)).toBe(
+      antigravityCatalogCachePath([...cmd, "--dangerously-skip-permissions"], otherSessionEnv),
+    );
+    const snapshot = {
+      models: [
+        {
+          model: "gemini-4-neon",
+          displayName: "Gemini 4 Neon",
+          description: "",
+          hidden: false,
+          isDefault: true,
+          inputModalities: ["text", "image"],
+          supportedReasoningEfforts: [{ reasoningEffort: "xhigh", description: "XHigh" }],
+          defaultReasoningEffort: "xhigh",
+        },
+      ],
+      currentModel: "gemini-4-neon",
+      currentEffort: "xhigh",
+      plan: "Google AI Ultra",
+      skills: [
+        { name: "kite", description: "Operate Kite", path: "/kite", enabled: true as const },
+      ],
+    };
+    writeAntigravityCatalogCache(cmd, snapshot, baseEnv);
+    expect(readAntigravityCatalogCache(cmd, otherSessionEnv)).toEqual(snapshot);
+    expect(readAntigravityCatalogCache(cmd, otherSessionEnv, 0)).toBeNull();
+    expect(readAntigravityCatalogCache([...cmd, "--extra"], otherSessionEnv)).toBeNull();
+    clearAntigravityCatalogCache(cmd, otherSessionEnv);
+    expect(readAntigravityCatalogCache(cmd, otherSessionEnv)).toBeNull();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity fast-start serves cached catalog immediately, runs first turn after background boot, and handles interrupt/close/auth-failure cleanly", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-agy-fast-start-"));
+  const harnessDir = join(root, "harnesses");
+  mkdirSync(harnessDir, { recursive: true });
+  const prevStateDir = process.env.KITE_HARNESS_STATE_DIR;
+  const prevHome = process.env.HOME;
+  process.env.KITE_HARNESS_STATE_DIR = harnessDir;
+  process.env.HOME = root;
+  const fixturePath = resolve("packages/host/test/fixtures/antigravity.ts");
+  const makeSession = (
+    name: string,
+    id: string,
+    extraEnv: string[],
+  ): { dir: string; threadId: string; owner: Owner } => {
+    const dir = join(harnessDir, name);
+    mkdirSync(dir, { recursive: true });
+    const threadId = crypto.randomUUID();
+    writeFileSync(
+      join(dir, "session.json"),
+      JSON.stringify({
+        id,
+        thread: threadId,
+        provider: "antigravity",
+        cwd: root,
+        model: "",
+        command: ["env", `HOME=${root}`, ...extraEnv, process.execPath, fixturePath],
+      }),
+    );
+    return { dir, threadId, owner: new Owner(dir) };
+  };
+  const owners: Owner[] = [];
+  try {
+    // 1. Cold start populates host-local catalog cache (including skills).
+    const cold = makeSession("cold", "1".repeat(32), ["KITE_FIXTURE_AGY_SIGNED_IN=1"]);
+    owners.push(cold.owner);
+    await cold.owner.initialize();
+    // Wait briefly for available_commands_update to sync skills into cache.
+    const slowCmd = [
+      "env",
+      `HOME=${root}`,
+      "KITE_FIXTURE_AGY_SIGNED_IN=1",
+      "KITE_FIXTURE_AGY_SLOW_LOGIN=1",
+      process.execPath,
+      fixturePath,
+    ];
+    for (let i = 0; i < 40; i++) {
+      const c = readAntigravityCatalogCache([
+        "env",
+        `HOME=${root}`,
+        "KITE_FIXTURE_AGY_SIGNED_IN=1",
+        process.execPath,
+        fixturePath,
+      ]);
+      if (c && c.skills.length > 0) break;
+      await Bun.sleep(25);
+    }
+    const coldCache = readAntigravityCatalogCache([
+      "env",
+      `HOME=${root}`,
+      "KITE_FIXTURE_AGY_SIGNED_IN=1",
+      process.execPath,
+      fixturePath,
+    ]);
+    expect(coldCache).not.toBeNull();
+    expect(coldCache?.skills.map((s) => s.name)).toContain("kite");
+    // Seed the identical cache snapshot for the slow-login command fingerprint.
+    if (coldCache) writeAntigravityCatalogCache(slowCmd, coldCache);
+    cold.owner.close();
+
+    // 2. Fast-start with a 4.2s slow login finishes initialize() in <1s and serves metadata immediately.
+    const fast = makeSession("fast", "2".repeat(32), [
+      "KITE_FIXTURE_AGY_SIGNED_IN=1",
+      "KITE_FIXTURE_AGY_SLOW_LOGIN=1",
+    ]);
+    owners.push(fast.owner);
+    const t0 = performance.now();
+    await fast.owner.initialize();
+    const initMs = performance.now() - t0;
+    expect(initMs).toBeLessThan(1500);
+
+    // Immediate RPCs return from warm cache without waiting 4.2s.
+    const initReply = object(await fast.owner.request("initialize", {}));
+    expect(object(initReply.serverInfo).name).toBe("kite-harness");
+    const modelsReply = object(await fast.owner.request("model/list", {}));
+    expect(array(modelsReply.data).length).toBeGreaterThan(0);
+    const configReply = object(await fast.owner.request("config/read", {}));
+    expect(object(configReply.config).model).toBe("gemini-pro");
+    const accountReply = object(await fast.owner.request("account/read", {}));
+    expect(object(accountReply.account).planType).toBe("Google AI Ultra");
+    const skillsReply = object(await fast.owner.request("skills/list", { cwds: [root] }));
+    expect(array(object(array(skillsReply.data)[0]).skills).length).toBeGreaterThan(0);
+    expect(performance.now() - t0).toBeLessThan(2000);
+
+    // Submitting a turn while boot is still in-flight succeeds immediately and finishes once boot completes.
+    const started = object(
+      await fast.owner.request("turn/start", {
+        threadId: fast.threadId,
+        model: "gemini-pro",
+        effort: "low",
+        input: [{ type: "text", text: "continue" }],
+      }),
+    );
+    expect(object(started.turn).status).toBe("inProgress");
+    for (let i = 0; i < 300; i++) {
+      const state = object(parse(readFileSync(join(fast.dir, "state.json"), "utf8")));
+      if (state.status === "done") break;
+      await Bun.sleep(30);
+    }
+    expect(object(parse(readFileSync(join(fast.dir, "state.json"), "utf8"))).status).toBe("done");
+    fast.owner.close();
+
+    // 3. Interrupting a turn while background boot is still in-flight cancels promptly (no 4.2s hang).
+    const interrupted = makeSession("interrupt", "3".repeat(32), [
+      "KITE_FIXTURE_AGY_SIGNED_IN=1",
+      "KITE_FIXTURE_AGY_SLOW_LOGIN=1",
+    ]);
+    owners.push(interrupted.owner);
+    await interrupted.owner.initialize();
+    const tInt = performance.now();
+    const intTurn = object(
+      await interrupted.owner.request("turn/start", {
+        threadId: interrupted.threadId,
+        model: "gemini-pro",
+        effort: "low",
+        input: [{ type: "text", text: "continue" }],
+      }),
+    );
+    await interrupted.owner.request("turn/interrupt", {
+      threadId: interrupted.threadId,
+      turnId: string(object(intTurn.turn).id),
+    });
+    for (let i = 0; i < 100; i++) {
+      const state = object(parse(readFileSync(join(interrupted.dir, "state.json"), "utf8")));
+      if (state.status === "cancelled") break;
+      await Bun.sleep(20);
+    }
+    expect(object(parse(readFileSync(join(interrupted.dir, "state.json"), "utf8"))).status).toBe(
+      "cancelled",
+    );
+    expect(performance.now() - tInt).toBeLessThan(2000);
+    interrupted.owner.close();
+
+    // 4. Auth failure during background boot invalidates the stale cache so next open fails closed.
+    const unauthCmd = [
+      "env",
+      `HOME=${root}`,
+      "KITE_FIXTURE_AGY_SIGNED_IN=0",
+      process.execPath,
+      fixturePath,
+    ];
+    if (coldCache) writeAntigravityCatalogCache(unauthCmd, coldCache);
+    expect(readAntigravityCatalogCache(unauthCmd)).not.toBeNull();
+    const unauth = makeSession("unauth", "4".repeat(32), ["KITE_FIXTURE_AGY_SIGNED_IN=0"]);
+    owners.push(unauth.owner);
+    await unauth.owner.initialize();
+    for (let i = 0; i < 100 && readAntigravityCatalogCache(unauthCmd) !== null; i++) {
+      await Bun.sleep(20);
+    }
+    expect(readAntigravityCatalogCache(unauthCmd)).toBeNull();
+    unauth.owner.close();
+  } finally {
+    for (const o of owners) {
+      try {
+        o.close();
+      } catch {
+        /* already closed */
+      }
+    }
+    if (prevStateDir === undefined) delete process.env.KITE_HARNESS_STATE_DIR;
+    else process.env.KITE_HARNESS_STATE_DIR = prevStateDir;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);

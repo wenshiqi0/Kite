@@ -158,6 +158,104 @@ export function kiteMcpServers(
   return servers;
 }
 
+function defaultCustomizationsDisabled(command: readonly string[] | undefined): boolean {
+  if (!command) return false;
+  for (let i = 0; i < command.length; i++) {
+    const arg = command[i];
+    if (arg === "--include-default-customizations=false") return true;
+    if (arg === "--include-default-customizations" && command[i + 1] === "false") return true;
+  }
+  return false;
+}
+
+function antigravityMcpConfigPath(homeDir: string, command?: readonly string[]): string {
+  if (command) {
+    for (let i = 0; i < command.length; i++) {
+      const arg = command[i] ?? "";
+      let dir: string | undefined;
+      if (arg === "--gemini-dir" || arg === "--gemini_dir") {
+        dir = command[i + 1];
+      } else if (arg.startsWith("--gemini-dir=")) {
+        dir = arg.slice("--gemini-dir=".length);
+      } else if (arg.startsWith("--gemini_dir=")) {
+        dir = arg.slice("--gemini_dir=".length);
+      }
+      if (dir && isAbsolute(dir)) {
+        return join(dir, "config/mcp_config.json");
+      }
+    }
+  }
+  return join(homeDir, ".gemini/config/mcp_config.json");
+}
+
+function globalAntigravityMcpEntryMatches(
+  entry: unknown,
+  server: AcpMcpServer,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  const row = entry as Record<string, unknown>;
+  if (row.disabled === true || row.enabled === false) return false;
+  if (row.command !== server.command) return false;
+  const rawArgs = row.args === undefined ? [] : row.args;
+  if (!Array.isArray(rawArgs) || rawArgs.length !== server.args.length) return false;
+  for (let i = 0; i < server.args.length; i++) {
+    if (rawArgs[i] !== server.args[i]) return false;
+  }
+  if (
+    row.env !== undefined &&
+    (typeof row.env !== "object" || row.env === null || Array.isArray(row.env))
+  ) {
+    return false;
+  }
+  const entryEnv = (row.env ?? {}) as Record<string, unknown>;
+  for (const { name, value } of server.env) {
+    if (Object.hasOwn(entryEnv, name)) {
+      if (entryEnv[name] !== value) return false;
+    } else if (env[name] !== value) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns session-scoped Kite MCP servers for Antigravity, omitting entries
+ * already identically configured in Antigravity's global `mcp_config.json`
+ * (which already inherit `process.env`, including `KITE_SESSION_ID`).
+ * Prevents Antigravity from spawning duplicate MCP processes and hashed copies.
+ */
+export function antigravityMcpServers(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: {
+    command?: readonly string[] | undefined;
+    which?: ((command: string) => string | null) | undefined;
+    exists?: ((path: string) => boolean) | undefined;
+    homeDir?: string | undefined;
+    readText?: ((path: string) => string | null) | undefined;
+  },
+): AcpMcpServer[] {
+  const homeDir = options?.homeDir ?? home();
+  const servers = kiteMcpServers(env, options?.which, options?.exists, homeDir);
+  if (servers.length === 0 || defaultCustomizationsDisabled(options?.command)) return servers;
+  const readText = options?.readText ?? defaultReadText;
+  const raw = readText(antigravityMcpConfigPath(homeDir, options?.command));
+  if (!raw) return servers;
+  let globalServers: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return servers;
+    const mcpServers = (parsed as Record<string, unknown>).mcpServers;
+    if (!mcpServers || typeof mcpServers !== "object" || Array.isArray(mcpServers)) return servers;
+    globalServers = mcpServers as Record<string, unknown>;
+  } catch {
+    return servers;
+  }
+  return servers.filter(
+    (server) => !globalAntigravityMcpEntryMatches(globalServers[server.name], server, env),
+  );
+}
+
 function defaultReadText(path: string): string | null {
   try {
     return readFileSync(path, "utf8");

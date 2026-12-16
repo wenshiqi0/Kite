@@ -18,6 +18,7 @@ import {
   check,
   type Json,
   json,
+  type Model,
   type NativeAdapter,
   type NativeBlock,
   type ObjectValue,
@@ -25,12 +26,20 @@ import {
   optionalString,
   parse,
   RPC_LIMIT,
+  type SessionSetting,
   string,
 } from "@kite/protocol";
 import { atomic, lines, locked, readJson, same, startTicks } from "@kite/runtime";
 import { RpcTimeoutError, TurnCancelled } from "@kite/runtime/rpc";
 import { optionalObject } from "@kite/runtime/socket";
 import { tailText } from "./acp-state";
+import {
+  type AntigravityCatalogSnapshot,
+  antigravitySettingsFromCache,
+  clearAntigravityCatalogCache,
+  isHarnessStateDirManaged,
+  readAntigravityCatalogCache,
+} from "./antigravity-catalog";
 import {
   connectHarness,
   type HarnessInfo,
@@ -48,6 +57,7 @@ import {
   sanitizeRecoveryContext,
 } from "./harness-recovery";
 import { contentFingerprint, projectContent } from "./media";
+import { readAntigravityUsage } from "./native/antigravity";
 import { approvalFields, permissionValues } from "./permissions";
 import { nativeInput } from "./uploads";
 
@@ -119,6 +129,12 @@ export class Owner {
   readonly epoch = crypto.randomUUID();
   readonly clients = new Set<Socket>();
   private native: NativeAdapter | undefined;
+  private warmCatalog: AntigravityCatalogSnapshot | undefined;
+  private connectPromise: Promise<void> | undefined;
+  private connectError: Error | undefined;
+  private warmUsageRequest: Promise<ObjectValue> | undefined;
+  private bootCancelResolvers = new Set<() => void>();
+  private closeController = new AbortController();
   private pending = new Map<string, ObjectValue>();
   private queued: Queued[] = [];
   private selection: [string, string, Record<string, string>] | undefined;
@@ -210,6 +226,19 @@ export class Owner {
     return next;
   }
   async initialize(): Promise<void> {
+    const canFastStart =
+      this.info.provider === "antigravity" &&
+      this.saved === undefined &&
+      isHarnessStateDirManaged(this.path) &&
+      process.env.KITE_DISABLE_ANTIGRAVITY_FAST_START !== "1";
+    const cached = canFastStart ? readAntigravityCatalogCache(this.info.command) : null;
+    if (cached) {
+      this.warmCatalog = cached;
+      this.state("idle");
+      this.preservedSettings = undefined;
+      this.startBackgroundConnect();
+      return;
+    }
     this.state("idle");
     await this.connect();
     this.preservedSettings = undefined;
@@ -217,7 +246,81 @@ export class Owner {
       this.state("idle");
     }
   }
+  private startBackgroundConnect(): void {
+    if (this.connectPromise || this.closeController.signal.aborted) return;
+    const pending = this.connect()
+      .then(() => {
+        if (this.closeController.signal.aborted) {
+          this.native?.close();
+          this.native = undefined;
+          return;
+        }
+        this.warmCatalog = undefined;
+        this.connectError = undefined;
+        if (!this.turn && JSON.stringify(this.activeSettings()) !== this.lastSettingsJson) {
+          try {
+            this.state(this.stateDirty ?? "idle");
+            this.stateDirty = undefined;
+          } catch {
+            /* retain stateDirty until disk recovers */
+          }
+        }
+      })
+      .catch((error: unknown) => {
+        if (this.closeController.signal.aborted) return;
+        const err = error instanceof Error ? error : new Error(String(error));
+        this.connectError = err;
+        if (isHarnessStateDirManaged(this.path)) {
+          clearAntigravityCatalogCache(this.info.command);
+        }
+        this.warmCatalog = undefined;
+        if (!this.turn) {
+          this.notify("error", {
+            willRetry: false,
+            error: {
+              message: "Antigravity failed to initialize; inspect login/network and retry",
+            },
+          });
+        }
+      })
+      .finally(() => {
+        if (this.connectPromise === pending) this.connectPromise = undefined;
+      });
+    this.connectPromise = pending;
+  }
+  private async ensureConnected(waitForCancel = false): Promise<void> {
+    while (!this.native || !this.native.alive()) {
+      if (waitForCancel && this.cancelled) throw new TurnCancelled();
+      if (this.connectPromise) {
+        const pending = this.connectPromise;
+        if (waitForCancel) {
+          let cancelResolver: (() => void) | undefined;
+          const cancelled = new Promise<"cancelled">((resolve) => {
+            cancelResolver = () => resolve("cancelled");
+            this.bootCancelResolvers.add(cancelResolver);
+          });
+          try {
+            const outcome = await Promise.race([pending.then(() => "done" as const), cancelled]);
+            if (outcome === "cancelled" || this.cancelled) throw new TurnCancelled();
+          } finally {
+            if (cancelResolver) this.bootCancelResolvers.delete(cancelResolver);
+          }
+        } else {
+          await pending;
+        }
+        if (this.native?.alive()) return;
+        if (this.connectError) throw this.connectError;
+        continue;
+      }
+      this.native?.close();
+      this.native = undefined;
+      this.connectError = undefined;
+      await this.connect();
+      this.warmCatalog = undefined;
+    }
+  }
   private async connect(): Promise<void> {
+    check(!this.closeController.signal.aborted, "harness owner closed");
     const conf = {
       command: this.info.command,
       cwd: this.info.cwd,
@@ -232,11 +335,45 @@ export class Owner {
       },
       ...(this.saved === undefined ? {} : { saved: this.saved }),
     };
-    this.native = await connectHarness(this.info.provider, conf);
+    this.native = await connectHarness(this.info.provider, conf, this.closeController.signal);
   }
   private get adapter(): NativeAdapter {
     check(this.native, "native adapter unavailable");
     return this.native;
+  }
+  private get warmSettings(): SessionSetting[] {
+    return this.warmCatalog ? antigravitySettingsFromCache(this.warmCatalog.mode, true) : [];
+  }
+  private get effectiveModels(): Model[] {
+    return this.native
+      ? this.native.models
+      : this.warmCatalog
+        ? this.warmCatalog.models
+        : this.adapter.models;
+  }
+  private get effectiveCurrentModel(): string {
+    return this.native
+      ? this.native.currentModel
+      : this.warmCatalog
+        ? this.warmCatalog.currentModel
+        : this.adapter.currentModel;
+  }
+  private get effectiveCurrentEffort(): string {
+    return this.native
+      ? this.native.currentEffort
+      : this.warmCatalog
+        ? this.warmCatalog.currentEffort
+        : this.adapter.currentEffort;
+  }
+  private get effectiveSettings(): SessionSetting[] {
+    return this.native
+      ? (this.native.settings ?? [])
+      : this.warmCatalog
+        ? this.warmSettings
+        : (this.adapter.settings ?? []);
+  }
+  private get effectiveHasSkills(): boolean {
+    return this.native ? Boolean(this.native.skills) : Boolean(this.warmCatalog);
   }
   private send(socket: Socket, value: unknown): void {
     if (socket.destroyed) {
@@ -263,7 +400,7 @@ export class Owner {
   private activeSettings(): Record<string, string> {
     const out: Record<string, string> =
       !this.native && this.preservedSettings ? { ...this.preservedSettings } : {};
-    for (const entry of this.native?.settings ?? []) {
+    for (const entry of this.native?.settings ?? this.warmSettings) {
       out[entry.id] = entry.currentValue;
     }
     if (this.selection?.[2]) {
@@ -696,6 +833,19 @@ export class Owner {
     try {
       while (true) {
         let [blocks, model, effort, settings] = current;
+        if (!this.native?.alive()) {
+          await this.ensureConnected(true);
+          if (this.turn !== turn) return;
+          if (this.cancelled) throw new TurnCancelled();
+          this.adapter.prepare();
+        }
+        const liveRow = this.adapter.models.find((r) => r.model === model);
+        check(liveRow, "model unavailable");
+        const liveEfforts = liveRow.supportedReasoningEfforts.map((e) => e.reasoningEffort);
+        check(
+          liveEfforts.includes(effort) || (!liveEfforts.length && !effort),
+          "reasoning effort unavailable",
+        );
         await this.adapter.configure?.(settings);
         if (this.turn !== turn) return;
         if (this.cancelled) throw new TurnCancelled();
@@ -766,24 +916,50 @@ export class Owner {
   }
   request(method: string, p: ObjectValue, socket?: Socket): Promise<Json> {
     if (method === "account/read") {
-      return this.native?.account
-        ? this.native.account()
-        : Promise.resolve({ account: null, requiresOpenaiAuth: false });
+      if (this.native?.account) return this.native.account();
+      if (this.warmCatalog) {
+        return Promise.resolve({
+          account: {
+            type: "antigravity",
+            ...(this.warmCatalog.plan ? { planType: this.warmCatalog.plan } : {}),
+          },
+          requiresOpenaiAuth: false,
+        });
+      }
+      return Promise.resolve({ account: null, requiresOpenaiAuth: false });
     }
     if (method === "account/rateLimits/read") {
-      return this.native?.rateLimits
-        ? this.native.rateLimits()
-        : Promise.reject(new Error("unsupported harness operation"));
+      if (this.native?.rateLimits) return this.native.rateLimits();
+      if (this.warmCatalog && this.info.provider === "antigravity") {
+        if (!this.warmUsageRequest) {
+          this.warmUsageRequest = readAntigravityUsage(this.info.command, this.info.cwd).finally(
+            () => {
+              this.warmUsageRequest = undefined;
+            },
+          );
+        }
+        return this.warmUsageRequest;
+      }
+      return Promise.reject(new Error("unsupported harness operation"));
     }
     if (method === "skills/list") {
-      if (!this.native?.skills) return Promise.reject(new Error("unsupported harness operation"));
+      if (!this.native?.skills && !this.warmCatalog)
+        return Promise.reject(new Error("unsupported harness operation"));
       try {
         const cwds = array(p.cwds).map(string);
         check(
           cwds.length > 0 && cwds.length <= 16 && cwds.every((cwd) => cwd.startsWith("/")),
           "invalid skill working directories",
         );
-        return this.native.skills(cwds);
+        if (this.native?.skills) return this.native.skills(cwds);
+        const items = this.warmCatalog?.skills ?? [];
+        return Promise.resolve({
+          data: cwds.map((cwd) => ({
+            cwd,
+            skills: items.map((item) => ({ ...item })),
+            errors: [],
+          })),
+        });
       } catch (error) {
         return Promise.reject(error);
       }
@@ -801,10 +977,16 @@ export class Owner {
       } catch {
         /* disk may still be full; turn/start will enforce persistence */
       }
-      if (!this.adapter.alive()) {
+      if (this.connectPromise && this.warmCatalog) {
+        return { serverInfo: { name: "kite-harness", version: "2" } };
+      }
+      if (!this.native || !this.native.alive()) {
         check(!this.turn, "native turn disconnected");
-        this.adapter.close();
+        this.native?.close();
+        this.native = undefined;
+        this.connectError = undefined;
         await this.connect();
+        this.warmCatalog = undefined;
         try {
           if (!this.turn && JSON.stringify(this.activeSettings()) !== this.lastSettingsJson) {
             this.state(this.stateDirty ?? "idle");
@@ -817,13 +999,13 @@ export class Owner {
       return { serverInfo: { name: "kite-harness", version: "2" } };
     }
     if (method === "initialized") return {};
-    if (method === "model/list") return json({ data: this.adapter.models, nextCursor: null });
+    if (method === "model/list") return json({ data: this.effectiveModels, nextCursor: null });
     if (method === "config/read")
       return json({
         config: {
-          model: this.adapter.currentModel,
-          model_reasoning_effort: this.adapter.currentEffort,
-          session_settings: this.adapter.settings ?? [],
+          model: this.effectiveCurrentModel,
+          model_reasoning_effort: this.effectiveCurrentEffort,
+          session_settings: this.effectiveSettings,
         },
       });
     if (method === "account/read") return { account: null, requiresOpenaiAuth: false };
@@ -907,7 +1089,9 @@ export class Owner {
       } catch {
         this.queuedDirty = true;
       }
-      this.adapter.cancel();
+      for (const cancel of this.bootCancelResolvers) cancel();
+      this.bootCancelResolvers.clear();
+      this.native?.cancel();
       return {};
     }
     if (method === "turn/steer") {
@@ -917,30 +1101,31 @@ export class Owner {
     }
     const model =
         p.model === undefined || p.model === null || p.model === ""
-          ? this.selection?.[0] || this.adapter.currentModel
+          ? this.selection?.[0] || this.effectiveCurrentModel
           : string(p.model),
       effort =
         p.effort === undefined || p.effort === null
           ? p.model === undefined || p.model === null || p.model === ""
-            ? this.selection?.[1] || this.adapter.currentEffort
+            ? this.selection?.[1] || this.effectiveCurrentEffort
             : ""
           : optionalString(p.effort),
-      row = this.adapter.models.find((r) => r.model === model);
+      row = this.effectiveModels.find((r) => r.model === model);
     check(row, "model unavailable");
     const efforts = row.supportedReasoningEfforts.map((e) => e.reasoningEffort);
     check(efforts.includes(effort) || (!efforts.length && !effort), "reasoning effort unavailable");
-    const blocks = nativeInput(p.input, row, Boolean(this.adapter.skills)),
+    const blocks = nativeInput(p.input, row, this.effectiveHasSkills),
       prompt = textContent(blocks),
       settings =
         p.sessionSettings === undefined &&
         (p.model === undefined || p.model === null || p.model === "") &&
         this.selection
           ? this.selection[2]
-          : permissionValues(p.sessionSettings, this.adapter.settings ?? []);
+          : permissionValues(p.sessionSettings, this.effectiveSettings);
     if (this.turn) {
       check(p._kiteRequireIdle !== true, "remote session already has an active turn");
       check(!this.cancelled && this.appends < 16, "pending input limit reached");
       const delivered =
+        Boolean(this.native?.alive()) &&
         same(this.selection, [model, effort, settings]) &&
         !this.queued.length &&
         (await this.adapter.steer(blocks));
@@ -958,12 +1143,24 @@ export class Owner {
       this.message("user", prompt);
       return { turn: { id: this.turn, status: "inProgress" } };
     }
-    if (!this.adapter.alive()) {
-      this.adapter.close();
+    if (this.native) {
+      if (!this.native.alive()) {
+        this.native.close();
+        this.native = undefined;
+        await this.connect();
+        this.warmCatalog = undefined;
+      }
+      this.retryTerminal();
+      this.adapter.prepare();
+    } else if (!this.connectPromise) {
+      this.connectError = undefined;
       await this.connect();
+      this.warmCatalog = undefined;
+      this.retryTerminal();
+      this.adapter.prepare();
+    } else {
+      this.retryTerminal();
     }
-    this.retryTerminal();
-    this.adapter.prepare();
     this.selection = [model, effort, settings];
     this.cancelled = false;
     this.appends = 0;
@@ -1042,6 +1239,9 @@ export class Owner {
     })();
   }
   close(): void {
+    this.closeController.abort();
+    for (const cancel of this.bootCancelResolvers) cancel();
+    this.bootCancelResolvers.clear();
     try {
       if (this.turn) {
         this.finish(

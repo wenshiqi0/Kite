@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   acpSystemPromptMeta,
+  antigravityMcpServers,
   antigravitySessionMeta,
   antigravitySystemPromptAppendSupported,
   codexConfigOverrides,
@@ -204,6 +205,71 @@ test("kiteMcpServers injects kite and kite_acp and conditionally adds knowledge 
       "/home/u",
     ),
   ).toEqual([]);
+});
+
+test("antigravityMcpServers omits entries identically configured in global mcp_config.json", () => {
+  const existing = new Set([
+    "/home/u/.local/bin/kite",
+    "/home/u/.local/bin/kite-setup",
+    "/home/u/.config/kite/outline.json",
+  ]);
+  const env = { KITE_SESSION_ID: "a".repeat(32) };
+  const opts = (configText: string | null, command?: string[]) => ({
+    command,
+    which: () => null,
+    exists: (p: string) => existing.has(p),
+    homeDir: "/home/u",
+    readText: (p: string) => (p === "/home/u/.gemini/config/mcp_config.json" ? configText : null),
+  });
+
+  // Missing global config injects all servers.
+  expect(antigravityMcpServers(env, opts(null)).map((s) => s.name)).toEqual([
+    "kite",
+    "kite_acp",
+    "knowledge",
+  ]);
+
+  // Identical active global config deduplicates all three.
+  const fullGlobal = JSON.stringify({
+    mcpServers: {
+      kite: { command: "/home/u/.local/bin/kite", args: ["mcp"] },
+      kite_acp: { command: "/home/u/.local/bin/kite", args: ["acp", "mcp"] },
+      knowledge: { command: "/home/u/.local/bin/kite-setup", args: ["outline", "mcp"] },
+    },
+  });
+  expect(antigravityMcpServers(env, opts(fullGlobal))).toEqual([]);
+
+  // Disabled, mismatched command/args, or conflicting env override still injects.
+  const partialGlobal = JSON.stringify({
+    mcpServers: {
+      kite: { command: "/home/u/.local/bin/kite", args: ["mcp"], disabled: true },
+      kite_acp: {
+        command: "/home/u/.local/bin/kite",
+        args: ["acp", "mcp"],
+        env: { KITE_SESSION_ID: "b".repeat(32) },
+      },
+      knowledge: { command: "/home/u/.local/bin/kite-setup", args: ["outline", "mcp"] },
+    },
+  });
+  expect(antigravityMcpServers(env, opts(partialGlobal)).map((s) => s.name)).toEqual([
+    "kite",
+    "kite_acp",
+  ]);
+
+  // Respects --include-default-customizations=false by keeping all injections.
+  expect(
+    antigravityMcpServers(
+      env,
+      opts(fullGlobal, ["agy", "acp", "--include-default-customizations=false"]),
+    ).map((s) => s.name),
+  ).toEqual(["kite", "kite_acp", "knowledge"]);
+
+  // Malformed JSON fails open and keeps all injections.
+  expect(antigravityMcpServers(env, opts("{bad json")).map((s) => s.name)).toEqual([
+    "kite",
+    "kite_acp",
+    "knowledge",
+  ]);
 });
 
 test("renderProjectMemoryIndex filters project + global, enforces caps, and fails open", () => {

@@ -19,11 +19,16 @@ import {
 } from "@kite/protocol";
 import { run, sleep } from "@kite/runtime";
 import { optionalObject } from "@kite/runtime/socket";
+import {
+  antigravityToolPermissionSetting,
+  isHarnessStateDirManaged,
+  writeAntigravityCatalogCache,
+} from "../antigravity-catalog";
 import { RECOVERY_CONTEXT_OPEN } from "../harness-recovery";
 import {
+  antigravityMcpServers,
   antigravitySessionMeta,
   antigravitySystemPromptAppendSupported,
-  kiteMcpServers,
 } from "../kite-context";
 import { permissionValues } from "../permissions";
 import { AcpAdapter, sanitizedProxyEnv } from "./acp";
@@ -500,6 +505,8 @@ export class Antigravity extends AcpAdapter {
   private supportsSystemPromptAppend = false;
   private commandsBySession = new Map<string, AntigravitySkill[]>();
   private usageRequest: Promise<ObjectValue> | undefined;
+  private isNewSession = false;
+  private skillsCacheSynced = false;
 
   constructor(options: NativeOptions) {
     const saved = options.saved === undefined ? undefined : object(options.saved);
@@ -535,13 +542,7 @@ export class Antigravity extends AcpAdapter {
       const saved = this.options.saved === undefined ? undefined : object(this.options.saved);
       const sessionId = saved && string(saved.sessionId);
       if (sessionId !== undefined) check(UUID.test(sessionId), "invalid Antigravity session ID");
-      let listed = false;
-      if (sessionId) {
-        listed = await this.listed(sessionId);
-      } else {
-        // Verify sign-in before creating a native session.
-        await this.list();
-      }
+      const listed = sessionId ? await this.listed(sessionId) : false;
       const useLoad = Boolean(
         sessionId && saved?.hasHistory === true && !listed && this.supportsLoad,
       );
@@ -552,6 +553,8 @@ export class Antigravity extends AcpAdapter {
         "saved Antigravity session is missing",
       );
       const method = useLoad ? "session/load" : sessionId ? "session/resume" : "session/new";
+      this.isNewSession = method === "session/new";
+      this.skillsCacheSynced = false;
       const meta = antigravitySessionMeta(this.supportsSystemPromptAppend, {
         cwd: this.options.cwd,
       });
@@ -560,7 +563,7 @@ export class Antigravity extends AcpAdapter {
           method,
           json({
             cwd: this.options.cwd,
-            mcpServers: kiteMcpServers(),
+            mcpServers: antigravityMcpServers(process.env, { command: this.options.command }),
             ...(sessionId ? { sessionId } : {}),
             ...(meta ? { _meta: meta } : {}),
           }),
@@ -598,6 +601,11 @@ export class Antigravity extends AcpAdapter {
         this.setting("thought_level"),
         optionalObject(caps.promptCapabilities).image === true,
       );
+      if (this.isNewSession) {
+        const skills = this.commandsBySession.get(this.session) ?? [];
+        this.skillsCacheSynced = skills.length > 0;
+        this.persistCatalogCache(skills);
+      }
       this.persist(listed || useLoad);
       return this;
     } catch (error) {
@@ -606,9 +614,31 @@ export class Antigravity extends AcpAdapter {
     }
   }
 
+  private persistCatalogCache(skills: AntigravitySkill[]): void {
+    if (!isHarnessStateDirManaged(this.options.stateDir)) return;
+    writeAntigravityCatalogCache(this.options.command, {
+      models: this.models,
+      currentModel: this.currentModel,
+      currentEffort: this.currentEffort,
+      mode: this.setting("mode"),
+      plan: this.plan,
+      skills,
+    });
+  }
+
   protected override onUpdate(update: ObjectValue, sessionId: string): void {
     if (update.sessionUpdate === "available_commands_update") {
-      this.commandsBySession.set(sessionId, parseCommands(update.availableCommands));
+      const skills = parseCommands(update.availableCommands);
+      this.commandsBySession.set(sessionId, skills);
+      if (
+        this.isNewSession &&
+        !this.skillsCacheSynced &&
+        sessionId === this.session &&
+        this.models.length > 0
+      ) {
+        this.skillsCacheSynced = true;
+        this.persistCatalogCache(skills);
+      }
     }
   }
 
@@ -655,18 +685,7 @@ export class Antigravity extends AcpAdapter {
   }
   override get settings(): SessionSetting[] {
     const mode = this.setting("mode");
-    return [
-      ...(mode ? [mode] : []),
-      {
-        id: "tool_permission",
-        name: "Tool permissions",
-        currentValue: this.turbo ? "turbo" : "default",
-        options: [
-          { value: "turbo", name: "Turbo (auto-approve tools)" },
-          { value: "default", name: "Use host settings" },
-        ],
-      },
-    ];
+    return [...(mode ? [mode] : []), antigravityToolPermissionSetting(this.turbo)];
   }
   async account(): Promise<ObjectValue> {
     return {
