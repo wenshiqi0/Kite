@@ -1277,3 +1277,208 @@ test("managedLifecycleFact enforces Pi restorable persistence semantics matching
   );
   expect((await managedLifecycleFact(record)).persisted).toBe(true);
 });
+
+test("managedLifecycleFact enforces explicit native_created/native_delivered markers for Antigravity reclaim and fails closed on lost native.json", async () => {
+  const thread = crypto.randomUUID();
+  const dir = privateDir(harnessDirectory(thread));
+  const agyRecord: SessionRecord = {
+    id: "e".repeat(32),
+    provider: "antigravity",
+    title: "Never-booted Antigravity session",
+    cwd: root,
+    pane_id: `kite-harness-${thread}`,
+    archived: true,
+    reference: { source: "kite:harness", agent: "antigravity", kind: "id", value: thread },
+  };
+  writeFileSync(
+    join(dir, "session.json"),
+    JSON.stringify({
+      id: agyRecord.id,
+      thread,
+      provider: "antigravity",
+      route: "",
+      cwd: root,
+      title: agyRecord.title,
+      command: ["/usr/bin/agy", "acp"],
+      model: "",
+    }),
+  );
+  const ticks = startTicks(process.pid);
+  writeFileSync(
+    join(dir, "history.jsonl"),
+    '{"id":"t1:task_started","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}\n{"id":"t1:task_aborted","type":"event_msg","payload":{"type":"task_aborted","turn_id":"t1","failed":false}}\n',
+  );
+
+  const writeState = (extra: Record<string, unknown>) =>
+    writeFileSync(
+      join(dir, "state.json"),
+      JSON.stringify({
+        protocol: 2,
+        revision: 2,
+        pid: process.pid,
+        start_ticks: ticks,
+        turn_id: "t1",
+        ...extra,
+      }),
+    );
+
+  // 1. Never-booted Antigravity (native_created: false, native_delivered: false, no native.json) is reclaimable.
+  for (const variant of [
+    { status: "cancelled", last_turn_status: "interrupted" },
+    { status: "failed", last_turn_status: "failed" },
+    { status: "idle", last_turn_status: "interrupted" },
+    { status: "idle", last_turn_status: "failed" },
+  ]) {
+    writeState({ ...variant, native_created: false, native_delivered: false });
+    const fact = await managedLifecycleFact(agyRecord);
+    expect(fact.idle).toBe(true);
+    expect(fact.persisted).toBe(true);
+  }
+
+  // 2. Older/recovered state.json missing explicit native_created/native_delivered markers fails closed.
+  writeState({ status: "cancelled", last_turn_status: "interrupted" });
+  expect((await managedLifecycleFact(agyRecord)).persisted).toBe(false);
+
+  // 2b. Round 5 P1-1: v0.2.52 state.json (no native flags) + completed Turn 1 in history.jsonl + missing native.json MUST fail closed!
+  const originalHistory = readFileSync(join(dir, "history.jsonl"), "utf8");
+  writeFileSync(
+    join(dir, "history.jsonl"),
+    `${[
+      '{"id":"t0:task_started","type":"event_msg","payload":{"type":"task_started","turn_id":"t0"}}',
+      '{"id":"t0:task_complete","type":"event_msg","payload":{"type":"task_complete","turn_id":"t0","failed":false}}',
+      '{"id":"t1:task_started","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}',
+      '{"id":"t1:task_aborted","type":"event_msg","payload":{"type":"task_aborted","turn_id":"t1","failed":false}}',
+    ].join("\n")}\n`,
+  );
+  writeState({ status: "cancelled" });
+  expect((await managedLifecycleFact(agyRecord)).persisted).toBe(false);
+  writeState({ status: "cancelled", native_created: false, native_delivered: false });
+  expect((await managedLifecycleFact(agyRecord)).persisted).toBe(false);
+  // Genuine legacy_migration_pending session (protocol-1 history, not yet delivered) remains reclaimable.
+  writeState({
+    status: "idle",
+    native_created: false,
+    native_delivered: false,
+    legacy_migration_pending: true,
+  });
+  expect((await managedLifecycleFact(agyRecord)).persisted).toBe(true);
+  writeFileSync(join(dir, "history.jsonl"), originalHistory);
+
+  // 3. P1-2: Lost native.json after Turn 1 delivered (native_created: true, native_delivered: true) fails closed even if Turn 2 was cancelled.
+  writeState({
+    status: "cancelled",
+    last_turn_status: "interrupted",
+    native_created: true,
+    native_delivered: true,
+  });
+  expect((await managedLifecycleFact(agyRecord)).persisted).toBe(false);
+
+  // Also fails closed when native_created: true & native_delivered: false but native.json was deleted.
+  writeState({
+    status: "cancelled",
+    last_turn_status: "interrupted",
+    native_created: true,
+    native_delivered: false,
+  });
+  expect((await managedLifecycleFact(agyRecord)).persisted).toBe(false);
+
+  // 4. Non-empty queued.json still blocks reclaim.
+  writeState({
+    status: "cancelled",
+    last_turn_status: "interrupted",
+    native_created: false,
+    native_delivered: false,
+  });
+  writeFileSync(join(dir, "queued.json"), '["pending"]');
+  const withQueue = await managedLifecycleFact(agyRecord);
+  expect(withQueue.idle).toBe(false);
+  expect(withQueue.persisted).toBe(false);
+  writeFileSync(join(dir, "queued.json"), "[]");
+
+  // 5. Completed turns without native.json remain non-persisted (fail closed).
+  writeState({
+    status: "done",
+    last_turn_status: "completed",
+    native_created: false,
+    native_delivered: false,
+  });
+  expect((await managedLifecycleFact(agyRecord)).persisted).toBe(false);
+  writeState({
+    status: "idle",
+    last_turn_status: "completed",
+    native_created: false,
+    native_delivered: false,
+  });
+  expect((await managedLifecycleFact(agyRecord)).persisted).toBe(false);
+
+  // 6. Fast-start cancelled Turn 1 before delivery + background boot writes empty native.json (hasHistory: false, restorable: false):
+  // still reclaimable while native_delivered === false, but NOT once native_delivered === true!
+  writeFileSync(
+    join(dir, "native.json"),
+    JSON.stringify({
+      sessionId: crypto.randomUUID(),
+      hasHistory: false,
+      restorable: false,
+      toolPermission: "turbo",
+    }),
+  );
+  writeState({
+    status: "cancelled",
+    last_turn_status: "interrupted",
+    native_created: true,
+    native_delivered: false,
+  });
+  expect((await managedLifecycleFact(agyRecord)).persisted).toBe(true);
+
+  writeState({
+    status: "cancelled",
+    last_turn_status: "interrupted",
+    native_created: true,
+    native_delivered: true,
+  });
+  expect((await managedLifecycleFact(agyRecord)).persisted).toBe(false);
+
+  // 7. Pi/DSH remain strictly untouched (no Antigravity exception when native.json is absent with history).
+  const piThread = crypto.randomUUID();
+  const piDir = privateDir(harnessDirectory(piThread));
+  const piRecord: SessionRecord = {
+    id: "f".repeat(32),
+    provider: "pi",
+    title: "Pi never-booted",
+    cwd: root,
+    pane_id: `kite-harness-${piThread}`,
+    archived: true,
+    reference: { source: "kite:harness", agent: "pi", kind: "id", value: piThread },
+  };
+  writeFileSync(
+    join(piDir, "session.json"),
+    JSON.stringify({
+      id: piRecord.id,
+      thread: piThread,
+      provider: "pi",
+      route: "",
+      cwd: root,
+      title: piRecord.title,
+      command: ["/usr/bin/pi", "--mode", "rpc"],
+      model: "",
+    }),
+  );
+  writeFileSync(
+    join(piDir, "history.jsonl"),
+    '{"id":"1","type":"event_msg","payload":{"type":"task_started"}}\n',
+  );
+  writeFileSync(
+    join(piDir, "state.json"),
+    JSON.stringify({
+      protocol: 2,
+      status: "cancelled",
+      last_turn_status: "interrupted",
+      revision: 2,
+      pid: process.pid,
+      start_ticks: ticks,
+      native_created: false,
+      native_delivered: false,
+    }),
+  );
+  expect((await managedLifecycleFact(piRecord)).persisted).toBe(false);
+});

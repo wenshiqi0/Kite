@@ -340,6 +340,7 @@ export interface NativeOptions {
   event: (event: ObjectValue) => void;
   permission: (request: ObjectValue) => void;
   persist: (value: Json) => void;
+  onDeliver?: () => void;
 }
 
 export function rpcMessage(value: unknown): RpcMessage {

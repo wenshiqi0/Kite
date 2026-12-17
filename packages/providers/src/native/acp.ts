@@ -17,6 +17,232 @@ import { RpcProcess, TurnCancelled } from "@kite/runtime/rpc";
 import { appendContent } from "../media";
 import { permissionSettings, permissionValues } from "../permissions";
 
+const CHILD_EXIT_WAIT_MS = 1500;
+const CHILD_SIGKILL_WAIT_MS = 500;
+const ABORT_SIGKILL_REAP_MS = 200;
+const PGID_POLL_MS = 20;
+
+export interface AdapterChildHandle {
+  pid?: number;
+  exitCode?: number | null;
+  signalCode?: string | null;
+  exited?: Promise<number>;
+}
+
+function hasOwnProcessGroup(child: AdapterChildHandle): boolean {
+  return (
+    process.platform !== "win32" &&
+    typeof child.pid === "number" &&
+    Number.isSafeInteger(child.pid) &&
+    child.pid > 1 &&
+    child.pid !== process.pid
+  );
+}
+
+function killChildOrGroup(child: AdapterChildHandle, hasOwnPg: boolean, sig: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 1) return;
+  if (hasOwnPg) {
+    try {
+      process.kill(-pid, sig);
+      return;
+    } catch {
+      /* process group may not exist or already exited; fall back to leader pid */
+    }
+  }
+  try {
+    process.kill(pid, sig);
+  } catch {
+    /* already exited */
+  }
+}
+
+async function forceKillChildGroup(
+  child: AdapterChildHandle,
+  hasOwnPg: boolean,
+  reapWaitMs = ABORT_SIGKILL_REAP_MS,
+): Promise<boolean> {
+  const pid = child.pid;
+  const leaderRunning = () =>
+    (child.exitCode === null || child.exitCode === undefined) &&
+    (child.signalCode === null || child.signalCode === undefined);
+  const groupAlive = () => hasOwnPg && typeof pid === "number" && processGroupAlive(pid);
+
+  if (!leaderRunning() && !groupAlive()) return true;
+
+  killChildOrGroup(child, hasOwnPg, "SIGKILL");
+  const deadline = performance.now() + Math.max(0, reapWaitMs);
+
+  if (leaderRunning() && child.exited) {
+    const remaining = Math.max(0, deadline - performance.now());
+    if (remaining > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        child.exited.catch(() => {}),
+        new Promise<void>((resolveWait) => {
+          timer = setTimeout(resolveWait, remaining);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  if (groupAlive()) {
+    killChildOrGroup(child, hasOwnPg, "SIGKILL");
+    await pollUntilGroupDead(pid as number, deadline);
+  }
+
+  return !leaderRunning() && !groupAlive();
+}
+
+export function processGroupAlive(pgid: number): boolean {
+  if (
+    process.platform === "win32" ||
+    !Number.isSafeInteger(pgid) ||
+    pgid <= 1 ||
+    pgid === process.pid
+  ) {
+    return false;
+  }
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EPERM";
+  }
+}
+
+async function pollUntilGroupDead(
+  pgid: number,
+  deadlineMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  while (processGroupAlive(pgid)) {
+    if (signal?.aborted) return false;
+    const remaining = deadlineMs - performance.now();
+    if (remaining <= 0) return false;
+    const step = Math.min(PGID_POLL_MS, remaining);
+    await new Promise<void>((resolveWait) => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+        resolveWait();
+      };
+      timer = setTimeout(finish, step);
+      if (signal) {
+        onAbort = finish;
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  }
+  return true;
+}
+
+export async function waitForChildGroupExit(
+  child: AdapterChildHandle,
+  hasOwnPg: boolean,
+  signal?: AbortSignal,
+  graceMs = CHILD_EXIT_WAIT_MS,
+  sigkillWaitMs = CHILD_SIGKILL_WAIT_MS,
+): Promise<boolean> {
+  const waitGraceMs = Math.max(0, graceMs);
+  const waitKillMs = Math.max(0, sigkillWaitMs);
+  const abortReapMs = Math.min(waitKillMs, ABORT_SIGKILL_REAP_MS);
+  if (signal?.aborted) {
+    return forceKillChildGroup(child, hasOwnPg, abortReapMs);
+  }
+  const graceDeadline = performance.now() + waitGraceMs;
+  const pid = child.pid;
+  const leaderRunning =
+    (child.exitCode === null || child.exitCode === undefined) &&
+    (child.signalCode === null || child.signalCode === undefined);
+
+  if (leaderRunning && child.exited) {
+    let outcome: "exited" | "timeout" | "aborted" = "timeout";
+    const remainingGrace = Math.max(0, graceDeadline - performance.now());
+    if (remainingGrace > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      outcome = await new Promise<"exited" | "timeout" | "aborted">((resolveWait) => {
+        let done = false;
+        const finish = (status: "exited" | "timeout" | "aborted") => {
+          if (done) return;
+          done = true;
+          if (timer) clearTimeout(timer);
+          if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+          resolveWait(status);
+        };
+        timer = setTimeout(() => finish("timeout"), remainingGrace);
+        if (signal) {
+          onAbort = () => finish("aborted");
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        void child.exited?.then(
+          () => finish("exited"),
+          () => finish("exited"),
+        );
+      });
+    }
+    if (outcome === "aborted") {
+      return forceKillChildGroup(child, hasOwnPg, abortReapMs);
+    }
+    if (
+      outcome === "timeout" &&
+      (child.exitCode === null || child.exitCode === undefined) &&
+      (child.signalCode === null || child.signalCode === undefined) &&
+      typeof pid === "number" &&
+      pid > 1
+    ) {
+      killChildOrGroup(child, hasOwnPg, "SIGKILL");
+      if (waitKillMs > 0) {
+        let killTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          child.exited.catch(() => {}),
+          new Promise<void>((resolveKill) => {
+            killTimer = setTimeout(resolveKill, waitKillMs);
+          }),
+        ]);
+        if (killTimer) clearTimeout(killTimer);
+      }
+    }
+  }
+
+  // Clean up any surviving same-process-group descendants even after the group leader exits.
+  if (hasOwnPg && typeof pid === "number" && processGroupAlive(pid)) {
+    if (signal?.aborted) {
+      return forceKillChildGroup(child, hasOwnPg, abortReapMs);
+    }
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      /* process group already exited */
+    }
+    if (await pollUntilGroupDead(pid, graceDeadline, signal)) return true;
+    if (signal?.aborted) {
+      return forceKillChildGroup(child, hasOwnPg, abortReapMs);
+    }
+    if (processGroupAlive(pid)) {
+      killChildOrGroup(child, hasOwnPg, "SIGKILL");
+      if (waitKillMs > 0) {
+        await pollUntilGroupDead(pid, performance.now() + waitKillMs, signal);
+      }
+      if (signal?.aborted && processGroupAlive(pid)) {
+        return forceKillChildGroup(child, hasOwnPg, abortReapMs);
+      }
+    }
+  }
+  const stillRunning =
+    (child.exitCode === null || child.exitCode === undefined) &&
+    (child.signalCode === null || child.signalCode === undefined);
+  return !stillRunning && (!hasOwnPg || typeof pid !== "number" || !processGroupAlive(pid));
+}
+
 function toolTitle(value: Json | undefined): string {
   const raw = optionalString(value).trim();
   if (!raw) return "tool";
@@ -84,11 +310,16 @@ export abstract class AcpAdapter implements NativeAdapter {
   currentModel = "";
   currentEffort = "";
   rpc: RpcProcess;
+  readonly dyingRpcs = new Set<RpcProcess>();
   protected session = "";
   protected config: ObjectValue[] = [];
   protected readonly splitMessagesAtTools: boolean = false;
   protected supportsSessionClose = false;
   private cancelled = false;
+  private permanentlyClosed = false;
+  private restarting = false;
+  private cancelWaiters = new Set<() => void>();
+  private abortOnCancel = false;
   private active: PromptTurn | undefined;
   private content: ObjectValue[] = [];
   private message = "";
@@ -119,20 +350,113 @@ export abstract class AcpAdapter implements NativeAdapter {
       /* best-effort shutdown; process close follows */
     }
   }
+  isRestarting(): boolean {
+    return this.restarting;
+  }
+  protected async withCancelAbort<T>(fn: () => Promise<T>): Promise<T> {
+    check(!this.permanentlyClosed, "ACP adapter closed");
+    this.checkCancellation();
+    const previous = this.abortOnCancel;
+    this.abortOnCancel = true;
+    try {
+      const result = await fn();
+      check(!this.permanentlyClosed, "ACP adapter closed");
+      this.checkCancellation();
+      return result;
+    } catch (error) {
+      if (this.permanentlyClosed) throw error;
+      if (this.cancelled) {
+        if (!this.restarting && !this.rpc.alive()) {
+          const abortedRpc = this.rpc;
+          this.dyingRpcs.add(abortedRpc);
+          const cleaned = await forceKillChildGroup(
+            abortedRpc.child,
+            hasOwnProcessGroup(abortedRpc.child),
+            ABORT_SIGKILL_REAP_MS,
+          );
+          if (cleaned) this.dyingRpcs.delete(abortedRpc);
+        }
+        throw new TurnCancelled();
+      }
+      throw error;
+    } finally {
+      this.abortOnCancel = previous;
+    }
+  }
+  protected verifyCwd(): void {}
   protected async restart(command: string[]): Promise<void> {
     check(!this.active, "ACP session is busy");
-    await this.closeSessionGracefully();
-    const previous = this.rpc;
-    previous.close();
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("ACP runtime did not stop")), 5000);
-      void previous.child.exited.then(() => {
-        clearTimeout(timer);
-        resolve();
+    check(!this.permanentlyClosed, "ACP adapter closed");
+    this.restarting = true;
+    try {
+      await this.withCancelAbort(async () => {
+        await this.closeSessionGracefully();
+        const previous = this.rpc;
+        const previousHasOwnPg = hasOwnProcessGroup(previous.child);
+        if (this.permanentlyClosed || this.cancelled) {
+          this.dyingRpcs.add(previous);
+          previous.close();
+          const cleaned = await forceKillChildGroup(
+            previous.child,
+            previousHasOwnPg,
+            ABORT_SIGKILL_REAP_MS,
+          );
+          if (cleaned) this.dyingRpcs.delete(previous);
+          check(!this.permanentlyClosed, "ACP adapter closed");
+          this.checkCancellation();
+        }
+        this.dyingRpcs.add(previous);
+        previous.close();
+        const abortController = new AbortController();
+        const onWake = () => abortController.abort();
+        this.cancelWaiters.add(onWake);
+        if (this.permanentlyClosed || this.cancelled) {
+          abortController.abort();
+        }
+        let cleaned = false;
+        try {
+          cleaned = await waitForChildGroupExit(
+            previous.child,
+            previousHasOwnPg,
+            abortController.signal,
+            CHILD_EXIT_WAIT_MS,
+            CHILD_SIGKILL_WAIT_MS,
+          );
+        } finally {
+          this.cancelWaiters.delete(onWake);
+        }
+        if (!cleaned && (this.permanentlyClosed || this.cancelled)) {
+          cleaned = await forceKillChildGroup(
+            previous.child,
+            previousHasOwnPg,
+            ABORT_SIGKILL_REAP_MS,
+          );
+        }
+        if (cleaned) {
+          this.dyingRpcs.delete(previous);
+        }
+        check(!this.permanentlyClosed, "ACP adapter closed");
+        this.checkCancellation();
+        check(cleaned, "ACP runtime did not stop");
+        this.verifyCwd();
+        this.rpc = this.connect(command);
+        if (this.permanentlyClosed || this.cancelled) {
+          const spawned = this.rpc;
+          this.dyingRpcs.add(spawned);
+          spawned.close();
+          const spawnedCleaned = await forceKillChildGroup(
+            spawned.child,
+            hasOwnProcessGroup(spawned.child),
+            ABORT_SIGKILL_REAP_MS,
+          );
+          if (spawnedCleaned) this.dyingRpcs.delete(spawned);
+          if (this.permanentlyClosed) throw new Error("ACP adapter closed");
+          throw new TurnCancelled();
+        }
       });
-    });
-    this.checkCancellation();
-    this.rpc = this.connect(command);
+    } finally {
+      this.restarting = false;
+    }
   }
   abstract run(blocks: NativeBlock[], model: string, effort: string): Promise<undefined>;
 
@@ -161,8 +485,11 @@ export abstract class AcpAdapter implements NativeAdapter {
     return permissionSettings(this.config);
   }
   async configure(values: Record<string, string>): Promise<void> {
-    for (const [configId, value] of Object.entries(permissionValues(values, this.settings)))
+    this.checkCancellation();
+    for (const [configId, value] of Object.entries(permissionValues(values, this.settings))) {
       await this.select(configId, value);
+      this.checkCancellation();
+    }
   }
   protected readConfig(value: Json | undefined): void {
     this.config = array(value).map(object);
@@ -191,6 +518,7 @@ export abstract class AcpAdapter implements NativeAdapter {
   protected steerPrompt(blocks: NativeBlock[]): boolean {
     const turn = this.active;
     if (!turn?.ids.size || this.cancelled) return false;
+    this.verifyCwd();
     // A prompt RPC covers execution, not just submission. Waiting here would
     // block the owner's serialized interrupt and permission requests.
     void this.sendPrompt(turn, blocks);
@@ -220,6 +548,7 @@ export abstract class AcpAdapter implements NativeAdapter {
   private async sendPrompt(turn: PromptTurn, blocks: NativeBlock[]): Promise<void> {
     let requestId: number | undefined;
     try {
+      this.verifyCwd();
       this.startMessage();
       const reply = object(
         await this.rpc.call(
@@ -229,6 +558,7 @@ export abstract class AcpAdapter implements NativeAdapter {
           (id) => {
             requestId = id;
             turn.ids.add(id);
+            this.options.onDeliver?.();
             if (this.cancelled) this.cancel();
           },
           () => this.cancel(),
@@ -365,6 +695,15 @@ export abstract class AcpAdapter implements NativeAdapter {
   }
   cancel(): void {
     this.cancelled = true;
+    for (const wake of this.cancelWaiters) wake();
+    this.cancelWaiters.clear();
+    if (this.abortOnCancel) {
+      try {
+        this.rpc.close();
+      } catch {
+        /* best-effort abort of in-flight restart/initialize RPC */
+      }
+    }
     if (!this.active?.ids.size) return;
     if (this.promptTimeout !== null) {
       this.sendCancellation();
@@ -386,6 +725,9 @@ export abstract class AcpAdapter implements NativeAdapter {
     this.rpc.write({ method: "session/cancel", params: { sessionId: this.session } });
   }
   close(): void {
+    this.permanentlyClosed = true;
+    for (const wake of this.cancelWaiters) wake();
+    this.cancelWaiters.clear();
     this.permissions.clear();
     if (this.supportsSessionClose && this.session && this.alive()) {
       try {
@@ -395,5 +737,12 @@ export abstract class AcpAdapter implements NativeAdapter {
       }
     }
     this.rpc.close();
+    for (const dying of this.dyingRpcs) {
+      try {
+        dying.close();
+      } catch {
+        /* best-effort shutdown of replaced RPCs */
+      }
+    }
   }
 }

@@ -6,11 +6,14 @@ import {
   fstatSync,
   fsyncSync,
   ftruncateSync,
+  lstatSync,
   openSync,
+  realpathSync,
   rmSync,
+  statSync,
 } from "node:fs";
 import { createServer, type Socket } from "node:net";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { currentScopeOomBaseline, readScopeOomKills, type ScopeOomBaseline } from "@kite/platform";
 import {
@@ -30,10 +33,11 @@ import {
   string,
 } from "@kite/protocol";
 import { atomic, lines, locked, readJson, same, startTicks } from "@kite/runtime";
-import { RpcTimeoutError, TurnCancelled } from "@kite/runtime/rpc";
+import { RpcError, RpcTimeoutError, TurnCancelled } from "@kite/runtime/rpc";
 import { optionalObject } from "@kite/runtime/socket";
 import { tailText } from "./acp-state";
 import {
+  ANTIGRAVITY_CATALOG_CACHE_TTL_MS,
   type AntigravityCatalogSnapshot,
   antigravitySettingsFromCache,
   clearAntigravityCatalogCache,
@@ -48,15 +52,25 @@ import {
   migrationContext,
 } from "./harness";
 import {
+  capturePinnedCwdIdentity,
   formatChildOomNotice,
   formatFailedChildOomError,
   formatRecoveryContextBlock,
+  hasCompletedProtocol2History,
+  hasMalformedPinnedCwdFields,
+  hasMissingNativeContext,
   INTERRUPTED_ERROR_DEFAULT,
+  isLegacyPreProtocol2State,
+  isValidProtocol2State,
+  type PinnedCwdIdentity,
   type RecoveryContext,
   sanitizeErrorObject,
+  sanitizePinnedCwdIdentity,
   sanitizeRecoveryContext,
+  verifyPinnedCwdIdentity,
 } from "./harness-recovery";
 import { contentFingerprint, projectContent } from "./media";
+import { waitForAdapterExit } from "./native";
 import { readAntigravityUsage } from "./native/antigravity";
 import { approvalFields, permissionValues } from "./permissions";
 import { nativeInput } from "./uploads";
@@ -66,6 +80,47 @@ import { nativeInput } from "./uploads";
 const CHECKPOINT_MS = 500;
 const CHECKPOINT_BYTES = 64 * 1024;
 const STREAM_RESUME_MAX_BYTES = 512 * 1024;
+const MAX_INFLIGHT_PER_SOCKET = 32;
+const MAX_CONTROL_READ_INFLIGHT_PER_SOCKET = 16;
+const MAX_PRIORITY_INFLIGHT_PER_SOCKET = 16;
+const DEFER_ACTIVE_CONNECT = Symbol("defer_active_connect");
+const SAFE_INVALID_PARAMS_MESSAGES = new Set([
+  "harness thread mismatch",
+  "turn expired",
+  "turn interrupted",
+  "remote session already has an active turn",
+  "model unavailable",
+  "reasoning effort unavailable",
+  "permission choice unavailable",
+  "invalid skill working directories",
+  "pending input limit reached",
+  "pending input exceeds limit",
+  "approval expired",
+  "invalid approval decision",
+  "permission expired",
+  "permission session mismatch",
+  "permission option unavailable",
+]);
+const SAFE_BACKEND_ERROR_MESSAGES = new Set([
+  "native adapter unavailable",
+  "native turn disconnected",
+  "native runtime disconnected",
+  "native runtime is closed",
+  "native steering failed; delivery may have occurred",
+  "saved native session context is missing",
+  "pinned session working directory unavailable",
+  "Antigravity quota read failed",
+  "Antigravity quota read timed out",
+  "invalid Antigravity quota response",
+  "unexpected Antigravity quota command",
+]);
+function normalizeCwd(cwd: string): string {
+  try {
+    return realpathSync(cwd);
+  } catch {
+    return resolve(cwd);
+  }
+}
 type Stream = {
   id: string;
   content: Json[];
@@ -129,15 +184,31 @@ export class Owner {
   readonly epoch = crypto.randomUUID();
   readonly clients = new Set<Socket>();
   private native: NativeAdapter | undefined;
+  private dyingAdapters = new Set<NativeAdapter>();
+  private readonly pinnedCwd: string;
+  private readonly pinnedCwdMustExist: boolean;
+  private readonly pinnedCwdDev: string | undefined;
+  private readonly pinnedCwdIno: string | undefined;
+  private readonly pinnedCwdBirthtimeNs: string | undefined;
+  private readonly pinnedCwdInvalid: boolean;
   private warmCatalog: AntigravityCatalogSnapshot | undefined;
+  private warmCatalogCwd: string | undefined;
   private connectPromise: Promise<void> | undefined;
+  private initConnectPromise: Promise<void> | undefined;
+  private lockedConnectPromise: Promise<void> | undefined;
+  private shutdownPromise: Promise<void> | undefined;
+  private connectGeneration = 0;
   private connectError: Error | undefined;
+  private connectErrors = new WeakSet<Error>();
   private warmUsageRequest: Promise<ObjectValue> | undefined;
   private bootCancelResolvers = new Set<() => void>();
   private closeController = new AbortController();
   private pending = new Map<string, ObjectValue>();
   private queued: Queued[] = [];
   private selection: [string, string, Record<string, string>] | undefined;
+  private selectionNative: NativeAdapter | undefined;
+  private activeSelection: [string, string, Record<string, string>] | undefined;
+  private activeOnDeliver: (() => void) | undefined;
   private turn: string | undefined;
   private lastTurn: string | undefined;
   private lastStatus: "completed" | "failed" | "interrupted" | undefined;
@@ -148,8 +219,13 @@ export class Owner {
   private readonly resourceDeps: Required<OwnerResourceDeps>;
   private preservedSettings: Record<string, string> | undefined;
   private revision = 0;
-  private lastSettingsJson = "";
+  private lastStateMetaJson = "";
+  private nativeCreated = false;
+  private nativeDelivered = false;
+  private legacyMigrationPending = false;
+  private legacyMigrationBytes: number | undefined;
   private cancelled = false;
+  private cancelEpoch = 0;
   private appends = 0;
   private saved: Json | undefined;
   private migration: string | undefined;
@@ -173,11 +249,48 @@ export class Owner {
     this.info = harnessInfo(readJson(join(path, "session.json")));
     const saved = join(path, "native.json");
     this.saved = existsSync(saved) ? readJson(saved, RPC_LIMIT) : undefined;
-    this.migration = this.saved === undefined ? migrationContext(path) : undefined;
+    const savedObj =
+      this.saved && typeof this.saved === "object" && !Array.isArray(this.saved)
+        ? object(this.saved)
+        : undefined;
+    let previousState: ObjectValue | undefined;
+    let stateFileExists = false;
+    let stateFileInvalid = false;
+    let hasProtocol2State = false;
+    let previousLegacyMigrationPending = false;
+    let previousLegacyMigrationBytes: number | undefined;
+    let previousNativeCreated: boolean | undefined;
+    let previousNativeDelivered: boolean | undefined;
+    let previousPinnedCwd: PinnedCwdIdentity | undefined;
     const stateFile = join(path, "state.json");
     if (existsSync(stateFile)) {
+      stateFileExists = true;
       try {
         const previous = object(readJson(stateFile));
+        previousState = previous;
+        hasProtocol2State = isValidProtocol2State(previous);
+        previousPinnedCwd = sanitizePinnedCwdIdentity(previous);
+        if (hasProtocol2State) {
+          if (typeof previous.native_created === "boolean") {
+            previousNativeCreated = previous.native_created;
+          }
+          if (typeof previous.native_delivered === "boolean") {
+            previousNativeDelivered = previous.native_delivered;
+          }
+          if (previous.legacy_migration_pending === true) {
+            previousLegacyMigrationPending = true;
+            if (
+              typeof previous.legacy_migration_bytes === "number" &&
+              Number.isSafeInteger(previous.legacy_migration_bytes) &&
+              previous.legacy_migration_bytes >= 0
+            ) {
+              previousLegacyMigrationBytes = previous.legacy_migration_bytes;
+            }
+          }
+        } else if (previous.protocol === 2) {
+          if (previous.native_created === true) previousNativeCreated = true;
+          if (previous.native_delivered === true) previousNativeDelivered = true;
+        }
         if (
           typeof previous.revision === "number" &&
           Number.isSafeInteger(previous.revision) &&
@@ -216,7 +329,109 @@ export class Owner {
         this.recoveredInterruption = previous.interrupted_recovery === true;
         this.pendingRecoveryContext = sanitizeRecoveryContext(previous.recovery_context);
       } catch {
-        /* ignore unreadable previous state on cold start */
+        stateFileInvalid = true;
+      }
+    }
+    const capturedRawCwd = capturePinnedCwdIdentity(this.info.cwd);
+    const hasMalformedPinned = hasMalformedPinnedCwdFields(previousState, previousPinnedCwd);
+    const isUnrecognizedState =
+      stateFileExists &&
+      (stateFileInvalid || (!hasProtocol2State && !isLegacyPreProtocol2State(previousState)));
+    const isStrippedNewFormatP2 =
+      !previousPinnedCwd &&
+      hasProtocol2State &&
+      (previousState?.native_created !== undefined ||
+        previousState?.native_delivered !== undefined ||
+        previousState?.legacy_migration_pending !== undefined);
+    this.pinnedCwdInvalid = hasMalformedPinned || isUnrecognizedState || isStrippedNewFormatP2;
+
+    if (previousPinnedCwd) {
+      this.pinnedCwd = previousPinnedCwd.cwd;
+      this.pinnedCwdMustExist = true;
+      if (previousPinnedCwd.dev !== undefined && previousPinnedCwd.ino !== undefined) {
+        this.pinnedCwdDev = previousPinnedCwd.dev;
+        this.pinnedCwdIno = previousPinnedCwd.ino;
+      }
+      if (previousPinnedCwd.birthtimeNs !== undefined) {
+        this.pinnedCwdBirthtimeNs = previousPinnedCwd.birthtimeNs;
+      }
+      if (
+        previousPinnedCwd.dev === undefined ||
+        previousPinnedCwd.ino === undefined ||
+        previousPinnedCwd.birthtimeNs === undefined
+      ) {
+        try {
+          const st = lstatSync(previousPinnedCwd.cwd, { bigint: true });
+          const matchesExistingDevIno =
+            previousPinnedCwd.dev === undefined ||
+            previousPinnedCwd.ino === undefined ||
+            (st.dev.toString() === previousPinnedCwd.dev &&
+              st.ino.toString() === previousPinnedCwd.ino);
+          if (
+            !st.isSymbolicLink() &&
+            st.isDirectory() &&
+            realpathSync(previousPinnedCwd.cwd) === previousPinnedCwd.cwd &&
+            matchesExistingDevIno
+          ) {
+            if (this.pinnedCwdDev === undefined || this.pinnedCwdIno === undefined) {
+              this.pinnedCwdDev = st.dev.toString();
+              this.pinnedCwdIno = st.ino.toString();
+            }
+            if (
+              this.pinnedCwdBirthtimeNs === undefined &&
+              typeof st.birthtimeNs === "bigint" &&
+              st.birthtimeNs > 0n
+            ) {
+              this.pinnedCwdBirthtimeNs = st.birthtimeNs.toString();
+            }
+          }
+        } catch {
+          /* assertPinnedCwdAvailable() will fail closed on initialize/connect */
+        }
+      }
+    } else if (capturedRawCwd) {
+      this.pinnedCwd = capturedRawCwd.cwd;
+      this.pinnedCwdMustExist = true;
+      this.pinnedCwdDev = capturedRawCwd.dev;
+      this.pinnedCwdIno = capturedRawCwd.ino;
+      this.pinnedCwdBirthtimeNs = capturedRawCwd.birthtimeNs;
+    } else {
+      this.pinnedCwd = resolve(this.info.cwd);
+      this.pinnedCwdMustExist = false;
+    }
+    const historyFile = join(path, "history.jsonl");
+    const hasHistoryFile = existsSync(historyFile);
+    const missingNativeContext = hasMissingNativeContext(path, previousState);
+    const completedProtocol2 = hasCompletedProtocol2History(path, previousState);
+    const validLegacyState = isLegacyPreProtocol2State(previousState);
+    const deliveredFromState =
+      !previousLegacyMigrationPending &&
+      (previousNativeDelivered === true ||
+        completedProtocol2 ||
+        missingNativeContext ||
+        (previousNativeDelivered === undefined && savedObj?.hasHistory === true));
+    this.nativeCreated =
+      this.saved !== undefined ||
+      previousNativeCreated === true ||
+      deliveredFromState ||
+      completedProtocol2 ||
+      missingNativeContext;
+    this.nativeDelivered = deliveredFromState;
+    this.legacyMigrationPending =
+      !this.nativeDelivered &&
+      !missingNativeContext &&
+      hasHistoryFile &&
+      ((this.saved === undefined && !this.nativeCreated && validLegacyState) ||
+        previousLegacyMigrationPending);
+    if (this.legacyMigrationPending) {
+      this.legacyMigrationBytes =
+        previousLegacyMigrationBytes !== undefined
+          ? previousLegacyMigrationBytes
+          : statSync(historyFile).size;
+      this.migration = migrationContext(path, this.legacyMigrationBytes);
+      if (this.migration === undefined) {
+        this.legacyMigrationPending = false;
+        this.legacyMigrationBytes = undefined;
       }
     }
   }
@@ -225,60 +440,171 @@ export class Owner {
     this.tail = next.catch(() => {});
     return next;
   }
+  private assertPinnedCwdAvailable(): void {
+    check(!this.pinnedCwdInvalid, "pinned session working directory unavailable");
+    if (!this.pinnedCwdMustExist) return;
+    verifyPinnedCwdIdentity(
+      this.pinnedCwd,
+      this.pinnedCwdDev,
+      this.pinnedCwdIno,
+      this.pinnedCwdBirthtimeNs,
+    );
+  }
   async initialize(): Promise<void> {
+    check(
+      !(this.nativeCreated && this.saved === undefined),
+      "saved native session context is missing",
+    );
+    this.assertPinnedCwdAvailable();
     const canFastStart =
       this.info.provider === "antigravity" &&
       this.saved === undefined &&
+      !this.nativeCreated &&
       isHarnessStateDirManaged(this.path) &&
       process.env.KITE_DISABLE_ANTIGRAVITY_FAST_START !== "1";
-    const cached = canFastStart ? readAntigravityCatalogCache(this.info.command) : null;
+    const cached = canFastStart
+      ? readAntigravityCatalogCache(
+          this.info.command,
+          process.env,
+          ANTIGRAVITY_CATALOG_CACHE_TTL_MS,
+          this.pinnedCwd,
+        )
+      : null;
     if (cached) {
       this.warmCatalog = cached;
+      this.warmCatalogCwd = this.pinnedCwd;
       this.state("idle");
       this.preservedSettings = undefined;
       this.startBackgroundConnect();
       return;
     }
     this.state("idle");
-    await this.connect();
+    const initConnect = this.connect();
+    this.initConnectPromise = initConnect;
+    try {
+      await initConnect;
+    } finally {
+      if (this.initConnectPromise === initConnect) this.initConnectPromise = undefined;
+    }
     this.preservedSettings = undefined;
-    if (JSON.stringify(this.activeSettings()) !== this.lastSettingsJson) {
+    if (this.stateMetaJson() !== this.lastStateMetaJson) {
       this.state("idle");
     }
   }
-  private startBackgroundConnect(): void {
-    if (this.connectPromise || this.closeController.signal.aborted) return;
-    const pending = this.connect()
-      .then(() => {
+  private restStatus(): string {
+    return this.lastStatus === "failed"
+      ? "failed"
+      : this.lastStatus === "interrupted"
+        ? "cancelled"
+        : this.lastStatus === "completed"
+          ? "done"
+          : "idle";
+  }
+  private initFailureMessage(): string {
+    return this.info.provider === "antigravity"
+      ? "Antigravity failed to initialize; inspect login/network and retry"
+      : "Harness failed to initialize; inspect login/network and retry";
+  }
+  private isNativeRestarting(): boolean {
+    const candidate = this.native as { isRestarting?: () => boolean } | undefined;
+    return Boolean(candidate?.isRestarting?.());
+  }
+  private stateMetaJson(sessionSettings = this.activeSettings()): string {
+    return JSON.stringify({
+      sessionSettings,
+      nativeCreated: this.nativeCreated,
+      nativeDelivered: this.nativeDelivered,
+      legacyMigrationPending: this.legacyMigrationPending,
+      legacyMigrationBytes: this.legacyMigrationBytes ?? null,
+    });
+  }
+  private syncRestStateIfChanged(): void {
+    if (!this.turn && this.stateMetaJson() !== this.lastStateMetaJson) {
+      try {
+        this.state(this.stateDirty ?? this.restStatus());
+        this.stateDirty = undefined;
+      } catch {
+        /* retain stateDirty until disk recovers */
+      }
+    }
+  }
+  private startConnect(background: boolean): Promise<void> {
+    if (this.connectPromise) return this.connectPromise;
+    if (this.native?.alive()) return Promise.resolve();
+    if (this.closeController.signal.aborted) {
+      if (!background) this.connectError = new Error("harness owner closed");
+      return Promise.resolve();
+    }
+    const dying = this.native;
+    this.native = undefined;
+    if (dying) {
+      this.dyingAdapters.add(dying);
+      try {
+        dying.close();
+      } catch {
+        /* best-effort cleanup of replaced native adapter */
+      }
+    }
+    this.connectGeneration++;
+    this.connectError = undefined;
+    const pending = (async () => {
+      if (dying) {
+        try {
+          await waitForAdapterExit(dying);
+        } finally {
+          this.dyingAdapters.delete(dying);
+        }
+        check(!this.closeController.signal.aborted, "harness owner closed");
+      }
+      await this.connect();
+    })()
+      .then(async () => {
         if (this.closeController.signal.aborted) {
-          this.native?.close();
+          const closed = this.native;
           this.native = undefined;
+          if (closed) {
+            closed.close();
+            await waitForAdapterExit(closed);
+          }
+          this.connectError = new Error("harness owner closed");
           return;
         }
         this.warmCatalog = undefined;
+        this.warmCatalogCwd = undefined;
         this.connectError = undefined;
-        if (!this.turn && JSON.stringify(this.activeSettings()) !== this.lastSettingsJson) {
-          try {
-            this.state(this.stateDirty ?? "idle");
-            this.stateDirty = undefined;
-          } catch {
-            /* retain stateDirty until disk recovers */
-          }
-        }
+        this.syncRestStateIfChanged();
       })
       .catch((error: unknown) => {
-        if (this.closeController.signal.aborted) return;
         const err = error instanceof Error ? error : new Error(String(error));
+        if (this.native && !this.native.alive()) {
+          const dead = this.native;
+          this.native = undefined;
+          try {
+            dead.close();
+          } catch {
+            /* best-effort cleanup of dead adapter */
+          }
+        }
+        if (this.closeController.signal.aborted) {
+          this.connectError = err;
+          return;
+        }
+        this.connectErrors.add(err);
         this.connectError = err;
-        if (isHarnessStateDirManaged(this.path)) {
+        if (
+          background &&
+          this.info.provider === "antigravity" &&
+          isHarnessStateDirManaged(this.path)
+        ) {
           clearAntigravityCatalogCache(this.info.command);
         }
         this.warmCatalog = undefined;
-        if (!this.turn) {
+        this.warmCatalogCwd = undefined;
+        if (background && !this.turn) {
           this.notify("error", {
             willRetry: false,
             error: {
-              message: "Antigravity failed to initialize; inspect login/network and retry",
+              message: this.initFailureMessage(),
             },
           });
         }
@@ -287,55 +613,299 @@ export class Owner {
         if (this.connectPromise === pending) this.connectPromise = undefined;
       });
     this.connectPromise = pending;
+    return pending;
+  }
+  private startBackgroundConnect(): void {
+    void this.startConnect(true);
+  }
+  private async waitForPendingConnect(
+    pending: Promise<void>,
+    waitForCancel: boolean,
+  ): Promise<"done" | "cancelled"> {
+    if (!waitForCancel) {
+      await pending;
+      return "done";
+    }
+    if (this.cancelled) return "cancelled";
+    let cancelResolver: (() => void) | undefined;
+    const cancelled = new Promise<"cancelled">((resolve) => {
+      cancelResolver = () => resolve("cancelled");
+      this.bootCancelResolvers.add(cancelResolver);
+    });
+    try {
+      const outcome = await Promise.race([pending.then(() => "done" as const), cancelled]);
+      return outcome === "cancelled" || this.cancelled ? "cancelled" : "done";
+    } finally {
+      if (cancelResolver) this.bootCancelResolvers.delete(cancelResolver);
+    }
   }
   private async ensureConnected(waitForCancel = false): Promise<void> {
+    let attemptedReconnect = false;
     while (!this.native || !this.native.alive()) {
       if (waitForCancel && this.cancelled) throw new TurnCancelled();
+      check(!this.closeController.signal.aborted, "harness owner closed");
+      let pending = this.connectPromise;
+      if (!pending) {
+        check(!attemptedReconnect, "native adapter unavailable");
+        attemptedReconnect = true;
+        pending = this.startConnect(false);
+      }
+      const outcome = await this.waitForPendingConnect(pending, waitForCancel);
+      if (outcome === "cancelled") throw new TurnCancelled();
+      if (this.native?.alive()) return;
+      if (this.connectError) throw this.connectError;
+    }
+  }
+  private startLockedConnect(startGen: number): Promise<void> {
+    if (this.connectPromise) return this.connectPromise;
+    if (this.lockedConnectPromise) return this.lockedConnectPromise;
+    if (this.native?.alive() || this.connectGeneration !== startGen || this.turn) {
+      return Promise.resolve();
+    }
+    const waiter = locked(join(this.path, "owner.lock"), async () => {
+      check(!this.closeController.signal.aborted, "harness owner closed");
       if (this.connectPromise) {
-        const pending = this.connectPromise;
-        if (waitForCancel) {
-          let cancelResolver: (() => void) | undefined;
-          const cancelled = new Promise<"cancelled">((resolve) => {
-            cancelResolver = () => resolve("cancelled");
-            this.bootCancelResolvers.add(cancelResolver);
-          });
-          try {
-            const outcome = await Promise.race([pending.then(() => "done" as const), cancelled]);
-            if (outcome === "cancelled" || this.cancelled) throw new TurnCancelled();
-          } finally {
-            if (cancelResolver) this.bootCancelResolvers.delete(cancelResolver);
-          }
-        } else {
+        await this.connectPromise;
+        return;
+      }
+      if (this.native?.alive() || this.connectGeneration !== startGen || this.turn) return;
+      await this.startConnect(false);
+    }).finally(() => {
+      if (this.lockedConnectPromise === waiter) this.lockedConnectPromise = undefined;
+    });
+    this.lockedConnectPromise = waiter;
+    return waiter;
+  }
+  private async readCatalog(method: "model/list" | "config/read"): Promise<Json> {
+    const startGen = this.connectGeneration;
+    let waitedForConnect = false;
+    while (true) {
+      check(!this.closeController.signal.aborted, "harness owner closed");
+      if (!this.native && !this.warmCatalog) {
+        const pending =
+          this.connectPromise ??
+          this.lockedConnectPromise ??
+          (!waitedForConnect && this.connectGeneration === startGen && !this.turn
+            ? this.startLockedConnect(startGen)
+            : undefined);
+        if (pending) {
+          waitedForConnect = true;
           await pending;
         }
-        if (this.native?.alive()) return;
-        if (this.connectError) throw this.connectError;
+      }
+      const result = await this.serialize(async (): Promise<Json | typeof DEFER_ACTIVE_CONNECT> => {
+        check(!this.closeController.signal.aborted, "harness owner closed");
+        if (!this.native && !this.warmCatalog) {
+          if (this.connectPromise || this.lockedConnectPromise) return DEFER_ACTIVE_CONNECT;
+          if (waitedForConnect || this.connectGeneration !== startGen || this.turn) {
+            if (this.connectError) throw this.connectError;
+            check(false, "native adapter unavailable");
+          }
+          return DEFER_ACTIVE_CONNECT;
+        }
+        return method === "model/list"
+          ? json({ data: this.effectiveModels, nextCursor: null })
+          : json({
+              config: {
+                model: this.effectiveCurrentModel,
+                model_reasoning_effort: this.effectiveCurrentEffort,
+                session_settings: this.effectiveSettings,
+              },
+            });
+      });
+      if (result !== DEFER_ACTIVE_CONNECT) return result;
+    }
+  }
+  private async initializeRequest(): Promise<Json> {
+    const startGen = this.connectGeneration;
+    let waitedForConnect = false;
+    while (true) {
+      check(!this.closeController.signal.aborted, "harness owner closed");
+      if (
+        (this.connectPromise && (this.warmCatalog || this.turn)) ||
+        (this.turn && this.isNativeRestarting())
+      ) {
+        return { serverInfo: { name: "kite-harness", version: "2" } };
+      }
+      if (!this.native?.alive() && (this.connectPromise || this.lockedConnectPromise)) {
+        waitedForConnect = true;
+        await (this.connectPromise ?? this.lockedConnectPromise);
         continue;
       }
-      this.native?.close();
-      this.native = undefined;
-      this.connectError = undefined;
-      await this.connect();
-      this.warmCatalog = undefined;
+      const result = await locked(
+        join(this.path, "owner.lock"),
+        async (): Promise<Json | typeof DEFER_ACTIVE_CONNECT> => {
+          check(!this.closeController.signal.aborted, "harness owner closed");
+          if (!this.turn && (this.missingTerminal || this.queuedDirty || this.stateDirty)) {
+            await this.serialize(() => {
+              if (!this.turn) {
+                try {
+                  this.retryTerminal();
+                } catch {
+                  /* disk may still be full; turn/start will enforce persistence */
+                }
+              }
+            });
+          }
+          check(!this.closeController.signal.aborted, "harness owner closed");
+          if (
+            (this.connectPromise && (this.warmCatalog || this.turn)) ||
+            (this.turn && this.isNativeRestarting())
+          ) {
+            return { serverInfo: { name: "kite-harness", version: "2" } };
+          }
+          if (!this.native || !this.native.alive()) {
+            check(!this.turn, "native turn disconnected");
+            if (this.connectPromise) return DEFER_ACTIVE_CONNECT;
+            if (waitedForConnect || this.connectGeneration !== startGen) {
+              if (this.connectError) throw this.connectError;
+              check(false, "native adapter unavailable");
+            }
+            waitedForConnect = true;
+            await this.startConnect(false);
+            check(!this.closeController.signal.aborted, "harness owner closed");
+            if (this.native?.alive()) {
+              return { serverInfo: { name: "kite-harness", version: "2" } };
+            }
+            if (this.connectError) throw this.connectError;
+            check(false, "native adapter unavailable");
+          }
+          return { serverInfo: { name: "kite-harness", version: "2" } };
+        },
+      );
+      if (result !== DEFER_ACTIVE_CONNECT) return result;
+    }
+  }
+  private async submitTurn(method: "turn/start" | "turn/steer", p: ObjectValue): Promise<Json> {
+    const entryCancelEpoch = this.cancelEpoch;
+    const entryTurn = this.turn;
+    const checkNotCancelledAcrossBoundary = () => {
+      if (this.cancelEpoch !== entryCancelEpoch) {
+        throw new Error(method === "turn/steer" ? "turn expired" : "turn interrupted");
+      }
+      if (
+        entryTurn !== undefined &&
+        this.turn !== entryTurn &&
+        this.lastTurn === entryTurn &&
+        this.lastStatus === "interrupted"
+      ) {
+        throw new Error(method === "turn/steer" ? "turn expired" : "turn interrupted");
+      }
+      if (this.turn && this.cancelled) {
+        throw new Error(method === "turn/steer" ? "turn expired" : "turn interrupted");
+      }
+    };
+    const waitState: {
+      waitedTurn: string | undefined;
+      waitedForConnect: boolean;
+      reconnectAttempts: number;
+      checkNotCancelled: () => void;
+    } = {
+      waitedTurn: undefined,
+      waitedForConnect: false,
+      reconnectAttempts: 0,
+      checkNotCancelled: checkNotCancelledAcrossBoundary,
+    };
+    while (true) {
+      check(!this.closeController.signal.aborted, "harness owner closed");
+      checkNotCancelledAcrossBoundary();
+      if (
+        this.turn &&
+        !this.native &&
+        !this.warmCatalog &&
+        this.connectPromise &&
+        !(method === "turn/start" && p._kiteRequireIdle === true)
+      ) {
+        check(p.threadId === this.info.thread, "harness thread mismatch");
+        if (method === "turn/steer") {
+          check(p.expectedTurnId === this.turn, "turn expired");
+        }
+        waitState.waitedTurn = this.turn;
+        waitState.waitedForConnect = true;
+        const outcome = await this.waitForPendingConnect(this.connectPromise, true);
+        if (outcome === "cancelled") {
+          throw new Error(method === "turn/steer" ? "turn expired" : "turn interrupted");
+        }
+        checkNotCancelledAcrossBoundary();
+      }
+      const execute = async (): Promise<Json | typeof DEFER_ACTIVE_CONNECT> => {
+        check(!this.closeController.signal.aborted, "harness owner closed");
+        checkNotCancelledAcrossBoundary();
+        check(p.threadId === this.info.thread, "harness thread mismatch");
+        if (method === "turn/start" && !this.turn) {
+          if (
+            waitState.waitedTurn &&
+            (this.cancelled ||
+              (this.lastTurn === waitState.waitedTurn && this.lastStatus === "interrupted"))
+          ) {
+            throw new Error("turn interrupted");
+          }
+          if (!this.native && !this.warmCatalog && waitState.waitedForConnect) {
+            if (this.connectError) throw this.connectError;
+            check(false, "native adapter unavailable");
+          }
+          if (this.native) {
+            if (!this.native.alive()) {
+              check(waitState.reconnectAttempts < 2, "native adapter unavailable");
+              waitState.reconnectAttempts++;
+              await this.ensureConnected(false);
+            }
+          } else if (!this.warmCatalog || !this.connectPromise) {
+            check(waitState.reconnectAttempts < 2, "native adapter unavailable");
+            waitState.reconnectAttempts++;
+            await this.ensureConnected(false);
+          }
+          check(!this.closeController.signal.aborted, "harness owner closed");
+          checkNotCancelledAcrossBoundary();
+        }
+        return this.serialize(() => this.submitTurnLocked(method, p, waitState));
+      };
+      const result =
+        method === "turn/start"
+          ? await locked(join(this.path, "owner.lock"), execute)
+          : await execute();
+      if (result !== DEFER_ACTIVE_CONNECT) return result;
     }
   }
   private async connect(): Promise<void> {
     check(!this.closeController.signal.aborted, "harness owner closed");
+    check(
+      !(this.nativeCreated && this.saved === undefined),
+      "saved native session context is missing",
+    );
+    this.assertPinnedCwdAvailable();
     const conf = {
       command: this.info.command,
-      cwd: this.info.cwd,
+      cwd: this.pinnedCwd,
       model: this.info.model,
       route: this.info.route,
       stateDir: this.path,
       event: (v: ObjectValue) => this.event(v),
       permission: (v: ObjectValue) => this.permission(v),
       persist: (v: Json) => {
-        this.saved = v;
+        if (this.closeController.signal.aborted) return;
         atomic(join(this.path, "native.json"), v);
+        this.saved = v;
+        this.nativeCreated = true;
       },
+      onDeliver: () => this.activeOnDeliver?.(),
       ...(this.saved === undefined ? {} : { saved: this.saved }),
     };
-    this.native = await connectHarness(this.info.provider, conf, this.closeController.signal);
+    const connected = await connectHarness(this.info.provider, conf, this.closeController.signal);
+    if (this.closeController.signal.aborted) {
+      connected.close();
+      await waitForAdapterExit(connected);
+      throw new Error("harness owner closed");
+    }
+    const previous = this.native;
+    this.native = connected;
+    if (previous && previous !== connected) {
+      try {
+        previous.close();
+      } catch {
+        /* best-effort cleanup of superseded native adapter */
+      }
+    }
   }
   private get adapter(): NativeAdapter {
     check(this.native, "native adapter unavailable");
@@ -397,16 +967,49 @@ export class Owner {
   private notify(method: string, params: ObjectValue): void {
     for (const client of this.clients) this.notifyClient(client, method, params);
   }
+  private validateSelection(
+    candidate: [string, string, Record<string, string>] | undefined,
+  ): [string, string, Record<string, string>] | undefined {
+    if (!candidate) return undefined;
+    const [savedModel, savedEffort, savedSettings] = candidate;
+    const row = this.effectiveModels.find((r) => r.model === savedModel);
+    if (!row) return undefined;
+    const efforts = row.supportedReasoningEfforts.map((e) => e.reasoningEffort);
+    if (!efforts.includes(savedEffort) && (efforts.length > 0 || savedEffort !== "")) {
+      return undefined;
+    }
+    const validSettings: Record<string, string> = {};
+    for (const [id, value] of Object.entries(savedSettings)) {
+      const liveSetting = this.effectiveSettings.find((setting) => setting.id === id);
+      if (!liveSetting || !liveSetting.options.some((option) => option.value === value)) continue;
+      // Never let an older cached selection silently widen a stricter live tool_permission ("default" -> "turbo").
+      if (id === "tool_permission" && liveSetting.currentValue === "default" && value === "turbo") {
+        validSettings[id] = "default";
+        continue;
+      }
+      validSettings[id] = value;
+    }
+    return [savedModel, savedEffort, validSettings];
+  }
+  private reconcileSelectionAfterConfigureFailure(): void {
+    if (!this.native?.alive()) {
+      this.selection = undefined;
+      this.selectionNative = undefined;
+      return;
+    }
+    if (!this.selection) return;
+    const liveSettings: Record<string, string> = {};
+    for (const entry of this.native.settings ?? []) {
+      liveSettings[entry.id] = entry.currentValue;
+    }
+    this.selection = [this.selection[0], this.selection[1], liveSettings];
+    this.selectionNative = this.native;
+  }
   private activeSettings(): Record<string, string> {
     const out: Record<string, string> =
       !this.native && this.preservedSettings ? { ...this.preservedSettings } : {};
     for (const entry of this.native?.settings ?? this.warmSettings) {
       out[entry.id] = entry.currentValue;
-    }
-    if (this.selection?.[2]) {
-      for (const [key, value] of Object.entries(this.selection[2])) {
-        out[key] = value;
-      }
     }
     return out;
   }
@@ -421,7 +1024,7 @@ export class Owner {
     this.revision++;
     if (this.turn) this.lastTurn = this.turn;
     const sessionSettings = this.activeSettings();
-    this.lastSettingsJson = JSON.stringify(sessionSettings);
+    this.lastStateMetaJson = this.stateMetaJson(sessionSettings);
     const terminalMeta = !this.turn;
     atomic(join(this.path, "state.json"), {
       protocol: 2,
@@ -430,6 +1033,21 @@ export class Owner {
       pid: process.pid,
       start_ticks: startTicks(process.pid),
       turn_id: this.lastTurn ?? null,
+      ...(this.pinnedCwdMustExist ? { resolved_cwd: this.pinnedCwd } : {}),
+      ...(this.pinnedCwdMustExist &&
+      this.pinnedCwdDev !== undefined &&
+      this.pinnedCwdIno !== undefined
+        ? { resolved_cwd_dev: this.pinnedCwdDev, resolved_cwd_ino: this.pinnedCwdIno }
+        : {}),
+      ...(this.pinnedCwdMustExist && this.pinnedCwdBirthtimeNs !== undefined
+        ? { resolved_cwd_birthtime_ns: this.pinnedCwdBirthtimeNs }
+        : {}),
+      native_created: this.nativeCreated,
+      native_delivered: this.nativeDelivered,
+      ...(this.legacyMigrationPending ? { legacy_migration_pending: true } : {}),
+      ...(this.legacyMigrationPending && this.legacyMigrationBytes !== undefined
+        ? { legacy_migration_bytes: this.legacyMigrationBytes }
+        : {}),
       ...(terminalMeta && this.lastStatus ? { last_turn_status: this.lastStatus } : {}),
       ...(terminalMeta && this.lastError ? { last_error: this.lastError } : {}),
       ...(terminalMeta && this.recoveredInterruption ? { interrupted_recovery: true } : {}),
@@ -458,7 +1076,7 @@ export class Owner {
           threadId: this.info.thread,
           turnId: this.turn,
           itemId: tool.toolCallId ?? id,
-          ...approvalFields(tool, this.info.cwd),
+          ...approvalFields(tool, this.pinnedCwd),
           availableDecisions: ["accept", "decline"],
         },
       });
@@ -486,7 +1104,7 @@ export class Owner {
     }
   }
   private persistMessage(id: string, role: string, value: Json | undefined): ObjectValue[] {
-    const content = projectContent(value, this.info.cwd);
+    const content = projectContent(value, this.pinnedCwd);
     if (content.length)
       this.record(id, {
         type: "message",
@@ -535,7 +1153,7 @@ export class Owner {
         text: text.slice(pending.savedChars),
         ...(pending.savedChars
           ? {}
-          : { prefix: projectContent(pending.content.slice(0, -1), this.info.cwd) }),
+          : { prefix: projectContent(pending.content.slice(0, -1), this.pinnedCwd) }),
       },
       "kite_stream",
     );
@@ -633,7 +1251,7 @@ export class Owner {
       this.record(`${id}:result`, {
         type: "function_call_output",
         call_id: id,
-        output: projectContent(m.content, this.info.cwd),
+        output: projectContent(m.content, this.pinnedCwd),
         failed: Boolean(m.isError),
         exitCode: typeof m.exitCode === "number" ? m.exitCode : undefined,
       });
@@ -788,9 +1406,13 @@ export class Owner {
     this.lastTurn = turn;
     this.lastStatus =
       status === "failed" ? "failed" : status === "interrupted" ? "interrupted" : "completed";
+    if (this.lastStatus === "interrupted") {
+      this.cancelEpoch++;
+    }
     this.lastError = errorObj;
     this.recoveredInterruption = recoveredInterruption;
     this.turn = undefined;
+    this.activeSelection = undefined;
     this.startedMessages.clear();
     for (const id of this.pending.keys()) this.notify("serverRequest/resolved", { requestId: id });
     this.pending.clear();
@@ -830,12 +1452,20 @@ export class Owner {
   }
   private async run(first: Queued, turn: string): Promise<void> {
     let current = first;
+    let bootFailed = false;
     try {
       while (true) {
         let [blocks, model, effort, settings] = current;
         if (!this.native?.alive()) {
-          await this.ensureConnected(true);
-          if (this.turn !== turn) return;
+          try {
+            await this.ensureConnected(true);
+          } catch (error) {
+            if (!(error instanceof TurnCancelled) && !(error instanceof RpcTimeoutError)) {
+              bootFailed = true;
+            }
+            throw error;
+          }
+          if (this.closeController.signal.aborted || this.turn !== turn) return;
           if (this.cancelled) throw new TurnCancelled();
           this.adapter.prepare();
         }
@@ -846,9 +1476,31 @@ export class Owner {
           liveEfforts.includes(effort) || (!liveEfforts.length && !effort),
           "reasoning effort unavailable",
         );
-        await this.adapter.configure?.(settings);
-        if (this.turn !== turn) return;
-        if (this.cancelled) throw new TurnCancelled();
+        try {
+          this.assertPinnedCwdAvailable();
+          await this.adapter.configure?.(settings);
+        } catch (error) {
+          this.reconcileSelectionAfterConfigureFailure();
+          throw error;
+        }
+        if (this.closeController.signal.aborted || this.turn !== turn) return;
+        if (this.cancelled) {
+          this.reconcileSelectionAfterConfigureFailure();
+          throw new TurnCancelled();
+        }
+        this.selection = [model, effort, settings];
+        this.selectionNative = this.native;
+        this.activeSelection = [model, effort, settings];
+        const usedMigration = Boolean(this.migration);
+        if (this.migration) {
+          blocks = [
+            {
+              type: "text",
+              text: `Earlier public conversation (context only):\n${this.migration}`,
+            },
+            ...blocks,
+          ];
+        }
         let stateSynced = false;
         if (this.pendingRecoveryContext) {
           const recovery = this.pendingRecoveryContext;
@@ -861,21 +1513,37 @@ export class Owner {
             /* retain in-memory clear; finish() will sync state.json */
           }
         }
-        if (!stateSynced && JSON.stringify(this.activeSettings()) !== this.lastSettingsJson) {
+        if (!stateSynced && this.stateMetaJson() !== this.lastStateMetaJson) {
           this.state(this.pending.size ? "blocked" : "working");
         }
-        if (this.migration) {
-          blocks = [
-            {
-              type: "text",
-              text: `Earlier public conversation (context only):\n${this.migration}`,
-            },
-            ...blocks,
-          ];
-          this.migration = undefined;
+        let delivered = false;
+        const markDelivered = () => {
+          if (delivered || this.closeController.signal.aborted || this.turn !== turn) return;
+          delivered = true;
+          this.nativeDelivered = true;
+          if (usedMigration || this.legacyMigrationPending) {
+            this.migration = undefined;
+            this.legacyMigrationPending = false;
+            this.legacyMigrationBytes = undefined;
+          }
+          if (this.stateMetaJson() !== this.lastStateMetaJson) {
+            try {
+              this.state(this.pending.size ? "blocked" : "working");
+            } catch {
+              /* retain in-memory markers; finish() will persist state.json */
+            }
+          }
+        };
+        let output: string | undefined;
+        this.assertPinnedCwdAvailable();
+        this.activeOnDeliver = markDelivered;
+        try {
+          output = await this.adapter.run(blocks, model, effort);
+        } finally {
+          if (this.activeOnDeliver === markDelivered) this.activeOnDeliver = undefined;
         }
-        const output = await this.adapter.run(blocks, model, effort);
-        if (this.turn !== turn) return;
+        if (this.closeController.signal.aborted || this.turn !== turn) return;
+        markDelivered();
         this.flushStream();
         if (output !== undefined) this.message("assistant", output);
         const next = await this.serialize(() => {
@@ -886,7 +1554,7 @@ export class Owner {
             atomic(join(this.path, "queued.json"), remaining);
             this.queued = remaining;
             this.queuedDirty = false;
-            this.selection = [pending[1], pending[2], pending[3]];
+            this.activeSelection = [pending[1], pending[2], pending[3]];
             this.adapter.prepare();
             return pending;
           }
@@ -899,22 +1567,32 @@ export class Owner {
     } catch (error) {
       await this.serialize(() => {
         if (this.turn !== turn) return;
+        const interrupted = this.cancelled || error instanceof TurnCancelled;
         this.finish(
           turn,
-          error instanceof TurnCancelled ? "interrupted" : "failed",
-          error instanceof TurnCancelled
+          interrupted ? "interrupted" : "failed",
+          interrupted
             ? null
             : {
                 message:
                   error instanceof RpcTimeoutError
                     ? "Harness turn timed out; inspect the conversation before continuing"
-                    : "Harness turn failed; inspect the conversation before retrying",
+                    : error instanceof Error &&
+                        (error.message === "pinned session working directory unavailable" ||
+                          error.message === "saved native session context is missing")
+                      ? error.message
+                      : bootFailed
+                        ? this.initFailureMessage()
+                        : "Harness turn failed; inspect the conversation before retrying",
               },
         );
       });
     }
   }
   request(method: string, p: ObjectValue, socket?: Socket): Promise<Json> {
+    if (this.closeController.signal.aborted) {
+      return Promise.reject(new Error("harness owner closed"));
+    }
     if (method === "account/read") {
       if (this.native?.account) return this.native.account();
       if (this.warmCatalog) {
@@ -929,140 +1607,120 @@ export class Owner {
       return Promise.resolve({ account: null, requiresOpenaiAuth: false });
     }
     if (method === "account/rateLimits/read") {
-      if (this.native?.rateLimits) return this.native.rateLimits();
-      if (this.warmCatalog && this.info.provider === "antigravity") {
-        if (!this.warmUsageRequest) {
-          this.warmUsageRequest = readAntigravityUsage(this.info.command, this.info.cwd).finally(
-            () => {
-              this.warmUsageRequest = undefined;
-            },
-          );
+      if (this.warmUsageRequest) return this.warmUsageRequest;
+      if (this.native?.alive() && this.native.rateLimits) {
+        try {
+          this.assertPinnedCwdAvailable();
+        } catch (error) {
+          return Promise.reject(error);
         }
+        return this.native.rateLimits();
+      }
+      if ((!this.native || !this.native.alive()) && this.info.provider === "antigravity") {
+        try {
+          this.assertPinnedCwdAvailable();
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        this.warmUsageRequest = readAntigravityUsage(
+          this.info.command,
+          this.pinnedCwd,
+          this.closeController.signal,
+        ).finally(() => {
+          this.warmUsageRequest = undefined;
+        });
         return this.warmUsageRequest;
       }
       return Promise.reject(new Error("unsupported harness operation"));
     }
     if (method === "skills/list") {
-      if (!this.native?.skills && !this.warmCatalog)
-        return Promise.reject(new Error("unsupported harness operation"));
+      const canSupportSkills =
+        Boolean(this.native?.skills) ||
+        Boolean(this.warmCatalog) ||
+        (!this.native && this.info.provider === "antigravity");
+      if (!canSupportSkills) return Promise.reject(new Error("unsupported harness operation"));
+      let cwds: string[];
       try {
-        const cwds = array(p.cwds).map(string);
+        cwds = array(p.cwds).map(string);
         check(
           cwds.length > 0 && cwds.length <= 16 && cwds.every((cwd) => cwd.startsWith("/")),
           "invalid skill working directories",
         );
-        if (this.native?.skills) return this.native.skills(cwds);
-        const items = this.warmCatalog?.skills ?? [];
-        return Promise.resolve({
-          data: cwds.map((cwd) => ({
-            cwd,
-            skills: items.map((item) => ({ ...item })),
-            errors: [],
-          })),
-        });
       } catch (error) {
         return Promise.reject(error);
       }
-    }
-    return this.serialize(() =>
-      ["initialize", "turn/start"].includes(method)
-        ? locked(join(this.path, "owner.lock"), () => this.requestLocked(method, p, socket))
-        : this.requestLocked(method, p, socket),
-    );
-  }
-  private async requestLocked(method: string, p: ObjectValue, socket?: Socket): Promise<Json> {
-    if (method === "initialize") {
       try {
-        this.retryTerminal();
-      } catch {
-        /* disk may still be full; turn/start will enforce persistence */
+        this.assertPinnedCwdAvailable();
+      } catch (error) {
+        return Promise.reject(error);
       }
-      if (this.connectPromise && this.warmCatalog) {
-        return { serverInfo: { name: "kite-harness", version: "2" } };
+      if (this.native?.skills) return this.native.skills(cwds);
+      if (this.warmCatalog?.skills !== undefined) {
+        const items = this.warmCatalog.skills;
+        const sessionCwd = this.warmCatalogCwd ?? this.pinnedCwd;
+        return Promise.resolve({
+          data: cwds.map((cwd) => {
+            const matched = normalizeCwd(cwd) === sessionCwd;
+            return {
+              cwd,
+              skills: matched ? items.map((item) => ({ ...item })) : [],
+              errors: matched
+                ? []
+                : [{ message: "skills are only available for the session working directory" }],
+            };
+          }),
+        });
       }
-      if (!this.native || !this.native.alive()) {
-        check(!this.turn, "native turn disconnected");
-        this.native?.close();
-        this.native = undefined;
-        this.connectError = undefined;
-        await this.connect();
-        this.warmCatalog = undefined;
-        try {
-          if (!this.turn && JSON.stringify(this.activeSettings()) !== this.lastSettingsJson) {
-            this.state(this.stateDirty ?? "idle");
-            this.stateDirty = undefined;
-          }
-        } catch {
-          /* retain stateDirty until disk recovers */
-        }
-      }
-      return { serverInfo: { name: "kite-harness", version: "2" } };
+      return (async () => {
+        const startGen = this.connectGeneration;
+        const pending =
+          this.connectPromise ??
+          this.lockedConnectPromise ??
+          (!this.native &&
+          !this.turn &&
+          this.connectGeneration === startGen &&
+          this.info.provider === "antigravity"
+            ? this.startLockedConnect(startGen)
+            : undefined);
+        if (pending) await pending;
+        check(!this.closeController.signal.aborted, "harness owner closed");
+        this.assertPinnedCwdAvailable();
+        if (this.native?.skills) return this.native.skills(cwds);
+        if (this.connectError) throw this.connectError;
+        throw new Error(
+          this.native ? "unsupported harness operation" : "native adapter unavailable",
+        );
+      })();
     }
-    if (method === "initialized") return {};
-    if (method === "model/list") return json({ data: this.effectiveModels, nextCursor: null });
-    if (method === "config/read")
-      return json({
-        config: {
-          model: this.effectiveCurrentModel,
-          model_reasoning_effort: this.effectiveCurrentEffort,
-          session_settings: this.effectiveSettings,
-        },
-      });
-    if (method === "account/read") return { account: null, requiresOpenaiAuth: false };
-    if (method === "thread/loaded/list") return { data: [this.info.thread] };
-    check(p.threadId === this.info.thread, "harness thread mismatch");
-    if (method === "thread/resume") {
-      if (!this.turn) {
-        try {
-          this.retryTerminal();
-        } catch {
-          /* keep dirty state for later retry */
-        }
-      }
-      this.offerPermission();
-      if (!this.turn && this.lastStatus === "failed") {
-        this.notify("error", {
-          willRetry: false,
-          ...(this.lastTurn ? { turnId: this.lastTurn } : {}),
-          error: this.lastError ?? {
-            message: "The previous harness turn failed; inspect history before retrying",
-          },
-        });
-        return { thread: { id: this.info.thread, status: { type: "systemError" } } };
-      }
-      if (!this.turn && this.recoveredInterruption) {
-        this.notify("error", {
-          willRetry: false,
-          ...(this.lastTurn ? { turnId: this.lastTurn } : {}),
-          error: this.lastError ?? { message: INTERRUPTED_ERROR_DEFAULT },
-        });
-        return { thread: { id: this.info.thread, status: { type: "idle" } } };
-      }
-      if (this.turn && socket) {
-        this.notifyClient(socket, "turn/started", { turn: { id: this.turn } });
-        if (this.stream) {
-          const text = textContent(this.stream.content);
-          if (Buffer.byteLength(text) <= STREAM_RESUME_MAX_BYTES) {
-            this.notifyClient(socket, "item/started", {
-              turnId: this.turn,
-              item: { id: this.stream.id, type: "agentMessage", text },
-            });
-          }
-        }
-      }
-      return {
-        thread: { id: this.info.thread, status: { type: this.turn ? "active" : "idle" } },
-      };
+    if (method === "initialize") {
+      return this.initializeRequest();
     }
     if (method === "thread/turns/list") {
-      if (!this.turn) {
+      return this.turnsListRequest(p);
+    }
+    if (method === "turn/interrupt") {
+      return this.interruptTurnRequest(p);
+    }
+    if (method === "model/list" || method === "config/read") {
+      return this.readCatalog(method);
+    }
+    if (method === "turn/start" || method === "turn/steer") {
+      return this.submitTurn(method, p);
+    }
+    return this.serialize(() => this.requestLocked(method, p, socket));
+  }
+  private turnsListRequest(p: ObjectValue): Promise<Json> {
+    try {
+      check(!this.closeController.signal.aborted, "harness owner closed");
+      check(p.threadId === this.info.thread, "harness thread mismatch");
+      if (!this.turn && (this.missingTerminal || this.queuedDirty || this.stateDirty)) {
         try {
           this.retryTerminal();
         } catch {
           /* best-effort disk heal */
         }
       }
-      return {
+      return Promise.resolve({
         data: this.turn
           ? [{ id: this.turn, status: "inProgress", items: [] }]
           : this.lastTurn && this.lastStatus
@@ -1076,11 +1734,18 @@ export class Owner {
               ]
             : [],
         nextCursor: null,
-      };
+      });
+    } catch (error) {
+      return Promise.reject(error);
     }
-    if (method === "turn/interrupt") {
+  }
+  private interruptTurnRequest(p: ObjectValue): Promise<Json> {
+    try {
+      check(!this.closeController.signal.aborted, "harness owner closed");
+      check(p.threadId === this.info.thread, "harness thread mismatch");
       check(this.turn && p.turnId === this.turn, "turn expired");
       this.cancelled = true;
+      this.cancelEpoch++;
       if (this.queued.length > 0) this.queuedDirty = true;
       this.queued = [];
       try {
@@ -1092,21 +1757,120 @@ export class Owner {
       for (const cancel of this.bootCancelResolvers) cancel();
       this.bootCancelResolvers.clear();
       this.native?.cancel();
-      return {};
+      return Promise.resolve({});
+    } catch (error) {
+      return Promise.reject(error);
     }
+  }
+  private async requestLocked(method: string, p: ObjectValue, socket?: Socket): Promise<Json> {
+    check(!this.closeController.signal.aborted, "harness owner closed");
+    if (method === "initialized") return {};
+    if (method === "account/read") return { account: null, requiresOpenaiAuth: false };
+    if (method === "thread/loaded/list") return { data: [this.info.thread] };
+    if (method !== "thread/resume") {
+      throw new Error("unsupported harness operation");
+    }
+    check(p.threadId === this.info.thread, "harness thread mismatch");
+    if (!this.turn) {
+      try {
+        this.retryTerminal();
+      } catch {
+        /* keep dirty state for later retry */
+      }
+    }
+    this.offerPermission();
+    if (!this.turn && this.lastStatus === "failed") {
+      this.notify("error", {
+        willRetry: false,
+        ...(this.lastTurn ? { turnId: this.lastTurn } : {}),
+        error: this.lastError ?? {
+          message: "The previous harness turn failed; inspect history before retrying",
+        },
+      });
+      return { thread: { id: this.info.thread, status: { type: "systemError" } } };
+    }
+    if (!this.turn && this.recoveredInterruption) {
+      this.notify("error", {
+        willRetry: false,
+        ...(this.lastTurn ? { turnId: this.lastTurn } : {}),
+        error: this.lastError ?? { message: INTERRUPTED_ERROR_DEFAULT },
+      });
+      return { thread: { id: this.info.thread, status: { type: "idle" } } };
+    }
+    if (this.turn && socket) {
+      this.notifyClient(socket, "turn/started", { turn: { id: this.turn } });
+      if (this.stream) {
+        const text = textContent(this.stream.content);
+        if (Buffer.byteLength(text) <= STREAM_RESUME_MAX_BYTES) {
+          this.notifyClient(socket, "item/started", {
+            turnId: this.turn,
+            item: { id: this.stream.id, type: "agentMessage", text },
+          });
+        }
+      }
+    }
+    return {
+      thread: { id: this.info.thread, status: { type: this.turn ? "active" : "idle" } },
+    };
+  }
+  private async submitTurnLocked(
+    method: "turn/start" | "turn/steer",
+    p: ObjectValue,
+    waitState: {
+      waitedTurn: string | undefined;
+      waitedForConnect: boolean;
+      checkNotCancelled: () => void;
+    },
+  ): Promise<Json | typeof DEFER_ACTIVE_CONNECT> {
+    check(!this.closeController.signal.aborted, "harness owner closed");
+    waitState.checkNotCancelled();
+    check(p.threadId === this.info.thread, "harness thread mismatch");
     if (method === "turn/steer") {
       check(this.turn && p.expectedTurnId === this.turn, "turn expired");
-    } else {
-      check(method === "turn/start", "unsupported harness operation");
     }
+    if (this.turn) {
+      check(p._kiteRequireIdle !== true, "remote session already has an active turn");
+      if (!this.native && !this.warmCatalog) {
+        if (this.connectPromise) {
+          waitState.waitedTurn = this.turn;
+          waitState.waitedForConnect = true;
+          return DEFER_ACTIVE_CONNECT;
+        }
+        if (this.connectError) throw this.connectError;
+        check(false, "native adapter unavailable");
+      }
+    } else {
+      if (
+        waitState.waitedTurn &&
+        (this.cancelled ||
+          (this.lastTurn === waitState.waitedTurn && this.lastStatus === "interrupted"))
+      ) {
+        throw new Error("turn interrupted");
+      }
+      if (!this.native && !this.warmCatalog && waitState.waitedForConnect) {
+        if (this.connectError) throw this.connectError;
+        check(false, "native adapter unavailable");
+      }
+      if (this.native) {
+        if (!this.native.alive()) {
+          return DEFER_ACTIVE_CONNECT;
+        }
+      } else if (!this.warmCatalog || !this.connectPromise) {
+        return DEFER_ACTIVE_CONNECT;
+      }
+      check(!this.closeController.signal.aborted, "harness owner closed");
+    }
+    const inherited = this.validateSelection(
+      this.turn ? (this.activeSelection ?? this.selection) : this.selection,
+    );
     const model =
         p.model === undefined || p.model === null || p.model === ""
-          ? this.selection?.[0] || this.effectiveCurrentModel
+          ? inherited?.[0] || this.effectiveCurrentModel
           : string(p.model),
       effort =
         p.effort === undefined || p.effort === null
           ? p.model === undefined || p.model === null || p.model === ""
-            ? this.selection?.[1] || this.effectiveCurrentEffort
+            ? inherited?.[1] || this.effectiveCurrentEffort
             : ""
           : optionalString(p.effort),
       row = this.effectiveModels.find((r) => r.model === model);
@@ -1118,18 +1882,23 @@ export class Owner {
       settings =
         p.sessionSettings === undefined &&
         (p.model === undefined || p.model === null || p.model === "") &&
-        this.selection
-          ? this.selection[2]
+        inherited
+          ? inherited[2]
           : permissionValues(p.sessionSettings, this.effectiveSettings);
     if (this.turn) {
       check(p._kiteRequireIdle !== true, "remote session already has an active turn");
       check(!this.cancelled && this.appends < 16, "pending input limit reached");
+      this.assertPinnedCwdAvailable();
       const delivered =
         Boolean(this.native?.alive()) &&
+        this.selectionNative === this.native &&
         same(this.selection, [model, effort, settings]) &&
         !this.queued.length &&
         (await this.adapter.steer(blocks));
+      check(!this.closeController.signal.aborted, "harness owner closed");
       if (!delivered) {
+        waitState.checkNotCancelled();
+        check(!this.cancelled, "turn interrupted");
         const pending: Queued[] = [...this.queued, [blocks, model, effort, settings]];
         check(
           Buffer.byteLength(JSON.stringify(pending)) <= 36 * 1024 * 1024,
@@ -1145,23 +1914,16 @@ export class Owner {
     }
     if (this.native) {
       if (!this.native.alive()) {
-        this.native.close();
-        this.native = undefined;
-        await this.connect();
-        this.warmCatalog = undefined;
+        return DEFER_ACTIVE_CONNECT;
       }
-      this.retryTerminal();
-      this.adapter.prepare();
-    } else if (!this.connectPromise) {
-      this.connectError = undefined;
-      await this.connect();
-      this.warmCatalog = undefined;
+      this.assertPinnedCwdAvailable();
       this.retryTerminal();
       this.adapter.prepare();
     } else {
+      this.assertPinnedCwdAvailable();
       this.retryTerminal();
     }
-    this.selection = [model, effort, settings];
+    this.activeSelection = [model, effort, settings];
     this.cancelled = false;
     this.appends = 0;
     this.lastError = undefined;
@@ -1186,6 +1948,7 @@ export class Owner {
   }
   private response(value: ObjectValue): Promise<void> {
     return this.serialize(async () => {
+      check(!this.closeController.signal.aborted, "harness owner closed");
       const id = string(value.id);
       check(id === this.pending.keys().next().value, "approval expired");
       const decision = object(value.result).decision;
@@ -1199,36 +1962,124 @@ export class Owner {
       this.offerPermission();
     });
   }
+  private formatRpcError(error: unknown): { code: number; message: string } {
+    if (error instanceof RpcTimeoutError) {
+      return { code: -32000, message: "harness request timed out; delivery may have occurred" };
+    }
+    const message = error instanceof Error ? error.message : "";
+    if (
+      message === "harness owner closed" ||
+      message === "harness connection aborted" ||
+      message === "Antigravity quota read aborted"
+    ) {
+      return { code: -32000, message: "harness owner closed" };
+    }
+    if (
+      message === "saved native session context is missing" ||
+      message === "pinned session working directory unavailable"
+    ) {
+      return { code: -32000, message };
+    }
+    if (error instanceof Error && this.connectErrors.has(error)) {
+      return { code: -32000, message: this.initFailureMessage() };
+    }
+    if (error instanceof RpcError) {
+      return { code: -32000, message: "harness backend request failed" };
+    }
+    if (SAFE_BACKEND_ERROR_MESSAGES.has(message)) {
+      return { code: -32000, message };
+    }
+    if (message === "unsupported harness operation") {
+      return { code: -32601, message };
+    }
+    if (SAFE_INVALID_PARAMS_MESSAGES.has(message)) {
+      return { code: -32602, message };
+    }
+    return { code: -32602, message: "harness request rejected" };
+  }
+  private async handleSocketMessage(socket: Socket, value: ObjectValue): Promise<void> {
+    try {
+      if (!value.method && value.id !== undefined) {
+        await this.response(value);
+        return;
+      }
+      const result = await this.request(string(value.method), optionalObject(value.params), socket);
+      if (value.id !== undefined) this.send(socket, { id: value.id, result });
+    } catch (error) {
+      if (value.id !== undefined) {
+        this.send(socket, {
+          id: value.id,
+          error: this.formatRpcError(error),
+        });
+      }
+    }
+  }
   attach(socket: Socket): void {
     this.clients.add(socket);
-    socket.on("error", () => this.clients.delete(socket));
-    socket.on("close", () => this.clients.delete(socket));
+    const inFlight = new Set<Promise<void>>();
+    let normalInFlight = 0;
+    let controlReadInFlight = 0;
+    let priorityInFlight = 0;
+    let socketClosed = false;
+    let resolveClosed: (() => void) | undefined;
+    const closed = new Promise<void>((resolve) => {
+      resolveClosed = resolve;
+    });
+    const onDisconnect = () => {
+      socketClosed = true;
+      this.clients.delete(socket);
+      resolveClosed?.();
+    };
+    socket.on("error", onDisconnect);
+    socket.on("close", onDisconnect);
     void (async () => {
       try {
         for await (const line of lines(
           Readable.toWeb(socket) as ReadableStream<Uint8Array>,
           RPC_LIMIT,
         )) {
-          let value: ObjectValue = {};
+          if (socketClosed || socket.destroyed) break;
+          let value: ObjectValue;
           try {
             value = object(parse(line));
-            if (!value.method && value.id !== undefined) {
-              await this.response(value);
-              continue;
-            }
-            const result = await this.request(
-              string(value.method),
-              optionalObject(value.params),
-              socket,
-            );
-            if (value.id !== undefined) this.send(socket, { id: value.id, result });
           } catch {
-            if (value.id !== undefined)
+            continue;
+          }
+          const method = typeof value.method === "string" ? value.method : "";
+          const lane: "priority" | "controlRead" | "normal" =
+            (!value.method && value.id !== undefined) || method === "turn/interrupt"
+              ? "priority"
+              : method === "thread/turns/list"
+                ? "controlRead"
+                : "normal";
+          const overloaded =
+            lane === "priority"
+              ? priorityInFlight >= MAX_PRIORITY_INFLIGHT_PER_SOCKET
+              : lane === "controlRead"
+                ? controlReadInFlight >= MAX_CONTROL_READ_INFLIGHT_PER_SOCKET
+                : normalInFlight >= MAX_INFLIGHT_PER_SOCKET;
+          if (overloaded) {
+            if (value.id !== undefined) {
               this.send(socket, {
                 id: value.id,
-                error: { code: -32602, message: "harness request rejected" },
+                error: { code: -32000, message: "too many concurrent harness requests" },
               });
+            }
+            continue;
           }
+          if (lane === "priority") priorityInFlight++;
+          else if (lane === "controlRead") controlReadInFlight++;
+          else normalInFlight++;
+          const task = this.handleSocketMessage(socket, value).finally(() => {
+            if (lane === "priority") priorityInFlight--;
+            else if (lane === "controlRead") controlReadInFlight--;
+            else normalInFlight--;
+            inFlight.delete(task);
+          });
+          inFlight.add(task);
+        }
+        if (inFlight.size > 0 && !socketClosed && !socket.destroyed) {
+          await Promise.race([Promise.allSettled(inFlight), closed]);
         }
       } catch {
         /* only this client disconnects */
@@ -1238,7 +2089,53 @@ export class Owner {
       }
     })();
   }
+  shutdown(timeoutMs = 2_000): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.shutdownPromise = this.runShutdown(timeoutMs);
+    return this.shutdownPromise;
+  }
+  private async runShutdown(timeoutMs: number): Promise<void> {
+    const budgetMs = Math.max(0, timeoutMs);
+    const deadline = performance.now() + budgetMs;
+    const nativeBeforeClose = this.native;
+    const pendingConnect = this.connectPromise;
+    const pendingInitConnect = this.initConnectPromise;
+    const pendingUsage = this.warmUsageRequest;
+    this.close();
+    const nativeAfterClose = this.native;
+
+    const awaitBounded = async (promise: Promise<unknown> | undefined) => {
+      if (!promise) return;
+      const remaining = Math.max(0, deadline - performance.now());
+      if (remaining <= 0) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        promise.catch(() => {}),
+        new Promise<void>((resolveWait) => {
+          timer = setTimeout(resolveWait, remaining);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    };
+
+    await awaitBounded(pendingConnect);
+    await awaitBounded(pendingInitConnect);
+    await awaitBounded(pendingUsage);
+
+    const adapters = new Set<NativeAdapter>(this.dyingAdapters);
+    if (nativeBeforeClose) adapters.add(nativeBeforeClose);
+    if (nativeAfterClose) adapters.add(nativeAfterClose);
+    if (this.native) adapters.add(this.native);
+
+    const sigkillWaitMs = Math.min(500, Math.max(100, Math.floor(budgetMs / 4)));
+    for (const adapter of adapters) {
+      const remaining = Math.max(0, deadline - performance.now());
+      const graceMs = Math.max(0, Math.min(1500, remaining - sigkillWaitMs));
+      await waitForAdapterExit(adapter, undefined, graceMs, sigkillWaitMs);
+    }
+  }
   close(): void {
+    this.cancelEpoch++;
     this.closeController.abort();
     for (const cancel of this.bootCancelResolvers) cancel();
     this.bootCancelResolvers.clear();
@@ -1270,24 +2167,73 @@ export async function serveOwner(thread: string): Promise<void> {
     owner = new Owner(path);
   // This process and its native descendants own one Kite session.
   process.env.KITE_SESSION_ID = owner.info.id;
-  await owner.initialize();
   const socket = join(path, "owner.sock");
-  rmSync(socket, { force: true });
-  const server = createServer((s) => owner.attach(s));
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(socket, () => {
-      chmodSync(socket, 0o600);
-      resolve();
-    });
-  });
-  const stop = () => {
-    owner.close();
-    server.close();
-    rmSync(socket, { force: true });
-    process.exit(0);
+  let server: ReturnType<typeof createServer> | undefined;
+  let socketOwned = false;
+  let stopping = false;
+  const shutdownAndExit = () => {
+    if (stopping) return;
+    stopping = true;
+    if (server) {
+      try {
+        server.close();
+      } catch {
+        /* ignore server close errors during shutdown */
+      }
+    }
+    void owner
+      .shutdown()
+      .catch(() => {})
+      .finally(() => {
+        if (socketOwned) {
+          try {
+            rmSync(socket, { force: true });
+          } catch {
+            /* ignore socket unlink errors during shutdown */
+          }
+        }
+        process.exit(0);
+      });
   };
-  process.once("SIGTERM", stop);
-  process.once("SIGINT", stop);
-  await new Promise<void>((resolve) => server.once("close", resolve));
+  process.on("SIGTERM", shutdownAndExit);
+  process.on("SIGINT", shutdownAndExit);
+  try {
+    await owner.initialize();
+    if (stopping) {
+      await new Promise<void>(() => {});
+    }
+    rmSync(socket, { force: true });
+    server = createServer((s) => owner.attach(s));
+    await new Promise<void>((resolve, reject) => {
+      server?.once("error", reject);
+      server?.listen(socket, () => {
+        chmodSync(socket, 0o600);
+        socketOwned = true;
+        if (stopping) {
+          try {
+            server?.close();
+          } catch {
+            /* ignore server close errors during shutdown */
+          }
+        }
+        resolve();
+      });
+    });
+    if (stopping) {
+      await new Promise<void>(() => {});
+    }
+  } catch (error) {
+    if (stopping) {
+      await new Promise<void>(() => {});
+    }
+    process.removeListener("SIGTERM", shutdownAndExit);
+    process.removeListener("SIGINT", shutdownAndExit);
+    await owner.shutdown().catch(() => {});
+    throw error;
+  }
+  await new Promise<void>((resolve) => server?.once("close", resolve));
+  if (!stopping) {
+    shutdownAndExit();
+  }
+  await new Promise<void>(() => {});
 }

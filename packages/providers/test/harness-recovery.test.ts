@@ -2,10 +2,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -13,7 +15,7 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   array,
   type NativeAdapter,
@@ -24,21 +26,24 @@ import {
   type SessionRecord,
   string,
 } from "@kite/protocol";
-import { privateDir, sha256, sleep, startTicks } from "@kite/runtime";
+import { privateDir, sha256, sleep, startTicks, tryLock } from "@kite/runtime";
 import { historyTurn } from "../src/acp-history";
 import { inspectOwner, ownerPresent } from "../src/acp-owner";
-import { catalogRead, catalogWrite } from "../src/catalog";
+import { catalogRead, catalogWrite, stateDir } from "../src/catalog";
 import { sessionDelete } from "../src/deletion";
-import { harnessDirectory, migrationContext } from "../src/harness";
+import { harnessDirectory, migrationContext, pinnedHarnessCwd } from "../src/harness";
 import {
   formatRecoveryContextBlock,
+  hasMissingNativeContext,
   inspectHistoryTail,
+  isLegacyPreProtocol2State,
+  isValidProtocol2State,
   RECOVERY_CONTEXT_OPEN,
   readStateFile,
   recoverInterruptedHarness,
 } from "../src/harness-recovery";
 import { historyProjection, questionRecords } from "../src/history";
-import { notificationFacts } from "../src/lifecycle";
+import { managedLifecycleFact, notificationFacts } from "../src/lifecycle";
 import { promptForAntigravity } from "../src/native/antigravity";
 import { Dsh } from "../src/native/dsh";
 import { Owner } from "../src/owner";
@@ -1846,4 +1851,1490 @@ test("Enhancement 1 & 2 edge cases: cancel/close during configure() preserves re
   const repairedState = object(parse(readFileSync(statePath, "utf8")));
   expect(repairedState.status).toBe("done");
   expect(repairedState.recovery_context).toBeUndefined();
+});
+
+test("Round 4 P1-A: recoverInterruptedHarness preserves native_created, native_delivered, and legacy migration markers and infers conservatively on corrupt/missing state", async () => {
+  const historyPath = join(harnessDir, "history.jsonl");
+  const statePath = join(harnessDir, "state.json");
+
+  // 1. Protocol-2 session with native_created=true, native_delivered=true crashes mid-Turn-2, native.json is lost.
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      protocol: 2,
+      status: "working",
+      revision: 5,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "turn-crash-2",
+      native_created: true,
+      native_delivered: true,
+    }),
+  );
+  writeFileSync(
+    historyPath,
+    `${[
+      JSON.stringify({
+        id: "t1:task_started",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "t1", failed: false },
+      }),
+      JSON.stringify({
+        id: "t1:task_complete",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "t1", failed: false },
+      }),
+      JSON.stringify({
+        id: "turn-crash-2:task_started",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-crash-2", failed: false },
+      }),
+    ].join("\n")}\n`,
+  );
+
+  const recovered = await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(recovered.recovered).toBe(true);
+  const stateAfter = object(parse(readFileSync(statePath, "utf8")));
+  expect(stateAfter).toMatchObject({
+    protocol: 2,
+    status: "cancelled",
+    native_created: true,
+    native_delivered: true,
+  });
+
+  // Update pid/start_ticks to current process to inspect managedLifecycleFact: MUST stay persisted: false!
+  writeFileSync(
+    statePath,
+    JSON.stringify({ ...stateAfter, pid: process.pid, start_ticks: startTicks(process.pid) }),
+  );
+  expect((await managedLifecycleFact(record)).persisted).toBe(false);
+
+  // Reopen MUST fail closed instead of calling session/new!
+  const reopened = new Owner(harnessDir);
+  try {
+    await expect(reopened.initialize()).rejects.toThrow("saved native session context is missing");
+  } finally {
+    reopened.close();
+  }
+
+  // 2. Corrupt/missing state.json with a prior completed turn + unclosed turn in history.jsonl -> infers conservative true!
+  writeFileSync(statePath, "{corrupt");
+  appendFileSync(
+    historyPath,
+    `${JSON.stringify({
+      id: "turn-crash-3:task_started",
+      type: "event_msg",
+      payload: { type: "task_started", turn_id: "turn-crash-3", failed: false },
+    })}\n`,
+  );
+  await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(object(parse(readFileSync(statePath, "utf8")))).toMatchObject({
+    protocol: 2,
+    status: "cancelled",
+    native_created: true,
+    native_delivered: true,
+  });
+
+  // 3. Legacy migration pending with explicit native_created=false, native_delivered=false & legacy_migration_bytes preserved!
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      protocol: 2,
+      status: "working",
+      revision: 9,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "turn-leg-1",
+      native_created: false,
+      native_delivered: false,
+      legacy_migration_pending: true,
+      legacy_migration_bytes: 128,
+    }),
+  );
+  appendFileSync(
+    historyPath,
+    `${JSON.stringify({
+      id: "turn-leg-1:task_started",
+      type: "event_msg",
+      payload: { type: "task_started", turn_id: "turn-leg-1", failed: false },
+    })}\n`,
+  );
+  await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(object(parse(readFileSync(statePath, "utf8")))).toMatchObject({
+    protocol: 2,
+    status: "cancelled",
+    native_created: false,
+    native_delivered: false,
+    legacy_migration_pending: true,
+    legacy_migration_bytes: 128,
+  });
+
+  // 4. Round 5 P1-2 & P2-3: recoverInterruptedHarness preserves resolved_cwd and NEVER lets native.json.hasHistory=true clobber legacy_migration_pending/native_delivered=false!
+  writeFileSync(
+    join(harnessDir, "native.json"),
+    JSON.stringify({
+      sessionId: crypto.randomUUID(),
+      hasHistory: true,
+      restorable: true,
+      toolPermission: "turbo",
+    }),
+  );
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      protocol: 2,
+      status: "working",
+      revision: 12,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "turn-leg-2",
+      resolved_cwd: "/pinned/session/projA",
+      resolved_cwd_dev: "2049",
+      resolved_cwd_ino: "987654321",
+      native_created: true,
+      native_delivered: false,
+      legacy_migration_pending: true,
+      legacy_migration_bytes: 128,
+    }),
+  );
+  appendFileSync(
+    historyPath,
+    `${JSON.stringify({
+      id: "turn-leg-2:task_started",
+      type: "event_msg",
+      payload: { type: "task_started", turn_id: "turn-leg-2", failed: false },
+    })}\n`,
+  );
+  await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(object(parse(readFileSync(statePath, "utf8")))).toMatchObject({
+    protocol: 2,
+    status: "cancelled",
+    resolved_cwd: "/pinned/session/projA",
+    resolved_cwd_dev: "2049",
+    resolved_cwd_ino: "987654321",
+    native_created: true,
+    native_delivered: false,
+    legacy_migration_pending: true,
+    legacy_migration_bytes: 128,
+  });
+
+  // 5. Round 5 P1-1 edge case: crashed legacy protocol-1 session (no native.json, prior completed turn + active crash turn)
+  // repairs to protocol 2 WITH legacy_migration_pending + legacy_migration_bytes so Owner migrates cleanly instead of failing closed!
+  rmSync(join(harnessDir, "native.json"), { force: true });
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      protocol: 1,
+      status: "working",
+      revision: 3,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "turn-p1-crash",
+    }),
+  );
+  writeFileSync(
+    historyPath,
+    `${[
+      JSON.stringify({
+        id: "t1:task_started",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "t1", failed: false },
+      }),
+      JSON.stringify({
+        id: "t1:user",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "text", text: "LEGACY-P1-CRASHED-MIGRATION-CONTENT" }],
+        },
+      }),
+      JSON.stringify({
+        id: "t1:task_complete",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "t1", failed: false },
+      }),
+      JSON.stringify({
+        id: "turn-p1-crash:task_started",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-p1-crash", failed: false },
+      }),
+    ].join("\n")}\n`,
+  );
+  const preAbortedP1Size = statSync(historyPath).size;
+  const p1Recovered = await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(p1Recovered.recovered).toBe(true);
+  expect(object(parse(readFileSync(statePath, "utf8")))).toMatchObject({
+    protocol: 2,
+    status: "cancelled",
+    native_created: false,
+    native_delivered: false,
+    legacy_migration_pending: true,
+    legacy_migration_bytes: preAbortedP1Size,
+  });
+
+  const deliveredPrompts: string[] = [];
+  const p1Owner = new Owner(harnessDir);
+  p1Owner["connect"] = async () => {
+    const adapter: NativeAdapter = {
+      models: [
+        {
+          model: "gemini-pro",
+          displayName: "Gemini Pro",
+          description: "",
+          hidden: false,
+          isDefault: true,
+          inputModalities: ["text"],
+          supportedReasoningEfforts: [{ reasoningEffort: "low", description: "low" }],
+          defaultReasoningEffort: "low",
+        },
+      ],
+      currentModel: "gemini-pro",
+      currentEffort: "low",
+      settings: [],
+      alive: () => true,
+      prepare: () => {},
+      run: async (blocks: NativeBlock[]) => {
+        deliveredPrompts.push(
+          blocks
+            .filter((b): b is Extract<NativeBlock, { type: "text" }> => b.type === "text")
+            .map((b) => b.text)
+            .join("\n"),
+        );
+        return "migrated ok";
+      },
+      steer: async () => false,
+      approve: async () => {},
+      cancel: () => {},
+      close: () => {},
+    };
+    p1Owner["native"] = adapter;
+  };
+  try {
+    await p1Owner.initialize();
+    await p1Owner.request("turn/start", {
+      threadId: THREAD,
+      model: "gemini-pro",
+      effort: "low",
+      input: [{ type: "text", text: "after crashed protocol-1 recovery" }],
+    });
+    const deadline = performance.now() + 2000;
+    while (
+      object(parse(readFileSync(statePath, "utf8"))).status !== "done" &&
+      performance.now() < deadline
+    ) {
+      await sleep(15);
+    }
+    expect(object(parse(readFileSync(statePath, "utf8")))).toMatchObject({
+      status: "done",
+      native_delivered: true,
+    });
+    expect(object(parse(readFileSync(statePath, "utf8"))).legacy_migration_pending).toBeUndefined();
+    expect(deliveredPrompts.join("\n")).toContain("Earlier public conversation");
+    expect(deliveredPrompts.join("\n")).toContain("LEGACY-P1-CRASHED-MIGRATION-CONTENT");
+    expect(deliveredPrompts.join("\n")).toContain("after crashed protocol-1 recovery");
+  } finally {
+    p1Owner.close();
+  }
+
+  // 6. Round 6 P2-C (a): crashed legacy protocol-1 with discarded queued.json entry MUST exclude DISCARDED-UNSENT-QUEUE from legacy_migration_bytes / next prompt!
+  rmSync(join(harnessDir, "native.json"), { force: true });
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      protocol: 1,
+      status: "working",
+      revision: 6,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "turn-p1-queued-crash",
+    }),
+  );
+  writeFileSync(
+    historyPath,
+    `${[
+      JSON.stringify({
+        id: "t1:task_started",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "t1", failed: false },
+      }),
+      JSON.stringify({
+        id: "t1:user",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "text", text: "LEGACY-KEEP-BEFORE-QUEUED" }],
+        },
+      }),
+      JSON.stringify({
+        id: "t1:task_complete",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "t1", failed: false },
+      }),
+      JSON.stringify({
+        id: "turn-p1-queued-crash:task_started",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-p1-queued-crash", failed: false },
+      }),
+      JSON.stringify({
+        id: "turn-p1-queued-crash:user",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "text", text: "ACTIVE-TURN-DELIVERED" }],
+        },
+      }),
+      JSON.stringify({
+        id: "queued-msg-1",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "text", text: "DISCARDED-UNSENT-QUEUE" }],
+        },
+      }),
+    ].join("\n")}\n`,
+  );
+  // Real queued.json is an array of Queued tuples: [[blocks, model, effort, settings]].
+  writeFileSync(
+    join(harnessDir, "queued.json"),
+    JSON.stringify([[[{ type: "text", text: "DISCARDED-UNSENT-QUEUE" }], "gemini-pro", "low", {}]]),
+  );
+  const queuedRec = await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(queuedRec.recovered).toBe(true);
+  expect(queuedRec.discardedQueued).toBe(1);
+  const stateAfterQueuedRec = object(parse(readFileSync(statePath, "utf8")));
+  expect(stateAfterQueuedRec).toMatchObject({
+    protocol: 2,
+    status: "cancelled",
+    native_created: false,
+    native_delivered: false,
+    legacy_migration_pending: true,
+  });
+  const migratedSlice = migrationContext(
+    harnessDir,
+    Number(stateAfterQueuedRec.legacy_migration_bytes),
+  );
+  expect(migratedSlice).toContain("LEGACY-KEEP-BEFORE-QUEUED");
+  expect(migratedSlice).not.toContain("DISCARDED-UNSENT-QUEUE");
+
+  // 6b. Round 6 P2-C crash window: queued.json has ["DISCARDED-1", "DISCARDED-2"] where only "DISCARDED-1" reached legacy history.jsonl (no task_started) -> MUST still exclude "DISCARDED-1"!
+  rmSync(join(harnessDir, "native.json"), { force: true });
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      status: "working",
+      revision: 7,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "legacy-partial-queue",
+    }),
+  );
+  writeFileSync(
+    historyPath,
+    `${[
+      JSON.stringify({
+        id: "old-keep-1",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "text", text: "LEGACY-KEEP-PARTIAL-QUEUE" }],
+        },
+      }),
+      JSON.stringify({
+        id: "queued-partial-1",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "text", text: "DISCARDED-1" }],
+        },
+      }),
+    ].join("\n")}\n`,
+  );
+  writeFileSync(
+    join(harnessDir, "queued.json"),
+    JSON.stringify([
+      [[{ type: "text", text: "DISCARDED-1" }], "gemini-pro", "low", {}],
+      [[{ type: "text", text: "DISCARDED-2" }], "gemini-pro", "low", {}],
+    ]),
+  );
+  const partialQueueRec = await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(partialQueueRec.recovered).toBe(true);
+  expect(partialQueueRec.discardedQueued).toBe(2);
+  const stateAfterPartialQueue = object(parse(readFileSync(statePath, "utf8")));
+  expect(stateAfterPartialQueue).toMatchObject({
+    protocol: 2,
+    status: "cancelled",
+    native_created: false,
+    native_delivered: false,
+    legacy_migration_pending: true,
+  });
+  const partialMigrated = migrationContext(
+    harnessDir,
+    Number(stateAfterPartialQueue.legacy_migration_bytes),
+  );
+  expect(partialMigrated).toContain("LEGACY-KEEP-PARTIAL-QUEUE");
+  expect(partialMigrated).not.toContain("DISCARDED-1");
+  expect(partialMigrated).not.toContain("DISCARDED-2");
+
+  // 7. Round 6 P2-C (b): pre-protocol legacy state.json (no `protocol` field, commit 4a11675 format) recovers WITH legacy_migration_pending and delivers old context!
+  rmSync(join(harnessDir, "native.json"), { force: true });
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      status: "working",
+      revision: 2,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "legacy-no-proto-turn",
+    }),
+  );
+  writeFileSync(
+    historyPath,
+    `${[
+      JSON.stringify({
+        id: "old-u1",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "text", text: "PRE-PROTOCOL-LEGACY-USER" }],
+        },
+      }),
+      JSON.stringify({
+        id: "old-a1",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "text", text: "PRE-PROTOCOL-LEGACY-ASSISTANT" }],
+        },
+      }),
+    ].join("\n")}\n`,
+  );
+  const preProtoRec = await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(preProtoRec.recovered).toBe(true);
+  const preProtoState = object(parse(readFileSync(statePath, "utf8")));
+  expect(preProtoState).toMatchObject({
+    protocol: 2,
+    status: "cancelled",
+    native_created: false,
+    native_delivered: false,
+    legacy_migration_pending: true,
+  });
+  const preProtoPrompts: string[] = [];
+  const preProtoOwner = new Owner(harnessDir);
+  preProtoOwner["connect"] = async () => {
+    const adapter: NativeAdapter = {
+      models: [
+        {
+          model: "gemini-pro",
+          displayName: "Gemini Pro",
+          description: "",
+          hidden: false,
+          isDefault: true,
+          inputModalities: ["text"],
+          supportedReasoningEfforts: [{ reasoningEffort: "low", description: "low" }],
+          defaultReasoningEffort: "low",
+        },
+      ],
+      currentModel: "gemini-pro",
+      currentEffort: "low",
+      settings: [],
+      alive: () => true,
+      prepare: () => {},
+      run: async (blocks: NativeBlock[]) => {
+        preProtoPrompts.push(
+          blocks
+            .filter((b): b is Extract<NativeBlock, { type: "text" }> => b.type === "text")
+            .map((b) => b.text)
+            .join("\n"),
+        );
+        return "pre-proto ok";
+      },
+      steer: async () => false,
+      approve: async () => {},
+      cancel: () => {},
+      close: () => {},
+    };
+    preProtoOwner["native"] = adapter;
+  };
+  try {
+    await preProtoOwner.initialize();
+    await preProtoOwner.request("turn/start", {
+      threadId: THREAD,
+      model: "gemini-pro",
+      effort: "low",
+      input: [{ type: "text", text: "next turn after pre-protocol recovery" }],
+    });
+    const deadline = performance.now() + 2000;
+    while (
+      object(parse(readFileSync(statePath, "utf8"))).status !== "done" &&
+      performance.now() < deadline
+    ) {
+      await sleep(15);
+    }
+    expect(preProtoPrompts.join("\n")).toContain("Earlier public conversation");
+    expect(preProtoPrompts.join("\n")).toContain("PRE-PROTOCOL-LEGACY-USER");
+    expect(preProtoPrompts.join("\n")).toContain("PRE-PROTOCOL-LEGACY-ASSISTANT");
+  } finally {
+    preProtoOwner.close();
+  }
+
+  // 8. Round 6 P2-B in recovery: protocol-2 with stale native_created=false/native_delivered=false + completed turn + active crash repairs to true!
+  rmSync(join(harnessDir, "native.json"), { force: true });
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      protocol: 2,
+      status: "working",
+      revision: 8,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "turn-stale-false-2",
+      native_created: false,
+      native_delivered: false,
+    }),
+  );
+  writeFileSync(
+    historyPath,
+    `${[
+      JSON.stringify({
+        id: "t1:task_started",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "t1", failed: false },
+      }),
+      JSON.stringify({
+        id: "t1:task_complete",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "t1", failed: false },
+      }),
+      JSON.stringify({
+        id: "turn-stale-false-2:task_started",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-stale-false-2", failed: false },
+      }),
+    ].join("\n")}\n`,
+  );
+  await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(object(parse(readFileSync(statePath, "utf8")))).toMatchObject({
+    protocol: 2,
+    status: "cancelled",
+    native_created: true,
+    native_delivered: true,
+  });
+
+  // 9. Round 7 P1-4: write-ahead ordering — re-entry after crash right BEFORE queued.json clear (state.json already protocol 2)
+  // AND crash right BEFORE state.json write (protocol 1 + queued.json still intact) BOTH preserve exact legacy_migration_bytes without leaking DISCARDED-1!
+  rmSync(join(harnessDir, "native.json"), { force: true });
+  const keepLine = `${JSON.stringify({
+    id: "wa-keep-1",
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "user",
+      content: [{ type: "text", text: "WRITE-AHEAD-KEEP" }],
+    },
+  })}\n`;
+  const keepReply = `${JSON.stringify({
+    id: "wa-keep-2",
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "WRITE-AHEAD-REPLY" }],
+    },
+  })}\n`;
+  const discardedLine = `${JSON.stringify({
+    id: "wa-disc-1",
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "user",
+      content: [{ type: "text", text: "DISCARDED-1" }],
+    },
+  })}\n`;
+  const expectedSafeBytes = Buffer.byteLength(keepLine + keepReply);
+  // (a) Simulate crash right BEFORE state.json write (protocol 1 + dirty queued.json intact):
+  writeFileSync(historyPath, keepLine + keepReply + discardedLine);
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      protocol: 1,
+      status: "working",
+      revision: 4,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "wa-turn",
+    }),
+  );
+  writeFileSync(
+    join(harnessDir, "queued.json"),
+    JSON.stringify([[[{ type: "text", text: "DISCARDED-1" }], "gemini-pro", "low", {}]]),
+  );
+  await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  const waStateA = object(parse(readFileSync(statePath, "utf8")));
+  expect(waStateA.legacy_migration_pending).toBe(true);
+  expect(waStateA.legacy_migration_bytes).toBe(expectedSafeBytes);
+  expect(parse(readFileSync(join(harnessDir, "queued.json"), "utf8"))).toEqual([]);
+  // (b) Simulate crash right AFTER state.json write and BEFORE queued.json clear (re-add dirty queued.json on top of protocol-2 state):
+  writeFileSync(
+    join(harnessDir, "queued.json"),
+    JSON.stringify([[[{ type: "text", text: "DISCARDED-1" }], "gemini-pro", "low", {}]]),
+  );
+  await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  const waStateB = object(parse(readFileSync(statePath, "utf8")));
+  expect(waStateB.legacy_migration_pending).toBe(true);
+  expect(waStateB.legacy_migration_bytes).toBe(expectedSafeBytes);
+  expect(parse(readFileSync(join(harnessDir, "queued.json"), "utf8"))).toEqual([]);
+  const waMigrated = migrationContext(harnessDir, Number(waStateB.legacy_migration_bytes));
+  expect(waMigrated).toContain("WRITE-AHEAD-KEEP");
+  expect(waMigrated).toContain("WRITE-AHEAD-REPLY");
+  expect(waMigrated).not.toContain("DISCARDED-1");
+
+  // 10. Round 7 P2-3 (a): strict pre-protocol schema rejects { status: "bogus" } and fails closed on non-empty history!
+  expect(isLegacyPreProtocol2State({ status: "bogus" })).toBe(false);
+  expect(isLegacyPreProtocol2State({ status: "working" })).toBe(false);
+  expect(
+    isLegacyPreProtocol2State({
+      status: "working",
+      revision: 1,
+      pid: 123,
+      start_ticks: "456",
+      turn_id: null,
+    }),
+  ).toBe(true);
+  writeFileSync(statePath, JSON.stringify({ status: "bogus" }));
+  writeFileSync(historyPath, keepLine);
+  expect(hasMissingNativeContext(harnessDir, { status: "bogus" })).toBe(true);
+  await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(object(parse(readFileSync(statePath, "utf8")))).toMatchObject({
+    protocol: 2,
+    native_created: true,
+    native_delivered: true,
+  });
+  expect(object(parse(readFileSync(statePath, "utf8"))).legacy_migration_pending).toBeUndefined();
+  const bogusOwner = new Owner(harnessDir);
+  try {
+    await expect(bogusOwner.initialize()).rejects.toThrow(
+      "saved native session context is missing",
+    );
+  } finally {
+    bogusOwner.close();
+  }
+
+  // 11. Round 7 P2-3 (b): missing/corrupt state.json + message-only history.jsonl (no task_complete) + missing native.json MUST fail closed without session/new!
+  rmSync(statePath, { force: true });
+  writeFileSync(historyPath, keepLine + keepReply);
+  expect(hasMissingNativeContext(harnessDir, undefined)).toBe(true);
+  await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  const missingStateRepaired = object(parse(readFileSync(statePath, "utf8")));
+  expect(missingStateRepaired).toMatchObject({
+    protocol: 2,
+    native_created: true,
+    native_delivered: true,
+  });
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      ...missingStateRepaired,
+      pid: process.pid,
+      start_ticks: startTicks(process.pid),
+    }),
+  );
+  expect((await managedLifecycleFact(record)).persisted).toBe(false);
+  const missingStateOwner = new Owner(harnessDir);
+  try {
+    await expect(missingStateOwner.initialize()).rejects.toThrow(
+      "saved native session context is missing",
+    );
+  } finally {
+    missingStateOwner.close();
+  }
+
+  // 12. Round 7 P2-3 (c): duplicate "LEGACY-OK" in completed turn (with assistant reply) + unflushed queued.json ["LEGACY-OK"] MUST preserve completed turn!
+  const dupUser = `${JSON.stringify({
+    id: "dup-u1",
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "user",
+      content: [{ type: "text", text: "LEGACY-OK" }],
+    },
+  })}\n`;
+  const dupAssistant = `${JSON.stringify({
+    id: "dup-a1",
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "ANSWER-FOR-LEGACY-OK" }],
+    },
+  })}\n`;
+  writeFileSync(historyPath, dupUser + dupAssistant);
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      protocol: 1,
+      status: "working",
+      revision: 3,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "dup-turn",
+    }),
+  );
+  writeFileSync(
+    join(harnessDir, "queued.json"),
+    JSON.stringify([[[{ type: "text", text: "LEGACY-OK" }], "gemini-pro", "low", {}]]),
+  );
+  await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  const dupState = object(parse(readFileSync(statePath, "utf8")));
+  expect(dupState.legacy_migration_pending).toBe(true);
+  const dupMigrated = migrationContext(harnessDir, Number(dupState.legacy_migration_bytes));
+  expect(dupMigrated).toContain("LEGACY-OK");
+  expect(dupMigrated).toContain("ANSWER-FOR-LEGACY-OK");
+});
+
+test("Round 8 #4: recovery and missing-native-context handle single-no-LF, oldp2 assistant-only, p2corrupt partial state, and reentryAfterAbort", async () => {
+  const historyPath = join(harnessDir, "history.jsonl");
+  const statePath = join(harnessDir, "state.json");
+  const queuedPath = join(harnessDir, "queued.json");
+  const nativePath = join(harnessDir, "native.json");
+
+  // 1. single-no-LF: single valid message line WITHOUT trailing "\n" + missing state.json + missing native.json -> fails closed!
+  rmSync(statePath, { force: true });
+  rmSync(nativePath, { force: true });
+  rmSync(queuedPath, { force: true });
+  const singleNoLfLine = JSON.stringify({
+    id: "single-u1",
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "user",
+      content: [{ type: "text", text: "SINGLE-NO-LF-MESSAGE" }],
+    },
+  });
+  writeFileSync(historyPath, singleNoLfLine);
+  expect(hasMissingNativeContext(harnessDir, undefined)).toBe(true);
+  const singleNoLfOwner = new Owner(harnessDir);
+  let calledConnect = false;
+  singleNoLfOwner["connect"] = async () => {
+    calledConnect = true;
+  };
+  try {
+    await expect(singleNoLfOwner.initialize()).rejects.toThrow(
+      "saved native session context is missing",
+    );
+    expect(calledConnect).toBe(false);
+  } finally {
+    singleNoLfOwner.close();
+  }
+  // Recovery on single-no-LF MUST still mark native_created/native_delivered true even after truncating the non-LF tail!
+  await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(object(parse(readFileSync(statePath, "utf8")))).toMatchObject({
+    protocol: 2,
+    native_created: true,
+    native_delivered: true,
+  });
+  const afterSingleRecOwner = new Owner(harnessDir);
+  try {
+    await expect(afterSingleRecOwner.initialize()).rejects.toThrow(
+      "saved native session context is missing",
+    );
+  } finally {
+    afterSingleRecOwner.close();
+  }
+
+  // 2. oldp2: valid protocol-2 state (no native_created/native_delivered) + message-only history with assistant reply (no task_complete) + missing native.json!
+  rmSync(nativePath, { force: true });
+  const oldp2State = {
+    protocol: 2,
+    status: "idle",
+    revision: 4,
+    pid: process.pid,
+    start_ticks: startTicks(process.pid),
+    turn_id: null,
+  };
+  writeFileSync(statePath, JSON.stringify(oldp2State));
+  const oldp2History = [
+    JSON.stringify({
+      id: "oldp2-u1",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "text", text: "OLDP2-USER" }],
+      },
+    }),
+    JSON.stringify({
+      id: "oldp2-a1",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: "OLDP2-ASSISTANT-NO-TASK-COMPLETE" }],
+      },
+    }),
+  ].join("\n"); // also intentionally omit trailing LF to verify both together
+  writeFileSync(historyPath, oldp2History);
+  expect(hasMissingNativeContext(harnessDir, oldp2State)).toBe(true);
+  expect((await managedLifecycleFact(record)).persisted).toBe(false);
+  const oldp2Owner = new Owner(harnessDir);
+  try {
+    await expect(oldp2Owner.initialize()).rejects.toThrow(
+      "saved native session context is missing",
+    );
+  } finally {
+    oldp2Owner.close();
+  }
+
+  // 3. p2corrupt: partial { protocol: 2, status: "idle" } (missing revision/pid/start_ticks) + message history + missing native.json!
+  rmSync(nativePath, { force: true });
+  const p2CorruptState = { protocol: 2, status: "idle" };
+  expect(isValidProtocol2State(p2CorruptState)).toBe(false);
+  writeFileSync(statePath, JSON.stringify(p2CorruptState));
+  writeFileSync(historyPath, `${singleNoLfLine}\n`);
+  expect(hasMissingNativeContext(harnessDir, p2CorruptState)).toBe(true);
+  const p2CorruptOwnerBefore = new Owner(harnessDir);
+  try {
+    await expect(p2CorruptOwnerBefore.initialize()).rejects.toThrow(
+      "saved native session context is missing",
+    );
+  } finally {
+    p2CorruptOwnerBefore.close();
+  }
+  const p2CorruptRec = await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(p2CorruptRec.recovered).toBe(true);
+  const p2CorruptAfter = object(parse(readFileSync(statePath, "utf8")));
+  expect(p2CorruptAfter).toMatchObject({
+    protocol: 2,
+    native_created: true,
+    native_delivered: true,
+  });
+  expect(p2CorruptAfter.legacy_migration_pending).toBeUndefined();
+  const p2CorruptOwnerAfter = new Owner(harnessDir);
+  try {
+    await expect(p2CorruptOwnerAfter.initialize()).rejects.toThrow(
+      "saved native session context is missing",
+    );
+  } finally {
+    p2CorruptOwnerAfter.close();
+  }
+
+  // 4. reentryAfterAbort: protocol-1 state + before + task_started(unfinished) + active + DISCARDED-1 + assistant + task_aborted(unfinished) + dirty queued.json ["DISCARDED-1"]!
+  rmSync(nativePath, { force: true });
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      protocol: 1,
+      status: "working",
+      revision: 5,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "unfinished",
+    }),
+  );
+  const beforeLines = [
+    JSON.stringify({
+      id: "t0:task_started",
+      type: "event_msg",
+      payload: { type: "task_started", turn_id: "t0", failed: false },
+    }),
+    JSON.stringify({
+      id: "t0:user",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "text", text: "BEFORE-ABORTED-TURN" }],
+      },
+    }),
+    JSON.stringify({
+      id: "t0:assistant",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: "BEFORE-REPLY" }],
+      },
+    }),
+    JSON.stringify({
+      id: "t0:task_complete",
+      type: "event_msg",
+      payload: { type: "task_complete", turn_id: "t0", failed: false },
+    }),
+  ];
+  const abortedTurnLines = [
+    JSON.stringify({
+      id: "unfinished:task_started",
+      type: "event_msg",
+      payload: { type: "task_started", turn_id: "unfinished", failed: false },
+    }),
+    JSON.stringify({
+      id: "unfinished:user",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "text", text: "ACTIVE-UNFINISHED" }],
+      },
+    }),
+    JSON.stringify({
+      id: "q1",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "text", text: "DISCARDED-1" }],
+      },
+    }),
+    JSON.stringify({
+      id: "unfinished:assistant",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: "PARTIAL-ASSISTANT-INSIDE-ABORTED" }],
+      },
+    }),
+    JSON.stringify({
+      id: "unfinished:task_aborted",
+      type: "event_msg",
+      payload: {
+        type: "task_aborted",
+        turn_id: "unfinished",
+        failed: true,
+        error: { message: "interrupted" },
+      },
+    }),
+  ];
+  const expectedBeforeBytes = Buffer.byteLength(`${beforeLines.join("\n")}\n`);
+  writeFileSync(historyPath, `${[...beforeLines, ...abortedTurnLines].join("\n")}\n`);
+  writeFileSync(
+    queuedPath,
+    JSON.stringify([[[{ type: "text", text: "DISCARDED-1" }], "gemini-pro", "low", {}]]),
+  );
+
+  const reentryRec = await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(reentryRec.recovered).toBe(true);
+  expect(reentryRec.discardedQueued).toBe(1);
+  const reentryState = object(parse(readFileSync(statePath, "utf8")));
+  expect(reentryState).toMatchObject({
+    protocol: 2,
+    status: "cancelled",
+    native_created: false,
+    native_delivered: false,
+    legacy_migration_pending: true,
+    legacy_migration_bytes: expectedBeforeBytes,
+  });
+  expect(parse(readFileSync(queuedPath, "utf8"))).toEqual([]);
+  const reentryMigrated = migrationContext(harnessDir, Number(reentryState.legacy_migration_bytes));
+  expect(reentryMigrated).toContain("BEFORE-ABORTED-TURN");
+  expect(reentryMigrated).toContain("BEFORE-REPLY");
+  expect(reentryMigrated).not.toContain("DISCARDED-1");
+  expect(reentryMigrated).not.toContain("PARTIAL-ASSISTANT-INSIDE-ABORTED");
+});
+
+test("Round 9 P1-2, P1-3, P2-1, P2-2: recovery preserves malformed resolved_cwd*, persists missing-native after no-LF truncate, blocks failed-turn re-entry queue leak, and preserves partial p2 true markers", async () => {
+  const historyPath = join(harnessDir, "history.jsonl");
+  const statePath = join(harnessDir, "state.json");
+  const queuedPath = join(harnessDir, "queued.json");
+  const nativePath = join(harnessDir, "native.json");
+
+  // 1. P1-2: recoverInterruptedHarness MUST NOT scrub malformed resolved_cwd_birthtime_ns (or other malformed resolved_cwd* fields)!
+  const projA = join(root, "r9-p1-2-projA");
+  mkdirSync(projA, { recursive: true });
+  const stProjA = statSync(projA, { bigint: true });
+  writeFileSync(
+    nativePath,
+    JSON.stringify({
+      sessionId: crypto.randomUUID(),
+      hasHistory: true,
+      restorable: true,
+      toolPermission: "turbo",
+    }),
+  );
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      protocol: 2,
+      status: "working",
+      revision: 3,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "turn-corrupt-btime",
+      resolved_cwd: projA,
+      resolved_cwd_dev: stProjA.dev.toString(),
+      resolved_cwd_ino: stProjA.ino.toString(),
+      resolved_cwd_birthtime_ns: "corrupt-btime",
+      native_created: true,
+      native_delivered: true,
+    }),
+  );
+  writeFileSync(
+    historyPath,
+    `${JSON.stringify({
+      id: "turn-corrupt-btime:task_started",
+      type: "event_msg",
+      payload: { type: "task_started", turn_id: "turn-corrupt-btime", failed: false },
+    })}\n`,
+  );
+  const p12Rec = await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(p12Rec.recovered).toBe(true);
+  const p12State = object(parse(readFileSync(statePath, "utf8")));
+  expect(p12State.resolved_cwd).toBe(projA);
+  expect(p12State.resolved_cwd_birthtime_ns).toBe("corrupt-btime");
+  expect(() => pinnedHarnessCwd(record)).toThrow("pinned session working directory unavailable");
+  const p12Owner = new Owner(harnessDir);
+  try {
+    await expect(p12Owner.initialize()).rejects.toThrow(
+      "pinned session working directory unavailable",
+    );
+  } finally {
+    p12Owner.close();
+  }
+
+  // Also verify relative malformed resolved_cwd survives recovery without being overwritten from session.json.
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      protocol: 2,
+      status: "working",
+      revision: 4,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "turn-rel-cwd",
+      resolved_cwd: "relative/not-absolute",
+      native_created: true,
+      native_delivered: true,
+    }),
+  );
+  await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(object(parse(readFileSync(statePath, "utf8"))).resolved_cwd).toBe("relative/not-absolute");
+  expect(() => pinnedHarnessCwd(record)).toThrow("pinned session working directory unavailable");
+
+  // 2. P1-3: valid oldp2 idle state + missing native.json + no-LF assistant line -> truncation MUST persist native_created/native_delivered true!
+  rmSync(nativePath, { force: true });
+  rmSync(queuedPath, { force: true });
+  const oldp2IdleState = {
+    protocol: 2,
+    status: "idle",
+    revision: 6,
+    pid: process.pid,
+    start_ticks: startTicks(process.pid),
+    turn_id: null,
+  };
+  writeFileSync(statePath, JSON.stringify(oldp2IdleState));
+  const noLfAssistant = JSON.stringify({
+    id: "oldp2-no-lf-a1",
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "ASSISTANT-NO-LF-EVIDENCE" }],
+    },
+  });
+  writeFileSync(historyPath, noLfAssistant);
+  expect(hasMissingNativeContext(harnessDir, oldp2IdleState)).toBe(true);
+
+  const p13Rec = await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(p13Rec.recovered).toBe(true);
+  expect(p13Rec.truncatedBytes).toBeGreaterThan(0);
+  const p13State = object(parse(readFileSync(statePath, "utf8")));
+  expect(p13State).toMatchObject({
+    protocol: 2,
+    status: "idle",
+    native_created: true,
+    native_delivered: true,
+  });
+  expect(hasMissingNativeContext(harnessDir, p13State)).toBe(true);
+  const p13Owner = new Owner(harnessDir);
+  let p13Connected = false;
+  p13Owner["connect"] = async () => {
+    p13Connected = true;
+  };
+  try {
+    await expect(p13Owner.initialize()).rejects.toThrow("saved native session context is missing");
+    expect(p13Connected).toBe(false);
+  } finally {
+    p13Owner.close();
+  }
+
+  // 3. P2-1: protocol-1 failed turn re-entry after task_complete(failed=true) was appended before state.json write MUST NOT leak DISCARDED-1!
+  rmSync(nativePath, { force: true });
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      protocol: 1,
+      status: "failed",
+      revision: 7,
+      pid: 999999,
+      start_ticks: "dead-ticks",
+      turn_id: "failed-turn",
+    }),
+  );
+  const beforeFailedLines = [
+    JSON.stringify({
+      id: "bf0:task_started",
+      type: "event_msg",
+      payload: { type: "task_started", turn_id: "bf0", failed: false },
+    }),
+    JSON.stringify({
+      id: "bf0:user",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "text", text: "BEFORE-FAILED-TURN" }],
+      },
+    }),
+    JSON.stringify({
+      id: "bf0:assistant",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: "BEFORE-FAILED-REPLY" }],
+      },
+    }),
+    JSON.stringify({
+      id: "bf0:task_complete",
+      type: "event_msg",
+      payload: { type: "task_complete", turn_id: "bf0", failed: false },
+    }),
+  ];
+  const failedTurnLines = [
+    JSON.stringify({
+      id: "failed-turn:task_started",
+      type: "event_msg",
+      payload: { type: "task_started", turn_id: "failed-turn", failed: false },
+    }),
+    JSON.stringify({
+      id: "failed-turn:user",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "text", text: "ACTIVE-FAILED-PROMPT" }],
+      },
+    }),
+    JSON.stringify({
+      id: "q-failed-1",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "text", text: "DISCARDED-1" }],
+      },
+    }),
+    JSON.stringify({
+      id: "failed-turn:assistant",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: "PARTIAL-FAILED-ASSISTANT" }],
+      },
+    }),
+    JSON.stringify({
+      id: "failed-turn:task_complete",
+      type: "event_msg",
+      payload: {
+        type: "task_complete",
+        turn_id: "failed-turn",
+        failed: true,
+        error: { message: "previous failed turn" },
+      },
+    }),
+  ];
+  const expectedBeforeFailedBytes = Buffer.byteLength(`${beforeFailedLines.join("\n")}\n`);
+  writeFileSync(historyPath, `${[...beforeFailedLines, ...failedTurnLines].join("\n")}\n`);
+  writeFileSync(
+    queuedPath,
+    JSON.stringify([[[{ type: "text", text: "DISCARDED-1" }], "gemini-pro", "low", {}]]),
+  );
+
+  const p21Rec = await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(p21Rec.recovered).toBe(true);
+  expect(p21Rec.discardedQueued).toBe(1);
+  const p21State = object(parse(readFileSync(statePath, "utf8")));
+  expect(p21State).toMatchObject({
+    protocol: 2,
+    status: "failed",
+    native_created: false,
+    native_delivered: false,
+    legacy_migration_pending: true,
+    legacy_migration_bytes: expectedBeforeFailedBytes,
+  });
+  expect(parse(readFileSync(queuedPath, "utf8"))).toEqual([]);
+  const p21Migrated = migrationContext(harnessDir, Number(p21State.legacy_migration_bytes));
+  expect(p21Migrated).toContain("BEFORE-FAILED-TURN");
+  expect(p21Migrated).toContain("BEFORE-FAILED-REPLY");
+  expect(p21Migrated).not.toContain("DISCARDED-1");
+  expect(p21Migrated).not.toContain("PARTIAL-FAILED-ASSISTANT");
+
+  // Verify the actual Turn 1 prompt delivered by Owner preserves BEFORE-FAILED-TURN and excludes DISCARDED-1!
+  const p21Delivered: string[] = [];
+  const p21Owner = new Owner(harnessDir);
+  p21Owner["connect"] = async () => {
+    const adapter: NativeAdapter = {
+      models: [
+        {
+          model: "gemini-pro",
+          displayName: "Gemini Pro",
+          description: "",
+          hidden: false,
+          isDefault: true,
+          inputModalities: ["text"],
+          supportedReasoningEfforts: [{ reasoningEffort: "low", description: "low" }],
+          defaultReasoningEffort: "low",
+        },
+      ],
+      currentModel: "gemini-pro",
+      currentEffort: "low",
+      settings: [],
+      alive: () => true,
+      prepare: () => {},
+      run: async (blocks: NativeBlock[]) => {
+        p21Delivered.push(
+          blocks
+            .filter((b): b is Extract<NativeBlock, { type: "text" }> => b.type === "text")
+            .map((b) => b.text)
+            .join("\n"),
+        );
+        return undefined;
+      },
+      steer: async () => false,
+      approve: async () => {},
+      cancel: () => {},
+      close: () => {},
+    };
+    p21Owner["native"] = adapter;
+  };
+  try {
+    await p21Owner.initialize();
+    await p21Owner.request("turn/start", {
+      threadId: THREAD,
+      model: "gemini-pro",
+      effort: "low",
+      input: [{ type: "text", text: "NEXT-TURN-AFTER-FAILED-REENTRY" }],
+    });
+    const deadline = Date.now() + 2000;
+    while (p21Delivered.length === 0 && Date.now() < deadline) await sleep(10);
+    expect(p21Delivered).toHaveLength(1);
+    expect(p21Delivered[0]).toContain("BEFORE-FAILED-TURN");
+    expect(p21Delivered[0]).toContain("NEXT-TURN-AFTER-FAILED-REENTRY");
+    expect(p21Delivered[0]).not.toContain("DISCARDED-1");
+    expect(p21Delivered[0]).not.toContain("PARTIAL-FAILED-ASSISTANT");
+  } finally {
+    await p21Owner.shutdown();
+  }
+
+  // 4. P2-2: partial/malformed { protocol: 2, native_created: false, native_delivered: true } + NO history.jsonl + NO native.json MUST fail closed before & after recovery!
+  rmSync(nativePath, { force: true });
+  rmSync(historyPath, { force: true });
+  rmSync(queuedPath, { force: true });
+  const partialTrueState = {
+    protocol: 2,
+    native_created: false,
+    native_delivered: true,
+  };
+  writeFileSync(statePath, JSON.stringify(partialTrueState));
+  expect(isValidProtocol2State(partialTrueState)).toBe(false);
+  expect(hasMissingNativeContext(harnessDir, partialTrueState)).toBe(true);
+
+  const p22OwnerBefore = new Owner(harnessDir);
+  let p22ConnectedBefore = false;
+  p22OwnerBefore["connect"] = async () => {
+    p22ConnectedBefore = true;
+  };
+  try {
+    await expect(p22OwnerBefore.initialize()).rejects.toThrow(
+      "saved native session context is missing",
+    );
+    expect(p22ConnectedBefore).toBe(false);
+  } finally {
+    p22OwnerBefore.close();
+  }
+
+  const p22Rec = await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  expect(p22Rec.recovered).toBe(true);
+  const p22After = object(parse(readFileSync(statePath, "utf8")));
+  expect(p22After).toMatchObject({
+    protocol: 2,
+    native_created: true,
+    native_delivered: true,
+  });
+  expect(hasMissingNativeContext(harnessDir, p22After)).toBe(true);
+
+  const p22OwnerAfter = new Owner(harnessDir);
+  let p22ConnectedAfter = false;
+  p22OwnerAfter["connect"] = async () => {
+    p22ConnectedAfter = true;
+  };
+  try {
+    await expect(p22OwnerAfter.initialize()).rejects.toThrow(
+      "saved native session context is missing",
+    );
+    expect(p22ConnectedAfter).toBe(false);
+  } finally {
+    p22OwnerAfter.close();
+  }
+});
+
+test("Round 10 P1-3 write-ahead: missing-native protection is persisted to state.json STRICTLY BEFORE truncating history.jsonl (EACCES + SIGKILL after truncate)", async () => {
+  const historyPath = join(harnessDir, "history.jsonl");
+  const statePath = join(harnessDir, "state.json");
+  const queuedPath = join(harnessDir, "queued.json");
+  const nativePath = join(harnessDir, "native.json");
+
+  const noLfAssistant = JSON.stringify({
+    id: "r10-no-lf-a1",
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "ASSISTANT-NO-LF-WRITE-AHEAD" }],
+    },
+  });
+  const oldp2IdleState = {
+    protocol: 2,
+    status: "idle",
+    revision: 8,
+    pid: process.pid,
+    start_ticks: startTicks(process.pid),
+    turn_id: null,
+  };
+
+  // 1. EACCES on state.json write (chmod 0o500): recoverInterruptedHarness MUST fail BEFORE truncating history.jsonl!
+  if (process.getuid?.() !== 0) {
+    rmSync(nativePath, { force: true });
+    rmSync(queuedPath, { force: true });
+    writeFileSync(statePath, JSON.stringify(oldp2IdleState));
+    writeFileSync(historyPath, noLfAssistant);
+    expect(hasMissingNativeContext(harnessDir, oldp2IdleState)).toBe(true);
+
+    chmodSync(harnessDir, 0o500);
+    try {
+      await expect(
+        recoverInterruptedHarness(harnessDir, readStateFile(harnessDir)),
+      ).rejects.toThrow();
+    } finally {
+      chmodSync(harnessDir, 0o700);
+    }
+
+    // history.jsonl MUST remain untouched (not truncated) and missing-native detection MUST stay true!
+    expect(readFileSync(historyPath, "utf8")).toBe(noLfAssistant);
+    expect(hasMissingNativeContext(harnessDir, readStateFile(harnessDir).value)).toBe(true);
+
+    // Same EACCES guarantee for single-no-LF with missing state.json!
+    rmSync(statePath, { force: true });
+    writeFileSync(historyPath, noLfAssistant);
+    chmodSync(harnessDir, 0o500);
+    try {
+      await expect(
+        recoverInterruptedHarness(harnessDir, readStateFile(harnessDir)),
+      ).rejects.toThrow();
+    } finally {
+      chmodSync(harnessDir, 0o700);
+    }
+    expect(readFileSync(historyPath, "utf8")).toBe(noLfAssistant);
+    expect(existsSync(statePath)).toBe(false);
+    expect(hasMissingNativeContext(harnessDir, undefined)).toBe(true);
+  }
+
+  // 2. Real SIGKILL right after ftruncateSync (paused on invalidateQuestionCache's lock):
+  // state.json MUST ALREADY contain native_created=true & native_delivered=true on disk!
+  rmSync(nativePath, { force: true });
+  rmSync(queuedPath, { force: true });
+  writeFileSync(statePath, JSON.stringify(oldp2IdleState));
+  writeFileSync(historyPath, noLfAssistant);
+  expect(hasMissingNativeContext(harnessDir, oldp2IdleState)).toBe(true);
+
+  const cacheFile = join(
+    privateDir(join(stateDir(), "history")),
+    `${sha256(realpathSync(historyPath))}.json`,
+  );
+  const releaseCacheLock = tryLock(`${cacheFile}.lock`);
+  expect(releaseCacheLock).toBeDefined();
+
+  const recoveryModule = resolve("packages/providers/src/harness-recovery.ts");
+  let child: Bun.Subprocess | undefined;
+  try {
+    child = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `import { recoverInterruptedHarness, readStateFile } from ${JSON.stringify(recoveryModule)};
+         await recoverInterruptedHarness(process.argv[1], readStateFile(process.argv[1]));`,
+        harnessDir,
+      ],
+      {
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          HOME: root,
+          KITE_HARNESS_STATE_DIR: join(root, "harnesses"),
+        },
+      },
+    );
+
+    // Wait until ftruncateSync has completed (history.jsonl shrunk to 0) while child is paused on cache lock!
+    const deadline = Date.now() + 5000;
+    while (statSync(historyPath).size > 0 && Date.now() < deadline) {
+      await sleep(10);
+    }
+    expect(statSync(historyPath).size).toBe(0);
+
+    // Kill the recovery process mid-flight right after truncateSync, BEFORE invalidateQuestionCache finishes!
+    child.kill("SIGKILL");
+    await child.exited;
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+    releaseCacheLock?.();
+  }
+
+  // Even after SIGKILL right after ftruncateSync, state.json ALREADY has missing-native protection on disk!
+  const midCrashState = object(parse(readFileSync(statePath, "utf8")));
+  expect(midCrashState).toMatchObject({
+    protocol: 2,
+    status: "idle",
+    revision: 9,
+    native_created: true,
+    native_delivered: true,
+  });
+  expect(hasMissingNativeContext(harnessDir, midCrashState)).toBe(true);
+
+  // Re-running recovery and cold Owner.initialize() MUST stay fail-closed with zero session/new!
+  await recoverInterruptedHarness(harnessDir, readStateFile(harnessDir));
+  const postReentryState = object(parse(readFileSync(statePath, "utf8")));
+  expect(postReentryState).toMatchObject({
+    protocol: 2,
+    native_created: true,
+    native_delivered: true,
+  });
+  expect(hasMissingNativeContext(harnessDir, postReentryState)).toBe(true);
+
+  const ownerAfterSigkill = new Owner(harnessDir);
+  let connectedAfterSigkill = false;
+  ownerAfterSigkill["connect"] = async () => {
+    connectedAfterSigkill = true;
+  };
+  try {
+    await expect(ownerAfterSigkill.initialize()).rejects.toThrow(
+      "saved native session context is missing",
+    );
+    expect(connectedAfterSigkill).toBe(false);
+  } finally {
+    ownerAfterSigkill.close();
+  }
 });

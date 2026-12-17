@@ -1,3 +1,4 @@
+import { lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import {
   array,
@@ -36,6 +37,7 @@ import { listening, optionalObject, requirePrivateSocket } from "@kite/runtime/s
 import type { AcpRepository, KiteAcpOptions } from "./acp";
 import {
   type AcpBackend,
+  type CwdStatus,
   connectBackend,
   selectModel,
   verifyRevision,
@@ -68,6 +70,12 @@ import {
 } from "./acp-state";
 import { backendRpc } from "./codex";
 import { sessionDelete } from "./deletion";
+import { pinnedHarnessCwd } from "./harness";
+import {
+  capturePinnedCwdIdentity,
+  type PinnedCwdIdentity,
+  verifyPinnedCwdIdentity,
+} from "./harness-recovery";
 import { releaseRemoteSession } from "./lifecycle";
 
 const MAX_ACTIVE_TURNS = 32;
@@ -98,6 +106,8 @@ type PendingInteraction = DelegatedInteraction | ParentQuestion | ParentApproval
 
 interface Turn {
   record: SessionRecord;
+  cwd: string;
+  pinnedIdentity?: PinnedCwdIdentity;
   selected: SelectedModel;
   policy: SessionDelegation["policy"];
   commands: string[];
@@ -190,19 +200,128 @@ export class AcpControl {
     check(this.observable(row), `session provider "${row.provider}" is not supported by ACP`);
     return row;
   }
+  private inspectRecordCwd(record: SessionRecord): CwdStatus & {
+    pinned?: PinnedCwdIdentity;
+    identityValid: boolean;
+  } {
+    let pinned: PinnedCwdIdentity | undefined;
+    try {
+      pinned = pinnedHarnessCwd(record);
+    } catch {
+      const inspectedRaw = this.paths.inspectCwd(record.cwd);
+      return {
+        cwd: record.cwd ?? "",
+        cwdExists: false,
+        inWorkspace: false,
+        lexicalInWorkspace: inspectedRaw.lexicalInWorkspace,
+        pinned: { cwd: record.cwd ?? "" },
+        identityValid: false,
+      };
+    }
+    if (!pinned) {
+      return { ...this.paths.inspectCwd(record.cwd), identityValid: true };
+    }
+    let identityValid = true;
+    try {
+      verifyPinnedCwdIdentity(pinned);
+    } catch {
+      identityValid = false;
+    }
+    const inspected = this.paths.inspectCwd(pinned.cwd);
+    if (!identityValid) {
+      return {
+        cwd: pinned.cwd,
+        cwdExists: false,
+        inWorkspace: false,
+        lexicalInWorkspace: inspected.lexicalInWorkspace,
+        pinned,
+        identityValid: false,
+      };
+    }
+    return {
+      ...inspected,
+      pinned,
+      identityValid: true,
+    };
+  }
+  private resolveWriteRecordCwd(record: SessionRecord): string {
+    const pinned = pinnedHarnessCwd(record);
+    if (!pinned) {
+      return this.paths.cwd(string(record.cwd));
+    }
+    verifyPinnedCwdIdentity(pinned);
+    if (record.cwd) {
+      let currentReal: string;
+      try {
+        currentReal = realpathSync(record.cwd);
+      } catch {
+        throw new Error("session working directory diverged from pinned harness cwd");
+      }
+      check(
+        currentReal === pinned.cwd,
+        "session working directory diverged from pinned harness cwd",
+      );
+    }
+    return this.paths.cwd(pinned.cwd);
+  }
+  verifyRecordWriteCwd(record: SessionRecord, expectedCwd?: string): string {
+    const verified = this.resolveWriteRecordCwd(record);
+    if (expectedCwd !== undefined) {
+      check(verified === expectedCwd, "session working directory diverged from pinned harness cwd");
+    }
+    return verified;
+  }
+  private strictApprovalCwdMatches(rawCwd: unknown, turn: Turn): boolean {
+    if (typeof rawCwd !== "string" || !rawCwd) return false;
+    try {
+      const pinned = pinnedHarnessCwd(turn.record) ?? turn.pinnedIdentity;
+      if (pinned) {
+        if (pinned.cwd !== turn.cwd) return false;
+        verifyPinnedCwdIdentity(pinned);
+      } else {
+        verifyPinnedCwdIdentity(turn.cwd);
+      }
+      const resolvedRaw = realpathSync(rawCwd);
+      if (resolvedRaw !== turn.cwd) return false;
+      const st = lstatSync(resolvedRaw, { bigint: true });
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+      if (pinned?.dev !== undefined && pinned.ino !== undefined) {
+        if (st.dev.toString() !== pinned.dev || st.ino.toString() !== pinned.ino) return false;
+      }
+      if (pinned?.birthtimeNs !== undefined) {
+        if (
+          typeof st.birthtimeNs !== "bigint" ||
+          st.birthtimeNs <= 0n ||
+          st.birthtimeNs.toString() !== pinned.birthtimeNs
+        ) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
   private async executableRecord(id: string): Promise<SessionRecord> {
     const row = await this.observableRecord(id);
-    const cwdInfo = this.paths.inspectCwd(row.cwd);
-    check(cwdInfo.cwdExists, `session working directory does not exist: ${row.cwd || "(empty)"}`);
+    const cwdInfo = this.inspectRecordCwd(row);
+    if (cwdInfo.pinned) {
+      check(cwdInfo.identityValid, "pinned session working directory unavailable");
+    }
+    check(
+      cwdInfo.cwdExists,
+      `session working directory does not exist: ${cwdInfo.cwd || row.cwd || "(empty)"}`,
+    );
     check(
       cwdInfo.inWorkspace,
       `session working directory is outside configured workspaces: ${cwdInfo.cwd} (allowed roots: ${this.paths.configuredRoots().join(", ")})`,
     );
+    this.resolveWriteRecordCwd(row);
     return row;
   }
   private async releasableRecord(id: string): Promise<SessionRecord> {
     const row = await this.observableRecord(id);
-    const cwdInfo = this.paths.inspectCwd(row.cwd);
+    const cwdInfo = this.inspectRecordCwd(row);
     check(
       cwdInfo.inWorkspace || (!cwdInfo.cwdExists && cwdInfo.lexicalInWorkspace),
       `session working directory is outside configured workspaces: ${cwdInfo.cwd || "(empty)"} (allowed roots: ${this.paths.configuredRoots().join(", ")})`,
@@ -241,7 +360,7 @@ export class AcpControl {
         : delegatedInteraction(record, this.directory())
       : followUp;
     const select = turn?.id ? turn.selected : (last?.selection ?? record.acp_selection ?? {});
-    const cwdInfo = this.paths.inspectCwd(record.cwd);
+    const cwdInfo = this.inspectRecordCwd(record);
     const state = {
       sessionId: record.id,
       cwd: cwdInfo.cwd,
@@ -282,15 +401,22 @@ export class AcpControl {
     return release;
   }
 
-  async claimLegacy(record: SessionRecord): Promise<Release> {
+  async claimLegacy(record: SessionRecord): Promise<{ release: Release; cwd: string }> {
     const unlock = this.sessionLease(record.id);
+    let releaseWork: Release | undefined;
     try {
-      const releaseWork = await this.workLease(record, "strict");
-      return () => {
-        releaseWork();
-        unlock();
+      const cwdBefore = this.resolveWriteRecordCwd(record);
+      releaseWork = await this.workLease(record, "strict");
+      const cwdAfter = this.verifyRecordWriteCwd(record, cwdBefore);
+      return {
+        cwd: cwdAfter,
+        release: () => {
+          releaseWork?.();
+          unlock();
+        },
       };
     } catch (error) {
+      releaseWork?.();
       unlock();
       throw error;
     }
@@ -301,7 +427,7 @@ export class AcpControl {
     policy: SessionDelegation["policy"],
   ): Promise<Release> {
     const isolated = policy === "isolated_auto";
-    const cwd = this.paths.cwd(string(record.cwd));
+    const cwd = this.resolveWriteRecordCwd(record);
     // A delegated manual review is handled by the parent over ACP. It does
     // not depend on a user client or a notification service on this host.
     if (policy === "human_in_the_loop" && !record.delegation?.parent) {
@@ -345,7 +471,13 @@ export class AcpControl {
         if (row.id === record.id || !row.cwd) continue;
         let other: string;
         try {
-          other = this.paths.cwd(row.cwd);
+          let otherCwd: string | undefined;
+          try {
+            otherCwd = pinnedHarnessCwd(row)?.cwd;
+          } catch {
+            otherCwd = row.cwd;
+          }
+          other = this.paths.cwd(otherCwd ?? row.cwd);
         } catch {
           continue;
         }
@@ -503,7 +635,7 @@ export class AcpControl {
     for (let offset = start; offset < end; offset += 8) {
       const page = await Promise.all(
         rows.slice(offset, Math.min(offset + 8, end)).map(async (row) => {
-          const cwdInfo = this.paths.inspectCwd(row.cwd);
+          const cwdInfo = this.inspectRecordCwd(row);
           const [status, git] = await Promise.all([
             this.snapshot(row).catch(() => undefined),
             cwdInfo.cwdExists && cwdInfo.inWorkspace
@@ -789,7 +921,7 @@ export class AcpControl {
       const accepted =
         turn.policy === "strict" &&
         message.method === "item/commandExecution/requestApproval" &&
-        rawCwd === turn.record.cwd &&
+        this.strictApprovalCwdMatches(rawCwd, turn) &&
         typeof params.command === "string" &&
         turn.commands.includes(params.command) &&
         !turn.cancelRequested;
@@ -1010,8 +1142,9 @@ export class AcpControl {
         policy !== "auto" || basePolicy === "auto" || basePolicy === "isolated_auto",
         'session cannot escalate to "auto" policy from a non-automatic delegation',
       );
-      const cwd = this.paths.cwd(string(record.cwd));
+      const cwd = this.resolveWriteRecordCwd(record);
       work = await this.workLease(record, policy);
+      this.verifyRecordWriteCwd(record, cwd);
       await verifyRevision(cwd, params.expectedRevision);
       const status = await this.ownerStatus(record);
       check(!isActive(status.state), "remote session already has an active turn");
@@ -1035,8 +1168,11 @@ export class AcpControl {
           .trim(),
         16 * 1024,
       );
+      const pinnedIdentity = pinnedHarnessCwd(record) ?? capturePinnedCwdIdentity(cwd);
       const current: Turn = {
         record,
+        cwd,
+        ...(pinnedIdentity ? { pinnedIdentity } : {}),
         policy,
         commands,
         userText,
@@ -1080,6 +1216,7 @@ export class AcpControl {
         record.provider === "codex" && policy === "auto" ? "never" : undefined;
       check(!signal.aborted, "connection closed before submitting");
       check(!current.cancelRequested, "submission cancelled before delivery");
+      this.verifyRecordWriteCwd(record, cwd);
       // Serialize against the actual owner, including clients outside the gateway.
       const ack = object(
         object(

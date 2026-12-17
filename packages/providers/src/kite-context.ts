@@ -160,32 +160,178 @@ export function kiteMcpServers(
 
 function defaultCustomizationsDisabled(command: readonly string[] | undefined): boolean {
   if (!command) return false;
+  let disabled = false;
   for (let i = 0; i < command.length; i++) {
-    const arg = command[i];
-    if (arg === "--include-default-customizations=false") return true;
-    if (arg === "--include-default-customizations" && command[i + 1] === "false") return true;
+    const arg = command[i] ?? "";
+    if (arg === "--include-default-customizations" || arg === "--include_default_customizations") {
+      const next = command[i + 1]?.trim().toLowerCase();
+      if (next === "false" || next === "0") {
+        disabled = true;
+        i++;
+      } else if (next === "true" || next === "1") {
+        disabled = false;
+        i++;
+      } else {
+        disabled = false;
+      }
+    } else if (
+      arg.startsWith("--include-default-customizations=") ||
+      arg.startsWith("--include_default_customizations=")
+    ) {
+      const value = arg
+        .slice(arg.indexOf("=") + 1)
+        .trim()
+        .toLowerCase();
+      if (value === "false" || value === "0") {
+        disabled = true;
+      } else if (value === "true" || value === "1") {
+        disabled = false;
+      }
+    }
   }
-  return false;
+  return disabled;
 }
 
-function antigravityMcpConfigPath(homeDir: string, command?: readonly string[]): string {
-  if (command) {
+const ENV_BINARIES = new Set(["env", "/usr/bin/env", "/bin/env"]);
+const ENV_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+interface ResolvedCommandEnv {
+  env: NodeJS.ProcessEnv;
+  homeUnset: boolean;
+  execArgs: readonly string[];
+}
+
+function resolveCommandEnv(
+  command: readonly string[] | undefined,
+  parentEnv: NodeJS.ProcessEnv,
+): ResolvedCommandEnv | null {
+  let currentEnv: NodeJS.ProcessEnv = { ...parentEnv };
+  let homeUnset = false;
+  if (!command || command.length === 0) {
+    return { env: currentEnv, homeUnset, execArgs: command ?? [] };
+  }
+  let i = 0;
+  while (i < command.length && ENV_BINARIES.has(command[i] ?? "")) {
+    i++;
+    let optionsEnded = false;
+    let sawAssignment = false;
+    while (i < command.length) {
+      const arg = command[i] ?? "";
+      if (!optionsEnded && !sawAssignment) {
+        if (arg === "--") {
+          optionsEnded = true;
+          i++;
+          continue;
+        }
+        if (arg === "-") {
+          currentEnv = {};
+          homeUnset = true;
+          optionsEnded = true;
+          i++;
+          continue;
+        }
+        if (arg === "--ignore-environment") {
+          currentEnv = {};
+          homeUnset = true;
+          i++;
+          continue;
+        }
+        if (arg === "--unset") {
+          const name = command[i + 1];
+          if (!name || !ENV_VAR_NAME.test(name)) return null;
+          delete currentEnv[name];
+          if (name === "HOME") homeUnset = true;
+          i += 2;
+          continue;
+        }
+        if (arg.startsWith("--unset=")) {
+          const name = arg.slice("--unset=".length);
+          if (!name || !ENV_VAR_NAME.test(name)) return null;
+          delete currentEnv[name];
+          if (name === "HOME") homeUnset = true;
+          i++;
+          continue;
+        }
+        if (arg.startsWith("--")) {
+          return null;
+        }
+        if (arg.startsWith("-") && arg.length > 1) {
+          for (let j = 1; j < arg.length; j++) {
+            const flag = arg[j];
+            if (flag === "i") {
+              currentEnv = {};
+              homeUnset = true;
+            } else if (flag === "u") {
+              const attached = arg.slice(j + 1);
+              const name = attached || command[i + 1];
+              if (!name || !ENV_VAR_NAME.test(name)) return null;
+              delete currentEnv[name];
+              if (name === "HOME") homeUnset = true;
+              if (!attached) i++;
+              break;
+            } else {
+              return null;
+            }
+          }
+          i++;
+          continue;
+        }
+      }
+      const eq = arg.indexOf("=");
+      if (eq > 0 && ENV_VAR_NAME.test(arg.slice(0, eq))) {
+        const name = arg.slice(0, eq);
+        const value = arg.slice(eq + 1);
+        currentEnv[name] = value;
+        if (name === "HOME") homeUnset = false;
+        sawAssignment = true;
+        i++;
+        continue;
+      }
+      if (sawAssignment && arg.startsWith("-")) return null;
+      if (eq >= 0 && !arg.startsWith("/") && !arg.startsWith("./")) return null;
+      break;
+    }
+    if (i >= command.length) return null;
+  }
+  return { env: currentEnv, homeUnset, execArgs: command.slice(i) };
+}
+
+function antigravityMcpConfigPath(
+  homeDir: string | undefined,
+  resolved: ResolvedCommandEnv,
+): string | null {
+  const command = resolved.execArgs;
+  if (command.length > 0) {
+    let geminiDir: string | undefined;
     for (let i = 0; i < command.length; i++) {
       const arg = command[i] ?? "";
       let dir: string | undefined;
       if (arg === "--gemini-dir" || arg === "--gemini_dir") {
         dir = command[i + 1];
+        i++;
       } else if (arg.startsWith("--gemini-dir=")) {
         dir = arg.slice("--gemini-dir=".length);
       } else if (arg.startsWith("--gemini_dir=")) {
         dir = arg.slice("--gemini_dir=".length);
       }
       if (dir && isAbsolute(dir)) {
-        return join(dir, "config/mcp_config.json");
+        geminiDir = dir;
       }
     }
+    if (geminiDir) {
+      return join(geminiDir, "config/mcp_config.json");
+    }
   }
-  return join(homeDir, ".gemini/config/mcp_config.json");
+  if (homeDir !== undefined) {
+    return join(homeDir, ".gemini/config/mcp_config.json");
+  }
+  if (resolved.env.HOME !== undefined) {
+    return isAbsolute(resolved.env.HOME)
+      ? join(resolved.env.HOME, ".gemini/config/mcp_config.json")
+      : null;
+  }
+  if (resolved.homeUnset) return null;
+  return join(home(), ".gemini/config/mcp_config.json");
 }
 
 function globalAntigravityMcpEntryMatches(
@@ -196,6 +342,15 @@ function globalAntigravityMcpEntryMatches(
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
   const row = entry as Record<string, unknown>;
   if (row.disabled === true || row.enabled === false) return false;
+  if (
+    row.url !== undefined ||
+    row.httpUrl !== undefined ||
+    row.serverUrl !== undefined ||
+    row.cwd !== undefined
+  ) {
+    return false;
+  }
+  if (row.type !== undefined && row.type !== "stdio") return false;
   if (row.command !== server.command) return false;
   const rawArgs = row.args === undefined ? [] : row.args;
   if (!Array.isArray(rawArgs) || rawArgs.length !== server.args.length) return false;
@@ -209,10 +364,19 @@ function globalAntigravityMcpEntryMatches(
     return false;
   }
   const entryEnv = (row.env ?? {}) as Record<string, unknown>;
-  for (const { name, value } of server.env) {
+  const serverEnv = new Map(server.env.map(({ name, value }) => [name, value]));
+  for (const [name, value] of serverEnv) {
     if (Object.hasOwn(entryEnv, name)) {
       if (entryEnv[name] !== value) return false;
     } else if (env[name] !== value) {
+      return false;
+    }
+  }
+  for (const [key, value] of Object.entries(entryEnv)) {
+    if (typeof value !== "string") return false;
+    if (serverEnv.has(key)) {
+      if (serverEnv.get(key) !== value) return false;
+    } else if (env[key] !== value) {
       return false;
     }
   }
@@ -235,11 +399,15 @@ export function antigravityMcpServers(
     readText?: ((path: string) => string | null) | undefined;
   },
 ): AcpMcpServer[] {
-  const homeDir = options?.homeDir ?? home();
+  const homeDir = options?.homeDir ?? (env.HOME && isAbsolute(env.HOME) ? env.HOME : home());
   const servers = kiteMcpServers(env, options?.which, options?.exists, homeDir);
-  if (servers.length === 0 || defaultCustomizationsDisabled(options?.command)) return servers;
+  if (servers.length === 0) return servers;
+  const resolved = resolveCommandEnv(options?.command, env);
+  if (!resolved || defaultCustomizationsDisabled(resolved.execArgs)) return servers;
+  const configPath = antigravityMcpConfigPath(options?.homeDir, resolved);
+  if (!configPath) return servers;
   const readText = options?.readText ?? defaultReadText;
-  const raw = readText(antigravityMcpConfigPath(homeDir, options?.command));
+  const raw = readText(configPath);
   if (!raw) return servers;
   let globalServers: Record<string, unknown>;
   try {
@@ -252,7 +420,7 @@ export function antigravityMcpServers(
     return servers;
   }
   return servers.filter(
-    (server) => !globalAntigravityMcpEntryMatches(globalServers[server.name], server, env),
+    (server) => !globalAntigravityMcpEntryMatches(globalServers[server.name], server, resolved.env),
   );
 }
 

@@ -514,11 +514,11 @@ export class KiteAcp implements AcpConnection {
     const input = this.control.paths.prompt(params.prompt);
     binding.prompting = true;
     binding.cancelRequested = false;
-    let unlock: (() => void) | undefined;
+    let claim: { release: () => void; cwd: string } | undefined;
     try {
-      unlock = await this.control.claimLegacy(binding.record);
+      claim = await this.control.claimLegacy(binding.record);
       const meta = optionalObject(optionalObject(params._meta).kite);
-      await verifyRevision(string(binding.record.cwd), meta.expectedRevision);
+      await verifyRevision(claim.cwd, meta.expectedRevision);
       const threadId = binding.backend.thread;
       if (binding.record.provider === "codex") {
         // Codex has live status before its first prompt creates turn history.
@@ -557,6 +557,7 @@ export class KiteAcp implements AcpConnection {
       };
       binding.turn = pending;
       try {
+        this.control.verifyRecordWriteCwd(binding.record, claim.cwd);
         const started = object(
           object(
             await binding.backend.call("turn/start", {
@@ -592,7 +593,7 @@ export class KiteAcp implements AcpConnection {
       return await result;
     } finally {
       binding.prompting = false;
-      unlock?.();
+      claim?.release();
     }
   }
   async receive(message: RpcMessage): Promise<void> {
