@@ -1,5 +1,10 @@
 import SwiftUI
 
+private enum InboxRowID: Hashable {
+    case pending(WorkspaceSessionKey, InboxPendingActionKind)
+    case notice(String)
+}
+
 enum InboxFilter: String, CaseIterable, Identifiable {
     case pending
     case unread
@@ -33,6 +38,13 @@ struct InboxFilterProjection {
             switch self {
             case .pending(let actions): actions.count
             case .notices(let notices): notices.count
+            }
+        }
+
+        fileprivate var identifiers: [InboxRowID] {
+            switch self {
+            case .pending(let actions): actions.map(\.inboxRowKey)
+            case .notices(let notices): notices.map { .notice($0.id) }
             }
         }
     }
@@ -73,15 +85,26 @@ struct InboxFilterProjection {
 
 struct InboxView: View {
     @Bindable var model: ClientModel
+    let keyboardActive: Bool
+    let onBack: (() -> Void)?
+    let onFilterChange: (InboxFilter) -> Void
     let onOpenSession: (WorkspaceSessionKey, String?) -> Void
     @State private var filter: InboxFilter
+    @State private var cursor = PanelRowCursor<InboxRowID>()
+    @FocusState private var resultsFocused: Bool
 
     init(
         model: ClientModel,
         initialFilter: InboxFilter = .pending,
+        keyboardActive: Bool = true,
+        onBack: (() -> Void)? = nil,
+        onFilterChange: @escaping (InboxFilter) -> Void = { _ in },
         onOpenSession: @escaping (WorkspaceSessionKey, String?) -> Void
     ) {
         self.model = model
+        self.keyboardActive = keyboardActive
+        self.onBack = onBack
+        self.onFilterChange = onFilterChange
         self.onOpenSession = onOpenSession
         _filter = State(initialValue: initialFilter)
     }
@@ -109,16 +132,31 @@ struct InboxView: View {
             .padding(.bottom, 8)
             .measuredForSessionIsland(.inboxControls)
 
-            ScrollView {
+            PanelResultList(
+                rows: rows.identifiers,
+                cursor: $cursor,
+                focus: $resultsFocused,
+                allowsKeyboardFocus: keyboardActive,
+                canOpen: !model.busy,
+                label: tr("inbox_title"),
+                open: { open($0, in: rows) },
+                escape: onBack
+            ) { focusedRow in
                 LazyVStack(alignment: .leading, spacing: 7) {
                     if rows.count == 0 {
                         emptyState
                     } else {
                         switch rows {
                         case .pending(let actions):
-                            ForEach(actions, id: \.inboxRowKey, content: pendingActionRow)
+                            ForEach(actions, id: \.inboxRowKey) { action in
+                                pendingActionRow(action, focused: focusedRow == action.inboxRowKey)
+                                    .id(action.inboxRowKey)
+                            }
                         case .notices(let notices):
-                            ForEach(notices, id: \.id, content: noticeRow)
+                            ForEach(notices, id: \.id) { notice in
+                                noticeRow(notice, focused: focusedRow == .notice(notice.id))
+                                    .id(InboxRowID.notice(notice.id))
+                            }
                         }
                     }
                 }
@@ -127,35 +165,23 @@ struct InboxView: View {
                 .measuredForSessionIsland(.inboxRows)
             }
 
-            VStack(spacing: 0) {
-                Rectangle()
-                    .fill(SessionIslandStyle.border)
-                    .frame(height: 1)
-                Text(tr("inbox_open_session_hint"))
-                    .font(.caption2)
-                    .foregroundStyle(SessionIslandStyle.mutedText)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-            }
-            .measuredForSessionIsland(.inboxHint)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             model.refreshNotifications()
         }
+        .onChange(of: filter, initial: true) { _, value in onFilterChange(value) }
     }
 
     private func toolbar(_ projection: InboxFilterProjection) -> some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
-                InboxFilterStrip(projection: projection, selection: filter, compact: false) { filter = $0 }
+                InboxFilterStrip(projection: projection, selection: filter, compact: false, keyboardActive: keyboardActive) { filter = $0 }
                 Spacer(minLength: 2)
                 markAllReadButton
             }
             VStack(alignment: .leading, spacing: 5) {
-                InboxFilterStrip(projection: projection, selection: filter, compact: true) { filter = $0 }
+                InboxFilterStrip(projection: projection, selection: filter, compact: true, keyboardActive: keyboardActive) { filter = $0 }
                 markAllReadButton.frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
@@ -174,27 +200,35 @@ struct InboxView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusable(keyboardActive, interactions: .edit)
         .disabled(model.unreadCount == 0)
         .accessibilityIdentifier("inbox-mark-all-read")
     }
 
     private var emptyState: some View {
-        VStack(spacing: 7) {
-            Image(systemName: filter == .all ? "tray" : "checkmark.circle")
-                .font(.system(size: 17))
-                .foregroundStyle(SessionIslandStyle.mutedText)
-                .accessibilityHidden(true)
-            Text(tr(filter.emptyKey))
-                .font(.callout)
-                .foregroundStyle(SessionIslandStyle.secondaryText)
-                .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 21)
-        .accessibilityIdentifier("inbox-empty-\(filter.id)")
+        Text(tr(filter.emptyKey))
+            .font(.callout)
+            .foregroundStyle(SessionIslandStyle.secondaryText)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 21)
+            .accessibilityIdentifier("inbox-empty-\(filter.id)")
     }
 
-    private func pendingActionRow(_ action: InboxPendingActionInfo) -> some View {
+    private func open(_ id: InboxRowID, in rows: InboxFilterProjection.Rows) {
+        switch (id, rows) {
+        case (.pending(let key, _), .pending):
+            onOpenSession(key, nil)
+        case (.notice(let id), .notices(let notices)):
+            if let notice = notices.first(where: { $0.id == id }) {
+                onOpenSession(WorkspaceSessionKey(hostId: notice.hostId, sessionId: notice.sessionId), notice.id)
+            }
+        default:
+            break
+        }
+    }
+
+    private func pendingActionRow(_ action: InboxPendingActionInfo, focused: Bool) -> some View {
         Button {
             onOpenSession(WorkspaceSessionKey(hostId: action.hostId, sessionId: action.sessionId), nil)
         } label: {
@@ -213,11 +247,13 @@ struct InboxView: View {
             }
         }
         .buttonStyle(.plain)
+        .focusable(false)
         .disabled(model.busy)
         .accessibilityIdentifier("inbox-pending-\(action.hostId)-\(action.sessionId)-\(action.kind)")
+        .modifier(PanelCardSurface(keyboardFocused: focused))
     }
 
-    private func noticeRow(_ notice: AgentNoticeInfo) -> some View {
+    private func noticeRow(_ notice: AgentNoticeInfo, focused: Bool) -> some View {
         Button {
             onOpenSession(WorkspaceSessionKey(hostId: notice.hostId, sessionId: notice.sessionId), notice.id)
         } label: {
@@ -238,16 +274,18 @@ struct InboxView: View {
             }
         }
         .buttonStyle(.plain)
+        .focusable(false)
         .disabled(model.busy)
         .accessibilityValue(Text(notice.read ? "" : tr("inbox_filter_unread")))
         .accessibilityIdentifier("inbox-notice-\(notice.id)")
+        .modifier(PanelCardSurface(keyboardFocused: focused))
     }
 
     @ViewBuilder
     private func detail(_ text: String?, monospace: Bool = false) -> some View {
         if let text, !text.isEmpty {
             Text(text)
-                .font(.system(size: 11, design: monospace ? .monospaced : .default))
+                .font(.system(size: 12, design: monospace ? .monospaced : .default))
                 .foregroundStyle(SessionIslandStyle.secondaryText)
                 .lineLimit(monospace ? 1 : 2)
                 .truncationMode(monospace ? .middle : .tail)
@@ -267,48 +305,22 @@ struct InboxFilterStrip: View {
     let projection: InboxFilterProjection
     let selection: InboxFilter
     let compact: Bool
+    var keyboardActive = true
     let select: (InboxFilter) -> Void
 
     var body: some View {
-        HStack(spacing: compact ? 6 : 3) {
-            ForEach(InboxFilter.allCases) { choice in
-                let count = Text(verbatim: String(projection.rows(for: choice).count))
-                let selected = selection == choice
-                let layout = compact ? AnyLayout(VStackLayout(spacing: 3)) : AnyLayout(HStackLayout(spacing: 4))
-
-                Button { select(choice) } label: {
-                    layout {
-                        Text(tr(choice.labelKey))
-                            .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                            .lineLimit(compact ? 2 : 1)
-                            .minimumScaleFactor(0.7)
-                            .multilineTextAlignment(.center)
-                        count
-                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                            .fixedSize()
-                    }
-                    .foregroundStyle(selected ? SessionIslandStyle.text : SessionIslandStyle.secondaryText)
-                    .padding(.horizontal, compact ? 5 : 9)
-                    .padding(.vertical, 5)
-                    .frame(minWidth: compact ? 0 : nil, maxWidth: compact ? .infinity : nil, minHeight: compact ? 44 : 29)
-                    .overlay(alignment: .bottom) {
-                        if selected {
-                            Capsule().fill(SessionIslandStyle.running)
-                                .frame(width: 24, height: 2)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text(tr(choice.labelKey)))
-                .accessibilityValue(count)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("inbox-filter-\(choice.id)")
-            }
+        let options = InboxFilter.allCases.map { choice in
+            PanelFilterOption(
+                id: choice,
+                label: tr(choice.labelKey),
+                count: projection.rows(for: choice).count,
+                identifier: "inbox-filter-\(choice.id)"
+            )
         }
-        .fixedSize(horizontal: !compact, vertical: false)
+        PanelFilterStrip(
+            options: options, selection: selection, compact: compact, allowsKeyboardFocus: keyboardActive,
+            select: select
+        )
     }
 }
 
@@ -323,13 +335,11 @@ private struct InboxCard<Details: View>: View {
     let emphasized: Bool
     let unread: Bool
     @ViewBuilder let details: Details
-    @State private var hovering = false
-    @Environment(\.locale) private var locale
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
         HStack(alignment: .top, spacing: 10) {
-            HarnessIcon(provider: provider, size: 32)
+            HarnessIcon(provider: provider, size: 34)
+                .accessibilityHidden(true)
                 .overlay(alignment: .bottomTrailing) {
                     if unread {
                         Circle()
@@ -343,21 +353,10 @@ private struct InboxCard<Details: View>: View {
                 }
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
-                    .font(.system(size: 13.5, weight: emphasized ? .semibold : .medium))
+                    .font(.system(size: 14, weight: emphasized ? .semibold : .medium))
                     .foregroundStyle(SessionIslandStyle.text)
                     .lineLimit(2)
-                HStack(spacing: 4) {
-                    if !provider.isEmpty {
-                        Text(HarnessIcon.name(for: provider))
-                            .fontWeight(.semibold)
-                            .foregroundStyle(HarnessIcon.tint(for: provider))
-                        Text("·").accessibilityHidden(true)
-                    }
-                    Text(host).truncationMode(.middle)
-                }
-                .font(.system(size: 11.5))
-                .foregroundStyle(SessionIslandStyle.mutedText)
-                .lineLimit(1)
+                PanelSessionMetadata(provider: provider, host: host)
 
                 details
 
@@ -365,50 +364,30 @@ private struct InboxCard<Details: View>: View {
                     HStack(spacing: 8) {
                         statusLabel
                         Spacer(minLength: 0)
-                        relativeTime
+                        PanelRelativeTime(timestamp: timestamp)
                     }
                     VStack(alignment: .leading, spacing: 3) {
                         statusLabel
-                        relativeTime
+                        PanelRelativeTime(timestamp: timestamp)
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(hovering ? SessionIslandStyle.highlightedCard : SessionIslandStyle.card, in: shape)
-        .overlay { shape.strokeBorder(SessionIslandStyle.border).allowsHitTesting(false) }
-        .contentShape(shape)
-        .onHover { hovering = $0 }
+        .contentShape(Rectangle())
     }
 
     private var statusLabel: some View {
         Label(status, systemImage: symbol)
-            .font(.system(size: 10.5, weight: .semibold))
+            .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(tone)
             .fixedSize()
-    }
-
-    @ViewBuilder
-    private var relativeTime: some View {
-        if timestamp > 0 {
-            let date = Date(timeIntervalSince1970: Double(timestamp) / 1000)
-            TimelineView(.periodic(from: .now, by: 30)) { tick in
-                if abs(tick.date.timeIntervalSince(date)) < 45 {
-                    Text(tr("session_island_just_now"))
-                } else {
-                    Text(date, format: Date.RelativeFormatStyle(presentation: .numeric, unitsStyle: .abbreviated, locale: locale))
-                }
-            }
-            .font(.system(size: 10.5).monospacedDigit())
-            .foregroundStyle(SessionIslandStyle.mutedText)
-            .fixedSize()
-        }
     }
 }
 
 private extension InboxPendingActionInfo {
-    var inboxRowKey: String { "\(hostId)/\(sessionId)/\(kind)" }
+    var inboxRowKey: InboxRowID { .pending(WorkspaceSessionKey(hostId: hostId, sessionId: sessionId), kind) }
 }

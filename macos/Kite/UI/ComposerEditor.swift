@@ -4,6 +4,7 @@ struct ComposerEditor: NSViewRepresentable {
     let text: String
     let onEdit: (String) -> Void
     let onSubmit: () -> Void
+    var keyboardActive = true
 
     func makeNSView(context: Context) -> ComposerScrollView { ComposerScrollView(frame: .zero) }
 
@@ -11,11 +12,21 @@ struct ComposerEditor: NSViewRepresentable {
         view.editor.onEdit = onEdit
         view.editor.onSubmit = onSubmit
         view.editor.applyDraft(text)
+        view.editor.setKeyboardActive(keyboardActive)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ComposerScrollView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite else { return nil }
+        return CGSize(width: width, height: nsView.draftHeight(for: text, width: width))
     }
 }
 
 final class ComposerScrollView: NSScrollView {
+    static let minimumEditorHeight: CGFloat = 54
+    static let maximumEditorHeight: CGFloat = 108
     let editor = ComposerTextView(placeholder: tr("message_input"))
+    private var measurement: (draft: String, width: CGFloat, height: CGFloat)?
+    private var editorFocused = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -24,15 +35,61 @@ final class ComposerScrollView: NSScrollView {
         autohidesScrollers = true
         automaticallyAdjustsContentInsets = false
         documentView = editor
+        wantsLayer = true
+        layer?.cornerRadius = 9
+        layer?.borderWidth = 1
+        updateBorder()
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: Self.minimumEditorHeight)
+    }
+
+    func draftHeight(for draft: String, width: CGFloat) -> CGFloat {
+        let inset = editor.textContainerInset
+        let lineWidth = max(1, floor(width - 2 * inset.width))
+        if let measurement, measurement.width == lineWidth && measurement.draft == draft {
+            return measurement.height
+        }
+        // Only measure enough text for the visible lines. The editor's own TextKit
+        // layout keeps the full draft available after the field reaches its cap.
+        var head = String(draft.prefix(2_048))
+        if head.last?.isNewline == true { head += " " }
+        let font = editor.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let rect = (head as NSString).boundingRect(
+            with: NSSize(width: lineWidth, height: Self.maximumEditorHeight),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]
+        )
+        let height = min(Self.maximumEditorHeight, max(Self.minimumEditorHeight, ceil(rect.height) + 2 * inset.height))
+        measurement = (draft, lineWidth, height)
+        return height
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBorder()
+    }
+
+    func setEditorFocused(_ focused: Bool) {
+        guard editorFocused != focused else { return }
+        editorFocused = focused
+        updateBorder()
+    }
+
+    private func updateBorder() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = (editorFocused ? NSColor.keyboardFocusIndicatorColor : NSColor.separatorColor).cgColor
+        }
+    }
 
     override func layout() {
         super.layout()
         let viewport = contentSize
         editor.minSize = NSSize(width: 0, height: viewport.height)
-        let size = NSSize(width: viewport.width, height: max(editor.frame.height, viewport.height))
+        let height = editor.textStorage?.length == 0 ? viewport.height : max(editor.frame.height, viewport.height)
+        let size = NSSize(width: viewport.width, height: height)
         if editor.frame.size != size { editor.setFrameSize(size) }
     }
 }
@@ -45,9 +102,11 @@ final class ComposerTextView: NSTextView {
     private let draftUndoManager = UndoManager()
     private var committedDraft = ""
     private var updatingMarkedText = false
+    private(set) var keyboardActive = true
     private var windowObservers: [NSObjectProtocol] = []
 
     override var undoManager: UndoManager? { draftUndoManager }
+    override var acceptsFirstResponder: Bool { keyboardActive && super.acceptsFirstResponder }
 
     var showsPlaceholder: Bool {
         string.isEmpty && !hasMarkedText() && (window?.isKeyWindow != true || window?.firstResponder !== self)
@@ -65,7 +124,7 @@ final class ComposerTextView: NSTextView {
         autoresizingMask = [.width]
         self.textContainer?.widthTracksTextView = true
         self.textContainer?.lineFragmentPadding = 0
-        textContainerInset = NSSize(width: 6, height: 4)
+        textContainerInset = NSSize(width: 10, height: 7)
         font = .systemFont(ofSize: NSFont.systemFontSize)
         textColor = .textColor
         insertionPointColor = .textColor
@@ -80,6 +139,17 @@ final class ComposerTextView: NSTextView {
         string = draft
         draftUndoManager.removeAllActions()
         needsDisplay = true
+    }
+
+    func setKeyboardActive(_ active: Bool) {
+        guard keyboardActive != active else { return }
+        keyboardActive = active
+        guard !active, window?.firstResponder === self else { return }
+        // Resigning the native editor can finish an IME edit and publish the draft.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !keyboardActive, let window, window.firstResponder === self else { return }
+            window.makeFirstResponder(nil)
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -98,21 +168,31 @@ final class ComposerTextView: NSTextView {
         if let window {
             windowObservers = [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification].map { name in
                 NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.needsDisplay = true }
+                    MainActor.assumeIsolated { self?.updateFocusAppearance() }
                 }
             }
         }
-        needsDisplay = true
+        updateFocusAppearance()
     }
 
     override func becomeFirstResponder() -> Bool {
-        needsDisplay = true
-        return super.becomeFirstResponder()
+        guard keyboardActive else { return false }
+        let accepted = super.becomeFirstResponder()
+        if accepted { updateFocusAppearance(focused: true) }
+        return accepted
     }
 
     override func resignFirstResponder() -> Bool {
+        let accepted = super.resignFirstResponder()
+        if accepted { updateFocusAppearance(focused: false) }
+        return accepted
+    }
+
+    private func updateFocusAppearance(focused: Bool? = nil) {
         needsDisplay = true
-        return super.resignFirstResponder()
+        (enclosingScrollView as? ComposerScrollView)?.setEditorFocused(
+            window?.isKeyWindow == true && (focused ?? (window?.firstResponder === self))
+        )
     }
 
     override func didChangeText() {
@@ -146,11 +226,12 @@ final class ComposerTextView: NSTextView {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        handleSubmit(event) || super.performKeyEquivalent(with: event)
+        keyboardActive && (handleSubmit(event) || super.performKeyEquivalent(with: event))
     }
 
     override func keyDown(with event: NSEvent) {
-        if !handleSubmit(event) { super.keyDown(with: event) }
+        if !keyboardActive { nextResponder?.keyDown(with: event) }
+        else if !handleSubmit(event) { super.keyDown(with: event) }
     }
 
     private func handleSubmit(_ event: NSEvent) -> Bool {

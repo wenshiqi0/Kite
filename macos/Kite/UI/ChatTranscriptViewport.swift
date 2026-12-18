@@ -92,6 +92,7 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
     let rows: [Row]
     var contentInset: CGFloat = 16
     var rowSpacing: CGFloat = 12
+    var keyboardActive = true
     var scrollToID: Row.ID? = nil
     var didScrollToID: (Row.ID) -> Void = { _ in }
     @ViewBuilder let rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
@@ -104,13 +105,14 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
             rows: rows,
             contentInset: contentInset,
             rowSpacing: rowSpacing,
+            keyboardActive: keyboardActive,
             scrollToID: scrollToID,
             didScrollToID: didScrollToID,
             controls: controls,
             rowContent: rowContent
         )
         .overlay(alignment: .bottomTrailing) {
-            ChatLatestButton(controls: controls)
+            ChatLatestButton(controls: controls).disabled(!keyboardActive)
         }
     }
 }
@@ -163,6 +165,7 @@ private struct ChatTranscriptCellBody<Content: View>: View {
     let width: CGFloat
     let colorScheme: ColorScheme
     let openURL: OpenURLAction
+    let openChatReadingPage: @MainActor (ChatReadingPage) -> Void
     let content: Content
 
     var body: some View {
@@ -173,6 +176,7 @@ private struct ChatTranscriptCellBody<Content: View>: View {
             .tint(Color(red: 0.25, green: 0.78, blue: 0.77))
             .environment(\.colorScheme, colorScheme)
             .environment(\.openURL, openURL)
+            .environment(\.openChatReadingPage, openChatReadingPage)
     }
 }
 
@@ -269,6 +273,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
     let rows: [Row]
     let contentInset: CGFloat
     let rowSpacing: CGFloat
+    let keyboardActive: Bool
     let scrollToID: Row.ID?
     let didScrollToID: (Row.ID) -> Void
     let controls: ChatTranscriptControls
@@ -315,11 +320,13 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             rows: rows,
             contentInset: contentInset,
             rowSpacing: rowSpacing,
+            keyboardActive: keyboardActive,
             scrollToID: scrollToID,
             didScrollToID: didScrollToID,
             rowContent: rowContent,
             colorScheme: context.environment.colorScheme,
-            openURL: context.environment.openURL
+            openURL: context.environment.openURL,
+            openChatReadingPage: context.environment.openChatReadingPage
         )
         return scrollView
     }
@@ -330,11 +337,13 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             rows: rows,
             contentInset: contentInset,
             rowSpacing: rowSpacing,
+            keyboardActive: keyboardActive,
             scrollToID: scrollToID,
             didScrollToID: didScrollToID,
             rowContent: rowContent,
             colorScheme: context.environment.colorScheme,
-            openURL: context.environment.openURL
+            openURL: context.environment.openURL,
+            openChatReadingPage: context.environment.openChatReadingPage
         )
     }
 
@@ -347,6 +356,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         private var didScrollToID: (Row.ID) -> Void
         private var colorScheme: ColorScheme = .dark
         private var openURL: OpenURLAction = OpenURLAction { _ in .systemAction }
+        private var openChatReadingPage: @MainActor (ChatReadingPage) -> Void = { _ in }
+        private var keyboardActive = true
 
         private weak var scrollView: TranscriptScrollView?
         private weak var tableView: TranscriptTableView?
@@ -417,6 +428,11 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 width: width,
                 colorScheme: colorScheme,
                 openURL: openURL,
+                // Reused hosting controllers keep the action pointed at the current workspace.
+                openChatReadingPage: { [weak self] page in
+                    guard let self, keyboardActive else { return }
+                    openChatReadingPage(page)
+                },
                 content: rowContent(row) { [weak self] in self?.hold() }
             )
         }
@@ -442,17 +458,24 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             rows: [Row],
             contentInset: CGFloat,
             rowSpacing: CGFloat,
+            keyboardActive: Bool,
             scrollToID: Row.ID?,
             didScrollToID: @escaping (Row.ID) -> Void,
             rowContent: @escaping (_ row: Row, _ hold: @escaping () -> Void) -> RowContent,
             colorScheme: ColorScheme,
-            openURL: OpenURLAction
+            openURL: OpenURLAction,
+            openChatReadingPage: @escaping @MainActor (ChatReadingPage) -> Void
         ) {
             let appearanceChanged = self.colorScheme != colorScheme
             self.rowContent = rowContent
             self.didScrollToID = didScrollToID
             self.colorScheme = colorScheme
             self.openURL = openURL
+            self.openChatReadingPage = openChatReadingPage
+            if self.keyboardActive && !keyboardActive {
+                resignTranscriptResponder()
+            }
+            self.keyboardActive = keyboardActive
 
             let scopeChanged = self.scope != scope
             let metricsChanged = self.contentInset != contentInset || self.rowSpacing != rowSpacing
@@ -483,6 +506,15 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             } else {
                 lastHandledScrollToID = nil
                 pendingScrollToID = nil
+            }
+        }
+
+        private func resignTranscriptResponder() {
+            guard let scrollView, let window = scrollView.window,
+                  let responder = window.firstResponder as? NSView else { return }
+            let field = (responder as? NSTextView)?.delegate as? NSView
+            if responder.isDescendant(of: scrollView) || field?.isDescendant(of: scrollView) == true {
+                window.makeFirstResponder(nil)
             }
         }
 
@@ -530,7 +562,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         }
 
         private func applyRowUpdate(from oldRows: [Row], to newRows: [Row], forceRefreshVisible: Bool) {
-            guard let scrollView, let tableView else {
+            guard scrollView != nil, let tableView else {
                 rows = newRows
                 return
             }
@@ -795,7 +827,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         }
 
         private func performPendingScrollToIDIfReady() {
-            guard let targetID = pendingScrollToID,
+            guard keyboardActive, let targetID = pendingScrollToID,
                   let scrollView,
                   scrollView.contentView.bounds.height > 0,
                   currentContentWidth > 0 else { return }

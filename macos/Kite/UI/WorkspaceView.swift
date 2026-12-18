@@ -10,28 +10,45 @@ struct WorkspaceView: View {
     let openLocalHost: () -> Void
     let openSettings: () -> Void
     var openDesktopOperate: (() -> Void)? = nil
-    var openControlRoom: (() -> Void)? = nil
     var island: SessionIslandControls? = nil
     @State var editor: HostDraft?
-    @State private var creatingSession = false
-    @State private var showingWorkspaceUsage = false
+    @State private var navigation = WorkspaceNavigation()
+    @State private var newSessionWorktreesExpanded = false
+    @State private var swarmLoader = AntigravitySwarmLoader()
+    @State private var expandedSwarm: WorkspaceSessionKey?
     @State private var showingInbox = false
     @State private var sessionSearch = ""
     @State private var showingSearch = false
-    @FocusState private var searchFocused: Bool
+    @State private var requestsSearchFocus = false
+    @FocusState private var searchButtonFocused: Bool
+    @FocusState private var resultsFocused: Bool
+    @State private var sessionCursor = PanelRowCursor<WorkspaceSessionKey>()
+    @State private var restoreResultsFocus = false
     @State private var sessionFilter: SessionIslandFilter = .recent
     @State private var searchFilter: SessionIslandFilter?
     @State private var sessionProvider: String?
     @State private var showingConversation = false
     @State private var opening: WorkspaceSessionKey?
-    @State private var taskSelection: AssociatedTaskSelection?
-    @State private var handoffTarget: SessionHandoffTarget?
     @State private var lastConversationTrigger: UInt64 = 0
     @State private var lastHandoffTrigger: UInt64 = 0
+    @State private var lastControlRoomTrigger: UInt64 = 0
     @State private var measuredHeights: [SessionIslandHeightPart: CGFloat] = [:]
 
+    private var interactive: Bool { island?.isInteractive != false }
+    private var allowsPageKeyboard: Bool { interactive && editor == nil && model.pendingHostKey == nil }
+
     private var canCreateSession: Bool {
-        !model.busy && model.snapshot?.hostConnections.contains { $0.connection == .connected } == true
+        !model.busy && hasStartableHost
+    }
+
+    private var hasStartableHost: Bool {
+        model.snapshot?.hostConnections.contains {
+            $0.connection == .connected && WorkspaceHostResources.canStart($0.resources)
+        } == true
+    }
+
+    private var hasConnectedHost: Bool {
+        model.snapshot?.hostConnections.contains { $0.connection == .connected } == true
     }
 
     var body: some View {
@@ -43,46 +60,18 @@ struct WorkspaceView: View {
             providerName: HarnessIcon.name(for:),
             hostMatches: model.hostMatches
         )
-        return VStack(spacing: 0) {
-            workspaceContent(list)
-                .opacity(showingInbox ? 0 : 1)
-                .allowsHitTesting(!showingInbox)
-                .accessibilityHidden(showingInbox)
-                .disabled(showingInbox)
-                .overlay {
-                    if showingInbox { inboxPage }
-                }
-            VStack(spacing: 0) {
-                Divider().overlay(SessionIslandStyle.border)
-                footer
-            }
-            .measuredForSessionIsland(.workspaceFooter)
-            .layoutPriority(1)
+        return GeometryReader { geometry in
+            workspaceSurface(list, width: geometry.size.width)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(SessionIslandStyle.background)
         .tint(Color(nsColor: Self.actionTint))
-        .sheet(item: whileInteractive($editor)) { draft in HostEditor(model: model, draft: draft) }
-        .sheet(isPresented: whileInteractive($creatingSession)) {
-            SessionEditor(model: model) { showingConversation = true }
-        }
-        .sheet(isPresented: whileInteractive($showingWorkspaceUsage)) { WorkspaceAccountUsageSheet(model: model) }
-        .sheet(isPresented: whileInteractive(Binding(get: { editor == nil && model.pendingHostKey != nil }, set: { _ in }))) {
+        .environment(\.workspaceIsland, island)
+        .sheet(item: hostEditor) { draft in HostEditor(model: model, draft: draft) }
+        .sheet(isPresented: trustPresented) {
             if let pending = model.pendingHostKey { TrustSheet(model: model, pending: pending) }
         }
-        .sheet(item: whileInteractive($taskSelection)) { value in
-            AssociatedTaskSheet(model: model, selection: value, takeOver: { openSession($0) })
-        }
-        .sheet(item: whileInteractive($handoffTarget)) { value in
-            SessionHandoffSheet(model: model, source: value.source) {
-                showingInbox = false
-                opening = nil
-                showingConversation = true
-            }
-        }
-        .onChange(of: showingConversation && opening == nil && !showingInbox, initial: true) { _, value in
-            model.setViewingConversation(value)
-        }
+        .onDisappear { model.setViewingConversation(false) }
         .onChange(of: model.navigationRequest?.id, initial: true) { _, _ in
             guard let request = model.navigationRequest else { return }
             model.consumeNavigationRequest(request.id)
@@ -92,19 +81,25 @@ struct WorkspaceView: View {
             guard trigger != lastConversationTrigger else { return }
             lastConversationTrigger = trigger
             guard model.selectedSession != nil else { return }
-            showingInbox = false
-            opening = nil
-            showingConversation = true
+            showConversation()
         }
         .onChange(of: model.sessionHandoffRequestTrigger, initial: true) { _, trigger in
             guard trigger != lastHandoffTrigger else { return }
             lastHandoffTrigger = trigger
             guard model.connected,
-                  canCreateSession,
+                  !model.busy, hasConnectedHost,
                   let hostId = model.snapshot?.selectedHost,
                   let sessionId = model.snapshot?.selectedSession else { return }
-            showingInbox = false
-            handoffTarget = SessionHandoffTarget(source: WorkspaceSessionKey(hostId: hostId, sessionId: sessionId))
+            openPage(.handoff(WorkspaceSessionKey(hostId: hostId, sessionId: sessionId)))
+        }
+        .onChange(of: model.controlRoomRequestTrigger, initial: true) { _, trigger in
+            guard trigger != lastControlRoomTrigger else { return }
+            lastControlRoomTrigger = trigger
+            openPage(.controlRoom)
+        }
+        .onChange(of: selectedSessionKey) { _, selection in
+            navigation.discardSwarm(for: selection)
+            if expandedSwarm != selection { expandedSwarm = nil }
         }
         .onChange(of: list.query.isEmpty) { _, empty in
             if empty { searchFilter = nil }
@@ -113,15 +108,22 @@ struct WorkspaceView: View {
             if let sessionProvider, !providers.contains(sessionProvider) { self.sessionProvider = nil }
         }
         .onPreferenceChange(SessionIslandHeightPreference.self) { measuredHeights = $0 }
-        .onChange(of: preferredContentHeight, initial: true) { _, height in
-            island?.setPreferredContentHeight(height)
+        .onChange(of: preferredContentSize, initial: true) { _, size in
+            island?.setPreferredContentSize(width: size.width, height: size.height)
         }
+    }
+
+    private var preferredContentSize: WorkspacePanelSize {
+        if navigation.top?.id == .newSession && newSessionWorktreesExpanded {
+            return WorkspacePanelSize(height: 510)
+        }
+        return navigation.top?.size ?? WorkspacePanelSize(height: preferredContentHeight)
     }
 
     private var preferredContentHeight: CGFloat? {
         let parts: [SessionIslandHeightPart]
         if showingInbox {
-            parts = [.inboxHeader, .inboxControls, .inboxRows, .inboxHint, .workspaceFooter]
+            parts = [.inboxHeader, .inboxControls, .inboxRows, .workspaceFooter]
         } else if showingConversation || opening != nil {
             return nil
         } else {
@@ -132,38 +134,222 @@ struct WorkspaceView: View {
         return heights.reduce(0, +)
     }
 
-    private func workspaceContent(_ list: SessionIslandList) -> some View {
-        VStack(spacing: 0) {
-            if showingConversation {
-                conversationHeader(list).layoutPriority(1)
-            } else {
-                listHeader(list).measuredForSessionIsland(.listHeader).layoutPriority(1)
-            }
-            if opening != nil && !showingInbox {
-                ProgressView(tr("opening_session")).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if showingConversation {
+    private func workspaceSurface(_ list: SessionIslandList, width: CGFloat) -> some View {
+        let activeSwarm = visibleSwarm
+        let splitWidth = activeSwarm != nil && expandedSwarm != activeSwarm && !showingInbox
+            ? WorkspaceNavigation.swarmChatWidth(in: width) : nil
+        let baseVisible = navigation.top == nil || splitWidth != nil
+        let conversationVisible = baseVisible && showingConversation && !showingInbox
+            && opening == nil && selectedSessionKey != nil
+        let listActive = baseVisible && !showingConversation && !showingInbox && allowsPageKeyboard
+        let contentWidth = splitWidth ?? (island != nil || navigation.top != nil ? min(width, 444) : width)
+        return ZStack(alignment: .leading) {
+            VStack(spacing: 0) {
+                workspaceContent(list, listActive: listActive,
+                                 chatActive: conversationVisible && allowsPageKeyboard,
+                                 swarmOpen: activeSwarm != nil)
+                    .opacity(showingInbox ? 0 : 1)
+                    .allowsHitTesting(!showingInbox)
+                    .accessibilityHidden(showingInbox)
+                    .disabled(showingInbox)
+                    .overlay {
+                        if showingInbox { inboxPage(keyboardActive: baseVisible && allowsPageKeyboard) }
+                    }
                 VStack(spacing: 0) {
-                    if !model.connected { connectionNotice }
-                    ChatPane(model: model, openDesktop: openDesktop)
+                    Divider().overlay(SessionIslandStyle.border)
+                    footer
                 }
-            } else {
-                sessionList(list)
+                .measuredForSessionIsland(.workspaceFooter)
+                .layoutPriority(1)
+            }
+            .frame(width: contentWidth)
+            .opacity(baseVisible ? 1 : 0)
+            .allowsHitTesting(baseVisible)
+            .accessibilityHidden(!baseVisible)
+            .disabled(!baseVisible)
+            .environment(\.workspacePageActive, baseVisible && allowsPageKeyboard)
+            .environment(\.openChatReadingPage, { page in
+                if !showingInbox && (navigation.top == nil || (visibleSwarm != nil && expandedSwarm != visibleSwarm && splitWidth != nil)) {
+                    openPage(.reading(page))
+                }
+            })
+            .onChange(of: listActive, initial: true) { _, active in
+                if active && restoreResultsFocus {
+                    restoreResultsFocus = false
+                    resultsFocused = true
+                }
+            }
+
+            ForEach(navigation.pages) { page in
+                let visible = page.id == navigation.top?.id
+                let active = visible && allowsPageKeyboard
+                let pageSplit = visible && activeSwarm != nil ? splitWidth : nil
+                pageContent(page, keyboardActive: active)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(SessionIslandStyle.background)
+                    .overlay(alignment: .leading) {
+                        if pageSplit != nil {
+                            Rectangle().fill(SessionIslandStyle.border).frame(width: 1).allowsHitTesting(false)
+                        }
+                    }
+                    .frame(width: width - (pageSplit ?? 0))
+                    .clipped()
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .opacity(visible ? 1 : 0)
+                    .allowsHitTesting(visible)
+                    .accessibilityHidden(!visible)
+                    .disabled(!visible)
+                    .environment(\.workspacePageActive, active)
+                    .environment(\.openChatReadingPage, { reading in
+                        if navigation.top?.id == page.id { openPage(.reading(reading)) }
+                    })
+                    .environment(\.closeChatReadingPage, { closePage(page.id) })
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .clipped()
+        .onChange(of: conversationVisible && allowsPageKeyboard, initial: true) { _, visible in
+            model.setViewingConversation(visible)
+        }
+        .swarmSessionMonitoring(model: model, session: selectedSessionKey, loader: swarmLoader,
+                                active: allowsPageKeyboard && (conversationVisible || (activeSwarm != nil && expandedSwarm != activeSwarm)),
+                                expanded: activeSwarm != nil)
+    }
+
+    private var visibleSwarm: WorkspaceSessionKey? {
+        guard case .swarm(let key) = navigation.top, key.isSelected(in: model.snapshot) else { return nil }
+        return key
+    }
+
+    @ViewBuilder
+    private func pageContent(_ page: WorkspacePage, keyboardActive: Bool) -> some View {
+        let back = { closePage(page.id) }
+        switch page {
+        case .newSession:
+            SessionEditor(model: model, onBack: back, onWorktreeExpansion: { newSessionWorktreesExpanded = $0 }) {
+                completeSessionPage(page.id)
+            }
+        case .controlRoom:
+            ControlRoomView(model: model, onBack: back, openHostResources: { host in
+                if navigation.top?.id == page.id { openPage(.resources(host)) }
+            })
+        case .associatedTasks(let selection):
+            AssociatedTaskPage(model: model, selection: selection, onBack: back) { key in
+                if navigation.top?.id == page.id { openSession(key) }
+            }
+        case .handoff(let key):
+            SessionHandoffPage(model: model, source: key, onBack: back) { completeSessionPage(page.id) }
+        case .resources(let host):
+            WorkspaceHostResourcesPage(model: model, host: host, onBack: back)
+        case .releaseArchived(let host):
+            WorkspaceReleaseArchivedPage(model: model, host: host, onBack: back)
+        case .delete(let target):
+            WorkspaceSessionDeletePage(model: model, target: target, onDeletedSelection: returnToListIfEmpty, onBack: back)
+        case .terminal(let target):
+            WorkspaceTerminalPage(model: model, target: target, onBack: back)
+        case .swarm(let key):
+            SessionSwarmView(model: model, session: key, loader: swarmLoader, keyboardActive: keyboardActive,
+                             onDetailVisibilityChanged: { detail in
+                                 if detail && navigation.pages.contains(where: { $0.id == .swarm(key) }) { expandedSwarm = key }
+                                 else if expandedSwarm == key { expandedSwarm = nil }
+                             }, onBack: back)
+        case .diagnostic(let diagnostic):
+            ClientDiagnosticsPage(model: model, diagnostic: diagnostic, onBack: back, onForgetHost: { id in
+                if navigation.top?.id == page.id, let host = hostTarget(id) { openPage(.forgetHost(host)) }
+            })
+        case .forgetHost(let host):
+            WorkspaceForgetHostPage(host: host, onBack: back) {
+                model.forgetHost(host.id)
+                navigation.back(from: page.id)
+                if case .diagnostic(let diagnostic) = navigation.top {
+                    model.dismissDiagnostic(diagnostic)
+                    closePage(.diagnostic(diagnostic))
+                }
+            }
+        case .reading(let reading):
+            WorkspaceDetailPage(title: reading.title, onBack: back) { reading.content }
+        }
+    }
+
+    private func openPage(_ page: WorkspacePage) {
+        island?.activate()
+        if resultsFocused { restoreResultsFocus = true }
+        requestsSearchFocus = false
+        resultsFocused = false
+        searchButtonFocused = false
+        if page.id == .newSession && !navigation.pages.contains(where: { $0.id == .newSession }) {
+            newSessionWorktreesExpanded = false
+        }
+        navigation.open(page)
+    }
+
+    private func closePage(_ id: WorkspacePage.ID) {
+        if case .swarm(let key) = id, expandedSwarm == key { expandedSwarm = nil }
+        navigation.back(from: id)
+    }
+
+    private func showConversation() {
+        navigation.reset()
+        expandedSwarm = nil
+        showingInbox = false
+        opening = nil
+        showingConversation = true
+    }
+
+    private func completeSessionPage(_ id: WorkspacePage.ID) {
+        if navigation.top?.id == id {
+            showConversation()
+        } else if navigation.pages.contains(where: { $0.id == id }) {
+            navigation.remove(id)
+            showingInbox = false
+            showingConversation = true
+        }
+    }
+
+    private func workspaceContent(_ list: SessionIslandList, listActive: Bool, chatActive: Bool, swarmOpen: Bool) -> some View {
+        ZStack {
+            VStack(spacing: 0) {
+                listHeader(list, keyboardActive: listActive)
+                    .measuredForSessionIsland(.listHeader)
+                    .layoutPriority(1)
+                sessionList(list, keyboardActive: listActive)
+            }
+            .opacity(showingConversation ? 0 : 1)
+            .allowsHitTesting(!showingConversation)
+            .accessibilityHidden(showingConversation)
+            .disabled(showingConversation)
+
+            if showingConversation {
+                VStack(spacing: 0) {
+                    conversationHeader(list, swarmOpen: swarmOpen)
+                        .environment(\.swarmAnimationEnabled, chatActive)
+                        .layoutPriority(1)
+                    if opening != nil && !showingInbox {
+                        ProgressView(tr("opening_session")).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        if !model.connected { connectionNotice }
+                        if let hostID = model.snapshot?.selectedHost,
+                           let connection = model.snapshot?.hostConnections.first(where: { $0.hostId == hostID }) {
+                            resourceWarning(for: connection)
+                        }
+                        ChatPane(model: model, openDesktop: openDesktop, keyboardActive: chatActive)
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onExitCommand(perform: chatActive && !swarmOpen ? backToSessions : nil)
     }
 
-    private func whileInteractive<Item>(_ binding: Binding<Item?>) -> Binding<Item?> {
-        Binding(get: { island?.isInteractive == false ? nil : binding.wrappedValue },
-                set: { binding.wrappedValue = $0 })
+    private var hostEditor: Binding<HostDraft?> {
+        Binding(get: { interactive ? editor : nil }, set: { editor = $0 })
     }
 
-    private func whileInteractive(_ binding: Binding<Bool>) -> Binding<Bool> {
-        Binding(get: { island?.isInteractive != false && binding.wrappedValue },
-                set: { binding.wrappedValue = $0 })
+    private var trustPresented: Binding<Bool> {
+        Binding(get: { interactive && editor == nil && model.pendingHostKey != nil }, set: { _ in })
     }
 
-    private func listHeader(_ list: SessionIslandList) -> some View {
+    private func listHeader(_ list: SessionIslandList, keyboardActive: Bool) -> some View {
         VStack(spacing: 6) {
             HStack(spacing: 1) {
                 HStack(spacing: 0) {
@@ -176,50 +362,47 @@ struct WorkspaceView: View {
                 .frame(height: IconControl.hitSize)
                 .background { if island != nil { SessionIslandDragHandle() } }
                 if list.runningCount > 0 { jumpButton(list) }
-                searchButton
+                searchButton(keyboardActive: keyboardActive)
                 inboxButton
                 newSessionButton
                 islandControls
             }
-            if showingSearch { searchField }
+            if showingSearch { searchField(list, keyboardActive: keyboardActive) }
         }
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 6)
     }
 
-    private var searchButton: some View {
-        Button {
-            showingSearch = true
-            searchFocused = true
-        } label: {
+    private func searchButton(keyboardActive: Bool) -> some View {
+        Button(action: focusSearch) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(showingSearch ? SessionIslandStyle.running : SessionIslandStyle.secondaryText)
                 .iconHitArea()
         }
         .buttonStyle(.plain)
+        .focusable(keyboardActive, interactions: .edit)
+        .focused($searchButtonFocused)
         .help(tr("session_island_open_search"))
         .accessibilityLabel(tr("search_sessions"))
         .accessibilityIdentifier("workspace-open-session-search")
-        .keyboardShortcut("f", modifiers: .command)
+        .keyboardShortcut(keyboardActive ? KeyboardShortcut("f") : nil)
     }
 
-    private var searchField: some View {
+    private func searchField(_ list: SessionIslandList, keyboardActive: Bool) -> some View {
         HStack(spacing: 0) {
-            TextField(tr("session_island_search"), text: $sessionSearch)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(SessionIslandStyle.text)
-                .padding(.leading, 10)
-                .focused($searchFocused)
-                .accessibilityLabel(tr("search_sessions"))
-                .accessibilityIdentifier("workspace-session-search")
-            Button {
-                sessionSearch = ""
-                showingSearch = false
-                searchFocused = false
-            } label: {
+            PanelSearchField(
+                text: $sessionSearch,
+                requestsFocus: requestsSearchFocus,
+                active: keyboardActive,
+                onFocus: { requestsSearchFocus = false },
+                onMoveToResults: { focusSearchResults(list) },
+                onClose: closeSearch
+            )
+            .frame(maxWidth: .infinity)
+            .padding(.leading, 10)
+            Button(action: closeSearch) {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(SessionIslandStyle.mutedText)
@@ -229,30 +412,55 @@ struct WorkspaceView: View {
             .help(tr("session_island_close_search"))
             .accessibilityLabel(tr("session_island_close_search"))
             .accessibilityIdentifier("workspace-close-session-search")
-            .keyboardShortcut(.cancelAction)
         }
         .frame(height: IconControl.hitSize)
         .background(SessionIslandStyle.card, in: RoundedRectangle(cornerRadius: 7))
-        .onAppear { searchFocused = true }
+    }
+
+    private func focusSearch() {
+        guard !showingInbox, !showingConversation, navigation.top == nil, allowsPageKeyboard else { return }
+        resultsFocused = false
+        searchButtonFocused = false
+        showingSearch = true
+        requestsSearchFocus = true
+    }
+
+    private func closeSearch() {
+        requestsSearchFocus = false
+        sessionSearch = ""
+        showingSearch = false
+        searchButtonFocused = true
+    }
+
+    private func focusSearchResults(_ list: SessionIslandList) -> Bool {
+        let rows = list.rows(for: activeFilter(list))
+        guard let first = (projectGroups(for: rows)?.first?.rows.first ?? rows.first)?.id else { return false }
+        sessionCursor.start(at: first)
+        resultsFocused = true
+        return true
     }
 
     private var inboxButton: some View {
         let pending = model.pendingActionCount
         let unread = model.unreadCount
+        let badge = model.inboxBadgeCount
         let counts = String(format: tr("session_island_inbox_counts"), pending, unread)
         return Button {
             island?.activate()
+            if let active = visibleSwarm { closePage(.swarm(active)) }
             model.setViewingConversation(false)
-            NSApp.keyWindow?.makeFirstResponder(nil)
+            if resultsFocused { restoreResultsFocus = true }
+            requestsSearchFocus = false
+            resultsFocused = false
             showingInbox = true
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "tray")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(SessionIslandStyle.secondaryText)
-                Text(unread == 0 ? "0" : SessionIslandController.badgeText(count: unread))
+                Text(badge == 0 ? "0" : SessionIslandController.badgeText(count: badge))
                     .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(unread > 0 ? SessionIslandStyle.text : SessionIslandStyle.mutedText)
+                    .foregroundStyle(pending > 0 ? SessionIslandStyle.pending : badge > 0 ? SessionIslandStyle.text : SessionIslandStyle.mutedText)
             }
             .fixedSize()
             .padding(.horizontal, 2)
@@ -268,7 +476,8 @@ struct WorkspaceView: View {
     }
 
     private var newSessionButton: some View {
-        Button { creatingSession = true } label: {
+        let resourceHint = hasConnectedHost && !hasStartableHost ? tr("resource_new_sessions_paused") : ""
+        return Button { openPage(.newSession) } label: {
             Image(systemName: "square.and.pencil")
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(SessionIslandStyle.secondaryText)
@@ -277,15 +486,16 @@ struct WorkspaceView: View {
         .buttonStyle(.plain)
         .help(tr("new_session"))
         .accessibilityLabel(tr("new_session"))
+        .accessibilityHint(resourceHint)
         .accessibilityIdentifier("workspace-new-session")
         .disabled(!canCreateSession)
         .opacity(canCreateSession ? 1 : 0.42)
     }
 
-    private var inboxPage: some View {
+    private func inboxPage(keyboardActive: Bool) -> some View {
         VStack(spacing: 0) {
-            inboxHeader.measuredForSessionIsland(.inboxHeader)
-            InboxView(model: model) { key, _ in
+            inboxHeader(keyboardActive: keyboardActive).measuredForSessionIsland(.inboxHeader)
+            InboxView(model: model, keyboardActive: keyboardActive, onBack: closeInbox) { key, _ in
                 openSession(key, markSessionRead: true)
             }
         }
@@ -293,21 +503,14 @@ struct WorkspaceView: View {
         .background(SessionIslandStyle.background)
     }
 
-    private var inboxHeader: some View {
+    private func inboxHeader(keyboardActive: Bool) -> some View {
         let back = tr(showingConversation ? "session_island_inbox_back_to_chat" : "back_to_sessions")
         return HStack(spacing: 6) {
-            Button {
-                showingInbox = false
-            } label: {
-                Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold)).iconHitArea()
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(SessionIslandStyle.secondaryText)
-            .help(back)
-            .accessibilityLabel(back)
-            .accessibilityIdentifier("workspace-inbox-back")
-            .keyboardShortcut(.cancelAction)
-            .disabled(opening != nil)
+            PanelInboxBackButton(
+                label: back, enabled: opening == nil && navigation.top == nil, autoFocus: keyboardActive,
+                close: closeInbox
+            )
+            .frame(width: IconControl.hitSize, height: IconControl.hitSize)
             Text(tr("inbox_title"))
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(SessionIslandStyle.text)
@@ -321,30 +524,33 @@ struct WorkspaceView: View {
         .padding(.vertical, 8)
     }
 
-    private func conversationHeader(_ list: SessionIslandList) -> some View {
+    private func closeInbox() {
+        if opening == nil { showingInbox = false }
+    }
+
+    private func backToSessions() {
+        if let active = visibleSwarm { closePage(.swarm(active)) }
+        showingConversation = false
+        opening = nil
+    }
+
+    private func conversationHeader(_ list: SessionIslandList, swarmOpen: Bool) -> some View {
         let desktopStreaming = model.snapshot?.desktop.status == .streaming
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Button {
-                    showingConversation = false
-                    opening = nil
-                } label: {
+                Button(action: backToSessions) {
                     Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold)).iconHitArea()
                 }
                 .buttonStyle(.plain)
                 .help(tr("back_to_sessions"))
                 .accessibilityLabel(tr("back_to_sessions"))
                 .accessibilityIdentifier("workspace-back-to-sessions")
-                Text(conversationTitle)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(SessionIslandStyle.text)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
-                    .background { if island != nil { SessionIslandDragHandle() } }
-                if list.runningCount > 0 { jumpButton(list) }
+                WorkspaceConversationTitle(title: conversationTitle, canInspect: opening == nil && model.selectedSession != nil)
+                    .id(selectedSessionKey)
+                    .layoutPriority(1)
                 islandControls
             }
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 if opening == nil, let host = model.selectedHost, let session = model.selectedSession {
                     HarnessIcon(provider: session.provider, size: 15)
                     Text(HarnessIcon.name(for: session.provider))
@@ -356,8 +562,24 @@ struct WorkspaceView: View {
                         .foregroundStyle(SessionIslandStyle.secondaryText)
                         .lineLimit(1)
                 }
-                Spacer(minLength: 0)
-                conversationActions(desktopStreaming: desktopStreaming)
+                Spacer(minLength: 10)
+                    .frame(height: IconControl.hitSize)
+                    .background { if island != nil { SessionIslandDragHandle() } }
+                if list.runningCount > 0 { jumpButton(list) }
+                if opening == nil, let key = selectedSessionKey {
+                    SessionSwarmButton(model: model, session: key, loader: swarmLoader, open: swarmOpen) {
+                        if visibleSwarm == key { closePage(.swarm(key)) }
+                        else if key.isSelected(in: model.snapshot) { openPage(.swarm(key)) }
+                    }
+                }
+                inboxButton
+                conversationDesktopButton(streaming: desktopStreaming)
+                if opening == nil, let key = selectedSessionKey {
+                    WorkspaceNativeMenu(
+                        title: tr("session_actions"), symbol: "ellipsis.circle", identifier: "chat-session-actions"
+                    ) { conversationMenu(for: key) }
+                    .frame(width: IconControl.hitSize, height: IconControl.hitSize)
+                }
             }
             .padding(.horizontal, 5)
             if opening == nil, let session = model.selectedSession {
@@ -379,108 +601,104 @@ struct WorkspaceView: View {
         .background(alignment: .bottom) { Divider().overlay(SessionIslandStyle.border) }
     }
 
+    private var selectedSessionKey: WorkspaceSessionKey? {
+        guard let state = model.snapshot, let host = state.selectedHost, let session = state.selectedSession else { return nil }
+        return WorkspaceSessionKey(hostId: host, sessionId: session)
+    }
+
     private var conversationTitle: String {
         guard opening == nil else { return tr("opening_session") }
         guard let title = model.selectedSession?.title, !title.isEmpty else { return tr("untitled_session") }
         return title
     }
 
-    private func conversationActions(desktopStreaming: Bool) -> some View {
-        HStack(spacing: 1) {
-            inboxButton
-            if opening == nil, let state = model.snapshot, let hostID = state.selectedHost, let sessionID = state.selectedSession {
-                let parent = WorkspaceSessionKey(hostId: hostID, sessionId: sessionID)
-                if AssociatedTasks(parent: parent, in: state)?.hasContent == true {
-                    Button { taskSelection = AssociatedTaskSelection(parent: parent) } label: {
-                        Image(systemName: "arrow.triangle.branch").font(.system(size: 13)).iconHitArea()
-                    }
-                    .buttonStyle(.borderless).help(tr("associated_tasks_title"))
-                    .accessibilityLabel(tr("associated_tasks_title"))
-                    .accessibilityIdentifier("chat-associated-tasks")
-                }
-                Button { handoffTarget = SessionHandoffTarget(source: parent) } label: {
-                    Image(systemName: "arrow.right.arrow.left.circle").font(.system(size: 13)).iconHitArea()
-                }
-                .buttonStyle(.borderless)
-                .help(tr("session_handoff_shortcut"))
-                .accessibilityLabel(tr("session_handoff_action"))
-                .accessibilityIdentifier("chat-handoff-session")
-                .disabled(!model.connected || !canCreateSession || model.busy)
-            }
-            if opening == nil, let state = model.snapshot, let agent = state.selectedAgent,
-               state.agents.first(where: { $0.id == agent })?.canPause == true {
-                let paused = state.agentPause == .paused
-                let action = tr(paused ? "resume_agent" : "pause_agent")
-                Button {
-                    model.command { try await $0.setAgentPaused(hostId: state.selectedHost ?? "", agentId: agent, paused: !paused) }
-                } label: {
-                    Image(systemName: paused ? "play.circle" : "pause.circle").font(.system(size: 13)).iconHitArea()
-                }
-                    .buttonStyle(.borderless).help(action).accessibilityLabel(action)
-            }
-            Button(action: openDesktop) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "display").font(.system(size: 13))
-                    if desktopStreaming {
-                        Circle()
-                            .fill(model.desktopOperating ? Color.orange : Color.green)
-                            .frame(width: 7, height: 7)
-                            .offset(x: 3, y: -2)
-                    }
-                }.iconHitArea()
-            }
-            .buttonStyle(.borderless)
-            .help(tr(desktopStreaming ? "focus_desktop_shortcut" : "open_desktop_shortcut"))
-            .accessibilityLabel(tr("open_desktop"))
-            .accessibilityIdentifier("chat-open-desktop")
-            .disabled(!model.connected || opening != nil || model.busy)
-            .contextMenu {
-                if let openDesktopOperate {
-                    Button(tr(model.desktopOperating ? "desktop_watch_now" : "desktop_operate_now"), action: openDesktopOperate)
-                        .disabled(!model.connected || opening != nil || model.busy)
+    private func conversationDesktopButton(streaming: Bool) -> some View {
+        Button(action: openDesktop) {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "display").font(.system(size: 13))
+                if streaming {
+                    Circle()
+                        .fill(model.desktopOperating ? Color.orange : Color.green)
+                        .frame(width: 7, height: 7)
+                        .offset(x: 3, y: -2)
                 }
             }
-            if desktopStreaming, let openDesktopOperate {
-                Button(action: openDesktopOperate) {
-                    Image(systemName: model.desktopOperating ? "hand.raised.fill" : "cursorarrow.click.2")
-                        .font(.system(size: 13))
-                        .foregroundStyle(model.desktopOperating ? Color.orange : Color.secondary)
-                        .iconHitArea()
-                }
-                .buttonStyle(.borderless)
-                .help(tr(model.desktopOperating ? "desktop_watch_now" : "desktop_operate_now"))
-                .accessibilityLabel(tr("toggle_desktop_operate"))
-                .accessibilityIdentifier("chat-toggle-desktop-operate")
-                .disabled(!model.connected || opening != nil || model.busy)
+            .iconHitArea()
+        }
+        .buttonStyle(.borderless)
+        .help(tr(streaming ? "focus_desktop_shortcut" : "open_desktop_shortcut"))
+        .accessibilityLabel(tr("open_desktop"))
+        .accessibilityIdentifier("chat-open-desktop")
+        .disabled(!model.connected || opening != nil || model.busy)
+        .contextMenu {
+            if let openDesktopOperate {
+                Button(tr(model.desktopOperating ? "desktop_watch_now" : "desktop_operate_now"), action: openDesktopOperate)
+                    .disabled(!model.connected || opening != nil || model.busy)
             }
         }
     }
 
-    @ViewBuilder
-    private var islandControls: some View {
-        if let island {
-            let pinLabel = tr(island.isPinned ? "session_island_unpin" : "session_island_pin")
-            Button(action: island.togglePin) {
-                Image(systemName: island.isPinned ? "pin.fill" : "pin")
-                    .foregroundStyle(island.isPinned ? SessionIslandStyle.running : SessionIslandStyle.secondaryText)
-                    .font(.system(size: 13, weight: .medium))
-                    .iconHitArea()
+    private func conversationMenu(for key: WorkspaceSessionKey) -> [WorkspaceMenuItem] {
+        guard let state = model.snapshot, key.isSelected(in: state), let session = model.selectedSession else { return [] }
+        let connected = model.connected && !model.busy
+        var items: [WorkspaceMenuItem] = [
+            .button(tr("new_session"), symbol: "square.and.pencil", enabled: canCreateSession) {
+                if canCreateSession { openPage(.newSession) }
             }
-            .buttonStyle(.plain)
-            .help(pinLabel)
-            .accessibilityLabel(pinLabel)
-            .accessibilityIdentifier("workspace-island-pin")
-            Button(action: island.collapse) {
-                Image(systemName: "chevron.up")
-                    .foregroundStyle(SessionIslandStyle.secondaryText)
-                    .font(.system(size: 12, weight: .semibold))
-                    .iconHitArea()
-            }
-            .buttonStyle(.plain)
-            .help(tr("session_island_collapse"))
-            .accessibilityLabel(tr("session_island_collapse"))
-            .accessibilityIdentifier("workspace-island-collapse")
+        ]
+        if AssociatedTasks(parent: key, in: state)?.hasContent == true {
+            items.append(.button(tr("associated_tasks_title"), symbol: "arrow.triangle.branch", id: "chat-associated-tasks") {
+                guard key.isSelected(in: model.snapshot) else { return }
+                openPage(.associatedTasks(AssociatedTaskSelection(parent: key)))
+            })
         }
+        items.append(.button(tr("session_handoff_action"), symbol: "arrow.right.arrow.left.circle",
+                             id: "chat-handoff-session", enabled: connected && hasConnectedHost && !session.archived) {
+            guard key.isSelected(in: model.snapshot), model.connected, !model.busy,
+                  model.selectedSession?.archived == false else { return }
+            openPage(.handoff(key))
+        })
+        items.append(.separator)
+        if let agentID = state.selectedAgent, state.agents.first(where: { $0.id == agentID })?.canPause == true {
+            let paused = state.agentPause == .paused
+            items.append(.button(tr(paused ? "resume_agent" : "pause_agent"),
+                                 symbol: paused ? "play.circle" : "pause.circle", enabled: connected) {
+                guard key.isSelected(in: model.snapshot), model.snapshot?.selectedAgent == agentID, model.connected else { return }
+                model.command { core in
+                    let latest = try core.snapshot()
+                    guard key.isSelected(in: latest), latest.selectedAgent == agentID,
+                          latest.agents.first(where: { $0.id == agentID })?.canPause == true else { return }
+                    try await core.setAgentPaused(hostId: key.hostId, agentId: agentID, paused: !paused)
+                }
+            })
+        }
+        if let terminal = WorkspaceTerminalTarget(session: key, state: state) {
+            items.append(.button(tr("terminal_output"), symbol: "terminal", id: "chat-terminal-output") {
+                if terminal.matches(model.snapshot) { openPage(.terminal(terminal)) }
+            })
+        }
+        if state.desktop.status == .streaming, let openDesktopOperate {
+            items.append(.button(tr(model.desktopOperating ? "desktop_watch_now" : "desktop_operate_now"),
+                                 symbol: model.desktopOperating ? "hand.raised.fill" : "cursorarrow.click.2",
+                                 id: "chat-toggle-desktop-operate", enabled: connected) {
+                if key.isSelected(in: model.snapshot), model.connected, !model.busy,
+                   model.snapshot?.desktop.status == .streaming { openDesktopOperate() }
+            })
+        }
+        items.append(.button(tr("machine_settings"), symbol: "gearshape") { editHost(key.hostId) })
+        items.append(.separator)
+        items.append(.button(tr(session.archived ? "restore_session" : "archive_session"),
+                             symbol: session.archived ? "arrow.uturn.backward" : "archivebox", enabled: connected) {
+            setArchived(!session.archived, for: key)
+        })
+        items.append(.button(tr("delete_session"), symbol: "trash", id: "chat-delete-session", enabled: connected) {
+            requestDeletion(key)
+        })
+        return items
+    }
+
+    private var islandControls: some View {
+        WorkspaceIslandButtons(island: island)
     }
 
     private func jumpButton(_ list: SessionIslandList) -> some View {
@@ -512,75 +730,83 @@ struct WorkspaceView: View {
         else { searchFilter = filter }
     }
 
-    private func sessionList(_ list: SessionIslandList) -> some View {
+    private func sessionList(_ list: SessionIslandList, keyboardActive: Bool) -> some View {
         let filter = activeFilter(list)
         let rows = list.rows(for: filter)
+        let groups = projectGroups(for: rows)
+        let resultKeys = (groups?.flatMap(\.rows) ?? rows).map(\.id)
         return VStack(spacing: 0) {
-            statusFilters(list, active: filter)
-                .padding(.bottom, 8)
-                .measuredForSessionIsland(.listControls)
-                .layoutPriority(1)
-            if rows.isEmpty {
-                ScrollView {
-                    emptyList(searching: !list.query.isEmpty || model.showArchived || sessionProvider != nil || filter != .recent)
+            VStack(spacing: 0) {
+                statusFilters(list, active: filter, keyboardActive: keyboardActive).padding(.bottom, 8)
+                if !hasStartableHost, let connection = blockedHostForNewSessions {
+                    resourceWarning(for: connection)
                 }
-                .frame(minHeight: 0, maxHeight: .infinity)
-            } else {
-                sessionRows(rows, list: list)
+            }
+            .measuredForSessionIsland(.listControls)
+            .layoutPriority(1)
+            PanelResultList(
+                rows: resultKeys,
+                cursor: $sessionCursor,
+                focus: $resultsFocused,
+                allowsKeyboardFocus: keyboardActive,
+                canOpen: !model.busy && opening == nil,
+                label: tr("panel_session_results"),
+                open: { openSession($0) },
+                escape: showingSearch ? focusSearch : nil
+            ) { focusedRow in
+                if rows.isEmpty {
+                    emptyList(searching: !list.query.isEmpty || model.showArchived || sessionProvider != nil || filter != .recent)
+                } else {
+                    sessionRows(rows, groups: groups, list: list, focusedRow: focusedRow)
+                }
             }
         }
     }
 
-    private func statusFilters(_ list: SessionIslandList, active: SessionIslandFilter) -> some View {
+    private var blockedHostForNewSessions: HostConnectionInfo? {
+        guard let state = model.snapshot else { return nil }
+        let blocked = state.hostConnections.filter {
+            $0.connection == .connected && WorkspaceHostResources.warning($0.resources) != nil
+        }
+        return blocked.first { $0.hostId == state.selectedHost } ?? blocked.first
+    }
+
+    @ViewBuilder
+    private func resourceWarning(for connection: HostConnectionInfo) -> some View {
+        if connection.connection == .connected,
+           let warning = WorkspaceHostResources.warning(connection.resources),
+           let host = hostTarget(connection.hostId) {
+            WorkspaceResourceWarning(warning: warning) { openPage(.resources(host)) }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 7)
+        }
+    }
+
+    private func statusFilters(_ list: SessionIslandList, active: SessionIslandFilter, keyboardActive: Bool) -> some View {
         let all: SessionIslandFilter = active == .allSessions || !list.query.isEmpty ? .allSessions : .all
         let filters: [SessionIslandFilter] = model.showArchived ? [.allSessions] : [.recent, all, .running, .pending]
+        let options = filters.map { filter in
+            PanelFilterOption(
+                id: filter,
+                label: tr(model.showArchived ? "session_island_archived" : "session_island_\(filter.rawValue)"),
+                count: list.count(for: filter),
+                identifier: "workspace-filter-\(filter.rawValue)",
+                hint: filter == .all ? tr("session_island_active_hint") : ""
+            )
+        }
         return HStack(spacing: 8) {
-            ScrollView(.horizontal) {
-                HStack(spacing: 3) {
-                    ForEach(filters, id: \.self) { filter in
-                        filterButton(filter, active: active, list: list)
-                    }
-                }
+            PanelFilterStrip(
+                options: options,
+                selection: active,
+                scrolls: true,
+                allowsKeyboardFocus: keyboardActive
+            ) {
+                selectFilter($0, in: list)
             }
-            .scrollIndicators(.hidden)
             listOptions(list, active: active)
         }
         .padding(.horizontal, 12)
         .frame(height: IconControl.hitSize)
-    }
-
-    private func filterButton(_ filter: SessionIslandFilter, active: SessionIslandFilter, list: SessionIslandList) -> some View {
-        let selected = filter == active
-        let name = tr(model.showArchived ? "session_island_archived" : "session_island_\(filter.rawValue)")
-        let count = list.count(for: filter)
-        return Button {
-            selectFilter(filter, in: list)
-        } label: {
-            HStack(spacing: 4) {
-                Text(name)
-                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                Text("\(count)")
-                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-            }
-            .fixedSize()
-            .foregroundStyle(selected ? SessionIslandStyle.text : SessionIslandStyle.secondaryText)
-            .padding(.horizontal, 5)
-            .frame(minHeight: 29)
-            .overlay(alignment: .bottom) {
-                if selected {
-                    Capsule().fill(SessionIslandStyle.running)
-                        .frame(height: 2)
-                        .padding(.horizontal, 5)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(name)
-        .accessibilityValue("\(count)")
-        .accessibilityHint(filter == .all ? tr("session_island_active_hint") : "")
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("workspace-filter-\(filter.rawValue)")
     }
 
     private func listOptions(_ list: SessionIslandList, active: SessionIslandFilter) -> some View {
@@ -646,54 +872,94 @@ struct WorkspaceView: View {
         return Image(nsImage: image)
     }
 
-    private func sessionRows(_ rows: [SessionIslandSession], list: SessionIslandList) -> some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 7) {
-                if model.groupByProject {
-                    let groups = SessionProjectGrouper.group(rows, otherTitle: tr("project_group_other"), workspaceOf: { $0.session.gitWorkspace })
-                    ForEach(groups) { group in
-                        HStack(spacing: 5) {
-                            Image(systemName: group.isGitRepo ? "folder.fill" : "tray")
-                            Text(group.title).fontWeight(.semibold).lineLimit(1)
-                            Spacer(minLength: 0)
-                            Text("\(group.rows.count)").monospacedDigit()
-                        }
-                        .font(.system(size: 11))
-                        .foregroundStyle(SessionIslandStyle.secondaryText)
-                        .padding(.horizontal, 6)
-                        .padding(.top, 5)
-                        ForEach(group.rows) { row in sessionRow(row, list: list) }
-                    }
-                } else {
-                    ForEach(rows) { row in sessionRow(row, list: list) }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8)
-            .measuredForSessionIsland(.listRows)
-        }
-        .frame(maxHeight: .infinity)
+    private func projectGroups(for rows: [SessionIslandSession]) -> [SessionProjectGroup<SessionIslandSession>]? {
+        guard model.groupByProject else { return nil }
+        return SessionProjectGrouper.group(rows, otherTitle: tr("project_group_other"), workspaceOf: { $0.session.gitWorkspace })
     }
 
-    private func sessionRow(_ row: SessionIslandSession, list: SessionIslandList) -> some View {
+    private func sessionRows(
+        _ rows: [SessionIslandSession],
+        groups: [SessionProjectGroup<SessionIslandSession>]?,
+        list: SessionIslandList,
+        focusedRow: WorkspaceSessionKey?
+    ) -> some View {
+        LazyVStack(alignment: .leading, spacing: 7) {
+            if let groups {
+                ForEach(groups) { group in
+                    HStack(spacing: 5) {
+                        Image(systemName: group.isGitRepo ? "folder.fill" : "tray")
+                            .accessibilityHidden(true)
+                        Text(group.title).fontWeight(.semibold).lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text("\(group.rows.count)").monospacedDigit()
+                    }
+                    .font(.system(size: 12))
+                    .foregroundStyle(SessionIslandStyle.secondaryText)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 5)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isHeader)
+                    ForEach(group.rows) { row in sessionRow(row, list: list, focused: focusedRow == row.id) }
+                }
+            } else {
+                ForEach(rows) { row in sessionRow(row, list: list, focused: focusedRow == row.id) }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+        .measuredForSessionIsland(.listRows)
+    }
+
+    private func sessionRow(_ row: SessionIslandSession, list: SessionIslandList, focused: Bool) -> some View {
         SessionIslandRow(
             model: model,
             row: row,
             selected: list.selected == row.id,
             searching: !list.query.isEmpty,
-            canHandoff: canCreateSession,
+            canHandoff: !model.busy && hasConnectedHost,
             open: { openSession(row.id) },
-            handoff: { handoffTarget = SessionHandoffTarget(source: row.id) },
-            inspect: { taskSelection = AssociatedTaskSelection(parent: row.id, childID: $0) }
+            handoff: { openPage(.handoff(row.id)) },
+            archive: { setArchived(!row.session.archived, for: row.id) },
+            delete: { requestDeletion(row.id) },
+            inspect: { openPage(.associatedTasks(AssociatedTaskSelection(parent: row.id, childID: $0))) },
+            keyboardFocused: focused,
+            managesRowFocus: true
         )
+        .id(row.id)
+    }
+
+    private func requestDeletion(_ key: WorkspaceSessionKey) {
+        guard !model.busy, key.isAvailable(in: model.snapshot), let session = key.session(in: model.snapshot),
+              let host = hostTarget(key.hostId) else { return }
+        let title = session.title.isEmpty ? tr("untitled_session") : session.title
+        openPage(.delete(WorkspaceSessionDeletion(key: key, title: title, hostName: host.name)))
+    }
+
+    private func setArchived(_ archived: Bool, for key: WorkspaceSessionKey) {
+        guard !model.busy, key.isAvailable(in: model.snapshot) else { return }
+        model.command(scoped: false) { core in
+            let before = try core.snapshot()
+            guard !model.busy, key.connection(in: before)?.connection == .connected,
+                  let session = key.session(in: before), session.archived != archived else { return }
+            try await core.archiveSession(hostId: key.hostId, sessionId: key.sessionId, archived: archived)
+            if let after = try? core.snapshot() { model.accept(after) }
+            if key.isSelected(in: before) { returnToListIfEmpty() }
+        }
+    }
+
+    private func returnToListIfEmpty() {
+        guard opening == nil, model.selectedSession == nil else { return }
+        showingConversation = false
     }
 
     private func openSession(_ key: WorkspaceSessionKey, markSessionRead: Bool = false) {
         guard opening == nil, !model.busy else { return }
         island?.activate()
         let previousConversation = showingConversation
-        taskSelection = nil
-        handoffTarget = nil
+        let from = navigation.top?.id
+        if !showingConversation && !showingInbox { restoreResultsFocus = resultsFocused }
+        requestsSearchFocus = false
+        resultsFocused = false
         opening = key
         if !showingInbox { showingConversation = true }
         Task {
@@ -701,8 +967,13 @@ struct WorkspaceView: View {
             guard opening == key else { return }
             opening = nil
             if opened {
-                showingConversation = true
-                showingInbox = false
+                if navigation.top?.id == from {
+                    showConversation()
+                } else {
+                    if let from { navigation.remove(from) }
+                    showingConversation = true
+                    showingInbox = false
+                }
                 if markSessionRead {
                     model.markSessionNotificationsRead(hostId: key.hostId, sessionId: key.sessionId)
                 }
@@ -727,13 +998,15 @@ struct WorkspaceView: View {
                 if !searching {
                     Text(tr("session_list_hint")).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     if canCreateSession {
-                        Button(tr("new_session")) { creatingSession = true }.buttonStyle(.borderedProminent)
+                        Button(tr("new_session")) { openPage(.newSession) }.buttonStyle(.borderedProminent)
                     } else if model.snapshot?.connection == .connecting || model.recovering || model.snapshot?.connection == .awaitingTrust {
                         ProgressView(tr(model.recovering ? "reconnecting" : model.snapshot?.connection == .awaitingTrust ? "awaiting_trust" : "connecting"))
                         Button(tr("disconnect")) { model.disconnect() }
+                    } else if model.connected {
+                        EmptyView()
                     } else if let host = model.selectedHost {
                         if model.snapshot?.failure?.kind == .hostKeyChanged {
-                            Button(tr("forget_host_key"), role: .destructive) { model.forgetHost(host.id) }
+                            Button(tr("forget_host_key")) { requestForgetHost(host.id) }
                         }
                         Button(tr("connect")) { model.connect(host.id) }.buttonStyle(.borderedProminent).disabled(model.busy)
                     } else {
@@ -758,7 +1031,7 @@ struct WorkspaceView: View {
                 Button(tr("disconnect")) { model.disconnect() }
             } else if let host = model.selectedHost {
                 if model.snapshot?.failure?.kind == .hostKeyChanged {
-                    Button(tr("forget_host_key"), role: .destructive) { model.forgetHost(host.id) }
+                    Button(tr("forget_host_key")) { requestForgetHost(host.id) }
                 }
                 Button(tr("connect")) { model.connect(host.id) }.disabled(model.busy || model.snapshot?.connection == .connecting)
             }
@@ -767,21 +1040,85 @@ struct WorkspaceView: View {
 
     private var footer: some View {
         HStack(spacing: 4) {
-            WorkspaceHostMenu(model: model) { editor = $0 }
+            WorkspaceNativeMenu(title: tr("hosts"), symbol: "server.rack", identifier: "workspace-hosts", items: hostMenu)
                 .frame(width: IconControl.hitSize, height: IconControl.hitSize)
             Spacer(minLength: 0)
-            if model.diagnostic != nil { ClientDiagnosticsButton(model: model) }
+            if model.diagnostic != nil {
+                ClientDiagnosticsButton(model: model) { openPage(.diagnostic($0)) }
+            }
             Button(action: openSettings) { Image(systemName: "gearshape").iconHitArea() }
                 .buttonStyle(.plain).help(tr("settings")).accessibilityLabel(tr("settings"))
             WorkspaceMoreMenu(
                 model: model, island: island, openLocalHost: openLocalHost, openDesktop: openDesktop,
-                openControlRoom: {
-                    if let openControlRoom { openControlRoom() }
-                    else { showingWorkspaceUsage = true }
-                }
+                openControlRoom: { openPage(.controlRoom) }
             )
             .frame(width: IconControl.hitSize, height: IconControl.hitSize)
         }.font(.callout).padding(.horizontal, 12).padding(.vertical, 6)
+    }
+
+    private func hostMenu() -> [WorkspaceMenuItem] {
+        var items: [WorkspaceMenuItem] = [.button(tr("add_host"), symbol: "plus") { editor = HostDraft() }]
+        guard let snapshot = model.snapshot else { return items }
+        for host in snapshot.hosts {
+            let target = WorkspaceHostTarget(id: host.id, name: model.displayName(for: host))
+            let info = target.connection(in: snapshot)
+            let status = info?.connection ?? .disconnected
+            let title = "\(target.name) · \(connectionLabel(status))"
+            var actions: [WorkspaceMenuItem] = []
+            if status == .connected, let backend = info?.terminalBackend {
+                actions.append(.label(terminalBackendLabel(backend)))
+                actions.append(.separator)
+            }
+            actions.append(.button(tr("machine_settings"), symbol: "gearshape") { editHost(host.id) })
+            actions.append(.button(tr("host_resources"), symbol: "gauge.with.dots.needle.50percent") {
+                openPage(.resources(target))
+            })
+            if status == .connected {
+                actions.append(.button(tr("open_desktop"), symbol: "display", enabled: !model.busy) {
+                    openHostDesktop(target)
+                })
+            }
+            if target.canReleaseArchived(in: snapshot) {
+                actions.append(.button(tr("release_archived_processes"), symbol: "archivebox", enabled: !model.busy) {
+                    guard target.canReleaseArchived(in: model.snapshot), !model.busy else { return }
+                    openPage(.releaseArchived(target))
+                })
+            }
+            actions.append(.separator)
+            if status == .connected || status == .awaitingTrust {
+                actions.append(.button(tr("disconnect"), symbol: "link.badge.minus") {
+                    model.command(scoped: false) { try await $0.disconnectHost(hostId: host.id) }
+                })
+            } else {
+                actions.append(.button(tr("connect"), symbol: "link", enabled: !model.busy) { model.connect(host.id) })
+            }
+            items.append(.submenu(title, nil, actions))
+        }
+        return items
+    }
+
+    private func hostTarget(_ id: String) -> WorkspaceHostTarget? {
+        guard let host = model.snapshot?.hosts.first(where: { $0.id == id }) else { return nil }
+        return WorkspaceHostTarget(id: id, name: model.displayName(for: host))
+    }
+
+    private func requestForgetHost(_ id: String) {
+        if let host = hostTarget(id) { openPage(.forgetHost(host)) }
+    }
+
+    private func editHost(_ id: String) {
+        guard let host = model.snapshot?.hosts.first(where: { $0.id == id }) else { return }
+        editor = HostDraft(host, alias: model.hostAlias(for: id))
+    }
+
+    private func openHostDesktop(_ host: WorkspaceHostTarget) {
+        guard host.isConnected(in: model.snapshot), !model.busy else { return }
+        Task {
+            guard await model.selectConnectedHostForDesktop(host.id),
+                  model.snapshot?.selectedHost == host.id, model.connected else { return }
+            returnToListIfEmpty()
+            openDesktop()
+        }
     }
 
     private func sortOption(
@@ -804,7 +1141,7 @@ struct WorkspaceView: View {
 
 enum SessionIslandHeightPart: Hashable {
     case listHeader, listControls, listRows, workspaceFooter
-    case inboxHeader, inboxControls, inboxRows, inboxHint
+    case inboxHeader, inboxControls, inboxRows
 }
 
 private struct SessionIslandHeightPreference: PreferenceKey {
@@ -820,111 +1157,6 @@ extension View {
         background {
             GeometryReader { geometry in
                 Color.clear.preference(key: SessionIslandHeightPreference.self, value: [part: geometry.size.height])
-            }
-        }
-    }
-}
-
-private struct WorkspaceHostMenu: NSViewRepresentable {
-    let model: ClientModel
-    let edit: (HostDraft) -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(model: model, edit: edit) }
-
-    func makeNSView(context: Context) -> NSPopUpButton {
-        let label = tr("hosts")
-        let button = NSPopUpButton(frame: .zero, pullsDown: true)
-        button.isBordered = false
-        button.bezelStyle = .smallSquare
-        button.imagePosition = .imageOnly
-        (button.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
-        button.toolTip = label
-        button.setAccessibilityLabel(label)
-
-        let heading = NSMenuItem(title: label, action: nil, keyEquivalent: "")
-        heading.image = NSImage(systemSymbolName: "server.rack", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: NSFont.smallSystemFontSize, weight: .regular))
-        let menu = NSMenu(title: label)
-        menu.autoenablesItems = false
-        menu.addItem(heading)
-        menu.addItem(context.coordinator.item(tr("add_host"), .add))
-        menu.delegate = context.coordinator
-        button.menu = menu
-        return button
-    }
-
-    func updateNSView(_ button: NSPopUpButton, context: Context) {
-        context.coordinator.model = model
-        context.coordinator.edit = edit
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, NSMenuDelegate {
-        enum Action {
-            case add, edit(String), connect(String), disconnect(String)
-        }
-
-        var model: ClientModel
-        var edit: (HostDraft) -> Void
-        private var tracking = false
-
-        init(model: ClientModel, edit: @escaping (HostDraft) -> Void) {
-            self.model = model
-            self.edit = edit
-        }
-
-        func menuNeedsUpdate(_ menu: NSMenu) {
-            // Keep the same native rows and submenus until the current tracking session ends.
-            guard !tracking else { return }
-            for item in menu.items.dropFirst(2) { menu.removeItem(item) }
-            guard let snapshot = model.snapshot else { return }
-            let connections = Dictionary(uniqueKeysWithValues: snapshot.hostConnections.map { ($0.hostId, $0) })
-            for host in snapshot.hosts {
-                let info = connections[host.id]
-                let status = info?.connection ?? .disconnected
-                let title = "\(model.displayName(for: host)) · \(connectionLabel(status))"
-                let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                let submenu = NSMenu(title: title)
-                submenu.autoenablesItems = false
-                if status == .connected, let backend = info?.terminalBackend {
-                    let runtimeItem = NSMenuItem(title: terminalBackendLabel(backend), action: nil, keyEquivalent: "")
-                    runtimeItem.isEnabled = false
-                    submenu.addItem(runtimeItem)
-                    submenu.addItem(.separator())
-                }
-                submenu.addItem(item(tr("machine_settings"), .edit(host.id)))
-                if status == .connected || status == .awaitingTrust {
-                    submenu.addItem(item(tr("disconnect"), .disconnect(host.id)))
-                } else {
-                    let connect = item(tr("connect"), .connect(host.id))
-                    connect.isEnabled = !model.busy
-                    submenu.addItem(connect)
-                }
-                row.submenu = submenu
-                menu.addItem(row)
-            }
-        }
-
-        func menuWillOpen(_ menu: NSMenu) { tracking = true }
-        func menuDidClose(_ menu: NSMenu) { tracking = false }
-
-        func item(_ title: String, _ action: Action) -> NSMenuItem {
-            let item = NSMenuItem(title: title, action: #selector(invoke(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = action
-            return item
-        }
-
-        @objc private func invoke(_ item: NSMenuItem) {
-            switch item.representedObject as? Action {
-            case .add: edit(HostDraft())
-            case .edit(let id):
-                guard let host = model.snapshot?.hosts.first(where: { $0.id == id }) else { return }
-                edit(HostDraft(host, alias: model.hostAlias(for: id)))
-            case .connect(let id): model.connect(id)
-            case .disconnect(let id):
-                model.command(scoped: false) { try await $0.disconnectHost(hostId: id) }
-            case nil: break
             }
         }
     }

@@ -3,12 +3,13 @@ import SwiftUI
 struct ChatPane: View {
     @Bindable var model: ClientModel
     var openDesktop: (() -> Void)?
+    var keyboardActive = true
 
     var body: some View {
         VStack(spacing: 0) {
-            ChatTranscriptSection(model: model, openDesktop: openDesktop)
+            ChatTranscriptSection(model: model, openDesktop: openDesktop, keyboardActive: keyboardActive)
             Divider()
-            ChatComposer(model: model)
+            ChatComposer(model: model, keyboardActive: keyboardActive)
         }.background(Color(nsColor: .textBackgroundColor))
     }
 }
@@ -16,6 +17,7 @@ struct ChatPane: View {
 private struct ChatTranscriptSection: View {
     let model: ClientModel
     var openDesktop: (() -> Void)?
+    let keyboardActive: Bool
 
     private enum Row: Identifiable, Equatable {
         case empty(waiting: Bool, loading: Bool)
@@ -57,6 +59,7 @@ private struct ChatTranscriptSection: View {
         ChatTranscriptViewport(
             scope: ChatTranscriptScope(host: destination.host, conversation: destination.conversation),
             rows: rows,
+            keyboardActive: keyboardActive,
             scrollToID: model.questionReopenTarget.map { Row.ID.request($0) },
             didScrollToID: { id in
                 if case .request(let target) = id {
@@ -375,27 +378,66 @@ struct SkillPicker: View {
     let model: ClientModel
     let target: Destination
     @State private var search = ""
+
     var body: some View {
         if model.destination == target, let skills = model.snapshot?.composer.skills {
-            VStack {
-                TextField(tr("search_skills"), text: $search).textFieldStyle(.roundedBorder).padding()
-                if skills.loading { ProgressView() }
-                List(skills.available.filter { search.isEmpty || ($0.displayName ?? $0.name).localizedCaseInsensitiveContains(search) || $0.description.localizedCaseInsensitiveContains(search) }, id: \.path) { skill in
-                    let selected = skills.selected.contains { $0.path == skill.path }
-                    Button {
-                        model.selectSkill(skill.path, selected: !selected, for: target)
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(skill.displayName ?? skill.name)
-                                Text(skill.shortDescription ?? skill.description).font(.caption).foregroundStyle(.secondary).lineLimit(3)
-                            }
-                            Spacer()
-                            if selected { Image(systemName: "checkmark") }
-                        }
-                    }.buttonStyle(.plain).disabled(!model.canChooseSkills)
-                }
+            let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matches = skills.available.filter { skill in
+                query.isEmpty || (skill.displayName ?? skill.name).localizedCaseInsensitiveContains(query)
+                    || skill.description.localizedCaseInsensitiveContains(query)
             }
+            let selectedPaths = Set(skills.selected.map(\.path))
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                    TextField(tr("search_skills"), text: $search).textFieldStyle(.plain)
+                        .accessibilityIdentifier("chat-skill-search")
+                    if !search.isEmpty {
+                        Button {
+                            search = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }.buttonStyle(.plain).accessibilityLabel(chatExtra("clear_search"))
+                    }
+                    if skills.loading { ProgressView().controlSize(.small) }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                if matches.isEmpty && !skills.loading {
+                    Text(chatExtra(query.isEmpty ? "skills_empty" : "skills_no_match"))
+                        .font(.callout).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(matches, id: \.path) { skill in
+                                let selected = selectedPaths.contains(skill.path)
+                                Button {
+                                    model.selectSkill(skill.path, selected: !selected, for: target)
+                                } label: {
+                                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(skill.displayName ?? skill.name).font(.callout.weight(.medium))
+                                            Text(skill.shortDescription ?? skill.description)
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        Spacer(minLength: 8)
+                                        if selected {
+                                            Image(systemName: "checkmark").foregroundStyle(.tint).accessibilityHidden(true)
+                                        }
+                                    }
+                                    .padding(.horizontal, 8).padding(.vertical, 9)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain).disabled(!model.canChooseSkills)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                                Divider().padding(.horizontal, 8)
+                            }
+                        }
+                    }.scrollBounceBehavior(.basedOnSize)
+                }
+            }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 }
@@ -501,12 +543,5 @@ struct AccountUsageDetails: View {
             return provider == "claude" ? "usage_claude_plan_only" : "usage_not_provided"
         default: return "usage_not_provided"
         }
-    }
-}
-
-struct WorkspaceAccountUsageSheet: View {
-    let model: ClientModel
-    var body: some View {
-        ControlRoomView(model: model, showsCloseButton: true)
     }
 }

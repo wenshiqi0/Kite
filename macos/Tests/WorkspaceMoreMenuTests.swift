@@ -14,11 +14,6 @@ final class WorkspaceMoreMenuTests: XCTestCase {
         model.accept(state)
         let controller = delegate.sessionIsland()
         let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
-        if !NSApp.isActive {
-            let active = expectation(forNotification: NSApplication.didBecomeActiveNotification, object: NSApp)
-            NSApp.activate()
-            await fulfillment(of: [active], timeout: 3)
-        }
         controller.showCollapsed()
         let window = try XCTUnwrap(NSApp.windows.first {
             $0.identifier == SessionIslandController.windowID && !existing.contains(ObjectIdentifier($0))
@@ -28,14 +23,11 @@ final class WorkspaceMoreMenuTests: XCTestCase {
             window.close()
             withExtendedLifetime(delegate) {}
         }
-        let sourceKey = expectation(forNotification: NSWindow.didBecomeKeyNotification, object: window)
         controller.showWorkspace()
-        await fulfillment(of: [sourceKey], timeout: 3)
-        XCTAssertTrue(NSApp.isActive)
-        XCTAssertTrue(NSApp.keyWindow === window)
-        try await Task.sleep(for: .milliseconds(130))
         let view = try XCTUnwrap(window.contentView)
-        view.layoutSubtreeIfNeeded()
+        try await waitForLayout(view, describing: "The workspace did not become the active key window") {
+            NSApp.isActive && window.isKeyWindow && morePopup(in: view) != nil
+        }
 
         let island = controller.controls
         let firstDisplay = SessionIslandDisplayOption(id: try XCTUnwrap(island.currentDisplayID), name: "Built-in Display")
@@ -117,10 +109,9 @@ final class WorkspaceMoreMenuTests: XCTestCase {
         await fulfillment(of: [began, ended, selected], timeout: 3)
         XCTAssertEqual(island.currentDisplayID, otherDisplay.id)
 
-        let roomID = NSUserInterfaceItemIdentifier("KiteControlRoom")
-        let roomKey = expectation(forNotification: NSWindow.didBecomeKeyNotification, object: nil) { note in
-            (note.object as? NSWindow)?.identifier == roomID
-        }
+        let roomMenuClosed = expectation(forNotification: NSMenu.didEndTrackingNotification, object: menu)
+        let visibleWindows = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+        let previousFrame = window.frame
         let roomTimer = Timer(timeInterval: 0.10, repeats: false) { _ in
             MainActor.assumeIsolated {
                 defer { menu.cancelTrackingWithoutAnimation() }
@@ -134,22 +125,36 @@ final class WorkspaceMoreMenuTests: XCTestCase {
                     return
                 }
                 menu.performActionForItem(at: menu.index(of: room))
-                XCTAssertFalse(NSApp.windows.contains { $0.identifier == roomID && $0.isVisible })
+                XCTAssertEqual(window.frame, previousFrame)
+                XCTAssertNil(island.preferredContentSize.width)
+                XCTAssertTrue(window.isKeyWindow)
             }
         }
         RunLoop.main.add(roomTimer, forMode: .eventTracking)
         defer { roomTimer.invalidate() }
         popup.performClick(nil)
-        await fulfillment(of: [roomKey], timeout: 3)
-        let auxiliary = try XCTUnwrap(NSApp.windows.first { $0.identifier == roomID })
-        defer { auxiliary.close() }
+        await fulfillment(of: [roomMenuClosed], timeout: 3)
+        let placement = SessionIslandPlacement(screen: try XCTUnwrap(window.screen))
+        let roomFrame = placement.expandedFrame(preferredContentSize: WorkspacePage.controlRoom.size)
+        try await waitForLayout(view) { window.frame == roomFrame }
+        let back = try XCTUnwrap(nativeView(NSButton.self, in: view) { $0.accessibilityIdentifier() == "workspace-page-back" })
+        try await waitForLayout(view) { window.firstResponder === back }
         var later = cleared
         later.revision += 1
         later.agentOutput = "Another workspace update"
         model.accept(later)
         try await Task.sleep(for: .milliseconds(140))
-        XCTAssertTrue(auxiliary.isVisible)
-        XCTAssertTrue(NSApp.keyWindow === auxiliary)
+        XCTAssertEqual(Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init)), visibleWindows)
+        XCTAssertTrue(window.isKeyWindow)
+        XCTAssertTrue(window.firstResponder === back)
+        XCTAssertNil(window.attachedSheet)
+
+        back.performClick(nil)
+        try await waitForLayout(view) {
+            island.preferredContentSize.width == nil && window.frame.width == previousFrame.width && back.window == nil
+        }
+        XCTAssertTrue(window.isKeyWindow)
+        XCTAssertTrue(morePopup(in: view) === popup)
     }
 
     @MainActor

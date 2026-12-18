@@ -3,13 +3,95 @@ import SwiftUI
 enum SessionIslandStyle {
     static let background = Color(red: 22 / 255, green: 22 / 255, blue: 24 / 255)
     static let card = Color(red: 35 / 255, green: 36 / 255, blue: 40 / 255)
-    static let highlightedCard = Color(red: 42 / 255, green: 43 / 255, blue: 47 / 255)
+    static let highlightedCard = Color(red: 47 / 255, green: 49 / 255, blue: 54 / 255)
     static let border = Color.white.opacity(0.09)
     static let text = Color(red: 242 / 255, green: 243 / 255, blue: 245 / 255)
     static let secondaryText = Color(red: 176 / 255, green: 177 / 255, blue: 184 / 255)
     static let mutedText = Color(red: 143 / 255, green: 146 / 255, blue: 154 / 255)
     static let running = Color(red: 127 / 255, green: 221 / 255, blue: 173 / 255)
     static let pending = Color(red: 241 / 255, green: 187 / 255, blue: 104 / 255)
+    static let focus = Color(nsColor: .keyboardFocusIndicatorColor)
+}
+
+struct PanelCardSurface: ViewModifier {
+    var selected = false
+    let keyboardFocused: Bool
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let border = selected ? SessionIslandStyle.running.opacity(0.62) : Color.white.opacity(hovering ? 0.19 : 0.09)
+        content
+            .background(hovering ? SessionIslandStyle.highlightedCard : SessionIslandStyle.card, in: shape)
+            .overlay {
+                shape.strokeBorder(border).allowsHitTesting(false)
+                if keyboardFocused {
+                    shape.strokeBorder(SessionIslandStyle.focus, lineWidth: 2)
+                        .padding(2)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onHover { hovering = $0 }
+    }
+}
+
+struct PanelSessionMetadata: View {
+    let provider: String
+    let host: String
+    var preview: String? = nil
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if !provider.isEmpty {
+                Text(HarnessIcon.name(for: provider))
+                    .fontWeight(.semibold)
+                    .foregroundStyle(HarnessIcon.tint(for: provider))
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                if !host.isEmpty { separator }
+            }
+            if !host.isEmpty {
+                Text(host)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
+            }
+            if let preview, !preview.isEmpty {
+                if !provider.isEmpty || !host.isEmpty { separator }
+                Text(preview).foregroundStyle(SessionIslandStyle.mutedText)
+            }
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(SessionIslandStyle.secondaryText)
+        .lineLimit(1)
+    }
+
+    private var separator: some View {
+        Text("·")
+            .foregroundStyle(SessionIslandStyle.mutedText)
+            .accessibilityHidden(true)
+    }
+}
+
+struct PanelRelativeTime: View {
+    let timestamp: Int64
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        if timestamp > 0 {
+            let date = Date(timeIntervalSince1970: Double(timestamp) / 1000)
+            TimelineView(.periodic(from: .now, by: 30)) { tick in
+                if abs(tick.date.timeIntervalSince(date)) < 45 {
+                    Text(tr("session_island_just_now"))
+                } else {
+                    Text(date, format: Date.RelativeFormatStyle(presentation: .numeric, unitsStyle: .abbreviated, locale: locale))
+                }
+            }
+            .font(.system(size: 11).monospacedDigit())
+            .foregroundStyle(SessionIslandStyle.mutedText)
+            .lineLimit(1)
+            .fixedSize()
+        }
+    }
 }
 
 struct SessionIslandRow: View {
@@ -20,35 +102,42 @@ struct SessionIslandRow: View {
     let canHandoff: Bool
     let open: () -> Void
     let handoff: () -> Void
+    let archive: () -> Void
+    let delete: () -> Void
     let inspect: (String?) -> Void
-    @State private var hovering = false
-    @Environment(\.locale) private var locale
+    var keyboardFocused = false
+    var managesRowFocus = false
 
     private var session: SessionInfo { row.session }
     private var connected: Bool { row.connection == .connected }
     private var title: String { session.title.isEmpty ? tr("untitled_session") : session.title }
-    private var cardShape: RoundedRectangle { RoundedRectangle(cornerRadius: 13, style: .continuous) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: open) { face }
-                .buttonStyle(.plain)
-                .disabled(model.busy)
-                .accessibilityIdentifier("workspace-session-\(row.id.hostId)-\(row.id.sessionId)")
-                .contextMenu {
-                    if !session.subagents.isEmpty || session.subagentsError {
-                        Button(tr("associated_tasks_title")) { inspect(nil) }
-                    }
-                    Button(tr("session_handoff_action"), action: handoff)
-                        .disabled(!connected || !canHandoff)
-                    Button(tr(session.archived ? "restore_session" : "archive_session")) {
-                        model.command(scoped: false) {
-                            try await $0.archiveSession(hostId: row.id.hostId, sessionId: row.id.sessionId, archived: !session.archived)
-                        }
-                    }
-                    .disabled(!connected)
+            Button(action: open) {
+                VStack(alignment: .leading, spacing: 0) {
+                    face
+                    details
                 }
-            details
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(!managesRowFocus)
+            .disabled(model.busy)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier("workspace-session-\(row.id.hostId)-\(row.id.sessionId)")
+            .contextMenu {
+                if !session.subagents.isEmpty || session.subagentsError {
+                    Button(tr("associated_tasks_title")) { inspect(nil) }
+                }
+                Button(tr("session_handoff_action"), action: handoff)
+                    .disabled(!connected || !canHandoff || session.archived)
+                Divider()
+                Button(tr(session.archived ? "restore_session" : "archive_session"), action: archive)
+                    .disabled(!connected || model.busy)
+                Button(tr("delete_session"), role: .destructive, action: delete)
+                    .disabled(!connected || model.busy)
+            }
             SubagentTree(
                 model: model,
                 agents: session.subagents,
@@ -61,42 +150,27 @@ struct SessionIslandRow: View {
             .padding(.leading, 58)
             .padding(.trailing, 12)
         }
-        .background(hovering ? SessionIslandStyle.highlightedCard : SessionIslandStyle.card, in: cardShape)
-        .overlay {
-            cardShape.strokeBorder(selected ? SessionIslandStyle.running.opacity(0.48) : SessionIslandStyle.border)
-                .allowsHitTesting(false)
-        }
-        .onHover { hovering = $0 }
+        .modifier(PanelCardSurface(selected: selected, keyboardFocused: keyboardFocused))
     }
 
     private var face: some View {
-        HStack(spacing: 11) {
+        HStack(spacing: 10) {
             HarnessIcon(provider: session.provider, size: 34)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(SessionIslandStyle.text)
                     .lineLimit(1)
-                let provider = HarnessIcon.name(for: session.provider)
-                let preview = session.preview.isEmpty ? tr("session_no_preview") : session.preview
-                HStack(spacing: 4) {
-                    Text(provider)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(HarnessIcon.tint(for: session.provider))
-                        .fixedSize(horizontal: true, vertical: false)
-                    Text("· \(model.displayName(for: row.host)) · \(preview)")
-                        .foregroundStyle(SessionIslandStyle.secondaryText)
-                        .lineLimit(1)
-                }
-                .font(.system(size: 11.5))
+                PanelSessionMetadata(provider: session.provider, host: model.displayName(for: row.host), preview: session.preview)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             VStack(alignment: .trailing, spacing: 4) {
                 Text(statusLabel)
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(statusColor)
                     .lineLimit(1)
-                if session.updatedMs > 0 { relativeTime }
+                PanelRelativeTime(timestamp: session.updatedMs)
             }
             .fixedSize(horizontal: true, vertical: false)
         }
@@ -165,22 +239,6 @@ struct SessionIslandRow: View {
             else if session.status == "done" || session.status == "completed" { SessionIslandStyle.running }
             else if session.status == "failed" || session.status == "error" { .red }
             else { SessionIslandStyle.mutedText }
-        }
-    }
-
-    private var relativeTime: some View {
-        let date = Date(timeIntervalSince1970: Double(session.updatedMs) / 1000)
-        return TimelineView(.periodic(from: .now, by: 30)) { tick in
-            Group {
-                if abs(tick.date.timeIntervalSince(date)) < 45 {
-                    Text(tr("session_island_just_now"))
-                } else {
-                    Text(date, format: Date.RelativeFormatStyle(presentation: .named, unitsStyle: .abbreviated, locale: locale))
-                }
-            }
-            .font(.system(size: 10.5).monospacedDigit())
-            .foregroundStyle(SessionIslandStyle.mutedText)
-            .lineLimit(1)
         }
     }
 }

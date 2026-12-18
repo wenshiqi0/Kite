@@ -93,7 +93,7 @@ final class SessionIslandListTests: XCTestCase {
         let size = NSSize(width: 320, height: 59)
         let view = NSHostingView(rootView: SessionIslandRow(
             model: ClientModel(), row: row, selected: false, searching: false, canHandoff: false,
-            open: { opened.append(row.id) }, handoff: {}, inspect: { _ in }
+            open: { opened.append(row.id) }, handoff: {}, archive: {}, delete: {}, inspect: { _ in }
         ).frame(width: size.width, height: size.height).preferredColorScheme(.dark))
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -194,6 +194,11 @@ final class SessionIslandListTests: XCTestCase {
             controller?.isWorkspaceFocused == true && model?.isViewingConversation == true
                 && model?.snapshot?.selectedHost == host && model?.snapshot?.selectedSession == session
         }
+        if !NSApp.isActive {
+            let activating = expectation(forNotification: NSApplication.didBecomeActiveNotification, object: NSApp)
+            NSApp.activate()
+            await fulfillment(of: [activating], timeout: 3)
+        }
         controller.showWorkspace()
         let panel = try XCTUnwrap(NSApp.windows.compactMap { $0 as? SessionIslandPanel }.first {
             $0.identifier == SessionIslandController.windowID && !existing.contains(ObjectIdentifier($0))
@@ -203,7 +208,13 @@ final class SessionIslandListTests: XCTestCase {
             panel.close()
             withExtendedLifetime(controller) {}
         }
+        if !panel.isKeyWindow {
+            let focusing = expectation(forNotification: NSWindow.didBecomeKeyNotification, object: panel)
+            panel.makeKeyAndOrderFront(nil)
+            await fulfillment(of: [focusing], timeout: 3)
+        }
         try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(NSApp.isActive && panel.isKeyWindow)
         let workspace = try workspaceView(in: panel)
         let rootView = try XCTUnwrap(panel.contentView)
         let childCount = panel.childWindows?.count ?? 0
@@ -225,7 +236,7 @@ final class SessionIslandListTests: XCTestCase {
         XCTAssertFalse(model.isViewingConversation)
         try attachSnapshot(rootView, name: "session-island-inbox")
 
-        try clickFromWorkspaceTop(x: 29, down: 25, in: panel)
+        try inboxBackButton(in: panel).performClick(nil)
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertTrue(textFields(in: workspace).contains { $0.stringValue == "字幕" })
         XCTAssertFalse(model.isViewingConversation)
@@ -243,6 +254,7 @@ final class SessionIslandListTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertFalse(model.isViewingConversation)
         XCTAssertFalse(panel.firstResponder === composer)
+        XCTAssertTrue(panel.firstResponder === (try inboxBackButton(in: panel)))
         XCTAssertEqual(core.readCount, reads)
         let escape = try XCTUnwrap(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
@@ -279,10 +291,30 @@ final class SessionIslandListTests: XCTestCase {
 
     @MainActor
     private func clickFromWorkspaceTop(x: CGFloat, down: CGFloat, in panel: NSWindow) throws {
+        try click(workspacePoint(x: x, down: down, in: panel), in: panel)
+    }
+
+    @MainActor
+    private func workspacePoint(x: CGFloat, down: CGFloat, in panel: NSWindow) throws -> NSPoint {
         let workspace = try workspaceView(in: panel)
         workspace.layoutSubtreeIfNeeded()
         let y = workspace.isFlipped ? workspace.bounds.minY + down : workspace.bounds.maxY - down
-        try click(workspace.convert(NSPoint(x: workspace.bounds.minX + x, y: y), to: nil), in: panel)
+        return workspace.convert(NSPoint(x: workspace.bounds.minX + x, y: y), to: nil)
+    }
+
+    @MainActor
+    private func inboxBackButton(in panel: NSWindow) throws -> NSButton {
+        let root = try XCTUnwrap(panel.contentView)
+        let point = try workspacePoint(x: 29, down: 25, in: panel)
+        let button = try XCTUnwrap(inboxBackButton(in: root))
+        XCTAssertTrue(button.bounds.contains(button.convert(point, from: nil)))
+        return button
+    }
+
+    @MainActor
+    private func inboxBackButton(in view: NSView) -> NSButton? {
+        if let button = view as? NSButton, button.accessibilityIdentifier() == "workspace-inbox-back" { return button }
+        return view.subviews.lazy.compactMap { self.inboxBackButton(in: $0) }.first
     }
 
     @MainActor
@@ -508,6 +540,15 @@ private final class SessionIslandChatFixture: KiteCore, @unchecked Sendable {
     }
     override func markSessionNotificationsRead(hostId: String, sessionId: String) async throws { lock.withLock { reads += 1 } }
     override func acknowledgeNotifications(readIds: [String], alertedIds: [String]) async throws { lock.withLock { reads += readIds.count } }
+
+    override func antigravitySwarm(hostId: String, sessionId: String, etag: String?, before: UInt32?) async throws -> SwarmSnapshotInfo {
+        SwarmSnapshotInfo(status: .empty, etag: "", swarmId: "", title: "", conversationId: sessionId,
+                          currentMember: "", headSeq: 0, finished: false, updatedMs: 0,
+                          goal: nil, headline: "", phase: nil,
+                          counts: SwarmCountsInfo(active: 0, waiting: 0, killed: 0, doneTasks: 0, totalTasks: 0),
+                          channels: [], members: [], threads: [], alerts: [], messages: [],
+                          messagesOffset: 0, totalMessages: 0, unreadAfterSeq: 0, edges: [])
+    }
 
     override func openWorkspaceSession(hostId: String, sessionId: String) async throws {
         try lock.withLock {

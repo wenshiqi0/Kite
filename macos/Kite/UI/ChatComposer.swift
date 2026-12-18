@@ -2,13 +2,8 @@ import SwiftUI
 
 struct ChatComposer: View {
     @Bindable var model: ClientModel
-    @State private var options: PopoverTarget?
-    @State private var skills: PopoverTarget?
-
-    private struct PopoverTarget: Identifiable {
-        let id = UUID()
-        let destination: Destination
-    }
+    var keyboardActive = true
+    @Environment(\.openChatReadingPage) private var openPage
 
     var body: some View {
         let target = model.destination
@@ -56,10 +51,11 @@ struct ChatComposer: View {
             }, onSubmit: {
                 guard model.destination.host == scope.host, model.destination.conversation == scope.conversation else { return }
                 send(for: model.destination)
-            })
+            }, keyboardActive: keyboardActive)
                 .id(scope)
-                .frame(height: 54).padding(4)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+                .frame(maxWidth: .infinity)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
+                .clipShape(RoundedRectangle(cornerRadius: 9))
             HStack(spacing: 4) {
                 if provider?.attachments == true || provider?.skills == true {
                     Menu {
@@ -68,31 +64,30 @@ struct ChatComposer: View {
                         }
                         if provider?.skills == true {
                             Button(tr("choose_skills")) {
-                                guard model.destination == target, model.canChooseSkills, let agent = target.agent else { return }
+                                guard keyboardActive, model.destination == target,
+                                      model.canChooseSkills, let agent = target.agent else { return }
                                 model.command { try await $0.refreshSkills(agentId: agent) }
-                                options = nil
-                                skills = PopoverTarget(destination: target)
+                                openPage(ChatReadingPage(title: tr("choose_skills")) {
+                                    SkillPicker(model: model, target: target)
+                                })
                             }.disabled(!model.canChooseSkills)
                         }
                     } label: { IconMenuLabel.addToMessage }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                         .help(tr("add_to_message")).accessibilityLabel(tr("add_to_message"))
-                        .popover(item: $skills, arrowEdge: .top) { selection in
-                            SkillPicker(model: model, target: selection.destination).frame(width: 360, height: 420)
-                        }
                 }
                 if target.agent != nil,
                    provider?.models != false || provider?.usage == true || model.snapshot?.composer.settings.isEmpty == false {
                     Button {
-                        skills = nil
-                        options = options == nil ? PopoverTarget(destination: target) : nil
+                        guard keyboardActive, model.destination == target else { return }
+                        openPage(ChatReadingPage(title: tr("session_options")) {
+                            ChatSessionOptions(model: model, target: target)
+                        })
                     } label: { Image(systemName: "slider.horizontal.3").font(.title3).iconHitArea() }
                         .buttonStyle(.borderless)
                         .help(tr("session_options")).accessibilityLabel(tr("session_options"))
                         .accessibilityValue(model.snapshot?.composer.model ?? "")
-                        .popover(item: $options, arrowEdge: .top) { selection in
-                            SessionOptionsPopover(model: model, target: selection.destination)
-                        }
+                        .accessibilityIdentifier("chat-session-options")
                 }
                 if model.editingComposerDraft { ProgressView().controlSize(.small) }
                 Spacer()
@@ -107,20 +102,18 @@ struct ChatComposer: View {
                     Button { send(for: target) } label: {
                         actionIcon("arrow.up", busy: model.chatAction == .sending)
                     }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(keyboardActive ? KeyboardShortcut(.return, modifiers: .command) : nil)
                     .help(tr("send_shortcut")).accessibilityLabel(tr("send")).accessibilityHint(tr("send_shortcut"))
                     .accessibilityIdentifier("chat-send").disabled(!model.canSend)
                 }
             }
         }.padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 5)
-            .onChange(of: target) { _, _ in
-                options = nil
-                skills = nil
-            }
+            .disabled(!keyboardActive)
     }
 
     private func send(for target: Destination) {
-        guard model.destination == target,
+        guard keyboardActive, model.destination == target,
               (NSApp.keyWindow?.firstResponder as? ComposerTextView)?.hasMarkedText() != true else { return }
         if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return }
         model.send(for: target)
@@ -196,7 +189,7 @@ struct ChatComposer: View {
     }
 
     private func chooseFiles(for target: Destination) {
-        guard model.destination == target, model.canAddAttachment else { return }
+        guard keyboardActive, model.destination == target, model.canAddAttachment else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = model.attachmentSlots > 1
         panel.canChooseDirectories = false
@@ -205,53 +198,47 @@ struct ChatComposer: View {
     }
 }
 
-struct SessionOptionsPopover: View {
+struct ChatSessionOptions: View {
     let model: ClientModel
     let target: Destination
+    var page: Page? = nil
     @State var permissionsExpanded = false
-    @State private var page: Page?
+    @Environment(\.openChatReadingPage) private var openPage
+    @Environment(\.closeChatReadingPage) private var closePage
 
-    private enum Page: Hashable { case models, effort, setting(String), usage }
+    enum Page: Equatable { case models, effort, setting(String), usage }
 
     var body: some View {
         if model.destination == target, let state = model.snapshot, let agent = target.agent {
             let composer = state.composer
             let provider = model.composerProvider
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    if page != nil {
-                        Button { page = nil } label: { Image(systemName: "chevron.left").iconHitArea() }
-                            .buttonStyle(.borderless)
-                            .help(tr("back_to_session_options")).accessibilityLabel(tr("back_to_session_options"))
-                    }
-                    Text(pageTitle(composer)).font(.headline)
-                    Spacer()
-                    if page == .usage {
+            VStack(alignment: .leading, spacing: 12) {
+                if page == .usage {
+                    HStack {
+                        Spacer()
                         if composer.usage.loading { ProgressView().controlSize(.small) }
                         refreshButton("usage_refresh") { try await $0.refreshAccountUsage() }
                             .disabled(state.connection != .connected || !composer.ready || composer.usage.loading)
-                    } else if (page == nil || page == .models), provider?.models != false {
+                    }
+                } else if (page == nil || page == .models), provider?.models != false {
+                    HStack {
+                        Spacer()
                         if composer.loading { ProgressView().controlSize(.small) }
                         refreshButton("refresh_models") { try await $0.reloadComposer() }.disabled(composer.loading)
                     }
                 }
-                Divider()
                 ViewThatFits(in: .vertical) {
                     pageContent(composer, provider: provider, agent: agent).fixedSize(horizontal: false, vertical: true)
-                    ScrollView { pageContent(composer, provider: provider, agent: agent) }.id(page)
-                }.frame(maxHeight: 340)
-            }.padding(14).frame(width: 340)
+                    ScrollView { pageContent(composer, provider: provider, agent: agent) }
+                }
+            }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 
-    private func pageTitle(_ composer: ComposerInfo) -> String {
-        switch page {
-        case .models: tr("model")
-        case .effort: tr("reasoning_effort")
-        case .setting(let id): composer.settings.first(where: { $0.id == id })?.optionTitle ?? tr("session_options")
-        case .usage: tr("usage_title")
-        case nil: tr("session_options")
-        }
+    private func show(_ page: Page, title: String) {
+        openPage(ChatReadingPage(title: title) {
+            ChatSessionOptions(model: model, target: target, page: page)
+        })
     }
 
     @ViewBuilder private func pageContent(_ composer: ComposerInfo, provider: ProviderInfo?, agent: String) -> some View {
@@ -261,7 +248,7 @@ struct SessionOptionsPopover: View {
         case .models:
             VStack(spacing: 0) {
                 ForEach(composer.models, id: \.model) { choice in
-                    choiceRow(choice.name, selected: choice.model == composer.model) {
+                    choiceRow(modelName(choice), selected: choice.model == composer.model) {
                         select { try await $0.setChatModel(hostId: host, agentId: agent, model: choice.model, effort: choice.defaultEffort) }
                     }
                 }
@@ -297,10 +284,12 @@ struct SessionOptionsPopover: View {
         case nil:
             VStack(alignment: .leading, spacing: 4) {
                 if provider?.models != false {
-                    optionRow(tr("model"), value: selected?.name ?? composer.model) { page = .models }
+                    modelRow(selected.map(modelName) ?? composer.model)
                         .disabled(composer.models.isEmpty || composer.loading)
                     if let selected, !selected.efforts.isEmpty {
-                        optionRow(tr("reasoning_effort"), value: effortLabel(composer.effort)) { page = .effort }
+                        optionRow(tr("reasoning_effort"), value: effortLabel(composer.effort)) {
+                            show(.effort, title: tr("reasoning_effort"))
+                        }
                             .disabled(composer.loading)
                     }
                 }
@@ -310,7 +299,7 @@ struct SessionOptionsPopover: View {
                 if provider?.usage == true {
                     optionRow(tr("usage_title"), value: usageSummary(composer.usage, model: composer.model),
                               valueColor: composer.usage.stale || composer.usage.status == .failed ? .orange : .secondary) {
-                        page = .usage
+                        show(.usage, title: tr("usage_title"))
                         command { try await $0.refreshAccountUsage() }
                     }
                 }
@@ -335,8 +324,29 @@ struct SessionOptionsPopover: View {
         }
     }
 
+    private func modelName(_ model: ChatModelInfo) -> String {
+        model.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? model.model : model.name
+    }
+
+    private func modelRow(_ name: String) -> some View {
+        Button { show(.models, title: tr("model")) } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(tr("model")).font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: name).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .padding(8)
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(tr("model")).accessibilityValue(name)
+    }
+
     private func settingRow(_ setting: SessionSettingInfo) -> some View {
-        optionRow(setting.optionTitle, value: setting.currentLabel) { page = .setting(setting.id) }
+        optionRow(setting.optionTitle, value: setting.currentLabel) {
+            show(.setting(setting.id), title: setting.optionTitle)
+        }
     }
 
     private func optionRow(_ title: String, value: String, valueColor: Color = .secondary, action: @escaping () -> Void) -> some View {
@@ -375,7 +385,8 @@ struct SessionOptionsPopover: View {
     }
 
     private func select(_ action: @escaping @MainActor (KiteCore) async throws -> Void) {
-        page = nil
+        guard model.destination == target else { return }
+        closePage()
         command(action)
     }
 

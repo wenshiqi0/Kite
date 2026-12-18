@@ -2,11 +2,13 @@ import SwiftUI
 
 struct ClientDiagnosticsButton: View {
     let model: ClientModel
-    @State private var inspecting: ClientDiagnostic?
+    let inspect: (ClientDiagnostic) -> Void
 
     var body: some View {
         let diagnostic = model.diagnostic
-        Button { inspecting = diagnostic } label: {
+        Button {
+            if let diagnostic { inspect(diagnostic) }
+        } label: {
             Image(systemName: "exclamationmark.circle.fill")
                 .foregroundStyle(.orange)
                 .iconHitArea()
@@ -18,56 +20,93 @@ struct ClientDiagnosticsButton: View {
         .accessibilityHidden(diagnostic == nil)
         .disabled(diagnostic == nil)
         .opacity(diagnostic == nil ? 0 : 1)
-        .popover(item: $inspecting, arrowEdge: .bottom) { displayed in
-            VStack(alignment: .leading, spacing: 12) {
-                Text(title(for: displayed)).font(.headline)
-                if let summary = hostKeyChangedSummary(for: displayed) {
-                    Text(summary).font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct ClientDiagnosticsPage: View {
+    let model: ClientModel
+    let diagnostic: ClientDiagnostic
+    let onBack: () -> Void
+    let onForgetHost: (String) -> Void
+
+    var body: some View {
+        WorkspaceDetailPage(title: title, onBack: onBack) {
+            VStack(alignment: .leading, spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if let summary {
+                            Text(summary).font(.callout).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Text(verbatim: diagnostic.details)
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(SessionIslandStyle.card, in: RoundedRectangle(cornerRadius: 8))
+                            .accessibilityIdentifier("client-diagnostic-details")
+                    }
+                    .padding(16)
                 }
-                ViewThatFits(in: .vertical) {
-                    detail(displayed).fixedSize(horizontal: false, vertical: true)
-                    ScrollView { detail(displayed) }
-                }.frame(maxHeight: 180)
+                Divider().overlay(SessionIslandStyle.border)
                 HStack {
-                    if let host = hostKeyChangedHost(for: displayed) {
-                        Button(tr("forget_host_key"), role: .destructive) {
-                            inspecting = nil
-                            model.forgetHost(host)
+                    if let host = changedHost {
+                        Button(tr("forget_host_key")) {
+                            onForgetHost(host)
                         }.accessibilityIdentifier("forget-host-key-diagnostic")
                     }
                     Spacer(minLength: 0)
                     Button(tr("dismiss_error")) {
-                        inspecting = nil
-                        model.dismissDiagnostic(displayed)
+                        model.dismissDiagnostic(diagnostic)
+                        onBack()
                     }.accessibilityIdentifier("clear-client-diagnostic")
                 }
-            }.padding(16).frame(width: 320)
+                .padding(12)
+            }
         }
+        .accessibilityIdentifier("client-diagnostics-page")
     }
 
-    private func title(for diagnostic: ClientDiagnostic) -> String {
+    private var title: String {
         if case .core(_, let failure) = diagnostic, failure.kind == .hostKeyChanged {
             return tr("host_key_changed")
         }
         return tr("action_failed")
     }
 
-    private func hostKeyChangedSummary(for diagnostic: ClientDiagnostic) -> String? {
+    private var summary: String? {
         guard case .core(_, let failure) = diagnostic, failure.kind == .hostKeyChanged else { return nil }
         return String(format: tr("error_host_key_changed"), failure.trustedFingerprint, failure.presentedFingerprint)
     }
 
-    private func hostKeyChangedHost(for diagnostic: ClientDiagnostic) -> String? {
+    private var changedHost: String? {
         guard case .core(let host, let failure) = diagnostic, failure.kind == .hostKeyChanged else { return nil }
         return host
     }
 
-    private func detail(_ diagnostic: ClientDiagnostic) -> some View {
-        Text(verbatim: diagnostic.details)
-            .font(.callout.monospaced())
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityIdentifier("client-diagnostic-details")
+}
+
+struct WorkspaceForgetHostPage: View {
+    let host: WorkspaceHostTarget
+    let onBack: () -> Void
+    let onConfirm: () -> Void
+
+    var body: some View {
+        WorkspaceDetailPage(title: tr("forget_host_key"), subtitle: host.name, onBack: onBack) {
+            VStack(alignment: .leading, spacing: 12) {
+                ScrollView {
+                    Text(tr("forget_host_key_confirmation"))
+                        .font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack {
+                    Spacer()
+                    Button(tr("cancel"), action: onBack)
+                    Button(tr("forget_host_key"), role: .destructive, action: onConfirm)
+                        .accessibilityIdentifier("confirm-forget-host-key")
+                }
+            }
+            .padding(16)
+        }
     }
 }

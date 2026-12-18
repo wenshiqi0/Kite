@@ -15,7 +15,8 @@ struct ChatEntryRow: View {
             MessageRow(model: model, message: item, context: context, streaming: item.id == streamingID,
                        inspect: inspect, openDesktop: openDesktop)
         case .work(let group):
-            ChatToolGroupCard(group: group, working: working, inspect: inspect, openDesktop: openDesktop)
+            ChatToolGroupCard(model: model, location: .work, group: group, working: working,
+                              inspect: inspect, openDesktop: openDesktop)
         }
     }
 }
@@ -42,9 +43,10 @@ struct MessageRow: View {
             let alignment: Alignment = user ? .trailing : .leading
             let runs = chatItemRuns(message.blocks)
             content(runs, expandedSpacing: !user)
-                .padding(.horizontal, user ? 12 : 15).padding(.vertical, user ? 10 : 11)
-                .background(user ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.07),
-                            in: RoundedRectangle(cornerRadius: 19))
+                .padding(.horizontal, user ? 12 : 6).padding(.vertical, user ? 10 : 8)
+                .background {
+                    if user { RoundedRectangle(cornerRadius: 19).fill(Color.accentColor.opacity(0.20)) }
+                }
                 .frame(maxWidth: user ? 340 : 640, alignment: alignment)
                 .frame(maxWidth: .infinity, alignment: alignment)
                 .accessibilityElement(children: .contain).accessibilityLabel(tr(user ? "you" : "agent"))
@@ -59,12 +61,12 @@ struct MessageRow: View {
                     if !files.isEmpty {
                         ChatAttachmentContent(model: model, files: files, context: context,
                                               inlineMarkdown: markdown, streaming: streaming,
-                                              expandedSpacing: expandedSpacing)
+                                              expandedSpacing: expandedSpacing, inspect: inspect)
                     } else if !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        ChatMarkdown(source: markdown, streaming: streaming, expandedSpacing: expandedSpacing)
+                        ChatMarkdown(source: markdown, streaming: streaming, expandedSpacing: expandedSpacing, inspect: inspect)
                     }
                 case .media(let files):
-                    ChatAttachmentContent(model: model, files: files, context: context)
+                    ChatAttachmentContent(model: model, files: files, context: context, inspect: inspect)
                 case .block(let block):
                     blockContent(block, index: run.id)
                 }
@@ -81,10 +83,11 @@ struct MessageRow: View {
             SkillTranscriptCard(name: name, path: path, content: content, inspect: inspect)
         case .tool(let tool):
             let id = "\(message.id):block:\(index)"
-            ChatToolGroupCard(group: ChatWorkGroup(anchor: id, calls: [ChatToolCall(id: id, tool: tool)]),
+            ChatToolGroupCard(model: model, location: .message(message.id, index),
+                              group: ChatWorkGroup(anchor: id, calls: [ChatToolCall(id: id, tool: tool)]),
                               working: streaming, inspect: inspect, openDesktop: openDesktop)
         case .questionReply(let reply):
-            AnsweredQuestionCard(reply: reply)
+            AnsweredQuestionCard(reply: reply, inspect: inspect)
         case .embed:
             Text(tr("chat_reference_pending")).font(.callout).foregroundStyle(.secondary)
         case .attachment, .text:
@@ -151,7 +154,7 @@ private struct SkillTranscriptCard: View {
                 Text(source).font(.caption).foregroundStyle(.secondary)
                     .chatTextActions { source }
                 if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    ChatMarkdown(source: content)
+                    ChatMarkdown(source: content, inspect: inspect)
                 }
             }.padding(.top, 8).frame(maxWidth: .infinity, alignment: .leading)
         } label: {
@@ -169,15 +172,16 @@ private struct SkillTranscriptCard: View {
 
 private struct AnsweredQuestionCard: View {
     let reply: QuestionReplyInfo
+    let inspect: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             section(tr("answered_question"), background: Color.primary.opacity(0.06), tint: .secondary) {
-                ChatMarkdown(source: reply.question)
+                ChatMarkdown(source: reply.question, inspect: inspect)
             }
             section(tr("answered_reply"), background: Color.accentColor.opacity(0.15), tint: .accentColor) {
                 Text(reply.answer).fixedSize(horizontal: false, vertical: true)
-                    .chatTextActions { reply.answer }
+                    .chatTextActions(inspect: inspect) { reply.answer }
             }
         }.clipShape(RoundedRectangle(cornerRadius: 10))
     }
@@ -193,16 +197,17 @@ private struct AnsweredQuestionCard: View {
 }
 
 private struct ChatToolGroupCard: View {
+    let model: ClientModel
+    let location: ChatToolLocation
     let group: ChatWorkGroup
     let working: Bool
     let inspect: () -> Void
     let openDesktop: (() -> Void)?
     @State private var expanded = false
-    @State private var selection: ChatToolInspection?
+    @Environment(\.openChatReadingPage) private var openPage
 
     private var running: Bool { group.calls.contains { !$0.tool.complete } }
     private var failedCount: Int { group.calls.count { $0.tool.failed } }
-    private var selectedTool: ToolInfo? { group.calls.first { $0.id == selection?.id }?.tool }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -246,12 +251,6 @@ private struct ChatToolGroupCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
         .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.14)).allowsHitTesting(false) }
-        .sheet(item: $selection) { inspection in
-            ChatToolDetails(inspection: inspection)
-        }
-        .onChange(of: selectedTool) { _, tool in
-            if let tool { selection?.tool = tool }
-        }
     }
 
     private var status: String {
@@ -259,21 +258,32 @@ private struct ChatToolGroupCard: View {
         if running && working { label = tr("tool_group_running") }
         else if failedCount > 0 { label = String(format: tr("tool_group_failed"), failedCount) }
         else { label = tr(running ? "tool_group_pending" : "tool_group_completed") }
-        let summary = group.calls.last?.tool.summary ?? ""
-        return summary.isEmpty ? label : "\(label) · \(summary)"
+        guard let current = group.currentChatTool else { return label }
+        return "\(label) · \(current.chatActionSummary ?? current.chatActionLabel)"
     }
 
     private func callButton(_ call: ChatToolCall) -> some View {
         let tool = call.tool
+        let target = model.destination
         return Button {
+            guard model.destination == target else { return }
             inspect()
-            selection = ChatToolInspection(call)
+            openPage(ChatReadingPage(title: tool.chatActionLabel) {
+                ChatToolDetails {
+                    guard model.destination == target else { return tool }
+                    return location.resolve(call.id, in: model.chatEntries) ?? tool
+                }
+            })
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: tool.computer ? "display" : "terminal")
                     .foregroundStyle(tool.failed ? Color.orange : .secondary)
-                Text(tool.summary.isEmpty || tool.summary == tool.label ? tool.label : "\(tool.label) · \(tool.summary)")
-                    .font(.caption).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: tool.chatActionLabel).font(.caption.weight(.medium)).lineLimit(1)
+                    if let summary = tool.chatActionSummary {
+                        Text(verbatim: summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
                 if !tool.complete && working {
                     ProgressView().controlSize(.mini)
                 } else if tool.complete {
@@ -281,26 +291,65 @@ private struct ChatToolGroupCard: View {
                         .foregroundStyle(tool.failed ? Color.orange : .secondary)
                         .accessibilityLabel(tr(tool.failed ? "session_failed" : "tool_group_completed"))
                 }
+                Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary).accessibilityHidden(true)
             }.padding(.horizontal, 7).frame(height: 36).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).accessibilityHint(tr("details"))
     }
 }
 
-@Observable
-final class ChatToolInspection: Identifiable {
-    let id: String
-    var tool: ToolInfo
+private enum ChatToolLocation {
+    case work
+    case message(String, Int)
 
-    init(_ call: ChatToolCall) {
-        id = call.id
-        tool = call.tool
+    func resolve(_ id: String, in entries: [ChatEntry]) -> ToolInfo? {
+        switch self {
+        case .work:
+            for entry in entries.reversed() {
+                if case .work(let group) = entry, let call = group.calls.last(where: { $0.id == id }) {
+                    return call.tool
+                }
+            }
+        case .message(let messageID, let index):
+            for entry in entries.reversed() {
+                if case .message(let item) = entry, item.id == messageID,
+                   item.blocks.indices.contains(index), case .tool(let tool) = item.blocks[index] {
+                    return tool
+                }
+            }
+        }
+        return nil
+    }
+}
+
+extension ChatWorkGroup {
+    var currentChatTool: ToolInfo? {
+        (calls.last { !$0.tool.complete } ?? calls.last { $0.tool.failed } ?? calls.last)?.tool
+    }
+}
+
+extension ToolInfo {
+    var chatActionLabel: String {
+        switch label {
+        case "MCP": chatExtra("tool_mcp_action")
+        case "desktop_screenshot": chatExtra("tool_desktop_screenshot")
+        case "desktop_click": chatExtra("tool_desktop_click")
+        case "desktop_type", "desktop_key": chatExtra("tool_desktop_input")
+        case "desktop_status": chatExtra("tool_desktop_status")
+        case "kite_kite_desktop": tr("remote_desktop")
+        default: label.isEmpty ? name : label
+        }
+    }
+
+    var chatActionSummary: String? {
+        let value = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty || value == label || value == chatActionLabel ? nil : value
     }
 }
 
 struct ChatToolDetails: View {
-    let inspection: ChatToolInspection
+    let currentTool: @MainActor () -> ToolInfo
     @State private var section: Section
-    @Environment(\.dismiss) private var dismiss
 
     private enum Section: String {
         case input, output
@@ -308,21 +357,37 @@ struct ChatToolDetails: View {
         var title: String { tr(self == .input ? "tool_arguments" : "tool_output") }
     }
 
-    init(inspection: ChatToolInspection) {
-        self.inspection = inspection
-        let tool = inspection.tool
-        let showInput = tool.complete && !tool.output.contains { !$0.isWhitespace }
-            && tool.arguments.contains { !$0.isWhitespace }
+    init(tool: @escaping @MainActor () -> ToolInfo) {
+        currentTool = tool
+        let tool = tool()
+        let showInput = tool.complete && !tool.failed && tool.output.isEmpty && !tool.arguments.isEmpty
         _section = State(initialValue: showInput ? .input : .output)
     }
 
     var body: some View {
-        let tool = inspection.tool
+        let tool = currentTool()
+        let name = tool.name == tool.chatActionLabel ? "" : tool.name
+        let summary = tool.chatActionSummary
         let source = section == .input ? tool.arguments : tool.output
-        let hasContent = source.contains { !$0.isWhitespace }
+        let hasContent = !source.isEmpty
         let copyLabel = "\(tr("copy")) \(section.title)"
         VStack(alignment: .leading, spacing: 12) {
-            Text(tool.label).font(.headline).lineLimit(2)
+            if !name.isEmpty || summary != nil || tool.failed {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !name.isEmpty {
+                        Text(verbatim: name).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    }
+                    if let summary {
+                        Text(verbatim: summary).font(.callout).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    if tool.failed {
+                        Label(chatExtra("tool_failed_status"), systemImage: "exclamationmark.circle")
+                            .font(.caption.weight(.medium)).foregroundStyle(.orange)
+                    }
+                }
+            }
             HStack {
                 Picker(tr("details"), selection: $section) {
                     Text(Section.input.title).tag(Section.input)
@@ -331,10 +396,9 @@ struct ChatToolDetails: View {
                 .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
                 Spacer()
                 Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(source, forType: .string)
+                    copyChatText(source)
                 } label: {
-                    Image(systemName: "doc.on.doc")
+                    Image(systemName: "doc.on.doc").iconHitArea(24)
                 }
                 .buttonStyle(.borderless).controlSize(.small).disabled(!hasContent)
                 .help(copyLabel).accessibilityLabel(copyLabel)
@@ -349,12 +413,11 @@ struct ChatToolDetails: View {
                 }
             }
             .id(section)
-            .frame(height: 250)
-            HStack {
-                Spacer()
-                Button(tr("associated_task_close")) { dismiss() }.keyboardShortcut(.defaultAction)
-            }
-        }.frame(width: 360).padding(18)
+            .contentMargins(12, for: .scrollContent)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary).allowsHitTesting(false) }
+        }.padding(16)
     }
 }
 

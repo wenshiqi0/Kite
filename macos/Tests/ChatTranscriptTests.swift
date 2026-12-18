@@ -355,7 +355,7 @@ final class ChatTranscriptTests: XCTestCase {
         let text = ChatMarkdownDocument(source: source, allowsAttachmentLinks: true).selectionText
         XCTAssertEqual(text, "Result notes.md\n\n[x] checked\n• item\n\n\(code)\n\nOne\tTwo\n\tlast")
 
-        let hosting = NSHostingView(rootView: ChatTextSelectionSheet(text: text))
+        let hosting = NSHostingView(rootView: ChatTextSelectionView(text: text))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 396, height: 340),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = hosting
@@ -638,11 +638,11 @@ final class ChatTranscriptTests: XCTestCase {
         let outputStart = "OUTPUT [literal] **result** 👩🏻‍💻"
         let arguments = inputStart + "\r\n" + String(repeating: "argument line\r\n", count: 360)
         let longLine = String(repeating: "x", count: 2 * 1_024 * 1_024)
-        let inspection = ChatToolInspection(ChatToolCall(id: "fixture", tool: ToolInfo(
+        let inspection = ToolDetailFixture(tool: ToolInfo(
             label: "Command", summary: "Inspect fixtures", name: "command", arguments: arguments,
             output: outputStart + "\r\n" + longLine, complete: true, failed: false, computer: false
-        )))
-        let hosting = NSHostingView(rootView: ChatToolDetails(inspection: inspection))
+        ))
+        let hosting = NSHostingView(rootView: ChatToolDetails { inspection.tool })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 390),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = hosting
@@ -703,6 +703,13 @@ final class ChatTranscriptTests: XCTestCase {
         ConversationDeltaInfo(context: "fixture", revision: revision, reset: reset,
                               edits: [ConversationEditInfo(at: at, remove: removing, items: items)])
     }
+}
+
+@Observable
+private final class ToolDetailFixture {
+    var tool: ToolInfo
+
+    init(tool: ToolInfo) { self.tool = tool }
 }
 
 @MainActor

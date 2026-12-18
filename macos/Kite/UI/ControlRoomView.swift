@@ -39,19 +39,32 @@ enum ControlRoomFormatting {
     }
 }
 
+enum ControlRoomTab: Hashable {
+    case usage
+    case hosts
+}
+
 struct ControlRoomView: View {
     @Bindable var model: ClientModel
-    var showsCloseButton = true
+    let onBack: () -> Void
+    let openHostResources: (WorkspaceHostTarget) -> Void
+    @State private var tab: ControlRoomTab
     @State private var refreshed: ControlRoomSummaryInfo?
     @State private var loading = false
     @State private var failed = false
-    @Environment(\.dismiss) private var dismiss
+    @State private var refreshRequest = 0
+    @Environment(\.workspacePageActive) private var active
+
+    init(model: ClientModel, onBack: @escaping () -> Void, openHostResources: @escaping (WorkspaceHostTarget) -> Void,
+         initialTab: ControlRoomTab = .usage) {
+        self.model = model
+        self.onBack = onBack
+        self.openHostResources = openHostResources
+        _tab = State(initialValue: initialTab)
+    }
 
     private var summary: ControlRoomSummaryInfo {
-        if let live = model.controlRoom, !live.hosts.isEmpty || refreshed == nil {
-            return live
-        }
-        return refreshed ?? ControlRoomSummaryInfo(
+        model.controlRoom ?? refreshed ?? ControlRoomSummaryInfo(
             connectedHosts: 0,
             totalHosts: 0,
             workingSessions: 0,
@@ -65,49 +78,99 @@ struct ControlRoomView: View {
 
     var body: some View {
         let current = summary
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Label(tr("control_room_title"), systemImage: "gauge.with.dots.needle.67percent")
-                    .font(.headline)
-                Spacer()
-                if loading {
-                    ProgressView().controlSize(.small).accessibilityLabel(tr("usage_loading"))
+        WorkspaceDetailPage(title: tr("control_room_title"), onBack: onBack) {
+            VStack(alignment: .leading, spacing: 12) {
+                fleetSummaryStrip(current)
+
+                HStack(spacing: 8) {
+                    Picker(controlRoomText("tabs"), selection: $tab) {
+                        Text(controlRoomText("tab_usage")).tag(ControlRoomTab.usage)
+                        Text(controlRoomText("tab_hosts")).tag(ControlRoomTab.hosts)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 264)
+                    .accessibilityIdentifier("control-room-tabs")
+
+                    Spacer(minLength: 0)
+                    refreshButton
                 }
-                Button(tr("control_room_refresh")) { Task { await refresh() } }
-                    .disabled(loading)
-                    .accessibilityIdentifier("control-room-refresh")
-                if showsCloseButton {
-                    Button(tr("usage_close")) { dismiss() }.keyboardShortcut(.cancelAction)
+
+                if failed {
+                    Text(controlRoomText("refresh_failed")).font(.caption).foregroundStyle(SessionIslandStyle.pending)
+                }
+
+                if current.hosts.isEmpty {
+                    Text(tr("control_room_empty"))
+                        .font(.callout)
+                        .foregroundStyle(SessionIslandStyle.secondaryText)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    tabContents(current)
                 }
             }
-
-            fleetSummaryStrip(current)
-
-            if failed {
-                Text(tr("usage_failed")).font(.caption).foregroundStyle(Color.orange)
+            .padding(14)
+            .foregroundStyle(SessionIslandStyle.text)
+            .disabled(!active)
+            .onChange(of: active, initial: true) { _, active in
+                if active && refreshRequest == 0 { refreshRequest = 1 }
             }
+            .task(id: refreshRequest) {
+                if refreshRequest > 0 { await refresh() }
+            }
+        }
+    }
 
-            if current.hosts.isEmpty {
-                Text(tr("control_room_empty"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(current.hosts, id: \.hostId) { host in
-                            hostCard(host, recommended: current.recommendedHostId == host.hostId)
-                        }
+    private var refreshButton: some View {
+        Button {
+            refreshRequest += 1
+        } label: {
+            HStack(spacing: 6) {
+                Group {
+                    if loading {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                .frame(width: 13, height: 13)
+                .accessibilityHidden(true)
+                Text(controlRoomText("refresh"))
+            }
+        }
+        .controlSize(.small)
+        .fixedSize()
+        .help(tr("control_room_refresh"))
+        .accessibilityLabel(tr("control_room_refresh"))
+        .accessibilityValue(loading ? controlRoomText("refreshing") : "")
+        .accessibilityIdentifier("control-room-refresh")
+        .keyboardShortcut(active ? KeyboardShortcut("r", modifiers: .command) : nil)
+        .disabled(loading)
+    }
+
+    private func tabContents(_ current: ControlRoomSummaryInfo) -> some View {
+        ZStack(alignment: .topLeading) {
+            ControlRoomUsageView(hosts: current.hosts) { source in
+                model.displayHostLabel(for: source.id, fallback: source.name)
+            }
+            .opacity(tab == .usage ? 1 : 0)
+            .allowsHitTesting(tab == .usage)
+            .disabled(tab != .usage)
+            .accessibilityHidden(tab != .usage)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(current.hosts, id: \.hostId) { host in
+                        hostCard(host, recommended: current.recommendedHostId == host.hostId)
                     }
                 }
             }
+            .opacity(tab == .hosts ? 1 : 0)
+            .allowsHitTesting(tab == .hosts)
+            .disabled(tab != .hosts)
+            .accessibilityHidden(tab != .hosts)
+            .accessibilityIdentifier("control-room-hosts")
         }
-        .padding(18)
-        .frame(
-            minWidth: showsCloseButton ? WorkspaceView.sheetWidth : 640,
-            minHeight: showsCloseButton ? 520 : 540
-        )
-        .task { await refresh() }
     }
 
     private func fleetSummaryStrip(_ current: ControlRoomSummaryInfo) -> some View {
@@ -116,35 +179,34 @@ struct ControlRoomView: View {
                 statPill(
                     title: tr("control_room_online_hosts"),
                     value: "\(current.connectedHosts)/\(current.totalHosts)",
-                    accent: current.connectedHosts > 0 ? Color.green : Color.secondary
+                    accent: current.connectedHosts > 0 ? SessionIslandStyle.running : SessionIslandStyle.secondaryText
                 )
                 statPill(
                     title: tr("control_room_working_sessions"),
                     value: "\(current.workingSessions)",
-                    accent: current.workingSessions > 0 ? Color.cyan : Color.secondary
+                    accent: current.workingSessions > 0 ? .accentColor : SessionIslandStyle.secondaryText
                 )
                 statPill(
                     title: tr("control_room_pending_actions"),
                     value: "\(max(current.pendingActionCount, current.blockedSessions))",
-                    accent: (current.pendingActionCount > 0 || current.blockedSessions > 0) ? Color.orange : Color.secondary
+                    accent: (current.pendingActionCount > 0 || current.blockedSessions > 0)
+                        ? SessionIslandStyle.pending : SessionIslandStyle.secondaryText
                 )
                 statPill(
                     title: tr("control_room_unread_notices"),
                     value: "\(current.unreadCount)",
-                    accent: current.unreadCount > 0 ? Color.accentColor : Color.secondary
+                    accent: current.unreadCount > 0 ? .accentColor : SessionIslandStyle.secondaryText
                 )
             }
             if let recommendedId = current.recommendedHostId, !recommendedId.isEmpty {
                 let fallback = current.hosts.first(where: { $0.hostId == recommendedId })?.hostLabel ?? recommendedId
                 let display = model.displayHostLabel(for: recommendedId, fallback: fallback)
                 HStack(spacing: 6) {
-                    Image(systemName: "sparkles").foregroundStyle(Color.accentColor)
+                    Image(systemName: "sparkles").foregroundStyle(Color.accentColor).accessibilityHidden(true)
                     Text(String(format: tr("control_room_recommended_host"), display))
                         .font(.caption.weight(.medium))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                .padding(.horizontal, 2)
                 .accessibilityIdentifier("control-room-recommended-host")
             }
         }
@@ -152,23 +214,30 @@ struct ControlRoomView: View {
 
     private func statPill(title: String, value: String, accent: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(SessionIslandStyle.secondaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
             Text(value).font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(accent)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+        .background(SessionIslandStyle.card, in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
     }
 
     private func hostCard(_ host: ControlRoomHostSummaryInfo, recommended: Bool) -> some View {
-        let display = model.displayHostLabel(for: host.hostId, fallback: host.hostLabel.isEmpty ? host.address : host.hostLabel)
+        let display = model.displayHostLabel(for: host.hostId, fallback: ControlRoomUsage.Source(host).name)
         let backendColor = terminalBackendColor(host.terminalBackend)
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 6) {
                 Circle()
-                    .fill(host.connection == .connected ? Color.green : host.connection == .failed ? Color.red : Color.secondary)
+                    .fill(host.connection == .connected ? SessionIslandStyle.running
+                          : host.connection == .failed ? .red : SessionIslandStyle.mutedText)
                     .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
                 Text(display).font(.headline).lineLimit(1)
                 if recommended {
                     Text(tr("control_room_recommended_badge"))
@@ -246,66 +315,45 @@ struct ControlRoomView: View {
                 .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 7))
             }
 
+            HStack(spacing: 8) {
+                Spacer()
+                if host.connection == .disconnected || host.connection == .failed {
+                    Button(tr("connect")) { model.connect(host.hostId) }
+                        .disabled(model.busy)
+                        .accessibilityLabel(controlRoomFormat("connect_host", display))
+                        .accessibilityIdentifier("control-room-connect-\(host.hostId)")
+                }
+                Button(tr("host_resources")) {
+                    openHostResources(WorkspaceHostTarget(id: host.hostId, name: display))
+                }
+                .accessibilityLabel(controlRoomFormat("host_resources", display))
+                .accessibilityIdentifier("control-room-resources-\(host.hostId)")
+            }
+            .controlSize(.small)
+
             usageSection(for: host)
         }
-        .padding(12)
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+        .background(SessionIslandStyle.card, in: RoundedRectangle(cornerRadius: 9))
         .accessibilityIdentifier("control-room-host-\(host.hostId)")
     }
 
     @ViewBuilder
     private func usageSection(for host: ControlRoomHostSummaryInfo) -> some View {
-        switch host.accountUsageStatus {
-        case .offline:
-            if host.providersUsage.isEmpty {
-                Text(tr("usage_host_offline")).font(.caption).foregroundStyle(.secondary)
-            } else {
-                providerUsageRows(host.providersUsage)
-            }
-        case .unavailable:
-            Text(tr("usage_host_unavailable")).font(.caption).foregroundStyle(.secondary)
-            if !host.providersUsage.isEmpty {
-                providerUsageRows(host.providersUsage)
-            }
-        case .ready:
-            if host.providersUsage.isEmpty {
-                Text(tr("usage_host_no_providers")).font(.caption).foregroundStyle(.secondary)
-            } else {
-                providerUsageRows(host.providersUsage)
-            }
+        if host.providersUsage.isEmpty || host.accountUsageStatus == .unavailable {
+            Text(ControlRoomUsage.Source(host).statusLabel).font(.caption).foregroundStyle(.secondary)
         }
-    }
 
-    private func providerUsageRows(_ rows: [ProviderAccountUsageInfo]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, profile in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Text(accountUsageProviderName(profile.provider))
-                            .font(.subheadline.weight(.medium))
-                        if let label = profile.accountLabel, !label.isEmpty {
-                            Text(label)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(Color.accentColor)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.14), in: Capsule())
-                        }
-                        if let plan = profile.usage.plan, !plan.isEmpty {
-                            Text(plan.capitalized)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    AccountUsageDetails(usage: profile.usage, provider: profile.provider)
-                }
+        ForEach(ControlRoomUsage.services([host])) { service in
+            ForEach(service.observations) { observation in
+                ControlRoomQuotaRow(provider: service.id, accountLabel: observation.accountLabel, usage: observation.usage)
             }
         }
     }
 
     private func refresh() async {
-        guard !loading else { return }
+        guard active, !loading else { return }
         loading = true
         failed = false
         defer { loading = false }

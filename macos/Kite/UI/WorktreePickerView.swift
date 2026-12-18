@@ -47,11 +47,11 @@ enum WorktreeRemovalDecision: Equatable {
     case blockedMain
     case blockedActiveSessions(Int)
     case confirmDirty
-    case allowDirect
+    case confirmClean
 
     var canAttemptRemoval: Bool {
         switch self {
-        case .allowDirect, .confirmDirty: true
+        case .confirmClean, .confirmDirty: true
         case .blockedMain, .blockedActiveSessions: false
         }
     }
@@ -62,11 +62,11 @@ enum WorktreeRemovalPolicy {
         if !worktree.linked { return .blockedMain }
         if !worktree.activeSessionIds.isEmpty { return .blockedActiveSessions(worktree.activeSessionIds.count) }
         if worktree.dirty { return .confirmDirty }
-        return .allowDirect
+        return .confirmClean
     }
 }
 
-// The scan stays attached to the dialog after first expansion, including
+// The scan stays attached to the form after first expansion, including
 // while a user temporarily folds a still-loading picker.
 enum WorktreeDisclosure {
     case unopened, expanded, collapsed
@@ -83,11 +83,13 @@ struct WorktreePickerSection: View {
     let model: ClientModel
     let hostId: String
     @Binding var selectedCwd: String
+    @Environment(\.workspacePageActive) private var active
 
     var collapsible = false
+    var onDisclosureChange: ((Bool) -> Void)? = nil
     @State private var disclosure = WorktreeDisclosure.unopened
     private var showingWorktrees: Bool { !collapsible || disclosure == .expanded }
-    private var scanHost: String? { disclosure.scanHost(hostId, collapsible: collapsible) }
+    private var scanHost: String? { active ? disclosure.scanHost(hostId, collapsible: collapsible) : nil }
 
     @State private var inventory: WorktreeInventoryInfo?
     @State private var loading = false
@@ -99,7 +101,7 @@ struct WorktreePickerSection: View {
     @State private var newBaseRef = ""
     @State private var createNewBranch = true
     @State private var actionError: String?
-    @State private var dirtyRemovalTarget: WorktreeInfo?
+    @State private var removalTarget: WorktreeInfo?
     @State private var removingPath: String?
     @State private var activeHostId = ""
     @State private var loadGeneration: UInt64 = 0
@@ -110,6 +112,7 @@ struct WorktreePickerSection: View {
                 if collapsible {
                     Button {
                         disclosure.toggle()
+                        onDisclosureChange?(showingWorktrees)
                     } label: {
                         Label(tr("worktree_section_title"), systemImage: showingWorktrees ? "chevron.down" : "chevron.right")
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -136,7 +139,7 @@ struct WorktreePickerSection: View {
                 loadGeneration &+= 1
                 creating = false
                 removingPath = nil
-                dirtyRemovalTarget = nil
+                removalTarget = nil
             }
         }
         .onDisappear {
@@ -147,22 +150,6 @@ struct WorktreePickerSection: View {
             guard let scanHost else { return }
             activeHostId = scanHost
             if inventory?.hostId != scanHost { await load() }
-        }
-        .alert(
-            tr("worktree_remove_dirty_title"),
-            isPresented: Binding(
-                get: { dirtyRemovalTarget != nil },
-                set: { if !$0 { dirtyRemovalTarget = nil } }
-            ),
-            presenting: dirtyRemovalTarget
-        ) { target in
-            Button(tr("cancel"), role: .cancel) { dirtyRemovalTarget = nil }
-            Button(tr("worktree_remove_force"), role: .destructive) {
-                dirtyRemovalTarget = nil
-                Task { await remove(target, force: true) }
-            }
-        } message: { _ in
-            Text(tr("worktree_remove_dirty_confirm"))
         }
     }
 
@@ -178,14 +165,14 @@ struct WorktreePickerSection: View {
             }
             .buttonStyle(.link)
             .font(.caption)
-            .disabled(creating || removingPath != nil)
+            .disabled(creating || removingPath != nil || removalTarget != nil)
             .accessibilityIdentifier("worktree-new-toggle")
         }
         Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
             .buttonStyle(.borderless)
             .help(tr("refresh"))
             .accessibilityLabel(tr("refresh"))
-            .disabled(loading || hostId.isEmpty)
+            .disabled(loading || hostId.isEmpty || creating || removingPath != nil || removalTarget != nil)
     }
 
     @ViewBuilder private var details: some View {
@@ -195,7 +182,9 @@ struct WorktreePickerSection: View {
             Text(actionError).font(.caption).foregroundStyle(Color.orange)
         }
 
-        if showCreateForm, let repos = inventory?.repos, !repos.isEmpty {
+        if let removalTarget {
+            removalConfirmation(removalTarget)
+        } else if showCreateForm, let repos = inventory?.repos, !repos.isEmpty {
             createWorktreeForm(repos: repos)
         }
 
@@ -215,6 +204,7 @@ struct WorktreePickerSection: View {
                 }
             }
             .frame(maxHeight: 160)
+            .disabled(removalTarget != nil || removingPath != nil)
         } else if !loading && !loadFailed && !hostId.isEmpty {
             Text(tr("worktree_empty")).font(.caption).foregroundStyle(.secondary)
         }
@@ -267,11 +257,7 @@ struct WorktreePickerSection: View {
 
             if decision.canAttemptRemoval {
                 Button(tr("worktree_remove_button")) {
-                    if decision == .confirmDirty {
-                        dirtyRemovalTarget = worktree
-                    } else {
-                        Task { await remove(worktree, force: false) }
-                    }
+                    removalTarget = worktree
                 }
                 .buttonStyle(.borderless)
                 .font(.caption2)
@@ -286,6 +272,30 @@ struct WorktreePickerSection: View {
             selected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.03),
             in: RoundedRectangle(cornerRadius: 6)
         )
+    }
+
+    private func removalConfirmation(_ worktree: WorktreeInfo) -> some View {
+        let force = WorktreeRemovalPolicy.evaluate(worktree) == .confirmDirty
+        return VStack(alignment: .leading, spacing: 7) {
+            Text(tr(force ? "worktree_remove_dirty_title" : "worktree_remove_title"))
+                .font(.callout.weight(.semibold))
+            Text(worktree.path).font(.caption.monospaced()).textSelection(.enabled)
+            Text(tr(force ? "worktree_remove_dirty_confirm" : "worktree_remove_confirm"))
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button(tr("cancel")) { removalTarget = nil }
+                Button(tr(force ? "worktree_remove_force" : "worktree_remove_button"), role: .destructive) {
+                    removalTarget = nil
+                    Task { await remove(worktree, force: force) }
+                }
+                .accessibilityIdentifier("worktree-remove-confirm")
+            }
+            .controlSize(.small)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SessionIslandStyle.card, in: RoundedRectangle(cornerRadius: 6))
     }
 
     private func createWorktreeForm(repos: [WorktreeRepoInfo]) -> some View {
@@ -331,6 +341,7 @@ struct WorktreePickerSection: View {
         inventory = nil
         loadFailed = false
         actionError = nil
+        removalTarget = nil
         showCreateForm = false
         createRepoRoot = ""
         guard !targetHost.isEmpty else {
@@ -391,7 +402,7 @@ struct WorktreePickerSection: View {
 
     private func remove(_ worktree: WorktreeInfo, force: Bool) async {
         let targetHost = hostId
-        guard !targetHost.isEmpty, activeHostId == targetHost else { return }
+        guard !targetHost.isEmpty, activeHostId == targetHost, removingPath == nil, !creating else { return }
         removingPath = worktree.path
         actionError = nil
         defer {

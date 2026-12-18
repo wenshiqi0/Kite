@@ -31,8 +31,16 @@ final class MediaReceiver: @unchecked Sendable {
     let presenter = FramePresenter()
     @MainActor let input = RemoteInput()
     @MainActor var leaveOperation: (() -> Void)?
+    @MainActor var requestClipboardPaste: ((VideoCanvas, Bool) -> Bool)?
     private(set) var handle: UInt64 = 0
     private var attached = false
+    private let streamLock = NSLock()
+    private var latestStreamGeneration: UInt64 = 0
+    var streamGeneration: UInt64 { streamLock.withLock { latestStreamGeneration } }
+
+    private func recordStreamGeneration(_ generation: UInt64) {
+        streamLock.withLock { latestStreamGeneration = max(latestStreamGeneration, generation) }
+    }
 
     @MainActor init() {
         decoder.output = { [weak self] buffer, generation in self?.presenter.offer(buffer, generation: generation) }
@@ -48,7 +56,9 @@ final class MediaReceiver: @unchecked Sendable {
             supports: { _, width, height, fps in (width > 0 && height > 0 && width <= 8192 && height <= 8192 && fps <= 120) ? 1 : 0 },
             configure: { context, _, _, _, generation in
                 guard let context else { return 0 }
-                Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue().decoder.configure(generation: generation)
+                let receiver = Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue()
+                receiver.recordStreamGeneration(generation)
+                receiver.decoder.configure(generation: generation)
                 return 1
             },
             frame: { context, bytes, length, pts, flags, generation in
@@ -66,6 +76,7 @@ final class MediaReceiver: @unchecked Sendable {
             stopped: { context, generation in
                 guard let context else { return }
                 let receiver = Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue()
+                receiver.recordStreamGeneration(generation)
                 receiver.decoder.stop(generation: generation); receiver.audio.stop(generation: generation); receiver.presenter.clear()
             })
         let owner = Unmanaged.passRetained(self)
@@ -117,6 +128,7 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
     private var tracking: NSTrackingArea?
     private var marked = NSAttributedString(string: "")
     private var physical: Set<UInt16> = []
+    private var synchronizedPasteKey: UInt16?
     private var discardingComposition = false
     private var lastPresented: UInt64 = 0
     private let commands: MTLCommandQueue?
@@ -132,6 +144,7 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
     private var ownsKeyboard: Bool { isInKeyWindow && window?.firstResponder === self }
     private var canSendRemoteInput: Bool { acceptsFirstResponder && isInKeyWindow }
     private var canSendRemoteKeys: Bool { acceptsFirstResponder && ownsKeyboard && !discardingComposition }
+    var canSendSynchronizedPaste: Bool { canSendRemoteKeys && !physical.contains(9) }
 
     init(receiver: MediaReceiver) {
         self.receiver = receiver
@@ -207,6 +220,15 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
     }
     override func keyDown(with event: NSEvent) {
         guard canSendRemoteKeys else { super.keyDown(with: event); return }
+        if synchronizedPasteKey == event.keyCode {
+            if event.isARepeat { return }
+            synchronizedPasteKey = nil
+        }
+        if !physical.contains(event.keyCode), RemoteKeys.isPasteShortcut(event),
+           receiver.requestClipboardPaste?(self, event.isARepeat) == true {
+            synchronizedPasteKey = event.keyCode
+            return
+        }
         if event.modifierFlags.intersection([.command, .control]).isEmpty && !RemoteKeys.special.contains(event.keyCode) {
             interpretKeyEvents([event])
         } else if let key = RemoteKeys.map[event.keyCode] {
@@ -216,6 +238,10 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
     }
     override func keyUp(with event: NSEvent) {
         guard canSendRemoteKeys else { super.keyUp(with: event); return }
+        if synchronizedPasteKey == event.keyCode {
+            synchronizedPasteKey = nil
+            return
+        }
         if physical.remove(event.keyCode) != nil, let key = RemoteKeys.map[event.keyCode] {
             receiver.input.key(key, down: false, modifiers: RemoteKeys.modifiers(event.modifierFlags))
         }
@@ -232,7 +258,8 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
         default: return
         }
         let down = event.modifierFlags.contains(flag)
-        receiver.input.key(key, down: down, modifiers: RemoteKeys.modifiers(event.modifierFlags))
+        receiver.input.modifier(key, down: down, mask: RemoteKeys.modifiers(flag),
+                                modifiers: RemoteKeys.modifiers(event.modifierFlags))
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard canSendRemoteKeys else { return super.performKeyEquivalent(with: event) }
@@ -248,6 +275,7 @@ final class VideoCanvas: MTKView, MTKViewDelegate, @preconcurrency NSTextInputCl
     private func resetInput() {
         receiver.input.cancel()
         physical.removeAll()
+        synchronizedPasteKey = nil
         let hadMarkedText = hasMarkedText()
         unmarkText()
         // The desktop may be hidden while another window owns the active conversion.
