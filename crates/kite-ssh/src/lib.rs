@@ -8,6 +8,8 @@
 //! the server's presented host key against `trusted_host_key` before authenticating
 //! with the client's `ssh-ed25519` private key.
 
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +18,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use kite_auth::{AuthRegistry, LoopbackTestProvider, SshIdentityProvider, SshPeerContext};
 
@@ -24,11 +27,19 @@ use russh::keys::ssh_key::LineEnding;
 use russh::keys::{
     Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
 };
-use russh::{ChannelMsg, Disconnect};
+use russh::{ChannelId, ChannelMsg, Disconnect};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_EXEC_OUTPUT: usize = 4 * 1024 * 1024;
+/// Stay below OpenSSH's default `MaxSessions 10` so concurrent bursts queue
+/// cleanly client-side with 2 slots of headroom for server-side teardown.
+const MAX_SESSION_CHANNELS: usize = 8;
+/// Cap concurrent `open_command` (and session-fallback `open_tunnel`) streams
+/// so long-lived streams cannot starve short `exec` calls (at least
+/// `MAX_SESSION_CHANNELS - MAX_COMMAND_STREAMS = 2` session slots remain
+/// dedicated to `exec`).
+const MAX_COMMAND_STREAMS: usize = 6;
 
 /// An OpenSSH-encoded key pair and the fingerprint of its public half.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,11 +112,29 @@ pub fn fingerprint_of(public_key_openssh: &str) -> Result<String, SshError> {
 
 /// An authenticated SSH connection.
 pub struct Session {
-    handle: Handle<HostKeyHandler>,
+    handle: Arc<Handle<HostKeyHandler>>,
     host_key: PublicKey,
+    channels: Arc<ChannelRegistry>,
+    session_slots: Arc<Semaphore>,
+    stream_slots: Arc<Semaphore>,
 }
 
 impl Session {
+    fn new(
+        handle: Handle<HostKeyHandler>,
+        host_key: PublicKey,
+        channels: Arc<ChannelRegistry>,
+    ) -> Self {
+        let session_slots = Arc::clone(&channels.session_slots);
+        let stream_slots = Arc::clone(&channels.stream_slots);
+        Self {
+            handle: Arc::new(handle),
+            host_key,
+            channels,
+            session_slots,
+            stream_slots,
+        }
+    }
     /// Connects using [`AuthRegistry::default`] for keyless-first auth, falling back
     /// to strict host-key verification against `trusted_host_key` and `private_key_openssh`
     /// public-key authentication when `none` auth is not permitted or rejected.
@@ -151,10 +180,15 @@ impl Session {
 
         let presented = Arc::new(Mutex::new(None));
         let allow_unpinned_host_key = Arc::new(AtomicBool::new(allows_none_auth));
+        let channels = Arc::new(ChannelRegistry::new(
+            MAX_SESSION_CHANNELS,
+            MAX_COMMAND_STREAMS,
+        ));
         let handler = HostKeyHandler {
             trusted: trusted.clone(),
             presented: presented.clone(),
             allow_unpinned_host_key: allow_unpinned_host_key.clone(),
+            channels: Arc::clone(&channels),
         };
 
         let connecting = client::connect_stream(config, socket, handler);
@@ -180,7 +214,7 @@ impl Session {
             .await
             .map_err(|_| SshError::Timeout("authenticating"))??;
             if auth_result.success() {
-                return Ok(Self { handle, host_key });
+                return Ok(Self::new(handle, host_key, channels));
             }
             // Server rejected `none` auth (e.g. standard sshd on a Tailscale IP).
             // Enforce strict host-key verification before sending or signing with the client key.
@@ -210,7 +244,7 @@ impl Session {
             return Err(SshError::AuthRejected(target.username.clone()));
         }
 
-        Ok(Self { handle, host_key })
+        Ok(Self::new(handle, host_key, channels))
     }
 
     /// Connects strictly via `kite-auth` keyless `none` authentication with no public-key
@@ -232,10 +266,15 @@ impl Session {
         }
 
         let presented = Arc::new(Mutex::new(None));
+        let channels = Arc::new(ChannelRegistry::new(
+            MAX_SESSION_CHANNELS,
+            MAX_COMMAND_STREAMS,
+        ));
         let handler = HostKeyHandler {
             trusted: None,
             presented: presented.clone(),
             allow_unpinned_host_key: Arc::new(AtomicBool::new(true)),
+            channels: Arc::clone(&channels),
         };
 
         let connecting = client::connect_stream(config, socket, handler);
@@ -259,7 +298,7 @@ impl Session {
             return Err(SshError::AuthRejected(target.username.clone()));
         }
 
-        Ok(Self { handle, host_key })
+        Ok(Self::new(handle, host_key, channels))
     }
 
     /// The host key the server presented, as an OpenSSH public key line.
@@ -289,27 +328,139 @@ impl Session {
             .map_err(|_| SshError::Timeout("executing command"))?
     }
 
-    async fn exec_inner(&self, command: &str, stdin: &[u8]) -> Result<ExecOutput, SshError> {
-        let mut channel = self.handle.channel_open_session().await?;
-        channel.exec(true, command).await?;
-        if !stdin.is_empty() {
-            channel.data_bytes(stdin.to_vec()).await?;
+    async fn acquire_session_permit(
+        &self,
+        reserve_stream_slot: bool,
+    ) -> Result<SessionPermit, SshError> {
+        if self.handle.is_closed() {
+            return Err(russh::Error::Disconnect.into());
         }
-        channel.eof().await?;
+        // Always acquire `stream_slots` before `session_slots` to preserve a
+        // strict lock ordering and guarantee at least 2 dedicated `exec` slots.
+        let stream = if reserve_stream_slot {
+            Some(
+                self.stream_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| russh::Error::Disconnect)?,
+            )
+        } else {
+            None
+        };
+        let session = self
+            .session_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| russh::Error::Disconnect)?;
+        if self.handle.is_closed() {
+            return Err(russh::Error::Disconnect.into());
+        }
+        Ok(SessionPermit {
+            _stream: stream,
+            _session: session,
+        })
+    }
+
+    async fn open_channel_guarded<F, Fut>(
+        &self,
+        permit: Option<SessionPermit>,
+        open_fn: F,
+    ) -> Result<ManagedChannel, SshError>
+    where
+        F: FnOnce(Arc<Handle<HostKeyHandler>>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<russh::Channel<client::Msg>, russh::Error>> + Send + 'static,
+    {
+        let runtime = tokio::runtime::Handle::current();
+        let handle = Arc::clone(&self.handle);
+        let channels = Arc::clone(&self.channels);
+        let lease = ChannelLease::new(permit);
+        let open_guard = OpenRegistrationGuard::begin(Arc::clone(&channels));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        // Run channel open in an uncancellable task so dropping/timing out the
+        // caller future while awaiting `CHANNEL_OPEN_CONFIRMATION` still
+        // receives the confirmed channel, sends `SSH_MSG_CHANNEL_CLOSE`, and
+        // only then releases the concurrency permit.
+        let task_runtime = runtime.clone();
+        runtime.spawn(async move {
+            if tx.is_closed() {
+                drop(open_guard);
+                lease.release();
+                return;
+            }
+            match open_fn(handle).await {
+                Ok(channel) => {
+                    let managed =
+                        ManagedChannel::new(channel, open_guard, channels, lease, task_runtime);
+                    if let Err(Ok(abandoned)) = tx.send(Ok(managed)) {
+                        abandoned.close().await;
+                    }
+                }
+                Err(err) => {
+                    drop(open_guard);
+                    lease.release();
+                    let _ = tx.send(Err(err));
+                }
+            }
+        });
+
+        match rx.await {
+            Ok(Ok(managed)) => Ok(managed),
+            Ok(Err(err)) => Err(err.into()),
+            Err(_) => Err(russh::Error::Disconnect.into()),
+        }
+    }
+
+    async fn exec_inner(&self, command: &str, stdin: &[u8]) -> Result<ExecOutput, SshError> {
+        let permit = self.acquire_session_permit(false).await?;
+        let mut channel = self
+            .open_channel_guarded(Some(permit), |handle| async move {
+                handle.channel_open_session().await
+            })
+            .await?;
+
+        if let Err(err) = channel.channel().exec(true, command).await {
+            channel.close().await;
+            return Err(err.into());
+        }
+        if !stdin.is_empty()
+            && let Err(err) = channel.channel().data_bytes(stdin.to_vec()).await
+        {
+            channel.close().await;
+            return Err(err.into());
+        }
+        if let Err(err) = channel.channel().eof().await {
+            channel.close().await;
+            return Err(err.into());
+        }
 
         let mut output = ExecOutput::default();
-        while let Some(msg) = channel.wait().await {
+        let mut saw_remote_close = false;
+        while let Some(msg) = channel.channel_mut().wait().await {
             match msg {
                 ChannelMsg::Data { data } => output.stdout.extend_from_slice(&data),
                 ChannelMsg::ExtendedData { data, ext: 1 } => output.stderr.extend_from_slice(&data),
                 ChannelMsg::ExitStatus { exit_status } => output.exit_status = Some(exit_status),
-                ChannelMsg::Failure => return Err(SshError::ExecRejected),
+                ChannelMsg::Failure => {
+                    channel.close().await;
+                    return Err(SshError::ExecRejected);
+                }
+                ChannelMsg::Close => {
+                    saw_remote_close = true;
+                }
                 _ => {}
             }
             if output.stdout.len() + output.stderr.len() > MAX_EXEC_OUTPUT {
-                let _ = channel.close().await;
+                channel.close().await;
                 return Err(SshError::OutputTooLarge);
             }
+        }
+        if saw_remote_close {
+            channel.finish_after_remote_close();
+        } else {
+            channel.close().await;
         }
         Ok(output)
     }
@@ -319,15 +470,23 @@ impl Session {
     }
 
     pub async fn open_command(&self, command: &str) -> Result<ByteStream, SshError> {
-        tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let channel = self.handle.channel_open_session().await?;
-            channel.exec(true, command).await?;
-            Ok(ByteStream {
-                inner: channel.into_stream(),
+        tokio::time::timeout(CONNECT_TIMEOUT, self.open_command_inner(command))
+            .await
+            .map_err(|_| SshError::Timeout("opening command channel"))?
+    }
+
+    async fn open_command_inner(&self, command: &str) -> Result<ByteStream, SshError> {
+        let permit = self.acquire_session_permit(true).await?;
+        let channel = self
+            .open_channel_guarded(Some(permit), |handle| async move {
+                handle.channel_open_session().await
             })
-        })
-        .await
-        .map_err(|_| SshError::Timeout("opening command channel"))?
+            .await?;
+        if let Err(err) = channel.channel().exec(true, command).await {
+            channel.close().await;
+            return Err(err.into());
+        }
+        Ok(channel.into_byte_stream())
     }
 
     pub async fn open_tunnel(&self, host: &str, port: u16) -> Result<ByteStream, SshError> {
@@ -340,24 +499,23 @@ impl Session {
             return Err(SshError::ExecRejected);
         }
         tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let host_owned = host.to_owned();
+            let port_u32 = u32::from(port);
             match self
-                .handle
-                .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+                .open_channel_guarded(None, move |handle| async move {
+                    handle
+                        .channel_open_direct_tcpip(host_owned, port_u32, "127.0.0.1", 0)
+                        .await
+                })
                 .await
             {
-                Ok(channel) => Ok(ByteStream {
-                    inner: channel.into_stream(),
-                }),
+                Ok(channel) => Ok(channel.into_byte_stream()),
                 // Tailscale SSH disables `direct-tcpip` channels by default while allowing `exec`.
-                Err(russh::Error::ChannelOpenFailure(_)) => {
+                Err(SshError::Protocol(russh::Error::ChannelOpenFailure(_))) => {
                     let cmd = tcp_bridge_command(host, port);
-                    let channel = self.handle.channel_open_session().await?;
-                    channel.exec(true, cmd).await?;
-                    Ok(ByteStream {
-                        inner: channel.into_stream(),
-                    })
+                    self.open_command_inner(&cmd).await
                 }
-                Err(err) => Err(err.into()),
+                Err(err) => Err(err),
             }
         })
         .await
@@ -375,9 +533,380 @@ impl Session {
     }
 }
 
-/// An owned SSH exec/direct-tcpip stream. Dropping it closes its channel.
+/// Concurrency permits bounding active SSH session channels below OpenSSH's
+/// default `MaxSessions 10`.
+struct SessionPermit {
+    _stream: Option<OwnedSemaphorePermit>,
+    _session: OwnedSemaphorePermit,
+}
+
+/// Shared ownership of a channel's concurrency permit and remote-close status.
+///
+/// Permits are released at most once: either when the server closes the channel
+/// (`HostKeyHandler::channel_close`), when the SSH session disconnects
+/// (`HostKeyHandler::disconnected`), or strictly after the client queues
+/// `SSH_MSG_CHANNEL_CLOSE` on explicit close, cancellation, or drop.
+struct ChannelLease {
+    permit: Mutex<Option<SessionPermit>>,
+    remote_closed: AtomicBool,
+}
+
+impl ChannelLease {
+    fn new(permit: Option<SessionPermit>) -> Arc<Self> {
+        Arc::new(Self {
+            permit: Mutex::new(permit),
+            remote_closed: AtomicBool::new(false),
+        })
+    }
+
+    fn release(&self) {
+        let permit = self
+            .permit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(permit);
+    }
+
+    fn mark_remote_closed(&self) {
+        self.remote_closed.store(true, Ordering::Release);
+        self.release();
+    }
+
+    fn is_remote_closed(&self) -> bool {
+        self.remote_closed.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Default)]
+struct ChannelRegistryState {
+    leases: HashMap<ChannelId, Arc<ChannelLease>>,
+    early_closed: HashSet<ChannelId>,
+    in_flight_opens: usize,
+    disconnected: bool,
+}
+
+struct ChannelRegistry {
+    state: Mutex<ChannelRegistryState>,
+    session_slots: Arc<Semaphore>,
+    stream_slots: Arc<Semaphore>,
+}
+
+impl ChannelRegistry {
+    fn new(max_sessions: usize, max_streams: usize) -> Self {
+        Self {
+            state: Mutex::new(ChannelRegistryState::default()),
+            session_slots: Arc::new(Semaphore::new(max_sessions)),
+            stream_slots: Arc::new(Semaphore::new(max_streams)),
+        }
+    }
+
+    fn begin_open(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.in_flight_opens = state.in_flight_opens.saturating_add(1);
+    }
+
+    fn abort_open(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.in_flight_opens = state.in_flight_opens.saturating_sub(1);
+        if state.in_flight_opens == 0 {
+            state.early_closed.clear();
+        }
+    }
+
+    fn finish_open_and_register(&self, id: ChannelId, lease: Arc<ChannelLease>) {
+        let already_closed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.in_flight_opens = state.in_flight_opens.saturating_sub(1);
+            let early_closed = state.early_closed.remove(&id);
+            if state.in_flight_opens == 0 {
+                state.early_closed.clear();
+            }
+            if state.disconnected || early_closed {
+                true
+            } else {
+                state.leases.insert(id, Arc::clone(&lease));
+                false
+            }
+        };
+        if already_closed {
+            lease.mark_remote_closed();
+        }
+    }
+
+    fn on_channel_close(&self, id: ChannelId) {
+        let lease = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(lease) = state.leases.remove(&id) {
+                Some(lease)
+            } else {
+                if !state.disconnected && state.in_flight_opens > 0 {
+                    state.early_closed.insert(id);
+                }
+                None
+            }
+        };
+        if let Some(lease) = lease {
+            lease.mark_remote_closed();
+        }
+    }
+
+    fn on_disconnected(&self) {
+        let leases = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.disconnected = true;
+            state.early_closed.clear();
+            std::mem::take(&mut state.leases)
+        };
+        self.session_slots.close();
+        self.stream_slots.close();
+        for (_, lease) in leases {
+            lease.mark_remote_closed();
+        }
+    }
+
+    fn unregister_and_release(&self, id: ChannelId, lease: &ChannelLease) {
+        let removed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.early_closed.remove(&id);
+            state.leases.remove(&id)
+        };
+        drop(removed);
+        lease.release();
+    }
+}
+
+struct OpenRegistrationGuard {
+    channels: Arc<ChannelRegistry>,
+    active: bool,
+}
+
+impl OpenRegistrationGuard {
+    fn begin(channels: Arc<ChannelRegistry>) -> Self {
+        channels.begin_open();
+        Self {
+            channels,
+            active: true,
+        }
+    }
+
+    fn register(mut self, id: ChannelId, lease: Arc<ChannelLease>) {
+        self.active = false;
+        self.channels.finish_open_and_register(id, lease);
+    }
+}
+
+impl Drop for OpenRegistrationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.channels.abort_open();
+        }
+    }
+}
+
+fn spawn_close_and_release<F>(
+    runtime: &tokio::runtime::Handle,
+    id: ChannelId,
+    channels: Arc<ChannelRegistry>,
+    lease: Arc<ChannelLease>,
+    close_fut: F,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if lease.is_remote_closed() {
+        lease.release();
+        return;
+    }
+
+    struct ReleaseOnAbort {
+        id: ChannelId,
+        channels: Arc<ChannelRegistry>,
+        lease: Arc<ChannelLease>,
+        armed: bool,
+    }
+
+    impl Drop for ReleaseOnAbort {
+        fn drop(&mut self) {
+            if self.armed {
+                self.channels.unregister_and_release(self.id, &self.lease);
+            }
+        }
+    }
+
+    let mut guard = ReleaseOnAbort {
+        id,
+        channels,
+        lease,
+        armed: true,
+    };
+    runtime.spawn(async move {
+        if !guard.lease.is_remote_closed() {
+            close_fut.await;
+        }
+        guard.armed = false;
+        guard
+            .channels
+            .unregister_and_release(guard.id, &guard.lease);
+    });
+}
+
+/// RAII guard for a raw `russh::Channel<client::Msg>` and its permit lease.
+///
+/// If dropped without an explicit `close().await`, `finish_after_remote_close()`,
+/// or handoff to `ByteStream`, sends `SSH_MSG_CHANNEL_CLOSE` on the captured
+/// Tokio runtime handle and releases the permit only after close is queued.
+struct ManagedChannel {
+    channel: Option<russh::Channel<client::Msg>>,
+    channels: Arc<ChannelRegistry>,
+    lease: Arc<ChannelLease>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl ManagedChannel {
+    fn new(
+        channel: russh::Channel<client::Msg>,
+        open_guard: OpenRegistrationGuard,
+        channels: Arc<ChannelRegistry>,
+        lease: Arc<ChannelLease>,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        open_guard.register(channel.id(), Arc::clone(&lease));
+        Self {
+            channel: Some(channel),
+            channels,
+            lease,
+            runtime,
+        }
+    }
+
+    fn channel(&self) -> &russh::Channel<client::Msg> {
+        self.channel
+            .as_ref()
+            .expect("ManagedChannel already closed or consumed")
+    }
+
+    fn channel_mut(&mut self) -> &mut russh::Channel<client::Msg> {
+        self.channel
+            .as_mut()
+            .expect("ManagedChannel already closed or consumed")
+    }
+
+    /// Cancel-safe explicit close: keeps `self.channel` armed across the
+    /// `.await` so dropping this future mid-close still triggers `Drop`.
+    async fn close(mut self) {
+        if let Some(channel) = self.channel.as_ref() {
+            let id = channel.id();
+            if !self.lease.is_remote_closed() {
+                let _ = channel.close().await;
+            }
+            self.channel = None;
+            self.channels.unregister_and_release(id, &self.lease);
+        }
+    }
+
+    /// Disarms close-on-drop after observing `ChannelMsg::Close` from the
+    /// server (russh already queued reciprocal `SSH_MSG_CHANNEL_CLOSE` and
+    /// invokes `HostKeyHandler::channel_close` to clean up the registry entry).
+    fn finish_after_remote_close(mut self) {
+        self.channel = None;
+        self.lease.release();
+    }
+
+    fn into_byte_stream(mut self) -> ByteStream {
+        let channel = self
+            .channel
+            .take()
+            .expect("ManagedChannel already closed or consumed");
+        let id = channel.id();
+        let (read_half, write_half) = channel.split();
+        let writer = Box::pin(write_half.make_writer());
+        ByteStream {
+            read_state: ReadState::Idle(read_half),
+            read_buf: None,
+            writer: Some(writer),
+            close_guard: Some(StreamCloseGuard {
+                id,
+                write_half: Some(write_half),
+                channels: Arc::clone(&self.channels),
+                lease: Arc::clone(&self.lease),
+                runtime: self.runtime.clone(),
+            }),
+        }
+    }
+}
+
+impl Drop for ManagedChannel {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            let id = channel.id();
+            spawn_close_and_release(
+                &self.runtime,
+                id,
+                Arc::clone(&self.channels),
+                Arc::clone(&self.lease),
+                async move {
+                    let _ = channel.close().await;
+                },
+            );
+        }
+    }
+}
+
+struct StreamCloseGuard {
+    id: ChannelId,
+    write_half: Option<russh::ChannelWriteHalf<client::Msg>>,
+    channels: Arc<ChannelRegistry>,
+    lease: Arc<ChannelLease>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Drop for StreamCloseGuard {
+    fn drop(&mut self) {
+        if let Some(write_half) = self.write_half.take() {
+            spawn_close_and_release(
+                &self.runtime,
+                self.id,
+                Arc::clone(&self.channels),
+                Arc::clone(&self.lease),
+                async move {
+                    let _ = write_half.close().await;
+                },
+            );
+        }
+    }
+}
+
+enum ReadState {
+    Idle(russh::ChannelReadHalf),
+    Waiting(Pin<Box<dyn Future<Output = (russh::ChannelReadHalf, Option<ChannelMsg>)> + Send>>),
+    Eof,
+}
+
+/// An owned SSH exec/direct-tcpip stream. Dropping it closes its channel and
+/// releases its concurrency permits only after `SSH_MSG_CHANNEL_CLOSE` is queued.
 pub struct ByteStream {
-    inner: russh::ChannelStream<client::Msg>,
+    read_state: ReadState,
+    read_buf: Option<(ChannelMsg, usize)>,
+    writer: Option<Pin<Box<dyn AsyncWrite + Send>>>,
+    close_guard: Option<StreamCloseGuard>,
 }
 
 fn tcp_bridge_command(host: &str, port: u16) -> String {
@@ -392,7 +921,64 @@ impl AsyncRead for ByteStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            if let Some((ChannelMsg::Data { data }, mut idx)) = self.read_buf.take() {
+                let readable = buf.remaining().min(data.len() - idx);
+                buf.put_slice(&data[idx..idx + readable]);
+                idx += readable;
+                if idx < data.len() {
+                    self.read_buf = Some((ChannelMsg::Data { data }, idx));
+                }
+                return Poll::Ready(Ok(()));
+            }
+
+            match &mut self.read_state {
+                ReadState::Eof => return Poll::Ready(Ok(())),
+                ReadState::Idle(_) => {
+                    let ReadState::Idle(mut read_half) =
+                        std::mem::replace(&mut self.read_state, ReadState::Eof)
+                    else {
+                        unreachable!()
+                    };
+                    self.read_state = ReadState::Waiting(Box::pin(async move {
+                        let msg = read_half.wait().await;
+                        (read_half, msg)
+                    }));
+                }
+                ReadState::Waiting(fut) => {
+                    let (read_half, msg) = match fut.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(res) => res,
+                    };
+                    match msg {
+                        Some(ChannelMsg::Data { data }) => {
+                            self.read_state = ReadState::Idle(read_half);
+                            if data.is_empty() {
+                                continue;
+                            }
+                            self.read_buf = Some((ChannelMsg::Data { data }, 0));
+                        }
+                        Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+                            self.read_state = ReadState::Eof;
+                            return Poll::Ready(Ok(()));
+                        }
+                        Some(ChannelMsg::Failure) => {
+                            self.read_state = ReadState::Eof;
+                            self.writer = None;
+                            self.close_guard = None;
+                            return Poll::Ready(Err(std::io::Error::other(SshError::ExecRejected)));
+                        }
+                        Some(_) => {
+                            self.read_state = ReadState::Idle(read_half);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -402,13 +988,27 @@ impl AsyncWrite for ByteStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let Some(writer) = self.writer.as_mut() else {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "channel closed",
+            )));
+        };
+        writer.as_mut().poll_write(cx, buf)
     }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let Some(writer) = self.writer.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        writer.as_mut().poll_flush(cx)
     }
+
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let Some(writer) = self.writer.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        writer.as_mut().poll_shutdown(cx)
     }
 }
 
@@ -445,6 +1045,7 @@ struct HostKeyHandler {
     trusted: Option<PublicKey>,
     presented: Arc<Mutex<Option<PublicKey>>>,
     allow_unpinned_host_key: Arc<AtomicBool>,
+    channels: Arc<ChannelRegistry>,
 }
 
 impl client::Handler for HostKeyHandler {
@@ -467,6 +1068,26 @@ impl client::Handler for HostKeyHandler {
         };
         *self.presented.lock().unwrap() = Some(key);
         Ok(accepted)
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.on_channel_close(channel);
+        Ok(())
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        self.channels.on_disconnected();
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(err) => Err(err),
+        }
     }
 }
 
@@ -867,6 +1488,732 @@ mod tests {
             .expect("server rejecting auth_none must return AuthRejected in connect_keyless");
         assert!(matches!(err, SshError::AuthRejected(ref user) if user == "kite"));
         assert!(host_reject.saw_none_auth.load(Ordering::SeqCst));
+    }
+
+    struct StrictServerState {
+        max_sessions: usize,
+        pause_session_open: AtomicBool,
+        pause_direct_tcpip_open: AtomicBool,
+        reject_direct_tcpip: AtomicBool,
+        active_sessions: Mutex<HashSet<ChannelId>>,
+        active_direct_tcpip: Mutex<HashSet<ChannelId>>,
+        peak_active_sessions: std::sync::atomic::AtomicUsize,
+        rejected_opens: std::sync::atomic::AtomicUsize,
+        exec_started: std::sync::atomic::AtomicUsize,
+        pending_session_replies: Mutex<Vec<server::ChannelOpenHandle>>,
+        pending_direct_tcpip_replies: Mutex<Vec<server::ChannelOpenHandle>>,
+        open_exec_handles: Mutex<Vec<(ChannelId, server::Handle)>>,
+        pending_barrier_execs: Mutex<Vec<(ChannelId, Vec<u8>, server::Handle)>>,
+        state_changed: tokio::sync::Notify,
+    }
+
+    impl StrictServerState {
+        fn new(max_sessions: usize) -> Arc<Self> {
+            Arc::new(Self {
+                max_sessions,
+                pause_session_open: AtomicBool::new(false),
+                pause_direct_tcpip_open: AtomicBool::new(false),
+                reject_direct_tcpip: AtomicBool::new(false),
+                active_sessions: Mutex::new(HashSet::new()),
+                active_direct_tcpip: Mutex::new(HashSet::new()),
+                peak_active_sessions: std::sync::atomic::AtomicUsize::new(0),
+                rejected_opens: std::sync::atomic::AtomicUsize::new(0),
+                exec_started: std::sync::atomic::AtomicUsize::new(0),
+                pending_session_replies: Mutex::new(Vec::new()),
+                pending_direct_tcpip_replies: Mutex::new(Vec::new()),
+                open_exec_handles: Mutex::new(Vec::new()),
+                pending_barrier_execs: Mutex::new(Vec::new()),
+                state_changed: tokio::sync::Notify::new(),
+            })
+        }
+
+        fn release_session(&self, channel: ChannelId) {
+            self.active_sessions.lock().unwrap().remove(&channel);
+            self.open_exec_handles
+                .lock()
+                .unwrap()
+                .retain(|(id, _)| *id != channel);
+            self.state_changed.notify_waiters();
+        }
+
+        fn release_direct_tcpip(&self, channel: ChannelId) {
+            self.active_direct_tcpip.lock().unwrap().remove(&channel);
+            self.state_changed.notify_waiters();
+        }
+
+        fn active_session_count(&self) -> usize {
+            self.active_sessions.lock().unwrap().len()
+        }
+
+        fn active_direct_tcpip_count(&self) -> usize {
+            self.active_direct_tcpip.lock().unwrap().len()
+        }
+
+        fn peak_sessions(&self) -> usize {
+            self.peak_active_sessions.load(Ordering::SeqCst)
+        }
+
+        fn rejected_count(&self) -> usize {
+            self.rejected_opens.load(Ordering::SeqCst)
+        }
+
+        async fn wait_until(&self, mut pred: impl FnMut(&Self) -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let notified = self.state_changed.notified();
+                    if pred(self) {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("timed out waiting for expected SSH server state");
+        }
+
+        async fn release_pending_session_opens(&self) -> usize {
+            let replies = std::mem::take(&mut *self.pending_session_replies.lock().unwrap());
+            let count = replies.len();
+            for reply in replies {
+                reply.accept().await;
+            }
+            self.state_changed.notify_waiters();
+            count
+        }
+
+        async fn release_pending_direct_tcpip_opens(&self) -> usize {
+            let replies = std::mem::take(&mut *self.pending_direct_tcpip_replies.lock().unwrap());
+            let count = replies.len();
+            for reply in replies {
+                reply.accept().await;
+            }
+            self.state_changed.notify_waiters();
+            count
+        }
+
+        async fn finish_barrier_execs(&self) -> usize {
+            let pending = std::mem::take(&mut *self.pending_barrier_execs.lock().unwrap());
+            let count = pending.len();
+            for (channel, payload, handle) in pending {
+                let _ = handle.data(channel, payload).await;
+                let _ = handle.exit_status_request(channel, 0).await;
+                let _ = handle.eof(channel).await;
+                self.release_session(channel);
+                let _ = handle.close(channel).await;
+            }
+            count
+        }
+
+        async fn server_close_open_execs(&self) -> usize {
+            let handles = std::mem::take(&mut *self.open_exec_handles.lock().unwrap());
+            let count = handles.len();
+            for (channel, handle) in handles {
+                let _ = handle.eof(channel).await;
+                self.release_session(channel);
+                let _ = handle.close(channel).await;
+            }
+            count
+        }
+    }
+
+    #[derive(Clone)]
+    struct StrictMaxSessionsHandler {
+        state: Arc<StrictServerState>,
+        echo_channels: HashSet<ChannelId>,
+    }
+
+    impl server::Handler for StrictMaxSessionsHandler {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<Msg>,
+            reply: server::ChannelOpenHandle,
+            _session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            let id = channel.id();
+            let accepted = {
+                let mut active = self.state.active_sessions.lock().unwrap();
+                if active.len() >= self.state.max_sessions {
+                    self.state.rejected_opens.fetch_add(1, Ordering::SeqCst);
+                    false
+                } else {
+                    active.insert(id);
+                    let len = active.len();
+                    self.state
+                        .peak_active_sessions
+                        .fetch_max(len, Ordering::SeqCst);
+                    true
+                }
+            };
+            self.state.state_changed.notify_waiters();
+
+            if !accepted {
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            }
+
+            if self.state.pause_session_open.load(Ordering::SeqCst) {
+                self.state
+                    .pending_session_replies
+                    .lock()
+                    .unwrap()
+                    .push(reply);
+                self.state.state_changed.notify_waiters();
+            } else {
+                reply.accept().await;
+            }
+            Ok(())
+        }
+
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: Channel<Msg>,
+            _host_to_connect: &str,
+            _port_to_connect: u32,
+            _originator_address: &str,
+            _originator_port: u32,
+            reply: server::ChannelOpenHandle,
+            _session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            if self.state.reject_direct_tcpip.load(Ordering::SeqCst) {
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            }
+            let id = channel.id();
+            self.state.active_direct_tcpip.lock().unwrap().insert(id);
+            self.echo_channels.insert(id);
+            self.state.state_changed.notify_waiters();
+
+            if self.state.pause_direct_tcpip_open.load(Ordering::SeqCst) {
+                self.state
+                    .pending_direct_tcpip_replies
+                    .lock()
+                    .unwrap()
+                    .push(reply);
+                self.state.state_changed.notify_waiters();
+            } else {
+                reply.accept().await;
+            }
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            let cmd = String::from_utf8_lossy(data).into_owned();
+            if cmd == "reject" {
+                // Match OpenSSH: send CHANNEL_FAILURE without closing the session channel.
+                session.channel_failure(channel)?;
+                self.state.exec_started.fetch_add(1, Ordering::SeqCst);
+                self.state.state_changed.notify_waiters();
+                return Ok(());
+            }
+            session.channel_success(channel)?;
+            if cmd == "hang" {
+                self.state
+                    .open_exec_handles
+                    .lock()
+                    .unwrap()
+                    .push((channel, session.handle()));
+                self.state.exec_started.fetch_add(1, Ordering::SeqCst);
+                self.state.state_changed.notify_waiters();
+                return Ok(());
+            }
+            if cmd == "echo-stream" || cmd.starts_with("if command -v python3") {
+                self.echo_channels.insert(channel);
+                self.state
+                    .open_exec_handles
+                    .lock()
+                    .unwrap()
+                    .push((channel, session.handle()));
+                self.state.exec_started.fetch_add(1, Ordering::SeqCst);
+                self.state.state_changed.notify_waiters();
+                return Ok(());
+            }
+            if cmd.starts_with("barrier:") {
+                self.state.pending_barrier_execs.lock().unwrap().push((
+                    channel,
+                    data.to_vec(),
+                    session.handle(),
+                ));
+                self.state.exec_started.fetch_add(1, Ordering::SeqCst);
+                self.state.state_changed.notify_waiters();
+                return Ok(());
+            }
+
+            // Short-lived exec: complete synchronously inside the server loop
+            // and free the server slot before reading any subsequent CHANNEL_OPEN.
+            session.data(channel, data.to_vec())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            self.state.release_session(channel);
+            session.close(channel)?;
+            self.state.exec_started.fetch_add(1, Ordering::SeqCst);
+            self.state.state_changed.notify_waiters();
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            if self.echo_channels.contains(&channel) {
+                session.data(channel, data.to_vec())?;
+            }
+            Ok(())
+        }
+
+        async fn channel_close(
+            &mut self,
+            channel: ChannelId,
+            _session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            self.echo_channels.remove(&channel);
+            self.state.release_session(channel);
+            self.state.release_direct_tcpip(channel);
+            Ok(())
+        }
+    }
+
+    async fn spawn_strict_host(max_sessions: usize) -> (Target, Arc<StrictServerState>) {
+        let state = StrictServerState::new(max_sessions);
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let handler = StrictMaxSessionsHandler {
+                    state: Arc::clone(&accept_state),
+                    echo_channels: HashSet::new(),
+                };
+                let cfg = Arc::clone(&config);
+                tokio::spawn(async move {
+                    if let Ok(session) = server::run_stream(cfg, socket, handler).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+        (
+            Target {
+                host: "127.0.0.1".into(),
+                port,
+                username: "kite".into(),
+            },
+            state,
+        )
+    }
+
+    async fn wait_for_full_permits(session: &Session) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.session_slots.available_permits() != MAX_SESSION_CHANNELS
+                || session.stream_slots.available_permits() != MAX_COMMAND_STREAMS
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for all session/stream permits to be released");
+    }
+
+    #[tokio::test]
+    async fn cancelled_channel_open_session_closes_channel_and_frees_server_slot() {
+        // Strict cap well below the number of cancelled opens we will run.
+        let (target, server) = spawn_strict_host(4).await;
+        server.pause_session_open.store(true, Ordering::SeqCst);
+        let session = Arc::new(
+            Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                .await
+                .unwrap(),
+        );
+
+        // Alternate cancelling `exec` and `open_command` while CHANNEL_OPEN is
+        // in flight awaiting server confirmation (3x MaxSessions iterations).
+        for i in 0..12 {
+            let s = Arc::clone(&session);
+            let task = tokio::spawn(async move {
+                if i % 2 == 0 {
+                    let _ = s.exec("echo delayed", b"").await;
+                } else {
+                    let _ = s.open_command("echo delayed").await;
+                }
+            });
+
+            // Wait until server has received SSH_MSG_CHANNEL_OPEN and allocated a slot.
+            server
+                .wait_until(|st| st.pending_session_replies.lock().unwrap().len() == 1)
+                .await;
+            assert_eq!(server.active_session_count(), 1);
+
+            // Abort caller BEFORE server sends CHANNEL_OPEN_CONFIRMATION.
+            task.abort();
+            let _ = task.await;
+
+            // Now let the server confirm the abandoned open; client's uncancellable
+            // open task must immediately send SSH_MSG_CHANNEL_CLOSE and free the slot.
+            assert_eq!(server.release_pending_session_opens().await, 1);
+            server.wait_until(|st| st.active_session_count() == 0).await;
+            wait_for_full_permits(&session).await;
+        }
+
+        server.pause_session_open.store(false, Ordering::SeqCst);
+        let out = session.exec("echo after-cancels", b"").await.unwrap();
+        assert_eq!(out.stdout, b"echo after-cancels");
+        assert_eq!(out.exit_status, Some(0));
+        assert_eq!(server.active_session_count(), 0);
+        assert_eq!(server.rejected_count(), 0);
+        wait_for_full_permits(&session).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_channel_open_direct_tcpip_closes_channel_without_leaking() {
+        let (target, server) = spawn_strict_host(4).await;
+        server.pause_direct_tcpip_open.store(true, Ordering::SeqCst);
+        let session = Arc::new(
+            Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                .await
+                .unwrap(),
+        );
+
+        for _ in 0..6 {
+            let s = Arc::clone(&session);
+            let task = tokio::spawn(async move {
+                let _ = s.open_tunnel("127.0.0.1", 8080).await;
+            });
+
+            server
+                .wait_until(|st| st.pending_direct_tcpip_replies.lock().unwrap().len() == 1)
+                .await;
+            assert_eq!(server.active_direct_tcpip_count(), 1);
+
+            task.abort();
+            let _ = task.await;
+
+            assert_eq!(server.release_pending_direct_tcpip_opens().await, 1);
+            server
+                .wait_until(|st| st.active_direct_tcpip_count() == 0)
+                .await;
+        }
+        assert_eq!(server.active_direct_tcpip_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_timed_out_after_open_closes_channel_and_frees_slot() {
+        let (target, server) = spawn_strict_host(4).await;
+        let session = Arc::new(
+            Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                .await
+                .unwrap(),
+        );
+
+        // 1. Timeout mid-exec_inner closes channel and frees server slot.
+        let err = session
+            .exec_with_timeout("hang", b"", Duration::from_millis(40))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SshError::Timeout("executing command")));
+        server.wait_until(|st| st.active_session_count() == 0).await;
+        wait_for_full_permits(&session).await;
+
+        // 2. Repeated hard-aborts mid-exec_inner well beyond MaxSessions = 4.
+        for expected in 2..=11 {
+            let s = Arc::clone(&session);
+            let task = tokio::spawn(async move {
+                let _ = s.exec("hang", b"").await;
+            });
+            server
+                .wait_until(|st| st.exec_started.load(Ordering::SeqCst) >= expected)
+                .await;
+            assert_eq!(server.active_session_count(), 1);
+
+            task.abort();
+            let _ = task.await;
+
+            server.wait_until(|st| st.active_session_count() == 0).await;
+            wait_for_full_permits(&session).await;
+        }
+
+        // 3. Repeated open_command drops (including dropping outside a Tokio runtime)
+        //    always send SSH_MSG_CHANNEL_CLOSE and never panic or leak slots.
+        for i in 0..10 {
+            let stream = session.open_command("hang").await.unwrap();
+            server
+                .wait_until(|st| st.open_exec_handles.lock().unwrap().len() == 1)
+                .await;
+            if i == 0 {
+                // Drop on a plain OS thread with no current Tokio runtime context.
+                std::thread::spawn(move || drop(stream))
+                    .join()
+                    .expect("dropping ByteStream outside Tokio runtime must not panic");
+            } else {
+                drop(stream);
+            }
+            server.wait_until(|st| st.active_session_count() == 0).await;
+            wait_for_full_permits(&session).await;
+        }
+
+        let out = session.exec("echo healthy", b"").await.unwrap();
+        assert_eq!(out.stdout, b"echo healthy");
+        assert_eq!(server.rejected_count(), 0);
+        assert_eq!(server.active_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn exec_rejected_channel_failure_closes_channel_and_frees_slot() {
+        use tokio::io::AsyncReadExt;
+
+        let (target, server) = spawn_strict_host(4).await;
+        let session = Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+            .await
+            .unwrap();
+
+        // 1. exec() receives ChannelMsg::Failure without server-side close;
+        //    client must send SSH_MSG_CHANNEL_CLOSE every time.
+        for _ in 0..12 {
+            let err = session.exec("reject", b"").await.unwrap_err();
+            assert!(matches!(err, SshError::ExecRejected));
+            server.wait_until(|st| st.active_session_count() == 0).await;
+            wait_for_full_permits(&session).await;
+        }
+
+        // 2. open_command() receiving ChannelMsg::Failure must return an I/O error
+        //    on read (never hang) and proactively close the channel + release permits.
+        let mut rejected_stream = session.open_command("reject").await.unwrap();
+        let mut buf = [0u8; 16];
+        let read_err = rejected_stream
+            .read(&mut buf)
+            .await
+            .expect_err("ChannelMsg::Failure on ByteStream must surface an error");
+        assert!(read_err.to_string().contains("refused"));
+        server.wait_until(|st| st.active_session_count() == 0).await;
+        wait_for_full_permits(&session).await;
+        drop(rejected_stream);
+
+        let out = session.exec("echo still-works", b"").await.unwrap();
+        assert_eq!(out.stdout, b"echo still-works");
+        assert_eq!(server.rejected_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn burst_exceeding_max_sessions_queues_without_administratively_prohibited() {
+        // Test against exact client session cap (8) as well as OpenSSH default (10).
+        for server_limit in [MAX_SESSION_CHANNELS, 10] {
+            let (target, server) = spawn_strict_host(server_limit).await;
+            let session = Arc::new(
+                Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                    .await
+                    .unwrap(),
+            );
+
+            // Launch 24 overlapping barrier execs (3x client cap, >2x OpenSSH MaxSessions 10).
+            let total = 24usize;
+            let mut tasks = Vec::with_capacity(total);
+            for i in 0..total {
+                let s = Arc::clone(&session);
+                tasks.push(tokio::spawn(async move {
+                    let cmd = format!("barrier:{i}");
+                    let out = s.exec(&cmd, b"").await.expect("queued exec must succeed");
+                    assert_eq!(out.stdout, cmd.as_bytes());
+                    assert_eq!(out.exit_status, Some(0));
+                }));
+            }
+
+            // Release batches deterministically until all 24 have executed.
+            let mut completed = 0usize;
+            while completed < total {
+                let expected_batch = (total - completed).min(MAX_SESSION_CHANNELS);
+                server
+                    .wait_until(|st| {
+                        st.pending_barrier_execs.lock().unwrap().len() >= expected_batch
+                    })
+                    .await;
+                assert!(
+                    server.active_session_count() <= MAX_SESSION_CHANNELS,
+                    "active sessions {} exceeded client cap {}",
+                    server.active_session_count(),
+                    MAX_SESSION_CHANNELS
+                );
+                completed += server.finish_barrier_execs().await;
+            }
+
+            for task in tasks {
+                task.await.unwrap();
+            }
+
+            assert_eq!(server.rejected_count(), 0);
+            assert!(server.peak_sessions() <= MAX_SESSION_CHANNELS);
+            assert_eq!(server.peak_sessions(), MAX_SESSION_CHANNELS);
+            assert_eq!(server.active_session_count(), 0);
+            wait_for_full_permits(&session).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_streams_do_not_starve_exec_and_release_on_drop_and_remote_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (target, server) = spawn_strict_host(10).await;
+        let session = Arc::new(
+            Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                .await
+                .unwrap(),
+        );
+
+        // Saturate all MAX_COMMAND_STREAMS (= 6) persistent open_command slots.
+        let mut streams = Vec::new();
+        for _ in 0..MAX_COMMAND_STREAMS {
+            streams.push(session.open_command("echo-stream").await.unwrap());
+        }
+        server
+            .wait_until(|st| st.active_session_count() == MAX_COMMAND_STREAMS)
+            .await;
+        assert_eq!(session.stream_slots.available_permits(), 0);
+        assert_eq!(
+            session.session_slots.available_permits(),
+            MAX_SESSION_CHANNELS - MAX_COMMAND_STREAMS
+        );
+
+        // Verify ByteStream read/write still functions properly on a live stream.
+        streams[0].write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        streams[0].read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+
+        // Run a burst of concurrent short execs while all stream_slots are held:
+        // they must succeed using the reserved exec slots without starving or deadlocking.
+        let mut exec_tasks = Vec::new();
+        for i in 0..10 {
+            let s = Arc::clone(&session);
+            exec_tasks.push(tokio::spawn(async move {
+                let cmd = format!("echo short-{i}");
+                let out = s.exec(&cmd, b"").await.unwrap();
+                assert_eq!(out.stdout, cmd.as_bytes());
+                assert_eq!(out.exit_status, Some(0));
+            }));
+        }
+        for task in exec_tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(server.rejected_count(), 0);
+
+        // A 7th open_command must queue behind stream_slots until one stream drops.
+        let s = Arc::clone(&session);
+        let queued_stream = tokio::spawn(async move { s.open_command("echo-stream").await });
+        // Drop one persistent stream -> closes its server channel and unblocks the 7th.
+        drop(streams.pop().unwrap());
+        let seventh = tokio::time::timeout(Duration::from_secs(5), queued_stream)
+            .await
+            .expect("queued open_command must unblock once a stream drops")
+            .unwrap()
+            .unwrap();
+        streams.push(seventh);
+        server
+            .wait_until(|st| {
+                st.active_session_count() == MAX_COMMAND_STREAMS
+                    && st.open_exec_handles.lock().unwrap().len() == MAX_COMMAND_STREAMS
+            })
+            .await;
+
+        // Simulate retained WriteHalf<ByteStream> after server closes remote channels:
+        // split all 6 streams and keep their WriteHalf alive while server closes them.
+        let retained_writers: Vec<_> = streams
+            .into_iter()
+            .map(|stream| {
+                let (_r, w) = tokio::io::split(stream);
+                w
+            })
+            .collect();
+        assert_eq!(server.server_close_open_execs().await, MAX_COMMAND_STREAMS);
+        // HostKeyHandler::channel_close must release permits immediately even
+        // though retained_writers has not been dropped yet.
+        wait_for_full_permits(&session).await;
+
+        // Opening a fresh stream and running exec succeeds while old WriteHalfs exist.
+        let fresh = session.open_command("echo-stream").await.unwrap();
+        let out = session.exec("echo post-remote-close", b"").await.unwrap();
+        assert_eq!(out.stdout, b"echo post-remote-close");
+
+        // Dropping retained_writers afterwards must be a safe no-op (no double release).
+        drop(retained_writers);
+        drop(fresh);
+        server.wait_until(|st| st.active_session_count() == 0).await;
+        wait_for_full_permits(&session).await;
+        assert_eq!(server.rejected_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn open_tunnel_fallback_tracks_permits_and_disconnect_wakes_waiters() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (target, server) = spawn_strict_host(10).await;
+        server.reject_direct_tcpip.store(true, Ordering::SeqCst);
+        let session = Arc::new(
+            Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                .await
+                .unwrap(),
+        );
+
+        // Tailscale-style fallback opens a session channel and holds both permits.
+        let mut tunnel = session.open_tunnel("127.0.0.1", 49940).await.unwrap();
+        server.wait_until(|st| st.active_session_count() == 1).await;
+        assert_eq!(
+            session.session_slots.available_permits(),
+            MAX_SESSION_CHANNELS - 1
+        );
+        assert_eq!(
+            session.stream_slots.available_permits(),
+            MAX_COMMAND_STREAMS - 1
+        );
+
+        tunnel.write_all(b"hi").await.unwrap();
+        let mut buf = [0u8; 2];
+        tunnel.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+
+        drop(tunnel);
+        server.wait_until(|st| st.active_session_count() == 0).await;
+        wait_for_full_permits(&session).await;
+
+        // Saturate stream_slots, start a waiter, then close the SSH session:
+        // the waiter must wake immediately with Disconnect instead of waiting 15s.
+        let mut streams = Vec::new();
+        for _ in 0..MAX_COMMAND_STREAMS {
+            streams.push(session.open_command("hang").await.unwrap());
+        }
+        let s = Arc::clone(&session);
+        let waiter = tokio::spawn(async move { s.open_command("hang").await });
+        tokio::task::yield_now().await;
+        session.close().await.unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("disconnect must wake blocked semaphore waiters immediately")
+            .unwrap()
+            .err()
+            .expect("open_command on closed session must fail");
+        assert!(matches!(err, SshError::Protocol(_)));
+        drop(streams);
     }
 
     #[tokio::test]
