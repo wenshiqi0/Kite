@@ -1,10 +1,5 @@
 import SwiftUI
 
-struct SessionHandoffTarget: Identifiable, Equatable {
-    let source: WorkspaceSessionKey
-    var id: WorkspaceSessionKey { source }
-}
-
 enum SessionHandoffFormLogic {
     static func connectedHosts(in snapshot: CoreSnapshot?) -> [HostRecord] {
         guard let snapshot else { return [] }
@@ -38,11 +33,12 @@ enum SessionHandoffFormLogic {
     }
 }
 
-struct SessionHandoffSheet: View {
+struct SessionHandoffPage: View {
     @Bindable var model: ClientModel
     let source: WorkspaceSessionKey
+    let onBack: () -> Void
     let onCompleted: () -> Void
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.workspacePageActive) private var active
 
     @State private var activeSource: WorkspaceSessionKey
     @State private var loadGeneration: UInt64 = 0
@@ -58,9 +54,10 @@ struct SessionHandoffSheet: View {
     @State private var submitFailed = false
     @State private var confirmSendNow = false
 
-    init(model: ClientModel, source: WorkspaceSessionKey, onCompleted: @escaping () -> Void) {
+    init(model: ClientModel, source: WorkspaceSessionKey, onBack: @escaping () -> Void, onCompleted: @escaping () -> Void) {
         self.model = model
         self.source = source
+        self.onBack = onBack
         self.onCompleted = onCompleted
         _activeSource = State(initialValue: source)
     }
@@ -78,82 +75,60 @@ struct SessionHandoffSheet: View {
     }
 
     private var canSubmit: Bool {
-        !loading
+        active
+            && !loading
             && !submitting
             && !model.busy
             && brief != nil
             && !targetHost.isEmpty
             && !targetProvider.isEmpty
-            && !availableProviders.isEmpty
+            && availableProviders.contains { $0.id == targetProvider }
             && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Label(tr("session_handoff_title"), systemImage: "arrow.right.arrow.left.circle")
-                    .font(.headline)
-                Spacer()
-                if loading || submitting {
-                    ProgressView().controlSize(.small)
-                }
-            }
-
-            if loading && brief == nil {
-                VStack(spacing: 10) {
-                    ProgressView(tr("session_handoff_loading"))
-                }
-                .frame(maxWidth: .infinity, minHeight: 220)
-            } else if loadFailed && brief == nil {
-                VStack(spacing: 12) {
-                    Text(tr("session_handoff_load_failed"))
-                        .font(.callout)
-                        .foregroundStyle(Color.orange)
-                        .multilineTextAlignment(.center)
-                    Button(tr("retry")) { Task { await loadBrief() } }
-                        .buttonStyle(.borderedProminent)
-                }
-                .frame(maxWidth: .infinity, minHeight: 220)
-            } else if let brief {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        sourceSummaryCard(brief)
-                        targetConfigurationSection
+        WorkspaceDetailPage(title: tr("session_handoff_title"),
+                            backLabel: tr(confirmSendNow ? "cancel" : "workspace_back"),
+                            backEnabled: !submitting, onBack: close) {
+            VStack(alignment: .leading, spacing: 0) {
+                Group {
+                    if loading && brief == nil {
+                        ProgressView(tr("session_handoff_loading"))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if loadFailed && brief == nil {
+                        VStack(spacing: 12) {
+                            Text(tr("session_handoff_load_failed"))
+                                .font(.callout)
+                                .foregroundStyle(Color.orange)
+                                .multilineTextAlignment(.center)
+                            Button(tr("retry")) { Task { await loadBrief() } }
+                                .buttonStyle(.borderedProminent)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let brief {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                sourceSummaryCard(brief)
+                                targetConfigurationSection
+                            }
+                            .padding(16)
+                        }
+                        .disabled(confirmSendNow)
                     }
-                    .padding(.trailing, 4)
                 }
-                .frame(maxHeight: 460)
-            }
-
-            if submitFailed {
-                Text(tr("session_handoff_failed"))
-                    .font(.caption)
-                    .foregroundStyle(Color.orange)
-            }
-
-            HStack(spacing: 8) {
-                Button(tr("cancel")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(submitting)
-                Spacer()
-                Button(tr("session_handoff_send_now")) {
-                    confirmSendNow = true
+                .frame(maxHeight: .infinity)
+                Divider().overlay(SessionIslandStyle.border)
+                VStack(alignment: .leading, spacing: 8) {
+                    if submitFailed {
+                        Text(tr("session_handoff_failed")).font(.caption).foregroundStyle(Color.orange)
+                    }
+                    if confirmSendNow { sendConfirmation }
+                    else { actions }
                 }
-                .buttonStyle(.bordered)
-                .disabled(!canSubmit)
-                .accessibilityIdentifier("session-handoff-send-now")
-
-                Button(tr("session_handoff_create_draft")) {
-                    Task { await execute(sendImmediately: false) }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!canSubmit)
-                .accessibilityIdentifier("session-handoff-create-draft")
+                .padding(12)
             }
         }
-        .padding(20)
-        .frame(width: 540)
-        .interactiveDismissDisabled(submitting)
+        .accessibilityIdentifier("workspace-session-handoff-page")
         .onChange(of: source, initial: true) { old, next in
             activeSource = next
             if old != next {
@@ -163,7 +138,8 @@ struct SessionHandoffSheet: View {
                 submitFailed = false
             }
         }
-        .task(id: source) {
+        .task(id: active ? source : nil) {
+            guard active, brief == nil else { return }
             activeSource = source
             await loadBrief()
         }
@@ -180,14 +156,50 @@ struct SessionHandoffSheet: View {
         .onChange(of: availableProviders.map(\.id)) { _, _ in
             syncProviderSelection()
         }
-        .alert(tr("session_handoff_send_confirm_title"), isPresented: $confirmSendNow) {
-            Button(tr("cancel"), role: .cancel) {}
-            Button(tr("session_handoff_send_now")) {
-                Task { await execute(sendImmediately: true) }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 8) {
+            Button(tr("cancel"), action: close).disabled(submitting)
+            Spacer()
+            if submitting { ProgressView().controlSize(.small) }
+            Button(tr("session_handoff_send_now")) { confirmSendNow = true }
+                .disabled(!canSubmit)
+                .accessibilityIdentifier("session-handoff-send-now")
+            Button(tr("session_handoff_create_draft")) {
+                Task { await execute(sendImmediately: false) }
             }
-        } message: {
-            Text(tr("session_handoff_send_confirm_message"))
+            .buttonStyle(.borderedProminent)
+            .disabled(!canSubmit)
+            .accessibilityIdentifier("session-handoff-create-draft")
         }
+    }
+
+    private var sendConfirmation: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(tr("session_handoff_send_confirm_title")).font(.callout.weight(.semibold))
+            Text(tr("session_handoff_send_confirm_message"))
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button(tr("cancel"), action: close).disabled(submitting)
+                if submitting { ProgressView().controlSize(.small) }
+                Button(tr("session_handoff_send_now")) {
+                    Task { await execute(sendImmediately: true) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSubmit)
+                .accessibilityIdentifier("session-handoff-send-confirm")
+            }
+        }
+        .padding(10)
+        .background(SessionIslandStyle.card, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func close() {
+        guard !submitting else { return }
+        if confirmSendNow { confirmSendNow = false }
+        else { onBack() }
     }
 
     private func sourceSummaryCard(_ brief: SessionHandoffBriefInfo) -> some View {
@@ -275,7 +287,8 @@ struct SessionHandoffSheet: View {
                 .disabled(submitting)
 
                 if !targetHost.isEmpty {
-                    WorktreePickerSection(model: model, hostId: targetHost, selectedCwd: $targetCwd)
+                    WorktreePickerSection(model: model, hostId: targetHost, selectedCwd: $targetCwd, collapsible: true)
+                        .id(targetHost)
                         .disabled(submitting)
                 }
             }
@@ -309,7 +322,7 @@ struct SessionHandoffSheet: View {
 
     private func loadBrief() async {
         let requestSource = source
-        guard activeSource == requestSource else { return }
+        guard active, activeSource == requestSource else { return }
         loadGeneration &+= 1
         let generation = loadGeneration
         loading = true
@@ -346,8 +359,8 @@ struct SessionHandoffSheet: View {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedTitle = targetTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedCwd = targetCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard activeSource == requestSource,
-              !submitting,
+        guard activeSource == requestSource, canSubmit,
+              !sendImmediately || confirmSendNow,
               !targetHost.isEmpty,
               !targetProvider.isEmpty,
               !trimmedPrompt.isEmpty else { return }
@@ -367,7 +380,6 @@ struct SessionHandoffSheet: View {
         do {
             _ = try await model.executeSessionHandoff(request: request)
             onCompleted()
-            dismiss()
         } catch is CancellationError {
             return
         } catch {

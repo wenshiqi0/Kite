@@ -1,0 +1,15 @@
+"table_expand" = "查看完整表格";
+"table_title" = "表格";
+"table_dimensions" = "%1$ld 行 · %2$ld 列";
+"table_copy" = "复制表格";
+"copy_code" = "复制代码";
+"copy_all_text" = "复制全文";
+"clear_search" = "清除搜索";
+"skills_empty" = "暂无可用技能";
+"skills_no_match" = "没有匹配的技能";
+"tool_mcp_action" = "调用外部工具";
+"tool_desktop_screenshot" = "获取桌面截图";
+"tool_desktop_click" = "点击桌面";
+"tool_desktop_input" = "桌面输入";
+"tool_desktop_status" = "查看桌面状态";
+"tool_failed_status" = "调用失败";

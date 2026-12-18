@@ -387,15 +387,17 @@ final class InboxAndHandoffTests: XCTestCase {
         model.accept(try core.snapshot())
 
         let size = NSSize(width: 224, height: 320)
+        var observedFilter: InboxFilter?
         func page(_ filter: InboxFilter? = nil) -> some View {
             let onOpen: (WorkspaceSessionKey, String?) -> Void = { _, _ in
                 XCTFail("Rendering the Inbox opened a session")
             }
+            let onFilterChange: (InboxFilter) -> Void = { observedFilter = $0 }
             return Group {
                 if let filter {
-                    InboxView(model: model, initialFilter: filter, onOpenSession: onOpen)
+                    InboxView(model: model, initialFilter: filter, onFilterChange: onFilterChange, onOpenSession: onOpen)
                 } else {
-                    InboxView(model: model, onOpenSession: onOpen)
+                    InboxView(model: model, onFilterChange: onFilterChange, onOpenSession: onOpen)
                 }
             }
             .id(filter)
@@ -426,22 +428,22 @@ final class InboxAndHandoffTests: XCTestCase {
         }
 
         try await Task.sleep(for: .milliseconds(50))
-        let openedByDefault = try renderedPage()
+        XCTAssertEqual(observedFilter, .pending, "An Inbox with only unread notices must open on Pending")
         for filter in InboxFilter.allCases {
+            observedFilter = nil
             view.rootView = page(filter)
             try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(observedFilter, filter)
             let png = try renderedPage()
-            if filter == .pending {
-                XCTAssertEqual(openedByDefault, png, "An Inbox with only unread notices must open on Pending")
-            }
             let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
             attachment.name = "compact-inbox-\(filter.id)"
             attachment.lifetime = .keepAlways
             add(attachment)
         }
+        observedFilter = nil
         view.rootView = page()
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(try renderedPage(), openedByDefault, "Reopening the Inbox must return to Pending")
+        XCTAssertEqual(observedFilter, .pending, "Reopening after visiting All must return to Pending")
         XCTAssertEqual(model.pendingActionCount, 0)
         XCTAssertEqual(model.unreadCount, 1)
         XCTAssertEqual(core.notifications(), notices)
@@ -450,6 +452,19 @@ final class InboxAndHandoffTests: XCTestCase {
 
         let projection = InboxFilterProjection(pendingActions: model.pendingActions, notices: model.notifications)
         XCTAssertEqual(InboxFilter.allCases.map { projection.rows(for: $0).count }, [0, 1, 200])
+
+        var readNotices = notices
+        readNotices[0].read = true
+        core.setNotices(readNotices)
+        model.accept(try core.snapshot())
+        view.rootView = page(.all)
+        try await Task.sleep(for: .milliseconds(50))
+        observedFilter = nil
+        view.rootView = page()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(model.unreadCount, 0)
+        XCTAssertEqual(observedFilter, .pending, "An Inbox with no unread notices must open on Pending")
+        XCTAssertTrue(core.calls.isEmpty)
         try await verifyInboxFilterClicks(projection, width: size.width, in: window)
     }
 

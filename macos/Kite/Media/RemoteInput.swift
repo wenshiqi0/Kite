@@ -26,11 +26,25 @@ struct VideoGeometry {
 final class RemoteInput {
     var handle: UInt64 = 0
     var enabled = false { didSet { if !enabled { cancel() } } }
+    private(set) var generation: UInt64 = 0
+    private let sendKey: (UInt64, Int16, Bool, UInt8) -> Bool
+    private let releaseInput: (UInt64) -> Void
+    private var heldModifiers: [Int16: UInt8] = [:]
     private var position: (Int16, Int16, Int16, Int16)?
     private var wheel = CGPoint.zero
     private var committed = ""
     private var motionWork: DispatchWorkItem?
     private var textWork: DispatchWorkItem?
+
+    init(
+        sendKey: @escaping (UInt64, Int16, Bool, UInt8) -> Bool = { handle, key, down, modifiers in
+            kite_apple_media_key(handle, key, down ? 1 : 0, modifiers) != 0
+        },
+        releaseInput: @escaping (UInt64) -> Void = { kite_apple_media_release_input($0) }
+    ) {
+        self.sendKey = sendKey
+        self.releaseInput = releaseInput
+    }
 
     func move(_ point: CGPoint, source: CGSize) {
         guard enabled, source.width > 0, source.height > 0, source.width <= 32767, source.height <= 32767 else { return }
@@ -81,14 +95,44 @@ final class RemoteInput {
         guard enabled else { return }
         barrier(); _ = kite_apple_media_mouse_button(handle, button, down ? 1 : 0)
     }
-    func key(_ key: Int16, down: Bool, modifiers: UInt8) {
+    @discardableResult
+    func key(_ key: Int16, down: Bool, modifiers: UInt8) -> Bool {
+        guard enabled else { return false }
+        barrier()
+        return sendKey(handle, key, down, modifiers)
+    }
+    func modifier(_ key: Int16, down: Bool, mask: UInt8, modifiers: UInt8) {
+        if self.key(key, down: down, modifiers: modifiers) {
+            heldModifiers[key] = down ? mask : nil
+        }
+    }
+    func paste(_ platform: ClipboardPlatformInfo) {
         guard enabled else { return }
-        barrier(); _ = kite_apple_media_key(handle, key, down ? 1 : 0, modifiers)
+        barrier()
+        let held = heldModifiers.sorted { $0.key < $1.key }
+        // Suspend physical modifiers so the remote app receives the host's exact chord.
+        for (key, _) in held {
+            guard sendKey(handle, key, false, 0) else { cancel(); return }
+        }
+        let modifier: Int16 = platform == .macos ? 0x5B : 0xA2
+        let mask: UInt8 = platform == .macos ? 8 : 2
+        guard sendKey(handle, modifier, true, 0),
+              sendKey(handle, 0x56, true, mask),
+              sendKey(handle, 0x56, false, mask),
+              sendKey(handle, modifier, false, 0) else { cancel(); return }
+
+        var restored: UInt8 = 0
+        for (key, flag) in held {
+            restored |= flag
+            guard sendKey(handle, key, true, restored) else { cancel(); return }
+        }
     }
     func cancel() {
+        generation &+= 1
+        heldModifiers.removeAll()
         motionWork?.cancel(); textWork?.cancel()
         motionWork = nil; textWork = nil; position = nil; wheel = .zero; committed = ""
-        if handle != 0 { kite_apple_media_release_input(handle) }
+        if handle != 0 { releaseInput(handle) }
     }
 }
 
@@ -115,6 +159,9 @@ enum RemoteKeys {
         123: 0x25, 124: 0x27, 125: 0x28, 126: 0x26
     ]
     static let special: Set<UInt16> = [36, 48, 51, 53, 76, 114, 115, 116, 117, 119, 121, 123, 124, 125, 126, 122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111]
+    static func isPasteShortcut(_ event: NSEvent) -> Bool {
+        modifiers(event.modifierFlags) == 8 && event.charactersIgnoringModifiers?.lowercased() == "v"
+    }
     static func modifiers(_ flags: NSEvent.ModifierFlags) -> UInt8 {
         (flags.contains(.shift) ? 1 : 0) | (flags.contains(.control) ? 2 : 0) |
         (flags.contains(.option) ? 4 : 0) | (flags.contains(.command) ? 8 : 0)

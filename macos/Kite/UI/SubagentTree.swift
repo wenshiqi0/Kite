@@ -62,8 +62,8 @@ struct WorkflowStageSummaryView: View {
                     Text(pill.label)
                         .font(.caption2.weight(.medium).monospacedDigit())
                         .foregroundStyle(pill.color)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
                         .background(pill.color.opacity(0.14), in: Capsule())
                         .lineLimit(1)
                 }
@@ -159,6 +159,38 @@ extension SubagentInfo {
     }
 }
 
+struct SubagentTreeHeaderLabel: View {
+    let count: Int
+    let workflowSummary: WorkflowStageSummaryInfo?
+
+    private var countLabel: some View {
+        Text(String(format: tr("subagents_count"), count))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+    }
+
+    var body: some View {
+        if let workflowSummary, workflowSummary.total > 0 {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    countLabel
+                        .fixedSize(horizontal: true, vertical: false)
+                    WorkflowStageSummaryView(summary: workflowSummary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    countLabel
+                    WorkflowStageSummaryView(summary: workflowSummary)
+                }
+                .padding(.vertical, 4)
+            }
+        } else {
+            countLabel
+        }
+    }
+}
+
 struct SubagentTree: View {
     let model: ClientModel
     let agents: [SubagentInfo]
@@ -173,13 +205,9 @@ struct SubagentTree: View {
         if !agents.isEmpty || failed {
             DisclosureGroup(isExpanded: $expanded) {
                 AssociatedTaskRows(model: model, tasks: agents, failed: failed, connected: connected, inspect: inspect)
+                    .padding(.bottom, 4)
             } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(String(format: tr("subagents_count"), agents.count)).font(.caption).foregroundStyle(.secondary)
-                    if let workflowSummary, workflowSummary.total > 0 {
-                        WorkflowStageSummaryView(summary: workflowSummary)
-                    }
-                }
+                SubagentTreeHeaderLabel(count: agents.count, workflowSummary: workflowSummary)
             }.disclosureGroupStyle(FullWidthDisclosureStyle())
             .onChange(of: searching, initial: true) { _, value in expanded = value }
         }
@@ -270,16 +298,18 @@ private struct AssociatedTaskStatus: View {
     }
 }
 
-struct AssociatedTaskSheet: View {
+struct AssociatedTaskPage: View {
     let model: ClientModel
     let selection: AssociatedTaskSelection
+    let onBack: () -> Void
     let takeOver: (WorkspaceSessionKey) -> Void
-    @Environment(\.dismiss) private var dismiss
     @State private var childID: String?
 
-    init(model: ClientModel, selection: AssociatedTaskSelection, takeOver: @escaping (WorkspaceSessionKey) -> Void) {
+    init(model: ClientModel, selection: AssociatedTaskSelection, onBack: @escaping () -> Void,
+         takeOver: @escaping (WorkspaceSessionKey) -> Void) {
         self.model = model
         self.selection = selection
+        self.onBack = onBack
         self.takeOver = takeOver
         _childID = State(initialValue: selection.childID)
     }
@@ -287,73 +317,87 @@ struct AssociatedTaskSheet: View {
     var body: some View {
         let group = AssociatedTasks(parent: selection.parent, in: model.snapshot)
         let task = childID.flatMap { group?.task(id: $0) }
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                if childID != nil, selection.childID == nil {
-                    Button { childID = nil } label: { Image(systemName: "chevron.left").iconHitArea() }
-                        .buttonStyle(.borderless).help(tr("associated_tasks_title"))
-                        .accessibilityLabel(tr("associated_tasks_title"))
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(task?.associatedTaskTitle ?? tr("associated_tasks_title")).font(.headline).lineLimit(2)
-                    if let task, let group {
-                        let source = task.associatedTaskSource(machine: model.displayMachine(for: task))
-                        HStack(spacing: 6) {
-                            if !source.isEmpty { Text(source).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
-                            DelegationPolicyBadge(policy: task.delegationPolicy, inheritedFromParent: task.inheritedFromParent)
-                            AssociatedTaskStatus(status: task.status, available: task.isAvailable(parentConnected: group.connected),
-                                                 unreliable: group.failed && task.sessionId == nil)
+        let hasParentList = selection.childID == nil
+        return WorkspaceDetailPage(
+            title: task?.associatedTaskTitle ?? tr("associated_tasks_title"),
+            backLabel: tr(hasParentList && childID != nil ? "associated_tasks_title" : "workspace_back"),
+            onBack: back
+        ) {
+            ZStack(alignment: .topLeading) {
+                if hasParentList, let group {
+                    let listVisible = childID == nil
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let summary = group.workflowSummary, summary.total > 0 {
+                            WorkflowStageSummaryView(summary: summary)
                         }
-                        if let roleTag = task.associatedTaskRoleTag {
-                            Text(roleTag).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                AssociatedTaskRows(model: model, tasks: group.tasks, failed: group.failed, connected: group.connected) {
+                                    childID = $0
+                                }
+                            }
                         }
-                        if let executor = task.associatedTaskExecutor {
-                            Text(String(format: tr("associated_task_executor"), executor))
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    } else if let summary = group?.workflowSummary, summary.total > 0 {
-                        WorkflowStageSummaryView(summary: summary)
                     }
+                    .opacity(listVisible ? 1 : 0)
+                    .allowsHitTesting(listVisible)
+                    .accessibilityHidden(!listVisible)
+                    .disabled(!listVisible)
                 }
-                Spacer(minLength: 0)
-                if let task, task.takeoverTarget != nil {
-                    Button(tr("associated_take_over")) {
-                        if let target = AssociatedTasks(parent: selection.parent, in: model.snapshot)?.takeoverTarget(for: task.id) {
-                            takeOver(target)
+                if let task, let group {
+                    let scope = AssociatedTaskPreview.Scope(parent: selection.parent, childID: task.id, target: task.takeoverTarget)
+                    let canOpen = group.takeoverTarget(for: task.id) != nil && !model.busy
+                    VStack(alignment: .leading, spacing: 12) {
+                        taskMetadata(group, task: task)
+                        Divider().overlay(SessionIslandStyle.border)
+                        AssociatedTaskPreview(
+                            model: model, scope: scope,
+                            available: task.isAvailable(parentConnected: group.connected),
+                            working: task.status == "working" && !(group.failed && task.sessionId == nil),
+                            canOpenChildSession: canOpen,
+                            openChildSession: task.takeoverTarget == nil ? nil : { openTask(task.id) }
+                        ) {
+                            try await model.inspectTask(host: scope.parent.hostId,
+                                                        parent: scope.parent.sessionId, child: scope.childID)
                         }
-                    }.disabled(group?.takeoverTarget(for: task.id) == nil || model.busy)
-                        .accessibilityIdentifier("associated-task-takeover")
+                        .id(scope)
+                    }
+                } else if childID != nil || group == nil {
+                    Text(tr(childID == nil ? "subagents_unavailable" : "associated_task_history_unavailable"))
+                        .foregroundStyle(.secondary)
                 }
-                Button(tr("associated_task_close")) { dismiss() }
             }
-            if let task, let group {
-                let scope = AssociatedTaskPreview.Scope(parent: selection.parent, childID: task.id, target: task.takeoverTarget)
-                let canOpen = group.takeoverTarget(for: task.id) != nil && !model.busy
-                AssociatedTaskPreview(model: model, scope: scope, task: task,
-                                      available: task.isAvailable(parentConnected: group.connected),
-                                      unreliable: group.failed && task.sessionId == nil,
-                                      canOpenChildSession: canOpen,
-                                      openChildSession: task.takeoverTarget == nil ? nil : {
-                                          if let target = AssociatedTasks(parent: selection.parent, in: model.snapshot)?.takeoverTarget(for: task.id) {
-                                              takeOver(target)
-                                          }
-                                      })
-                    .id(scope)
-            } else if childID == nil, let group {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        AssociatedTaskRows(model: model, tasks: group.tasks, failed: group.failed, connected: group.connected) {
-                            childID = $0
-                        }
-                    }
-                }
-            } else {
-                Text(tr(childID == nil ? "subagents_unavailable" : "associated_task_history_unavailable"))
-                    .foregroundStyle(.secondary)
-                Spacer()
+            .padding(16)
+        }
+        .accessibilityIdentifier("workspace-associated-task-page")
+    }
+
+    private func back() {
+        if childID != nil && selection.childID == nil { childID = nil }
+        else { onBack() }
+    }
+
+    private func openTask(_ id: String) {
+        guard let target = AssociatedTasks(parent: selection.parent, in: model.snapshot)?.takeoverTarget(for: id) else { return }
+        takeOver(target)
+    }
+
+    private func taskMetadata(_ group: AssociatedTasks, task: SubagentInfo) -> some View {
+        let source = task.associatedTaskSource(machine: model.displayMachine(for: task))
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                if !source.isEmpty { Text(source).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                DelegationPolicyBadge(policy: task.delegationPolicy, inheritedFromParent: task.inheritedFromParent)
+                AssociatedTaskStatus(status: task.status, available: task.isAvailable(parentConnected: group.connected),
+                                     unreliable: group.failed && task.sessionId == nil)
+            }
+            if let roleTag = task.associatedTaskRoleTag {
+                Text(roleTag).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            if let executor = task.associatedTaskExecutor {
+                Text(String(format: tr("associated_task_executor"), executor))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }
-        .padding(20).frame(width: WorkspaceView.sheetWidth, height: 360)
     }
 }
 
@@ -375,14 +419,15 @@ struct AssociatedTaskHistory {
     }
 }
 
-private struct AssociatedTaskPreview: View {
+struct AssociatedTaskPreview: View {
     let model: ClientModel
     let scope: Scope
-    let task: SubagentInfo
     let available: Bool
-    let unreliable: Bool
+    let working: Bool
     var canOpenChildSession = false
     var openChildSession: (() -> Void)? = nil
+    let load: () async throws -> SubagentInspectionInfo?
+    @Environment(\.workspacePageActive) private var active
     @State private var history = AssociatedTaskHistory()
     @State private var refresh: UInt64 = 0
     @State private var completedRequest: Request?
@@ -406,14 +451,14 @@ private struct AssociatedTaskPreview: View {
 
     var body: some View {
         let request = Request(available: available, refresh: refresh)
-        let loading = available && completedRequest != request
+        let loading = active && available && completedRequest != request
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text(tr(history.hasOlder ? "associated_task_recent_history" : "associated_task_readonly_history"))
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if let openChildSession {
-                    Button(tr("associated_open_child_session"), action: openChildSession)
+                    Button(tr("associated_take_over"), action: openChildSession)
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(!canOpenChildSession)
@@ -423,7 +468,7 @@ private struct AssociatedTaskPreview: View {
                     ProgressView().controlSize(.small).accessibilityLabel(tr("associated_task_loading"))
                 }
                 Button {
-                    guard available, completedRequest == request, refresh == request.refresh else { return }
+                    guard active, available, completedRequest == request, refresh == request.refresh else { return }
                     refresh &+= 1
                 } label: {
                     Image(systemName: "arrow.clockwise").iconHitArea()
@@ -432,18 +477,17 @@ private struct AssociatedTaskPreview: View {
                 .help(tr("associated_task_refresh"))
                 .accessibilityLabel(tr("associated_task_refresh"))
                 .accessibilityIdentifier("associated-task-refresh")
-                .disabled(!available || loading)
+                .disabled(!active || !available || loading)
             }
             if !available || (!loading && history.failed) {
                 Text(tr(available && history.entries != nil ? "associated_task_refresh_failed" : "associated_task_history_unavailable"))
                     .font(.caption).foregroundStyle(.orange)
             }
             if let entries = history.entries, !entries.isEmpty {
-                let isWorking = available && !unreliable && task.status == "working"
                 let rows = entries.map { entry -> SubagentRow in
                     let rowWorking: Bool
                     if case .work(let group) = entry {
-                        rowWorking = isWorking && group.calls.contains { !$0.tool.complete }
+                        rowWorking = available && working && group.calls.contains { !$0.tool.complete }
                     } else {
                         rowWorking = false
                     }
@@ -452,7 +496,8 @@ private struct AssociatedTaskPreview: View {
                 ChatTranscriptViewport(
                     scope: ChatTranscriptScope(host: scope.parent.hostId, conversation: scope.childID),
                     rows: rows,
-                    contentInset: 0
+                    contentInset: 0,
+                    keyboardActive: active
                 ) { row, hold in
                     // Binary attachments and desktop controls are scoped to the selected workspace chat.
                     ChatEntryRow(model: model, entry: row.entry, context: nil,
@@ -463,7 +508,10 @@ private struct AssociatedTaskPreview: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task(id: request) { await loadHistory(request) }
+        .task(id: active ? request : nil) {
+            guard active, completedRequest != request else { return }
+            await loadHistory(request)
+        }
     }
 
     private func loadHistory(_ request: Request) async {
@@ -472,7 +520,7 @@ private struct AssociatedTaskPreview: View {
         guard request.available else { return }
         let inspection: SubagentInspectionInfo?
         do {
-            inspection = try await model.inspectTask(host: scope.parent.hostId, parent: scope.parent.sessionId, child: scope.childID)
+            inspection = try await load()
         } catch {
             inspection = nil
         }

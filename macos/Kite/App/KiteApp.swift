@@ -15,10 +15,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     let host = LocalHostModel()
     private var startup: Task<Void, Never>?
     private var clipboard: Task<Void, Never>?
+    private var networkMonitor: ConnectionNetworkMonitor<DefaultNetworkRoute>?
     private var workspace: SessionIslandController?
     private var desktopWindow: NSWindowController?
     private weak var workspaceBeforeDesktop: NSWindow?
-    private var controlRoomWindow: NSWindowController?
     private var hostWindow: NSWindowController?
     private var settingsWindow: NSWindowController?
     private var windowKeyObserver: NSObjectProtocol?
@@ -50,8 +50,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
         island.showCollapsed()
-        // These tasks belong to the app, so collapsing the island cannot
-        // cancel initialization, connection recovery or clipboard monitoring.
+        networkMonitor = .system { [weak model] available in
+            model?.networkChanged(available: available)
+        }
+        // Initialization, connection recovery, and clipboard monitoring belong to the app.
         startup = Task {
             await model.initialize()
             #if DEBUG
@@ -72,8 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             openDesktop: { [weak self] in self?.showDesktop() },
             openLocalHost: { [weak self] in self?.showLocalHost() },
             openSettings: { [weak self] in self?.showSettings() },
-            openDesktopOperate: { [weak self] in self?.showDesktopAndToggleOperate() },
-            openControlRoom: { [weak self] in self?.showControlRoom() }
+            openDesktopOperate: { [weak self] in self?.showDesktopAndToggleOperate() }
         ))
         workspace = island
         return island
@@ -146,11 +147,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc func showControlRoom() {
-        if controlRoomWindow == nil {
-            controlRoomWindow = makeWindow(title: tr("control_room_title"), name: "KiteControlRoom", size: NSSize(width: 700, height: 620),
-                                           content: ControlRoomView(model: model, showsCloseButton: false).preferredColorScheme(.dark))
-        }
-        show(controlRoomWindow)
+        sessionIsland().showWorkspace()
+        model.requestControlRoom()
     }
 
     @objc func showLocalHost() {
@@ -191,7 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if !NSApp.isActive { NSApp.activate() }
     }
 
-    private func installMainMenu() {
+    func installMainMenu() {
         let main = NSMenu()
         func addMenu(_ title: String) -> NSMenu {
             let item = NSMenuItem()
@@ -252,6 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        if desktopWindow?.window?.isKeyWindow == true { model.gainedFocus() }
         if workspace?.isWorkspaceFocused == true { model.workspaceVisibilityChanged() }
     }
 
@@ -269,6 +268,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NotificationCenter.default.removeObserver(windowKeyObserver)
             self.windowKeyObserver = nil
         }
+        networkMonitor?.stop()
+        networkMonitor = nil
         clipboard?.cancel()
         Task {
             await startup?.value

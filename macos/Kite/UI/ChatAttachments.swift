@@ -64,6 +64,47 @@ func chatAttachmentLinkIndex(_ url: URL, count: Int) -> Int? {
     return index
 }
 
+struct ChatAttachmentLinks {
+    let model: ClientModel
+    let files: [AttachmentInfo]
+    let target: Destination
+    let inspect: () -> Void
+}
+
+extension EnvironmentValues {
+    @Entry var chatAttachmentLinks: ChatAttachmentLinks? = nil
+}
+
+extension View {
+    @ViewBuilder
+    func chatAttachmentLinks(_ links: ChatAttachmentLinks?) -> some View {
+        if let links { modifier(ChatAttachmentLinkPreview(links: links)) }
+        else { self }
+    }
+}
+
+private struct ChatAttachmentLinkPreview: ViewModifier {
+    let links: ChatAttachmentLinks
+    @Environment(\.openURL) private var openURL
+    @Environment(\.openChatReadingPage) private var openPage
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.chatAttachmentLinks, links)
+            .environment(\.openURL, OpenURLAction { url in
+                guard url.scheme?.lowercased() == chatAttachmentLinkScheme else {
+                    openURL(url)
+                    return .handled
+                }
+                guard let index = chatAttachmentLinkIndex(url, count: links.files.count),
+                      links.model.destination == links.target else { return .discarded }
+                links.inspect()
+                openPage(ChatAttachmentPreview.page(model: links.model, file: links.files[index], target: links.target))
+                return .handled
+            })
+    }
+}
+
 struct ChatAttachmentContent: View {
     let model: ClientModel
     let files: [AttachmentInfo]
@@ -71,30 +112,18 @@ struct ChatAttachmentContent: View {
     var inlineMarkdown: String? = nil
     var streaming = false
     var expandedSpacing = false
-    @Environment(\.openURL) private var openURL
-    @State private var selected: ChatAttachmentSelection?
+    var inspect: () -> Void = {}
+    @Environment(\.openChatReadingPage) private var openPage
 
     var body: some View {
         let destination = model.destination
         let target = context == destination.conversation && !destination.conversation.isEmpty ? destination : nil
         Group {
             if let inlineMarkdown {
-                if let target {
-                    ChatMarkdown(source: inlineMarkdown, streaming: streaming,
-                                 allowsAttachmentLinks: true, expandedSpacing: expandedSpacing)
-                        .environment(\.openURL, OpenURLAction { url in
-                            guard url.scheme?.lowercased() == chatAttachmentLinkScheme else {
-                                openURL(url)
-                                return .handled
-                            }
-                            guard let index = chatAttachmentLinkIndex(url, count: files.count),
-                                  model.destination == target else { return .discarded }
-                            open(files[index], at: target)
-                            return .handled
-                        })
-                } else {
-                    ChatMarkdown(source: inlineMarkdown, streaming: streaming, expandedSpacing: expandedSpacing)
-                }
+                let links = target.map { ChatAttachmentLinks(model: model, files: files, target: $0, inspect: inspect) }
+                ChatMarkdown(source: inlineMarkdown, streaming: streaming, allowsAttachmentLinks: links != nil,
+                             expandedSpacing: expandedSpacing, inspect: inspect)
+                    .chatAttachmentLinks(links)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
@@ -114,8 +143,6 @@ struct ChatAttachmentContent: View {
                 }
             }
         }
-        .sheet(item: $selected) { selection in ChatAttachmentPreview(model: model, selection: selection) }
-        .onChange(of: target) { _, _ in selected = nil }
     }
 
     private var groups: [[AttachmentInfo]] {
@@ -147,7 +174,8 @@ struct ChatAttachmentContent: View {
 
     private func open(_ file: AttachmentInfo, at target: Destination) {
         guard model.destination == target else { return }
-        selected = ChatAttachmentSelection(file: file, target: target)
+        inspect()
+        openPage(ChatAttachmentPreview.page(model: model, file: file, target: target))
     }
 
     private func fileLabel(_ file: AttachmentInfo) -> some View {
@@ -167,12 +195,6 @@ struct ChatAttachmentContent: View {
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 7))
         .contentShape(Rectangle())
     }
-}
-
-private struct ChatAttachmentSelection: Identifiable {
-    let file: AttachmentInfo
-    let target: Destination
-    var id: String { file.id }
 }
 
 private struct ChatAttachmentThumbnail: View {
@@ -204,10 +226,19 @@ private struct ChatAttachmentThumbnail: View {
                 Button(action: open) {
                     GeometryReader { geometry in
                         if let image {
+                            let long = !square && image.height > 2 * image.width
                             Image(decorative: image, scale: 1).resizable()
-                                .aspectRatio(contentMode: square ? .fill : .fit)
-                                .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+                                .aspectRatio(contentMode: square || long ? .fill : .fit)
+                                .frame(width: geometry.size.width, height: geometry.size.height,
+                                       alignment: long ? .top : .center).clipped()
                                 .background(isSVGChatAttachment(file) ? Color.white : Color.clear)
+                                .overlay(alignment: .bottomTrailing) {
+                                    if long {
+                                        Image(systemName: "arrow.up.left.and.arrow.down.right").font(.caption)
+                                            .padding(6).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
+                                            .padding(6).accessibilityHidden(true)
+                                    }
+                                }
                         } else {
                             Label(file.name, systemImage: "photo").lineLimit(2).font(.caption)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -230,7 +261,7 @@ private struct ChatAttachmentThumbnail: View {
             do {
                 let data = try await Self.downloads.load {
                     guard model.destination == target else { throw CancellationError() }
-                    return try await model.loadChatAttachment(context: target.conversation, id: file.id)
+                    return try await model.loadChatAttachment(context: target.conversation, file: file)
                 }
                 let image = await decodeChatAttachmentImage(data, file: file, maxPixels: 720)
                 try Task.checkCancellation()
@@ -397,10 +428,10 @@ private final class ChatAttachmentMediaFile {
     deinit { try? FileManager.default.removeItem(at: directory) }
 }
 
-private struct ChatAttachmentPreview: View {
+struct ChatAttachmentPreview: View {
     let model: ClientModel
-    let selection: ChatAttachmentSelection
-    @Environment(\.dismiss) private var dismiss
+    let file: AttachmentInfo
+    let target: Destination
     @State private var state = LoadState.loading
     @State private var attempt = 0
     @State private var saveURL: URL?
@@ -414,26 +445,37 @@ private struct ChatAttachmentPreview: View {
         case image(CGImage, animation: Data?), text(ChatAttachmentText), media(ChatAttachmentMediaFile), unsupported, failed
     }
 
-    var body: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 8) {
-                Text(verbatim: selection.file.name).font(.headline).lineLimit(2).truncationMode(.middle)
-                Spacer(minLength: 4)
-                Button(tr("chat_attachment_save_as"), action: chooseSaveLocation)
-                    .disabled(saveURL != nil || bytes == nil)
-                Button(tr("chat_attachment_close")) { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-            Divider()
-            if model.destination == selection.target {
-                preview.frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            if saveFailed { Text(tr("chat_attachment_save_failed")).foregroundStyle(.orange).font(.callout) }
+    static func page(model: ClientModel, file: AttachmentInfo, target: Destination) -> ChatReadingPage {
+        let width: CGFloat? = switch ChatAttachmentKind(file) {
+        case .image, .video: 720
+        case .text: 620
+        default: nil
         }
-        .padding(14).frame(width: WorkspaceView.sheetWidth, height: 480)
-        .task(id: attempt) { await load() }
-        .task(id: saveURL) { await save() }
-        .onChange(of: model.destination) { _, newValue in
-            if newValue != selection.target { dismiss() }
+        return ChatReadingPage(title: file.name, preferredWidth: width) {
+            ChatAttachmentPreview(model: model, file: file, target: target)
+        }
+    }
+
+    var body: some View {
+        if model.destination == target {
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    if file.size > 0 {
+                        Label(ByteCountFormatter.string(fromByteCount: Int64(clamping: file.size), countStyle: .file),
+                              systemImage: ChatAttachmentKind(file).icon)
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    Button(action: chooseSaveLocation) {
+                        Label(tr("chat_attachment_save_as"), systemImage: "arrow.down.to.line")
+                    }.disabled(saveURL != nil || bytes == nil)
+                }
+                preview.frame(maxWidth: .infinity, maxHeight: .infinity)
+                if saveFailed { Text(tr("chat_attachment_save_failed")).foregroundStyle(.orange).font(.callout) }
+            }
+            .padding(16)
+            .task(id: attempt) { await load() }
+            .task(id: saveURL) { await save() }
         }
     }
 
@@ -450,8 +492,8 @@ private struct ChatAttachmentPreview: View {
         case .loaded(_, .unsupported):
             Label(tr("chat_attachment_unsupported"), systemImage: "doc").foregroundStyle(.secondary)
         case .loaded(_, .image(let image, let animation)):
-            ChatAttachmentImagePreview(image: image, name: selection.file.name,
-                                       svg: isSVGChatAttachment(selection.file), animation: animation)
+            ChatAttachmentImagePreview(image: image, name: file.name,
+                                       svg: isSVGChatAttachment(file), animation: animation)
         case .loaded(_, .text(let value)):
             if value.text.isEmpty {
                 Text(tr("chat_attachment_empty_text")).foregroundStyle(.secondary)
@@ -462,10 +504,13 @@ private struct ChatAttachmentPreview: View {
                         Text(verbatim: value.text).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .contentMargins(12, for: .scrollContent)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary).allowsHitTesting(false) }
                 }
             }
         case .loaded(_, .media(let file)):
-            ChatAttachmentMediaPreview(file: file, audio: ChatAttachmentKind(selection.file) == .audio)
+            ChatAttachmentMediaPreview(file: file, audio: ChatAttachmentKind(self.file) == .audio)
         }
     }
 
@@ -475,13 +520,11 @@ private struct ChatAttachmentPreview: View {
     }
 
     private func load() async {
-        let file = selection.file
-        let target = selection.target
         guard model.destination == target else { return }
         state = .loading
         saveFailed = false
         do {
-            let data = try await model.loadChatAttachment(context: target.conversation, id: file.id)
+            let data = try await model.loadChatAttachment(context: target.conversation, file: file)
             let content = try await prepare(data: data, file: file)
             try Task.checkCancellation()
             guard model.destination == target else { return }
@@ -520,22 +563,22 @@ private struct ChatAttachmentPreview: View {
     }
 
     private func chooseSaveLocation() {
-        guard model.destination == selection.target, bytes != nil, saveURL == nil else { return }
+        guard model.destination == target, bytes != nil, saveURL == nil else { return }
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = chatAttachmentSaveName(selection.file.name)
+        panel.nameFieldStringValue = chatAttachmentSaveName(file.name)
         panel.canCreateDirectories = true
-        if panel.runModal() == .OK, let url = panel.url, url.isFileURL, model.destination == selection.target {
+        if panel.runModal() == .OK, let url = panel.url, url.isFileURL, model.destination == target {
             saveFailed = false
             saveURL = url
         }
     }
 
     private func save() async {
-        guard let saveURL, let bytes, model.destination == selection.target else { return }
+        guard let saveURL, let bytes, model.destination == target else { return }
         var failed = false
         do { try await writeChatAttachment(bytes, to: saveURL) }
         catch { failed = true }
-        guard !Task.isCancelled, model.destination == selection.target else { return }
+        guard !Task.isCancelled, model.destination == target else { return }
         saveFailed = failed
         self.saveURL = nil
     }
@@ -591,16 +634,17 @@ private struct ChatAttachmentImagePreview: View {
 
 private struct ChatAttachmentAnimatedImage: NSViewRepresentable {
     let data: Data
+    @Environment(\.workspacePageActive) private var active
 
     func makeNSView(context: Context) -> NSImageView {
         let view = NSImageView()
         view.imageScaling = .scaleProportionallyUpOrDown
         view.image = NSImage(data: data)
-        view.animates = true
+        view.animates = active
         return view
     }
 
-    func updateNSView(_ view: NSImageView, context: Context) {}
+    func updateNSView(_ view: NSImageView, context: Context) { view.animates = active }
 
     static func dismantleNSView(_ view: NSImageView, coordinator: Void) {
         view.animates = false
@@ -610,6 +654,7 @@ private struct ChatAttachmentAnimatedImage: NSViewRepresentable {
 private struct ChatAttachmentMediaPreview: View {
     let file: ChatAttachmentMediaFile
     let audio: Bool
+    @Environment(\.workspacePageActive) private var active
     @State private var player: AVPlayer?
     @State private var loading = true
     @State private var failed = false
@@ -623,7 +668,7 @@ private struct ChatAttachmentMediaPreview: View {
                     Button(tr("retry")) { attempt += 1 }
                 }
             } else if let player, let item = player.currentItem {
-                ChatAttachmentPlayerView(player: player)
+                ChatAttachmentPlayerView(player: active ? player : nil)
                     .frame(height: audio ? 72 : nil)
                     .overlay { if loading { ProgressView().controlSize(.small) } }
                     .onReceive(item.publisher(for: \.status).receive(on: RunLoop.main)) { status in
@@ -645,12 +690,15 @@ private struct ChatAttachmentMediaPreview: View {
             loading = true
             failed = false
         }
+        .onChange(of: active) { _, visible in
+            if !visible { player?.pause() }
+        }
         .onDisappear { player?.pause(); player = nil }
     }
 }
 
 private struct ChatAttachmentPlayerView: NSViewRepresentable {
-    let player: AVPlayer
+    let player: AVPlayer?
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()

@@ -280,7 +280,7 @@ final class ControlRoomAndWorktreeTests: XCTestCase {
         XCTAssertFalse(WorktreeRemovalPolicy.evaluate(active).canAttemptRemoval)
         XCTAssertEqual(WorktreeRemovalPolicy.evaluate(dirty), .confirmDirty)
         XCTAssertTrue(WorktreeRemovalPolicy.evaluate(dirty).canAttemptRemoval)
-        XCTAssertEqual(WorktreeRemovalPolicy.evaluate(clean), .allowDirect)
+        XCTAssertEqual(WorktreeRemovalPolicy.evaluate(clean), .confirmClean)
         XCTAssertTrue(WorktreeRemovalPolicy.evaluate(clean).canAttemptRemoval)
     }
 

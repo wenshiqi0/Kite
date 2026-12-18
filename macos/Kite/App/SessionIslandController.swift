@@ -22,7 +22,7 @@ final class SessionIslandController: NSObject {
     private var pendingWorkspaceActivation = false
     private var hoverTask: Task<Void, Never>?
     private var resizeTask: Task<Void, Never>?
-    private var appliedPreferredHeight: CGFloat? = SessionIslandPlacement.initialContentHeight
+    private var appliedPreferredSize = WorkspacePanelSize(height: SessionIslandPlacement.initialContentHeight)
     private var waitForPointerExit = false
 
     var isWorkspaceFocused: Bool {
@@ -38,7 +38,7 @@ final class SessionIslandController: NSObject {
         controls.onActivate = { [weak self] in self?.showWorkspace() }
         controls.onCollapse = { [weak self] in self?.collapseWorkspace() }
         controls.onPinChange = { [weak self] in self?.updateWindowLevel() }
-        controls.onPreferredHeightChange = { [weak self] in self?.schedulePreferredHeightUpdate() }
+        controls.onPreferredSizeChange = { [weak self] in self?.schedulePreferredSizeUpdate() }
         controls.onSelectDisplay = { [weak self] id in self?.selectDisplay(id) }
         updateDisplayOptions()
         let notifications = NotificationCenter.default
@@ -152,8 +152,8 @@ final class SessionIslandController: NSObject {
         let placement = SessionIslandPlacement(screen: screen)
         let window = window ?? makeWindow()
         self.window = window
-        if !isHeightUpdateSuspended { appliedPreferredHeight = controls.preferredContentHeight }
-        let expandedFrame = placement.expandedFrame(preferredContentHeight: appliedPreferredHeight, topLeft: movedTopLeft)
+        if !isSizeUpdateSuspended { appliedPreferredSize = controls.preferredContentSize }
+        let expandedFrame = placement.expandedFrame(preferredContentSize: appliedPreferredSize, topLeft: movedTopLeft)
         let notch = movedTopLeft == nil ? placement.notch : nil
         updateDockedAppearance(for: expandedFrame, in: placement)
         let presentationChanged = controls.presentation != presentation
@@ -342,7 +342,7 @@ final class SessionIslandController: NSObject {
                 if !NSApp.isActive { self.collapseAfterFocusLoss() }
             }
             self.updateWindowLevel()
-            self.schedulePreferredHeightUpdate()
+            self.schedulePreferredSizeUpdate()
         }
     }
 
@@ -352,7 +352,7 @@ final class SessionIslandController: NSObject {
             if controls.presentation == .preview { collapseWorkspace(animated: false) }
         }
         updateWindowLevel()
-        schedulePreferredHeightUpdate()
+        schedulePreferredSizeUpdate()
     }
 
     @objc private func sheetEnded(_ notification: Notification) {
@@ -388,16 +388,16 @@ final class SessionIslandController: NSObject {
         return key !== window && key.sheetParent !== window && key.parent !== window
     }
 
-    private var isHeightUpdateSuspended: Bool {
+    private var isSizeUpdateSuspended: Bool {
         isDragging || hasTransientInteraction || (controls.isInteractive && hasOtherKeyWindow)
     }
 
-    private func schedulePreferredHeightUpdate() {
-        guard controls.presentation != .collapsed, appliedPreferredHeight != controls.preferredContentHeight else { return }
+    private func schedulePreferredSizeUpdate() {
+        guard controls.presentation != .collapsed, appliedPreferredSize != controls.preferredContentSize else { return }
         resizeTask?.cancel()
         resizeTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(45)) } catch { return }
-            guard let self, self.controls.presentation != .collapsed, !self.isHeightUpdateSuspended else { return }
+            guard let self, self.controls.presentation != .collapsed, !self.isSizeUpdateSuspended else { return }
             self.present(self.controls.presentation, on: self.selectedScreen, animated: false)
         }
     }
@@ -452,8 +452,9 @@ final class SessionIslandController: NSObject {
               let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) else { return }
         isDragging = true
         let placement = SessionIslandPlacement(screen: screen)
-        let proposed = NSPoint(x: pointer.x - min(placement.expandedFrame.width, offset.x), y: pointer.y + offset.y)
-        let frame = placement.expandedFrame(preferredContentHeight: appliedPreferredHeight, topLeft: proposed)
+        let width = placement.expandedFrame(preferredContentSize: appliedPreferredSize).width
+        let proposed = NSPoint(x: pointer.x - min(width, offset.x), y: pointer.y + offset.y)
+        let frame = placement.expandedFrame(preferredContentSize: appliedPreferredSize, topLeft: proposed)
         let target = Self.identifier(of: screen)
         if let target, target != controls.currentDisplayID {
             controls.selectedDisplayID = target
@@ -468,7 +469,7 @@ final class SessionIslandController: NSObject {
     private func finishDrag() {
         guard isDragging else { return }
         isDragging = false
-        schedulePreferredHeightUpdate()
+        schedulePreferredSizeUpdate()
     }
 
     private func updateDockedAppearance(for frame: NSRect, in placement: SessionIslandPlacement) {

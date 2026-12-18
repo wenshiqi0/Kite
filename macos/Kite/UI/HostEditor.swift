@@ -121,67 +121,108 @@ func providerLabel(_ id: String) -> String {
 
 struct SessionEditor: View {
     let model: ClientModel
+    let onBack: () -> Void
+    let onWorktreeExpansion: (Bool) -> Void
     let onCreated: () -> Void
     @State private var provider = ""
     @State private var machine = ""
     @State private var loadedHostRecommendation = false
-    private var available: [ProviderInfo] { model.snapshot?.hostConnections.first { $0.hostId == machine && $0.connection == .connected }?.providers ?? [] }
+    private var connectedHosts: [HostConnectionInfo] { model.snapshot?.hostConnections.filter { $0.connection == .connected } ?? [] }
+    private var selectedConnection: HostConnectionInfo? { connectedHosts.first { $0.hostId == machine } }
+    private var available: [ProviderInfo] { selectedConnection?.providers ?? [] }
+    private var canCreate: Bool {
+        !saving && !model.busy && available.contains { $0.id == provider }
+            && WorkspaceHostResources.canStart(selectedConnection?.resources)
+    }
     private func selectProvider() { if !available.contains(where: { $0.id == provider }) { provider = available.first(where: { $0.id == "codex" })?.id ?? available.first?.id ?? "" } }
     @State private var title = ""
     @State private var cwd = ""
     @State private var saving = false
     @State private var failed = false
-    @Environment(\.dismiss) private var dismiss
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Text(tr("new_session")).font(.title2.weight(.semibold))
-            Form {
-                Picker(tr("session_machine"), selection: $machine) {
-                    if machine.isEmpty { Text(tr("choose_execution_host")).tag("") }
-                    ForEach((model.snapshot?.hosts ?? []).filter { host in model.snapshot?.hostConnections.contains { $0.hostId == host.id && $0.connection == .connected } == true }, id: \.id) { host in
-                        Text(model.displayName(for: host)).tag(host.id)
+        WorkspaceDetailPage(title: tr("new_session"), backEnabled: !saving, onBack: onBack) {
+            VStack(alignment: .leading, spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        sessionFields.disabled(saving)
+                        if let warning = WorkspaceHostResources.warning(selectedConnection?.resources) {
+                            WorkspaceResourceWarning(warning: warning)
+                        } else if selectedConnection != nil && selectedConnection?.resources == nil {
+                            ProgressView(tr("resource_sampling")).controlSize(.small)
+                        }
+                        if !machine.isEmpty {
+                            WorktreePickerSection(model: model, hostId: machine, selectedCwd: $cwd, collapsible: true,
+                                                  onDisclosureChange: onWorktreeExpansion)
+                                .id(machine)
+                                .disabled(saving)
+                        }
+                    }
+                    .padding(16)
+                }
+                Divider().overlay(SessionIslandStyle.border)
+                VStack(alignment: .leading, spacing: 8) {
+                    if failed {
+                        Text(model.nativeError ?? tr("action_failed")).font(.caption).foregroundStyle(.orange).lineLimit(3)
+                    }
+                    HStack {
+                        if saving { ProgressView().controlSize(.small) }
+                        Spacer()
+                        Button(tr("cancel"), action: onBack).disabled(saving)
+                        Button(tr("create"), action: create)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!canCreate)
+                            .accessibilityIdentifier("workspace-create-session")
                     }
                 }
-                Picker(tr("harness"), selection: $provider) {
-                    ForEach(available, id: \.id) { Text(providerLabel($0.id)).tag($0.id) }
+                .padding(12)
+            }
+        }
+        .accessibilityIdentifier("workspace-new-session-page")
+        .onAppear {
+            guard !loadedHostRecommendation else { return }
+            loadedHostRecommendation = true
+            let eligible = connectedHosts.filter { WorkspaceHostResources.canStart($0.resources) }
+            machine = model.recommendSessionHost().flatMap { recommended in
+                eligible.contains { $0.hostId == recommended } ? recommended : nil
+            } ?? ""
+            selectProvider()
+        }
+        .onChange(of: machine) { _, _ in
+            cwd = ""
+            selectProvider()
+            onWorktreeExpansion(false)
+        }
+        .onChange(of: available.map(\.id)) { _, _ in selectProvider() }
+    }
+
+    private var sessionFields: some View {
+        Form {
+            Picker(tr("session_machine"), selection: $machine) {
+                if selectedConnection == nil { Text(tr("choose_execution_host")).tag(machine) }
+                ForEach((model.snapshot?.hosts ?? []).filter { host in connectedHosts.contains { $0.hostId == host.id } }, id: \.id) { host in
+                    Text(model.displayName(for: host)).tag(host.id)
                 }
-                TextField(tr("session_title"), text: $title)
-                TextField(tr("working_directory"), text: $cwd)
-            }.textFieldStyle(.roundedBorder).disabled(saving)
-            if !machine.isEmpty {
-                WorktreePickerSection(model: model, hostId: machine, selectedCwd: $cwd, collapsible: true)
-                    .id(machine)
-                    .disabled(saving)
             }
-            if failed {
-                Text(model.nativeError ?? tr("action_failed")).font(.caption).foregroundStyle(.orange).lineLimit(3)
+            Picker(tr("harness"), selection: $provider) {
+                ForEach(available, id: \.id) { Text(providerLabel($0.id)).tag($0.id) }
             }
-            HStack {
-                if saving { ProgressView().controlSize(.small) }
-                Spacer(); Button(tr("cancel")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
-                Button(tr("create")) {
-                    let host = machine, provider = provider, title = title, cwd = cwd
-                    saving = true
-                    failed = false
-                    Task {
-                        if await model.createSession(hostId: host, provider: provider, cwd: cwd, title: title) {
-                            onCreated()
-                            dismiss()
-                        } else { failed = true }
-                        saving = false
-                    }
-                }.buttonStyle(.borderedProminent).disabled(saving || model.busy || machine.isEmpty || provider.isEmpty || available.isEmpty)
-            }
-        }.padding(24).frame(width: WorkspaceView.sheetWidth)
-            .interactiveDismissDisabled(saving)
-            .onAppear {
-                guard !loadedHostRecommendation else { return }
-                loadedHostRecommendation = true
-                machine = model.recommendSessionHost() ?? ""
-                selectProvider()
-            }
-            .onChange(of: machine) { _, _ in cwd = ""; selectProvider() }
-            .onChange(of: available.map(\.id)) { _, _ in selectProvider() }
+            TextField(tr("session_title"), text: $title)
+            TextField(tr("working_directory"), text: $cwd)
+        }
+        .textFieldStyle(.roundedBorder)
+    }
+
+    private func create() {
+        guard canCreate else { return }
+        let host = machine, provider = provider, title = title, cwd = cwd
+        saving = true
+        failed = false
+        Task {
+            let created = await model.createSession(hostId: host, provider: provider, cwd: cwd, title: title)
+            saving = false
+            if created { onCreated() }
+            else { failed = true }
+        }
     }
 }
 

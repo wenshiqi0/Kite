@@ -21,8 +21,8 @@ final class SessionIslandControls {
     var currentDisplayID: CGDirectDisplayID?
     var isInteractive: Bool { presentation == .interactive }
 
-    @ObservationIgnored private(set) var preferredContentHeight: CGFloat? = SessionIslandPlacement.initialContentHeight
-    @ObservationIgnored var onPreferredHeightChange: (() -> Void)?
+    @ObservationIgnored private(set) var preferredContentSize = WorkspacePanelSize(height: SessionIslandPlacement.initialContentHeight)
+    @ObservationIgnored var onPreferredSizeChange: (() -> Void)?
     @ObservationIgnored var onActivate: (() -> Void)?
     @ObservationIgnored var onPinChange: (() -> Void)?
     @ObservationIgnored var onCollapse: (() -> Void)?
@@ -37,11 +37,13 @@ final class SessionIslandControls {
         if !isInteractive { onActivate?() }
     }
 
-    func setPreferredContentHeight(_ height: CGFloat?) {
+    func setPreferredContentSize(width: CGFloat?, height: CGFloat?) {
+        let width = width.flatMap { $0.isFinite && $0 > 0 ? ceil($0) : nil }
         let height = height.flatMap { $0.isFinite ? ceil(max(0, $0)) : nil }
-        guard preferredContentHeight != height else { return }
-        preferredContentHeight = height
-        onPreferredHeightChange?()
+        let size = WorkspacePanelSize(width: width, height: height)
+        guard preferredContentSize != size else { return }
+        preferredContentSize = size
+        onPreferredSizeChange?()
     }
 
     func collapse() { onCollapse?() }
@@ -80,8 +82,9 @@ struct SessionIslandPlacement {
 
     let safeBounds: CGRect
     let collapsedFrame: CGRect
-    let expandedFrame: CGRect
     let notch: SessionIslandNotch?
+    private let dockBounds: CGRect
+    private let centerX: CGFloat
 
     init(screenFrame: CGRect, visibleFrame: CGRect, safeArea: NSEdgeInsets, menuBarHeight: CGFloat,
          topLeft: CGRect? = nil, topRight: CGRect? = nil) {
@@ -97,11 +100,12 @@ struct SessionIslandPlacement {
         let bottomMargin = safe.height > margin ? margin : 0
         let bounds = CGRect(x: safe.minX + horizontalMargin, y: safe.minY + bottomMargin,
                             width: safe.width - 2 * horizontalMargin, height: safe.height - bottomMargin)
+        dockBounds = bounds
         let notch = Self.notch(screenFrame: screenFrame, safeTop: top, safeArea: safeArea,
                                left: topLeft, right: topRight)
         self.notch = notch
         let center = notch?.centerX ?? screenFrame.midX
-        expandedFrame = Self.anchor(Self.expandedSize, centerX: center, in: bounds)
+        centerX = center
         if let notch {
             collapsedFrame = notch.frame
         } else {
@@ -119,12 +123,13 @@ struct SessionIslandPlacement {
                   topLeft: screen.auxiliaryTopLeftArea, topRight: screen.auxiliaryTopRightArea)
     }
 
-    func expandedFrame(preferredContentHeight: CGFloat?, topLeft: CGPoint? = nil) -> CGRect {
-        let requested = preferredContentHeight.map { ceil($0 + Self.bottomInset) } ?? expandedFrame.height
-        let height = min(expandedFrame.height, max(Self.minimumExpandedHeight, requested))
-        let width = expandedFrame.width
+    func expandedFrame(preferredContentSize: WorkspacePanelSize = .init(), topLeft: CGPoint? = nil) -> CGRect {
+        let requestedHeight = preferredContentSize.height.map { ceil($0 + Self.bottomInset) } ?? Self.expandedSize.height
+        let heightLimit = preferredContentSize.width == nil ? min(dockBounds.height, Self.expandedSize.height) : dockBounds.height
+        let height = min(heightLimit, max(Self.minimumExpandedHeight, requestedHeight))
+        let width = min(dockBounds.width, preferredContentSize.width ?? Self.expandedSize.width)
         guard let topLeft else {
-            return CGRect(x: expandedFrame.minX, y: expandedFrame.maxY - height, width: width, height: height)
+            return Self.anchor(CGSize(width: width, height: height), centerX: centerX, in: dockBounds)
         }
         let x = floor(max(safeBounds.minX, min(topLeft.x, safeBounds.maxX - width)))
         let top = floor(max(safeBounds.minY + height, min(topLeft.y, safeBounds.maxY)))

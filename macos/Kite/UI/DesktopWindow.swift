@@ -1,5 +1,9 @@
 import SwiftUI
 
+private func desktopExtra(_ key: String) -> String {
+    NSLocalizedString(key, tableName: "DesktopExtras", comment: "")
+}
+
 struct DesktopWindow: View {
     @Bindable var model: ClientModel
     var returnToChat: () -> Void = {}
@@ -14,6 +18,9 @@ struct DesktopPane: View {
     @Bindable var model: ClientModel
     var returnToChat: () -> Void = {}
     @State private var zoom: CGFloat = 1
+    @State private var diagnostic: ClientDiagnostic?
+    @State private var forgetTarget: WorkspaceHostTarget?
+    private var isStreaming: Bool { model.connected && model.snapshot?.desktop.status == .streaming }
 
     private var activeSessionTitle: String {
         guard let session = model.selectedSession else { return tr("desktop_handoff_active_session_none") }
@@ -56,7 +63,7 @@ struct DesktopPane: View {
                     }
                 }
                 Spacer()
-                if model.snapshot?.desktop.status == .streaming {
+                if isStreaming {
                     Text("\(model.snapshot?.desktop.width ?? 0) × \(model.snapshot?.desktop.height ?? 0)")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -69,23 +76,25 @@ struct DesktopPane: View {
             Divider()
             ZStack {
                 Color.black.opacity(0.7)
-                // Core advances Starting to Streaming only after a native frame.
+                // Keep the surface mounted through SSH recovery so Core can resume rendering.
                 if let desktop = model.snapshot?.desktop,
-                   [.starting, .streaming, .stopping].contains(desktop.status) {
+                   model.recovering || [.starting, .streaming, .stopping].contains(desktop.status) {
                     DesktopSurface(receiver: model.media, source: CGSize(width: Int(desktop.width), height: Int(desktop.height)), zoom: zoom, takeover: model.desktopOperating)
                 }
-                if model.snapshot?.desktop.status != .streaming {
+                if !isStreaming {
                     VStack(spacing: 16) {
-                        Image(systemName: "display").font(.system(size: 46, weight: .ultraLight)).foregroundStyle(.secondary)
+                        Image(systemName: "display")
+                            .font(.system(size: 46, weight: .ultraLight)).foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                         if model.recovering {
-                            ProgressView()
-                            Text(tr("desktop_reconnecting_watch_only"))
-                                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            ProgressView(tr("desktop_reconnecting_watch_only")).multilineTextAlignment(.center)
+                        } else if model.snapshot?.connection == .connecting {
+                            ProgressView(connectionLabel(.connecting))
                         } else if !model.connected {
                             Text(connectionLabel(model.snapshot?.connection ?? .disconnected)).foregroundStyle(.secondary)
                             if let host = model.selectedHost {
                                 Button(tr("connect")) { model.connect(host.id) }
-                                    .disabled(model.busy || model.recovering || model.snapshot?.connection == .connecting)
+                                    .disabled(model.busy)
                             }
                         } else if model.snapshot?.desktop.status == .pairing {
                             Text(tr("pairing_instruction")).multilineTextAlignment(.center)
@@ -95,13 +104,17 @@ struct DesktopPane: View {
                                     model.command { try await $0.approvePairing(hostId: host, pin: pin) }
                                 }
                             }
-                        } else if model.snapshot?.desktop.status == .starting || model.snapshot?.desktop.status == .stopping {
+                        } else if model.snapshot?.desktop.status == .starting {
                             ProgressView(tr("desktop_connecting"))
-                            Button(tr("cancel")) { model.desktop() }.disabled(model.snapshot?.desktop.status == .stopping)
+                            Button(tr("cancel")) { model.desktop() }
+                        } else if model.snapshot?.desktop.status == .stopping {
+                            ProgressView(desktopExtra("desktop_stopping"))
                         } else {
-                            Text(tr(model.snapshot?.desktop.status == .failed ? "desktop_failed" : "desktop_description"))
+                            let failed = model.snapshot?.desktop.status == .failed
+                            Text(tr(failed ? "desktop_failed" : "desktop_description"))
                                 .foregroundStyle(.secondary).multilineTextAlignment(.center)
-                            Button(tr("open_desktop")) { model.startDesktop() }.buttonStyle(.borderedProminent)
+                            Button(tr(failed ? "retry" : "open_desktop")) { model.startDesktop() }
+                                .buttonStyle(.borderedProminent)
                         }
                     }.padding(28)
                 }
@@ -110,29 +123,70 @@ struct DesktopPane: View {
             HStack(spacing: 4) {
                 Picker(tr("input_mode"), selection: Binding(get: { model.desktopOperating }, set: { model.takeover($0) })) {
                     Text(tr("watch")).tag(false); Text(tr("operate")).tag(true)
-                }.pickerStyle(.segmented).frame(width: 150).disabled(model.snapshot?.desktop.status != .streaming)
+                }.pickerStyle(.segmented).frame(width: 150).disabled(!isStreaming)
                 Spacer()
-                ClientDiagnosticsButton(model: model)
+                ClientDiagnosticsButton(model: model, inspect: showDiagnostic)
                 Button { zoom = max(1, zoom - 0.25) } label: {
                     Image(systemName: "minus.magnifyingglass").iconHitArea()
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).disabled(zoom <= 1)
+                    .help(desktopExtra("desktop_zoom_out")).accessibilityLabel(desktopExtra("desktop_zoom_out"))
                 Button { zoom = 1 } label: {
                     Text("\(Int(zoom * 100))%").font(.caption.monospacedDigit()).iconHitArea()
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).disabled(zoom == 1)
+                    .help(desktopExtra("desktop_reset_zoom")).accessibilityLabel(desktopExtra("desktop_reset_zoom"))
+                    .accessibilityValue("\(Int(zoom * 100))%")
                 Button { zoom = min(3, zoom + 0.25) } label: {
                     Image(systemName: "plus.magnifyingglass").iconHitArea()
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).disabled(zoom >= 3)
+                    .help(desktopExtra("desktop_zoom_in")).accessibilityLabel(desktopExtra("desktop_zoom_in"))
+                let soundAction = model.muted ? desktopExtra("desktop_unmute") : tr("mute")
                 Button { model.muted.toggle() } label: {
                     Image(systemName: model.muted ? "speaker.slash" : "speaker.wave.2").iconHitArea()
-                }.buttonStyle(.plain).help(tr("mute"))
-                if model.snapshot?.desktop.status == .streaming {
+                }.buttonStyle(.plain).help(soundAction).accessibilityLabel(soundAction)
+                if isStreaming {
                     Button { model.desktop() } label: { Image(systemName: "stop.circle").iconHitArea() }
                         .buttonStyle(.plain).help(tr("stop_desktop"))
+                        .accessibilityLabel(tr("stop_desktop"))
                 }
             }.padding(.horizontal, 14).padding(.vertical, 6)
         }
         .background(Color(nsColor: .underPageBackgroundColor))
+        .disabled(diagnostic != nil)
+        .allowsHitTesting(diagnostic == nil)
+        .accessibilityHidden(diagnostic != nil)
+        .overlay {
+            if let diagnostic {
+                if let forgetTarget {
+                    WorkspaceForgetHostPage(host: forgetTarget, onBack: { self.forgetTarget = nil }) {
+                        model.forgetHost(forgetTarget.id)
+                        model.dismissDiagnostic(diagnostic)
+                        closeDiagnostics()
+                    }
+                } else {
+                    ClientDiagnosticsPage(model: model, diagnostic: diagnostic, onBack: closeDiagnostics) { id in
+                        guard let host = model.snapshot?.hosts.first(where: { $0.id == id }) else { return }
+                        forgetTarget = WorkspaceHostTarget(id: id, name: model.displayName(for: host))
+                    }
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            guard (note.object as? NSWindow)?.identifier?.rawValue == "KiteDesktop" else { return }
+            closeDiagnostics()
+        }
+        .onDisappear { model.setDesktopDiagnosticsVisible(false) }
         .onChange(of: model.snapshot?.selectedHost) { _, _ in zoom = 1 }
+    }
+
+    private func showDiagnostic(_ diagnostic: ClientDiagnostic) {
+        model.setDesktopDiagnosticsVisible(true)
+        self.diagnostic = diagnostic
+    }
+
+    private func closeDiagnostics() {
+        diagnostic = nil
+        forgetTarget = nil
+        model.setDesktopDiagnosticsVisible(false)
     }
 
     private var agentContextBar: some View {

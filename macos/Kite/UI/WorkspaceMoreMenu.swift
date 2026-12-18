@@ -1,16 +1,71 @@
 import SwiftUI
 
-struct WorkspaceMoreMenu: NSViewRepresentable {
+struct WorkspaceMoreMenu: View {
     let model: ClientModel
     let island: SessionIslandControls?
     let openLocalHost: () -> Void
     let openDesktop: () -> Void
     let openControlRoom: () -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(content: self) }
+    var body: some View {
+        WorkspaceNativeMenu(
+            title: tr("more_actions"), symbol: "ellipsis.circle", identifier: "workspace-more-actions",
+            tint: WorkspaceView.actionTint
+        ) {
+            var items: [WorkspaceMenuItem] = [
+                .button(tr("local_host"), action: openLocalHost),
+                .button(tr("open_desktop"), enabled: model.connected && !model.busy) {
+                    if model.connected && !model.busy { openDesktop() }
+                },
+                .button(tr("control_room_title"), action: openControlRoom)
+            ]
+            if let island, island.displayOptions.count > 1 {
+                var displays: [WorkspaceMenuItem] = [
+                    .button(tr("session_island_display_auto"), selected: island.selectedDisplayID == nil) {
+                        island.selectDisplay(nil)
+                    },
+                    .separator
+                ]
+                for display in island.displayOptions {
+                    displays.append(.button(display.name, selected: island.currentDisplayID == display.id) {
+                        island.selectDisplay(display.id)
+                    })
+                }
+                items.append(.submenu(tr("session_island_display"), "display", displays))
+            }
+            items.append(.separator)
+            items.append(.button(tr("quit_kite"), shortcut: "q") { NSApp.terminate(nil) })
+            return items
+        }
+    }
+}
+
+enum WorkspaceMenuItem {
+    case command(String, symbol: String?, identifier: String?, shortcut: String, enabled: Bool,
+                 selected: Bool, action: () -> Void)
+    case submenu(String, String?, [WorkspaceMenuItem])
+    case label(String)
+    case separator
+
+    static func button(
+        _ title: String, symbol: String? = nil, id: String? = nil, shortcut: String = "",
+        enabled: Bool = true, selected: Bool = false, action: @escaping () -> Void
+    ) -> Self {
+        .command(title, symbol: symbol, identifier: id, shortcut: shortcut, enabled: enabled,
+                 selected: selected, action: action)
+    }
+}
+
+struct WorkspaceNativeMenu: NSViewRepresentable {
+    let title: String
+    let symbol: String
+    let identifier: String
+    var tint: NSColor? = nil
+    let items: () -> [WorkspaceMenuItem]
+
+    func makeCoordinator() -> Coordinator { Coordinator(items: items) }
 
     func makeNSView(context: Context) -> NSPopUpButton {
-        let title = tr("more_actions")
         let button = NSPopUpButton(frame: .zero, pullsDown: true)
         button.isBordered = false
         button.bezelStyle = .smallSquare
@@ -18,13 +73,13 @@ struct WorkspaceMoreMenu: NSViewRepresentable {
         (button.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
         button.toolTip = title
         button.setAccessibilityLabel(title)
-        button.setAccessibilityIdentifier("workspace-more-actions")
+        button.setAccessibilityIdentifier(identifier)
 
         let heading = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         let size = NSFont.preferredFont(forTextStyle: .callout, options: [:]).pointSize
-        let configuration = NSImage.SymbolConfiguration(pointSize: size, weight: .regular)
-            .applying(.init(paletteColors: [WorkspaceView.actionTint]))
-        heading.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: nil)?
+        var configuration = NSImage.SymbolConfiguration(pointSize: size, weight: .regular)
+        if let tint { configuration = configuration.applying(.init(paletteColors: [tint])) }
+        heading.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(configuration)
         let menu = NSMenu(title: title)
         menu.autoenablesItems = false
@@ -36,52 +91,24 @@ struct WorkspaceMoreMenu: NSViewRepresentable {
     }
 
     func updateNSView(_ button: NSPopUpButton, context: Context) {
-        context.coordinator.content = self
+        context.coordinator.items = items
     }
 
     @MainActor
     final class Coordinator: NSObject, NSMenuDelegate {
-        private enum Action {
-            case localHost, desktop, controlRoom, display(CGDirectDisplayID?), quit
-        }
-
-        var content: WorkspaceMoreMenu
+        var items: () -> [WorkspaceMenuItem]
         private var tracking = false
-        private var pendingAction: Action?
+        private var pendingAction: (() -> Void)?
 
-        init(content: WorkspaceMoreMenu) {
-            self.content = content
+        init(items: @escaping () -> [WorkspaceMenuItem]) {
+            self.items = items
         }
 
         func menuNeedsUpdate(_ menu: NSMenu) {
-            // SwiftUI may refresh throughout tracking. Keep AppKit's menu items and submenus in place until it closes.
+            // SwiftUI can update while AppKit tracks the menu. Keep the tracked items and submenus stable.
             guard !tracking else { return }
             for item in menu.items.dropFirst() { menu.removeItem(item) }
-            menu.addItem(item(tr("local_host"), action: .localHost))
-            let desktop = item(tr("open_desktop"), action: .desktop)
-            desktop.isEnabled = content.model.connected && !content.model.busy
-            menu.addItem(desktop)
-            menu.addItem(item(tr("control_room_title"), action: .controlRoom))
-            if let island = content.island, island.displayOptions.count > 1 {
-                let title = tr("session_island_display")
-                let chooser = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                chooser.image = NSImage(systemSymbolName: "display", accessibilityDescription: nil)
-                let submenu = NSMenu(title: title)
-                submenu.autoenablesItems = false
-                let automatic = item(tr("session_island_display_auto"), action: .display(nil))
-                automatic.state = island.selectedDisplayID == nil ? .on : .off
-                submenu.addItem(automatic)
-                submenu.addItem(.separator())
-                for display in island.displayOptions {
-                    let row = item(display.name, action: .display(display.id))
-                    row.state = island.currentDisplayID == display.id ? .on : .off
-                    submenu.addItem(row)
-                }
-                chooser.submenu = submenu
-                menu.addItem(chooser)
-            }
-            menu.addItem(.separator())
-            menu.addItem(item(tr("quit_kite"), action: .quit, shortcut: "q"))
+            for entry in items() { menu.addItem(item(for: entry)) }
         }
 
         func menuWillOpen(_ menu: NSMenu) { tracking = true }
@@ -93,37 +120,47 @@ struct WorkspaceMoreMenu: NSViewRepresentable {
             performAfterTracking(action)
         }
 
-        private func item(_ title: String, action: Action, shortcut: String = "") -> NSMenuItem {
-            let item = NSMenuItem(title: title, action: #selector(invoke(_:)), keyEquivalent: shortcut)
-            item.target = self
-            item.representedObject = action
-            return item
+        private func item(for entry: WorkspaceMenuItem) -> NSMenuItem {
+            switch entry {
+            case let .command(title, symbol, identifier, shortcut, enabled, selected, action):
+                let item = NSMenuItem(title: title, action: #selector(invoke(_:)), keyEquivalent: shortcut)
+                item.target = self
+                item.representedObject = action
+                item.isEnabled = enabled
+                item.state = selected ? .on : .off
+                if let identifier { item.identifier = NSUserInterfaceItemIdentifier(identifier) }
+                if let symbol { item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+                return item
+            case let .submenu(title, symbol, children):
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                if let symbol { item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+                let submenu = NSMenu(title: title)
+                submenu.autoenablesItems = false
+                for child in children { submenu.addItem(self.item(for: child)) }
+                item.submenu = submenu
+                return item
+            case let .label(title):
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                return item
+            case .separator:
+                return .separator()
+            }
         }
 
         @objc private func invoke(_ item: NSMenuItem) {
-            guard let action = item.representedObject as? Action else { return }
+            guard item.isEnabled, let action = item.representedObject as? () -> Void else { return }
             if tracking { pendingAction = action }
             else { performAfterTracking(action) }
         }
 
-        private func performAfterTracking(_ action: Action) {
-            // A menu can dispatch its action before or after menuDidClose. The default run-loop mode
-            // keeps activation and display changes outside AppKit's tracking loop in both cases.
+        private func performAfterTracking(_ action: @escaping () -> Void) {
+            // Menu actions can arrive before or after menuDidClose. Default mode keeps them outside tracking.
             RunLoop.main.perform(inModes: [.default]) { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if self.tracking {
-                        self.pendingAction = action
-                        return
-                    }
-                    switch action {
-                    case .localHost: self.content.openLocalHost()
-                    case .desktop:
-                        if self.content.model.connected && !self.content.model.busy { self.content.openDesktop() }
-                    case .controlRoom: self.content.openControlRoom()
-                    case .display(let id): self.content.island?.selectDisplay(id)
-                    case .quit: NSApp.terminate(nil)
-                    }
+                    if self.tracking { self.pendingAction = action }
+                    else { action() }
                 }
             }
         }

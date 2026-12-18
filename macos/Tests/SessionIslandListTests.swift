@@ -93,7 +93,7 @@ final class SessionIslandListTests: XCTestCase {
         let size = NSSize(width: 320, height: 59)
         let view = NSHostingView(rootView: SessionIslandRow(
             model: ClientModel(), row: row, selected: false, searching: false, canHandoff: false,
-            open: { opened.append(row.id) }, handoff: {}, inspect: { _ in }
+            open: { opened.append(row.id) }, handoff: {}, archive: {}, delete: {}, inspect: { _ in }
         ).frame(width: size.width, height: size.height).preferredColorScheme(.dark))
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -106,6 +106,89 @@ final class SessionIslandListTests: XCTestCase {
             try click(view.convert(point, to: nil), in: window)
         }
         XCTAssertEqual(opened, [row.id, row.id])
+    }
+
+    @MainActor
+    func testSubagentHeaderLaysOutHorizontallyWhenSpacePermitsAndWrapsWhenNarrow() throws {
+        let completed = WorkflowStageSummaryInfo(
+            total: 2, running: 0, waitingApproval: 0, waitingQuestion: 0, completed: 2, failed: 0
+        )
+        let crowded = WorkflowStageSummaryInfo(
+            total: 5, running: 1, waitingApproval: 1, waitingQuestion: 0, completed: 2, failed: 1
+        )
+        let horizontal = NSHostingView(
+            rootView: SubagentTreeHeaderLabel(count: 2, workflowSummary: completed)
+                .frame(width: 360, alignment: .leading)
+        )
+        horizontal.frame = NSRect(x: 0, y: 0, width: 360, height: 100)
+        horizontal.layoutSubtreeIfNeeded()
+        let singleLineHeight = horizontal.fittingSize.height
+
+        let narrow = NSHostingView(
+            rootView: SubagentTreeHeaderLabel(count: 5, workflowSummary: crowded)
+                .frame(width: 140, alignment: .leading)
+        )
+        narrow.frame = NSRect(x: 0, y: 0, width: 140, height: 100)
+        narrow.layoutSubtreeIfNeeded()
+        let wrappedHeight = narrow.fittingSize.height
+
+        XCTAssertLessThan(singleLineHeight, 26, "Subagent count and summary pills should fit on one row when horizontal space permits")
+        XCTAssertGreaterThan(wrappedHeight, singleLineHeight + 10, "Crowded summary pills should fall back to stacked lines when narrow")
+
+        let child = SubagentInfo(
+            id: "child-1", parentId: "parent-1", name: "worker", task: "Check layout", status: "done",
+            updatedMs: 1_000, hostId: "mini", sessionId: "child-session", machine: "wen-mini",
+            provider: "pi", connected: true, delegationPolicy: nil, inheritedFromParent: false,
+            role: nil, label: nil
+        )
+        let secondChild = SubagentInfo(
+            id: "child-2", parentId: "parent-1", name: "reviewer", task: "Verify docs", status: "done",
+            updatedMs: 1_000, hostId: "mini", sessionId: "child-session-2", machine: "wen-mini",
+            provider: "pi", connected: true, delegationPolicy: nil, inheritedFromParent: false,
+            role: nil, label: nil
+        )
+        let tree = NSHostingView(
+            rootView: SubagentTree(
+                model: ClientModel(), agents: [child, secondChild], failed: false, connected: true,
+                workflowSummary: completed, inspect: { _ in }
+            ).frame(width: 360, alignment: .leading)
+        )
+        tree.frame = NSRect(x: 0, y: 0, width: 360, height: 100)
+        tree.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(tree.fittingSize.height, IconControl.hitSize + 2)
+
+        var snapshot = try fixture()
+        var piSession = try XCTUnwrap(snapshot.hostConnections[0].sessions.first)
+        piSession.id = "pi-subagents"
+        piSession.provider = "pi"
+        piSession.title = "拉取 html review 文档"
+        piSession.preview = "已拉取并整理为纯文本文件"
+        piSession.status = "done"
+        piSession.subagents = [child, secondChild]
+        piSession.workflowSummary = completed
+        snapshot.hostConnections[0].sessions.append(piSession)
+        snapshot.workspaceSessionOrder.append(key("studio", "pi-subagents"))
+        let model = ClientModel()
+        model.accept(snapshot)
+        let row = try XCTUnwrap(listing(snapshot).rows(for: .allSessions).first { $0.id == key("studio", "pi-subagents") })
+        let rowView = NSHostingView(
+            rootView: SessionIslandRow(
+                model: model, row: row, selected: false, searching: false, canHandoff: false,
+                open: {}, handoff: {}, archive: {}, delete: {}, inspect: { _ in }
+            )
+            .padding(12)
+            .frame(width: 440, alignment: .leading)
+            .background(SessionIslandStyle.background)
+            .preferredColorScheme(.dark)
+        )
+        rowView.appearance = NSAppearance(named: .darkAqua)
+        rowView.frame = NSRect(x: 0, y: 0, width: 440, height: 140)
+        rowView.layoutSubtreeIfNeeded()
+        let fitted = rowView.fittingSize
+        rowView.frame = NSRect(x: 0, y: 0, width: 440, height: fitted.height)
+        rowView.layoutSubtreeIfNeeded()
+        XCTAssertLessThan(fitted.height, 128, "Session row with single-line subagent strip should stay compact")
+        try attachSnapshot(rowView, name: "session-island-subagent-row")
     }
 
     @MainActor
@@ -194,6 +277,11 @@ final class SessionIslandListTests: XCTestCase {
             controller?.isWorkspaceFocused == true && model?.isViewingConversation == true
                 && model?.snapshot?.selectedHost == host && model?.snapshot?.selectedSession == session
         }
+        if !NSApp.isActive {
+            let activating = expectation(forNotification: NSApplication.didBecomeActiveNotification, object: NSApp)
+            NSApp.activate()
+            await fulfillment(of: [activating], timeout: 3)
+        }
         controller.showWorkspace()
         let panel = try XCTUnwrap(NSApp.windows.compactMap { $0 as? SessionIslandPanel }.first {
             $0.identifier == SessionIslandController.windowID && !existing.contains(ObjectIdentifier($0))
@@ -203,7 +291,13 @@ final class SessionIslandListTests: XCTestCase {
             panel.close()
             withExtendedLifetime(controller) {}
         }
+        if !panel.isKeyWindow {
+            let focusing = expectation(forNotification: NSWindow.didBecomeKeyNotification, object: panel)
+            panel.makeKeyAndOrderFront(nil)
+            await fulfillment(of: [focusing], timeout: 3)
+        }
         try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(NSApp.isActive && panel.isKeyWindow)
         let workspace = try workspaceView(in: panel)
         let rootView = try XCTUnwrap(panel.contentView)
         let childCount = panel.childWindows?.count ?? 0
@@ -225,7 +319,7 @@ final class SessionIslandListTests: XCTestCase {
         XCTAssertFalse(model.isViewingConversation)
         try attachSnapshot(rootView, name: "session-island-inbox")
 
-        try clickFromWorkspaceTop(x: 29, down: 25, in: panel)
+        try inboxBackButton(in: panel).performClick(nil)
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertTrue(textFields(in: workspace).contains { $0.stringValue == "字幕" })
         XCTAssertFalse(model.isViewingConversation)
@@ -243,6 +337,7 @@ final class SessionIslandListTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertFalse(model.isViewingConversation)
         XCTAssertFalse(panel.firstResponder === composer)
+        XCTAssertTrue(panel.firstResponder === (try inboxBackButton(in: panel)))
         XCTAssertEqual(core.readCount, reads)
         let escape = try XCTUnwrap(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
@@ -279,10 +374,30 @@ final class SessionIslandListTests: XCTestCase {
 
     @MainActor
     private func clickFromWorkspaceTop(x: CGFloat, down: CGFloat, in panel: NSWindow) throws {
+        try click(workspacePoint(x: x, down: down, in: panel), in: panel)
+    }
+
+    @MainActor
+    private func workspacePoint(x: CGFloat, down: CGFloat, in panel: NSWindow) throws -> NSPoint {
         let workspace = try workspaceView(in: panel)
         workspace.layoutSubtreeIfNeeded()
         let y = workspace.isFlipped ? workspace.bounds.minY + down : workspace.bounds.maxY - down
-        try click(workspace.convert(NSPoint(x: workspace.bounds.minX + x, y: y), to: nil), in: panel)
+        return workspace.convert(NSPoint(x: workspace.bounds.minX + x, y: y), to: nil)
+    }
+
+    @MainActor
+    private func inboxBackButton(in panel: NSWindow) throws -> NSButton {
+        let root = try XCTUnwrap(panel.contentView)
+        let point = try workspacePoint(x: 29, down: 25, in: panel)
+        let button = try XCTUnwrap(inboxBackButton(in: root))
+        XCTAssertTrue(button.bounds.contains(button.convert(point, from: nil)))
+        return button
+    }
+
+    @MainActor
+    private func inboxBackButton(in view: NSView) -> NSButton? {
+        if let button = view as? NSButton, button.accessibilityIdentifier() == "workspace-inbox-back" { return button }
+        return view.subviews.lazy.compactMap { self.inboxBackButton(in: $0) }.first
     }
 
     @MainActor
@@ -508,6 +623,15 @@ private final class SessionIslandChatFixture: KiteCore, @unchecked Sendable {
     }
     override func markSessionNotificationsRead(hostId: String, sessionId: String) async throws { lock.withLock { reads += 1 } }
     override func acknowledgeNotifications(readIds: [String], alertedIds: [String]) async throws { lock.withLock { reads += readIds.count } }
+
+    override func antigravitySwarm(hostId: String, sessionId: String, etag: String?, before: UInt32?) async throws -> SwarmSnapshotInfo {
+        SwarmSnapshotInfo(status: .empty, etag: "", swarmId: "", title: "", conversationId: sessionId,
+                          currentMember: "", headSeq: 0, finished: false, updatedMs: 0,
+                          goal: nil, headline: "", phase: nil,
+                          counts: SwarmCountsInfo(active: 0, waiting: 0, killed: 0, doneTasks: 0, totalTasks: 0),
+                          channels: [], members: [], threads: [], alerts: [], messages: [],
+                          messagesOffset: 0, totalMessages: 0, unreadAfterSeq: 0, edges: [])
+    }
 
     override func openWorkspaceSession(hostId: String, sessionId: String) async throws {
         try lock.withLock {

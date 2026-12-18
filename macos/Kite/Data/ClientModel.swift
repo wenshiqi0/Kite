@@ -134,6 +134,7 @@ final class ClientModel {
     private(set) var navigationRequest: InboxNavigationRequest?
     private(set) var showActiveConversationTrigger: UInt64 = 0
     private(set) var sessionHandoffRequestTrigger: UInt64 = 0
+    private(set) var controlRoomRequestTrigger: UInt64 = 0
     private var transcript = ChatTimeline()
     private(set) var messageRevision: UInt64 = 0
     private(set) var chatPaneState = ChatPaneState()
@@ -159,7 +160,12 @@ final class ClientModel {
     var draft = ""
     var showArchived = false
     var groupByProject: Bool { didSet { defaults.set(groupByProject, forKey: Self.groupByProjectKey) } }
-    var clipboardEnabled: Bool { didSet { defaults.set(clipboardEnabled, forKey: "clipboardEnabled") } }
+    var clipboardEnabled: Bool {
+        didSet {
+            defaults.set(clipboardEnabled, forKey: "clipboardEnabled")
+            if oldValue != clipboardEnabled { desktopClipboardPaste.invalidate() }
+        }
+    }
     var muted: Bool { didSet { media.audio.muted = muted; defaults.set(muted, forKey: "muted") } }
     var notificationsEnabled: Bool {
         didSet {
@@ -185,8 +191,10 @@ final class ClientModel {
     @ObservationIgnored private var initialization: Task<Void, Never>?
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var windowFocused = false
+    @ObservationIgnored private let desktopClipboardPaste = DesktopClipboardPaste()
     @ObservationIgnored private var destinationGeneration: UInt64 = 0
     private var desktopOperationRequested = false
+    private var desktopDiagnosticsVisible = false
     @ObservationIgnored private var draftContext: Destination?
     @ObservationIgnored private var drafts: [DestinationKey: String] = [:]
     private struct DestinationKey: Hashable {
@@ -388,6 +396,9 @@ final class ClientModel {
         media.attach()
         media.audio.muted = muted
         media.leaveOperation = { [weak self] in self?.takeover(false) }
+        media.requestClipboardPaste = { [weak self] canvas, isRepeat in
+            self?.pasteDesktopClipboard(from: canvas, isRepeat: isRepeat) ?? false
+        }
     }
 
     func initialize() async {
@@ -409,6 +420,10 @@ final class ClientModel {
         initialization = task
         await task.value
         initialization = nil
+    }
+
+    func networkChanged(available: Bool) {
+        try? core?.networkChanged(available: available)
     }
 
     #if DEBUG
@@ -516,6 +531,11 @@ final class ClientModel {
     func requestSessionHandoff() {
         guard connected, selectedHost != nil, selectedSession != nil else { return }
         sessionHandoffRequestTrigger &+= 1
+        onRequestFocusWorkspace?()
+    }
+
+    func requestControlRoom() {
+        controlRoomRequestTrigger &+= 1
         onRequestFocusWorkspace?()
     }
 
@@ -667,7 +687,7 @@ final class ClientModel {
         let source = NativeFailureSource.connect(id)
         let previousFailure = nativeFailureID(for: source)
         busy = true
-        media.input.cancel()
+        releaseDesktopInput()
         operation = Task { @MainActor in
             defer { busy = false }
             do {
@@ -690,7 +710,7 @@ final class ClientModel {
         }
     }
     func disconnect() {
-        media.input.cancel()
+        releaseDesktopInput()
         let host = snapshot?.selectedHost
         command(scoped: false) { [weak self] core in
             guard self?.snapshot?.selectedHost == host else { return }
@@ -698,6 +718,7 @@ final class ClientModel {
         }
     }
     func forgetHost(_ id: String) {
+        if id == snapshot?.selectedHost { releaseDesktopInput() }
         command(scoped: false) { core in
             try await core.forgetHost(hostId: id)
         }
@@ -706,6 +727,7 @@ final class ClientModel {
         guard !busy, let core else { return false }
         busy = true
         defer { busy = false }
+        if session.hostId != snapshot?.selectedHost { releaseDesktopInput() }
         do {
             try await core.openWorkspaceSession(hostId: session.hostId, sessionId: session.sessionId)
             accept(try core.snapshot())
@@ -715,8 +737,34 @@ final class ClientModel {
             return false
         }
     }
+    func selectConnectedHostForDesktop(_ hostId: String) async -> Bool {
+        guard !busy else { return false }
+        if snapshot?.selectedHost == hostId && connected { return true }
+        guard let core, snapshot?.hostConnections.contains(where: {
+            $0.hostId == hostId && $0.connection == .connected
+        }) == true else { return false }
+        busy = true
+        defer { busy = false }
+        releaseDesktopInput()
+        media.input.cancel()
+        do {
+            try await core.selectHost(hostId: hostId)
+            accept(try core.snapshot())
+            return snapshot?.selectedHost == hostId && connected
+        } catch is CancellationError {
+            return false
+        } catch {
+            reportNativeError(failureMessage(error))
+            return false
+        }
+    }
     func createSession(hostId: String, provider: String, cwd: String, title: String) async -> Bool {
-        guard !busy, let core else { return false }
+        guard !busy, let core,
+              let workspace = snapshot?.hostConnections.first(where: { $0.hostId == hostId }) else { return false }
+        guard WorkspaceHostResources.canStart(workspace.resources) else {
+            reportNativeError(tr("resource_new_sessions_paused"))
+            return false
+        }
         busy = true
         defer { busy = false }
         do {
@@ -732,7 +780,18 @@ final class ClientModel {
         try await core?.inspectSubagent(hostId: host, parentId: parent, childId: child)
     }
 
-    func loadChatAttachment(context: String, id: String) async throws -> Data {
+    func antigravitySwarm(hostId: String, sessionId: String, etag: String?, before: UInt32?) async throws -> SwarmSnapshotInfo {
+        guard let core else {
+            throw NSError(domain: "Kite", code: 1, userInfo: [NSLocalizedDescriptionKey: tr("chat_backend_unavailable")])
+        }
+        return try await core.antigravitySwarm(hostId: hostId, sessionId: sessionId, etag: etag, before: before)
+    }
+
+    func inspectSwarmMember(hostId: String, sessionId: String, memberName: String) async throws -> SubagentInspectionInfo? {
+        try await core?.inspectSwarmMember(hostId: hostId, sessionId: sessionId, memberName: memberName)
+    }
+
+    func loadChatAttachment(context: String, file: AttachmentInfo) async throws -> Data {
         let target = destination
         try Task.checkCancellation()
         guard !context.isEmpty, target.conversation == context else { throw CancellationError() }
@@ -740,7 +799,12 @@ final class ClientModel {
             throw NSError(domain: "Kite", code: 1, userInfo: [NSLocalizedDescriptionKey: tr("chat_backend_unavailable")])
         }
         do {
-            let data = try await core.chatAttachment(context: context, id: id)
+            let data: Data
+            if file.generatedImage {
+                data = try await core.chatImage(context: context, id: file.id)
+            } else {
+                data = try await core.chatAttachment(context: context, id: file.id)
+            }
             try Task.checkCancellation()
             guard destination == target else { throw CancellationError() }
             return data
@@ -935,9 +999,17 @@ final class ClientModel {
     }
     func takeover(_ value: Bool) {
         if !value { releaseDesktopInput() }
-        guard let host = snapshot?.selectedHost, !value || windowFocused else { return }
+        guard let host = snapshot?.selectedHost, !value || (windowFocused && !desktopDiagnosticsVisible) else { return }
         desktopOperationRequested = value
-        command(scoped: value) { try await $0.setTakeover(hostId: host, enabled: value) }
+        command(scoped: value) {
+            guard !value || (self.desktopOperationRequested && self.windowFocused && !self.desktopDiagnosticsVisible) else { return }
+            try await $0.setTakeover(hostId: host, enabled: value)
+        }
+    }
+    func setDesktopDiagnosticsVisible(_ visible: Bool) {
+        guard desktopDiagnosticsVisible != visible else { return }
+        desktopDiagnosticsVisible = visible
+        if visible && (desktopOperationRequested || snapshot?.desktop.takeover == true) { takeover(false) }
     }
     func lostFocus() {
         let relinquish = windowFocused && (desktopOperationRequested || snapshot?.desktop.takeover == true)
@@ -1124,17 +1196,56 @@ final class ClientModel {
             if let next = try? core.snapshot() { accept(next) }
         }
     }
+    private var desktopClipboardTarget: DesktopClipboardPaste.Target? {
+        guard clipboardEnabled, NSApp.isActive, windowFocused, connected, desktopOperating,
+              let state = snapshot, state.desktop.status == .streaming, let host = state.selectedHost,
+              media.handle != 0, media.input.enabled else { return nil }
+        return DesktopClipboardPaste.Target(
+            hostId: host, mediaHandle: media.handle, streamGeneration: media.streamGeneration,
+            inputGeneration: media.input.generation
+        )
+    }
+
+    private func pasteDesktopClipboard(from canvas: VideoCanvas, isRepeat: Bool) -> Bool {
+        guard let core else { return false }
+        let currentTarget: @MainActor () -> DesktopClipboardPaste.Target? = { [weak self, weak canvas] in
+            guard let self, let canvas, canvas.canSendSynchronizedPaste,
+                  self.media.presenter.view === canvas else { return nil }
+            return self.desktopClipboardTarget
+        }
+        if isRepeat { return currentTarget() != nil }
+
+        let handled = desktopClipboardPaste.request(
+            currentTarget: currentTarget,
+            readText: { NSPasteboard.general.string(forType: .string) },
+            write: { host, text in try await core.writeClipboard(hostId: host, text: text) },
+            send: { [weak self] target, platform in
+                guard let self, let latest = try? core.snapshot(),
+                      latest.selectedHost == target.hostId, latest.connection == .connected,
+                      latest.desktop.status == .streaming, latest.desktop.takeover,
+                      currentTarget() == target else { return }
+                self.media.input.paste(platform)
+            }
+        )
+        if handled { media.input.barrier() }
+        return handled
+    }
+
     func synchronizeClipboard() async {
-        guard clipboardEnabled, NSApp.isActive, windowFocused, let core, let host = snapshot?.selectedHost,
-              desktopOperating else { return }
-        let target = destination, board = NSPasteboard.general, change = board.changeCount
-        let text = board.string(forType: .string)
-        do {
-            let remote = try await core.synchronizeClipboard(hostId: host, local: text)
-            guard clipboardEnabled, NSApp.isActive, windowFocused, destination == target, desktopOperating,
-                  board.changeCount == change, let remote, remote != text else { return }
-            board.clearContents(); board.setString(remote, forType: .string)
-        } catch { /* Transient clipboard failure must not interrupt Chat. */ }
+        guard desktopClipboardTarget != nil else { return }
+        await desktopClipboardPaste.synchronize { [weak self] in
+            guard let self, let core, let target = desktopClipboardTarget,
+                  !Task.isCancelled, desktopClipboardPaste.pending == nil else { return }
+            let pasteRevision = desktopClipboardPaste.revision
+            let board = NSPasteboard.general, change = board.changeCount
+            let text = board.string(forType: .string)
+            do {
+                let remote = try await core.synchronizeClipboard(hostId: target.hostId, local: text)
+                guard !Task.isCancelled, desktopClipboardTarget == target, desktopClipboardPaste.revision == pasteRevision,
+                      board.changeCount == change, let remote, remote != text else { return }
+                board.clearContents(); board.setString(remote, forType: .string)
+            } catch { /* Transient clipboard failures are local to the sync operation. */ }
+        }
     }
     func runClipboard() async {
         while !Task.isCancelled {

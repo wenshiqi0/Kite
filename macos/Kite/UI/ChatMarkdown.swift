@@ -6,6 +6,7 @@ struct ChatMarkdown: View, Equatable {
     var streaming = false
     var allowsAttachmentLinks = false
     var expandedSpacing = false
+    var inspect: () -> Void = {}
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks,
@@ -21,7 +22,8 @@ struct ChatMarkdown: View, Equatable {
             displaySource: effectiveChatMarkdownSource(source, streaming: streaming, normalized: rawDisplay),
             rawDisplaySource: rawDisplay,
             allowsAttachmentLinks: allowsAttachmentLinks,
-            expandedSpacing: expandedSpacing
+            expandedSpacing: expandedSpacing,
+            inspect: inspect
         ))
     }
 
@@ -30,6 +32,7 @@ struct ChatMarkdown: View, Equatable {
         let rawDisplaySource: String
         let allowsAttachmentLinks: Bool
         let expandedSpacing: Bool
+        let inspect: () -> Void
 
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.displaySource == rhs.displaySource
@@ -45,62 +48,63 @@ struct ChatMarkdown: View, Equatable {
             )
             VStack(alignment: .leading, spacing: expandedSpacing ? 21 : 9) {
                 ForEach(document.sections) { section in
-                    MarkdownBlocks(blocks: section.blocks, spacing: expandedSpacing ? 13 : 9)
+                    MarkdownBlocks(blocks: section.blocks, spacing: expandedSpacing ? 13 : 9, inspect: inspect)
                 }
             }
-            .chatTextActions(enabled: !document.blocks.isEmpty) { document.selectionText }
+            .chatTextActions(enabled: !document.blocks.isEmpty, inspect: inspect) { document.selectionText }
         }
     }
 }
 
 extension View {
-    func chatTextActions(enabled: Bool = true, text: @escaping () -> String) -> some View {
-        modifier(ChatTextActions(enabled: enabled, text: text))
+    func chatTextActions(enabled: Bool = true, inspect: @escaping () -> Void = {}, text: @escaping () -> String) -> some View {
+        modifier(ChatTextActions(enabled: enabled, inspect: inspect, text: text))
     }
 }
 
 private struct ChatTextActions: ViewModifier {
     let enabled: Bool
+    let inspect: () -> Void
     let text: () -> String
-    @State private var selection: Selection?
-
-    private struct Selection: Identifiable {
-        let id = UUID()
-        let text: String
-    }
+    @Environment(\.openChatReadingPage) private var openPage
 
     func body(content: Content) -> some View {
         // SwiftUI's inline selection adds a native overlay that can invalidate transcript layout.
         content.contextMenu {
             if enabled {
                 Button(tr("copy")) {
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    pasteboard.setString(text(), forType: .string)
+                    copyChatText(text())
                 }
-                Button(tr("chat_select_text") + "…") {
-                    selection = Selection(text: text())
+                Button(tr("chat_select_text")) {
+                    inspect()
+                    let value = text()
+                    openPage(ChatReadingPage(title: tr("chat_select_text")) {
+                        ChatTextSelectionView(text: value)
+                    })
                 }
             }
-        }.sheet(item: $selection) { selection in
-            ChatTextSelectionSheet(text: selection.text)
         }
     }
 }
 
-struct ChatTextSelectionSheet: View {
+struct ChatTextSelectionView: View {
     let text: String
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(tr("chat_select_text")).font(.headline)
-            ChatSelectableText(text: text).frame(height: 260)
-            HStack {
+        VStack(spacing: 10) {
+            HStack(spacing: 0) {
                 Spacer()
-                Button(tr("associated_task_close")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button {
+                    copyChatText(text)
+                } label: {
+                    Label(chatExtra("copy_all_text"), systemImage: "doc.on.doc")
+                }
             }
-        }.frame(width: 360).padding(18)
+            ChatSelectableText(text: text)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary).allowsHitTesting(false) }
+        }.padding(16)
     }
 }
 
@@ -115,7 +119,8 @@ private struct ChatSelectableText: NSViewRepresentable {
             textView.isSelectable = true
             textView.isRichText = false
             textView.font = .systemFont(ofSize: NSFont.systemFontSize)
-            textView.textContainerInset = NSSize(width: 8, height: 8)
+            textView.textContainerInset = NSSize(width: 12, height: 10)
+            textView.setAccessibilityLabel(tr("chat_select_text"))
         }
         return scroll
     }
@@ -144,6 +149,7 @@ struct ChatMarkdownDocument {
         var children: [Block] = []
         var taskChecked: Bool?
         var tableColumnWidths: [CGFloat] = []
+        var tableNeedsViewer = false
 
         fileprivate mutating func append(
             _ chunk: AttributedString, to path: ArraySlice<PresentationIntent.IntentType>, taskChecked: Bool?
@@ -161,7 +167,11 @@ struct ChatMarkdownDocument {
 
         fileprivate mutating func precomputeTableWidths() {
             if case .table(let columns) = kind {
-                tableColumnWidths = MarkdownTable.measureColumnWidths(count: columns.count, rows: children)
+                let table = ChatMarkdownTableData(columns: columns, rows: children)
+                tableNeedsViewer = table.needsViewer
+                if !tableNeedsViewer {
+                    tableColumnWidths = MarkdownTable.measureColumnWidths(count: columns.count, rows: children)
+                }
             }
             for index in children.indices {
                 children[index].precomputeTableWidths()
@@ -335,13 +345,7 @@ private extension ChatMarkdownDocument.Block {
         case .blockQuote, .listItem:
             return children.map(\.selectionText).joined(separator: "\n\n")
         case .table(let columns):
-            return children.map { row in
-                let cells = Dictionary(uniqueKeysWithValues: row.children.compactMap { cell -> (Int, String)? in
-                    guard case .tableCell(let index) = cell.kind else { return nil }
-                    return (index, cell.selectionText)
-                })
-                return columns.indices.map { cells[$0] ?? "" }.joined(separator: "\t")
-            }.joined(separator: "\n")
+            return ChatMarkdownTableData(columns: columns, rows: children).copyText
         case .thematicBreak:
             return "---"
         default:
@@ -364,16 +368,18 @@ private func isExternalChatLink(_ url: URL) -> Bool {
 private struct MarkdownBlocks: View {
     let blocks: ArraySlice<ChatMarkdownDocument.Block>
     var spacing: CGFloat = 9
+    let inspect: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: spacing) {
-            ForEach(blocks) { block in MarkdownBlock(block: block) }
+            ForEach(blocks) { block in MarkdownBlock(block: block, inspect: inspect) }
         }
     }
 }
 
 private struct MarkdownBlock: View {
     let block: ChatMarkdownDocument.Block
+    let inspect: () -> Void
 
     var body: some View {
         switch block.kind {
@@ -386,7 +392,7 @@ private struct MarkdownBlock: View {
         case .unorderedList:
             list(ordered: false)
         case .blockQuote:
-            MarkdownBlocks(blocks: block.children[...])
+            MarkdownBlocks(blocks: block.children[...], inspect: inspect)
                 .foregroundStyle(.secondary)
                 .padding(.leading, 11)
                 .overlay(alignment: .leading) {
@@ -395,7 +401,11 @@ private struct MarkdownBlock: View {
         case .codeBlock(let language):
             code(language: language)
         case .table(let columns):
-            MarkdownTable(columns: columns, rows: block.children, precomputedWidths: block.tableColumnWidths)
+            if block.tableNeedsViewer {
+                ExpandableChatMarkdownTable(table: ChatMarkdownTableData(columns: columns, rows: block.children), inspect: inspect)
+            } else {
+                MarkdownTable(columns: columns, rows: block.children, precomputedWidths: block.tableColumnWidths)
+            }
         case .thematicBreak:
             Divider()
         default:
@@ -416,7 +426,7 @@ private struct MarkdownBlock: View {
                             Text(ordered ? "\(ordinal)." : "•").foregroundStyle(.secondary)
                                 .fixedSize().accessibilityHidden(true)
                         }
-                        MarkdownBlocks(blocks: item.children[...])
+                        MarkdownBlocks(blocks: item.children[...], inspect: inspect)
                             .accessibilityElement(children: .contain)
                     }
                 }
@@ -426,19 +436,31 @@ private struct MarkdownBlock: View {
     }
 
     private func code(language: String?) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if let language, !language.isEmpty {
-                Text(language).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1).padding(.horizontal, 10).padding(.top, 8)
+        let literal = String(block.text.characters).trimmingOneTrailingNewline
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                if let language, !language.isEmpty {
+                    Text(verbatim: language).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    copyChatText(literal)
+                } label: {
+                    Image(systemName: "doc.on.doc").font(.caption).iconHitArea(24)
+                }
+                .buttonStyle(.borderless).disabled(literal.isEmpty)
+                .help(chatExtra("copy_code")).accessibilityLabel(chatExtra("copy_code"))
             }
+            .padding(.leading, 10).padding(.trailing, 4).padding(.top, 3)
             ScrollView(.horizontal) {
-                Text(String(block.text.characters).trimmingOneTrailingNewline)
+                Text(verbatim: literal)
                     .font(.callout.monospaced()).fixedSize()
-                    .lineSpacing(3).padding(10)
+                    .lineSpacing(3).padding(.horizontal, 10).padding(.bottom, 10)
             }
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         }.background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
             .clipShape(RoundedRectangle(cornerRadius: 8))
+            .chatTextActions(inspect: inspect) { literal }
     }
 
     private func headingSize(_ level: Int) -> CGFloat {

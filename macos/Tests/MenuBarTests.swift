@@ -49,11 +49,12 @@ final class MenuBarTests: XCTestCase {
         let visibleFrame = NSRect(x: -1800, y: -300, width: 1680, height: 1010)
         let island = SessionIslandPlacement(screenFrame: screenFrame, visibleFrame: visibleFrame, safeArea: .init(),
                                             menuBarHeight: 24)
-        XCTAssertEqual(island.expandedFrame, NSRect(x: -1194, y: 80, width: 468, height: 630))
+        XCTAssertEqual(island.expandedFrame(), NSRect(x: -1194, y: 80, width: 468, height: 630))
         XCTAssertEqual(island.collapsedFrame, NSRect(x: -1004, y: 684, width: 88, height: 24))
         XCTAssertNil(island.notch)
-        XCTAssertEqual(island.expandedFrame(preferredContentHeight: 250),
+        XCTAssertEqual(island.expandedFrame(preferredContentSize: .init(height: 250)),
                        NSRect(x: -1194, y: 456, width: 468, height: 254))
+        XCTAssertEqual(island.expandedFrame(preferredContentSize: .init(height: 1_000)), island.expandedFrame())
     }
 
     @MainActor
@@ -70,10 +71,16 @@ final class MenuBarTests: XCTestCase {
         XCTAssertEqual(notch.frame.minX + notch.leftWing, left.maxX)
         XCTAssertEqual(notch.frame.maxX - notch.rightWing, right.minX)
         XCTAssertEqual(island.collapsedFrame, notch.frame)
-        XCTAssertEqual(island.expandedFrame, NSRect(x: 522, y: 315, width: 468, height: 630))
-        XCTAssertEqual(island.expandedFrame.maxY, notch.frame.minY)
-        XCTAssertEqual(island.expandedFrame(preferredContentHeight: 250),
+        XCTAssertEqual(island.expandedFrame(), NSRect(x: 522, y: 315, width: 468, height: 630))
+        XCTAssertEqual(island.expandedFrame().maxY, notch.frame.minY)
+        XCTAssertEqual(island.expandedFrame(preferredContentSize: .init(height: 250)),
                        NSRect(x: 522, y: 691, width: 468, height: 254))
+        let controlRoom = island.expandedFrame(preferredContentSize: WorkspacePage.controlRoom.size)
+        let swarm = island.expandedFrame(preferredContentSize: .init(width: 960, height: 640))
+        XCTAssertEqual(controlRoom, NSRect(x: 366, y: 301, width: 780, height: 644))
+        XCTAssertEqual(swarm, NSRect(x: 276, y: 301, width: 960, height: 644))
+        XCTAssertEqual(controlRoom.midX, notch.centerX)
+        XCTAssertEqual(swarm.midX, notch.centerX)
     }
 
     @MainActor
@@ -82,13 +89,15 @@ final class MenuBarTests: XCTestCase {
         let visible = NSRect(x: 44, y: 1200, width: 312, height: 520)
         let compact = SessionIslandPlacement(screenFrame: smallScreen, visibleFrame: visible, safeArea: .init(),
                                               menuBarHeight: 24)
-        XCTAssertEqual(compact.expandedFrame, NSRect(x: 52, y: 1208, width: 296, height: 512))
-        XCTAssertEqual(compact.expandedFrame(preferredContentHeight: nil, topLeft: NSPoint(x: 600, y: -500)),
+        XCTAssertEqual(compact.expandedFrame(), NSRect(x: 52, y: 1208, width: 296, height: 512))
+        let wide = WorkspacePanelSize(width: 960, height: 640)
+        XCTAssertEqual(compact.expandedFrame(preferredContentSize: wide), compact.expandedFrame())
+        XCTAssertEqual(compact.expandedFrame(preferredContentSize: wide, topLeft: NSPoint(x: 600, y: -500)),
                        NSRect(x: 60, y: 1200, width: 296, height: 512))
         let narrowDisplay = NSRect(x: -140, y: 820, width: 12, height: 116)
         let narrow = SessionIslandPlacement(screenFrame: narrowDisplay, visibleFrame: narrowDisplay, safeArea: .init(),
                                             menuBarHeight: 24)
-        XCTAssertEqual(narrow.expandedFrame, NSRect(x: -140, y: 828, width: 12, height: 84))
+        XCTAssertEqual(narrow.expandedFrame(), NSRect(x: -140, y: 828, width: 12, height: 84))
         XCTAssertEqual(narrow.collapsedFrame.width, 12)
         XCTAssertTrue(narrow.safeBounds.contains(narrow.collapsedFrame))
     }
@@ -103,8 +112,8 @@ final class MenuBarTests: XCTestCase {
             topRight: CGRect(x: 956, y: 1084, width: 771, height: 37)
         )
         XCTAssertEqual(try XCTUnwrap(placement.notch).centerX, 863.5)
-        XCTAssertEqual(placement.expandedFrame, CGRect(x: 629, y: 454, width: 468, height: 630))
-        XCTAssertEqual(placement.expandedFrame(preferredContentHeight: 260, topLeft: CGPoint(x: 629.5, y: 999.5)),
+        XCTAssertEqual(placement.expandedFrame(), CGRect(x: 629, y: 454, width: 468, height: 630))
+        XCTAssertEqual(placement.expandedFrame(preferredContentSize: .init(height: 260), topLeft: CGPoint(x: 629.5, y: 999.5)),
                        CGRect(x: 629, y: 735, width: 468, height: 264))
     }
 
@@ -217,7 +226,7 @@ final class MenuBarTests: XCTestCase {
             topRight: CGRect(x: 848.5, y: 945, width: 663.5, height: 37)
         )
         let notch = try XCTUnwrap(placement.notch)
-        let panel = placement.expandedFrame
+        let panel = placement.expandedFrame()
         XCTAssertEqual(panel.maxY, notch.frame.minY)
 
         let model = ClientModel()
@@ -273,8 +282,8 @@ final class MenuBarTests: XCTestCase {
         defer { fixture.close() }
         try await Task.sleep(for: .milliseconds(120))
         hostView.view.layoutSubtreeIfNeeded()
-        let preferred = try XCTUnwrap(controls.preferredContentHeight)
-        let fitted = placement.expandedFrame(preferredContentHeight: preferred)
+        XCTAssertNotNil(controls.preferredContentSize.height)
+        let fitted = placement.expandedFrame(preferredContentSize: controls.preferredContentSize)
         XCTAssertLessThan(fitted.height, panel.height)
         let total = CGSize(width: stageWidth, height: fitted.height + notch.frame.height)
         hostView.rootView = makeStage(panelHeight: fitted.height)
@@ -422,8 +431,8 @@ final class MenuBarTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(120))
         let screen = try XCTUnwrap(panel.screen)
         let placement = SessionIslandPlacement(screen: screen)
-        let naturalHeight = try XCTUnwrap(island.controls.preferredContentHeight)
-        XCTAssertEqual(panel.frame, placement.expandedFrame(preferredContentHeight: naturalHeight))
+        XCTAssertNotNil(island.controls.preferredContentSize.height)
+        XCTAssertEqual(panel.frame, placement.expandedFrame(preferredContentSize: island.controls.preferredContentSize))
         let shortView = try XCTUnwrap(panel.contentView)
         shortView.layoutSubtreeIfNeeded()
         try attachSnapshot(shortView, name: "session-island-short")
@@ -432,12 +441,13 @@ final class MenuBarTests: XCTestCase {
         let boundsBeforeMenu = panel.frame
         let menu = NSMenu()
         NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: menu)
-        island.controls.setPreferredContentHeight(260)
+        let wide = WorkspacePanelSize(width: 780, height: 260)
+        island.controls.setPreferredContentSize(width: wide.width, height: wide.height)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(panel.frame, boundsBeforeMenu)
         NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: menu)
         try await Task.sleep(for: .milliseconds(120))
-        XCTAssertEqual(panel.frame, placement.expandedFrame(preferredContentHeight: 260))
+        XCTAssertEqual(panel.frame, placement.expandedFrame(preferredContentSize: wide))
         XCTAssertEqual(panel.frame.maxY, originalTop, accuracy: 1)
         XCTAssertTrue(controller.viewIfLoaded?.window === panel)
         shortView.layoutSubtreeIfNeeded()
@@ -446,10 +456,20 @@ final class MenuBarTests: XCTestCase {
         XCTAssertEqual(workspaceView.frame, viewport.bounds)
         let hosts = try XCTUnwrap(popUpButtons(in: shortView).first { $0.accessibilityLabel() == tr("hosts") })
         try assertPopupHit(hosts, in: shortView, at: NSPoint(x: hosts.bounds.midX, y: 3))
-        island.controls.setPreferredContentHeight(nil)
+        let proposedDrag = NSPoint(x: placement.safeBounds.minX + 20, y: originalTop - 20)
+        let offset = NSPoint(x: 12, y: 12)
+        panel.onDrag?(offset, NSPoint(x: proposedDrag.x + offset.x, y: proposedDrag.y - offset.y))
+        let dragged = placement.expandedFrame(preferredContentSize: wide, topLeft: proposedDrag)
+        XCTAssertEqual(panel.frame, dragged)
+        XCTAssertFalse(island.controls.isDockedToTop)
+
+        island.controls.setPreferredContentSize(width: nil, height: nil)
         try await Task.sleep(for: .milliseconds(120))
-        XCTAssertEqual(panel.frame, placement.expandedFrame)
-        XCTAssertEqual(panel.frame.maxY, originalTop, accuracy: 1)
+        XCTAssertEqual(panel.frame, dragged)
+        panel.onDragEnd?()
+        try await Task.sleep(for: .milliseconds(120))
+        let movedTopLeft = NSPoint(x: dragged.minX, y: dragged.maxY)
+        XCTAssertEqual(panel.frame, placement.expandedFrame(topLeft: movedTopLeft))
         island.controls.togglePin()
         island.applicationDeactivated(Notification(name: NSApplication.didResignActiveNotification))
         XCTAssertEqual(panel.presentation, .interactive)
@@ -465,6 +485,8 @@ final class MenuBarTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(120))
         XCTAssertTrue(panel.contentViewController?.children.first === controller)
         XCTAssertTrue(controller.viewIfLoaded?.window === panel)
+        XCTAssertTrue(island.controls.isDockedToTop)
+        XCTAssertEqual(panel.frame.maxY, originalTop, accuracy: 1)
         island.controls.togglePin()
         island.applicationDeactivated(Notification(name: NSApplication.didResignActiveNotification))
         XCTAssertEqual(panel.presentation, .collapsed)
@@ -789,15 +811,19 @@ final class MenuBarTests: XCTestCase {
     }
 
     @MainActor
-    private func key(_ text: String, code: UInt16, in window: NSWindow) throws -> NSEvent {
-        try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+    private func key(_ text: String, code: UInt16, in window: NSWindow,
+                     modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
                                      windowNumber: window.windowNumber, context: nil, characters: text,
                                      charactersIgnoringModifiers: text, isARepeat: false, keyCode: code))
     }
 
     @MainActor
-    func testSettingsSelectionAndControlRoomKeepFocusAcrossWorkspaceUpdates() async throws {
+    func testSettingsSelectionAndControlRoomShortcutKeepTheWorkspaceAndFocus() async throws {
         let delegate = AppDelegate()
+        let previousMenu = NSApp.mainMenu
+        defer { NSApp.mainMenu = previousMenu }
+        delegate.installMainMenu()
         let model = delegate.model
         let core = try KiteCore(secretStore: PresentationSecrets(), observer: PresentationObserver())
         var state = try core.snapshot()
@@ -813,6 +839,10 @@ final class MenuBarTests: XCTestCase {
         let focusing = expectation(forNotification: NSWindow.didBecomeKeyNotification, object: panel)
         try clickCollapsedIsland()
         await fulfillment(of: [focusing], timeout: 3)
+        let panelView = try XCTUnwrap(panel.contentView)
+        try await waitForLayout(panelView) { panel.isKeyWindow }
+        let placement = SessionIslandPlacement(screen: try XCTUnwrap(panel.screen))
+        try await waitForLayout(panelView) { panel.frame == placement.expandedFrame(preferredContentSize: island.controls.preferredContentSize) }
 
         delegate.showSettings()
         let settings = try XCTUnwrap(NSApp.windows.first { $0.identifier?.rawValue == "KiteSettings" && $0.isVisible })
@@ -833,7 +863,7 @@ final class MenuBarTests: XCTestCase {
             state.revision += 1
             state.agentOutput = "Streaming output while Settings is selected (index)"
             model.accept(state)
-            island.controls.setPreferredContentHeight(CGFloat(380 + index * 20))
+            island.controls.setPreferredContentSize(width: 780, height: CGFloat(380 + index * 20))
             try await Task.sleep(for: .milliseconds(65))
             XCTAssertTrue(NSApp.keyWindow === settings)
             XCTAssertTrue(settings.firstResponder === editor)
@@ -841,32 +871,42 @@ final class MenuBarTests: XCTestCase {
             XCTAssertEqual(panel.frame, originalFrame)
         }
 
-        delegate.showControlRoom()
-        let room = try XCTUnwrap(NSApp.windows.first { $0.identifier?.rawValue == "KiteControlRoom" && $0.isVisible })
-        defer { if room.isVisible { room.close() } }
-        try await Task.sleep(for: .milliseconds(100))
-        let roomView = try XCTUnwrap(room.contentView)
-        roomView.layoutSubtreeIfNeeded()
-        XCTAssertTrue(NSApp.keyWindow === room)
-        let refresh = try XCTUnwrap(nativeButtons(in: roomView).first)
-        XCTAssertTrue(refresh.isEnabled)
-        refresh.performClick(nil)
+        let visibleWindows = NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init)
+        let appMenu = try XCTUnwrap(NSApp.mainMenu?.items.first?.submenu)
+        let roomItem = try XCTUnwrap(appMenu.item(withTitle: tr("control_room_title")))
+        XCTAssertEqual(roomItem.keyEquivalent, "r")
+        XCTAssertEqual(roomItem.keyEquivalentModifierMask, [.command, .shift])
+        XCTAssertTrue(roomItem.target === delegate)
+        let shortcut = try key("r", code: 15, in: settings, modifiers: [.command, .shift])
+        NSApp.sendEvent(shortcut)
+        let roomFrame = placement.expandedFrame(preferredContentSize: WorkspacePage.controlRoom.size)
+        try await waitForLayout(panelView) { panel.isKeyWindow && panel.frame == roomFrame }
+        XCTAssertEqual(Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init)), Set(visibleWindows))
+        XCTAssertNil(panel.attachedSheet)
+        let back = try XCTUnwrap(nativeView(NSButton.self, in: panelView) { $0.accessibilityIdentifier() == "workspace-page-back" })
+        try await waitForLayout(panelView) { panel.firstResponder === back }
 
-        let responder = try XCTUnwrap(room.firstResponder)
         for index in 0..<3 {
             state.revision += 1
             state.agentOutput = "Streaming output while Control Room is selected (index)"
             model.accept(state)
             NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
             try await Task.sleep(for: .milliseconds(65))
-            XCTAssertTrue(NSApp.keyWindow === room)
-            XCTAssertTrue(room.firstResponder === responder)
-            XCTAssertEqual(panel.frame, originalFrame)
+            XCTAssertTrue(NSApp.keyWindow === panel)
+            XCTAssertTrue(panel.firstResponder === back)
+            XCTAssertEqual(panel.frame, roomFrame)
         }
 
-        let returnedToSettings = expectation(forNotification: NSWindow.didBecomeKeyNotification, object: settings)
-        room.performClose(nil)
-        await fulfillment(of: [returnedToSettings], timeout: 3)
+        NSApp.sendEvent(try key("\u{1b}", code: 53, in: panel))
+        try await waitForLayout(panelView) {
+            let size = island.controls.preferredContentSize
+            return size.width == nil && panel.frame == placement.expandedFrame(preferredContentSize: size) && back.window == nil
+        }
+        XCTAssertEqual(panel.frame.width, originalFrame.width)
+        XCTAssertEqual(panel.frame.maxY, originalFrame.maxY)
+        XCTAssertTrue(NSApp.keyWindow === panel)
+        XCTAssertTrue(settings.isVisible)
+        settings.makeKeyAndOrderFront(nil)
         XCTAssertTrue(NSApp.keyWindow === settings)
         XCTAssertTrue(settings.firstResponder === editor)
         XCTAssertEqual(editor.selectedRange(), selection)
@@ -874,12 +914,6 @@ final class MenuBarTests: XCTestCase {
         XCTAssertFalse(delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: true))
         XCTAssertTrue(NSApp.keyWindow === panel)
         XCTAssertTrue(delegate.sessionIsland() === island)
-    }
-
-    @MainActor
-    private func nativeButtons(in view: NSView) -> [NSButton] {
-        if let button = view as? NSButton { return [button] }
-        return view.subviews.flatMap(nativeButtons(in:))
     }
 
     @MainActor
@@ -920,9 +954,9 @@ final class MenuBarTests: XCTestCase {
         hostedView.layoutSubtreeIfNeeded()
         let screen = try XCTUnwrap(window.screen)
         let placement = SessionIslandPlacement(screen: screen)
-        XCTAssertEqual(hostedView.bounds.width, placement.expandedFrame.width, accuracy: 1)
-        XCTAssertEqual(window.frame.midX, placement.expandedFrame.midX, accuracy: 1)
-        XCTAssertEqual(window.frame.maxY, placement.expandedFrame.maxY, accuracy: 1)
+        XCTAssertEqual(hostedView.bounds.width, placement.expandedFrame().width, accuracy: 1)
+        XCTAssertEqual(window.frame.midX, placement.expandedFrame().midX, accuracy: 1)
+        XCTAssertEqual(window.frame.maxY, placement.expandedFrame().maxY, accuracy: 1)
         try await Task.sleep(for: .milliseconds(120))
         let anchoredFrame = window.frame
 
@@ -1264,14 +1298,15 @@ final class MenuBarTests: XCTestCase {
         let chatSize = NSSize(width: size.width, height: 620)
         try await capture(WorkspaceView(model: model, openDesktop: {}, openLocalHost: {}, openSettings: {}), name: "menu-bar-list", size: size)
         try await capture(ChatPane(model: model).frame(width: chatSize.width, height: chatSize.height), name: "compact-chat", size: chatSize)
-        let collapsed = try await capture(SessionOptionsPopover(model: model, target: model.destination)
-            .background(Color(nsColor: .windowBackgroundColor)), name: "session-options")
-        let expanded = try await capture(SessionOptionsPopover(model: model, target: model.destination, permissionsExpanded: true)
-            .background(Color(nsColor: .windowBackgroundColor)), name: "session-permissions")
-        XCTAssertEqual(collapsed.width, 340)
-        XCTAssertEqual(expanded.width, collapsed.width)
-        XCTAssertGreaterThan(expanded.height, collapsed.height)
-        XCTAssertLessThan(expanded.height, chatSize.width)
+        let optionsSize = NSSize(width: 340, height: 460)
+        let collapsed = try await capture(WorkspaceDetailPage(title: tr("session_options"), onBack: {}) {
+            ChatSessionOptions(model: model, target: model.destination)
+        }, name: "session-options", size: optionsSize)
+        let expanded = try await capture(WorkspaceDetailPage(title: tr("session_options"), onBack: {}) {
+            ChatSessionOptions(model: model, target: model.destination, permissionsExpanded: true)
+        }, name: "session-permissions", size: optionsSize)
+        XCTAssertEqual(collapsed, optionsSize)
+        XCTAssertEqual(expanded, optionsSize)
     }
 
     @MainActor
