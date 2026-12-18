@@ -1091,6 +1091,17 @@ impl client::Handler for HostKeyHandler {
     }
 }
 
+impl Drop for HostKeyHandler {
+    fn drop(&mut self) {
+        // `russh` executes `stream_write.shutdown().await?` before invoking
+        // `Handler::disconnected`, so an ENOTCONN/ECONNRESET shutdown error
+        // (common on macOS/BSD sockets and TCP RST) drops the handler without
+        // calling `disconnected`. Cleaning up in `Drop` guarantees permits and
+        // blocked waiters are always released on transport teardown.
+        self.channels.on_disconnected();
+    }
+}
+
 fn verify_host_key(trusted: Option<&PublicKey>, presented: &PublicKey) -> Result<(), SshError> {
     match trusted {
         Some(trusted) if trusted.key_data() == presented.key_data() => Ok(()),
@@ -1495,6 +1506,7 @@ mod tests {
         pause_session_open: AtomicBool,
         pause_direct_tcpip_open: AtomicBool,
         reject_direct_tcpip: AtomicBool,
+        linger_zero: AtomicBool,
         active_sessions: Mutex<HashSet<ChannelId>>,
         active_direct_tcpip: Mutex<HashSet<ChannelId>>,
         peak_active_sessions: std::sync::atomic::AtomicUsize,
@@ -1504,6 +1516,7 @@ mod tests {
         pending_direct_tcpip_replies: Mutex<Vec<server::ChannelOpenHandle>>,
         open_exec_handles: Mutex<Vec<(ChannelId, server::Handle)>>,
         pending_barrier_execs: Mutex<Vec<(ChannelId, Vec<u8>, server::Handle)>>,
+        connection_aborts: Mutex<Vec<tokio::sync::oneshot::Sender<()>>>,
         state_changed: tokio::sync::Notify,
     }
 
@@ -1514,6 +1527,7 @@ mod tests {
                 pause_session_open: AtomicBool::new(false),
                 pause_direct_tcpip_open: AtomicBool::new(false),
                 reject_direct_tcpip: AtomicBool::new(false),
+                linger_zero: AtomicBool::new(false),
                 active_sessions: Mutex::new(HashSet::new()),
                 active_direct_tcpip: Mutex::new(HashSet::new()),
                 peak_active_sessions: std::sync::atomic::AtomicUsize::new(0),
@@ -1523,8 +1537,16 @@ mod tests {
                 pending_direct_tcpip_replies: Mutex::new(Vec::new()),
                 open_exec_handles: Mutex::new(Vec::new()),
                 pending_barrier_execs: Mutex::new(Vec::new()),
+                connection_aborts: Mutex::new(Vec::new()),
                 state_changed: tokio::sync::Notify::new(),
             })
+        }
+
+        fn abort_connections(&self) {
+            let aborts = std::mem::take(&mut *self.connection_aborts.lock().unwrap());
+            for tx in aborts {
+                let _ = tx.send(());
+            }
         }
 
         fn release_session(&self, channel: ChannelId) {
@@ -1789,6 +1811,68 @@ mod tests {
         }
     }
 
+    struct ResettableTcpStream {
+        stream: Option<TcpStream>,
+        abort_rx: tokio::sync::oneshot::Receiver<()>,
+    }
+
+    impl AsyncRead for ResettableTcpStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if Pin::new(&mut self.abort_rx).poll(cx).is_ready() {
+                self.stream = None;
+                return Poll::Ready(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )));
+            }
+            let Some(stream) = self.stream.as_mut() else {
+                return Poll::Ready(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )));
+            };
+            Pin::new(stream).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for ResettableTcpStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let Some(stream) = self.stream.as_mut() else {
+                return Poll::Ready(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )));
+            };
+            Pin::new(stream).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let Some(stream) = self.stream.as_mut() else {
+                return Poll::Ready(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )));
+            };
+            Pin::new(stream).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let Some(stream) = self.stream.as_mut() else {
+                return Poll::Ready(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )));
+            };
+            Pin::new(stream).poll_shutdown(cx)
+        }
+    }
+
     async fn spawn_strict_host(max_sessions: usize) -> (Target, Arc<StrictServerState>) {
         let state = StrictServerState::new(max_sessions);
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
@@ -1803,13 +1887,26 @@ mod tests {
         let accept_state = Arc::clone(&state);
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
+                if accept_state.linger_zero.load(Ordering::SeqCst) {
+                    socket.set_zero_linger().unwrap();
+                }
+                let (abort_tx, abort_rx) = tokio::sync::oneshot::channel();
+                accept_state
+                    .connection_aborts
+                    .lock()
+                    .unwrap()
+                    .push(abort_tx);
+                let stream = ResettableTcpStream {
+                    stream: Some(socket),
+                    abort_rx,
+                };
                 let handler = StrictMaxSessionsHandler {
                     state: Arc::clone(&accept_state),
                     echo_channels: HashSet::new(),
                 };
                 let cfg = Arc::clone(&config);
                 tokio::spawn(async move {
-                    if let Ok(session) = server::run_stream(cfg, socket, handler).await {
+                    if let Ok(session) = server::run_stream(cfg, stream, handler).await {
                         let _ = session.await;
                     }
                 });
@@ -2118,8 +2215,19 @@ mod tests {
         assert_eq!(server.rejected_count(), 0);
 
         // A 7th open_command must queue behind stream_slots until one stream drops.
+        let queued_started = Arc::new(tokio::sync::Notify::new());
+        let queued_started_task = Arc::clone(&queued_started);
         let s = Arc::clone(&session);
-        let queued_stream = tokio::spawn(async move { s.open_command("echo-stream").await });
+        let queued_stream = tokio::spawn(async move {
+            queued_started_task.notify_one();
+            s.open_command("echo-stream").await
+        });
+        queued_started.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !queued_stream.is_finished(),
+            "7th open_command must stay parked while all stream_slots are held"
+        );
         // Drop one persistent stream -> closes its server channel and unblocks the 7th.
         drop(streams.pop().unwrap());
         let seventh = tokio::time::timeout(Duration::from_secs(5), queued_stream)
@@ -2201,9 +2309,19 @@ mod tests {
         for _ in 0..MAX_COMMAND_STREAMS {
             streams.push(session.open_command("hang").await.unwrap());
         }
+        let waiter_started = Arc::new(tokio::sync::Notify::new());
+        let waiter_started_task = Arc::clone(&waiter_started);
         let s = Arc::clone(&session);
-        let waiter = tokio::spawn(async move { s.open_command("hang").await });
-        tokio::task::yield_now().await;
+        let waiter = tokio::spawn(async move {
+            waiter_started_task.notify_one();
+            s.open_command("hang").await
+        });
+        waiter_started.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !waiter.is_finished(),
+            "waiter must be parked on stream_slots before disconnect"
+        );
         session.close().await.unwrap();
 
         let err = tokio::time::timeout(Duration::from_secs(2), waiter)
@@ -2213,6 +2331,221 @@ mod tests {
             .err()
             .expect("open_command on closed session must fail");
         assert!(matches!(err, SshError::Protocol(_)));
+        drop(streams);
+    }
+
+    #[tokio::test]
+    async fn abrupt_tcp_reset_wakes_blocked_permit_waiters() {
+        let (target, server) = spawn_strict_host(10).await;
+        server.linger_zero.store(true, Ordering::SeqCst);
+        let session = Arc::new(
+            Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                .await
+                .unwrap(),
+        );
+
+        // Saturate both stream_slots (6) and the remaining session_slots (2).
+        let mut streams = Vec::new();
+        for _ in 0..MAX_COMMAND_STREAMS {
+            streams.push(session.open_command("hang").await.unwrap());
+        }
+        let mut hanging_execs = Vec::new();
+        for _ in 0..(MAX_SESSION_CHANNELS - MAX_COMMAND_STREAMS) {
+            let s = Arc::clone(&session);
+            hanging_execs.push(tokio::spawn(async move { s.exec("hang", b"").await }));
+        }
+        server
+            .wait_until(|st| st.open_exec_handles.lock().unwrap().len() == MAX_SESSION_CHANNELS)
+            .await;
+        assert_eq!(session.stream_slots.available_permits(), 0);
+        assert_eq!(session.session_slots.available_permits(), 0);
+
+        // Park one waiter on stream_slots and one waiter on session_slots.
+        let stream_started = Arc::new(tokio::sync::Notify::new());
+        let stream_started_task = Arc::clone(&stream_started);
+        let s1 = Arc::clone(&session);
+        let stream_waiter = tokio::spawn(async move {
+            stream_started_task.notify_one();
+            s1.open_command("hang").await
+        });
+
+        let exec_started = Arc::new(tokio::sync::Notify::new());
+        let exec_started_task = Arc::clone(&exec_started);
+        let s2 = Arc::clone(&session);
+        let exec_waiter = tokio::spawn(async move {
+            exec_started_task.notify_one();
+            s2.exec("echo blocked", b"").await
+        });
+
+        stream_started.notified().await;
+        exec_started.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !stream_waiter.is_finished(),
+            "open_command waiter must be parked on stream_slots before TCP reset"
+        );
+        assert!(
+            !exec_waiter.is_finished(),
+            "exec waiter must be parked on session_slots before TCP reset"
+        );
+
+        // Drop the server TCP socket with SO_LINGER(0) to emit a TCP RST,
+        // exercising russh's `stream_write.shutdown().await?` early-return path
+        // that drops HostKeyHandler without invoking Handler::disconnected.
+        server.abort_connections();
+
+        let stream_err = tokio::time::timeout(Duration::from_secs(2), stream_waiter)
+            .await
+            .expect("abrupt TCP reset must wake stream_slots waiter promptly")
+            .unwrap()
+            .err()
+            .expect("open_command after TCP reset must fail");
+        assert!(matches!(stream_err, SshError::Protocol(_)));
+
+        let exec_err = tokio::time::timeout(Duration::from_secs(2), exec_waiter)
+            .await
+            .expect("abrupt TCP reset must wake session_slots waiter promptly")
+            .unwrap()
+            .expect_err("exec after TCP reset must fail");
+        assert!(matches!(exec_err, SshError::Protocol(_)));
+
+        for task in hanging_execs {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+        drop(streams);
+    }
+
+    #[tokio::test]
+    async fn shutdown_enotconn_bypassing_disconnected_callback_still_wakes_waiters() {
+        // Wraps a real TCP stream so `poll_shutdown` returns `NotConnected`,
+        // reproducing BSD/macOS `shutdown(SHUT_WR) -> ENOTCONN` where `russh`
+        // returns early at `stream_write.shutdown().await?` and drops
+        // `HostKeyHandler` without ever invoking `Handler::disconnected`.
+        struct ShutdownNotConnectedStream(TcpStream);
+
+        impl AsyncRead for ShutdownNotConnectedStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for ShutdownNotConnectedStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::NotConnected)))
+            }
+        }
+
+        let (target, server) = spawn_strict_host(10).await;
+        server.linger_zero.store(true, Ordering::SeqCst);
+
+        let (socket, _) = connect_tcp(&target, true).await.unwrap();
+        let presented = Arc::new(Mutex::new(None));
+        let channels = Arc::new(ChannelRegistry::new(
+            MAX_SESSION_CHANNELS,
+            MAX_COMMAND_STREAMS,
+        ));
+        let handler = HostKeyHandler {
+            trusted: None,
+            presented: Arc::clone(&presented),
+            allow_unpinned_host_key: Arc::new(AtomicBool::new(true)),
+            channels: Arc::clone(&channels),
+        };
+        let mut handle =
+            client::connect_stream(client_config(), ShutdownNotConnectedStream(socket), handler)
+                .await
+                .unwrap();
+        let host_key = presented.lock().unwrap().take().unwrap();
+        assert!(
+            handle
+                .authenticate_none(target.username.clone())
+                .await
+                .unwrap()
+                .success()
+        );
+        let session = Arc::new(Session::new(handle, host_key, channels));
+
+        let mut streams = Vec::new();
+        for _ in 0..MAX_COMMAND_STREAMS {
+            streams.push(session.open_command("hang").await.unwrap());
+        }
+        let mut hanging_execs = Vec::new();
+        for _ in 0..(MAX_SESSION_CHANNELS - MAX_COMMAND_STREAMS) {
+            let s = Arc::clone(&session);
+            hanging_execs.push(tokio::spawn(async move { s.exec("hang", b"").await }));
+        }
+        server
+            .wait_until(|st| st.open_exec_handles.lock().unwrap().len() == MAX_SESSION_CHANNELS)
+            .await;
+
+        let stream_started = Arc::new(tokio::sync::Notify::new());
+        let stream_started_task = Arc::clone(&stream_started);
+        let s1 = Arc::clone(&session);
+        let stream_waiter = tokio::spawn(async move {
+            stream_started_task.notify_one();
+            s1.open_command("hang").await
+        });
+
+        let exec_started = Arc::new(tokio::sync::Notify::new());
+        let exec_started_task = Arc::clone(&exec_started);
+        let s2 = Arc::clone(&session);
+        let exec_waiter = tokio::spawn(async move {
+            exec_started_task.notify_one();
+            s2.exec("echo blocked", b"").await
+        });
+
+        stream_started.notified().await;
+        exec_started.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!stream_waiter.is_finished());
+        assert!(!exec_waiter.is_finished());
+
+        // Trigger server-side disconnect; client's `ShutdownNotConnectedStream`
+        // guarantees `stream_write.shutdown().await?` returns `NotConnected`
+        // before `Handler::disconnected`, relying strictly on `HostKeyHandler::drop`.
+        server.abort_connections();
+
+        let stream_err = tokio::time::timeout(Duration::from_secs(2), stream_waiter)
+            .await
+            .expect(
+                "HostKeyHandler::drop must wake stream_slots waiter when shutdown returns ENOTCONN",
+            )
+            .unwrap()
+            .err()
+            .expect("open_command after disconnect must fail");
+        assert!(matches!(stream_err, SshError::Protocol(_)));
+
+        let exec_err = tokio::time::timeout(Duration::from_secs(2), exec_waiter)
+            .await
+            .expect("HostKeyHandler::drop must wake session_slots waiter when shutdown returns ENOTCONN")
+            .unwrap()
+            .expect_err("exec after disconnect must fail");
+        assert!(matches!(exec_err, SshError::Protocol(_)));
+
+        for task in hanging_execs {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
         drop(streams);
     }
 
