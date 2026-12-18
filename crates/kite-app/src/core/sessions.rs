@@ -307,7 +307,8 @@ impl AppCore {
                 _ => None,
             };
         let snapshot = self.snapshot();
-        let clients = self.chat_clients.lock().await;
+        let mut clients = self.chat_clients.lock().await;
+        let mut retired = self.prune_closed_chat_clients(&mut clients);
         let mut states = BTreeMap::new();
         let mut details = BTreeMap::new();
         let mut git_updates = BTreeMap::new();
@@ -421,7 +422,9 @@ impl AppCore {
                 routed.push((ConversationKey::new(&c.host.id, &session.id), runtime));
             }
         }
+        retired.extend(self.evict_idle_chat_clients(&mut clients, MAX_CHAT_CLIENTS, None));
         drop(clients);
+        drop(retired);
         if self.generation.load(Ordering::SeqCst) == generation {
             if !git_updates.is_empty() {
                 let mut git_changed = false;
@@ -497,13 +500,13 @@ impl AppCore {
         if key.host != c.host.id {
             return;
         }
-        let runtime = self
-            .chat_clients
-            .lock()
-            .await
-            .get(&client)
-            .filter(|client| !client.is_closed())
-            .map(|client| client.runtime());
+        let (runtime, retired) = {
+            let mut clients = self.chat_clients.lock().await;
+            let retired = self.prune_closed_chat_clients(&mut clients);
+            let runtime = clients.get(&client).map(|client| client.runtime());
+            (runtime, retired)
+        };
+        drop(retired);
         if let Some(runtime) = runtime {
             self.route_runtime(vec![(key.clone(), runtime)]);
         }
@@ -1241,7 +1244,9 @@ impl AppCore {
                         .map(ConversationKey::history_key)
                         .unwrap_or_else(|| fingerprint(&record.terminal_id)),
                 );
-                core.chat_clients.lock().await.remove(&key);
+                let retired = core.chat_clients.lock().await.remove(&key);
+                lock(&core.chat_client_used).remove(&key);
+                drop(retired);
                 lock(&core.chat_failures).remove(&key);
                 lock(&core.paused_processes).remove(&pane_key(&c.host.id, &record.terminal_id));
                 core.persist_pauses()?;
@@ -1353,7 +1358,9 @@ impl AppCore {
                         .map(ConversationKey::history_key)
                         .unwrap_or_else(|| fingerprint(&record.terminal_id)),
                 );
-                core.chat_clients.lock().await.remove(&key);
+                let retired = core.chat_clients.lock().await.remove(&key);
+                lock(&core.chat_client_used).remove(&key);
+                drop(retired);
                 lock(&core.chat_failures).remove(&key);
                 lock(&core.uploads).remove(&key);
                 lock(&core.skill_drafts).remove(&key);

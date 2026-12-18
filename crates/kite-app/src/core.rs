@@ -370,6 +370,10 @@ pub struct LegacyImport {
     pub trusted_keys: Vec<(String, String)>,
 }
 const PROVIDER_SCAN_INTERVAL: Duration = Duration::from_secs(120);
+/// Maximum concurrent persistent `ChatClient` proxy streams retained when idle
+/// and unselected (kept strictly below `kite-ssh` stream slots to preserve room
+/// for short-lived `terminal-api` RPCs and attachment transfers).
+const MAX_CHAT_CLIENTS: usize = 3;
 
 #[derive(Default)]
 struct ProviderScanState {
@@ -473,6 +477,8 @@ pub struct AppCore {
     consumed_approvals: Mutex<BTreeSet<String>>,
     agent_starts: Mutex<BTreeMap<String, PendingAgentStart>>,
     chat_clients: AsyncMutex<BTreeMap<AgentKey, Arc<ChatClient>>>,
+    chat_client_used: Mutex<BTreeMap<AgentKey, u64>>,
+    chat_client_clock: AtomicU64,
     chat_failures: Mutex<BTreeMap<AgentKey, Instant>>,
     uploads: Mutex<BTreeMap<AgentKey, Vec<Upload>>>,
     skill_drafts: Mutex<BTreeMap<AgentKey, SkillDraft>>,
@@ -652,6 +658,8 @@ impl AppCore {
             consumed_approvals: Mutex::new(BTreeSet::new()),
             agent_starts: Mutex::new(BTreeMap::new()),
             chat_clients: AsyncMutex::new(BTreeMap::new()),
+            chat_client_used: Mutex::new(BTreeMap::new()),
+            chat_client_clock: AtomicU64::new(0),
             chat_failures: Mutex::new(BTreeMap::new()),
             uploads: Mutex::new(BTreeMap::new()),
             skill_drafts: Mutex::new(BTreeMap::new()),
@@ -1613,6 +1621,105 @@ impl AppCore {
             .unwrap_or_else(|| client.initial.clone()))
     }
 
+    fn touch_chat_client(&self, key: &AgentKey) {
+        let seq = self.chat_client_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        lock(&self.chat_client_used).insert(key.clone(), seq);
+    }
+
+    fn selected_chat_client_key(&self) -> Option<AgentKey> {
+        let state = lock(&self.state);
+        if let Some(selected) = state.selected.as_ref()
+            && let Some(agent) = state
+                .live
+                .get(selected)
+                .and_then(|live| live.agent.as_ref())
+        {
+            return Some(agent.key.clone());
+        }
+        let host = state.snapshot.selected_host.as_deref()?;
+        let selected_agent = state.snapshot.selected_agent.as_deref()?;
+        let agent = state
+            .snapshot
+            .agents
+            .iter()
+            .find(|agent| agent.terminal_id == selected_agent)?;
+        Some(AgentKey::new(host, agent))
+    }
+
+    fn chat_client_protected(
+        client: &ChatClient,
+        key: &AgentKey,
+        selected: Option<&AgentKey>,
+        extra_protected: Option<&AgentKey>,
+    ) -> bool {
+        if selected == Some(key) || extra_protected == Some(key) {
+            return true;
+        }
+        let runtime = client.runtime();
+        if runtime.approval().is_some() || runtime.question().is_some() {
+            return true;
+        }
+        matches!(
+            runtime.phase(),
+            ResponseActivity::Sending
+                | ResponseActivity::Thinking
+                | ResponseActivity::Tool
+                | ResponseActivity::Responding
+                | ResponseActivity::Waiting
+        )
+    }
+
+    fn prune_closed_chat_clients(
+        &self,
+        clients: &mut BTreeMap<AgentKey, Arc<ChatClient>>,
+    ) -> Vec<Arc<ChatClient>> {
+        let closed: Vec<_> = clients
+            .iter()
+            .filter(|(_, client)| client.is_closed())
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut retired = Vec::with_capacity(closed.len());
+        for key in closed {
+            if let Some(client) = clients.remove(&key) {
+                retired.push(client);
+            }
+        }
+        lock(&self.chat_client_used).retain(|key, _| clients.contains_key(key));
+        retired
+    }
+
+    fn evict_idle_chat_clients(
+        &self,
+        clients: &mut BTreeMap<AgentKey, Arc<ChatClient>>,
+        limit: usize,
+        extra_protected: Option<&AgentKey>,
+    ) -> Vec<Arc<ChatClient>> {
+        let mut retired = Vec::new();
+        if clients.len() <= limit {
+            return retired;
+        }
+        let selected = self.selected_chat_client_key();
+        let mut used = lock(&self.chat_client_used);
+        used.retain(|key, _| clients.contains_key(key));
+        while clients.len() > limit {
+            let victim = clients
+                .iter()
+                .filter(|(key, client)| {
+                    !Self::chat_client_protected(client, key, selected.as_ref(), extra_protected)
+                })
+                .min_by_key(|(key, _)| (used.get(*key).copied().unwrap_or(0), (*key).clone()))
+                .map(|(key, _)| key.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            used.remove(&victim);
+            if let Some(client) = clients.remove(&victim) {
+                retired.push(client);
+            }
+        }
+        retired
+    }
+
     async fn refresh_composer(
         &self,
         c: &Connected,
@@ -1629,46 +1736,85 @@ impl AppCore {
         };
         let key = AgentKey::new(&c.host.id, agent);
         let bound = |live: &LiveSession| live.active_agent().is_some_and(|a| a.key == key);
-        let mut clients = self.chat_clients.lock().await;
-        if clients.get(&key).is_some_and(|c| c.is_closed()) {
-            clients.remove(&key);
-        }
-        if !clients.contains_key(&key)
-            && lock(&self.chat_failures)
+        let mut client = {
+            let mut clients = self.chat_clients.lock().await;
+            let mut retired = self.prune_closed_chat_clients(&mut clients);
+            let existing = clients.get(&key).cloned();
+            if existing.is_some() {
+                self.touch_chat_client(&key);
+                retired.extend(self.evict_idle_chat_clients(
+                    &mut clients,
+                    MAX_CHAT_CLIENTS,
+                    Some(&key),
+                ));
+            } else {
+                let can_connect = lock(&self.chat_failures)
+                    .get(&key)
+                    .is_none_or(|retry| Instant::now() >= *retry);
+                let target = if can_connect {
+                    MAX_CHAT_CLIENTS.saturating_sub(1)
+                } else {
+                    MAX_CHAT_CLIENTS
+                };
+                retired.extend(self.evict_idle_chat_clients(&mut clients, target, Some(&key)));
+            }
+            drop(clients);
+            drop(retired);
+            existing
+        };
+        if client.is_none() {
+            let mut clients = self.chat_clients.lock().await;
+            let mut retired = self.prune_closed_chat_clients(&mut clients);
+            if let Some(existing) = clients.get(&key).cloned() {
+                self.touch_chat_client(&key);
+                client = Some(existing);
+            } else if lock(&self.chat_failures)
                 .get(&key)
                 .is_none_or(|retry| Instant::now() >= *retry)
-        {
-            self.update_live(conversation, |live| {
-                if bound(live) {
-                    live.composer.loading = true;
-                }
-            });
-            match ChatClient::connect(&c.ssh, &agent.pane_id, &reference.value).await {
-                Ok(client) => {
-                    lock(&self.chat_failures).remove(&key);
-                    clients.insert(key.clone(), Arc::new(client));
-                }
-                Err(error) => {
-                    lock(&self.chat_failures)
-                        .insert(key.clone(), Instant::now() + Duration::from_secs(5));
-                    if self.generation.load(Ordering::SeqCst) == generation {
-                        self.update_live(conversation, |live| {
-                            if bound(live) {
-                                live.composer = Composer {
-                                    details: error.to_string(),
-                                    ..Composer::default()
-                                };
-                            }
-                        });
+            {
+                self.update_live(conversation, |live| {
+                    if bound(live) {
+                        live.composer.loading = true;
                     }
-                    return;
+                });
+                match ChatClient::connect(&c.ssh, &agent.pane_id, &reference.value).await {
+                    Ok(connected) => {
+                        lock(&self.chat_failures).remove(&key);
+                        let connected = Arc::new(connected);
+                        clients.insert(key.clone(), connected.clone());
+                        self.touch_chat_client(&key);
+                        retired.extend(self.evict_idle_chat_clients(
+                            &mut clients,
+                            MAX_CHAT_CLIENTS,
+                            Some(&key),
+                        ));
+                        client = Some(connected);
+                    }
+                    Err(error) => {
+                        lock(&self.chat_failures)
+                            .insert(key.clone(), Instant::now() + Duration::from_secs(5));
+                        drop(clients);
+                        drop(retired);
+                        if self.generation.load(Ordering::SeqCst) == generation {
+                            self.update_live(conversation, |live| {
+                                if bound(live) {
+                                    live.composer = Composer {
+                                        details: error.to_string(),
+                                        ..Composer::default()
+                                    };
+                                }
+                            });
+                        }
+                        return;
+                    }
                 }
             }
+            drop(clients);
+            drop(retired);
         }
-        let Some(client) = clients.get(&key).cloned() else {
+        let Some(client) = client else {
             return;
         };
-        drop(clients);
         if self
             .snapshot()
             .providers
@@ -1730,7 +1876,7 @@ impl AppCore {
                             self.self_weak.clone(),
                             conversation.clone(),
                             key.clone(),
-                            client.clone(),
+                            Arc::downgrade(&client),
                             rx,
                             last_history,
                             generation,
@@ -2136,7 +2282,9 @@ impl AppCore {
         }
         lock(&self.consumed_approvals).clear();
         lock(&self.agent_starts).clear();
-        self.chat_clients.lock().await.clear();
+        let retired_clients = std::mem::take(&mut *self.chat_clients.lock().await);
+        lock(&self.chat_client_used).clear();
+        drop(retired_clients);
         lock(&self.chat_failures).clear();
         for files in lock(&self.uploads).values_mut() {
             for file in files {
@@ -2233,6 +2381,7 @@ impl AppCore {
                 return Err(AppError::State("selected harness is unavailable".into()));
             }
             let result = if agent.agent.as_deref().is_some_and(providers::managed) {
+                core.touch_chat_client(&key);
                 let client = core
                     .chat_clients
                     .lock()
@@ -2472,11 +2621,13 @@ impl AppCore {
                 ));
             }
             if request.starts_with("rpc-") {
+                let key = AgentKey::new(&c.host.id, &agent);
+                core.touch_chat_client(&key);
                 let client = core
                     .chat_clients
                     .lock()
                     .await
-                    .get(&AgentKey::new(&c.host.id, &agent))
+                    .get(&key)
                     .cloned()
                     .ok_or_else(|| AppError::State("approval connection expired".into()))?;
                 client.approve(&request, choice).await?;
@@ -2586,11 +2737,13 @@ impl AppCore {
                 .find(|a| a.terminal_id == id)
                 .ok_or_else(|| AppError::State("agent unavailable".into()))?;
             core.require_confirmed_agent(&c.host.id, agent)?;
+            let key = AgentKey::new(&c.host.id, agent);
+            core.touch_chat_client(&key);
             let client = core
                 .chat_clients
                 .lock()
                 .await
-                .get(&AgentKey::new(&c.host.id, agent))
+                .get(&key)
                 .cloned()
                 .ok_or_else(|| AppError::State("question connection unavailable".into()))?;
             let generation = core.generation.load(Ordering::SeqCst);
@@ -3239,15 +3392,22 @@ async fn watch_client_runtime(
     weak: std::sync::Weak<AppCore>,
     conversation: ConversationKey,
     agent_key: AgentKey,
-    client: Arc<ChatClient>,
+    client: std::sync::Weak<ChatClient>,
     mut rx: tokio::sync::watch::Receiver<(u64, u64)>,
     mut last_history: u64,
     generation: u64,
 ) {
     while rx.changed().await.is_ok() {
-        if client.phase() == ResponseActivity::Responding && rx.borrow().1 == last_history {
+        let Some(live_client) = client.upgrade() else {
+            break;
+        };
+        if live_client.phase() == ResponseActivity::Responding && rx.borrow().1 == last_history {
+            drop(live_client);
             tokio::time::sleep(Duration::from_millis(33)).await;
         }
+        let Some(live_client) = client.upgrade() else {
+            break;
+        };
         let (_, history_rev) = *rx.borrow_and_update();
         let Some(core) = weak.upgrade() else {
             break;
@@ -3255,12 +3415,15 @@ async fn watch_client_runtime(
         if core.generation.load(Ordering::SeqCst) != generation {
             break;
         }
-        let runtime = client.runtime();
+        let runtime = live_client.runtime();
+        let client_id = live_client.id();
+        let closed = live_client.is_closed();
+        drop(live_client);
         let history_advanced = history_rev != last_history;
         last_history = history_rev;
         let bound = core.update_live(&conversation, |live| {
             if live.active_agent().is_none_or(|a| a.key != agent_key)
-                || live.runtime_client_id != Some(client.id())
+                || live.runtime_client_id != Some(client_id)
             {
                 return false;
             }
@@ -3275,7 +3438,7 @@ async fn watch_client_runtime(
             }
             true
         });
-        if bound != Some(true) || client.is_closed() {
+        if bound != Some(true) || closed {
             break;
         }
     }
