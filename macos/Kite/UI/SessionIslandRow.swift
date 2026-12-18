@@ -147,7 +147,7 @@ struct SessionIslandRow: View {
                 searching: searching,
                 inspect: { inspect($0) }
             )
-            .padding(.leading, 58)
+            .padding(.leading, 56)
             .padding(.trailing, 12)
         }
         .modifier(PanelCardSurface(selected: selected, keyboardFocused: keyboardFocused))
@@ -197,7 +197,7 @@ struct SessionIslandRow: View {
                     }
                 }
             }
-            .padding(.leading, 57)
+            .padding(.leading, 56)
             .padding(.trailing, 12)
             .padding(.bottom, 8)
         }

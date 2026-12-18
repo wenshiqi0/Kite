@@ -62,8 +62,8 @@ struct WorkflowStageSummaryView: View {
                     Text(pill.label)
                         .font(.caption2.weight(.medium).monospacedDigit())
                         .foregroundStyle(pill.color)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
                         .background(pill.color.opacity(0.14), in: Capsule())
                         .lineLimit(1)
                 }
@@ -159,6 +159,38 @@ extension SubagentInfo {
     }
 }
 
+struct SubagentTreeHeaderLabel: View {
+    let count: Int
+    let workflowSummary: WorkflowStageSummaryInfo?
+
+    private var countLabel: some View {
+        Text(String(format: tr("subagents_count"), count))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+    }
+
+    var body: some View {
+        if let workflowSummary, workflowSummary.total > 0 {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    countLabel
+                        .fixedSize(horizontal: true, vertical: false)
+                    WorkflowStageSummaryView(summary: workflowSummary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    countLabel
+                    WorkflowStageSummaryView(summary: workflowSummary)
+                }
+                .padding(.vertical, 4)
+            }
+        } else {
+            countLabel
+        }
+    }
+}
+
 struct SubagentTree: View {
     let model: ClientModel
     let agents: [SubagentInfo]
@@ -173,13 +205,9 @@ struct SubagentTree: View {
         if !agents.isEmpty || failed {
             DisclosureGroup(isExpanded: $expanded) {
                 AssociatedTaskRows(model: model, tasks: agents, failed: failed, connected: connected, inspect: inspect)
+                    .padding(.bottom, 4)
             } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(String(format: tr("subagents_count"), agents.count)).font(.caption).foregroundStyle(.secondary)
-                    if let workflowSummary, workflowSummary.total > 0 {
-                        WorkflowStageSummaryView(summary: workflowSummary)
-                    }
-                }
+                SubagentTreeHeaderLabel(count: agents.count, workflowSummary: workflowSummary)
             }.disclosureGroupStyle(FullWidthDisclosureStyle())
             .onChange(of: searching, initial: true) { _, value in expanded = value }
         }

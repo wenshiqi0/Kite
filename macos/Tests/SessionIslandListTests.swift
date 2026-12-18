@@ -109,6 +109,89 @@ final class SessionIslandListTests: XCTestCase {
     }
 
     @MainActor
+    func testSubagentHeaderLaysOutHorizontallyWhenSpacePermitsAndWrapsWhenNarrow() throws {
+        let completed = WorkflowStageSummaryInfo(
+            total: 2, running: 0, waitingApproval: 0, waitingQuestion: 0, completed: 2, failed: 0
+        )
+        let crowded = WorkflowStageSummaryInfo(
+            total: 5, running: 1, waitingApproval: 1, waitingQuestion: 0, completed: 2, failed: 1
+        )
+        let horizontal = NSHostingView(
+            rootView: SubagentTreeHeaderLabel(count: 2, workflowSummary: completed)
+                .frame(width: 360, alignment: .leading)
+        )
+        horizontal.frame = NSRect(x: 0, y: 0, width: 360, height: 100)
+        horizontal.layoutSubtreeIfNeeded()
+        let singleLineHeight = horizontal.fittingSize.height
+
+        let narrow = NSHostingView(
+            rootView: SubagentTreeHeaderLabel(count: 5, workflowSummary: crowded)
+                .frame(width: 140, alignment: .leading)
+        )
+        narrow.frame = NSRect(x: 0, y: 0, width: 140, height: 100)
+        narrow.layoutSubtreeIfNeeded()
+        let wrappedHeight = narrow.fittingSize.height
+
+        XCTAssertLessThan(singleLineHeight, 26, "Subagent count and summary pills should fit on one row when horizontal space permits")
+        XCTAssertGreaterThan(wrappedHeight, singleLineHeight + 10, "Crowded summary pills should fall back to stacked lines when narrow")
+
+        let child = SubagentInfo(
+            id: "child-1", parentId: "parent-1", name: "worker", task: "Check layout", status: "done",
+            updatedMs: 1_000, hostId: "mini", sessionId: "child-session", machine: "wen-mini",
+            provider: "pi", connected: true, delegationPolicy: nil, inheritedFromParent: false,
+            role: nil, label: nil
+        )
+        let secondChild = SubagentInfo(
+            id: "child-2", parentId: "parent-1", name: "reviewer", task: "Verify docs", status: "done",
+            updatedMs: 1_000, hostId: "mini", sessionId: "child-session-2", machine: "wen-mini",
+            provider: "pi", connected: true, delegationPolicy: nil, inheritedFromParent: false,
+            role: nil, label: nil
+        )
+        let tree = NSHostingView(
+            rootView: SubagentTree(
+                model: ClientModel(), agents: [child, secondChild], failed: false, connected: true,
+                workflowSummary: completed, inspect: { _ in }
+            ).frame(width: 360, alignment: .leading)
+        )
+        tree.frame = NSRect(x: 0, y: 0, width: 360, height: 100)
+        tree.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(tree.fittingSize.height, IconControl.hitSize + 2)
+
+        var snapshot = try fixture()
+        var piSession = try XCTUnwrap(snapshot.hostConnections[0].sessions.first)
+        piSession.id = "pi-subagents"
+        piSession.provider = "pi"
+        piSession.title = "拉取 html review 文档"
+        piSession.preview = "已拉取并整理为纯文本文件"
+        piSession.status = "done"
+        piSession.subagents = [child, secondChild]
+        piSession.workflowSummary = completed
+        snapshot.hostConnections[0].sessions.append(piSession)
+        snapshot.workspaceSessionOrder.append(key("studio", "pi-subagents"))
+        let model = ClientModel()
+        model.accept(snapshot)
+        let row = try XCTUnwrap(listing(snapshot).rows(for: .allSessions).first { $0.id == key("studio", "pi-subagents") })
+        let rowView = NSHostingView(
+            rootView: SessionIslandRow(
+                model: model, row: row, selected: false, searching: false, canHandoff: false,
+                open: {}, handoff: {}, archive: {}, delete: {}, inspect: { _ in }
+            )
+            .padding(12)
+            .frame(width: 440, alignment: .leading)
+            .background(SessionIslandStyle.background)
+            .preferredColorScheme(.dark)
+        )
+        rowView.appearance = NSAppearance(named: .darkAqua)
+        rowView.frame = NSRect(x: 0, y: 0, width: 440, height: 140)
+        rowView.layoutSubtreeIfNeeded()
+        let fitted = rowView.fittingSize
+        rowView.frame = NSRect(x: 0, y: 0, width: 440, height: fitted.height)
+        rowView.layoutSubtreeIfNeeded()
+        XCTAssertLessThan(fitted.height, 128, "Session row with single-line subagent strip should stay compact")
+        try attachSnapshot(rowView, name: "session-island-subagent-row")
+    }
+
+    @MainActor
     func testPreviewJumpOpensChatInTheSameIslandAndPreservesDraft() async throws {
         var snapshot = try presentationFixture()
         snapshot.selectedSession = "shared"
