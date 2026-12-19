@@ -1,6 +1,6 @@
 # 系统架构、仓库布局与依赖边界
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-07
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-20
 > 相关提案：[RFC 0001](../../rfcs/0001-architecture.md)、[RFC 0014](../../rfcs/0014-linux-host-node.md)、[RFC 0024](../../rfcs/0024-bun-server-monorepo.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)
 
 ## 1. 仓库布局
@@ -68,7 +68,7 @@ target/                  构建输出（不提交）
 | `kite-terminal` | 领域 | Herdr Core 探测、Kite Node 终端客户端及会话与终端模型 |
 | `kite-agent` | 领域 | 对话历史定位与解析、统一 Item/Block 与 Thread 模型、结构化聊天与有界附件传输、模型/额度/Skill/通知与状态行 `ActivityLine` 推导 |
 | `kite-stream` | 领域 | Sunshine 配对与会话管理、通过 `moonlight-common-c` 接收视频/音频帧并输出至 `MediaSink`、串流输入编码 |
-| `kite-app` | 应用 | 编排领域 crate：多主机独立工作区、连接与重连生命周期、带 revision 的快照与增量推送、唯一 tokio 运行时；可选 `host-node` 特性承载主机节点与 MCP/ACP CLI |
+| `kite-app` | 应用 | 编排领域 crate：多主机独立工作区、连接与重连生命周期、带 revision 的快照与增量推送、唯一 tokio 运行时；可选 `host-node` 特性承载主机节点、MCP/ACP CLI、原生统一 pane 端点代理（`backend proxy --pane`，桥接 `owner.sock` NDJSON 与 Codex `codex-*.sock` Unix WebSocket 及 `approvalPolicy` 旁路状态）与 Linux 预 Tokio `exec-harness` transient scope 启动器 |
 | `kite-ffi` | 边界 | 唯一对外客户端库：UniFFI 导出、Windows 进程内 C ABI、Android JNI 与 Apple/Windows C 媒体通道、平台日志初始化；**不得包含业务逻辑** |
 | `kite-node` | 可执行入口 | Linux/macOS 主机节点可执行入口，调用 `kite-app::host_node`，只负责参数与退出码 |
 | `kite-desktop` | 原生桌面展示 | Linux GTK 主机控制面板与托盘展示层，仅调用 `kite-node` 结构化 CLI，不引入 provider 或服务策略 |
@@ -120,11 +120,11 @@ target/                  构建输出（不提交）
 | package | 职责 | 允许依赖的 `@kite/*` 包 |
 | --- | --- | --- |
 | `@kite/protocol` | 共享 JSON 校验原语、会话目录 schema、Provider 枚举（`PROVIDERS` / `CHAT_PROVIDERS` / `MANAGED_PROVIDERS`）、ACP 帧校验与上限常量 | 无 |
-| `@kite/runtime` | 文件原子写入、锁、进程/socket/RPC 原语、与具体认证厂商解耦的网络 ACP WebSocket 服务端与客户端传输机制 | `@kite/protocol` |
+| `@kite/runtime` | 文件原子写入、锁、进程/socket/RPC 原语（含 `unixSocketRpc`）、与具体认证厂商解耦的网络 ACP WebSocket 服务端与客户端传输机制 | `@kite/protocol` |
 | `@kite/auth` | 可插拔网络 ACP 服务端鉴权、对端解析与节点发现注册表（`AuthRegistry`），内置 Token（loopback + SSH 转发）与默认启用的 Tailscale LocalAPI 实现 | `@kite/protocol`、`@kite/runtime` |
-| `@kite/platform` | 宿主系统机制：Linux cgroup v2 资源采集与预算执行、X11 桌面观测/输入/启动适配、系统服务探测 | `@kite/protocol`、`@kite/runtime` |
-| `@kite/providers` | 会话目录与恢复锁、统一 owner 生命周期（`HarnessLifecycle`）、Codex/Claude/DSH/Ply/Antigravity/Pi 适配器、附件与历史投影、网络 ACP 网关逻辑（`KiteAcp`） | `@kite/protocol`、`@kite/runtime`、`@kite/platform` |
-| `@kite/host` | 主机适配器统一 CLI 入口（含 `acp`、`proxy`、会话/历史/桌面/资源子命令） | `@kite/protocol`、`@kite/runtime`、`@kite/auth`、`@kite/platform`、`@kite/providers` |
+| `@kite/platform` | 宿主系统机制：Linux cgroup v2 预算配置（`configure` / `set_limit`）、`exec-agent`、`attachCoreTerminal`、账本核对回收、OOM 诊断与非原生 `exec-harness` 回退（与 Rust `kite-node exec-harness` 共享同一 v1 `budget.lock` / `budget.json` 账本、持锁权威预算语义与 `kite-agents.slice` 契约）、X11 桌面观测/输入/启动适配、系统服务探测 | `@kite/protocol`、`@kite/runtime` |
+| `@kite/providers` | 会话目录与恢复锁、统一 owner 生命周期（`HarnessLifecycle`）、统一进程内 pane 传输（`connectPaneRpc` / `resolvePaneEndpoint` 覆盖全部 5 个结构化聊天 provider 的本地 NDJSON/Unix WS 直连）、Codex/Claude/DSH/Ply/Antigravity/Pi 适配器、附件与历史投影、网络 ACP 网关逻辑（`KiteAcp`） | `@kite/protocol`、`@kite/runtime`、`@kite/platform` |
+| `@kite/host` | 主机适配器统一 CLI 入口（含 `acp`、兼容/测试用 `proxy`、会话/`session-create-open`/历史/桌面/资源子命令） | `@kite/protocol`、`@kite/runtime`、`@kite/auth`、`@kite/platform`、`@kite/providers` |
 | `@kite/linux-host` | Linux 用户级安装器、打包器与 Docker 部署脚本 | `@kite/protocol`、`@kite/runtime` |
 
 ### 3.2 TypeScript 与构建约定

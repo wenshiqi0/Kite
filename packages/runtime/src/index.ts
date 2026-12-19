@@ -315,7 +315,7 @@ export async function run(
     stdout: "pipe",
     stderr: "pipe",
     ...(options.cwd ? { cwd: options.cwd } : {}),
-    ...(options.env ? { env: options.env } : {}),
+    env: options.env ?? process.env,
   });
   const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout ?? 8000);
   try {

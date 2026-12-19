@@ -474,6 +474,12 @@ impl Drop for Client {
 impl Client {
     pub async fn connect(ssh: &Session, pane: &str, thread: &str) -> Result<Self, Error> {
         require_node(ssh).await?;
+        Self::connect_verified(ssh, pane, thread).await
+    }
+
+    /// Connect to a pane proxy on an SSH session whose `kite-node` API version has
+    /// already been verified (e.g. during `AppCore::connect`).
+    pub async fn connect_verified(ssh: &Session, pane: &str, thread: &str) -> Result<Self, Error> {
         if thread.len() != 36 || !thread.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             return Err(Error::Invalid("thread ID"));
         }
@@ -589,7 +595,7 @@ impl Client {
             configuration: Value::Null,
             session_service_tier: None,
         };
-        client
+        let init = client
             .request(
                 "initialize",
                 json!({"clientInfo":{"name":"kite","title":"Kite","version":"0.2.0"},"capabilities":{"experimentalApi":true}}),
@@ -598,10 +604,27 @@ impl Client {
         client.write(json!({"method":"initialized"})).await?;
         // These reads use distinct RPC IDs and have no data dependencies. Keep
         // thread/resume behind the owner check even on a high-latency SSH link.
-        let (models, loaded, configuration) = tokio::try_join!(
+        // Codex app-server returns `userAgent` without `serverInfo` and exposes
+        // settings via `configRequirements/read`, so prefetch it in the same wave;
+        // Kite harnesses return `serverInfo` and inline `session_settings`.
+        let prefetch_requirements = init.get("serverInfo").is_none_or(Value::is_null);
+        let requirements_req = async {
+            if prefetch_requirements {
+                Ok::<_, Error>(
+                    client
+                        .request("configRequirements/read", json!({}))
+                        .await
+                        .ok(),
+                )
+            } else {
+                Ok(None)
+            }
+        };
+        let (models, loaded, configuration, prefetched_requirements) = tokio::try_join!(
             client.list_models(),
             client.request("thread/loaded/list", json!({})),
             client.request("config/read", json!({"includeLayers":false})),
+            requirements_req,
         )?;
         client.models = models;
         if !loaded["data"]
@@ -625,7 +648,10 @@ impl Client {
         if let Some(settings) = configuration["config"].get("session_settings") {
             client.managed_settings = true;
             client.settings = settings::decode_native(settings)?;
-        } else if let Ok(requirements) = client.request("configRequirements/read", json!({})).await
+        } else if let Some(requirements) = prefetched_requirements {
+            client.settings = settings::codex(&client.configuration, &requirements["requirements"]);
+        } else if !prefetch_requirements
+            && let Ok(requirements) = client.request("configRequirements/read", json!({})).await
         {
             client.settings = settings::codex(&client.configuration, &requirements["requirements"]);
         }
@@ -2350,6 +2376,166 @@ mod tests {
         assert_eq!(final_runtime.phase(), crate::interaction::Activity::Failed);
         assert!(final_runtime.question().is_none());
         assert!(final_runtime.approval().is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_handshake_pipelines_config_requirements_and_degrades_cleanly_on_error() {
+        const THREAD: &str = "12345678-1234-1234-1234-123456789abc";
+
+        async fn run_case(
+            requirements_error: bool,
+            include_session_settings: bool,
+        ) -> (Client, Vec<String>) {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut reader = BufReader::new(server_io);
+                // 1. initialize -> return Codex-style userAgent without serverInfo.
+                let init = read_json(&mut reader).await.unwrap();
+                assert_eq!(init["method"], "initialize");
+                let mut line = serde_json::to_vec(&json!({
+                    "id": init["id"],
+                    "result": { "userAgent": "codex-app-server/0.177.3" }
+                }))
+                .unwrap();
+                line.push(b'\n');
+                reader.get_mut().write_all(&line).await.unwrap();
+                reader.get_mut().flush().await.unwrap();
+
+                let initialized = read_json(&mut reader).await.unwrap();
+                assert_eq!(initialized["method"], "initialized");
+
+                // 2. Read ALL 4 pipelined requests BEFORE replying to any of them.
+                //    If configRequirements/read waited for config/read, this would deadlock.
+                let mut wave = Vec::new();
+                for _ in 0..4 {
+                    wave.push(read_json(&mut reader).await.unwrap());
+                }
+                let wave_methods: Vec<String> = wave
+                    .iter()
+                    .map(|req| req["method"].as_str().unwrap().to_owned())
+                    .collect();
+                for req in wave {
+                    let id = req["id"].clone();
+                    let response = match req["method"].as_str().unwrap() {
+                        "model/list" => json!({
+                            "id": id,
+                            "result": {
+                                "data": [{
+                                    "model": "gpt-5.4",
+                                    "displayName": "GPT-5.4",
+                                    "description": "",
+                                    "hidden": false,
+                                    "isDefault": true,
+                                    "defaultReasoningEffort": "high",
+                                    "supportedReasoningEfforts": [{"reasoningEffort":"high","description":"High"}],
+                                    "inputModalities": ["text"]
+                                }],
+                                "nextCursor": null
+                            }
+                        }),
+                        "thread/loaded/list" => json!({
+                            "id": id,
+                            "result": { "data": [THREAD] }
+                        }),
+                        "config/read" => {
+                            let mut cfg = json!({
+                                "model": "gpt-5.4",
+                                "model_reasoning_effort": "high",
+                                "approval_policy": "on-request",
+                                "sandbox_mode": "workspace-write"
+                            });
+                            if include_session_settings {
+                                cfg["session_settings"] = json!([{
+                                    "id": "approval_mode",
+                                    "name": "Tool approval",
+                                    "currentValue": "ask",
+                                    "options": [{"value": "ask", "name": "Ask"}]
+                                }]);
+                            }
+                            json!({ "id": id, "result": { "config": cfg } })
+                        }
+                        "configRequirements/read" => {
+                            if requirements_error {
+                                json!({
+                                    "id": id,
+                                    "error": { "code": -32601, "message": "method not found" }
+                                })
+                            } else {
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "requirements": {
+                                            "allowedApprovalPolicies": ["on-request", "never"],
+                                            "allowedSandboxModes": ["workspace-write", "danger-full-access"]
+                                        }
+                                    }
+                                })
+                            }
+                        }
+                        other => panic!("unexpected wave method {other}"),
+                    };
+                    let mut line = serde_json::to_vec(&response).unwrap();
+                    line.push(b'\n');
+                    reader.get_mut().write_all(&line).await.unwrap();
+                }
+                reader.get_mut().flush().await.unwrap();
+
+                // 3. Complete observe_thread (thread/resume + thread/turns/list).
+                let resume = read_json(&mut reader).await.unwrap();
+                assert_eq!(resume["method"], "thread/resume");
+                let mut line = serde_json::to_vec(&json!({
+                    "id": resume["id"],
+                    "result": { "thread": { "id": THREAD, "status": { "type": "idle" } } }
+                }))
+                .unwrap();
+                line.push(b'\n');
+                reader.get_mut().write_all(&line).await.unwrap();
+                reader.get_mut().flush().await.unwrap();
+
+                let turns = read_json(&mut reader).await.unwrap();
+                assert_eq!(turns["method"], "thread/turns/list");
+                let mut line = serde_json::to_vec(&json!({
+                    "id": turns["id"],
+                    "result": { "data": [] }
+                }))
+                .unwrap();
+                line.push(b'\n');
+                reader.get_mut().write_all(&line).await.unwrap();
+                reader.get_mut().flush().await.unwrap();
+                (reader.into_inner(), wave_methods)
+            });
+
+            let client = tokio::time::timeout(
+                Duration::from_secs(2),
+                Client::from_stream(client_io, THREAD),
+            )
+            .await
+            .expect("pipelined Codex handshake must not deadlock")
+            .unwrap();
+            let (_peer, methods) = server.await.unwrap();
+            (client, methods)
+        }
+
+        // Case A: pipelined configRequirements/read succeeds and populates Codex settings.
+        let (codex_client, methods) = run_case(false, false).await;
+        assert!(methods.iter().any(|m| m == "configRequirements/read"));
+        assert!(methods.iter().any(|m| m == "config/read"));
+        assert!(!codex_client.managed_settings);
+        assert!(
+            !codex_client.settings.is_empty(),
+            "pipelined requirements must populate Codex settings"
+        );
+
+        // Case B: configRequirements/read error degrades cleanly without failing handshake.
+        let (degraded_client, _) = run_case(true, false).await;
+        assert!(!degraded_client.managed_settings);
+        assert!(degraded_client.settings.is_empty());
+
+        // Case C: explicit session_settings still takes precedence over prefetched requirements.
+        let (managed_client, _) = run_case(false, true).await;
+        assert!(managed_client.managed_settings);
+        assert_eq!(managed_client.settings.len(), 1);
+        assert_eq!(managed_client.settings[0].id, "approval_mode");
     }
 }
 #[test]

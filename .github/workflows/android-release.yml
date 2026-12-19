@@ -100,14 +100,18 @@ jobs:
         run: python3 -m unittest discover -s android/scripts -p 'test_*.py'
 
       - name: Install pinned Bun
-        run: curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14"
+        run: |
+          curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14"
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check PR review gate and dispatch contract
+        run: python3 -m unittest -v scripts/test_pr_review_gate.py scripts/test_pr_review_plan.py
 
       - name: Check TypeScript packages and Linux host tooling
-        run: |
-          export PATH="$HOME/.bun/bin:$PATH"
-          bun install --frozen-lockfile
-          bun run check
-          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+        run: bun run check
 
       - name: Install native Linux QA dependencies
         run: |

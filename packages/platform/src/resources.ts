@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { cpus, loadavg } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { check, integer, type Json, object, type SessionRecord, string } from "@kite/protocol";
 import {
   atomic,
@@ -46,6 +46,7 @@ export interface OwnerIdentity {
   bootstrap_pid?: number;
   shell_pid?: number;
   registry_managed?: boolean;
+  delegate_scope?: boolean;
   [key: string]: unknown;
 }
 interface Reservation {
@@ -167,6 +168,80 @@ export function descendants(table: Map<number, ProcessFact>, roots: number[]): P
     const p = table.get(pid);
     return p ? [p] : [];
   });
+}
+export function processTree(roots: number[]): ProcessFact[] {
+  if (process.platform === "darwin") return descendants(processes(), roots);
+  const visited = new Map<number, ProcessFact>();
+  const queue: number[] = [];
+  for (const pid of roots) {
+    if (!Number.isSafeInteger(pid) || pid <= 1 || visited.has(pid)) continue;
+    try {
+      const fact = proc(pid);
+      visited.set(pid, fact);
+      queue.push(pid);
+    } catch {
+      /* process may have exited */
+    }
+  }
+  while (queue.length > 0) {
+    const pid = queue.shift();
+    if (pid === undefined) break;
+    let tasks: string[];
+    try {
+      tasks = readdirSync(`/proc/${pid}/task`);
+    } catch {
+      return descendants(processes(), roots);
+    }
+    for (const tid of tasks) {
+      let raw: string;
+      try {
+        raw = readFileSync(`/proc/${pid}/task/${tid}/children`, "utf8").trim();
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") continue;
+        return descendants(processes(), roots);
+      }
+      if (!raw) continue;
+      for (const token of raw.split(/\s+/)) {
+        const child = Number(token);
+        if (!Number.isSafeInteger(child) || child <= 1 || visited.has(child)) continue;
+        try {
+          const fact = proc(child);
+          visited.set(child, fact);
+          queue.push(child);
+        } catch {
+          /* child may have exited while sampled */
+        }
+      }
+    }
+  }
+  return [...visited.values()];
+}
+export function liveLegacyTargeted(
+  value: Ledger,
+  readProc: (pid: number) => Pick<ProcessFact, "started"> = proc,
+): Record<string, Reservation> {
+  const result: Record<string, Reservation> = {};
+  for (const [key, r] of Object.entries(value.legacy)) {
+    try {
+      if (readProc(r.pid).started === r.started) result[key] = r;
+    } catch {
+      /* legacy process exited */
+    }
+  }
+  return result;
+}
+/** True only when cgroupfs already exists and enforces exact configured slice limits. */
+export function sliceMatchesConfig(sliceDir: string, maximum: number, highLimit: number): boolean {
+  if (!sliceDir || sliceDir.split("/").includes("..") || !existsSync(sliceDir)) return false;
+  if (!Number.isSafeInteger(maximum) || maximum <= 0) return false;
+  if (!Number.isSafeInteger(highLimit) || highLimit <= 0) return false;
+  return (
+    readTrimmed(join(sliceDir, "memory.max")) === String(maximum) &&
+    readTrimmed(join(sliceDir, "memory.high")) === String(highLimit) &&
+    readTrimmed(join(sliceDir, "memory.swap.max")) === "0" &&
+    readTrimmed(join(sliceDir, "memory.current")) !== null
+  );
 }
 export function ledger(): Ledger {
   const path = join(resourceRoot(), "budget.json");
@@ -337,8 +412,7 @@ export async function attachScope(
     }
   });
   if (!pids.length) return;
-  const existing = await group(unit);
-  if (existing) {
+  const attachExisting = async (existing: string) => {
     check(
       existing.includes(`/${slice}/`) && existing.endsWith(`/${unit}`),
       "resource scope identity mismatch",
@@ -348,8 +422,37 @@ export async function attachScope(
     } catch {
       throw new Error(`systemd AttachProcessesToUnit failed for ${unit}`);
     }
+  };
+  const manager = deriveUserManagerCgroupSync(readCgroupV2Path());
+  const sliceDir =
+    manager && manager !== "/" && !manager.split("/").includes("..")
+      ? join("/sys/fs/cgroup", manager, "kite.slice", slice)
+      : undefined;
+  if (sliceDir && existsSync(sliceDir)) {
+    const unitDir = join(sliceDir, unit);
+    if (existsSync(unitDir)) {
+      await attachExisting(unitDir);
+    } else {
+      try {
+        await startTransientScope(unit, pids, core, slice);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/UnitExists|already exists/i.test(message)) {
+          const existing = await group(unit);
+          check(existing, `systemd StartTransientUnit failed for ${unit}: ${message}`);
+          await attachExisting(existing);
+        } else {
+          throw error;
+        }
+      }
+    }
   } else {
-    await startTransientScope(unit, pids, core, slice);
+    const existing = await group(unit);
+    if (existing) {
+      await attachExisting(existing);
+    } else {
+      await startTransientScope(unit, pids, core, slice);
+    }
   }
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
@@ -365,29 +468,305 @@ export async function attachScope(
   }
   throw new Error("resource scope adoption was not confirmed");
 }
+export interface SliceBudgetDeps {
+  cgroupRoot?: string;
+  resolveSliceDir?: () => Promise<string | undefined>;
+  prepareLimit?: (path: string, maximum: number) => Promise<void>;
+  applySliceProperties?: (maximum: number, highLimit: number) => Promise<void>;
+  setSlicePropertiesFast?: (maximum: number, highLimit: number) => Promise<void>;
+  applySlicePropertiesFallback?: (maximum: number, highLimit: number) => Promise<void>;
+}
+export interface AttachCoreTerminalOptions extends SliceBudgetDeps {
+  platform?: NodeJS.Platform;
+  uid?: number;
+  readProc?: (pid: number) => ProcessFact;
+  readTree?: (roots: number[]) => ProcessFact[];
+  resolveManager?: () => Promise<string>;
+  attach?: (unit: string, items: ProcessFact[], core: boolean) => Promise<void>;
+}
+export async function resolveUserManagerCgroup(
+  options: {
+    cgroupRoot?: string;
+    procSelfCgroup?: string;
+    runSystemctl?: () => Promise<string>;
+  } = {},
+): Promise<string> {
+  const cgroupRoot = options.cgroupRoot ?? "/sys/fs/cgroup";
+  const derivedManager = deriveUserManagerCgroupSync(readCgroupV2Path(options.procSelfCgroup));
+  const manager =
+    derivedManager &&
+    derivedManager !== "/" &&
+    !derivedManager.split("/").includes("..") &&
+    existsSync(join(cgroupRoot, derivedManager))
+      ? derivedManager
+      : options.runSystemctl
+        ? await options.runSystemctl()
+        : await command(["systemctl", "--user", "show", "-p", "ControlGroup", "--value"]);
+  check(manager && manager !== "/", "user resource delegation unavailable");
+  return manager;
+}
+async function applySliceBudget(
+  value: Ledger,
+  manager: string,
+  limit: number,
+  high: number,
+  deps: SliceBudgetDeps = {},
+): Promise<{ reserved: number; maximum: number; highLimit: number }> {
+  check(
+    Number.isSafeInteger(limit) && limit >= MIN_CGROUP && Number.isSafeInteger(high) && high > 0,
+    "invalid memory budget",
+  );
+  const reserved = Object.values(value.legacy).reduce((n, p) => n + p.reserved, 0),
+    maximum = limit - reserved;
+  check(maximum >= MIN_CGROUP, "agent memory budget is below existing allocations");
+  const highLimit = Math.max(MIN_CGROUP, Math.min(maximum, high - reserved));
+  const cgroupRoot = deps.cgroupRoot ?? "/sys/fs/cgroup";
+  const sliceDir = join(cgroupRoot, manager, "kite.slice", SLICE);
+  value.limit_bytes = limit;
+  value.high_bytes = high;
+  if (!sliceMatchesConfig(sliceDir, maximum, highLimit)) {
+    const warmSliceDir = !deps.resolveSliceDir && existsSync(sliceDir) ? sliceDir : undefined;
+    const existing = deps.resolveSliceDir
+      ? await deps.resolveSliceDir()
+      : (warmSliceDir ?? (await group(SLICE)));
+    if (existing) {
+      if (deps.prepareLimit) await deps.prepareLimit(existing, maximum);
+      else await prepareMemoryLimit(existing, maximum);
+    }
+    atomic(join(resourceRoot(), "budget.json"), value);
+    let fastApplied = false;
+    if (deps.applySliceProperties) {
+      await deps.applySliceProperties(maximum, highLimit);
+    } else {
+      if (existing && (warmSliceDir || deps.setSlicePropertiesFast)) {
+        try {
+          if (deps.setSlicePropertiesFast) {
+            await deps.setSlicePropertiesFast(maximum, highLimit);
+          } else {
+            await bus(
+              "SetUnitProperties",
+              "sba(sv)",
+              SLICE,
+              "true",
+              4,
+              "MemoryAccounting",
+              "b",
+              "true",
+              "MemoryMax",
+              "t",
+              maximum,
+              "MemoryHigh",
+              "t",
+              highLimit,
+              "MemorySwapMax",
+              "t",
+              0,
+            );
+          }
+          fastApplied = sliceMatchesConfig(existing, maximum, highLimit);
+        } catch {
+          fastApplied = false;
+        }
+      }
+      if (!fastApplied) {
+        if (deps.applySlicePropertiesFallback) {
+          await deps.applySlicePropertiesFallback(maximum, highLimit);
+        } else {
+          await command([
+            "systemctl",
+            "--user",
+            "set-property",
+            "--runtime",
+            SLICE,
+            "MemoryAccounting=yes",
+            `MemoryMax=${maximum}`,
+            `MemoryHigh=${highLimit}`,
+            "MemorySwapMax=0",
+          ]);
+          await command(["systemctl", "--user", "start", SLICE]);
+        }
+      }
+    }
+    if (!fastApplied) {
+      const path = deps.resolveSliceDir
+        ? await deps.resolveSliceDir()
+        : existsSync(sliceDir)
+          ? sliceDir
+          : await group(SLICE);
+      check(
+        path && readFileSync(join(path, "memory.max"), "utf8").trim() === String(maximum),
+        "kernel memory limit was not applied",
+      );
+    }
+  }
+  return { reserved, maximum, highLimit };
+}
+export async function attachCoreTerminal(
+  unit: string,
+  pane: string,
+  ownerPid: number,
+  ownerStarted: string,
+  terminalPid: number,
+  options: AttachCoreTerminalOptions = {},
+): Promise<void> {
+  if ((options.platform ?? process.platform) !== "linux") return;
+  check(SCOPE_UNIT_RE.test(unit), "invalid resource scope identity");
+  const expectedUid = options.uid ?? process.getuid?.();
+  const readProc = options.readProc ?? proc;
+  const readTree = options.readTree ?? processTree;
+  await locked(join(resourceRoot(), "budget.lock"), async () => {
+    const owner = readProc(ownerPid);
+    check(
+      owner.uid === expectedUid &&
+        owner.started === ownerStarted &&
+        owner.cgroup.endsWith(`/${unit}`),
+      "resource owner identity changed",
+    );
+    const items = readTree([terminalPid]);
+    check(
+      items.some((p) => p.pid === terminalPid),
+      "terminal process unavailable for scope adoption",
+    );
+    const value = ledger();
+    value.legacy = options.readProc
+      ? Object.fromEntries(
+          Object.entries(value.legacy).filter(([, r]) => {
+            try {
+              const p = readProc(r.pid);
+              return p.started === r.started && p.uid === expectedUid;
+            } catch {
+              return false;
+            }
+          }),
+        )
+      : liveLegacyTargeted(value);
+    // Always read the authoritative budget under `budget.lock` so a stale pre-lock
+    // admission snapshot can never overwrite a concurrent budget reduction.
+    const limit = value.limit_bytes;
+    const high = value.high_bytes;
+    check(
+      typeof limit === "number" &&
+        Number.isSafeInteger(limit) &&
+        limit >= MIN_CGROUP &&
+        typeof high === "number" &&
+        Number.isSafeInteger(high) &&
+        high > 0,
+      "invalid memory budget",
+    );
+    const manager = options.resolveManager
+      ? await options.resolveManager()
+      : await resolveUserManagerCgroup(
+          options.cgroupRoot ? { cgroupRoot: options.cgroupRoot } : {},
+        );
+    check(manager && manager !== "/", "user resource delegation unavailable");
+    for (const p of items) {
+      check(
+        p.uid === expectedUid && p.cgroup.startsWith(`${manager}/`),
+        "process is outside the managed user hierarchy",
+      );
+      if (!insideBudget(p)) {
+        value.legacy[`${p.pid}:${p.started}`] ??= {
+          pid: p.pid,
+          started: p.started,
+          reserved: p.reserved,
+        };
+      }
+    }
+    await applySliceBudget(value, manager, limit, high, options);
+    const toAttach = items.filter((p) => !p.cgroup.endsWith(`/${unit}`));
+    if (options.attach) await options.attach(unit, toAttach, true);
+    else await attachScope(unit, toAttach, true);
+    value.units[unit] = {
+      pane,
+      pid: ownerPid,
+      started: ownerStarted,
+      created_ms: value.units[unit]?.created_ms ?? Date.now(),
+    };
+    atomic(join(resourceRoot(), "budget.json"), value);
+  });
+}
+export async function cleanupFailedScope(unit: string): Promise<void> {
+  if (process.platform !== "linux" || !SCOPE_UNIT_RE.test(unit)) return;
+  try {
+    await killScope(unit);
+  } catch {
+    /* scope may not have been created or may already be empty */
+  }
+  try {
+    await locked(join(resourceRoot(), "budget.lock"), () => {
+      const value = ledger();
+      if (unit in value.units) {
+        delete value.units[unit];
+        atomic(join(resourceRoot(), "budget.json"), value);
+      }
+    });
+  } catch {
+    /* best-effort ledger cleanup */
+  }
+}
+/**
+ * Under `budget.lock`, launch-admission callers prefer the locked ledger's
+ * authoritative budget over a stale pre-lock `resource-admit` snapshot so a
+ * concurrent budget reduction (`resources configure`) is never reverted.
+ */
+export function authoritativeBudget(
+  value: Pick<Ledger, "limit_bytes" | "high_bytes">,
+  admittedLimit: number,
+  admittedHigh: number,
+): { limit: number; high: number } {
+  if (
+    typeof value.limit_bytes === "number" &&
+    Number.isSafeInteger(value.limit_bytes) &&
+    value.limit_bytes >= MIN_CGROUP &&
+    typeof value.high_bytes === "number" &&
+    Number.isSafeInteger(value.high_bytes) &&
+    value.high_bytes > 0
+  ) {
+    return { limit: value.limit_bytes, high: value.high_bytes };
+  }
+  return { limit: admittedLimit, high: admittedHigh };
+}
+export interface ConfigureOptions extends SliceBudgetDeps {
+  preferLockedBudget?: boolean;
+  uid?: number;
+  readProc?: (pid: number) => Pick<ProcessFact, "started">;
+  resolveManager?: () => Promise<string>;
+  attach?: (unit: string, items: ProcessFact[], core: boolean) => Promise<void>;
+}
 export async function configure(
   limit: number,
   high: number,
   binary: string,
   adopt = true,
   extra?: [OwnerIdentity, ProcessFact[]],
+  options: ConfigureOptions = {},
 ): Promise<Json> {
   check(
     Number.isSafeInteger(limit) && limit >= MIN_CGROUP && Number.isSafeInteger(high) && high > 0,
     "invalid memory budget",
   );
+  const expectedUid = options.uid ?? process.getuid?.();
   return locked(join(resourceRoot(), "budget.lock"), async () => {
-    const value = ledger(),
-      table = processes();
-    value.legacy = liveLegacy(value, table);
-    const owners = adopt ? await host().managed(binary, table) : [];
+    const value = ledger();
+    let owners: [OwnerIdentity, ProcessFact[]][];
+    if (adopt) {
+      const table = processes();
+      value.legacy = liveLegacy(value, table);
+      owners = await host().managed(binary, table);
+    } else {
+      value.legacy = liveLegacyTargeted(value, options.readProc);
+      owners = [];
+    }
     if (extra) owners.push(extra);
-    const manager = await command(["systemctl", "--user", "show", "-p", "ControlGroup", "--value"]);
-    check(manager && manager !== "/", "user resource delegation unavailable");
+    const manager = options.resolveManager
+      ? await options.resolveManager()
+      : await resolveUserManagerCgroup(
+          options.cgroupRoot ? { cgroupRoot: options.cgroupRoot } : {},
+        );
     for (const [owner, items] of owners)
       for (const p of items) {
         check(
-          p.uid === process.getuid?.() && p.cgroup.startsWith(`${manager}/`),
+          p.uid === expectedUid && p.cgroup.startsWith(`${manager}/`),
           "process is outside the managed user hierarchy",
         );
         if (!insideBudget(p) && p.pid !== owner.bootstrap_pid)
@@ -397,30 +776,15 @@ export async function configure(
             reserved: p.reserved,
           };
       }
-    const reserved = Object.values(value.legacy).reduce((n, p) => n + p.reserved, 0),
-      maximum = limit - reserved;
-    check(maximum >= MIN_CGROUP, "agent memory budget is below existing allocations");
-    const existing = await group(SLICE);
-    if (existing) await prepareMemoryLimit(existing, maximum);
-    value.limit_bytes = limit;
-    value.high_bytes = high;
-    atomic(join(resourceRoot(), "budget.json"), value);
-    await command([
-      "systemctl",
-      "--user",
-      "set-property",
-      "--runtime",
-      SLICE,
-      "MemoryAccounting=yes",
-      `MemoryMax=${maximum}`,
-      `MemoryHigh=${Math.max(MIN_CGROUP, Math.min(maximum, high - reserved))}`,
-      "MemorySwapMax=0",
-    ]);
-    await command(["systemctl", "--user", "start", SLICE]);
-    const path = await group(SLICE);
-    check(
-      path && readFileSync(join(path, "memory.max"), "utf8").trim() === String(maximum),
-      "kernel memory limit was not applied",
+    const effective = options.preferLockedBudget
+      ? authoritativeBudget(value, limit, high)
+      : { limit, high };
+    const { reserved, maximum } = await applySliceBudget(
+      value,
+      manager,
+      effective.limit,
+      effective.high,
+      options,
     );
     for (const [owner, items] of owners) {
       const unit = scopeName(owner.pane, owner.pid, owner.start_ticks),
@@ -430,13 +794,12 @@ export async function configure(
             .map((p) => p.cgroup),
         ),
         stable = [...oldGroups].every((g) => g.endsWith(`/${unit}`));
-      await attachScope(
-        unit,
-        owner.bootstrap_pid
-          ? items
-          : items.filter((p) => !insideBudget(p) || (!stable && oldGroups.has(p.cgroup))),
-        owner.pane.startsWith("hc:"),
-      );
+      const targetItems = owner.bootstrap_pid
+        ? items
+        : items.filter((p) => !insideBudget(p) || (!stable && oldGroups.has(p.cgroup)));
+      const delegate = Boolean(owner.delegate_scope || owner.pane.startsWith("hc:"));
+      if (options.attach) await options.attach(unit, targetItems, delegate);
+      else await attachScope(unit, targetItems, delegate);
       value.units[unit] = {
         pane: owner.pane,
         pid: owner.pid,
@@ -1217,10 +1580,38 @@ export async function sample(): Promise<Json> {
       })),
   };
 }
+export function resolveKiteNodeBinary(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.KITE_NODE_BIN?.trim();
+  if (configured && isAbsolute(configured) && !configured.includes("\0")) return configured;
+  return join(home(), ".local/bin/kite-node");
+}
+export function nativeExecHarnessCommand(
+  pane: string,
+  command: string[],
+  options?: {
+    delegateScope?: boolean;
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+    exists?: (path: string) => boolean;
+  },
+): string[] | undefined {
+  const platform = options?.platform ?? process.platform;
+  const env = options?.env ?? process.env;
+  if (platform !== "linux" || env.KITE_NODE_EXEC_HARNESS !== "1") return undefined;
+  const nodeBin = resolveKiteNodeBinary(env);
+  if (!(options?.exists ?? existsSync)(nodeBin)) return undefined;
+  return [
+    nodeBin,
+    "exec-harness",
+    "--pane",
+    pane,
+    ...(options?.delegateScope ? ["--delegate"] : []),
+    "--",
+    ...command,
+  ];
+}
 export async function node(...args: string[]): Promise<Json> {
-  return JSON.parse(
-    (await run([join(home(), ".local/bin/kite-node"), ...args])).stdout.toString(),
-  ) as Json;
+  return JSON.parse((await run([resolveKiteNodeBinary(), ...args])).stdout.toString()) as Json;
 }
 export async function ready(owner: OwnerIdentity): Promise<void> {
   if (owner.budget_unit)
@@ -1237,7 +1628,12 @@ export async function reserveExisting(owner: OwnerIdentity): Promise<void> {
   );
   check(admission.allowed, "agent resource admission denied");
 }
-export async function admit(pane: string, pid: number, shellPid?: number): Promise<OwnerIdentity> {
+export async function admit(
+  pane: string,
+  pid: number,
+  shellPid?: number,
+  options?: { delegateScope?: boolean },
+): Promise<OwnerIdentity> {
   if (process.platform === "darwin") {
     const ticks = startTicks(pid);
     check(ticks, "agent process identity unavailable");
@@ -1254,20 +1650,39 @@ export async function admit(pane: string, pid: number, shellPid?: number): Promi
     registry_managed: false,
     ...(pid === process.pid ? { bootstrap_pid: pid } : {}),
     ...(shellPid ? { shell_pid: shellPid } : {}),
+    ...(options?.delegateScope ? { delegate_scope: true } : {}),
   };
-  await configure(integer(admission.limit_bytes), integer(admission.high_bytes), "", false, [
-    owner,
-    descendants(processes(), [pid, ...(shellPid ? [shellPid] : [])]),
-  ]);
+  await configure(
+    integer(admission.limit_bytes),
+    integer(admission.high_bytes),
+    "",
+    false,
+    [owner, processTree([pid, ...(shellPid ? [shellPid] : [])])],
+    { preferLockedBudget: true },
+  );
   return { ...owner, budget_unit: scopeName(pane, pid, ticks) };
 }
 export async function execBudgeted(
   pane: string,
   command: string[],
   shellPid?: number,
+  options?: { delegateScope?: boolean },
 ): Promise<never> {
-  await admit(pane, process.pid, shellPid);
+  await admit(pane, process.pid, shellPid, options);
   return exec(command);
 }
-export const budgetCommand = (pane: string, command: string[]) =>
-  selfCommand("resources", "exec-harness", "--pane", pane, "--", ...command);
+export const budgetCommand = (
+  pane: string,
+  command: string[],
+  options?: { delegateScope?: boolean },
+) =>
+  nativeExecHarnessCommand(pane, command, options) ??
+  selfCommand(
+    "resources",
+    "exec-harness",
+    "--pane",
+    pane,
+    ...(options?.delegateScope ? ["--delegate"] : []),
+    "--",
+    ...command,
+  );

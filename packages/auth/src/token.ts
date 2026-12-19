@@ -124,7 +124,7 @@ export async function connectTokenPeer(
           `127.0.0.1:${localPort}:127.0.0.1:${endpoint.port}`,
           target.sshTarget,
         ],
-        { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+        { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: { ...process.env } },
       );
       const deadline = Date.now() + 10000;
       while (!(await listening(localPort))) {

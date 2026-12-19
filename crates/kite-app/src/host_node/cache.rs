@@ -97,6 +97,7 @@ pub(super) fn mutates_backend_state(request: &NodeRequest) -> bool {
                 action.as_str(),
                 "catalog-write"
                     | "session-open"
+                    | "session-create-open"
                     | "session-delete"
                     | "session-archive-release"
                     | "ensure"
@@ -406,6 +407,10 @@ mod tests {
 
         assert!(mutates_backend_state(&req("backend", &["catalog-write"])));
         assert!(mutates_backend_state(&req("backend", &["session-open"])));
+        assert!(mutates_backend_state(&req(
+            "backend",
+            &["session-create-open"]
+        )));
         assert!(mutates_backend_state(&req("backend", &["session-delete"])));
         assert!(mutates_backend_state(&req(
             "backend",

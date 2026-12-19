@@ -1,5 +1,5 @@
 use super::*;
-use kite_agent::sessions::{Catalog, Record, Repository};
+use kite_agent::sessions::{Catalog, OpenedSession, Record, Repository};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1101,46 +1101,113 @@ impl AppCore {
         })
         .await
     }
-    pub(super) async fn activate_session(
+    pub(super) fn install_opened_record(
+        &self,
+        host: &str,
+        record: &Record,
+        revision: Option<u64>,
+        allow_insert: bool,
+    ) -> Result<Option<Record>, AppError> {
+        if record.archived {
+            return Ok(None);
+        }
+        let snapshot = self.snapshot();
+        if snapshot.selected_host.as_deref() == Some(host)
+            && let Some(agent) = snapshot.agents.iter().find(|agent| record.matches(agent))
+        {
+            let pane = ConversationKey::new(host, &agent.terminal_id);
+            if self.read_live(&pane, |_| ()).is_some() {
+                let key = ConversationKey::new(host, &record.id);
+                if let Some(seed) = self.live_seed(&key) {
+                    lock(&self.state).live.open(&key, Some(seed));
+                }
+            }
+        }
+        let mut book = lock(&self.session_book);
+        if let Some(rev) = revision
+            && book
+                .revisions
+                .get(host)
+                .is_some_and(|existing| *existing > rev)
+        {
+            return Ok(book
+                .catalogs
+                .get(host)
+                .and_then(|sessions| sessions.iter().find(|r| r.id == record.id && !r.archived))
+                .cloned());
+        }
+        let existing_index = book
+            .catalogs
+            .get(host)
+            .and_then(|sessions| sessions.iter().position(|r| r.id == record.id));
+        if existing_index.is_none() && !allow_insert {
+            return Ok(None);
+        }
+        let discovered_child =
+            record.is_delegated_child() && !book.delegated_child(host, &record.id);
+        let changed = match existing_index {
+            Some(index) => {
+                book.catalogs
+                    .get(host)
+                    .and_then(|sessions| sessions.get(index))
+                    != Some(record)
+                    || revision.is_some_and(|rev| book.revisions.get(host) != Some(&rev))
+            }
+            None => true,
+        };
+        if changed {
+            match existing_index {
+                Some(index) => {
+                    if let Some(sessions) = book.catalogs.get_mut(host) {
+                        sessions[index] = record.clone();
+                    }
+                }
+                None => {
+                    book.catalogs
+                        .entry(host.into())
+                        .or_default()
+                        .push(record.clone());
+                }
+            }
+            if let Some(rev) = revision {
+                book.revisions.insert(host.into(), rev);
+            }
+        }
+        drop(book);
+        if changed {
+            self.persist_session_book()?;
+        }
+        if discovered_child {
+            self.prune_child_notices()?;
+        }
+        Ok(Some(record.clone()))
+    }
+    async fn finish_activated_session(
         self: &Arc<Self>,
         c: &Arc<Connected>,
         id: &str,
+        opened: OpenedSession,
+        allow_insert: bool,
     ) -> Result<(), AppError> {
-        if let Some(record) = self.session_record(&c.host.id, id)
-            && !providers::registered(&record.provider)
-        {
-            return Err(AppError::State(
-                "provider is not supported by this client version".into(),
-            ));
-        }
         let key = ConversationKey::new(&c.host.id, id);
-        let agent = match Repository::new(&c.ssh)
-            .resume(id, c.terminal_path_arg())
-            .await
-        {
-            Ok(agent) => agent,
-            Err(error) => {
-                self.update_state(|state| {
-                    if state.selected.as_ref() == Some(&key) {
-                        state.snapshot.failure = Some(Failure {
-                            code: FailureCode::AgentStart,
-                            details: error.to_string(),
-                            username: c.host.username.clone(),
-                            trusted: String::new(),
-                            presented: String::new(),
-                        });
-                    }
-                });
-                return Err(error.into());
-            }
+        let agent = opened.agent;
+        let record = if let Some(opened_record) = opened.record.filter(|r| r.id == id)
+            && let Some(installed) = self.install_opened_record(
+                &c.host.id,
+                &opened_record,
+                opened.revision,
+                allow_insert,
+            )? {
+            installed
+        } else {
+            let catalog = Repository::new(&c.ssh).archive(id, false).await?;
+            let catalog = self.install_catalog(&c.host.id, &catalog)?;
+            catalog
+                .sessions
+                .into_iter()
+                .find(|r| r.id == id && !r.archived)
+                .ok_or_else(|| AppError::State("session no longer available".into()))?
         };
-        let catalog = Repository::new(&c.ssh).archive(id, false).await?;
-        let catalog = self.install_catalog(&c.host.id, &catalog)?;
-        let record = catalog
-            .sessions
-            .iter()
-            .find(|r| r.id == id && !r.archived)
-            .ok_or_else(|| AppError::State("session no longer available".into()))?;
         if agent.agent_session.is_some() && !record.matches(&agent) {
             return Err(AppError::State(
                 "session thread changed while opening".into(),
@@ -1161,7 +1228,7 @@ impl AppCore {
                 },
             );
         }
-        // session-open already verified this owner and returned its live agent.
+        // session-open / session-create-open already verified this owner and returned its live agent.
         // Keep unrelated agents in place until the next inventory refresh.
         self.select_state(Some(key.clone()), |state| {
             state
@@ -1196,6 +1263,41 @@ impl AppCore {
             });
         }
         Ok(())
+    }
+    pub(super) async fn activate_session(
+        self: &Arc<Self>,
+        c: &Arc<Connected>,
+        id: &str,
+    ) -> Result<(), AppError> {
+        if let Some(record) = self.session_record(&c.host.id, id)
+            && !providers::registered(&record.provider)
+        {
+            return Err(AppError::State(
+                "provider is not supported by this client version".into(),
+            ));
+        }
+        let key = ConversationKey::new(&c.host.id, id);
+        let opened = match Repository::new(&c.ssh)
+            .open(id, c.terminal_path_arg())
+            .await
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.update_state(|state| {
+                    if state.selected.as_ref() == Some(&key) {
+                        state.snapshot.failure = Some(Failure {
+                            code: FailureCode::AgentStart,
+                            details: error.to_string(),
+                            username: c.host.username.clone(),
+                            trusted: String::new(),
+                            presented: String::new(),
+                        });
+                    }
+                });
+                return Err(error.into());
+            }
+        };
+        self.finish_activated_session(c, id, opened, false).await
     }
     pub async fn resume_session(self: &Arc<Self>, id: String) -> Result<(), AppError> {
         let core = self.clone();
@@ -1553,18 +1655,80 @@ impl AppCore {
                 return Err(AppError::State("invalid session parameters".into()));
             }
             let id = format!("{}{}", new_device_id()?, new_device_id()?);
+            let cwd_opt = if cwd.is_empty() {
+                None
+            } else {
+                Some(cwd.into())
+            };
+            if (providers::managed(&provider) || activate) && c.supports_session_create_open {
+                match Repository::new(&c.ssh)
+                    .create_and_open(
+                        id.clone(),
+                        provider.clone(),
+                        title.into(),
+                        cwd_opt,
+                        handoff,
+                        c.terminal_path_arg(),
+                    )
+                    .await
+                {
+                    Ok(opened) => {
+                        if providers::managed(&provider)
+                            && let Err(error) =
+                                core.inherit_session_model(&c.host.id, &provider, &id)
+                        {
+                            // The host already created the session. Keep opening it even if
+                            // the local preference could not be saved.
+                            core.report(&error);
+                        }
+                        c.invalidate_provider_scan();
+                        core.finish_activated_session(&c, &id, opened, true).await?;
+                        return Ok(id);
+                    }
+                    Err(error) => {
+                        // Preserve legacy draft-row + FailureCode::AgentStart UX when the host
+                        // created the draft record before session opening failed.
+                        if let Ok(catalog) = Repository::new(&c.ssh).read().await
+                            && catalog.sessions.iter().any(|r| r.id == id)
+                        {
+                            if providers::managed(&provider)
+                                && let Err(inherit_err) =
+                                    core.inherit_session_model(&c.host.id, &provider, &id)
+                            {
+                                core.report(&inherit_err);
+                            }
+                            c.invalidate_provider_scan();
+                            let _ = core.install_catalog(&c.host.id, &catalog);
+                            lock(&core.session_book)
+                                .selected
+                                .insert(c.host.id.clone(), Some(id.clone()));
+                            let _ = core.persist_session_book();
+                            let git_workspaces = lock(&core.session_book)
+                                .git_workspaces
+                                .get(&c.host.id)
+                                .cloned();
+                            core.select(Some(ConversationKey::new(&c.host.id, &id)), |s| {
+                                s.sessions = views_with_git(
+                                    &catalog.sessions,
+                                    &s.agents,
+                                    s.session_sort,
+                                    git_workspaces.as_ref(),
+                                );
+                                s.failure = Some(Failure {
+                                    code: FailureCode::AgentStart,
+                                    details: error.to_string(),
+                                    username: c.host.username.clone(),
+                                    trusted: String::new(),
+                                    presented: String::new(),
+                                });
+                            });
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
             let catalog = Repository::new(&c.ssh)
-                .create_with_handoff(
-                    id.clone(),
-                    provider.clone(),
-                    title.into(),
-                    if cwd.is_empty() {
-                        None
-                    } else {
-                        Some(cwd.into())
-                    },
-                    handoff,
-                )
+                .create_with_handoff(id.clone(), provider.clone(), title.into(), cwd_opt, handoff)
                 .await?;
             if providers::managed(&provider)
                 && let Err(error) = core.inherit_session_model(&c.host.id, &provider, &id)

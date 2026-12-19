@@ -45,7 +45,11 @@ import {
   socketListening,
 } from "./harness-recovery";
 import { sessionForUpdate } from "./retired-owner";
-import { detectTerminalBackend, isDirectCodexHandle } from "./terminal-backend";
+import {
+  detectTerminalBackend,
+  isCodexForegroundProcess,
+  isDirectCodexHandle,
+} from "./terminal-backend";
 
 export interface SessionTerminator {
   ownerLock(record: SessionRecord): string;
@@ -212,7 +216,13 @@ async function terminateTerminal(
     throw error;
   }
   check(info.foreground_known !== false, "terminal foreground is not confirmed");
-  if (info.foreground_process_group_id === info.shell_pid) return;
+  const front = array(info.foreground_processes).map(object);
+  const pid = Number(info.foreground_process_group_id);
+  const directCodexTerminal =
+    record.provider === "codex" &&
+    pid === info.shell_pid &&
+    front.some((p) => isCodexForegroundProcess(p, pid));
+  if (pid === info.shell_pid && !directCodexTerminal) return;
   const agents = array((await api(binary, "agent.list", {})).agents).map(object);
   check(
     agents.some(
@@ -225,12 +235,10 @@ async function terminateTerminal(
     ),
     "terminal session identity changed",
   );
-  const front = array(info.foreground_processes).map(object);
-  const pid = Number(info.foreground_process_group_id),
-    ticks = startTicks(pid);
+  const ticks = startTicks(pid);
   check(
     pid > 1 &&
-      pid !== info.shell_pid &&
+      (pid !== info.shell_pid || directCodexTerminal) &&
       ticks &&
       pgid(pid) === pid &&
       front.some((p) => p.pid === pid),
@@ -239,7 +247,7 @@ async function terminateTerminal(
   const args = processArgv(pid);
   if (record.provider === "codex")
     check(
-      front.some((p) => p.pid === pid && p.name === "codex") &&
+      front.some((p) => isCodexForegroundProcess(p, pid)) &&
         args.includes("--remote") &&
         owner?.socket &&
         args.includes(`unix://${owner.socket}`),

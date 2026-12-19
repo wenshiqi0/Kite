@@ -23,10 +23,14 @@ import {
 import { sessionOpen } from "../src/codex";
 import {
   detectTerminalBackend,
+  isCodexForegroundProcess,
+  isIdleShellProcessInfo,
   isValidOwnerHandle,
+  launchCoreCodexTerminal,
   normalizeRuntimeAttachment,
   probeHerdrCoreVersion,
   rawTerminalRequest,
+  resolveTerminalForeground,
 } from "../src/terminal-backend";
 
 const root = mkdtempSync(join(tmpdir(), "kite-terminal-backend-"));
@@ -641,5 +645,333 @@ test("catalog writes reject retired attachments and keep the existing Core bindi
   } finally {
     if (before === undefined) delete process.env.HOME;
     else process.env.HOME = before;
+  }
+});
+
+test("isIdleShellProcessInfo distinguishes idle shells from direct-launched Codex terminals", () => {
+  expect(
+    isIdleShellProcessInfo({
+      shell_pid: 4200,
+      foreground_process_group_id: 4200,
+      foreground_known: true,
+      foreground_processes: [{ pid: 4200, name: "sh", argv: ["/bin/sh"] }],
+    }),
+  ).toBe(true);
+  expect(
+    isIdleShellProcessInfo({
+      shell_pid: 4200,
+      foreground_process_group_id: 4200,
+      foreground_known: true,
+      foreground_processes: [{ pid: 4200, name: "bash", argv: ["/bin/bash"] }],
+    }),
+  ).toBe(true);
+  // Direct-launched `codex --remote` has shell_pid === fg_pid, but is NOT an idle shell.
+  expect(
+    isIdleShellProcessInfo({
+      shell_pid: 4200,
+      foreground_process_group_id: 4200,
+      foreground_known: true,
+      foreground_processes: [
+        { pid: 4200, name: "codex", argv: ["/usr/bin/codex", "--remote", "unix:///tmp/a.sock"] },
+      ],
+    }),
+  ).toBe(false);
+  // Unknown foreground or mismatched pgid must never be treated as an idle shell.
+  expect(
+    isIdleShellProcessInfo({
+      shell_pid: 4200,
+      foreground_process_group_id: 4200,
+      foreground_known: false,
+      foreground_processes: [{ pid: 4200, name: "sh", argv: ["/bin/sh"] }],
+    }),
+  ).toBe(false);
+  expect(
+    isIdleShellProcessInfo({
+      shell_pid: 4200,
+      foreground_process_group_id: 4201,
+      foreground_known: true,
+      foreground_processes: [{ pid: 4201, name: "sh", argv: ["/bin/sh"] }],
+    }),
+  ).toBe(false);
+  // Mock fixtures that omit foreground_processes still count as idle when pgid === shell_pid.
+  expect(
+    isIdleShellProcessInfo({
+      shell_pid: 4200,
+      foreground_process_group_id: 4200,
+      foreground_known: true,
+      foreground_processes: [],
+    }),
+  ).toBe(true);
+  // Argv0-only entries fall back cleanly to shell name detection.
+  expect(
+    isIdleShellProcessInfo({
+      shell_pid: 4200,
+      foreground_process_group_id: 4200,
+      foreground_known: true,
+      foreground_processes: [{ pid: 4200, argv: ["/usr/bin/codex"] }],
+    }),
+  ).toBe(false);
+});
+
+test("isCodexForegroundProcess verifies executable/wrapper entrypoint and never trusts --remote socket URI", () => {
+  const sock = "unix:///tmp/codex-abcdef0123456789abcd.sock";
+  // Positive: direct, full-path, native vendor binary, and runtime-wrapped Codex entrypoints.
+  for (const proc of [
+    { pid: 10, name: "codex", argv: ["codex", "--remote", sock, "resume", "t1"] },
+    {
+      pid: 10,
+      name: "/opt/homebrew/bin/codex",
+      argv: ["/opt/homebrew/bin/codex", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "codex-x86_64-un",
+      argv: ["/opt/codex/codex-x86_64-unknown-linux-musl", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "/usr/local/lib/node_modules/@openai/codex/bin/codex.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--no-warnings", "/opt/codex/bin/codex.mjs", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "-r", "/tmp/preload.js", "/opt/codex/bin/codex.cjs", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "env",
+      argv: [
+        "/usr/bin/env",
+        "NODE_ENV=production",
+        "node",
+        "/opt/codex/codex.js",
+        "--remote",
+        sock,
+      ],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--inspect", "/opt/codex/codex.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--max-old-space-size=4096", "/opt/codex/codex.js", "--remote", sock],
+    },
+    { pid: 10, name: "bun", argv: ["bun", "run", "/opt/codex/codex.js", "--remote", sock] },
+    {
+      pid: 10,
+      name: "bun",
+      argv: ["bun", "--preload", "/tmp/p.js", "/opt/codex/codex.js", "--remote", sock],
+    },
+  ]) {
+    expect(isCodexForegroundProcess(proc, 10)).toBe(true);
+  }
+
+  // Negative (B-7): non-Codex scripts and ANY unrecognized runtime/env options fail closed.
+  for (const proc of [
+    { pid: 10, name: "node", argv: ["node", "inspect.js", "--remote", sock] },
+    { pid: 10, name: "node", argv: ["node", "-e", "console.log('codex')", "--remote", sock] },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--eval=console.log(1)", "codex.js", "--remote", sock],
+    },
+    { pid: 10, name: "node", argv: ["node", "--print=1", "codex.js", "--remote", sock] },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--diagnostic-dir", "codex", "inspect.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--unknown-flag", "codex", "inspect.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--max-old-space-size", "codex", "inspect.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "bun",
+      argv: ["bun", "--unknown-flag", "codex", "inspect.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "env",
+      argv: ["env", "-S", "node inspect.js", "codex", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "env",
+      argv: ["env", "--unknown", "codex", "inspect.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--inspect", "inspect.js", "codex.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "inspect.js", "/opt/codex/codex.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "-r", "/opt/codex/codex.js", "inspect.js", "--remote", sock],
+    },
+    { pid: 10, name: "node", argv: ["node", "--remote", sock] },
+    { pid: 10, name: "node", argv: ["node", "/tmp/codex-abc.sock", "--remote", sock] },
+    { pid: 10, name: "python3", argv: ["python3", "codex.py", "--remote", sock] },
+    { pid: 10, name: "sh", argv: ["/bin/sh", "-c", `codex --remote ${sock}`] },
+    { pid: 99, name: "codex", argv: ["codex", "--remote", sock] },
+  ]) {
+    expect(isCodexForegroundProcess(proc, 10)).toBe(false);
+  }
+});
+
+test("resolveTerminalForeground refreshes stale shell foreground via localForeground", () => {
+  let probeCalls = 0;
+  const staleShell = {
+    address: "t1",
+    foreground: { pid: 100, pgid: 100, name: "sh" },
+  };
+  expect(
+    resolveTerminalForeground(staleShell, () => {
+      probeCalls += 1;
+      return { pid: 101, pgid: 101, name: "codex", argv: ["codex", "--remote"] };
+    }),
+  ).toEqual({ pid: 101, pgid: 101, name: "codex", argv: ["codex", "--remote"] });
+  expect(probeCalls).toBe(1);
+
+  // Falls back to reported shell foreground when localForeground returns undefined.
+  expect(resolveTerminalForeground(staleShell, () => undefined)).toEqual({
+    pid: 100,
+    pgid: 100,
+    name: "sh",
+  });
+
+  // Missing foreground triggers local probe.
+  expect(
+    resolveTerminalForeground({ address: "t2" }, () => ({ pid: 200, pgid: 200, name: "sh" })),
+  ).toEqual({ pid: 200, pgid: 200, name: "sh" });
+
+  // Non-shell reported foreground does NOT invoke localForeground.
+  let skipped = 0;
+  expect(
+    resolveTerminalForeground({ address: "t3", foreground: { pid: 300, name: "codex" } }, () => {
+      skipped += 1;
+      return { pid: 301, name: "sh" };
+    }),
+  ).toEqual({ pid: 300, name: "codex" });
+  expect(skipped).toBe(0);
+});
+
+test("launchCoreCodexTerminal launches codex --remote directly and retries on name_taken", async () => {
+  const prevPath = process.env.PATH;
+  const dir = mkdtempSync(join(root, "direct-hc-"));
+  const fakeCodex = join(dir, "codex");
+  const fakeHc = join(dir, "herdr-core");
+  const logFile = join(dir, "hc-runs.jsonl");
+  writeFileSync(fakeCodex, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  writeFileSync(
+    fakeHc,
+    `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
+if (args.includes("--name")) {
+  console.error(JSON.stringify({ error: { kind: "name_taken", message: "name already in use" } }));
+  process.exit(1);
+}
+console.log(JSON.stringify({ address: "t9", workspace_id: "hc", pid: 43210 }));
+`,
+    { mode: 0o700 },
+  );
+  process.env.PATH = `${dir}:${prevPath ?? ""}`;
+  try {
+    const recordId = "a".repeat(32);
+    const thread = "11111111-2222-3333-4444-555555555555";
+    const socket = "/tmp/codex-test.sock";
+    const launched = await launchCoreCodexTerminal(fakeHc, {
+      cwd: "/ws/demo",
+      label: "kite-codex-aaaaaaaa",
+      kiteRecord: recordId,
+      thread,
+      socket,
+    });
+    expect(launched).toEqual({
+      pane: "hc:t9",
+      rawId: "t9",
+      workspaceId: "hc",
+      pid: 43210,
+    });
+    const calls = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual([
+      "run",
+      "--bg",
+      "--no-parent",
+      "--json",
+      "--cwd",
+      "/ws/demo",
+      "--label",
+      `kite_record=${recordId}`,
+      "--label",
+      "kite_agent=codex",
+      "--label",
+      `kite_session_id=${thread}`,
+      "--rm",
+      "--name",
+      "kite-codex-aaaaaaaa",
+      "--",
+      fakeCodex,
+      "--remote",
+      `unix://${socket}`,
+      "-c",
+      "check_for_update_on_startup=false",
+      "resume",
+      thread,
+    ]);
+    expect(calls[1]).not.toContain("--name");
+    expect(calls[1]).toContain(fakeCodex);
+
+    await expect(
+      launchCoreCodexTerminal(fakeHc, {
+        kiteRecord: "bad-id",
+        thread,
+        socket,
+      }),
+    ).rejects.toThrow("invalid Kite terminal owner");
+    await expect(
+      launchCoreCodexTerminal(fakeHc, {
+        kiteRecord: recordId,
+        thread: "not-a-uuid",
+        socket,
+      }),
+    ).rejects.toThrow("invalid Codex thread ID");
+    await expect(
+      launchCoreCodexTerminal(fakeHc, {
+        kiteRecord: recordId,
+        thread,
+        socket: "/tmp/bad\nsock",
+      }),
+    ).rejects.toThrow("invalid Codex backend socket");
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
   }
 });

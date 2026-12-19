@@ -3,16 +3,28 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  attachCoreTerminal,
+  authoritativeBudget,
+  budgetCommand,
+  configure,
   cpuTopology,
   currentScopeOomBaseline,
   diagnoseScopeOom,
   isUnsupportedOomPolicyError,
+  liveLegacyTargeted,
   MIN_CGROUP,
+  nativeExecHarnessCommand,
   parseScopeOomJournal,
   prepareMemoryLimit,
+  proc,
+  processTree,
   readScopeOomKills,
   reclaimableMemory,
+  resolveKiteNodeBinary,
+  resolveUserManagerCgroup,
+  resourceRoot,
   SLICE,
+  sliceMatchesConfig,
   startTransientScope,
   startTransientScopeArgs,
 } from "../src/resources";
@@ -829,6 +841,610 @@ test("diagnoseScopeOom confirms per-scope OOM, blocks sibling/stale/reboot false
     ).toBe(false);
     expect(called).toBe(0);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sliceMatchesConfig validates exact cgroupfs memory limits and fails closed on mismatch", () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-slice-match-"));
+  try {
+    const sliceDir = join(root, SLICE);
+    mkdirSync(sliceDir, { recursive: true });
+    const maximum = 8 * 1024 * MIB;
+    const highLimit = Math.floor(maximum * 0.85);
+    writeFileSync(join(sliceDir, "memory.max"), `${maximum}\n`);
+    writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+    writeFileSync(join(sliceDir, "memory.swap.max"), "0\n");
+    writeFileSync(join(sliceDir, "memory.current"), "4096\n");
+
+    expect(sliceMatchesConfig(sliceDir, maximum, highLimit)).toBe(true);
+
+    // Mismatched max, high, swap, or "max" must fail closed (return false -> run systemctl).
+    writeFileSync(join(sliceDir, "memory.max"), "max\n");
+    expect(sliceMatchesConfig(sliceDir, maximum, highLimit)).toBe(false);
+    writeFileSync(join(sliceDir, "memory.max"), `${maximum + 4096}\n`);
+    expect(sliceMatchesConfig(sliceDir, maximum, highLimit)).toBe(false);
+    writeFileSync(join(sliceDir, "memory.max"), `${maximum}\n`);
+
+    writeFileSync(join(sliceDir, "memory.high"), `${highLimit - 4096}\n`);
+    expect(sliceMatchesConfig(sliceDir, maximum, highLimit)).toBe(false);
+    writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+
+    writeFileSync(join(sliceDir, "memory.swap.max"), "max\n");
+    expect(sliceMatchesConfig(sliceDir, maximum, highLimit)).toBe(false);
+    writeFileSync(join(sliceDir, "memory.swap.max"), "0\n");
+
+    // Missing slice or traversal fails closed.
+    expect(sliceMatchesConfig(join(root, "missing"), maximum, highLimit)).toBe(false);
+    expect(sliceMatchesConfig(`${sliceDir}/../${SLICE}`, maximum, highLimit)).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("liveLegacyTargeted and processTree inspect targeted PIDs and descendants without full scan", async () => {
+  const self = proc(process.pid);
+  const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  try {
+    const childFact = proc(child.pid);
+    const tree = processTree([process.pid]);
+    const pids = new Set(tree.map((p) => p.pid));
+    expect(pids.has(process.pid)).toBe(true);
+    expect(pids.has(child.pid)).toBe(true);
+
+    const retained = liveLegacyTargeted({
+      version: 1,
+      legacy: {
+        liveSelf: { pid: self.pid, started: self.started, reserved: 1234 },
+        wrongStarted: { pid: self.pid, started: "0", reserved: 1234 },
+        deadPid: { pid: 999_999_999, started: "1", reserved: 1234 },
+      },
+      units: {},
+    });
+    expect(Object.keys(retained)).toEqual(["liveSelf"]);
+    expect(retained.liveSelf?.pid).toBe(self.pid);
+    expect(retained.liveSelf?.reserved).toBe(1234);
+
+    // Dead child is dropped on targeted check.
+    child.kill("SIGKILL");
+    await child.exited;
+    const afterExit = liveLegacyTargeted({
+      version: 1,
+      legacy: {
+        exitedChild: { pid: childFact.pid, started: childFact.started, reserved: 100 },
+      },
+      units: {},
+    });
+    expect(afterExit).toEqual({});
+  } finally {
+    if (child.exitCode === null) {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  }
+});
+
+test("resolveUserManagerCgroup rejects root derivation and falls back to systemctl", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-manager-cg-"));
+  try {
+    const cgRoot = join(root, "cgroup");
+    const manager = "/user.slice/user-1000.slice/user@1000.service";
+    mkdirSync(join(cgRoot, manager), { recursive: true });
+
+    // Valid derived manager path avoids systemctl.
+    const validProcCg = join(root, "valid-self-cgroup");
+    writeFileSync(validProcCg, `0::${manager}/app.slice/kite-node.service\n`);
+    let systemctlCalls = 0;
+    expect(
+      await resolveUserManagerCgroup({
+        cgroupRoot: cgRoot,
+        procSelfCgroup: validProcCg,
+        runSystemctl: async () => {
+          systemctlCalls += 1;
+          return manager;
+        },
+      }),
+    ).toBe(manager);
+    expect(systemctlCalls).toBe(0);
+
+    // Namespaced root-relative `/app.slice/...` derives "/" and MUST fall back to systemctl.
+    const rootProcCg = join(root, "root-self-cgroup");
+    writeFileSync(rootProcCg, "0::/app.slice/kite-node.service\n");
+    expect(
+      await resolveUserManagerCgroup({
+        cgroupRoot: cgRoot,
+        procSelfCgroup: rootProcCg,
+        runSystemctl: async () => {
+          systemctlCalls += 1;
+          return manager;
+        },
+      }),
+    ).toBe(manager);
+    expect(systemctlCalls).toBe(1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("attachCoreTerminal reserves pre-migration legacy memory, enforces effective slice limit, and fails closed", async () => {
+  const savedHome = process.env.HOME;
+  const root = mkdtempSync(join(tmpdir(), "kite-attach-core-"));
+  process.env.HOME = root;
+  try {
+    const cgRoot = join(root, "cgroup");
+    const manager = "/user.slice/user-1000.slice/user@1000.service";
+    const sliceDir = join(cgRoot, manager, "kite.slice", SLICE);
+    const unit = "kite-agent-1000-55555.scope";
+    mkdirSync(join(sliceDir, unit), { recursive: true });
+
+    const limit = 2 * 1024 * MIB;
+    const high = Math.floor(limit * 0.85);
+    const tuiReserved = 128 * MIB;
+    const expectedMax = limit - tuiReserved;
+    const expectedHigh = Math.max(MIN_CGROUP, Math.min(expectedMax, high - tuiReserved));
+    writeFileSync(join(sliceDir, "memory.max"), `${limit}\n`);
+    writeFileSync(join(sliceDir, "memory.high"), `${high}\n`);
+    writeFileSync(join(sliceDir, "memory.swap.max"), "0\n");
+    writeFileSync(join(sliceDir, "memory.current"), `${16 * MIB}\n`);
+
+    const ledgerPath = join(resourceRoot(), "budget.json");
+    writeFileSync(
+      ledgerPath,
+      JSON.stringify({
+        version: 1,
+        limit_bytes: limit,
+        high_bytes: high,
+        legacy: {},
+        units: {
+          [unit]: {
+            pane: "codex:11111111-2222-3333-4444-555555555555",
+            pid: 1000,
+            started: "55555",
+            created_ms: 10,
+          },
+        },
+      }),
+    );
+
+    const uid = 1000;
+    const ownerFact = {
+      pid: 1000,
+      ppid: 1,
+      uid,
+      name: "codex",
+      started: "55555",
+      ticks: 10,
+      rss: 32 * MIB,
+      cgroup: `${manager}/kite.slice/${SLICE}/${unit}`,
+      reserved: 32 * MIB,
+    };
+    const tuiFact = {
+      pid: 2000,
+      ppid: 500,
+      uid,
+      name: "codex",
+      started: "66666",
+      ticks: 5,
+      rss: tuiReserved,
+      cgroup: `${manager}/app.slice/herdr-core.service`,
+      reserved: tuiReserved,
+    };
+
+    const events: string[] = [];
+    let appliedMax = 0;
+    let appliedHigh = 0;
+    await attachCoreTerminal(unit, "hc:t9", 1000, "55555", 2000, {
+      platform: "linux",
+      uid,
+      cgroupRoot: cgRoot,
+      readProc: (pid) => (pid === 1000 ? ownerFact : tuiFact),
+      readTree: () => [tuiFact],
+      resolveManager: async () => manager,
+      resolveSliceDir: async () => sliceDir,
+      prepareLimit: async (_path, max) => {
+        events.push(`prepare:${max}`);
+      },
+      applySliceProperties: async (max, highLimit) => {
+        events.push(`set:${max}:${highLimit}`);
+        appliedMax = max;
+        appliedHigh = highLimit;
+        writeFileSync(join(sliceDir, "memory.max"), `${max}\n`);
+        writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+      },
+      attach: async (u, items, core) => {
+        events.push(`attach:${u}:${items.map((i) => i.pid).join(",")}:${core}`);
+      },
+    });
+
+    expect(appliedMax).toBe(expectedMax);
+    expect(appliedHigh).toBe(expectedHigh);
+    // Budget tightening MUST happen strictly BEFORE scope adoption.
+    expect(events).toEqual([
+      `prepare:${expectedMax}`,
+      `set:${expectedMax}:${expectedHigh}`,
+      `attach:${unit}:2000:true`,
+    ]);
+    const saved = JSON.parse(readFileSync(ledgerPath, "utf8"));
+    expect(saved.legacy["2000:66666"]).toEqual({
+      pid: 2000,
+      started: "66666",
+      reserved: tuiReserved,
+    });
+    expect(saved.units[unit].pane).toBe("hc:t9");
+
+    // Over-budget TUI migration MUST fail closed without modifying slice limits or attaching.
+    let attachCalled = false;
+    let setCalled = false;
+    const hugeTui = { ...tuiFact, pid: 2001, started: "77777", reserved: limit - MIN_CGROUP + MIB };
+    await expect(
+      attachCoreTerminal(unit, "hc:t10", 1000, "55555", 2001, {
+        platform: "linux",
+        uid,
+        cgroupRoot: cgRoot,
+        readProc: (pid) => (pid === 1000 ? ownerFact : pid === 2000 ? tuiFact : hugeTui),
+        readTree: () => [hugeTui],
+        resolveManager: async () => manager,
+        resolveSliceDir: async () => sliceDir,
+        prepareLimit: async () => {},
+        applySliceProperties: async () => {
+          setCalled = true;
+        },
+        attach: async () => {
+          attachCalled = true;
+        },
+      }),
+    ).rejects.toThrow("agent memory budget is below existing allocations");
+    expect(setCalled).toBe(false);
+    expect(attachCalled).toBe(false);
+    expect(JSON.parse(readFileSync(ledgerPath, "utf8")).units[unit].pane).toBe("hc:t9");
+
+    // Out-of-hierarchy TUI MUST fail closed without attaching.
+    const foreignTui = {
+      ...tuiFact,
+      pid: 2002,
+      started: "88888",
+      cgroup: "/system.slice/other.service",
+    };
+    await expect(
+      attachCoreTerminal(unit, "hc:t11", 1000, "55555", 2002, {
+        platform: "linux",
+        uid,
+        cgroupRoot: cgRoot,
+        readProc: (pid) => (pid === 1000 ? ownerFact : pid === 2000 ? tuiFact : foreignTui),
+        readTree: () => [foreignTui],
+        resolveManager: async () => manager,
+        resolveSliceDir: async () => sliceDir,
+        prepareLimit: async () => {},
+        applySliceProperties: async () => {},
+        attach: async () => {
+          attachCalled = true;
+        },
+      }),
+    ).rejects.toThrow("process is outside the managed user hierarchy");
+    expect(attachCalled).toBe(false);
+
+    // Failed kernel memory.max verification MUST fail closed without attaching.
+    const nextTui = { ...tuiFact, pid: 2003, started: "99999", reserved: 32 * MIB };
+    await expect(
+      attachCoreTerminal(unit, "hc:t12", 1000, "55555", 2003, {
+        platform: "linux",
+        uid,
+        cgroupRoot: cgRoot,
+        readProc: (pid) => (pid === 1000 ? ownerFact : pid === 2000 ? tuiFact : nextTui),
+        readTree: () => [nextTui],
+        resolveManager: async () => manager,
+        resolveSliceDir: async () => sliceDir,
+        prepareLimit: async () => {},
+        applySliceProperties: async () => {
+          // Deliberately leave memory.max unchanged so kernel enforcement check rejects.
+        },
+        attach: async () => {
+          attachCalled = true;
+        },
+      }),
+    ).rejects.toThrow("kernel memory limit was not applied");
+    expect(attachCalled).toBe(false);
+
+    // B-5 regression: budget lowered concurrently (8 GiB -> 1 GiB) between admission and
+    // attachCoreTerminal MUST use the lowered ledger budget and NEVER raise memory.max.
+    const loweredLimit = 1024 * MIB;
+    const loweredHigh = Math.floor(loweredLimit * 0.85);
+    writeFileSync(
+      ledgerPath,
+      JSON.stringify({
+        version: 1,
+        limit_bytes: loweredLimit,
+        high_bytes: loweredHigh,
+        legacy: {},
+        units: {
+          [unit]: { pane: "hc:t9", pid: 1000, started: "55555", created_ms: 10 },
+        },
+      }),
+    );
+    writeFileSync(join(sliceDir, "memory.max"), `${loweredLimit}\n`);
+    writeFileSync(join(sliceDir, "memory.high"), `${loweredHigh}\n`);
+    const rebuiltTui = { ...tuiFact, pid: 2004, started: "11111", reserved: 64 * MIB };
+    let loweredAppliedMax = 0;
+    await attachCoreTerminal(unit, "hc:t13", 1000, "55555", 2004, {
+      platform: "linux",
+      uid,
+      cgroupRoot: cgRoot,
+      readProc: (pid) => (pid === 1000 ? ownerFact : rebuiltTui),
+      readTree: () => [rebuiltTui],
+      resolveManager: async () => manager,
+      resolveSliceDir: async () => sliceDir,
+      prepareLimit: async () => {},
+      applySliceProperties: async (max, highLimit) => {
+        loweredAppliedMax = max;
+        writeFileSync(join(sliceDir, "memory.max"), `${max}\n`);
+        writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+      },
+      attach: async () => {},
+    });
+    expect(loweredAppliedMax).toBe(loweredLimit - rebuiltTui.reserved);
+    expect(Number(readFileSync(join(sliceDir, "memory.max"), "utf8").trim())).toBe(
+      loweredLimit - rebuiltTui.reserved,
+    );
+    expect(JSON.parse(readFileSync(ledgerPath, "utf8")).limit_bytes).toBe(loweredLimit);
+
+    // Warm-slice SetUnitProperties fast-path skips systemctl fallback when memory.max/high match.
+    const fastTui = { ...tuiFact, pid: 2005, started: "22222", reserved: 32 * MIB };
+    writeFileSync(join(sliceDir, "memory.max"), `${loweredLimit}\n`);
+    writeFileSync(join(sliceDir, "memory.high"), `${loweredHigh}\n`);
+    let fastCalls = 0;
+    let fallbackCalls = 0;
+    await attachCoreTerminal(unit, "hc:t14", 1000, "55555", 2005, {
+      platform: "linux",
+      uid,
+      cgroupRoot: cgRoot,
+      readProc: (pid) => (pid === 1000 ? ownerFact : fastTui),
+      readTree: () => [fastTui],
+      resolveManager: async () => manager,
+      prepareLimit: async () => {},
+      setSlicePropertiesFast: async (max, highLimit) => {
+        fastCalls += 1;
+        writeFileSync(join(sliceDir, "memory.max"), `${max}\n`);
+        writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+      },
+      applySlicePropertiesFallback: async () => {
+        fallbackCalls += 1;
+      },
+      attach: async () => {},
+    });
+    expect(fastCalls).toBe(1);
+    expect(fallbackCalls).toBe(0);
+
+    // When SetUnitProperties throws, applySliceBudget falls back cleanly to systemctl path.
+    const fbTui = { ...tuiFact, pid: 2006, started: "33333", reserved: 48 * MIB };
+    writeFileSync(join(sliceDir, "memory.max"), `${loweredLimit}\n`);
+    writeFileSync(join(sliceDir, "memory.high"), `${loweredHigh}\n`);
+    await attachCoreTerminal(unit, "hc:t15", 1000, "55555", 2006, {
+      platform: "linux",
+      uid,
+      cgroupRoot: cgRoot,
+      readProc: (pid) => (pid === 1000 ? ownerFact : fbTui),
+      readTree: () => [fbTui],
+      resolveManager: async () => manager,
+      prepareLimit: async () => {},
+      setSlicePropertiesFast: async () => {
+        fastCalls += 1;
+        throw new Error("D-Bus transient error");
+      },
+      applySlicePropertiesFallback: async (max, highLimit) => {
+        fallbackCalls += 1;
+        writeFileSync(join(sliceDir, "memory.max"), `${max}\n`);
+        writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+      },
+      attach: async () => {},
+    });
+    expect(fastCalls).toBe(2);
+    expect(fallbackCalls).toBe(1);
+    expect(Number(readFileSync(join(sliceDir, "memory.max"), "utf8").trim())).toBe(
+      loweredLimit - fbTui.reserved,
+    );
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("nativeExecHarnessCommand and budgetCommand prefer native kite-node exec-harness on Linux when advertised", () => {
+  const launch = ["codex", "app-server", "--listen", "unix:///tmp/a.sock"];
+  const pane = "codex:11111111-2222-3333-4444-555555555555";
+  const bin = "/opt/kite/bin/kite-node";
+
+  expect(resolveKiteNodeBinary({ KITE_NODE_BIN: bin })).toBe(bin);
+  expect(resolveKiteNodeBinary({ KITE_NODE_BIN: "relative/kite-node" })).toContain(
+    ".local/bin/kite-node",
+  );
+
+  // Enabled on Linux + binary exists -> native kite-node exec-harness.
+  expect(
+    nativeExecHarnessCommand(pane, launch, {
+      platform: "linux",
+      env: { KITE_NODE_EXEC_HARNESS: "1", KITE_NODE_BIN: bin },
+      exists: (p) => p === bin,
+    }),
+  ).toEqual([bin, "exec-harness", "--pane", pane, "--", ...launch]);
+  expect(
+    nativeExecHarnessCommand(pane, launch, {
+      delegateScope: true,
+      platform: "linux",
+      env: { KITE_NODE_EXEC_HARNESS: "1", KITE_NODE_BIN: bin },
+      exists: (p) => p === bin,
+    }),
+  ).toEqual([bin, "exec-harness", "--pane", pane, "--delegate", "--", ...launch]);
+
+  // Disabled, non-Linux, or missing binary -> undefined (falls back to Bun resources exec-harness).
+  expect(
+    nativeExecHarnessCommand(pane, launch, {
+      platform: "darwin",
+      env: { KITE_NODE_EXEC_HARNESS: "1", KITE_NODE_BIN: bin },
+      exists: () => true,
+    }),
+  ).toBeUndefined();
+  expect(
+    nativeExecHarnessCommand(pane, launch, {
+      platform: "linux",
+      env: { KITE_NODE_EXEC_HARNESS: "0", KITE_NODE_BIN: bin },
+      exists: () => true,
+    }),
+  ).toBeUndefined();
+  expect(
+    nativeExecHarnessCommand(pane, launch, {
+      platform: "linux",
+      env: { KITE_NODE_EXEC_HARNESS: "1", KITE_NODE_BIN: bin },
+      exists: () => false,
+    }),
+  ).toBeUndefined();
+
+  // budgetCommand honors KITE_NODE_EXEC_HARNESS when set in process.env and falls back cleanly.
+  const prevFlag = process.env.KITE_NODE_EXEC_HARNESS;
+  const prevBin = process.env.KITE_NODE_BIN;
+  const tmpDir = mkdtempSync(join(tmpdir(), "kite-native-exec-"));
+  const fakeNode = join(tmpDir, "kite-node");
+  writeFileSync(fakeNode, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  try {
+    delete process.env.KITE_NODE_EXEC_HARNESS;
+    expect(budgetCommand(pane, launch, { delegateScope: true }).slice(2)).toEqual([
+      "resources",
+      "exec-harness",
+      "--pane",
+      pane,
+      "--delegate",
+      "--",
+      ...launch,
+    ]);
+    if (process.platform === "linux") {
+      process.env.KITE_NODE_EXEC_HARNESS = "1";
+      process.env.KITE_NODE_BIN = fakeNode;
+      expect(budgetCommand(pane, launch, { delegateScope: true })).toEqual([
+        fakeNode,
+        "exec-harness",
+        "--pane",
+        pane,
+        "--delegate",
+        "--",
+        ...launch,
+      ]);
+    }
+  } finally {
+    if (prevFlag === undefined) delete process.env.KITE_NODE_EXEC_HARNESS;
+    else process.env.KITE_NODE_EXEC_HARNESS = prevFlag;
+    if (prevBin === undefined) delete process.env.KITE_NODE_BIN;
+    else process.env.KITE_NODE_BIN = prevBin;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("B-8: launch-admission configure preserves concurrent locked budget reductions (parity with Rust exec-harness)", async () => {
+  const gib8 = 8 * 1024 * MIB;
+  const high8 = Math.floor(gib8 * 0.85);
+  const gib4 = 4 * 1024 * MIB;
+  const high4 = Math.floor(gib4 * 0.85);
+
+  // 1. authoritativeBudget unit parity with Rust exec_harness::authoritative_budget
+  expect(authoritativeBudget({ limit_bytes: gib4, high_bytes: high4 }, gib8, high8)).toEqual({
+    limit: gib4,
+    high: high4,
+  });
+  expect(authoritativeBudget({}, gib8, high8)).toEqual({ limit: gib8, high: high8 });
+  expect(
+    authoritativeBudget({ limit_bytes: MIN_CGROUP - 1, high_bytes: high4 }, gib8, high8),
+  ).toEqual({
+    limit: gib8,
+    high: high8,
+  });
+  expect(authoritativeBudget({ limit_bytes: gib4, high_bytes: 0 }, gib8, high8)).toEqual({
+    limit: gib8,
+    high: high8,
+  });
+
+  // 2. End-to-end configure() with preferLockedBudget (admit() / exec-agent / Bun exec-harness)
+  const root = mkdtempSync(join(tmpdir(), "kite-b8-configure-"));
+  const savedHome = process.env.HOME;
+  process.env.HOME = root;
+  try {
+    const manager = "/user.slice/user-1000.slice/user@1000.service";
+    const cgroupRoot = join(root, "cgroup");
+    const sliceDir = join(cgroupRoot, manager, "kite.slice", SLICE);
+    mkdirSync(sliceDir, { recursive: true });
+    writeFileSync(join(sliceDir, "memory.current"), "4096\n");
+    writeFileSync(join(sliceDir, "memory.swap.max"), "0\n");
+
+    const appliedLimits: Array<{ maximum: number; highLimit: number }> = [];
+    const applyFakeSlice = async (maximum: number, highLimit: number) => {
+      appliedLimits.push({ maximum, highLimit });
+      writeFileSync(join(sliceDir, "memory.max"), `${maximum}\n`);
+      writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+      writeFileSync(join(sliceDir, "memory.swap.max"), "0\n");
+    };
+    const fakeOwner = {
+      pane: "hc:t9",
+      pid: 4242,
+      start_ticks: "999001",
+      registry_managed: false,
+      bootstrap_pid: 4242,
+      delegate_scope: true,
+    };
+    const fakeProc = {
+      pid: 4242,
+      ppid: 1,
+      uid: 1000,
+      started: "999001",
+      name: "codex",
+      ticks: 10,
+      rss: 32 * MIB,
+      reserved: 0,
+      cgroup: `${manager}/app.slice/hc.service`,
+    };
+    const commonOpts = {
+      cgroupRoot,
+      uid: 1000,
+      readProc: () => ({ started: "999001" }),
+      resolveManager: async () => manager,
+      prepareLimit: async () => {},
+      setSlicePropertiesFast: applyFakeSlice,
+      attach: async () => {},
+    };
+
+    // First launch on an empty ledger adopts the admitted 8 GiB budget.
+    const first = (await configure(gib8, high8, "", false, [fakeOwner, [fakeProc]], {
+      ...commonOpts,
+      preferLockedBudget: true,
+    })) as { effective_limit_bytes: number };
+    expect(first.effective_limit_bytes).toBe(gib8);
+    expect(Number(readFileSync(join(sliceDir, "memory.max"), "utf8").trim())).toBe(gib8);
+
+    // Explicit user budget reduction (`resources configure`, preferLockedBudget=false) shrinks 8 GiB -> 4 GiB.
+    const shrunk = (await configure(gib4, high4, "", false, undefined, commonOpts)) as {
+      effective_limit_bytes: number;
+    };
+    expect(shrunk.effective_limit_bytes).toBe(gib4);
+    expect(Number(readFileSync(join(sliceDir, "memory.max"), "utf8").trim())).toBe(gib4);
+    expect(JSON.parse(readFileSync(join(resourceRoot(), "budget.json"), "utf8")).limit_bytes).toBe(
+      gib4,
+    );
+
+    // Concurrent launch admission carrying stale pre-lock 8 GiB snapshot MUST NOT revert 4 GiB -> 8 GiB.
+    appliedLimits.length = 0;
+    const admitted = (await configure(gib8, high8, "", false, [fakeOwner, [fakeProc]], {
+      ...commonOpts,
+      preferLockedBudget: true,
+    })) as { effective_limit_bytes: number };
+    expect(admitted.effective_limit_bytes).toBe(gib4);
+    expect(appliedLimits).toEqual([]);
+    expect(Number(readFileSync(join(sliceDir, "memory.max"), "utf8").trim())).toBe(gib4);
+    expect(JSON.parse(readFileSync(join(resourceRoot(), "budget.json"), "utf8")).limit_bytes).toBe(
+      gib4,
+    );
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
     rmSync(root, { recursive: true, force: true });
   }
 });

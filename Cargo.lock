@@ -1333,6 +1333,7 @@ name = "kite-app"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "hex",
  "kite-agent",
  "kite-ssh",
  "kite-store",
@@ -1340,6 +1341,7 @@ dependencies = [
  "kite-telemetry",
  "kite-terminal",
  "log",
+ "openssl",
  "roxmltree",
  "russh",
  "serde",

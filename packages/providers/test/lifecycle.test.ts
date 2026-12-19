@@ -3,6 +3,7 @@ import {
   chmodSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -1481,4 +1482,196 @@ test("managedLifecycleFact enforces explicit native_created/native_delivered mar
     }),
   );
   expect((await managedLifecycleFact(piRecord)).persisted).toBe(false);
+});
+
+test("codexLifecycleFact handles direct, wrapped, path-named Codex, idle shell, and unrelated foreground", async () => {
+  const thread = "88888888-9999-4aaa-8bbb-cccccccccccc";
+  const pane = "hc:t6";
+  const socket = join(root, "codex-direct-lc.sock");
+  let remoteStatus = "active";
+  const server = Bun.serve({
+    unix: socket,
+    fetch(req, srv) {
+      if (srv.upgrade(req)) return;
+      return new Response("upgrade required", { status: 426 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const msg = JSON.parse(String(raw)) as { id?: number; method?: string };
+        if (!msg.id) return;
+        if (msg.method === "initialize") {
+          ws.send(JSON.stringify({ id: msg.id, result: { userAgent: "fake-codex" } }));
+        } else if (msg.method === "thread/loaded/list") {
+          ws.send(JSON.stringify({ id: msg.id, result: { data: [thread] } }));
+        } else if (msg.method === "thread/read") {
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              result: { thread: { id: thread, status: { type: remoteStatus } } },
+            }),
+          );
+        } else if (msg.method === "thread/list") {
+          ws.send(JSON.stringify({ id: msg.id, result: { data: [], nextCursor: null } }));
+        } else {
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        }
+      },
+    },
+  });
+  chmodSync(socket, 0o600);
+  const ownerProc = Bun.spawn(
+    [process.execPath, "-e", "setInterval(() => {}, 1000)", "app-server", `unix://${socket}`],
+    { stdout: "ignore", stderr: "ignore" },
+  );
+  const tuiProc = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      "setInterval(() => {}, 1000)",
+      "--remote",
+      `unix://${socket}`,
+      "resume",
+      thread,
+    ],
+    { stdout: "ignore", stderr: "ignore" },
+  );
+  const lcDir = join(root, "direct-lc-bin");
+  mkdirSync(lcDir, { recursive: true });
+  const fakeHc = join(lcDir, "herdr-core");
+  const modeFile = join(root, "direct-lc-mode.json");
+  const writeMode = (mode: {
+    fgName: string;
+    fgArgv: string[];
+    agentStatus?: string;
+    includeAgentLabel?: boolean;
+  }) => writeFileSync(modeFile, JSON.stringify(mode));
+  writeFileSync(
+    fakeHc,
+    `#!${process.execPath}
+import { readFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("hc 0.1.23"); process.exit(0); }
+const mode = JSON.parse(readFileSync(${JSON.stringify(modeFile)}, "utf8"));
+const terminal = {
+  address: "t6",
+  name: "direct-codex",
+  state: "live",
+  turn: 2,
+  pid: ${tuiProc.pid},
+  ...(mode.agentStatus ? { agent_status: mode.agentStatus } : {}),
+  labels: mode.includeAgentLabel === false ? {} : { kite_agent: "codex", kite_session_id: ${JSON.stringify(thread)} },
+  foreground: { pid: ${tuiProc.pid}, pgid: ${tuiProc.pid}, name: mode.fgName, argv: mode.fgArgv }
+};
+if (args[0] === "ls") {
+  console.log(JSON.stringify({ hidden_finished: 0, terminals: [terminal] }));
+  process.exit(0);
+}
+if (args[0] === "get") {
+  console.log(JSON.stringify(terminal));
+  process.exit(0);
+}
+if (args[0] === "connect") {
+  const req = JSON.parse(await Bun.stdin.text());
+  if (req.method === "terminal.list") {
+    console.log(JSON.stringify({ id: req.id, jsonrpc: "2.0", result: { terminals: [terminal] } }));
+    process.exit(0);
+  }
+  if (req.method === "terminal.get") {
+    console.log(JSON.stringify({ id: req.id, jsonrpc: "2.0", result: terminal }));
+    process.exit(0);
+  }
+}
+process.exit(0);
+`,
+    { mode: 0o700 },
+  );
+  try {
+    const ticks = startTicks(ownerProc.pid);
+    expect(ticks).toBeTruthy();
+    writeFileSync(
+      registryPath(pane),
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        pid: ownerProc.pid,
+        start_ticks: ticks,
+        socket,
+        last_open_ms: Date.now(),
+      }),
+    );
+    const rec: SessionRecord = {
+      id: "6".repeat(32),
+      provider: "codex",
+      title: "Direct Core Codex Lifecycle",
+      archived: false,
+      pane_id: pane,
+      terminal_id: pane,
+      workspace_id: "hc",
+      agent_name: "direct-codex",
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
+    };
+
+    // 1. Direct, wrapped (node), and full-path Codex frontends: active -> idle=false, idle -> idle=true.
+    for (const variant of [
+      {
+        fgName: "codex",
+        fgArgv: ["codex", "--remote", `unix://${socket}`, "resume", thread],
+      },
+      {
+        fgName: "node",
+        fgArgv: [
+          "node",
+          "/usr/local/lib/node_modules/@openai/codex/bin/codex.js",
+          "--remote",
+          `unix://${socket}`,
+          "resume",
+          thread,
+        ],
+      },
+      {
+        fgName: "/opt/homebrew/bin/codex",
+        fgArgv: ["/opt/homebrew/bin/codex", "--remote", `unix://${socket}`, "resume", thread],
+      },
+    ]) {
+      writeMode({ ...variant, agentStatus: "working" });
+      remoteStatus = "active";
+      const activeFact = await codexLifecycleFact(rec, fakeHc);
+      expect(activeFact.idle).toBe(false);
+      expect(activeFact.owner.pid).toBe(ownerProc.pid);
+
+      remoteStatus = "idle";
+      const idleFact = await codexLifecycleFact(rec, fakeHc);
+      expect(idleFact.idle).toBe(true);
+      expect(idleFact.owner.pid).toBe(ownerProc.pid);
+    }
+
+    // 2. Real idle shell (/bin/sh, no running agent) -> idle=true.
+    remoteStatus = "idle";
+    writeMode({ fgName: "sh", fgArgv: ["/bin/sh"], includeAgentLabel: false });
+    expect((await codexLifecycleFact(rec, fakeHc)).idle).toBe(true);
+
+    // 3. Unrelated foreground process (vim) -> idle=false (must never be reaped).
+    writeMode({ fgName: "vim", fgArgv: ["vim", "notes.txt"], includeAgentLabel: false });
+    expect((await codexLifecycleFact(rec, fakeHc)).idle).toBe(false);
+
+    // 4. B-7 regression: non-Codex Node script or unknown wrapper flag value masquerading as `codex` -> idle=false.
+    for (const fgArgv of [
+      ["node", "inspect.js", "--remote", `unix://${socket}`],
+      ["node", "--diagnostic-dir", "codex", "inspect.js", "--remote", `unix://${socket}`],
+      ["node", "--unknown-flag", "codex", "inspect.js", "--remote", `unix://${socket}`],
+    ]) {
+      writeMode({
+        fgName: "node",
+        fgArgv,
+        agentStatus: "idle",
+        includeAgentLabel: true,
+      });
+      expect((await codexLifecycleFact(rec, fakeHc)).idle).toBe(false);
+    }
+  } finally {
+    server.stop(true);
+    ownerProc.kill("SIGTERM");
+    tuiProc.kill("SIGTERM");
+    await Promise.all([ownerProc.exited, tuiProc.exited]);
+  }
 });

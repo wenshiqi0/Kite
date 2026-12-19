@@ -181,16 +181,22 @@ export async function catalogWrite(value: unknown): Promise<Catalog | { conflict
     return saveCatalogUnlocked(incoming);
   });
 }
-export async function patchSession(
+export async function patchSessionWithRevision(
   id: string,
   fields: Partial<SessionRecord>,
-): Promise<SessionRecord> {
+): Promise<{ record: SessionRecord; revision: number }> {
   return locked(join(catalogRoot(), "sessions.lock"), () => {
     const value = catalogUnlocked();
     const record = value.sessions.find((r) => r.id === id);
     check(record, "session not found");
     Object.assign(record, fields);
-    saveCatalogUnlocked(value);
-    return record;
+    const saved = saveCatalogUnlocked(value);
+    return { record, revision: saved.revision };
   });
+}
+export async function patchSession(
+  id: string,
+  fields: Partial<SessionRecord>,
+): Promise<SessionRecord> {
+  return (await patchSessionWithRevision(id, fields)).record;
 }

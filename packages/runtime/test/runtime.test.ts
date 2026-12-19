@@ -2,11 +2,13 @@ import { afterAll, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -127,4 +129,22 @@ test("privateDir repairs loose permissions and leaves a private directory untouc
   expect(Number(before.mode) & 0o7777).toBe(0o700);
   privateDir(dir);
   expect(statSync(dir, { bigint: true }).ctimeNs).toBe(before.ctimeNs);
+});
+
+test("run honors runtime process.env.PATH mutations when options.env is omitted", async () => {
+  const binDir = join(root, "path-bin");
+  mkdirSync(binDir, { recursive: true, mode: 0o700 });
+  const binName = `kite-runtime-path-probe-${process.pid}`;
+  writeFileSync(join(binDir, binName), "#!/bin/sh\nprintf 'ok-from-mutated-path'\n", {
+    mode: 0o700,
+  });
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${savedPath ?? ""}`;
+  try {
+    const res = await run([binName]);
+    expect(res.stdout.toString()).toBe("ok-from-mutated-path");
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  }
 });

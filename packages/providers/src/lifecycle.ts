@@ -87,7 +87,13 @@ import {
 import { historyFiles, questionRecords } from "./history";
 import { pruneRetiredOwner, sessionForUpdate } from "./retired-owner";
 import { codexSubagents } from "./subagents";
-import { isDirectCodexHandle, isHerdrCoreHandle, isValidOwnerHandle } from "./terminal-backend";
+import {
+  isCodexForegroundProcess,
+  isDirectCodexHandle,
+  isHerdrCoreHandle,
+  isIdleShellProcessInfo,
+  isValidOwnerHandle,
+} from "./terminal-backend";
 import { type GitWorkspaceSummary, sessionGitWorkspace } from "./worktrees";
 
 export interface LifecycleFact {
@@ -174,7 +180,7 @@ export async function codexLifecycleFact(
     try {
       const p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
       front = array(p.foreground_processes).map(object);
-      shell = p.foreground_process_group_id === p.shell_pid && p.foreground_known !== false;
+      shell = isIdleShellProcessInfo(p);
     } catch (error) {
       if (error instanceof Error && error.message.includes("not_found")) {
         paneMissing = true;
@@ -184,13 +190,14 @@ export async function codexLifecycleFact(
     }
   }
   const first = front[0],
+    firstPid = Number(first?.pid),
     remote =
       !paneMissing &&
-      Boolean(startTicks(Number(first?.pid))) &&
+      Boolean(startTicks(firstPid)) &&
       front.length === 1 &&
-      first?.name === "codex" &&
-      array(first.argv).includes("--remote") &&
-      array(first.argv).includes(`unix://${owner.socket}`);
+      Boolean(first && isCodexForegroundProcess(first, firstPid)) &&
+      array(first?.argv).includes("--remote") &&
+      array(first?.argv).includes(`unix://${owner.socket}`);
   const loaded = array(object(await backendRpc(pane, "thread/loaded/list", {}, 2000)).data).map(
     string,
   );
@@ -1507,8 +1514,7 @@ export async function reapOrphanedCodexOwners(
           const info = object(
             (await api(binary, "pane.process_info", { pane_id: pane })).process_info,
           );
-          paneIdleOrGone =
-            info.foreground_known !== false && info.foreground_process_group_id === info.shell_pid;
+          paneIdleOrGone = isIdleShellProcessInfo(info);
         } catch (error) {
           if (error instanceof Error && error.message.includes("not_found")) {
             paneIdleOrGone = true;

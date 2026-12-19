@@ -6,7 +6,7 @@ import { array, type ObjectValue, object, optionalString, parse } from "@kite/pr
 import { ACP_MESSAGE_LIMIT, ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
 import { lines, startTicks } from "@kite/runtime";
 import { serveAcp } from "@kite/runtime/acp";
-import { acpTask, acpToken } from "../src/acp";
+import { acpTask, acpToken, probeNativeExecHarness } from "../src/acp";
 
 const directories: string[] = [],
   servers: ReturnType<typeof serveAcp>[] = [];
@@ -1192,4 +1192,70 @@ test("ACP serve validates auth modes and defaults to auto loopback + best-effort
     await child.exited;
     health.stop(true);
   }
+});
+
+test("probeNativeExecHarness handles realistic >400-byte kite-node --version JSON and respects opt-out", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "kite-acp-probe-"));
+  directories.push(dir);
+  const fullPayload = JSON.stringify({
+    version: "0.2.55",
+    api: 1,
+    backendProtocol: 6,
+    harnessApi: 2,
+    historyProjectionApi: 1,
+    historyNativeApi: 1,
+    worktreeApi: 1,
+    handoffApi: 1,
+    terminalBackends: ["herdr_core", "none"],
+    liveUpgrade: 1,
+    generationLaunch: 1,
+    docsApi: 1,
+    desktopApi: 1,
+    desktopHandoffApi: 1,
+    pushChannels: ["fcm", "ntfy", "unifiedpush"],
+    resourceApi: 1,
+    execHarnessApi: 1,
+    nativeProxyApi: 1,
+    sessionCreateOpenApi: 1,
+  });
+  expect(Buffer.byteLength(fullPayload)).toBeGreaterThan(350);
+
+  const fakeNode = join(dir, "kite-node");
+  writeFileSync(fakeNode, `#!/bin/sh\nprintf '%s\\n' '${fullPayload}'\n`, { mode: 0o700 });
+  const fakeSock = join(dir, "node.sock");
+
+  const env: NodeJS.ProcessEnv = {};
+  expect(
+    await probeNativeExecHarness({ node: fakeNode, nodeSocket: fakeSock, env, platform: "linux" }),
+  ).toBe(true);
+  expect(env.KITE_NODE_EXEC_HARNESS).toBe("1");
+  expect(env.KITE_NODE_BIN).toBe(fakeNode);
+  expect(env.KITE_NODE_SOCKET).toBe(fakeSock);
+
+  // Explicit opt-out or non-Linux never activates native exec-harness.
+  const optedOut: NodeJS.ProcessEnv = { KITE_NODE_EXEC_HARNESS: "0" };
+  expect(await probeNativeExecHarness({ node: fakeNode, env: optedOut, platform: "linux" })).toBe(
+    false,
+  );
+  expect(optedOut.KITE_NODE_EXEC_HARNESS).toBe("0");
+  expect(optedOut.KITE_NODE_BIN).toBeUndefined();
+
+  const darwinEnv: NodeJS.ProcessEnv = {};
+  expect(await probeNativeExecHarness({ node: fakeNode, env: darwinEnv, platform: "darwin" })).toBe(
+    false,
+  );
+  expect(darwinEnv.KITE_NODE_EXEC_HARNESS).toBeUndefined();
+
+  // Older binary advertising execHarnessApi: 0 falls back cleanly.
+  const legacyNode = join(dir, "kite-node-old");
+  writeFileSync(
+    legacyNode,
+    `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ version: "0.2.50", execHarnessApi: 0 })}'\n`,
+    { mode: 0o700 },
+  );
+  const legacyEnv: NodeJS.ProcessEnv = {};
+  expect(
+    await probeNativeExecHarness({ node: legacyNode, env: legacyEnv, platform: "linux" }),
+  ).toBe(false);
+  expect(legacyEnv.KITE_NODE_EXEC_HARNESS).toBeUndefined();
 });

@@ -1,11 +1,15 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { check } from "@kite/protocol";
-import { websocketProxy } from "../src/websocket";
+import { check, object, type RpcMessage, type SessionRecord } from "@kite/protocol";
+import { startTicks } from "@kite/runtime";
+import { connectBackend } from "../src/acp-backend";
+import { catalogWrite } from "../src/catalog";
+import { readCodexTurnApprovalPolicy, registryPath } from "../src/codex";
+import { websocketProxy, websocketRpc } from "../src/websocket";
 
 const root = mkdtempSync(join(tmpdir(), "kite-ws-test-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -168,5 +172,422 @@ test("websocketProxy exits promptly when upstream drops abruptly while stdin sta
     }
   } finally {
     server.close();
+  }
+});
+
+test("websocketRpc pipelines concurrent requests, observes writes, dispatches notifications, and invokes onClose", async () => {
+  const path = join(root, "rpc-client.sock");
+  const seenMethods: string[] = [];
+  const writtenLines: string[] = [];
+  const notifications: RpcMessage[] = [];
+  let closedCount = 0;
+
+  const server = Bun.serve({
+    unix: path,
+    fetch(req, srv) {
+      if (srv.upgrade(req)) return;
+      return new Response("upgrade required", { status: 426 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const msg = JSON.parse(String(raw)) as { id?: string; method?: string; params?: unknown };
+        if (msg.method) seenMethods.push(msg.method);
+        if (msg.method === "initialize") {
+          ws.send(JSON.stringify({ id: msg.id, result: { userAgent: "fake-codex" } }));
+          ws.send(JSON.stringify({ method: "server/notice", params: { ok: true } }));
+        } else if (msg.id) {
+          ws.send(JSON.stringify({ id: msg.id, result: { echoed: msg.method } }));
+        }
+      },
+    },
+  });
+  chmodSync(path, 0o600);
+  try {
+    const rpc = websocketRpc(path, {
+      notification: (message) => notifications.push(message),
+      onWrite: (line) => writtenLines.push(line),
+      onClose: () => {
+        closedCount += 1;
+      },
+    });
+    const init = object(await rpc.call("initialize", { clientInfo: { name: "test" } }));
+    expect(init.userAgent).toBe("fake-codex");
+    const [a, b, c] = await Promise.all([
+      rpc.call("model/list", {}),
+      rpc.call("config/read", {}),
+      rpc.call("thread/read", { threadId: "t1" }),
+    ]);
+    expect(object(a).echoed).toBe("model/list");
+    expect(object(b).echoed).toBe("config/read");
+    expect(object(c).echoed).toBe("thread/read");
+    expect(seenMethods).toEqual(["initialize", "model/list", "config/read", "thread/read"]);
+    expect(writtenLines).toHaveLength(4);
+    expect(notifications).toEqual([{ method: "server/notice", params: { ok: true } }]);
+    rpc.close();
+    expect(closedCount).toBe(1);
+    // Closing twice is idempotent.
+    rpc.close();
+    expect(closedCount).toBe(1);
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("connectBackend connects directly to Codex app-server over WebSocket, pipelines reads, and tracks approvalPolicy", async () => {
+  const saved = {
+    HOME: process.env.HOME,
+    CODEX_HOME: process.env.CODEX_HOME,
+    PATH: process.env.PATH,
+    KITE_AGENT_RESOURCE_CONTROL: process.env.KITE_AGENT_RESOURCE_CONTROL,
+  };
+  const dir = mkdtempSync(join(root, "acp-direct-"));
+  const binDir = join(dir, "bin");
+  const codexHome = join(dir, ".codex");
+  const thread = "55555555-6666-4777-8888-999999999999";
+  const rollout = join(codexHome, "sessions", "2026", "12", "19", `rollout-2026-${thread}.jsonl`);
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(join(codexHome, "sessions", "2026", "12", "19"), { recursive: true });
+  writeFileSync(rollout, "{}\n");
+  writeFileSync(join(binDir, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  process.env.HOME = dir;
+  process.env.CODEX_HOME = codexHome;
+  process.env.PATH = `${binDir}:${saved.PATH ?? ""}`;
+  process.env.KITE_AGENT_RESOURCE_CONTROL = "0";
+
+  const socketPath = join(dir, "codex-owner.sock");
+  // Hold replies for kite-acp's 3-request init wave until ALL 3 are concurrently in flight.
+  // If connectBackend ever regresses to serial execution, the bounded timer fails the wave.
+  const acpSockets = new WeakSet<object>();
+  const waveMethods = new Set<string>();
+  const pendingWave: Array<{
+    ws: { send(data: string): void };
+    id: number;
+    reply: unknown;
+  }> = [];
+  let waveTimer: ReturnType<typeof setTimeout> | undefined;
+  let sawConcurrentWave = false;
+  let activeWs: { close(): void } | undefined;
+
+  const server = Bun.serve({
+    unix: socketPath,
+    fetch(req, srv) {
+      if (srv.upgrade(req)) return;
+      return new Response("upgrade required", { status: 426 });
+    },
+    websocket: {
+      open(ws) {
+        activeWs = ws;
+      },
+      message(ws, raw) {
+        const msg = JSON.parse(String(raw)) as {
+          id?: number;
+          method?: string;
+          params?: { clientInfo?: { name?: string } };
+        };
+        if (!msg.id) return;
+        if (msg.method === "initialize") {
+          if (msg.params?.clientInfo?.name === "kite-acp") {
+            acpSockets.add(ws);
+            activeWs = ws;
+          }
+          ws.send(JSON.stringify({ id: msg.id, result: { userAgent: "fake-codex" } }));
+          return;
+        }
+        if (
+          msg.method === "model/list" ||
+          msg.method === "config/read" ||
+          msg.method === "thread/read"
+        ) {
+          const reply =
+            msg.method === "model/list"
+              ? {
+                  data: [
+                    {
+                      model: "gpt-5.4",
+                      displayName: "GPT-5.4",
+                      isDefault: true,
+                      defaultReasoningEffort: "high",
+                      supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+                    },
+                  ],
+                  nextCursor: null,
+                }
+              : msg.method === "config/read"
+                ? { config: { model: "gpt-5.4", model_reasoning_effort: "high" } }
+                : { thread: { id: thread, path: rollout, status: { type: "idle" } } };
+          if (!acpSockets.has(ws)) {
+            ws.send(JSON.stringify({ id: msg.id, result: reply }));
+            return;
+          }
+          waveMethods.add(msg.method);
+          pendingWave.push({ ws, id: msg.id, reply });
+          if (waveMethods.size === 3) {
+            if (waveTimer) clearTimeout(waveTimer);
+            sawConcurrentWave = true;
+            for (const entry of pendingWave.splice(0)) {
+              entry.ws.send(JSON.stringify({ id: entry.id, result: entry.reply }));
+            }
+          } else if (!waveTimer) {
+            waveTimer = setTimeout(() => {
+              for (const entry of pendingWave.splice(0)) {
+                entry.ws.send(
+                  JSON.stringify({
+                    id: entry.id,
+                    error: { code: -32000, message: "expected concurrent 3-RPC init wave" },
+                  }),
+                );
+              }
+            }, 1500);
+          }
+          return;
+        }
+        if (msg.method === "thread/loaded/list") {
+          ws.send(JSON.stringify({ id: msg.id, result: { data: [thread] } }));
+          return;
+        }
+        if (msg.method === "thread/resume") {
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              result: { thread: { id: thread, status: { type: "idle" } } },
+            }),
+          );
+          return;
+        }
+        if (msg.method === "turn/start") {
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              result: { turn: { id: "turn-1", status: "inProgress" } },
+            }),
+          );
+          return;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+      },
+    },
+  });
+  chmodSync(socketPath, 0o600);
+
+  const ownerProc = Bun.spawn(
+    [process.execPath, "-e", "setInterval(() => {}, 1000)", "app-server", `unix://${socketPath}`],
+    { stdout: "ignore", stderr: "ignore" },
+  );
+
+  try {
+    const pane = `codex:${thread}`;
+    const ticks = startTicks(ownerProc.pid);
+    expect(ticks).toBeTruthy();
+    const record: SessionRecord = {
+      id: "e".repeat(32),
+      provider: "codex",
+      title: "Direct WS ACP Backend",
+      cwd: dir,
+      archived: false,
+      pane_id: pane,
+      terminal_id: pane,
+      workspace_id: "direct",
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
+    };
+    await catalogWrite({ revision: 0, sessions: [record] });
+    writeFileSync(
+      registryPath(pane),
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        pid: ownerProc.pid,
+        start_ticks: ticks,
+        socket: socketPath,
+        last_open_ms: Date.now(),
+      }),
+    );
+
+    const events: RpcMessage[] = [];
+    const backend = await connectBackend(
+      record,
+      "none",
+      (message) => events.push(message),
+      () => {},
+    );
+    expect(backend.thread).toBe(thread);
+    expect(backend.model).toBe("gpt-5.4");
+    expect(backend.status).toBe("idle");
+    expect(sawConcurrentWave).toBe(true);
+
+    // Outbound turn/start must invoke observeCodexProxyLine and persist approvalPolicy.
+    await backend.call("turn/start", { threadId: thread, approvalPolicy: "on-request" });
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+
+    // Upstream close must emit _kite/backend_closed.
+    activeWs?.close();
+    for (let i = 0; i < 40 && !events.some((e) => e.method === "_kite/backend_closed"); i++) {
+      await Bun.sleep(15);
+    }
+    expect(events).toContainEqual({
+      method: "_kite/backend_closed",
+      params: { threadId: thread },
+    });
+    expect(existsSync(socketPath)).toBe(true);
+    backend.close();
+  } finally {
+    if (waveTimer) clearTimeout(waveTimer);
+    server.stop(true);
+    ownerProc.kill("SIGTERM");
+    await ownerProc.exited;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("connectBackend never returns a dead Codex WebSocket without emitting _kite/backend_closed", async () => {
+  const saved = {
+    HOME: process.env.HOME,
+    CODEX_HOME: process.env.CODEX_HOME,
+    PATH: process.env.PATH,
+    KITE_AGENT_RESOURCE_CONTROL: process.env.KITE_AGENT_RESOURCE_CONTROL,
+  };
+  const dir = mkdtempSync(join(root, "acp-early-close-"));
+  const binDir = join(dir, "bin");
+  const codexHome = join(dir, ".codex");
+  const thread = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+  const rollout = join(codexHome, "sessions", "2026", "12", "19", `rollout-2026-${thread}.jsonl`);
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(join(codexHome, "sessions", "2026", "12", "19"), { recursive: true });
+  writeFileSync(rollout, "{}\n");
+  writeFileSync(join(binDir, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  process.env.HOME = dir;
+  process.env.CODEX_HOME = codexHome;
+  process.env.PATH = `${binDir}:${saved.PATH ?? ""}`;
+  process.env.KITE_AGENT_RESOURCE_CONTROL = "0";
+
+  const socketPath = join(dir, "early-close.sock");
+  const server = Bun.serve({
+    unix: socketPath,
+    fetch(req, srv) {
+      if (srv.upgrade(req)) return;
+      return new Response("upgrade required", { status: 426 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const msg = JSON.parse(String(raw)) as { id?: number; method?: string };
+        if (!msg.id) return;
+        if (msg.method === "initialize") {
+          ws.send(JSON.stringify({ id: msg.id, result: { userAgent: "fake-codex" } }));
+        } else if (msg.method === "model/list") {
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              result: {
+                data: [
+                  {
+                    model: "gpt-5.4",
+                    displayName: "GPT-5.4",
+                    isDefault: true,
+                    defaultReasoningEffort: "high",
+                    supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+                  },
+                ],
+                nextCursor: null,
+              },
+            }),
+          );
+        } else if (msg.method === "config/read") {
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              result: { config: { model: "gpt-5.4", model_reasoning_effort: "high" } },
+            }),
+          );
+        } else if (msg.method === "thread/loaded/list") {
+          ws.send(JSON.stringify({ id: msg.id, result: { data: [thread] } }));
+        } else if (msg.method === "thread/read") {
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              result: { thread: { id: thread, path: rollout, status: { type: "idle" } } },
+            }),
+          );
+        } else if (msg.method === "thread/resume") {
+          // Close the WebSocket immediately after replying to thread/resume.
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              result: { thread: { id: thread, status: { type: "idle" } } },
+            }),
+          );
+          ws.close();
+        }
+      },
+    },
+  });
+  chmodSync(socketPath, 0o600);
+  const ownerProc = Bun.spawn(
+    [process.execPath, "-e", "setInterval(() => {}, 1000)", "app-server", `unix://${socketPath}`],
+    { stdout: "ignore", stderr: "ignore" },
+  );
+
+  try {
+    const pane = `codex:${thread}`;
+    const ticks = startTicks(ownerProc.pid) ?? "";
+    expect(ticks).toBeTruthy();
+    const record: SessionRecord = {
+      id: "d".repeat(32),
+      provider: "codex",
+      title: "Early Close Direct WS",
+      cwd: dir,
+      archived: false,
+      pane_id: pane,
+      terminal_id: pane,
+      workspace_id: "direct",
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
+    };
+    await catalogWrite({ revision: 0, sessions: [record] });
+    writeFileSync(
+      registryPath(pane),
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        pid: ownerProc.pid,
+        start_ticks: ticks,
+        socket: socketPath,
+        last_open_ms: Date.now(),
+      }),
+    );
+
+    const events: RpcMessage[] = [];
+    let rejected = false;
+    let returned: Awaited<ReturnType<typeof connectBackend>> | undefined;
+    try {
+      returned = await connectBackend(
+        record,
+        "none",
+        (message) => events.push(message),
+        () => {},
+      );
+    } catch (error) {
+      rejected = true;
+      expect(String(error)).toContain("native runtime disconnected");
+    }
+    if (!rejected) {
+      // If connectBackend resolved before the close packet arrived, _kite/backend_closed MUST arrive.
+      for (let i = 0; i < 40 && !events.some((e) => e.method === "_kite/backend_closed"); i++) {
+        await Bun.sleep(15);
+      }
+      expect(events).toContainEqual({
+        method: "_kite/backend_closed",
+        params: { threadId: thread },
+      });
+      returned?.close();
+    }
+  } finally {
+    server.stop(true);
+    ownerProc.kill("SIGTERM");
+    await ownerProc.exited;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });

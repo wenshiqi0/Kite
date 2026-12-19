@@ -16,10 +16,11 @@ import {
   type SessionSelection,
   string,
 } from "@kite/protocol";
-import { home, run, selfCommand } from "@kite/runtime";
-import { RpcProcess } from "@kite/runtime/rpc";
+import { run } from "@kite/runtime";
+import type { RpcClient } from "@kite/runtime/rpc";
 import { optionalObject } from "@kite/runtime/socket";
 import { sessionOpen } from "./codex";
+import { connectPaneRpc } from "./pane-transport";
 
 export interface AcpBackend {
   thread: string;
@@ -243,6 +244,23 @@ export function selectModel(
   return { model, effort, serviceTier };
 }
 
+async function listAllModels(rpc: RpcClient): Promise<ObjectValue[]> {
+  const models: ObjectValue[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = object(await rpc.call("model/list", { limit: 100, includeHidden: false, cursor }));
+    const next = optionalString(page.nextCursor) || undefined;
+    const rows = array(page.data).map(object);
+    check(
+      models.length + rows.length <= 512 && (!next || (rows.length && next !== cursor)),
+      "invalid owner model pagination",
+    );
+    models.push(...rows);
+    cursor = next;
+  } while (cursor);
+  return models;
+}
+
 export async function connectBackend(
   record: SessionRecord,
   terminalPath: string,
@@ -259,34 +277,29 @@ export async function connectBackend(
       isChatProvider(reference.agent),
     "structured owner identity unavailable",
   );
-  const rpc = new RpcProcess(
-    selfCommand("proxy", "--pane", pane),
-    record.cwd || home(),
-    event,
+  let emitClose = false;
+  const notifyClosed = () => {
+    if (emitClose) event({ method: "_kite/backend_closed", params: { threadId: thread } });
+  };
+  const rpc = connectPaneRpc(pane, {
+    notification: event,
     request,
-  );
+    onClose: notifyClosed,
+  });
   try {
     await rpc.call("initialize", {
       clientInfo: { name: "kite-acp", version: "1" },
       capabilities: { experimentalApi: true },
     });
     rpc.write({ method: "initialized" });
-    const models: ObjectValue[] = [];
-    let cursor: string | undefined;
-    do {
-      const page = object(
-        await rpc.call("model/list", { limit: 100, includeHidden: false, cursor }),
-      );
-      const next = optionalString(page.nextCursor) || undefined;
-      const rows = array(page.data).map(object);
-      check(
-        models.length + rows.length <= 512 && (!next || (rows.length && next !== cursor)),
-        "invalid owner model pagination",
-      );
-      models.push(...rows);
-      cursor = next;
-    } while (cursor);
-    const config = optionalObject(object(await rpc.call("config/read", {})).config),
+    const [models, configResp, codexReadResp] = await Promise.all([
+      listAllModels(rpc),
+      rpc.call("config/read", {}),
+      record.provider === "codex"
+        ? rpc.call("thread/read", { threadId: thread, includeTurns: false })
+        : Promise.resolve(undefined),
+    ]);
+    const config = optionalObject(object(configResp).config),
       fallbackModel =
         models.find((m) => m.model === config.model) ??
         models.find((m) => m.isDefault === true) ??
@@ -312,13 +325,8 @@ export async function connectBackend(
       write: (message) => rpc.write(message),
       close: () => rpc.close(),
     };
-    void rpc.child.exited.then(() =>
-      event({ method: "_kite/backend_closed", params: { threadId: thread } }),
-    );
     if (record.provider === "codex") {
-      const loaded = object(
-        object(await backend.call("thread/read", { threadId: thread, includeTurns: false })).thread,
-      );
+      const loaded = object(object(codexReadResp).thread);
       check(loaded.id === thread, "loaded owner identity mismatch");
       const path = loaded.path;
       if (path === null || (typeof path === "string" && isAbsolute(path) && !existsSync(path))) {
@@ -331,6 +339,8 @@ export async function connectBackend(
     );
     check(resumed.id === thread, "resumed owner identity mismatch");
     backend.status = optionalString(optionalObject(resumed.status).type) || "unknown";
+    check(rpc.alive(), "native runtime disconnected");
+    emitClose = true;
     return backend;
   } catch (error) {
     rpc.close();
