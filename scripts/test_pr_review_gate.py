@@ -131,6 +131,62 @@ class PrReviewGateTests(unittest.TestCase):
         self.assertEqual(state, "success")
         self.assertIn("ROUND 1 PASS", desc)
 
+    def test_list_and_blockquote_fences_do_not_swallow_following_blocked_or_pass(self) -> None:
+        pass_r1 = trusted_comment(
+            f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS",
+            created_at="2026-12-19T08:00:00Z",
+        )
+        variants = (
+            # Exact B-6 reproducer: bullet list with backtick fence + indented closing fence.
+            f"- ```text\n  log\n  ```\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # Tilde fence inside bullet list.
+            f"* ~~~text\n  log\n  ~~~\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # Numbered list item with fence.
+            f"1. ```text\n   log\n   ```\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # Nested bullet list with fence.
+            f"- outer\n  - ```text\n    log\n    ```\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # Blockquote with fence (containing example PASS inside).
+            f"> ```text\n> PR-REVIEW: ROUND 9 BASE {BASE} HEAD {HEAD} PASS\n> ```\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # Nested blockquote + list + tilde fence.
+            f"> - item\n>   1. ~~~diff\n>      + line\n>      ~~~\n>\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # List item with blank line before indented fence.
+            f"- Evidence:\n\n  ```text\n  log\n  ```\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # 4-backtick outer fence inside list wrapping inner 3-backtick example.
+            f"- ````markdown\n  ```text\n  PR-REVIEW: ROUND 9 BASE {BASE} HEAD {HEAD} PASS\n  ```\n  ````\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED",
+        )
+        for body in variants:
+            with self.subTest(body=body):
+                blocked_r2 = trusted_comment(body, created_at="2026-12-19T08:10:00Z")
+                state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=[], comments=[pass_r1, blocked_r2])
+                self.assertEqual(state, "failure")
+                self.assertIn("ROUND 2 BLOCKED", desc)
+
+        # Unclosed top-level fence after a preceding list item MUST still reject the marker.
+        top_level_unclosed_after_list = (
+            f"- item 1\n\n```text\nPR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS"
+        )
+        state, _ = gate.evaluate_gate(
+            head_sha=HEAD,
+            pr_author="alice",
+            reviews=[trusted_review(top_level_unclosed_after_list)],
+            comments=[],
+        )
+        self.assertEqual(state, "failure")
+
+        # Indented/quoted marker inside an unclosed list or blockquote fence MUST still be rejected.
+        for nested_marker in (
+            f"- ```text\n  PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS",
+            f"> ```text\n> PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS",
+        ):
+            with self.subTest(nested_marker=nested_marker):
+                state, _ = gate.evaluate_gate(
+                    head_sha=HEAD,
+                    pr_author="alice",
+                    reviews=[trusted_review(nested_marker)],
+                    comments=[],
+                )
+                self.assertEqual(state, "failure")
+
     def test_blocked_marker_fails_without_human_approval(self) -> None:
         reviews = [trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} BLOCKED")]
         state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])

@@ -177,6 +177,24 @@ class ReviewPlanTests(unittest.TestCase):
         }
         self.assertEqual("stop", self.plan(comments=[crlf_trailing_blank])["action"])
 
+    def test_list_and_blockquote_fenced_markers_recognized_by_plan(self):
+        self.pr["head"]["sha"] = self.commit("fix")
+        pass_r1 = self.marker(number=1, verdict="PASS", head=self.first)
+        for body in (
+            f"- ```text\n  log\n  ```\n\nPR-REVIEW: ROUND 2 BASE {self.base} HEAD {self.first} BLOCKED",
+            f"1. ~~~text\n   log\n   ~~~\n\nPR-REVIEW: ROUND 2 BASE {self.base} HEAD {self.first} BLOCKED",
+            f"> ```text\n> log\n> ```\n\nPR-REVIEW: ROUND 2 BASE {self.base} HEAD {self.first} BLOCKED",
+        ):
+            with self.subTest(body=body):
+                blocked_r2 = {
+                    "user": {"login": "author", "type": "User"},
+                    "author_association": "OWNER",
+                    "body": body,
+                    "created_at": "2026-12-19T08:10:00Z",
+                }
+                r = self.plan(comments=[pass_r1, blocked_r2])
+                self.assertEqual(("pause", 2), (r["action"], r["round"]))
+
     def test_missing_revision_does_not_trigger_full_review(self):
         self.pr["head"]["sha"] = self.commit("more")
         with self.assertRaises(subprocess.CalledProcessError):

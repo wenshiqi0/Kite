@@ -22,6 +22,8 @@ from typing import Any, Iterator, NamedTuple
 STATUS_CONTEXT = "pr-review-gate"
 TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+THEMATIC_BREAK_RE = re.compile(r"^[ ]{0,3}(?:(?:\*[ ]*){3,}|(?:-[ ]*){3,}|(?:_[ ]*){3,})$")
+LIST_MARKER_RE = re.compile(r"^([ ]{0,3})([-+*]|\d{1,9}[.)])(?:([ ]+)(.*)|([ ]*))$")
 FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 MARKER_RE = re.compile(
     r"^PR-REVIEW:[ \t]+ROUND[ \t]+(\d+)[ \t]+BASE[ \t]+([0-9a-fA-F]{40})[ \t]+HEAD[ \t]+([0-9a-fA-F]{40})[ \t]+(PASS|BLOCKED)[ \t]*$",
@@ -60,20 +62,79 @@ def _final_marker_match(body: str) -> re.Match[str] | None:
         lines.pop()
     if not lines:
         return None
-    fence_char: str | None = None
-    fence_len = 0
-    for line in lines[:-1]:
-        if fence_char is None:
-            opened = FENCE_OPEN_RE.match(line)
-            if opened:
-                delim, info = opened.groups()
-                if delim[0] == "`" and "`" in info:
+    # Track CommonMark block containers (blockquotes and list items) plus any fenced code block
+    # open inside the innermost container so fenced code blocks inside lists or quotes close
+    # properly and cannot swallow a top-level PR-REVIEW conclusion line.
+    containers: list[tuple[str, int]] = []
+    fence: tuple[str, int] | None = None
+    for raw_line in lines[:-1]:
+        line = raw_line.expandtabs(4)
+        pos = 0
+        matched = 0
+        for kind, req_indent in containers:
+            if kind == "quote":
+                spaces = len(line[pos:]) - len(line[pos:].lstrip(" "))
+                if spaces <= 3 and line[pos + spaces : pos + spaces + 1] == ">":
+                    pos += spaces + 1
+                    if line[pos : pos + 1] == " ":
+                        pos += 1
+                    matched += 1
+                else:
+                    break
+            else:
+                rest = line[pos:]
+                if not rest.strip():
+                    pos = len(line)
+                    matched += 1
+                else:
+                    spaces = len(rest) - len(rest.lstrip(" "))
+                    if spaces >= req_indent:
+                        pos += req_indent
+                        matched += 1
+                    else:
+                        break
+        if matched < len(containers):
+            containers = containers[:matched]
+            fence = None
+        if fence is not None:
+            fence_char, fence_len = fence
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ ]*$", line[pos:]):
+                fence = None
+            continue
+        while pos < len(line):
+            rest = line[pos:]
+            spaces = len(rest) - len(rest.lstrip(" "))
+            if spaces > 3:
+                break
+            if rest[spaces : spaces + 1] == ">":
+                containers.append(("quote", 0))
+                pos += spaces + 1
+                if line[pos : pos + 1] == " ":
+                    pos += 1
+                continue
+            if not THEMATIC_BREAK_RE.match(rest):
+                item = LIST_MARKER_RE.match(rest)
+                if item:
+                    indent_str, marker, after_spaces, tail, _ = item.groups()
+                    after_len = len(after_spaces or "")
+                    if not (tail or "").strip() or after_len >= 5:
+                        req_indent = len(indent_str) + len(marker) + 1
+                        advance = len(indent_str) + len(marker) + (1 if after_len >= 1 else 0)
+                    else:
+                        req_indent = len(indent_str) + len(marker) + after_len
+                        advance = req_indent
+                    containers.append(("list", req_indent))
+                    pos += advance
                     continue
-                fence_char, fence_len = delim[0], len(delim)
-        else:
-            if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
-                fence_char, fence_len = None, 0
-    if fence_char is not None:
+            break
+        opened = FENCE_OPEN_RE.match(line[pos:])
+        if opened:
+            delim, info = opened.groups()
+            if not (delim[0] == "`" and "`" in info):
+                fence = (delim[0], len(delim))
+    # MARKER_RE requires column 0 ("^PR-REVIEW:"), which exits any open quote/list container
+    # (and any fence nested inside it). Only an unclosed top-level fence can enclose lines[-1].
+    if not containers and fence is not None:
         return None
     return MARKER_RE.match(lines[-1])
 
