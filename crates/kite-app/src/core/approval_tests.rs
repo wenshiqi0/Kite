@@ -3437,15 +3437,28 @@ async fn idle_eof_between_snapshot_and_ready_clears_composer_ready_unconditional
         "client must be closed before release"
     );
 
-    // Let refresh_composer finish publishing `ready = true` and spawning `watch_client_runtime`:
-    // the `(stream_rev, history_rev, false -> true)` watch transition must unconditionally wake
-    // the watcher and clear `live.composer.ready` back to `false`.
+    // Let refresh_composer resume into `update_live_deferred`: re-checking `observer.snapshot()`
+    // under `state` lock must observe `fresh_closed == true`, keep `composer.ready == false`,
+    // never spawn a dead watcher, and prune the dead client immediately.
     proceed.notify_one();
     tokio::time::timeout(Duration::from_secs(2), refresh_task)
         .await
         .expect("refresh_composer did not complete")
         .unwrap();
+    assert!(!core.snapshot().composer.ready);
+    assert!(core.chat_clients.lock().await.is_empty());
+    assert_eq!(
+        core.read_live(&conversation, |live| live.runtime_job.is_some()),
+        Some(false)
+    );
+    fixture.wait_open_proxies(0).await;
 
+    // Also verify pure Idle EOF after `ready = true` unconditionally wakes `watch_client_runtime`
+    // via `(stream_rev, history_rev, false -> true)` and clears `composer.ready`.
+    core.refresh_composer(&fixture.connection, &conversation, &agent, 0)
+        .await;
+    assert!(core.snapshot().composer.ready);
+    fixture.close_proxy_from_server(t1).await;
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let ready = core.snapshot().composer.ready;
@@ -3463,6 +3476,103 @@ async fn idle_eof_between_snapshot_and_ready_clears_composer_ready_unconditional
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    fixture.wait_open_proxies(0).await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn idle_eof_with_existing_watcher_before_update_live_never_restores_ready() {
+    let t1 = "11111111-1111-1111-1111-111111111111";
+    let fixture = MultiProxyFixture::start(&[t1]).await;
+    let core = &fixture.core;
+    let agent = MultiProxyFixture::make_agent(t1);
+    let conversation = ConversationKey::new("pool-host", &agent.terminal_id);
+
+    core.select(Some(conversation.clone()), |s| {
+        s.selected_host = Some("pool-host".into());
+        s.agents = vec![agent.clone()];
+    });
+    core.refresh_composer(&fixture.connection, &conversation, &agent, 0)
+        .await;
+    assert!(core.snapshot().composer.ready);
+    assert_eq!(
+        core.read_live(&conversation, |live| {
+            live.runtime_job.as_ref().is_some_and(|j| !j.is_finished())
+        }),
+        Some(true)
+    );
+
+    // Keep the existing `watch_client_runtime` running. Pause a concurrent `refresh_composer`
+    // AFTER its initial `(Idle, closed = false)` snapshot and BEFORE `update_live_deferred`, and
+    // pause the existing watcher right AFTER it clears `ready = false` (while `!is_finished()`).
+    let snap_entered = Arc::new(Notify::new());
+    let snap_proceed = Arc::new(Notify::new());
+    let watcher_cleared = Arc::new(Notify::new());
+    let watcher_exit = Arc::new(Notify::new());
+    *lock(&core.post_snapshot_hook) = Some((snap_entered.clone(), snap_proceed.clone()));
+    *lock(&core.watcher_close_exit_hook) = Some((watcher_cleared.clone(), watcher_exit.clone()));
+
+    let refresh_task = {
+        let core = core.clone();
+        let conn = fixture.connection.clone();
+        let conv = conversation.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            core.refresh_composer(&conn, &conv, &agent, 0).await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), snap_entered.notified())
+        .await
+        .expect("refresh_composer did not reach post-snapshot hook");
+
+    // Server sends EOF: existing watcher clears `ready = false` and pauses BEFORE exiting
+    // (`!job.is_finished()` remains true).
+    fixture.close_proxy_from_server(t1).await;
+    tokio::time::timeout(Duration::from_secs(2), watcher_cleared.notified())
+        .await
+        .expect("existing watcher did not observe EOF and clear ready");
+    assert!(!core.snapshot().composer.ready);
+    assert_eq!(
+        core.read_live(&conversation, |live| {
+            live.runtime_job.as_ref().is_some_and(|j| !j.is_finished())
+        }),
+        Some(true),
+        "existing watcher must still be unfinished when refresh_composer enters update_live_deferred"
+    );
+
+    // Resume `refresh_composer` from its stale pre-EOF `closed = false` snapshot: re-checking
+    // `observer.snapshot()` under `state` lock must prevent restoring `ready = true` and must
+    // prune the dead client from `chat_clients`.
+    snap_proceed.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), refresh_task)
+        .await
+        .expect("refresh_composer did not finish")
+        .unwrap();
+
+    // Now allow the existing watcher to exit.
+    watcher_exit.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if core
+            .read_live(&conversation, |live| {
+                live.runtime_job.as_ref().is_some_and(|j| j.is_finished())
+            })
+            .unwrap_or(false)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "existing watcher did not exit");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        !core.snapshot().composer.ready,
+        "composer.ready must remain false on a closed client after refresh_composer races existing watcher"
+    );
+    assert!(
+        core.chat_clients.lock().await.is_empty(),
+        "dead client must be pruned from chat_clients"
+    );
     fixture.wait_open_proxies(0).await;
     fixture.stop().await;
 }
