@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import { Readable } from "node:stream";
-import { check } from "@kite/protocol";
+import { check, type RpcMessage } from "@kite/protocol";
 import { RpcClient } from "@kite/runtime/rpc";
 
 const LIMIT = 2 * 1024 * 1024;
@@ -151,22 +151,41 @@ class WebSocketConnection {
     }
   }
 
+  alive(): boolean {
+    return !this.socket.destroyed && !this.socket.readableEnded && !this.socket.writableEnded;
+  }
+
   close(): void {
     this.socket.destroy();
   }
 }
 
-export function websocketRpc(path: string): RpcClient {
+export interface WebSocketRpcOptions {
+  notification?: ((value: RpcMessage) => void) | undefined;
+  request?: ((value: RpcMessage) => void) | undefined;
+  onClose?: (() => void) | undefined;
+  onWrite?: ((data: string) => void) | undefined;
+}
+
+export function websocketRpc(path: string, options?: WebSocketRpcOptions): RpcClient {
   const connection = new WebSocketConnection(path);
-  return new RpcClient({
-    incoming: connection.messages(),
-    write(data) {
-      const message = Buffer.from(data.slice(0, -1));
-      check(message.length <= LIMIT, "line exceeds limit");
-      void connection.send(1, message).catch(() => connection.close());
+  return new RpcClient(
+    {
+      incoming: connection.messages(),
+      write(data) {
+        const line = data.slice(0, -1);
+        options?.onWrite?.(line);
+        const message = Buffer.from(line);
+        check(message.length <= LIMIT, "line exceeds limit");
+        void connection.send(1, message).catch(() => connection.close());
+      },
+      close: () => connection.close(),
+      alive: () => connection.alive(),
     },
-    close: () => connection.close(),
-  });
+    options?.notification,
+    options?.request,
+    options?.onClose,
+  );
 }
 
 export async function websocketProxy(

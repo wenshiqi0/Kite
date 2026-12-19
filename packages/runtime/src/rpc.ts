@@ -41,6 +41,7 @@ export class RpcClient {
     private transport: RpcTransport,
     private notification: (value: RpcMessage) => void = () => {},
     private request: (value: RpcMessage) => void = () => {},
+    private onClose: () => void = () => {},
   ) {
     void this.read().then(
       () => this.close(),
@@ -130,6 +131,7 @@ export class RpcClient {
     }
     this.pending.clear();
     this.transport.close();
+    this.onClose();
   }
 }
 

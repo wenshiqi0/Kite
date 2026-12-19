@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionRecord } from "@kite/protocol";
-import { tryLock } from "@kite/runtime";
+import { live, startTicks, tryLock } from "@kite/runtime";
 import { catalogRead, catalogRoot, catalogWrite, patchSession } from "../src/catalog";
-import { type SessionTerminator, sessionDelete } from "../src/deletion";
+import { registryPath } from "../src/codex";
+import { type SessionTerminator, sessionDelete, sessionTerminators } from "../src/deletion";
 
 let root = "",
   previousHome: string | undefined;
@@ -165,4 +166,384 @@ test("session identity is rechecked after waiting for its owner lease", async ()
     "session changed during deletion",
   );
   expect((await catalogRead()).sessions).toHaveLength(1);
+});
+
+test("sessionDelete terminates a direct-launched Codex terminal where shell_pid equals fg_pid", async () => {
+  if (process.platform !== "linux") return;
+  const thread = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+  const pane = "hc:t5";
+  const socket = join(root, "direct-del.sock");
+  // Spawn a session-leader child whose argv contains `--remote unix://<socket>` (matching direct `hc run -- codex --remote`).
+  const tui = Bun.spawn(
+    [
+      "setsid",
+      process.execPath,
+      "-e",
+      "setInterval(() => {}, 1000)",
+      "--remote",
+      `unix://${socket}`,
+      "resume",
+      thread,
+    ],
+    { stdout: "ignore", stderr: "ignore" },
+  );
+  const ownerProc = Bun.spawn(
+    [
+      "setsid",
+      process.execPath,
+      "-e",
+      "setInterval(() => {}, 1000)",
+      "app-server",
+      `unix://${socket}`,
+    ],
+    {
+      stdout: "ignore",
+      stderr: "ignore",
+    },
+  );
+  const server = Bun.serve({
+    unix: socket,
+    fetch(req, srv) {
+      if (srv.upgrade(req)) return;
+      return new Response("upgrade required", { status: 426 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const msg = JSON.parse(String(raw)) as { id?: number; method?: string };
+        if (!msg.id) return;
+        if (msg.method === "thread/loaded/list") {
+          ws.send(JSON.stringify({ id: msg.id, result: { data: [thread] } }));
+        } else {
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        }
+      },
+    },
+  });
+  const fakeHc = join(root, "herdr-core");
+  writeFileSync(
+    fakeHc,
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("hc 0.1.23"); process.exit(0); }
+if (args[0] === "ls") {
+  console.log(JSON.stringify({
+    hidden_finished: 0,
+    terminals: [{
+      address: "t5",
+      name: "direct-codex",
+      state: "live",
+      turn: 1,
+      labels: { kite_agent: "codex", kite_session_id: ${JSON.stringify(thread)} },
+      foreground: { pid: ${tui.pid}, pgid: ${tui.pid}, name: "codex" }
+    }]
+  }));
+  process.exit(0);
+}
+if (args[0] === "get") {
+  console.log(JSON.stringify({
+    address: "t5",
+    name: "direct-codex",
+    state: "live",
+    pid: ${tui.pid},
+    labels: { kite_agent: "codex", kite_session_id: ${JSON.stringify(thread)} },
+    foreground: {
+      pid: ${tui.pid},
+      pgid: ${tui.pid},
+      name: "codex",
+      argv: ["codex", "--remote", ${JSON.stringify(`unix://${socket}`)}, "resume", ${JSON.stringify(thread)}]
+    }
+  }));
+  process.exit(0);
+}
+if (args[0] === "connect") {
+  const req = JSON.parse(await Bun.stdin.text());
+  if (req.method === "terminal.list") {
+    console.log(JSON.stringify({
+      id: req.id,
+      jsonrpc: "2.0",
+      result: {
+        terminals: [{
+          address: "t5",
+          name: "direct-codex",
+          state: "live",
+          turn: 1,
+          labels: { kite_agent: "codex", kite_session_id: ${JSON.stringify(thread)} },
+          foreground: { pid: ${tui.pid}, pgid: ${tui.pid}, name: "codex" }
+        }]
+      }
+    }));
+    process.exit(0);
+  }
+  if (req.method === "terminal.get") {
+    console.log(JSON.stringify({
+      id: req.id,
+      jsonrpc: "2.0",
+      result: {
+        address: "t5",
+        name: "direct-codex",
+        state: "live",
+        pid: ${tui.pid},
+        labels: { kite_agent: "codex", kite_session_id: ${JSON.stringify(thread)} },
+        foreground: {
+          pid: ${tui.pid},
+          pgid: ${tui.pid},
+          name: "codex",
+          argv: ["codex", "--remote", ${JSON.stringify(`unix://${socket}`)}, "resume", ${JSON.stringify(thread)}]
+        }
+      }
+    }));
+    process.exit(0);
+  }
+}
+process.exit(0);
+`,
+    { mode: 0o700 },
+  );
+  try {
+    // Wait until setsid has exec'd bun so /proc/<pid>/cmdline has --remote.
+    let tuiTicks = "";
+    for (let i = 0; i < 40; i++) {
+      tuiTicks = startTicks(tui.pid) ?? "";
+      const cmdline = await Bun.file(`/proc/${tui.pid}/cmdline`)
+        .text()
+        .catch(() => "");
+      if (tuiTicks && cmdline.includes("--remote")) break;
+      await Bun.sleep(20);
+    }
+    let ownerTicks = "";
+    for (let i = 0; i < 40; i++) {
+      ownerTicks = startTicks(ownerProc.pid) ?? "";
+      const cmdline = await Bun.file(`/proc/${ownerProc.pid}/cmdline`)
+        .text()
+        .catch(() => "");
+      if (ownerTicks && cmdline.includes("app-server")) break;
+      await Bun.sleep(20);
+    }
+    expect(ownerTicks).toBeTruthy();
+    writeFileSync(
+      registryPath(pane),
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        pid: ownerProc.pid,
+        start_ticks: ownerTicks,
+        socket,
+        last_open_ms: Date.now(),
+      }),
+    );
+    const r: SessionRecord = {
+      id: "f".repeat(32),
+      provider: "codex",
+      title: "Direct Core Codex Delete",
+      archived: false,
+      pane_id: pane,
+      terminal_id: pane,
+      workspace_id: "hc",
+      agent_name: "direct-codex",
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
+    };
+    await catalogWrite({ revision: 0, sessions: [r] });
+    const result = await sessionDelete(r.id, fakeHc, sessionTerminators(fakeHc));
+    expect(result.sessions).toEqual([]);
+    // Both the direct-launched `codex` terminal (shell_pid === fg_pid) AND the owner MUST be stopped.
+    expect(live(tui.pid, tuiTicks)).toBe(false);
+    expect(live(ownerProc.pid, ownerTicks)).toBe(false);
+  } finally {
+    server.stop(true);
+    if (tui.exitCode === null) {
+      tui.kill("SIGKILL");
+      await tui.exited;
+    }
+    if (ownerProc.exitCode === null) {
+      ownerProc.kill("SIGKILL");
+      await ownerProc.exited;
+    }
+  }
+});
+
+test("sessionDelete terminates wrapped and path-named direct Codex terminals but skips bare shells", async () => {
+  if (process.platform !== "linux") return;
+  const cases = [
+    {
+      label: "wrapped-node-codex",
+      fgName: "node",
+      fgArgv: (socket: string, thread: string) => [
+        "node",
+        "/usr/local/lib/node_modules/@openai/codex/bin/codex.js",
+        "--remote",
+        `unix://${socket}`,
+        "resume",
+        thread,
+      ],
+      expectTuiStopped: true,
+    },
+    {
+      label: "path-named-codex",
+      fgName: "/opt/homebrew/bin/codex",
+      fgArgv: (socket: string, thread: string) => [
+        "/opt/homebrew/bin/codex",
+        "--remote",
+        `unix://${socket}`,
+        "resume",
+        thread,
+      ],
+      expectTuiStopped: true,
+    },
+    {
+      label: "bare-shell-not-killed",
+      fgName: "sh",
+      fgArgv: (socket: string, thread: string) => [
+        "/bin/sh",
+        "-c",
+        `codex --remote unix://${socket} resume ${thread}`,
+      ],
+      expectTuiStopped: false,
+    },
+  ] as const;
+
+  for (const [idx, c] of cases.entries()) {
+    const thread = crypto.randomUUID();
+    const pane = `hc:w${idx}`;
+    const socket = join(root, `wrap-del-${idx}.sock`);
+    const tui = Bun.spawn(
+      [
+        "setsid",
+        process.execPath,
+        "-e",
+        "setInterval(() => {}, 1000)",
+        "--remote",
+        `unix://${socket}`,
+        "resume",
+        thread,
+      ],
+      { stdout: "ignore", stderr: "ignore" },
+    );
+    const ownerProc = Bun.spawn(
+      [
+        "setsid",
+        process.execPath,
+        "-e",
+        "setInterval(() => {}, 1000)",
+        "app-server",
+        `unix://${socket}`,
+      ],
+      { stdout: "ignore", stderr: "ignore" },
+    );
+    const server = Bun.serve({
+      unix: socket,
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return;
+        return new Response("upgrade required", { status: 426 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as { id?: number; method?: string };
+          if (!msg.id) return;
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              result: msg.method === "thread/loaded/list" ? { data: [thread] } : {},
+            }),
+          );
+        },
+      },
+    });
+    const hcDir = join(root, `wrap-hc-${idx}`);
+    mkdirSync(hcDir, { recursive: true });
+    const fakeHc = join(hcDir, "herdr-core");
+    const fgArgv = c.fgArgv(socket, thread);
+    writeFileSync(
+      fakeHc,
+      `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("hc 0.1.23"); process.exit(0); }
+const terminal = {
+  address: ${JSON.stringify(`w${idx}`)},
+  name: ${JSON.stringify(c.label)},
+  state: "live",
+  turn: 1,
+  pid: ${tui.pid},
+  labels: { kite_agent: "codex", kite_session_id: ${JSON.stringify(thread)} },
+  foreground: { pid: ${tui.pid}, pgid: ${tui.pid}, name: ${JSON.stringify(c.fgName)}, argv: ${JSON.stringify(fgArgv)} }
+};
+if (args[0] === "get") {
+  console.log(JSON.stringify(terminal));
+  process.exit(0);
+}
+if (args[0] === "connect") {
+  const req = JSON.parse(await Bun.stdin.text());
+  if (req.method === "terminal.list") {
+    console.log(JSON.stringify({ id: req.id, jsonrpc: "2.0", result: { terminals: [terminal] } }));
+    process.exit(0);
+  }
+  if (req.method === "terminal.get") {
+    console.log(JSON.stringify({ id: req.id, jsonrpc: "2.0", result: terminal }));
+    process.exit(0);
+  }
+}
+process.exit(0);
+`,
+      { mode: 0o700 },
+    );
+    try {
+      let tuiTicks = "";
+      for (let i = 0; i < 40; i++) {
+        tuiTicks = startTicks(tui.pid) ?? "";
+        const cmdline = await Bun.file(`/proc/${tui.pid}/cmdline`)
+          .text()
+          .catch(() => "");
+        if (tuiTicks && cmdline.includes("--remote")) break;
+        await Bun.sleep(20);
+      }
+      let ownerTicks = "";
+      for (let i = 0; i < 40; i++) {
+        ownerTicks = startTicks(ownerProc.pid) ?? "";
+        const cmdline = await Bun.file(`/proc/${ownerProc.pid}/cmdline`)
+          .text()
+          .catch(() => "");
+        if (ownerTicks && cmdline.includes("app-server")) break;
+        await Bun.sleep(20);
+      }
+      expect(tuiTicks).toBeTruthy();
+      expect(ownerTicks).toBeTruthy();
+      writeFileSync(
+        registryPath(pane),
+        JSON.stringify({
+          protocol: 1,
+          pane,
+          pid: ownerProc.pid,
+          start_ticks: ownerTicks,
+          socket,
+          last_open_ms: Date.now(),
+        }),
+      );
+      const id = crypto.randomUUID().replaceAll("-", "");
+      const rec: SessionRecord = {
+        id,
+        provider: "codex",
+        title: c.label,
+        archived: false,
+        pane_id: pane,
+        terminal_id: pane,
+        workspace_id: "hc",
+        agent_name: c.label,
+        reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
+      };
+      const catalog = await catalogRead();
+      await catalogWrite({ ...catalog, sessions: [...catalog.sessions, rec] });
+      await sessionDelete(id, fakeHc, sessionTerminators(fakeHc));
+      expect(live(ownerProc.pid, ownerTicks)).toBe(false);
+      expect(live(tui.pid, tuiTicks)).toBe(!c.expectTuiStopped);
+    } finally {
+      server.stop(true);
+      if (tui.exitCode === null) {
+        tui.kill("SIGKILL");
+        await tui.exited;
+      }
+      if (ownerProc.exitCode === null) {
+        ownerProc.kill("SIGKILL");
+        await ownerProc.exited;
+      }
+    }
+  }
 });

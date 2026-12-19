@@ -1,7 +1,9 @@
-import { chmodSync, closeSync, constants, existsSync, openSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, openSync, rmSync, unlinkSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 import {
   admit,
+  attachCoreTerminal,
+  cleanupFailedScope,
   descendants,
   type OwnerIdentity,
   type ProcessFact,
@@ -53,7 +55,7 @@ import {
 import {
   catalogRead,
   catalogRoot,
-  patchSession,
+  patchSessionWithRevision,
   registryKey,
   sessionLock,
   stateDir,
@@ -70,7 +72,10 @@ import {
   hcRawId,
   isDirectCodexHandle,
   isHerdrCoreHandle,
+  isIdleShellProcessInfo,
   isValidOwnerHandle,
+  killCoreTerminal,
+  launchCoreCodexTerminal,
   rawTerminalRequest,
   runtimeAttachmentFromAgent,
 } from "./terminal-backend";
@@ -250,8 +255,28 @@ export async function api(binary: string, method: string, params: Json): Promise
   if (result.error) throw new Error(`terminal API: ${JSON.stringify(result.error)}`);
   return object(result.result);
 }
+function useLinuxResourceBudget(): boolean {
+  return process.platform === "linux" && process.env.KITE_AGENT_RESOURCE_CONTROL !== "0";
+}
+
+function deterministicSessionUuid(id: string): string {
+  const digest = sha256(id);
+  return [
+    digest.slice(0, 8),
+    digest.slice(8, 12),
+    digest.slice(12, 16),
+    digest.slice(16, 20),
+    digest.slice(20, 32),
+  ].join("-");
+}
+
 // Enter the Core shell's resource scope before the foreground client starts.
-export function budgetedCodexCommand(pane: string, binary: string, launch: string[]): string[] {
+export function budgetedCodexCommand(
+  pane: string,
+  binary: string,
+  launch: string[],
+  options?: { delegateScope?: boolean },
+): string[] {
   if (detectTerminalBackend(binary) === "herdr_core" && isHerdrCoreHandle(pane)) {
     return selfCommand(
       "resources",
@@ -264,24 +289,44 @@ export function budgetedCodexCommand(pane: string, binary: string, launch: strin
       ...launch,
     );
   }
-  return selfCommand("resources", "exec-harness", "--pane", pane, "--", ...launch);
+  return selfCommand(
+    "resources",
+    "exec-harness",
+    "--pane",
+    pane,
+    ...(options?.delegateScope ? ["--delegate"] : []),
+    "--",
+    ...launch,
+  );
 }
 
-export async function ensure(
+interface EnsureOptions {
+  delegateScope?: boolean;
+  register?: boolean;
+  socketKey?: string;
+}
+
+async function ensureWithStatus(
   pane: string,
   binary: string,
   explicitCwd?: string,
-): Promise<Registry> {
-  try {
-    return readRegistry(pane);
-  } catch {
-    /* inspect under lease */
+  options?: EnsureOptions,
+): Promise<{ info: Registry; spawned: boolean }> {
+  const register = options?.register !== false;
+  if (register) {
+    try {
+      return { info: readRegistry(pane), spawned: false };
+    } catch {
+      /* inspect under lease */
+    }
   }
   return locked(ownerLock(pane), async () => {
-    try {
-      return readRegistry(pane);
-    } catch {
-      /* stale registry */
+    if (register) {
+      try {
+        return { info: readRegistry(pane), spawned: false };
+      } catch {
+        /* stale registry */
+      }
     }
     const version = (await run(["codex", "--version"], { timeout: 10000 })).stdout.toString(),
       match = /(\d+)\.(\d+)\.(\d+)/.exec(version);
@@ -328,12 +373,13 @@ export async function ensure(
       }
     }
     const cwd = resolvedCwd ?? home();
+    const key = options?.socketKey ?? paneKey(pane);
     const runtime = `/run/user/${process.getuid?.()}`,
       root = privateDir(join(existsSync(runtime) ? runtime : stateDir(), "kite")),
-      socket = join(root, `codex-${paneKey(pane)}.sock`);
+      socket = join(root, `codex-${key}.sock`);
     check(!(await listening(socket)), "unregistered live backend; inspect before retrying");
     const fd = openSync(
-      join(stateDir(), `${paneKey(pane)}.log`),
+      join(stateDir(), `${key}.log`),
       constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND,
       0o600,
     );
@@ -346,8 +392,15 @@ export async function ensure(
       "--listen",
       `unix://${socket}`,
     ];
-    const command =
-      process.platform === "darwin" ? launch : budgetedCodexCommand(pane, binary, launch);
+    const budgeted = useLinuxResourceBudget();
+    const command = budgeted
+      ? budgetedCodexCommand(
+          pane,
+          binary,
+          launch,
+          options?.delegateScope ? { delegateScope: true } : undefined,
+        )
+      : launch;
     let child: Bun.Subprocess;
     try {
       child = Bun.spawn(command, {
@@ -371,21 +424,37 @@ export async function ensure(
       pid: child.pid,
       start_ticks: ticks,
       last_open_ms: Date.now(),
-      ...(process.platform === "linux" ? { budget_unit: scopeName(pane, child.pid, ticks) } : {}),
+      ...(budgeted ? { budget_unit: scopeName(pane, child.pid, ticks) } : {}),
     };
     const deadline = performance.now() + 10_000;
+    let pollDelay = 10;
     while (performance.now() < deadline) {
       check(child.exitCode === null, "Codex backend exited; inspect private host log");
       if (await listening(socket)) {
         chmodSync(socket, 0o600);
-        atomic(registryPath(pane), info);
-        return readRegistry(pane);
+        if (register) {
+          atomic(registryPath(pane), info);
+          return { info: readRegistry(pane), spawned: true };
+        }
+        check(startTicks(info.pid) === info.start_ticks, "backend process changed");
+        requirePrivateSocket(socket);
+        return { info, spawned: true };
       }
-      await sleep(40);
+      await sleep(pollDelay);
+      pollDelay = Math.min(40, pollDelay * 2);
     }
     child.kill();
+    if (info.budget_unit) await cleanupFailedScope(info.budget_unit);
     throw new Error("Codex backend startup timed out");
   });
+}
+
+export async function ensure(
+  pane: string,
+  binary: string,
+  explicitCwd?: string,
+): Promise<Registry> {
+  return (await ensureWithStatus(pane, binary, explicitCwd)).info;
 }
 export async function backendRpc(
   pane: string,
@@ -396,14 +465,12 @@ export async function backendRpc(
   return withBackendRpc(pane, timeout, (rpc) => rpc.call(method, params, timeout));
 }
 
-async function withBackendRpc<T>(
-  pane: string,
+async function withSocketRpc<T>(
+  socket: string,
   timeout: number,
   run: (rpc: RpcClient) => Promise<T>,
 ): Promise<T> {
-  const rpc = pane.startsWith("kite-harness-")
-    ? new RpcProcess(selfCommand("proxy", "--pane", pane), home())
-    : websocketRpc(readRegistry(pane).socket);
+  const rpc = websocketRpc(socket);
   try {
     await rpc.call(
       "initialize",
@@ -416,8 +483,35 @@ async function withBackendRpc<T>(
     rpc.close();
   }
 }
-async function createOwnedThread(pane: string, cwd: string, title: string): Promise<string> {
-  return withBackendRpc(pane, 25_000, async (rpc) => {
+
+async function withBackendRpc<T>(
+  pane: string,
+  timeout: number,
+  run: (rpc: RpcClient) => Promise<T>,
+): Promise<T> {
+  if (!pane.startsWith("kite-harness-")) {
+    return withSocketRpc(readRegistry(pane).socket, timeout, run);
+  }
+  const rpc = new RpcProcess(selfCommand("proxy", "--pane", pane), home());
+  try {
+    await rpc.call(
+      "initialize",
+      { clientInfo: { name: "kite-host", version: "1" }, capabilities: { experimentalApi: true } },
+      timeout,
+    );
+    rpc.write({ method: "initialized" });
+    return await run(rpc);
+  } finally {
+    rpc.close();
+  }
+}
+
+async function createOwnedThreadOnSocket(
+  socket: string,
+  cwd: string,
+  title: string,
+): Promise<string> {
+  return withSocketRpc(socket, 25_000, async (rpc) => {
     // The composer fetches account usage in the background. Starting a thread
     // must not wait for a separate network request to the account service.
     const thread = string(
@@ -450,6 +544,95 @@ async function createOwnedThread(pane: string, cwd: string, title: string): Prom
     );
     return thread;
   });
+}
+
+async function ensureThreadLoadedOnSocket(socket: string, thread: string): Promise<string> {
+  return withSocketRpc(socket, 20_000, async (rpc) => {
+    const loaded = array(object(await rpc.call("thread/loaded/list", {}, 10_000)).data).map(string);
+    if (loaded.includes(thread)) {
+      const read = object(
+        object(await rpc.call("thread/read", { threadId: thread, includeTurns: false }, 10_000))
+          .thread,
+      );
+      check(read.id === thread, "loaded Codex thread identity mismatch");
+      return (read.status ? codexAgentStatus(object(read.status), "idle") : undefined) ?? "idle";
+    }
+    // Pass only threadId + excludeTurns so saved thread settings (cwd/model/sandbox/approval)
+    // remain untouched; foreground `codex --remote resume` attaches cleanly to the loaded thread.
+    const resumed = object(
+      object(await rpc.call("thread/resume", { threadId: thread, excludeTurns: true }, 15_000))
+        .thread,
+    );
+    check(resumed.id === thread, "resumed Codex thread identity mismatch");
+    return (
+      (resumed.status ? codexAgentStatus(object(resumed.status), "idle") : undefined) ?? "idle"
+    );
+  });
+}
+
+async function rollbackFreshCodexOwner(info: Registry, registeredPane?: string): Promise<void> {
+  await ready(info);
+  if (info.budget_unit) await cleanupFailedScope(info.budget_unit);
+  if (startTicks(info.pid) === info.start_ticks) {
+    try {
+      process.kill(-info.pid, "SIGTERM");
+    } catch {
+      try {
+        process.kill(info.pid, "SIGTERM");
+      } catch {
+        /* already exited */
+      }
+    }
+    const deadline = Date.now() + 1500;
+    while (startTicks(info.pid) === info.start_ticks && Date.now() < deadline) await sleep(25);
+    if (startTicks(info.pid) === info.start_ticks) {
+      try {
+        process.kill(-info.pid, "SIGKILL");
+      } catch {
+        try {
+          process.kill(info.pid, "SIGKILL");
+        } catch {
+          /* already exited */
+        }
+      }
+    }
+  }
+  try {
+    unlinkSync(info.socket);
+  } catch {
+    /* best-effort socket cleanup */
+  }
+  if (registeredPane) {
+    try {
+      const current = object(readJson(registryPath(registeredPane)));
+      if (Number(current.pid) === info.pid && current.start_ticks === info.start_ticks) {
+        unlinkSync(registryPath(registeredPane));
+      }
+    } catch {
+      /* best-effort registry cleanup */
+    }
+  }
+}
+
+async function inspectCoreTerminalPid(
+  binary: string,
+  pane: string,
+  initialPid?: number,
+): Promise<number> {
+  if (initialPid !== undefined && Number.isSafeInteger(initialPid) && initialPid > 1) {
+    return initialPid;
+  }
+  for (let i = 0; i < 20; i++) {
+    try {
+      const info = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
+      const pid = Number(info.shell_pid);
+      if (Number.isSafeInteger(pid) && pid > 1) return pid;
+    } catch (error) {
+      if (i >= 19) throw error;
+    }
+    await sleep(25);
+  }
+  throw new Error("Core terminal PID unavailable for resource scope attachment");
 }
 export async function reportSessionBinding(
   pane: string,
@@ -650,8 +833,13 @@ export async function sessionOpen(
     const found = await sessionForUpdate(id);
     check(found, "session not found");
     check(allowArchived || !found.archived, "remote session is archived");
-    let record: SessionRecord =
-      handoff && !found.handoff ? await patchSession(id, { handoff }) : found;
+    let revision: number | undefined;
+    const applyPatch = async (fields: Partial<SessionRecord>): Promise<SessionRecord> => {
+      const patched = await patchSessionWithRevision(id, fields);
+      revision = patched.revision;
+      return patched.record;
+    };
+    let record: SessionRecord = handoff && !found.handoff ? await applyPatch({ handoff }) : found;
     const provider = record.provider;
     const previousPane = record.pane_id;
     check(
@@ -661,9 +849,11 @@ export async function sessionOpen(
     const thread = codexThread(record);
     if (thread)
       await locked(join(catalogRoot(), "sessions.lock"), () => setCodexArchived(thread, false));
-    const opened = async (agent: ObjectValue) => {
-      if (provider === "codex" && found.archived) await patchSession(id, { archived: false });
-      return { agent };
+    const opened = async (agent: ObjectValue, currentRecord: SessionRecord = record) => {
+      let latest = currentRecord;
+      if (latest.archived) latest = await applyPatch({ archived: false });
+      const currentRevision = revision ?? (await catalogRead()).revision;
+      return { agent, record: json(latest), revision: currentRevision };
     };
     if (isManagedProvider(provider)) {
       const managed = await openHarness(record);
@@ -673,15 +863,16 @@ export async function sessionOpen(
         string(managed.pane_id),
         managedRef?.value,
       );
-      await patchSession(id, {
+      const updated = await applyPatch({
         reference: managedRef,
         terminal_id: string(managed.terminal_id),
         pane_id: string(managed.pane_id),
         workspace_id: string(managed.workspace_id),
         agent_name: optionalString(managed.name),
         ...(runtime ? { runtime } : {}),
+        ...(record.archived ? { archived: false } : {}),
       });
-      return { agent: managed };
+      return opened(managed, updated);
     }
     check(
       Bun.which(provider, { PATH: process.env.PATH ?? "" }),
@@ -704,14 +895,7 @@ export async function sessionOpen(
         provider === "codex",
         "terminal backend unavailable; only managed harnesses or direct Codex sessions can open without Herdr",
       );
-      const digest = sha256(id);
-      const fallbackUuid = [
-        digest.slice(0, 8),
-        digest.slice(8, 12),
-        digest.slice(12, 16),
-        digest.slice(16, 20),
-        digest.slice(20, 32),
-      ].join("-");
+      const fallbackUuid = deterministicSessionUuid(id);
       const directHandle =
         record.pane_id && isDirectCodexHandle(record.pane_id)
           ? record.pane_id
@@ -721,53 +905,75 @@ export async function sessionOpen(
       const missing = ref && !codexHistoryFiles(ref.value).length;
       if (missing)
         check(previousPane && !crossesBackend, "saved thread unavailable on this terminal");
-      const info = await ensure(directHandle, "none", record.cwd ?? undefined);
-      await noteSessionOpen(directHandle);
-      await reserveExisting(info);
-      if (ref && missing) {
-        const loaded = array(object(await backendRpc(directHandle, "thread/loaded/list", {})).data);
-        check(!loaded.includes(ref.value), "unpersisted session is still loaded");
-        ref = null;
+      const { info, spawned } = await ensureWithStatus(
+        directHandle,
+        "none",
+        record.cwd ?? undefined,
+      );
+      let agentStatus = "idle";
+      try {
+        if (!spawned) {
+          await noteSessionOpen(directHandle);
+          await reserveExisting(info);
+        }
+        if (ref && missing) {
+          const loaded = array(
+            object(await backendRpc(directHandle, "thread/loaded/list", {})).data,
+          );
+          check(!loaded.includes(ref.value), "unpersisted session is still loaded");
+          ref = null;
+        }
+        if (!ref) {
+          const createdThread = await createOwnedThreadOnSocket(
+            info.socket,
+            record.cwd ?? home(),
+            record.title,
+          );
+          ref = { source: "kite:codex", agent: "codex", kind: "id", value: createdThread };
+        } else {
+          agentStatus = await ensureThreadLoadedOnSocket(info.socket, ref.value);
+        }
+      } catch (error) {
+        if (spawned) await rollbackFreshCodexOwner(info, directHandle);
+        else await ready(info);
+        throw error;
       }
-      if (!ref) {
-        const createdThread = await createOwnedThread(
-          directHandle,
-          record.cwd ?? home(),
-          record.title,
-        );
-        ref = { source: "kite:codex", agent: "codex", kind: "id", value: createdThread };
-      }
+      await ready(info);
       const name = `kite-codex-${id.slice(0, 8)}`;
       const runtime = {
         backend: "direct" as const,
         handle: directHandle,
         owner_id: ref.value,
       };
-      await patchSession(id, {
+      const updated = await applyPatch({
         reference: ref,
         pane_id: directHandle,
         terminal_id: directHandle,
         workspace_id: "direct",
         agent_name: name,
         runtime,
+        ...(record.archived ? { archived: false } : {}),
       });
-      return opened({
-        terminal_id: directHandle,
-        pane_id: directHandle,
-        tab_id: directHandle,
-        workspace_id: "direct",
-        name,
-        title: record.title,
-        agent: "codex",
-        cwd: record.cwd ?? home(),
-        agent_status: "idle",
-        revision: 1,
-        state_change_seq: 1,
-        launch_pending: false,
-        interactive_ready: true,
-        agent_session: json(ref),
-        runtime: json(runtime),
-      });
+      return opened(
+        {
+          terminal_id: directHandle,
+          pane_id: directHandle,
+          tab_id: directHandle,
+          workspace_id: "direct",
+          name,
+          title: record.title,
+          agent: "codex",
+          cwd: record.cwd ?? home(),
+          agent_status: agentStatus,
+          revision: 1,
+          state_change_seq: 1,
+          launch_pending: false,
+          interactive_ready: true,
+          agent_session: json(ref),
+          runtime: json(runtime),
+        },
+        updated,
+      );
     }
     // A new draft has neither a thread nor a previous terminal to rediscover.
     let agents =
@@ -783,13 +989,14 @@ export async function sessionOpen(
         record.reference?.value,
       );
       if (runtime)
-        await patchSession(id, {
+        record = await applyPatch({
           runtime,
           pane_id: string(existing.pane_id),
           terminal_id: string(existing.terminal_id),
           workspace_id: string(existing.workspace_id),
+          ...(record.archived ? { archived: false } : {}),
         });
-      return opened(existing);
+      return opened(existing, record);
     }
     const pending = agents.find(
       (a) =>
@@ -810,7 +1017,7 @@ export async function sessionOpen(
         !record.reference || sameReference(current, record),
         "session identity changed; retry when the original owner is ready",
       );
-      return opened(current);
+      return opened(current, record);
     }
     const oldPane = crossesBackend ? undefined : record.pane_id;
     let owner: Registry | undefined;
@@ -849,7 +1056,7 @@ export async function sessionOpen(
             "unpersisted session is still loaded",
           );
         reference = null;
-        record = await patchSession(id, { reference: null });
+        record = await applyPatch({ reference: null });
       }
     }
     let pane: string | undefined;
@@ -858,12 +1065,7 @@ export async function sessionOpen(
         const p = object(
           (await api(binary, "pane.process_info", { pane_id: oldPane })).process_info,
         );
-        if (
-          p.shell_pid === p.foreground_process_group_id &&
-          p.kite_record === id &&
-          p.foreground_known
-        )
-          pane = oldPane;
+        if (isIdleShellProcessInfo(p) && p.kite_record === id) pane = oldPane;
       } catch (error) {
         check(
           error instanceof Error && error.message.includes("not_found"),
@@ -872,6 +1074,156 @@ export async function sessionOpen(
       }
     }
     const name = `kite-${provider}-${id.slice(0, 8)}`;
+    // Fast direct Core launch for Codex when no reusable idle shell pane exists:
+    // start app-server inside a Delegate=true scope, create/preload the thread over WS,
+    // spawn `codex --remote` directly via `hc run --bg` (bypassing `/bin/sh` + `hc send`
+    // + stale foreground polling), attach its PID to the owner scope, and persist once.
+    if (provider === "codex" && !pane) {
+      let info: Registry;
+      let freshOwner: boolean;
+      if (owner) {
+        info = owner;
+        freshOwner = false;
+        await reserveExisting(info);
+      } else {
+        const tempHandle = `codex:${deterministicSessionUuid(id)}`;
+        const socketKey = sha256(`${id}:${crypto.randomUUID()}`).slice(0, 20);
+        const ensured = await ensureWithStatus(tempHandle, "none", record.cwd ?? undefined, {
+          delegateScope: true,
+          register: false,
+          socketKey,
+        });
+        info = ensured.info;
+        freshOwner = ensured.spawned;
+      }
+      let createdRawId: string | undefined;
+      let registeredPane: string | undefined;
+      try {
+        let agentStatus = "idle";
+        if (!reference) {
+          const createdThread = await createOwnedThreadOnSocket(
+            info.socket,
+            record.cwd ?? home(),
+            record.title,
+          );
+          reference = {
+            source: "kite:codex",
+            agent: "codex",
+            kind: "id",
+            value: createdThread,
+          };
+        } else {
+          agentStatus = await ensureThreadLoadedOnSocket(info.socket, reference.value);
+        }
+        const launched = await launchCoreCodexTerminal(binary, {
+          cwd: record.cwd ?? home(),
+          label: name,
+          kiteRecord: id,
+          thread: reference.value,
+          socket: info.socket,
+        });
+        createdRawId = launched.rawId;
+        const targetPane = launched.pane;
+        pane = targetPane;
+        await locked(ownerLock(targetPane), () => {
+          if (existsSync(registryPath(targetPane))) {
+            let liveExisting = false;
+            try {
+              const existingOwner = readRegistry(targetPane);
+              liveExisting =
+                existingOwner.pid !== info.pid || existingOwner.start_ticks !== info.start_ticks;
+            } catch {
+              /* stale registry can be replaced */
+            }
+            check(!liveExisting, "new terminal already has a registered owner");
+          }
+          atomic(registryPath(targetPane), { ...info, pane: targetPane, last_open_ms: Date.now() });
+          info = readRegistry(targetPane);
+        });
+        registeredPane = targetPane;
+        if (useLinuxResourceBudget() && info.budget_unit) {
+          const tuiPid = await inspectCoreTerminalPid(binary, targetPane, launched.pid);
+          await attachCoreTerminal(
+            info.budget_unit,
+            targetPane,
+            info.pid,
+            info.start_ticks,
+            tuiPid,
+          );
+        }
+        await ready(info);
+        const runtime = {
+          backend: "herdr_core" as const,
+          handle: launched.rawId,
+          workspace_id: launched.workspaceId,
+          owner_id: reference.value,
+        };
+        const updated = await applyPatch({
+          reference,
+          terminal_id: pane,
+          pane_id: pane,
+          workspace_id: launched.workspaceId,
+          agent_name: name,
+          runtime,
+          ...(record.archived ? { archived: false } : {}),
+        });
+        if (!freshOwner && oldPane && oldPane !== targetPane) {
+          try {
+            await locked(ownerLock(oldPane), () => {
+              if (!existsSync(registryPath(oldPane))) return;
+              const current = object(readJson(registryPath(oldPane)));
+              if (Number(current.pid) === info.pid && current.start_ticks === info.start_ticks) {
+                unlinkSync(registryPath(oldPane));
+              }
+            });
+          } catch {
+            /* best-effort stale registry cleanup */
+          }
+        }
+        return opened(
+          {
+            terminal_id: pane,
+            pane_id: pane,
+            tab_id: pane,
+            workspace_id: launched.workspaceId,
+            name,
+            title: null,
+            agent: "codex",
+            cwd: record.cwd ?? home(),
+            agent_status: agentStatus,
+            revision: 0,
+            state_change_seq: 0,
+            launch_pending: false,
+            interactive_ready: true,
+            agent_session: json(reference),
+            runtime: json(runtime),
+          },
+          updated,
+        );
+      } catch (error) {
+        if (createdRawId) await killCoreTerminal(binary, createdRawId);
+        if (freshOwner) {
+          await rollbackFreshCodexOwner(info, registeredPane);
+        } else {
+          await ready(info);
+          if (registeredPane) {
+            const paneToClean = registeredPane;
+            try {
+              await locked(ownerLock(paneToClean), () => {
+                if (!existsSync(registryPath(paneToClean))) return;
+                const current = object(readJson(registryPath(paneToClean)));
+                if (Number(current.pid) === info.pid && current.start_ticks === info.start_ticks) {
+                  unlinkSync(registryPath(paneToClean));
+                }
+              });
+            } catch {
+              /* best-effort cleanup */
+            }
+          }
+        }
+        throw error;
+      }
+    }
     if (!pane) {
       const created = await api(binary, "workspace.create", {
         cwd: record.cwd ?? null,
@@ -880,34 +1232,45 @@ export async function sessionOpen(
         focus: false,
       });
       pane = string(object(created.root_pane).pane_id);
-      record = await patchSession(id, {
+      record = await applyPatch({
         workspace_id: string(object(created.workspace).workspace_id),
         pane_id: pane,
         terminal_id: string(object(created.root_pane).terminal_id),
         agent_name: name,
       });
-    } else record = await patchSession(id, { agent_name: name });
+    } else record = await applyPatch({ agent_name: name });
     let args: string[] = [],
       prepared: OwnerIdentity | undefined;
     if (provider === "codex") {
       let info: Registry;
+      let spawned = false;
       if (owner && owner.pane !== pane) {
         check(!existsSync(registryPath(pane)), "new terminal already has a registered owner");
         atomic(registryPath(pane), { ...owner, pane });
         info = readRegistry(pane);
-      } else info = await ensure(pane, binary, record.cwd ?? undefined);
-      await noteSessionOpen(pane);
-      await reserveExisting(info);
+      } else {
+        ({ info, spawned } = await ensureWithStatus(pane, binary, record.cwd ?? undefined));
+      }
+      if (!spawned) {
+        await noteSessionOpen(pane);
+        await reserveExisting(info);
+      }
       if (!reference) {
         // Persist the provider identity before attaching the Codex frontend.
-        const thread = await createOwnedThread(pane, record.cwd ?? home(), record.title);
+        const createdThread = await createOwnedThreadOnSocket(
+          info.socket,
+          record.cwd ?? home(),
+          record.title,
+        );
         reference = {
           source: "kite:codex",
           agent: "codex",
           kind: "id",
-          value: thread,
+          value: createdThread,
         };
-        record = await patchSession(id, { reference });
+        record = await applyPatch({ reference });
+      } else {
+        await ensureThreadLoadedOnSocket(info.socket, reference.value);
       }
       args = [
         "--remote",
@@ -919,7 +1282,7 @@ export async function sessionOpen(
       ];
     } else {
       const p = object((await api(binary, "pane.process_info", { pane_id: pane })).process_info);
-      check(p.shell_pid === p.foreground_process_group_id, "agent pane is not an available shell");
+      check(isIdleShellProcessInfo(p), "agent pane is not an available shell");
       prepared = await admit(pane, Number(p.shell_pid));
       if (reference) {
         const value =
@@ -950,7 +1313,7 @@ export async function sessionOpen(
     );
     if (provider === "claude") await reportSessionBinding(pane, binary, reference.value, "claude");
     const startedRuntime = runtimeAttachmentFromAgent(started, pane, reference?.value);
-    await patchSession(id, {
+    record = await applyPatch({
       terminal_id: string(started.terminal_id),
       pane_id: pane,
       workspace_id: string(started.workspace_id),
@@ -984,12 +1347,13 @@ export async function sessionOpen(
           const parsedRef = parseReference(current.agent_session);
           check(same(reference, parsedRef), "Core returned a different provider thread");
           const currentRuntime = runtimeAttachmentFromAgent(current, pane, parsedRef?.value);
-          await patchSession(id, {
+          const updated = await applyPatch({
             reference,
             ...(currentRuntime ? { runtime: currentRuntime } : {}),
+            ...(record.archived ? { archived: false } : {}),
           });
           if (prepared) await ready(prepared);
-          return opened(current);
+          return opened(current, updated);
         }
       }
       await sleep(delay);

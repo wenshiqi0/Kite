@@ -7,12 +7,16 @@ import {
   currentScopeOomBaseline,
   diagnoseScopeOom,
   isUnsupportedOomPolicyError,
+  liveLegacyTargeted,
   MIN_CGROUP,
   parseScopeOomJournal,
   prepareMemoryLimit,
+  proc,
+  processTree,
   readScopeOomKills,
   reclaimableMemory,
   SLICE,
+  sliceMatchesConfig,
   startTransientScope,
   startTransientScopeArgs,
 } from "../src/resources";
@@ -830,5 +834,87 @@ test("diagnoseScopeOom confirms per-scope OOM, blocks sibling/stale/reboot false
     expect(called).toBe(0);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sliceMatchesConfig validates exact cgroupfs memory limits and fails closed on mismatch", () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-slice-match-"));
+  try {
+    const sliceDir = join(root, SLICE);
+    mkdirSync(sliceDir, { recursive: true });
+    const maximum = 8 * 1024 * MIB;
+    const highLimit = Math.floor(maximum * 0.85);
+    writeFileSync(join(sliceDir, "memory.max"), `${maximum}\n`);
+    writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+    writeFileSync(join(sliceDir, "memory.swap.max"), "0\n");
+    writeFileSync(join(sliceDir, "memory.current"), "4096\n");
+
+    expect(sliceMatchesConfig(sliceDir, maximum, highLimit)).toBe(true);
+
+    // Mismatched max, high, swap, or "max" must fail closed (return false -> run systemctl).
+    writeFileSync(join(sliceDir, "memory.max"), "max\n");
+    expect(sliceMatchesConfig(sliceDir, maximum, highLimit)).toBe(false);
+    writeFileSync(join(sliceDir, "memory.max"), `${maximum + 4096}\n`);
+    expect(sliceMatchesConfig(sliceDir, maximum, highLimit)).toBe(false);
+    writeFileSync(join(sliceDir, "memory.max"), `${maximum}\n`);
+
+    writeFileSync(join(sliceDir, "memory.high"), `${highLimit - 4096}\n`);
+    expect(sliceMatchesConfig(sliceDir, maximum, highLimit)).toBe(false);
+    writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+
+    writeFileSync(join(sliceDir, "memory.swap.max"), "max\n");
+    expect(sliceMatchesConfig(sliceDir, maximum, highLimit)).toBe(false);
+    writeFileSync(join(sliceDir, "memory.swap.max"), "0\n");
+
+    // Missing slice or traversal fails closed.
+    expect(sliceMatchesConfig(join(root, "missing"), maximum, highLimit)).toBe(false);
+    expect(sliceMatchesConfig(`${sliceDir}/../${SLICE}`, maximum, highLimit)).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("liveLegacyTargeted and processTree inspect targeted PIDs and descendants without full scan", async () => {
+  const self = proc(process.pid);
+  const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  try {
+    const childFact = proc(child.pid);
+    const tree = processTree([process.pid]);
+    const pids = new Set(tree.map((p) => p.pid));
+    expect(pids.has(process.pid)).toBe(true);
+    expect(pids.has(child.pid)).toBe(true);
+
+    const retained = liveLegacyTargeted({
+      version: 1,
+      legacy: {
+        liveSelf: { pid: self.pid, started: self.started, reserved: 1234 },
+        wrongStarted: { pid: self.pid, started: "0", reserved: 1234 },
+        deadPid: { pid: 999_999_999, started: "1", reserved: 1234 },
+      },
+      units: {},
+    });
+    expect(Object.keys(retained)).toEqual(["liveSelf"]);
+    expect(retained.liveSelf?.pid).toBe(self.pid);
+    expect(retained.liveSelf?.reserved).toBe(1234);
+
+    // Dead child is dropped on targeted check.
+    child.kill("SIGKILL");
+    await child.exited;
+    const afterExit = liveLegacyTargeted({
+      version: 1,
+      legacy: {
+        exitedChild: { pid: childFact.pid, started: childFact.started, reserved: 100 },
+      },
+      units: {},
+    });
+    expect(afterExit).toEqual({});
+  } finally {
+    if (child.exitCode === null) {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
   }
 });

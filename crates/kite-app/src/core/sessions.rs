@@ -1101,6 +1101,72 @@ impl AppCore {
         })
         .await
     }
+    fn install_opened_record(
+        &self,
+        host: &str,
+        record: &Record,
+        revision: Option<u64>,
+    ) -> Result<Option<Record>, AppError> {
+        if record.archived {
+            return Ok(None);
+        }
+        let snapshot = self.snapshot();
+        if snapshot.selected_host.as_deref() == Some(host)
+            && let Some(agent) = snapshot.agents.iter().find(|agent| record.matches(agent))
+        {
+            let pane = ConversationKey::new(host, &agent.terminal_id);
+            if self.read_live(&pane, |_| ()).is_some() {
+                let key = ConversationKey::new(host, &record.id);
+                if let Some(seed) = self.live_seed(&key) {
+                    lock(&self.state).live.open(&key, Some(seed));
+                }
+            }
+        }
+        let mut book = lock(&self.session_book);
+        if let Some(rev) = revision
+            && book
+                .revisions
+                .get(host)
+                .is_some_and(|existing| *existing > rev)
+        {
+            return Ok(book
+                .catalogs
+                .get(host)
+                .and_then(|sessions| sessions.iter().find(|r| r.id == record.id && !r.archived))
+                .cloned());
+        }
+        let Some(existing_index) = book
+            .catalogs
+            .get(host)
+            .and_then(|sessions| sessions.iter().position(|r| r.id == record.id))
+        else {
+            return Ok(None);
+        };
+        let discovered_child =
+            record.is_delegated_child() && !book.delegated_child(host, &record.id);
+        let changed = book
+            .catalogs
+            .get(host)
+            .and_then(|sessions| sessions.get(existing_index))
+            != Some(record)
+            || revision.is_some_and(|rev| book.revisions.get(host) != Some(&rev));
+        if changed {
+            if let Some(sessions) = book.catalogs.get_mut(host) {
+                sessions[existing_index] = record.clone();
+            }
+            if let Some(rev) = revision {
+                book.revisions.insert(host.into(), rev);
+            }
+        }
+        drop(book);
+        if changed {
+            self.persist_session_book()?;
+        }
+        if discovered_child {
+            self.prune_child_notices()?;
+        }
+        Ok(Some(record.clone()))
+    }
     pub(super) async fn activate_session(
         self: &Arc<Self>,
         c: &Arc<Connected>,
@@ -1114,11 +1180,11 @@ impl AppCore {
             ));
         }
         let key = ConversationKey::new(&c.host.id, id);
-        let agent = match Repository::new(&c.ssh)
-            .resume(id, c.terminal_path_arg())
+        let opened = match Repository::new(&c.ssh)
+            .open(id, c.terminal_path_arg())
             .await
         {
-            Ok(agent) => agent,
+            Ok(opened) => opened,
             Err(error) => {
                 self.update_state(|state| {
                     if state.selected.as_ref() == Some(&key) {
@@ -1134,13 +1200,21 @@ impl AppCore {
                 return Err(error.into());
             }
         };
-        let catalog = Repository::new(&c.ssh).archive(id, false).await?;
-        let catalog = self.install_catalog(&c.host.id, &catalog)?;
-        let record = catalog
-            .sessions
-            .iter()
-            .find(|r| r.id == id && !r.archived)
-            .ok_or_else(|| AppError::State("session no longer available".into()))?;
+        let agent = opened.agent;
+        let record = if let Some(opened_record) = opened.record.filter(|r| r.id == id)
+            && let Some(installed) =
+                self.install_opened_record(&c.host.id, &opened_record, opened.revision)?
+        {
+            installed
+        } else {
+            let catalog = Repository::new(&c.ssh).archive(id, false).await?;
+            let catalog = self.install_catalog(&c.host.id, &catalog)?;
+            catalog
+                .sessions
+                .into_iter()
+                .find(|r| r.id == id && !r.archived)
+                .ok_or_else(|| AppError::State("session no longer available".into()))?
+        };
         if agent.agent_session.is_some() && !record.matches(&agent) {
             return Err(AppError::State(
                 "session thread changed while opening".into(),

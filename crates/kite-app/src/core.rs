@@ -2028,7 +2028,8 @@ impl AppCore {
                     // Run the SSH channel open and JSON-RPC handshake completely outside
                     // `self.chat_clients` so other healthy sessions never block behind it.
                     let connected_result =
-                        ChatClient::connect(&c.ssh, &agent.pane_id, &reference.value).await;
+                        ChatClient::connect_verified(&c.ssh, &agent.pane_id, &reference.value)
+                            .await;
                     let (installed, stale_client, done_tx, outcome, retired, report_error) = {
                         let mut clients = self.chat_clients.lock().await;
                         let mut retired = self.prune_closed_chat_clients(&mut clients);

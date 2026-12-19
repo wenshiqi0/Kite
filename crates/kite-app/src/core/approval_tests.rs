@@ -38,6 +38,7 @@ struct Peer {
     deletion_reply: Arc<Mutex<DeletionReply>>,
     opened: Arc<Mutex<Value>>,
     seen: Arc<Mutex<Vec<Value>>>,
+    exec_commands: Arc<Mutex<Vec<String>>>,
     on_turn: OnTurn,
     channels: BTreeMap<ChannelId, (String, Vec<u8>)>,
     active: bool,
@@ -113,6 +114,7 @@ impl server::Handler for Peer {
         session: &mut ServerSession,
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8(data.to_vec()).unwrap();
+        lock(&self.exec_commands).push(command.clone());
         session.channel_success(channel)?;
         if command.ends_with("--version") {
             session.data(channel, b"hc 0.1.23\n".to_vec())?;
@@ -150,6 +152,9 @@ impl server::Handler for Peer {
             if let Some(details) = agent["startup_error"].as_str() {
                 session.extended_data(channel, 1, details.as_bytes().to_vec())?;
                 return close_exec(session, channel, 1);
+            }
+            if let Some(wire) = agent.get("wire_response") {
+                return finish(session, channel, wire.clone());
             }
             return finish(session, channel, json!({"agent":agent}));
         }
@@ -360,6 +365,7 @@ struct Fixture {
     opened: Arc<Mutex<Value>>,
     connection: Arc<Connected>,
     seen: Arc<Mutex<Vec<Value>>>,
+    exec_commands: Arc<Mutex<Vec<String>>>,
     on_turn: OnTurn,
     ssh: Arc<Session>,
     listener: JoinHandle<()>,
@@ -375,6 +381,8 @@ impl Fixture {
         });
         let agent = json!({"terminal_id":format!("kite-harness-{THREAD}"),"pane_id":format!("kite-harness-{THREAD}"),"workspace_id":"owned","tab_id":"owned","agent":provider,"agent_status":"blocked","revision":1,"interactive_ready":true,"agent_session":{"source":"kite:harness","agent":provider,"kind":"id","value":THREAD}});
         let seen = Arc::new(Mutex::new(vec![]));
+        let exec_commands = Arc::new(Mutex::new(vec![]));
+        let shared_exec_commands = exec_commands.clone();
         let on_turn: OnTurn = Arc::new(Mutex::new(None));
         let on_turn_request = on_turn.clone();
         let providers_list = Arc::new(Mutex::new(Vec::<providers::Provider>::new()));
@@ -398,6 +406,7 @@ impl Fixture {
                     deletion_reply: shared_deletion_reply.clone(),
                     opened: shared_opened.clone(),
                     seen: records.clone(),
+                    exec_commands: shared_exec_commands.clone(),
                     on_turn: on_turn_request.clone(),
                     channels: BTreeMap::new(),
                     active: true,
@@ -486,6 +495,7 @@ impl Fixture {
             opened,
             connection,
             seen,
+            exec_commands,
             on_turn,
             ssh,
             listener,
@@ -3880,5 +3890,132 @@ async fn superseded_client_aborts_before_chat_selection_and_never_clobbers_unini
 
     drop(held_a);
     fixture.wait_open_proxies(1).await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn activate_session_uses_returned_record_without_archive_roundtrip_and_connects_verified() {
+    use kite_agent::sessions::{Catalog, Record};
+
+    let fixture = Fixture::start("codex").await;
+    let core = &fixture.core;
+    let id = "a".repeat(32);
+    let reference = kite_terminal::api::AgentSession {
+        source: "kite:codex".into(),
+        agent: "codex".into(),
+        kind: "id".into(),
+        value: THREAD.into(),
+    };
+    let mut archived = Record::draft(id.clone(), "codex".into(), "Fast Resume".into(), None, 1);
+    archived.archived = true;
+    archived.reference = Some(reference.clone());
+    let initial_catalog = Catalog {
+        revision: 4,
+        now_ms: 1,
+        sessions: vec![archived.clone()],
+    };
+    *lock(&fixture.catalog) = serde_json::to_value(&initial_catalog).unwrap();
+    core.install_catalog("owned-host", &initial_catalog)
+        .unwrap();
+
+    let mut updated = archived.clone();
+    updated.archived = false;
+    updated.pane_id = "hc:t1".into();
+    updated.terminal_id = "hc:t1".into();
+    updated.workspace_id = "hc".into();
+    let opened_agent = json!({
+        "terminal_id": "hc:t1",
+        "pane_id": "hc:t1",
+        "workspace_id": "hc",
+        "tab_id": "hc:t1",
+        "agent": "codex",
+        "agent_status": "idle",
+        "revision": 1,
+        "interactive_ready": true,
+        "agent_session": reference
+    });
+    *lock(&fixture.opened) = json!({
+        "wire_response": {
+            "agent": opened_agent,
+            "record": updated,
+            "revision": 5
+        }
+    });
+    lock(&fixture.exec_commands).clear();
+    core.activate_session(&fixture.connection, &id)
+        .await
+        .unwrap();
+
+    // Fast path must NOT invoke Repository::archive (catalog-read / catalog-write).
+    let cmds = lock(&fixture.exec_commands).clone();
+    assert!(
+        cmds.iter().any(|c| c.contains("session-open")),
+        "expected session-open, got {cmds:?}"
+    );
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| c.contains("catalog-read") || c.contains("catalog-write")),
+        "fast activate_session must skip archive roundtrip, got {cmds:?}"
+    );
+    let saved = core
+        .session_record("owned-host", &id)
+        .expect("record updated in session book");
+    assert!(!saved.archived);
+    assert_eq!(saved.pane_id, "hc:t1");
+
+    // A stale background catalog poll at revision 4 must NOT revert the revision-5 update.
+    core.install_catalog("owned-host", &initial_catalog)
+        .unwrap();
+    assert!(
+        !core.session_record("owned-host", &id).unwrap().archived,
+        "stale revision 4 catalog must not revert revision 5 opened record"
+    );
+
+    // Refreshing composer on an already-connected host must use connect_verified (no api-version).
+    let key = ConversationKey::new("owned-host", &id);
+    let live_agent: Agent = serde_json::from_value(opened_agent.clone()).unwrap();
+    lock(&fixture.exec_commands).clear();
+    core.refresh_composer(&fixture.connection, &key, &live_agent, 0)
+        .await;
+    let composer_cmds = lock(&fixture.exec_commands).clone();
+    assert!(
+        composer_cmds.iter().any(|c| c.contains("proxy --pane")),
+        "expected proxy open, got {composer_cmds:?}"
+    );
+    assert!(
+        !composer_cmds.iter().any(|c| c.ends_with("api-version")),
+        "refresh_composer must not repeat api-version, got {composer_cmds:?}"
+    );
+
+    // Legacy host returning only `{ agent }` (no record) must fall back to archive(id, false).
+    let legacy_id = "b".repeat(32);
+    let mut legacy_rec = Record::draft(legacy_id.clone(), "codex".into(), "Legacy".into(), None, 2);
+    legacy_rec.archived = true;
+    legacy_rec.reference = Some(reference.clone());
+    let legacy_catalog = Catalog {
+        revision: 6,
+        now_ms: 2,
+        sessions: vec![updated, legacy_rec],
+    };
+    *lock(&fixture.catalog) = serde_json::to_value(&legacy_catalog).unwrap();
+    core.install_catalog("owned-host", &legacy_catalog).unwrap();
+    *lock(&fixture.opened) = opened_agent;
+    lock(&fixture.exec_commands).clear();
+    core.activate_session(&fixture.connection, &legacy_id)
+        .await
+        .unwrap();
+    let fallback_cmds = lock(&fixture.exec_commands).clone();
+    assert!(
+        fallback_cmds.iter().any(|c| c.contains("catalog-read")),
+        "legacy host without record must fall back to archive roundtrip, got {fallback_cmds:?}"
+    );
+    assert!(
+        !core
+            .session_record("owned-host", &legacy_id)
+            .unwrap()
+            .archived
+    );
+
     fixture.stop().await;
 }

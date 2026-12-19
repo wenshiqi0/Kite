@@ -50,7 +50,7 @@ import {
 } from "@kite/providers/lifecycle";
 import { nativeHistoryFile } from "@kite/providers/native-history";
 import { serveOwner } from "@kite/providers/owner";
-import { isHerdrCoreHandle } from "@kite/providers/terminal-backend";
+import { isHerdrCoreHandle, isIdleShellProcessInfo } from "@kite/providers/terminal-backend";
 import { attachmentRead, readGeneratedImage, upload } from "@kite/providers/uploads";
 import { worktreesAction } from "@kite/providers/worktrees";
 import { input, lines } from "@kite/runtime";
@@ -146,6 +146,7 @@ export async function main(argv: string[]): Promise<void> {
       size: { type: "string" },
       sha256: { type: "string" },
       compressed: { type: "boolean" },
+      delegate: { type: "boolean" },
       provider: { type: "string" },
     } satisfies ParseArgsConfig["options"],
   });
@@ -195,10 +196,15 @@ export async function main(argv: string[]): Promise<void> {
           "Core shell is not bound to this Codex session",
         );
       }
-      check(p.foreground_process_group_id === p.shell_pid, "agent pane is not an available shell");
+      check(isIdleShellProcessInfo(p), "agent pane is not an available shell");
       shell = integer(p.shell_pid);
     }
-    await execBudgeted(arg("pane"), positionals, shell);
+    await execBudgeted(
+      arg("pane"),
+      positionals,
+      shell,
+      values.delegate === true ? { delegateScope: true } : undefined,
+    );
     return;
   }
   check(!positionals.length, "unexpected arguments");

@@ -483,7 +483,7 @@ impl<'a> Repository<'a> {
         .await
         .map(|(c, ())| c)
     }
-    pub async fn resume(&self, id: &str, terminal_path: &str) -> Result<Agent, Error> {
+    pub async fn open(&self, id: &str, terminal_path: &str) -> Result<OpenedSession, Error> {
         // Provider initialization has its own deadline. Let its error arrive over SSH.
         let result = self
             .ssh
@@ -506,9 +506,22 @@ impl<'a> Repository<'a> {
                     .collect(),
             ));
         }
-        let value: serde_json::Value = serde_json::from_slice(&result.stdout)?;
-        Ok(serde_json::from_value(value["agent"].clone())?)
+        Ok(serde_json::from_slice(&result.stdout)?)
     }
+    pub async fn resume(&self, id: &str, terminal_path: &str) -> Result<Agent, Error> {
+        self.open(id, terminal_path)
+            .await
+            .map(|opened| opened.agent)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenedSession {
+    pub agent: Agent,
+    #[serde(default)]
+    pub record: Option<Record>,
+    #[serde(default)]
+    pub revision: Option<u64>,
 }
 
 #[cfg(test)]
@@ -771,5 +784,61 @@ mod tests {
         assert_eq!(runtime.backend, RuntimeBackend::KiteHarness);
         assert_eq!(runtime.handle, format!("kite-harness-{thread}"));
         assert_eq!(runtime.workspace_id.as_deref(), Some("kite-harness"));
+    }
+
+    #[test]
+    fn opened_session_deserializes_with_optional_record_and_revision() {
+        let thread = "12345678-1234-1234-1234-123456789abc";
+        let agent = serde_json::json!({
+            "terminal_id": "hc:t1",
+            "pane_id": "hc:t1",
+            "workspace_id": "hc",
+            "tab_id": "hc:t1",
+            "agent": "codex",
+            "agent_status": "idle",
+            "revision": 1,
+            "interactive_ready": true,
+            "agent_session": {
+                "source": "kite:codex",
+                "agent": "codex",
+                "kind": "id",
+                "value": thread
+            }
+        });
+        let legacy: OpenedSession =
+            serde_json::from_value(serde_json::json!({ "agent": agent })).unwrap();
+        assert_eq!(legacy.agent.pane_id, "hc:t1");
+        assert!(legacy.record.is_none());
+        assert!(legacy.revision.is_none());
+
+        let record = serde_json::json!({
+            "id": "a".repeat(32),
+            "provider": "codex",
+            "title": "Direct Codex",
+            "created_ms": 1,
+            "updated_ms": 2,
+            "archived": false,
+            "pane_id": "hc:t1",
+            "terminal_id": "hc:t1",
+            "workspace_id": "hc",
+            "reference": {
+                "source": "kite:codex",
+                "agent": "codex",
+                "kind": "id",
+                "value": thread
+            }
+        });
+        let current: OpenedSession = serde_json::from_value(serde_json::json!({
+            "agent": agent,
+            "record": record,
+            "revision": 7
+        }))
+        .unwrap();
+        assert_eq!(current.agent.pane_id, "hc:t1");
+        assert_eq!(current.revision, Some(7));
+        let opened_record = current.record.expect("record parsed");
+        assert_eq!(opened_record.id, "a".repeat(32));
+        assert!(!opened_record.archived);
+        assert!(opened_record.matches(&current.agent));
     }
 }

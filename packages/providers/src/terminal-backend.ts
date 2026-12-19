@@ -160,7 +160,7 @@ function normalizeHcName(label: string): string {
   return cleaned || "kite";
 }
 
-function knownHcProvider(value: string): "codex" | "claude" | null {
+export function knownHcProvider(value: string): "codex" | "claude" | null {
   const trimmed = value.trim().toLowerCase();
   if (!trimmed) return null;
   const base = trimmed.split("/").at(-1) ?? trimmed;
@@ -199,6 +199,44 @@ function normalizeHcStatus(rawStatus: unknown, rawState?: unknown): string {
   return "idle";
 }
 
+const SHELL_NAMES = new Set(["bash", "sh", "fish", "zsh", "dash", "nu"]);
+
+export function isShellForegroundName(name: string): boolean {
+  const base = name.split("/").at(-1)?.trim() ?? "";
+  return SHELL_NAMES.has(base);
+}
+
+/** True only when `pane.process_info` represents an idle shell (not a direct-launched agent). */
+export function isIdleShellProcessInfo(info: ObjectValue): boolean {
+  if (info.foreground_known === false) return false;
+  if (info.foreground_process_group_id !== info.shell_pid) return false;
+  const front = Array.isArray(info.foreground_processes)
+    ? info.foreground_processes.map(object)
+    : [];
+  if (front.length === 0) return true;
+  return front.every((p) => {
+    const name = optionalString(p.name);
+    if (name) return isShellForegroundName(name);
+    const argv0 = Array.isArray(p.argv) && typeof p.argv[0] === "string" ? p.argv[0] : "";
+    return !argv0 || isShellForegroundName(argv0);
+  });
+}
+
+export function resolveTerminalForeground(
+  entry: ObjectValue,
+  readLocalForeground: (terminal: ObjectValue) => ObjectValue | undefined = localForeground,
+): ObjectValue | undefined {
+  const reported =
+    entry.foreground && typeof entry.foreground === "object" && !Array.isArray(entry.foreground)
+      ? object(entry.foreground)
+      : undefined;
+  if (!reported || isShellForegroundName(optionalString(reported.name))) {
+    const fresh = readLocalForeground(entry);
+    if (fresh) return fresh;
+  }
+  return reported;
+}
+
 function inferHcAgent(entry: ObjectValue): "codex" | "claude" | null {
   // Labels survive program exit and must never turn an idle shell into a live agent.
   if (
@@ -208,7 +246,7 @@ function inferHcAgent(entry: ObjectValue): "codex" | "claude" | null {
   ) {
     const fg = object(entry.foreground);
     const name = optionalString(fg.name).split("/").at(-1) || "";
-    if (["bash", "sh", "fish", "zsh", "dash", "nu"].includes(name)) return null;
+    if (SHELL_NAMES.has(name)) return null;
     const current = knownHcProvider(name);
     if (current) return current;
   }
@@ -263,7 +301,10 @@ function normalizeHcTerminal(entry: ObjectValue): ObjectValue | undefined {
   if (!HC_ID.test(id)) return undefined;
   const handle = `hc:${id}`;
   const workspaceId = optionalString(entry.workspace_id || entry.session).trim() || "hc";
-  if (!entry.foreground && entry.state === "live") entry.foreground = localForeground(entry);
+  if (entry.state === "live") {
+    const fg = resolveTerminalForeground(entry);
+    if (fg) entry.foreground = fg;
+  }
   const agent = inferHcAgent(entry);
   const cwd = optionalString(entry.cwd) || null;
   const title = optionalString(entry.title) || null;
@@ -441,10 +482,7 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
     }
     const shellPid = Number(info.pid ?? info.shell_pid ?? 0);
     check(Number.isSafeInteger(shellPid) && shellPid > 1, "missing Core terminal PID");
-    const fg =
-      info.foreground && typeof info.foreground === "object" && !Array.isArray(info.foreground)
-        ? object(info.foreground)
-        : localForeground(info);
+    const fg = resolveTerminalForeground(info);
     const fgPid = fg
       ? Number(fg.pid ?? shellPid)
       : Number(info.foreground_process_group_id ?? shellPid);
@@ -542,11 +580,13 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
     const owner = optionalString(params.kite_record);
     if (owner) {
       let info = await hcRequest(binary, "terminal.get", { terminal: rawId });
-      for (let retry = 0; !info.foreground && retry < 20; retry++) {
-        await Bun.sleep(100);
+      let resolvedFg = resolveTerminalForeground(info);
+      for (let retry = 0; !resolvedFg && retry < 20; retry++) {
+        await Bun.sleep(retry < 4 ? 25 : 100);
         info = await hcRequest(binary, "terminal.get", { terminal: rawId });
+        resolvedFg = resolveTerminalForeground(info);
       }
-      const fg = object(info.foreground ?? {});
+      const fg = resolvedFg ?? {};
       check(
         object(info.labels ?? {}).kite_record === owner &&
           info.state === "live" &&
@@ -615,6 +655,106 @@ async function herdrCoreRequest(binary: string, request: ObjectValue): Promise<O
       message: `herdr-core does not implement ${method}`,
     },
   };
+}
+
+export interface DirectCoreCodexLaunch {
+  cwd?: string | null | undefined;
+  label?: string | undefined;
+  kiteRecord: string;
+  thread: string;
+  socket: string;
+}
+
+export interface DirectCoreCodexResult {
+  pane: string;
+  rawId: string;
+  workspaceId: string;
+  pid?: number | undefined;
+}
+
+/**
+ * Launch foreground `codex --remote` directly in Herdr Core with labels attached atomically,
+ * bypassing the intermediate `/bin/sh` + `hc send` quiet pause and foreground-scan wait.
+ */
+export async function launchCoreCodexTerminal(
+  binary: string,
+  options: DirectCoreCodexLaunch,
+): Promise<DirectCoreCodexResult> {
+  check(detectTerminalBackend(binary) === "herdr_core", "Herdr Core backend unavailable");
+  check(/^[a-f0-9]{32,64}$/.test(options.kiteRecord), "invalid Kite terminal owner");
+  check(UUID.test(options.thread), "invalid Codex thread ID");
+  check(
+    options.socket.length > 0 && !hasControlChar(options.socket),
+    "invalid Codex backend socket",
+  );
+  // Resolve only the allowlisted provider from Kite Node's PATH, matching agent.start.
+  const executable = Bun.which("codex", { PATH: process.env.PATH ?? "" });
+  check(
+    executable && isAbsolute(executable) && !hasControlChar(executable),
+    "provider executable unavailable",
+  );
+  const codexArgv = [
+    executable,
+    "--remote",
+    `unix://${options.socket}`,
+    "-c",
+    "check_for_update_on_startup=false",
+    "resume",
+    options.thread,
+  ];
+  const baseArgv = [binary, "run", "--bg", "--no-parent", "--json"];
+  const cwd = (options.cwd ?? "").trim();
+  if (cwd) {
+    check(!hasControlChar(cwd), "invalid workspace cwd");
+    baseArgv.push("--cwd", cwd);
+  }
+  baseArgv.push(
+    "--label",
+    `kite_record=${options.kiteRecord}`,
+    "--label",
+    "kite_agent=codex",
+    "--label",
+    `kite_session_id=${options.thread}`,
+    "--rm",
+  );
+  const label = (options.label ?? "").trim();
+  const namedArgv = [...baseArgv];
+  if (label) {
+    check(!hasControlChar(label), "invalid workspace label");
+    namedArgv.push("--name", normalizeHcName(label));
+  }
+  baseArgv.push("--", ...codexArgv);
+  namedArgv.push("--", ...codexArgv);
+  let result = await run(namedArgv, { timeout: 8000, allowFailure: true });
+  if (result.code !== 0 && label) {
+    const detail = parseHcErrorDetail(result.stdout, result.stderr);
+    if (detail.kind === "name_taken") {
+      result = await run(baseArgv, { timeout: 8000, allowFailure: true });
+    }
+  }
+  if (result.code !== 0) {
+    const detail = parseHcErrorDetail(result.stdout, result.stderr);
+    throw new Error(detail.message || `hc run exited ${result.code}`);
+  }
+  const created = object(JSON.parse(result.stdout.toString("utf8") || "{}"));
+  const rawId = string(
+    created.address || created.id || created.terminal_id || created.session_id,
+  ).trim();
+  const cleanId = rawId.startsWith("hc:") ? rawId.slice("hc:".length) : rawId;
+  check(HC_ID.test(cleanId), "invalid herdr-core created terminal id");
+  const workspaceId = optionalString(created.workspace_id || created.session).trim() || "hc";
+  const createdPid = Number(created.pid ?? created.shell_pid ?? 0);
+  return {
+    pane: `hc:${cleanId}`,
+    rawId: cleanId,
+    workspaceId,
+    ...(Number.isSafeInteger(createdPid) && createdPid > 1 ? { pid: createdPid } : {}),
+  };
+}
+
+export async function killCoreTerminal(binary: string, rawId: string): Promise<void> {
+  if (detectTerminalBackend(binary) !== "herdr_core" || !HC_ID.test(rawId)) return;
+  await run([binary, "kill", rawId], { timeout: 5000, allowFailure: true }).catch(() => {});
 }
 
 export async function rawTerminalRequest(
