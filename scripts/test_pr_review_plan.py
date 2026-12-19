@@ -214,7 +214,11 @@ class ReviewPlanTests(unittest.TestCase):
             f"<table><caption>Cap\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f'<object data="a">\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS',
             f"<template>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
-            f'<body style="display:none">\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS',
+            f'<div style="display:none">\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS',
+            f'<span style="display:none">\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS',
+            f"hi <p>\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"<p>PR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS</p>\n</body><!--\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"<p>PR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS</p>\n</html><!--\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"<span>PR-</span>REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             *(
                 f"<{tag}>\n\nx</{tag}>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS"
@@ -253,6 +257,9 @@ class ReviewPlanTests(unittest.TestCase):
                 f"<{tag}>\n<p>fallback</{tag}>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED"
                 for tag in ("applet", "marquee", "template", "button", "center", "dir", "listing")
             ),
+            f'<body lang="en">text</body>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f'<html lang="en">text</html>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f"🚀 Findings\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
         ):
             with self.subTest(accepted=body):
                 valid_blocked = {

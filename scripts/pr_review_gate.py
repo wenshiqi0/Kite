@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -38,8 +39,11 @@ BUN_VERIFY_TIMEOUT_SECS = 15
 
 # Verify candidate Markdown bodies in a single Bun invocation using:
 #   Layer 1: Bun's native CommonMark/GFM parser (`Bun.markdown.render`)
-#   Layer 2: WHATWG HTML5 Living Standard tree construction (`parse5.parse(Bun.markdown.html(...))`)
-# Zero shell interpolation; payload (including resolved parse5 entry path) comes via stdin JSON.
+#   Layer 2: WHATWG HTML5 fragment tree construction (`parse5.parseFragment(Bun.markdown.html(...))`)
+# Each candidate has its exact raw final non-empty marker line replaced with a fresh per-item
+# CSPRNG provenance nonce before parsing so earlier duplicate paragraphs or comments after
+# `</body>`/`</html>` can never spoof the final line. Zero shell interpolation; payload comes via
+# stdin JSON.
 _BUN_MARKDOWN_VERIFIER_JS = r"""
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -51,37 +55,37 @@ if (!payload || typeof payload.parse5Entry !== "string" || !Array.isArray(payloa
   throw new Error("Expected JSON object with parse5Entry and items");
 }
 
-const { parse } = await import(pathToFileURL(payload.parse5Entry).href);
-if (typeof parse !== "function") {
-  throw new Error("Loaded parse5 module does not export parse()");
+const { parseFragment } = await import(pathToFileURL(payload.parse5Entry).href);
+if (typeof parseFragment !== "function") {
+  throw new Error("Loaded parse5 module does not export parseFragment()");
 }
 
 const isAsciiWhitespace = (value) => !/[^\t\n\f\r ]/.test(value);
 
-const verifyHtml = (html, marker) => {
-  const doc = parse(html);
-  const htmlNode = doc.childNodes?.find((n) => n.nodeName === "html");
-  if (!htmlNode || (htmlNode.attrs?.length ?? 0) !== 0) {
-    return false;
-  }
-  const bodyNode = htmlNode.childNodes?.find((n) => n.nodeName === "body");
-  if (!bodyNode || (bodyNode.attrs?.length ?? 0) !== 0) {
-    return false;
-  }
-  const bodyKids = [...(bodyNode.childNodes ?? [])];
+const verifyHtml = (html, nonce) => {
+  const fragment = parseFragment(html, { sourceCodeLocationInfo: true });
+  const kids = [...(fragment.childNodes ?? [])];
   while (
-    bodyKids.length > 0 &&
-    bodyKids[bodyKids.length - 1].nodeName === "#text" &&
-    isAsciiWhitespace(bodyKids[bodyKids.length - 1].value)
+    kids.length > 0 &&
+    kids[kids.length - 1].nodeName === "#text" &&
+    isAsciiWhitespace(kids[kids.length - 1].value)
   ) {
-    bodyKids.pop();
+    kids.pop();
   }
-  const lastEl = bodyKids[bodyKids.length - 1];
+  const lastEl = kids[kids.length - 1];
   if (
     !lastEl ||
     lastEl.nodeName !== "p" ||
     lastEl.namespaceURI !== HTML_NS ||
     (lastEl.attrs?.length ?? 0) !== 0
+  ) {
+    return false;
+  }
+  const startOffset = lastEl.sourceCodeLocation?.startTag?.startOffset;
+  if (
+    typeof startOffset !== "number" ||
+    (startOffset > 0 && html[startOffset - 1] !== "\n" && html[startOffset - 1] !== "\r") ||
+    !lastEl.sourceCodeLocation?.endTag
   ) {
     return false;
   }
@@ -117,7 +121,7 @@ const verifyHtml = (html, marker) => {
     lineParts.push(value);
   }
   const finalLine = lineParts.reverse().join("").replace(/[ \t]+$/, "");
-  return finalLine === marker;
+  return finalLine === nonce;
 };
 
 const results = payload.items.map(({ body, marker }) => {
@@ -213,18 +217,35 @@ class Marker(NamedTuple):
     verdict: str
 
 
-def _raw_final_marker(body: str) -> tuple[str, re.Match[str]] | None:
+def _raw_final_marker(body: str) -> tuple[int, int, re.Match[str]] | None:
     # CommonMark §2.1 line endings (CRLF, bare CR, LF) and blank lines ([ \t]*).
-    lines = re.split(r"\r\n|\r|\n", body)
-    while lines and not lines[-1].strip(" \t"):
-        lines.pop()
-    if not lines:
-        return None
-    raw_line = lines[-1]
-    match = MARKER_RE.match(raw_line)
-    if not match:
-        return None
-    return raw_line.rstrip(" \t"), match
+    pos = len(body)
+    while pos > 0:
+        line_end = pos
+        idx = pos - 1
+        while idx >= 0 and body[idx] not in ("\n", "\r"):
+            idx -= 1
+        line_start = idx + 1
+        raw_line = body[line_start:line_end]
+        if raw_line.strip(" \t"):
+            match = MARKER_RE.match(raw_line)
+            if not match:
+                return None
+            return line_start, line_end, match
+        if idx < 0:
+            return None
+        if body[idx] == "\n" and idx > 0 and body[idx - 1] == "\r":
+            pos = idx - 1
+        else:
+            pos = idx
+    return None
+
+
+def _build_nonce_body(body: str, line_start: int, line_end: int) -> tuple[str, str]:
+    while True:
+        nonce = "KITEMARKER" + secrets.token_hex(16)
+        if nonce not in body:
+            return body[:line_start] + nonce + body[line_end:], nonce
 
 
 def _resolve_bun_binary() -> str:
@@ -321,8 +342,9 @@ def _final_marker_match(body: str) -> re.Match[str] | None:
     raw = _raw_final_marker(body)
     if raw is None:
         return None
-    expected_line, match = raw
-    return match if _verify_markdown_markers([(body, expected_line)])[0] else None
+    line_start, line_end, match = raw
+    marked_body, nonce = _build_nonce_body(body, line_start, line_end)
+    return match if _verify_markdown_markers([(marked_body, nonce)])[0] else None
 
 
 def review_markers(entries: list[dict[str, Any]]) -> Iterator[Marker]:
@@ -336,8 +358,9 @@ def review_markers(entries: list[dict[str, Any]]) -> Iterator[Marker]:
         raw = _raw_final_marker(body)
         if raw is None:
             continue
-        expected_line, match = raw
-        candidates.append((entry, body, expected_line, match))
+        line_start, line_end, match = raw
+        marked_body, nonce = _build_nonce_body(body, line_start, line_end)
+        candidates.append((entry, marked_body, nonce, match))
 
     if not candidates:
         return

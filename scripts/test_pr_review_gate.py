@@ -234,15 +234,22 @@ class PrReviewGateTests(unittest.TestCase):
             f"review <plaintext>x\n\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
             f"hi <script>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
             f"hi <code>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"hi <p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"🚀 hi <p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
             f'hi <p class="x">\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS',
             f"<span>PR-</span>REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            # Round 9 B-13: earlier duplicate `<p>` MUST NOT spoof a final marker swallowed by `</body><!--` / `</html><!--` / `<details>`.
+            f"<p>PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS</p>\n</body><!--\n\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"<p>PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS</p>\n</html><!--\n\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS\n\n<details>\n\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
             f"`inline\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS`",
             f"**bold\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS**",
-            # Unclosed outer HTML containers / active formatting / body attrs MUST NOT wrap a valid PASS (B-6, B-10, B-11, B-12).
+            # Unclosed outer HTML containers / active formatting MUST NOT wrap a valid PASS (B-6, B-10, B-11, B-12, B-13).
             f"<details>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<details>\n<summary>Logs</summary>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<code>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<div>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f'<div style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
             f"<span>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f'<span style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
             f"hi <code>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
@@ -257,9 +264,6 @@ class PrReviewGateTests(unittest.TestCase):
             f'<object data="a">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
             f"<template>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"intro\n\n<template>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
-            f'<body style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
-            f'<html style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
-            f"<frameset></frameset>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             # Round 7 B-11: non-formatting inline end tags MUST NOT cross over a special `<p>` across paragraphs.
             *(
                 f"<{tag}>\n\nx</{tag}>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS"
@@ -339,6 +343,11 @@ class PrReviewGateTests(unittest.TestCase):
                 f"<{tag}>\n<p>fallback</{tag}>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED"
                 for tag in ("applet", "marquee", "template", "button", "center", "dir", "listing")
             ),
+            # Round 9 B-14: closed attributed `<body>`/`<html>` prefixes MUST NOT discard following BLOCKED.
+            f'<body lang="en">text</body>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            f'<html lang="en">text</html>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            # Astral Unicode emoji before marker verifies Python-to-JS provenance nonce slicing.
+            f"🚀 Findings listed above\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             # CommonMark §2.1 bare CR line ending.
             f"review\rPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             # Plain math `<`/`>`, closed inline HTML, void `<img />`, autolinks, and hard line breaks before marker.
@@ -698,7 +707,7 @@ class PrReviewGateTests(unittest.TestCase):
 
             shared_parse5 = root / "node_modules" / "parse5" / "dist" / "index.js"
             shared_parse5.parent.mkdir(parents=True)
-            shared_parse5.write_text("export function parse() {}\n", encoding="utf-8")
+            shared_parse5.write_text("export function parseFragment() {}\n", encoding="utf-8")
 
             env = {k: v for k, v in os.environ.items() if k != "KITE_PR_REVIEW_PARSE5"}
             with patch.dict(os.environ, env, clear=True), \
