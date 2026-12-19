@@ -400,12 +400,25 @@ test("sessionDelete terminates wrapped and path-named direct Codex terminals but
       ],
       expectTuiStopped: false,
     },
+    {
+      label: "non-codex-node-script-not-killed",
+      fgName: "node",
+      fgArgv: (socket: string, thread: string) => [
+        "node",
+        "inspect.js",
+        "--remote",
+        `unix://${socket}`,
+        "resume",
+        thread,
+      ],
+      expectTuiStopped: false,
+    },
   ] as const;
 
   for (const [idx, c] of cases.entries()) {
     const thread = crypto.randomUUID();
     const pane = `hc:w${idx}`;
-    const socket = join(root, `wrap-del-${idx}.sock`);
+    const socket = join(root, `codex-wrap-del-${idx}.sock`);
     const tui = Bun.spawn(
       [
         "setsid",

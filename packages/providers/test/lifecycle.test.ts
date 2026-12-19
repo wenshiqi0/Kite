@@ -1487,7 +1487,7 @@ test("managedLifecycleFact enforces explicit native_created/native_delivered mar
 test("codexLifecycleFact handles direct, wrapped, path-named Codex, idle shell, and unrelated foreground", async () => {
   const thread = "88888888-9999-4aaa-8bbb-cccccccccccc";
   const pane = "hc:t6";
-  const socket = join(root, "direct-lc.sock");
+  const socket = join(root, "codex-direct-lc.sock");
   let remoteStatus = "active";
   const server = Bun.serve({
     unix: socket,
@@ -1652,6 +1652,15 @@ process.exit(0);
 
     // 3. Unrelated foreground process (vim) -> idle=false (must never be reaped).
     writeMode({ fgName: "vim", fgArgv: ["vim", "notes.txt"], includeAgentLabel: false });
+    expect((await codexLifecycleFact(rec, fakeHc)).idle).toBe(false);
+
+    // 4. B-7 regression: non-Codex Node script pointing at `codex-*.sock` -> idle=false (must never be reaped).
+    writeMode({
+      fgName: "node",
+      fgArgv: ["node", "inspect.js", "--remote", `unix://${socket}`],
+      agentStatus: "idle",
+      includeAgentLabel: true,
+    });
     expect((await codexLifecycleFact(rec, fakeHc)).idle).toBe(false);
   } finally {
     server.stop(true);

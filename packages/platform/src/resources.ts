@@ -475,8 +475,6 @@ export interface SliceBudgetDeps {
   applySliceProperties?: (maximum: number, highLimit: number) => Promise<void>;
 }
 export interface AttachCoreTerminalOptions extends SliceBudgetDeps {
-  limitBytes?: number;
-  highBytes?: number;
   platform?: NodeJS.Platform;
   uid?: number;
   readProc?: (pid: number) => ProcessFact;
@@ -594,8 +592,10 @@ export async function attachCoreTerminal(
           }),
         )
       : liveLegacyTargeted(value);
-    const limit = options.limitBytes ?? value.limit_bytes;
-    const high = options.highBytes ?? value.high_bytes;
+    // Always read the authoritative budget under `budget.lock` so a stale pre-lock
+    // admission snapshot can never overwrite a concurrent budget reduction.
+    const limit = value.limit_bytes;
+    const high = value.high_bytes;
     check(
       typeof limit === "number" &&
         Number.isSafeInteger(limit) &&
@@ -1502,21 +1502,12 @@ export async function ready(owner: OwnerIdentity): Promise<void> {
       /* startup reservation expires during handover */
     }
 }
-export async function reserveExisting(
-  owner: OwnerIdentity,
-): Promise<{ limitBytes: number; highBytes: number } | undefined> {
-  if (process.env.KITE_AGENT_RESOURCE_CONTROL !== "1") return undefined;
+export async function reserveExisting(owner: OwnerIdentity): Promise<void> {
+  if (process.env.KITE_AGENT_RESOURCE_CONTROL !== "1") return;
   const admission = object(
     await node("resource-admit", "--pane", owner.pane, "--pid", String(owner.pid)),
   );
   check(admission.allowed, "agent resource admission denied");
-  if (process.platform === "linux") {
-    return {
-      limitBytes: integer(admission.limit_bytes),
-      highBytes: integer(admission.high_bytes),
-    };
-  }
-  return undefined;
 }
 export async function admit(
   pane: string,

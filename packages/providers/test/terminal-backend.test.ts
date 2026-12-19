@@ -23,6 +23,7 @@ import {
 import { sessionOpen } from "../src/codex";
 import {
   detectTerminalBackend,
+  isCodexForegroundProcess,
   isIdleShellProcessInfo,
   isValidOwnerHandle,
   launchCoreCodexTerminal,
@@ -710,6 +711,93 @@ test("isIdleShellProcessInfo distinguishes idle shells from direct-launched Code
       foreground_processes: [{ pid: 4200, argv: ["/usr/bin/codex"] }],
     }),
   ).toBe(false);
+});
+
+test("isCodexForegroundProcess verifies executable/wrapper entrypoint and never trusts --remote socket URI", () => {
+  const sock = "unix:///tmp/codex-abcdef0123456789abcd.sock";
+  // Positive: direct, full-path, native vendor binary, and runtime-wrapped Codex entrypoints.
+  for (const proc of [
+    { pid: 10, name: "codex", argv: ["codex", "--remote", sock, "resume", "t1"] },
+    {
+      pid: 10,
+      name: "/opt/homebrew/bin/codex",
+      argv: ["/opt/homebrew/bin/codex", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "codex-x86_64-un",
+      argv: ["/opt/codex/codex-x86_64-unknown-linux-musl", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "/usr/local/lib/node_modules/@openai/codex/bin/codex.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--no-warnings", "/opt/codex/bin/codex.mjs", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "-r", "/tmp/preload.js", "/opt/codex/bin/codex.cjs", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "env",
+      argv: [
+        "/usr/bin/env",
+        "NODE_ENV=production",
+        "node",
+        "/opt/codex/codex.js",
+        "--remote",
+        sock,
+      ],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--inspect", "/opt/codex/codex.js", "--remote", sock],
+    },
+    { pid: 10, name: "bun", argv: ["bun", "run", "/opt/codex/codex.js", "--remote", sock] },
+  ]) {
+    expect(isCodexForegroundProcess(proc, 10)).toBe(true);
+  }
+
+  // Negative (B-7): non-Codex scripts pointing at the same `codex-*.sock` MUST return false.
+  for (const proc of [
+    { pid: 10, name: "node", argv: ["node", "inspect.js", "--remote", sock] },
+    { pid: 10, name: "node", argv: ["node", "-e", "console.log('codex')", "--remote", sock] },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--eval=console.log(1)", "codex.js", "--remote", sock],
+    },
+    { pid: 10, name: "node", argv: ["node", "--print=1", "codex.js", "--remote", sock] },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--inspect", "inspect.js", "codex.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "inspect.js", "/opt/codex/codex.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "-r", "/opt/codex/codex.js", "inspect.js", "--remote", sock],
+    },
+    { pid: 10, name: "node", argv: ["node", "--remote", sock] },
+    { pid: 10, name: "node", argv: ["node", "/tmp/codex-abc.sock", "--remote", sock] },
+    { pid: 10, name: "python3", argv: ["python3", "codex.py", "--remote", sock] },
+    { pid: 10, name: "sh", argv: ["/bin/sh", "-c", `codex --remote ${sock}`] },
+    { pid: 99, name: "codex", argv: ["codex", "--remote", sock] },
+  ]) {
+    expect(isCodexForegroundProcess(proc, 10)).toBe(false);
+  }
 });
 
 test("resolveTerminalForeground refreshes stale shell foreground via localForeground", () => {

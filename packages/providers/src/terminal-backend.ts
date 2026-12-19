@@ -206,17 +206,122 @@ export function isShellForegroundName(name: string): boolean {
   return SHELL_NAMES.has(base);
 }
 
-/** True when a foreground process entry matches direct, path-named, or wrapped Codex. */
+const CODEX_ENTRYPOINT_RE =
+  /^codex(?:-(?:x86_64|aarch64|arm64|linux|darwin|macos|win32)[a-z0-9._-]*)?(?:\.(?:js|mjs|cjs|exe|cmd))?$/;
+const RUNTIME_VALUE_FLAGS = new Set([
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "-C",
+  "--conditions",
+  "--env-file",
+  "--env-file-if-exists",
+  "--title",
+  "--redirect-warnings",
+  "--max-old-space-size",
+  "--preload",
+  "--config",
+]);
+const ENV_VALUE_FLAGS = new Set(["-u", "--unset", "-C", "--chdir"]);
+
+function isCodexEntrypoint(token: string): boolean {
+  if (!token || token.startsWith("-") || token.includes("://") || token.endsWith(".sock")) {
+    return false;
+  }
+  const base = token.replaceAll("\\", "/").split("/").at(-1)?.toLowerCase() ?? "";
+  return CODEX_ENTRYPOINT_RE.test(base);
+}
+
+function isWrapperRuntime(token: string): boolean {
+  const base = token.replaceAll("\\", "/").split("/").at(-1)?.toLowerCase() ?? "";
+  return (
+    base === "node" ||
+    base === "nodejs" ||
+    /^node\d+(?:\.\d+)*$/.test(base) ||
+    base === "bun" ||
+    base === "deno" ||
+    base === "tsx"
+  );
+}
+
+function resolveWrapperEntrypoint(argv: string[]): string | undefined {
+  let i = 0;
+  const first = argv[0] ?? "";
+  const firstBase = first.replaceAll("\\", "/").split("/").at(-1)?.toLowerCase() ?? "";
+  if (firstBase === "env") {
+    i = 1;
+    while (i < argv.length) {
+      const arg = argv[i] ?? "";
+      if (arg === "--") {
+        i += 1;
+        break;
+      }
+      if (arg === "--remote" || arg.startsWith("--remote=")) return undefined;
+      if (ENV_VALUE_FLAGS.has(arg)) {
+        i += 2;
+        continue;
+      }
+      if (arg.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    const cmd = argv[i];
+    if (!cmd) return undefined;
+    if (isCodexEntrypoint(cmd)) return cmd;
+    if (!isWrapperRuntime(cmd)) return undefined;
+    i += 1;
+  } else if (isWrapperRuntime(first)) {
+    i = 1;
+  } else {
+    return undefined;
+  }
+  const runtimeBase = (argv[i - 1] ?? "").replaceAll("\\", "/").split("/").at(-1)?.toLowerCase();
+  if ((runtimeBase === "bun" || runtimeBase === "deno") && argv[i] === "run") i += 1;
+  while (i < argv.length) {
+    const arg = argv[i] ?? "";
+    if (arg === "--remote" || arg.startsWith("--remote=")) return undefined;
+    if (
+      arg === "-e" ||
+      arg === "--eval" ||
+      arg.startsWith("--eval=") ||
+      arg === "-p" ||
+      arg === "--print" ||
+      arg.startsWith("--print=")
+    )
+      return undefined;
+    if (arg === "--") return argv[i + 1];
+    if (RUNTIME_VALUE_FLAGS.has(arg)) {
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      i += 1;
+      continue;
+    }
+    return arg;
+  }
+  return undefined;
+}
+
+/**
+ * True when a foreground process entry matches direct, path-named, or runtime-wrapped Codex.
+ * Strictly checks executable/wrapper entrypoint identity (never `--remote` socket URIs or args).
+ */
 export function isCodexForegroundProcess(proc: ObjectValue, pid: number): boolean {
   if (proc.pid !== pid) return false;
   const name = optionalString(proc.name);
   if (isShellForegroundName(name)) return false;
   if (knownHcProvider(name) === "codex") return true;
-  return (
-    Array.isArray(proc.argv) &&
-    proc.argv.includes("--remote") &&
-    proc.argv.some((arg) => typeof arg === "string" && arg.toLowerCase().includes("codex"))
-  );
+  if (!Array.isArray(proc.argv) || proc.argv.length === 0) return false;
+  const argv = proc.argv.filter((arg): arg is string => typeof arg === "string");
+  if (argv.length !== proc.argv.length) return false;
+  if (isCodexEntrypoint(argv[0] ?? "")) return true;
+  const entrypoint = resolveWrapperEntrypoint(argv);
+  return Boolean(entrypoint && isCodexEntrypoint(entrypoint));
 }
 
 /** True only when `pane.process_info` represents an idle shell (not a direct-launched agent). */

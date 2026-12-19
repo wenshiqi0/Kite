@@ -1081,11 +1081,10 @@ export async function sessionOpen(
     if (provider === "codex" && !pane) {
       let info: Registry;
       let freshOwner: boolean;
-      let reservedBudget: { limitBytes: number; highBytes: number } | undefined;
       if (owner) {
         info = owner;
         freshOwner = false;
-        reservedBudget = await reserveExisting(info);
+        await reserveExisting(info);
       } else {
         const tempHandle = `codex:${deterministicSessionUuid(id)}`;
         const socketKey = sha256(`${id}:${crypto.randomUUID()}`).slice(0, 20);
@@ -1150,7 +1149,6 @@ export async function sessionOpen(
             info.pid,
             info.start_ticks,
             tuiPid,
-            reservedBudget,
           );
         }
         await ready(info);

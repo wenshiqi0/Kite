@@ -1142,6 +1142,48 @@ test("attachCoreTerminal reserves pre-migration legacy memory, enforces effectiv
       }),
     ).rejects.toThrow("kernel memory limit was not applied");
     expect(attachCalled).toBe(false);
+
+    // B-5 regression: budget lowered concurrently (8 GiB -> 1 GiB) between admission and
+    // attachCoreTerminal MUST use the lowered ledger budget and NEVER raise memory.max.
+    const loweredLimit = 1024 * MIB;
+    const loweredHigh = Math.floor(loweredLimit * 0.85);
+    writeFileSync(
+      ledgerPath,
+      JSON.stringify({
+        version: 1,
+        limit_bytes: loweredLimit,
+        high_bytes: loweredHigh,
+        legacy: {},
+        units: {
+          [unit]: { pane: "hc:t9", pid: 1000, started: "55555", created_ms: 10 },
+        },
+      }),
+    );
+    writeFileSync(join(sliceDir, "memory.max"), `${loweredLimit}\n`);
+    writeFileSync(join(sliceDir, "memory.high"), `${loweredHigh}\n`);
+    const rebuiltTui = { ...tuiFact, pid: 2004, started: "11111", reserved: 64 * MIB };
+    let loweredAppliedMax = 0;
+    await attachCoreTerminal(unit, "hc:t13", 1000, "55555", 2004, {
+      platform: "linux",
+      uid,
+      cgroupRoot: cgRoot,
+      readProc: (pid) => (pid === 1000 ? ownerFact : rebuiltTui),
+      readTree: () => [rebuiltTui],
+      resolveManager: async () => manager,
+      resolveSliceDir: async () => sliceDir,
+      prepareLimit: async () => {},
+      applySliceProperties: async (max, highLimit) => {
+        loweredAppliedMax = max;
+        writeFileSync(join(sliceDir, "memory.max"), `${max}\n`);
+        writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+      },
+      attach: async () => {},
+    });
+    expect(loweredAppliedMax).toBe(loweredLimit - rebuiltTui.reserved);
+    expect(Number(readFileSync(join(sliceDir, "memory.max"), "utf8").trim())).toBe(
+      loweredLimit - rebuiltTui.reserved,
+    );
+    expect(JSON.parse(readFileSync(ledgerPath, "utf8")).limit_bytes).toBe(loweredLimit);
   } finally {
     if (savedHome === undefined) delete process.env.HOME;
     else process.env.HOME = savedHome;
