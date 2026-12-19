@@ -149,7 +149,7 @@ pub struct Session {
     persistent_stream_wait_timeout: Duration,
     hard_timeout_disconnect_grace: Duration,
     #[cfg(test)]
-    channel_open_timeout_gate: Option<Arc<tokio::sync::Notify>>,
+    channel_open_timeout_gate: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl Session {
@@ -187,7 +187,7 @@ impl Session {
     }
 
     #[cfg(test)]
-    fn with_channel_open_timeout_gate(mut self, gate: Arc<tokio::sync::Notify>) -> Self {
+    fn with_channel_open_timeout_gate(mut self, gate: tokio::sync::watch::Receiver<bool>) -> Self {
         self.channel_open_timeout_gate = Some(gate);
         self
     }
@@ -510,8 +510,8 @@ impl Session {
                 #[cfg(test)]
                 {
                     let deadline = async move {
-                        if let Some(gate) = timeout_gate {
-                            gate.notified().await;
+                        if let Some(mut gate) = timeout_gate {
+                            let _ = gate.wait_for(|released| *released).await;
                         }
                         if !hard_timeout.is_zero() {
                             tokio::time::sleep(hard_timeout).await;
@@ -903,6 +903,8 @@ impl ChannelRegistry {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let notified = self.test_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.pending_waiters.load(Ordering::SeqCst) >= expected {
                     return;
                 }
@@ -918,6 +920,8 @@ impl ChannelRegistry {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let notified = self.test_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.in_flight_opens() == expected {
                     return;
                 }
@@ -1370,6 +1374,10 @@ struct KillSwitchState {
 struct TransportKillSwitch {
     killed: AtomicBool,
     state: Mutex<KillSwitchState>,
+    #[cfg(test)]
+    bytes_read: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    read_notify: tokio::sync::Notify,
 }
 
 impl TransportKillSwitch {
@@ -1381,7 +1389,39 @@ impl TransportKillSwitch {
                 write: None,
                 on_kill: Some(Box::new(on_kill)),
             }),
+            #[cfg(test)]
+            bytes_read: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            read_notify: tokio::sync::Notify::new(),
         }
+    }
+
+    #[cfg(test)]
+    fn record_bytes_read(&self, count: usize) {
+        self.bytes_read.fetch_add(count, Ordering::SeqCst);
+        self.read_notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    fn bytes_read(&self) -> usize {
+        self.bytes_read.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    async fn wait_for_bytes_read(&self, min_bytes: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.read_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.bytes_read.load(Ordering::SeqCst) >= min_bytes {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for AbortableStream to read expected bytes");
     }
 
     fn is_killed(&self) -> bool {
@@ -1497,6 +1537,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for AbortableStream<S> {
         let Some(inner) = self.inner.as_mut() else {
             return Poll::Ready(Err(self.kill_error()));
         };
+        #[cfg(test)]
+        let before = buf.filled().len();
         match Pin::new(inner).poll_read(cx, buf) {
             Poll::Pending => {
                 if self.kill_switch.register_read_and_check_killed(cx.waker()) {
@@ -1504,6 +1546,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for AbortableStream<S> {
                 } else {
                     Poll::Pending
                 }
+            }
+            Poll::Ready(Ok(())) => {
+                #[cfg(test)]
+                {
+                    let delta = buf.filled().len().saturating_sub(before);
+                    if delta > 0 {
+                        self.kill_switch.record_bytes_read(delta);
+                    }
+                }
+                Poll::Ready(Ok(()))
             }
             ready => ready,
         }
@@ -2148,6 +2200,8 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let notified = self.state_changed.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     if pred(self) {
                         return;
                     }
@@ -2362,11 +2416,13 @@ mod tests {
                 self.state.exec_started.fetch_add(1, Ordering::SeqCst);
                 self.state.state_changed.notify_waiters();
                 tokio::spawn(async move {
-                    // Blast 200 distinct CHANNEL_DATA packets (exceeding russh's
-                    // 100-item ChannelRef MPSC buffer) so an unread client
-                    // ByteStream wedges russh's Session::run in `chan.send().await`.
-                    for _ in 0..200 {
-                        if handle.data(channel, b"x".to_vec()).await.is_err() {
+                    // Blast 120 distinct 8 KiB CHANNEL_DATA packets (960 KiB total,
+                    // well below russh's 2 MiB SSH window, yet > russh's 100-item
+                    // ChannelRef MPSC buffer) so an unread client ByteStream wedges
+                    // russh's Session::run in `chan.send().await`.
+                    let chunk = vec![b'x'; 8 * 1024];
+                    for _ in 0..120 {
+                        if handle.data(channel, chunk.clone()).await.is_err() {
                             break;
                         }
                         state.flood_packets_sent.fetch_add(1, Ordering::SeqCst);
@@ -3176,13 +3232,13 @@ mod tests {
     #[tokio::test]
     async fn unresponsive_channel_open_session_triggers_hard_timeout_and_disconnects() {
         let (target, server) = spawn_strict_host(10).await;
-        let timeout_gate = Arc::new(tokio::sync::Notify::new());
+        let (timeout_gate_tx, timeout_gate_rx) = tokio::sync::watch::channel(false);
         let session = Arc::new(
             Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
                 .await
                 .unwrap()
                 .with_channel_open_hard_timeout(Duration::ZERO)
-                .with_channel_open_timeout_gate(Arc::clone(&timeout_gate)),
+                .with_channel_open_timeout_gate(timeout_gate_rx),
         );
 
         // Hold MAX_SESSION_CHANNELS - 1 slots open so one stuck open saturates all permits.
@@ -3223,7 +3279,7 @@ mod tests {
         // Release the gated hard deadline now that setup is 100% established:
         // the background hard deadline must poison/disconnect the stuck transport
         // and wake waiters promptly.
-        timeout_gate.notify_waiters();
+        timeout_gate_tx.send_replace(true);
 
         let waiter_err = tokio::time::timeout(Duration::from_secs(2), waiter)
             .await
@@ -3253,13 +3309,13 @@ mod tests {
     async fn unresponsive_direct_tcpip_is_bounded_and_hard_timeout_disconnects() {
         let (target, server) = spawn_strict_host(10).await;
         server.pause_direct_tcpip_open.store(true, Ordering::SeqCst);
-        let timeout_gate = Arc::new(tokio::sync::Notify::new());
+        let (timeout_gate_tx, timeout_gate_rx) = tokio::sync::watch::channel(false);
         let session = Arc::new(
             Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
                 .await
                 .unwrap()
                 .with_channel_open_hard_timeout(Duration::ZERO)
-                .with_channel_open_timeout_gate(Arc::clone(&timeout_gate)),
+                .with_channel_open_timeout_gate(timeout_gate_rx),
         );
 
         // Saturate MAX_IN_FLIGHT_DIRECT_TCPIP_OPENS (= 16) concurrent opens.
@@ -3303,7 +3359,7 @@ mod tests {
         assert_eq!(session.direct_tcpip_open_slots.available_permits(), 0);
         assert!(!session.is_closed());
 
-        timeout_gate.notify_waiters();
+        timeout_gate_tx.send_replace(true);
 
         let err = tokio::time::timeout(Duration::from_secs(2), extra_waiter)
             .await
@@ -3605,11 +3661,11 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let timeout_gate = Arc::new(tokio::sync::Notify::new());
+        let (timeout_gate_tx, timeout_gate_rx) = tokio::sync::watch::channel(false);
         let session = Arc::new(
             Session::new(handle, host_key, channels, Arc::clone(&kill_switch))
                 .with_channel_open_hard_timeout(Duration::ZERO)
-                .with_channel_open_timeout_gate(Arc::clone(&timeout_gate))
+                .with_channel_open_timeout_gate(timeout_gate_rx)
                 .with_hard_timeout_disconnect_grace(Duration::from_millis(50)),
         );
 
@@ -3628,6 +3684,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let notified = write_stalled.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if write_stalled_flag.load(Ordering::SeqCst) {
                     return;
                 }
@@ -3637,7 +3695,7 @@ mod tests {
         .await
         .expect("russh event loop must deterministically enter stalled poll_write");
 
-        timeout_gate.notify_waiters();
+        timeout_gate_tx.send_replace(true);
 
         let err = tokio::time::timeout(Duration::from_secs(2), stuck)
             .await
@@ -3664,23 +3722,32 @@ mod tests {
     async fn hard_timeout_kill_switch_disconnects_even_when_russh_blocked_on_mpsc() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (target, server) = spawn_strict_host(10).await;
-            let timeout_gate = Arc::new(tokio::sync::Notify::new());
+            let (timeout_gate_tx, timeout_gate_rx) = tokio::sync::watch::channel(false);
             let session = Arc::new(
                 Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
                     .await
                     .unwrap()
                     .with_channel_open_hard_timeout(Duration::ZERO)
-                    .with_channel_open_timeout_gate(Arc::clone(&timeout_gate))
+                    .with_channel_open_timeout_gate(timeout_gate_rx)
                     .with_hard_timeout_disconnect_grace(Duration::from_millis(50)),
             );
 
             // Open a ByteStream and deliberately NEVER read from it while the
-            // server blasts 200 distinct CHANNEL_DATA packets, saturating russh's
-            // 100-item ChannelRef MPSC so `Session::run` wedges in `chan.send().await`
-            // and stops polling `AbortableStream`.
+            // server blasts 120 distinct 8 KiB CHANNEL_DATA packets (plus the
+            // initial CHANNEL_SUCCESS occupying slot 1 of the 100-item MPSC).
+            // Waiting until the client's `AbortableStream::poll_read` has read
+            // >= 100 * 8 KiB (strictly > 99 * (8 KiB + <=64B framing)) proves
+            // >= 100 distinct CHANNEL_DATA packets entered russh's loop while
+            // `unread_stream` drained 0 bytes, saturating the 100-item MPSC
+            // and wedging `Session::run` in `chan.send().await`.
+            let baseline_read = session.kill_switch.bytes_read();
             let unread_stream = session.open_command("flood-data").await.unwrap();
             server
-                .wait_until(|st| st.flood_packets_sent.load(Ordering::SeqCst) >= 200)
+                .wait_until(|st| st.flood_packets_sent.load(Ordering::SeqCst) >= 105)
+                .await;
+            session
+                .kill_switch
+                .wait_for_bytes_read(baseline_read + 100 * 8 * 1024)
                 .await;
 
             // Start a second open while `unread_stream` is still held unread.
@@ -3691,7 +3758,7 @@ mod tests {
             let stuck = tokio::spawn(async move { s.exec("echo blocked-by-mpsc", b"").await });
             session.channels.wait_for_in_flight_opens(1).await;
 
-            timeout_gate.notify_waiters();
+            timeout_gate_tx.send_replace(true);
 
             let err = tokio::time::timeout(Duration::from_secs(2), stuck)
                 .await
