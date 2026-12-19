@@ -447,6 +447,7 @@ mod tests {
                 version: Some("fixture".into()),
                 path: Some("/fixture/herdr-core".into()),
                 capability: None,
+                supports_session_create_open: false,
                 provider_scan: Mutex::new(ProviderScanState::default()),
             });
             core.chat_clients

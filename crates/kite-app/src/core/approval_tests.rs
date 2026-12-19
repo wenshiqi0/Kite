@@ -187,6 +187,7 @@ impl server::Handler for Peer {
             command == "/bin/sh -s"
                 || command.contains("terminal-api")
                 || command.contains("proxy --pane")
+                || command.contains("session-create-open")
                 || command.ends_with("catalog-write"),
             "unexpected command {command}"
         );
@@ -214,6 +215,58 @@ impl server::Handler for Peer {
                 catalog["revision"] = json!(catalog["revision"].as_u64().unwrap() + 1);
                 *lock(&self.catalog) = catalog.clone();
                 return finish(session, channel, catalog);
+            }
+            return Ok(());
+        }
+        if command.contains("session-create-open") {
+            if let Ok(req) = serde_json::from_slice::<Value>(buffer) {
+                let id = req["id"].as_str().unwrap().to_string();
+                let provider = req["provider"].as_str().unwrap().to_string();
+                let title = req["title"].as_str().unwrap_or("").to_string();
+                let cwd = req["cwd"].as_str().map(str::to_owned);
+                let mut catalog = lock(&self.catalog).clone();
+                let next_rev = catalog["revision"].as_u64().unwrap_or(1) + 1;
+                catalog["revision"] = json!(next_rev);
+                let mut draft =
+                    kite_agent::sessions::Record::draft(id.clone(), provider, title, cwd, 10);
+                let opened = lock(&self.opened).clone();
+                if let Some(fail_msg) = opened.get("fail_message").and_then(Value::as_str) {
+                    catalog["sessions"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::to_value(&draft).unwrap());
+                    *lock(&self.catalog) = catalog;
+                    session.extended_data(channel, 1, fail_msg.as_bytes().to_vec())?;
+                    return close_exec(session, channel, 1);
+                }
+                let mut agent = if opened.is_object() && opened.get("agent").is_some() {
+                    opened["agent"].clone()
+                } else {
+                    self.agent.clone()
+                };
+                if let Some(pane) = agent["pane_id"].as_str() {
+                    draft.pane_id = pane.to_string();
+                    draft.terminal_id = agent["terminal_id"].as_str().unwrap_or(pane).to_string();
+                    draft.workspace_id = agent["workspace_id"].as_str().unwrap_or("").to_string();
+                }
+                if let Some(reference) = agent.get("agent_session").filter(|v| !v.is_null()) {
+                    draft.reference = serde_json::from_value(reference.clone()).ok();
+                }
+                agent["agent"] = json!(draft.provider);
+                catalog["sessions"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::to_value(&draft).unwrap());
+                *lock(&self.catalog) = catalog;
+                return finish(
+                    session,
+                    channel,
+                    json!({
+                        "agent": agent,
+                        "record": draft,
+                        "revision": next_rev
+                    }),
+                );
             }
             return Ok(());
         }
@@ -464,6 +517,7 @@ impl Fixture {
             version: Some("fixture".into()),
             path: Some("/fixture/herdr-core".into()),
             capability: None,
+            supports_session_create_open: false,
             provider_scan: Mutex::new(ProviderScanState::default()),
         });
         core.chat_clients
@@ -2177,6 +2231,7 @@ impl MultiProxyFixture {
             version: None,
             path: None,
             capability: None,
+            supports_session_create_open: false,
             provider_scan: Mutex::new(ProviderScanState::default()),
         });
         *lock(&core.connected) = Some(connection.clone());
@@ -4016,6 +4071,156 @@ async fn activate_session_uses_returned_record_without_archive_roundtrip_and_con
             .unwrap()
             .archived
     );
+
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn create_session_uses_session_create_open_fast_path_and_preserves_failure_and_legacy_fallback()
+ {
+    let fixture = Fixture::start("codex").await;
+    let core = fixture.core.clone();
+    let codex_provider = providers::Provider {
+        id: "codex".into(),
+        managed_chat: true,
+        models: true,
+        attachments: true,
+        skills: false,
+        usage: false,
+        pause: false,
+        terminal: false,
+        release: true,
+    };
+    *lock(&fixture.providers) = vec![codex_provider.clone()];
+    core.update(|s| {
+        s.selected_host = Some("owned-host".into());
+        s.providers = vec![codex_provider];
+    });
+    let reference = kite_terminal::api::AgentSession {
+        source: "kite:codex".into(),
+        agent: "codex".into(),
+        kind: "id".into(),
+        value: THREAD.into(),
+    };
+    let fast_agent = json!({
+        "terminal_id": "hc:t-fast",
+        "pane_id": "hc:t-fast",
+        "workspace_id": "hc",
+        "tab_id": "hc:t-fast",
+        "agent": "codex",
+        "agent_status": "idle",
+        "revision": 1,
+        "interactive_ready": true,
+        "agent_session": reference
+    });
+
+    // 1. Upgraded host (sessionCreateOpenApi >= 1): single SSH exec `session-create-open`.
+    let fast_connection = Arc::new(Connected {
+        machine: fixture.connection.machine.clone(),
+        generation: fixture.connection.generation,
+        host: fixture.connection.host.clone(),
+        ssh: fixture.connection.ssh.clone(),
+        terminal: TerminalClient::None,
+        version: fixture.connection.version.clone(),
+        path: fixture.connection.path.clone(),
+        capability: fixture.connection.capability.clone(),
+        supports_session_create_open: true,
+        provider_scan: Mutex::new(ProviderScanState::default()),
+    });
+    *lock(&core.connected) = Some(fast_connection);
+    *lock(&fixture.opened) = json!({ "agent": fast_agent });
+    lock(&fixture.exec_commands).clear();
+
+    let created_id = core
+        .create_session_with_handoff(
+            "codex".into(),
+            "/tmp".into(),
+            "Fast Create".into(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let cmds = lock(&fixture.exec_commands).clone();
+    assert!(
+        cmds.iter().any(|c| c.contains("session-create-open")),
+        "expected session-create-open, got {cmds:?}"
+    );
+    assert!(
+        !cmds.iter().any(|c| {
+            c.contains("catalog-read") || c.contains("catalog-write") || c.contains("session-open")
+        }),
+        "fast create_session must avoid 3-step catalog/open roundtrips, got {cmds:?}"
+    );
+    let saved = core
+        .session_record("owned-host", &created_id)
+        .expect("newly created record installed in session book");
+    assert_eq!(saved.title, "Fast Create");
+    assert_eq!(saved.pane_id, "hc:t-fast");
+    assert_eq!(
+        core.snapshot().selected_session.as_deref(),
+        Some(created_id.as_str())
+    );
+
+    // 2. If session-create-open fails after persisting draft, draft is selected with AgentStart failure.
+    *lock(&fixture.opened) = json!({ "fail_message": "codex launch timed out" });
+    lock(&fixture.exec_commands).clear();
+    let err = core
+        .create_session_with_handoff(
+            "codex".into(),
+            "/tmp".into(),
+            "Failed Open".into(),
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("codex launch timed out"));
+    let snapshot = core.snapshot();
+    assert_eq!(
+        snapshot.failure.as_ref().map(|f| f.code),
+        Some(FailureCode::AgentStart)
+    );
+    let failed_id = snapshot
+        .selected_session
+        .expect("failed draft session must be selected");
+    assert_eq!(
+        core.session_record("owned-host", &failed_id)
+            .expect("draft record installed from fallback catalog read")
+            .title,
+        "Failed Open"
+    );
+
+    // 3. Legacy host (supports_session_create_open == false) uses catalog-read + catalog-write + session-open.
+    let mut legacy_agent = fast_agent;
+    legacy_agent["agent_session"] = Value::Null;
+    legacy_agent["launch_pending"] = json!(true);
+    *lock(&core.connected) = Some(fixture.connection.clone());
+    *lock(&fixture.opened) = legacy_agent;
+    lock(&fixture.exec_commands).clear();
+    let legacy_id = core
+        .create_session_with_handoff(
+            "codex".into(),
+            "/tmp".into(),
+            "Legacy Create".into(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let legacy_cmds = lock(&fixture.exec_commands).clone();
+    assert!(
+        legacy_cmds.iter().any(|c| c.contains("catalog-write"))
+            && legacy_cmds.iter().any(|c| c.contains("session-open")),
+        "legacy host must keep catalog-write + session-open path, got {legacy_cmds:?}"
+    );
+    assert!(
+        !legacy_cmds
+            .iter()
+            .any(|c| c.contains("session-create-open")),
+        "legacy host must not call session-create-open, got {legacy_cmds:?}"
+    );
+    assert!(core.session_record("owned-host", &legacy_id).is_some());
 
     fixture.stop().await;
 }

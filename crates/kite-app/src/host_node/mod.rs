@@ -28,6 +28,7 @@ mod cache;
 mod configuration;
 mod desktop;
 mod docs;
+mod exec_harness;
 mod handoff;
 mod launchd;
 mod lifecycle;
@@ -35,6 +36,7 @@ mod lifecycle;
 mod macos;
 mod mcp;
 mod notifications;
+mod proxy;
 mod push;
 mod resources;
 mod upgrade;
@@ -252,6 +254,7 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
     match args.first().map(String::as_str) {
         Some("acp") => return acp::cli(&args[1..]),
         Some("docs") => return docs::cli(&args[1..]),
+        Some("exec-harness") => return exec_harness::run(socket_option, &args[1..]),
         Some("--skill") => return docs::cli(&["skill".into()]),
         Some("desktop") if args.get(1).is_some_and(|s| s == "--help" || s == "-h") => {
             return docs::cli(&["desktop".into()]);
@@ -288,7 +291,7 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
             "version" | "--version" => {
                 println!(
                     "{}",
-                    json!({"version":version(),"api":API,"backendProtocol":HANDOVER_BACKEND_PROTOCOL,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"resourceApi":if cfg!(target_os = "linux") {1} else {0}})
+                    json!({"version":version(),"api":API,"backendProtocol":HANDOVER_BACKEND_PROTOCOL,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"resourceApi":if cfg!(target_os = "linux") {1} else {0},"execHarnessApi":if cfg!(target_os = "linux") {1} else {0},"nativeProxyApi":1,"sessionCreateOpenApi":1})
                 );
                 Ok(0)
             }
@@ -802,13 +805,26 @@ impl Node {
                     }
                     let is_proxy = request.method == "backend"
                         && request.args.first().map(String::as_str) == Some("proxy");
+                    let native_proxy_pane = if is_proxy
+                        && request.args.len() == 3
+                        && request.args[1] == "--pane"
+                        && proxy::handles_natively(&request.args[2])
+                    {
+                        Some(request.args[2].as_str())
+                    } else {
+                        None
+                    };
                     if is_proxy {
                         self.notification_wake.notify_one();
                     }
                     self.backend_calls.fetch_add(1, Ordering::Relaxed);
                     json_line(&mut write, &json!({"ok":true})).await?;
                     let input_wake = is_proxy.then(|| self.notification_wake.clone());
-                    let result = bridge::server(read, write, command, input_wake).await;
+                    let result = if let Some(pane) = native_proxy_pane {
+                        proxy::serve(read, write, pane, &config, input_wake).await
+                    } else {
+                        bridge::server(read, write, command, input_wake).await
+                    };
                     if mutates {
                         self.backend_cache.invalidate();
                     }
@@ -849,6 +865,20 @@ impl Node {
                 if cfg!(target_os = "linux") { "1" } else { "0" },
             )
             .env("KITE_HOST_BACKEND_PATH", &self.config.backend);
+        #[cfg(target_os = "linux")]
+        {
+            if !config.environment.contains_key("KITE_NODE_EXEC_HARNESS") {
+                command.env("KITE_NODE_EXEC_HARNESS", "1");
+            }
+            if !config.environment.contains_key("KITE_NODE_BIN")
+                && let Ok(exe) = std::env::current_exe()
+            {
+                command.env("KITE_NODE_BIN", exe);
+            }
+            if !config.environment.contains_key("KITE_NODE_SOCKET") {
+                command.env("KITE_NODE_SOCKET", &self.config.socket);
+            }
+        }
         command
     }
     fn command_with_config(&self, request: &NodeRequest) -> Result<(Config, Command)> {
@@ -1002,7 +1032,7 @@ impl Node {
                     .clone()
                     .or_else(|| host_push.problem.clone());
                 let terminal_backend = detect_terminal_backend(&config);
-                let mut status = json!({"api":API,"backendProtocol":kite_agent::composer::BACKEND_PROTOCOL,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"terminalBackend":terminal_backend,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
+                let mut status = json!({"api":API,"backendProtocol":kite_agent::composer::BACKEND_PROTOCOL,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"terminalBackend":terminal_backend,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"execHarnessApi":if cfg!(target_os = "linux") {1} else {0},"nativeProxyApi":1,"sessionCreateOpenApi":1,"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
                 status["terminalBridgeApi"] = 2.into();
                 if terminal_backend == "herdr_core" {
                     status["coreEventsConnected"] = json!(
@@ -1338,7 +1368,10 @@ fn wakes_lifecycle(request: &NodeRequest) -> bool {
         && request.args.first().is_some_and(|action| {
             matches!(
                 action.as_str(),
-                "catalog-write" | "session-delete" | "session-archive-release"
+                "catalog-write"
+                    | "session-create-open"
+                    | "session-delete"
+                    | "session-archive-release"
             )
         })
 }
@@ -1350,6 +1383,7 @@ fn wakes_notifications(request: &NodeRequest) -> bool {
                 action.as_str(),
                 "catalog-write"
                     | "session-open"
+                    | "session-create-open"
                     | "session-delete"
                     | "session-archive-release"
                     | "ensure"
@@ -1379,6 +1413,7 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     | "catalog-read"
                     | "catalog-write"
                     | "session-open"
+                    | "session-create-open"
                     | "session-delete"
                     | "session-archive-release"
                     | "session-handoff-brief"
@@ -2294,6 +2329,12 @@ mod tests {
         }
         let status = rpc(&path, NodeRequest::new("status")).await.unwrap();
         assert_eq!(status["worktreeApi"], 1);
+        assert_eq!(status["nativeProxyApi"], 1);
+        assert_eq!(status["sessionCreateOpenApi"], 1);
+        assert_eq!(
+            status["execHarnessApi"],
+            if cfg!(target_os = "linux") { 1 } else { 0 }
+        );
         assert_eq!(status["terminalBackend"], "none");
         assert_eq!(status["terminalBackends"], json!(["herdr_core", "none"]));
         assert_eq!(
@@ -2381,5 +2422,114 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_create_open_allowlist_and_native_proxy_bypass_bun() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("node");
+        fs::create_dir_all(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let thread = "11111111-2222-3333-4444-555555555555";
+        let harness_root = root.path().join("harnesses");
+        let thread_dir = harness_root.join(thread);
+        fs::create_dir_all(&thread_dir).unwrap();
+        fs::set_permissions(&harness_root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&thread_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let owner_sock = thread_dir.join("owner.sock");
+        let listener = UnixListener::bind(&owner_sock).unwrap();
+        fs::set_permissions(&owner_sock, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let owner_task = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 128];
+            let n = conn.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"{\"method\":\"ping\"}\n");
+            conn.write_all(b"{\"result\":\"pong\"}\n").await.unwrap();
+        });
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), root.path().to_string_lossy().into_owned());
+        env.insert(
+            "KITE_HARNESS_STATE_DIR".into(),
+            harness_root.to_string_lossy().into_owned(),
+        );
+        // Point `bun` at a nonexistent path to prove native Rust proxy never spawns Bun.
+        let cfg = Config {
+            configuration_version: 1,
+            node_id: "node-proxy-test".into(),
+            machine: "proxy-host".into(),
+            socket: state.join("host.sock"),
+            backend: root.path().join("nonexistent-host.js"),
+            terminal_path: PathBuf::from("none"),
+            bun: root.path().join("nonexistent-bun"),
+            systemctl: PathBuf::from("/bin/true"),
+            launchctl: None,
+            agent_memory_limit_bytes: crate::resources::default_agent_memory_limit(),
+            source_path: None,
+            push_service_account: None,
+            services: vec![],
+            sunshine: None,
+            environment: env,
+        };
+
+        // session-create-open allowlist & lifecycle/notification wakes.
+        let create_open_req = NodeRequest {
+            method: "backend".into(),
+            args: vec![
+                "session-create-open".into(),
+                "--terminal-path".into(),
+                "none".into(),
+            ],
+            params: json!({}),
+        };
+        validate_args(&cfg, &create_open_req).unwrap();
+        assert!(wakes_lifecycle(&create_open_req));
+        assert!(wakes_notifications(&create_open_req));
+
+        let sock_path = cfg.socket.clone();
+        let server_task = tokio::spawn(serve(cfg));
+        for _ in 0..100 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Open bridge directly to `host.sock` for `backend proxy --pane kite-harness-<thread>`.
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        json_line(
+            &mut write,
+            &NodeRequest {
+                method: "backend".into(),
+                args: vec![
+                    "proxy".into(),
+                    "--pane".into(),
+                    format!("kite-harness-{thread}"),
+                ],
+                params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let mut reader = BufReader::new(read);
+        let ack = read_json(&mut reader).await.unwrap();
+        assert_eq!(ack["ok"], true);
+
+        wire::write(&mut write, wire::INPUT, b"{\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        let (kind, out) = wire::read(&mut reader).await.unwrap().unwrap();
+        assert_eq!(kind, wire::OUTPUT);
+        assert_eq!(out, b"{\"result\":\"pong\"}\n");
+        let (kind, exit) = wire::read(&mut reader).await.unwrap().unwrap();
+        assert_eq!(kind, wire::EXIT);
+        assert_eq!(exit, 0i32.to_be_bytes());
+
+        owner_task.await.unwrap();
+        server_task.abort();
+        let _ = server_task.await;
     }
 }

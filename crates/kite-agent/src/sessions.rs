@@ -483,6 +483,48 @@ impl<'a> Repository<'a> {
         .await
         .map(|(c, ())| c)
     }
+    pub async fn create_and_open(
+        &self,
+        id: String,
+        provider: String,
+        title: String,
+        cwd: Option<String>,
+        handoff: Option<SessionHandoffOrigin>,
+        terminal_path: &str,
+    ) -> Result<OpenedSession, Error> {
+        if !crate::providers::registered(&provider) || title.len() > 512 {
+            return Err(Error::Invalid("session parameters"));
+        }
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "id": id,
+            "provider": provider,
+            "title": title,
+            "cwd": cwd,
+            "handoff": handoff,
+        }))?;
+        // Provider initialization has its own deadline. Let its error arrive over SSH.
+        let result = self
+            .ssh
+            .exec_with_timeout(
+                &composer::helper_command(&format!(
+                    "session-create-open --terminal-path {}",
+                    composer::quote(terminal_path)
+                )),
+                &payload,
+                Duration::from_secs(90),
+            )
+            .await?;
+        if result.exit_status != Some(0) {
+            return Err(Error::Remote(
+                String::from_utf8_lossy(&result.stderr)
+                    .trim()
+                    .chars()
+                    .take(2048)
+                    .collect(),
+            ));
+        }
+        Ok(serde_json::from_slice(&result.stdout)?)
+    }
     pub async fn open(&self, id: &str, terminal_path: &str) -> Result<OpenedSession, Error> {
         // Provider initialization has its own deadline. Let its error arrive over SSH.
         let result = self

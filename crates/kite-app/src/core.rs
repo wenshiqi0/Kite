@@ -471,6 +471,7 @@ struct Connected {
     version: Option<String>,
     path: Option<String>,
     capability: Option<String>,
+    supports_session_create_open: bool,
     provider_scan: Mutex<ProviderScanState>,
 }
 impl Connected {
@@ -1209,6 +1210,9 @@ impl AppCore {
             version,
             path,
             capability,
+            supports_session_create_open: node["sessionCreateOpenApi"]
+                .as_u64()
+                .is_some_and(|version| version >= 1),
             provider_scan: Mutex::new(ProviderScanState::default()),
         })
     }
@@ -1229,11 +1233,41 @@ impl AppCore {
                     return Ok(agents);
                 };
                 let id = format!("{}{}", new_device_id()?, new_device_id()?);
-                let catalog = repository
-                    .create(id.clone(), provider.id.clone(), String::new(), None)
-                    .await?;
-                self.install_catalog(&c.host.id, &catalog)?;
-                Some(repository.resume(&id, c.terminal_path_arg()).await?)
+                if c.supports_session_create_open {
+                    let opened = repository
+                        .create_and_open(
+                            id.clone(),
+                            provider.id.clone(),
+                            String::new(),
+                            None,
+                            None,
+                            c.terminal_path_arg(),
+                        )
+                        .await?;
+                    let installed =
+                        if let Some(opened_record) = opened.record.filter(|r| r.id == id) {
+                            self.install_opened_record(
+                                &c.host.id,
+                                &opened_record,
+                                opened.revision,
+                                true,
+                            )?
+                            .is_some()
+                        } else {
+                            false
+                        };
+                    if !installed {
+                        let refreshed = repository.read().await?;
+                        self.install_catalog(&c.host.id, &refreshed)?;
+                    }
+                    Some(opened.agent)
+                } else {
+                    let catalog = repository
+                        .create(id.clone(), provider.id.clone(), String::new(), None)
+                        .await?;
+                    self.install_catalog(&c.host.id, &catalog)?;
+                    Some(repository.resume(&id, c.terminal_path_arg()).await?)
+                }
             } else {
                 self.prepare_session_agent(c, &agents).await?
             };
