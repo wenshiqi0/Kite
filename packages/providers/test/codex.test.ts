@@ -359,6 +359,10 @@ function createDirectCodexEnv(
     `#!${process.execPath}
 import { appendFileSync, chmodSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("codex-cli 0.170.0");
+  process.exit(0);
+}
 if (args.includes("app-server")) {
   process.umask(0o077);
   const listenIdx = args.indexOf("--listen");
@@ -823,6 +827,10 @@ test("sessionOpen in direct none mode rolls back fresh owner if unpersisted thre
     `#!${process.execPath}
 import { chmodSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("codex-cli 0.170.0");
+  process.exit(0);
+}
 if (args.includes("app-server")) {
   process.umask(0o077);
   const listenIdx = args.indexOf("--listen");

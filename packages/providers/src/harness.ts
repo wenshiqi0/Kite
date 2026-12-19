@@ -590,6 +590,7 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
     stdin: "ignore",
     stdout: "ignore",
     stderr: log,
+    env: { ...process.env },
     detached: true,
   });
   closeSync(log);
