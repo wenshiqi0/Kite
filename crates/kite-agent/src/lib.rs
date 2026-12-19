@@ -677,6 +677,7 @@ fn turn_error_item_id(turn: &str) -> Option<String> {
 /// Parse bounded JSONL records. Partial writes and non-conversation metadata are ignored.
 pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
     let mut items = Vec::new();
+    let mut legacy_antigravity_user = None;
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(mut v) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -808,9 +809,19 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                             let blocks = replies.into_iter().map(Block::QuestionReply).collect();
                             add_blocks(&mut items, item_id.clone(), role, blocks);
                         }
-                        if let Some(item) = items.iter_mut().find(|m| m.id == item_id) {
+                        if let Some((index, item)) =
+                            items.iter_mut().enumerate().find(|(_, m)| m.id == item_id)
+                        {
                             item.source_fingerprint =
                                 p["_kite_content_fingerprint"].as_str().map(str::to_owned);
+                            if item.role == Role::User && providers::harness_owner(agent) {
+                                legacy_antigravity_user = None;
+                                if let Some(names) = p.get("_kite_skill_names") {
+                                    skill_context::managed_selection(item, names);
+                                } else if agent == "antigravity" {
+                                    legacy_antigravity_user = Some(index);
+                                }
+                            }
                             if item.role == Role::Assistant {
                                 item.intermediate =
                                     p["phase"] == "commentary" || p["channel"] == "commentary";
@@ -849,6 +860,11 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                     Some("function_call" | "custom_tool_call" | "computer_call") => {
                         if let Some(call) = p["call_id"].as_str() {
                             let name = p["name"].as_str().unwrap_or("computer_call");
+                            if name == "Run swarm"
+                                && let Some(index) = legacy_antigravity_user
+                            {
+                                skill_context::recover_swarm(&mut items[index], call);
+                            }
                             let args = p["arguments"]
                                 .as_str()
                                 .or_else(|| p["input"].as_str())

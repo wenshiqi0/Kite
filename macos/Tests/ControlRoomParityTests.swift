@@ -166,19 +166,30 @@ final class ControlRoomParityTests: XCTestCase {
         XCTAssertEqual(core.refreshCount, 1)
         XCTAssertNil(window.attachedSheet)
 
-        let refresh = try XCTUnwrap(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
-            windowNumber: window.windowNumber, context: nil, characters: "r", charactersIgnoringModifiers: "r",
-            isARepeat: false, keyCode: 15
-        ))
-        NSApp.sendEvent(refresh)
-        try await waitForLayout(view) { model.snapshot?.revision == state.revision + 2 }
+        // The snapshot advances before SwiftUI re-enables the refresh shortcut.
+        // Let the next layout commit and the page's asynchronous focus handoff finish.
+        let back = try XCTUnwrap(nativeView(NSButton.self, in: view) { $0.accessibilityIdentifier() == "workspace-page-back" })
+        try await waitForLayout(view, describing: "Control Room did not acquire keyboard focus") {
+            NSApp.keyWindow === window && window.firstResponder === back
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        view.layoutSubtreeIfNeeded()
+        @MainActor func sendRefresh() throws {
+            NSApp.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: "r", charactersIgnoringModifiers: "r",
+                isARepeat: false, keyCode: 15
+            )))
+        }
+        try sendRefresh()
+        try await waitForLayout(view, describing: "Command-R did not refresh the active Control Room") {
+            model.snapshot?.revision == state.revision + 2
+        }
         XCTAssertEqual(core.refreshCount, 2)
 
-        let back = try XCTUnwrap(nativeView(NSButton.self, in: view) { $0.accessibilityIdentifier() == "workspace-page-back" })
         back.performClick(nil)
-        try await waitForLayout(view) { back.window == nil && window.isKeyWindow }
-        NSApp.sendEvent(refresh)
+        try await waitForLayout(view) { back.window == nil && NSApp.keyWindow === window }
+        try sendRefresh()
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(core.refreshCount, 2)
     }
