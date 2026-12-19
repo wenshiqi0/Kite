@@ -55,15 +55,50 @@ if (!payload || typeof payload.parse5Entry !== "string" || !Array.isArray(payloa
   throw new Error("Expected JSON object with parse5Entry and items");
 }
 
-const { parseFragment } = await import(pathToFileURL(payload.parse5Entry).href);
-if (typeof parseFragment !== "function") {
-  throw new Error("Loaded parse5 module does not export parseFragment()");
+const { parse, Parser } = await import(pathToFileURL(payload.parse5Entry).href);
+if (typeof parse !== "function" || typeof Parser?.getFragmentParser !== "function") {
+  throw new Error("Loaded parse5 module does not export parse() and Parser.getFragmentParser()");
 }
 
+const ROOT_TAGS = new Set(["html", "body", "frameset"]);
 const isAsciiWhitespace = (value) => !/[^\t\n\f\r ]/.test(value);
 
 const verifyHtml = (html, nonce) => {
-  const fragment = parseFragment(html, { sourceCodeLocationInfo: true });
+  const parser = Parser.getFragmentParser(null, { sourceCodeLocationInfo: true });
+  const seenStart = new WeakSet();
+  const seenEnd = new WeakSet();
+  const rootDepth = { html: 0, body: 0, frameset: 0 };
+
+  const origStart = parser._startTagOutsideForeignContent.bind(parser);
+  parser._startTagOutsideForeignContent = (token) => {
+    if (!seenStart.has(token)) {
+      seenStart.add(token);
+      if (parser.openElements.tmplCount === 0 && ROOT_TAGS.has(token.tagName)) {
+        rootDepth[token.tagName] += 1;
+      }
+    }
+    return origStart(token);
+  };
+
+  const origEnd = parser._endTagOutsideForeignContent.bind(parser);
+  parser._endTagOutsideForeignContent = (token) => {
+    if (!seenEnd.has(token)) {
+      seenEnd.add(token);
+      if (parser.openElements.tmplCount === 0 && ROOT_TAGS.has(token.tagName)) {
+        if (rootDepth[token.tagName] > 0) {
+          rootDepth[token.tagName] -= 1;
+        }
+      }
+    }
+    return origEnd(token);
+  };
+
+  parser.tokenizer.write(html, true);
+  const fragment = parser.getFragment();
+  if (rootDepth.html !== 0 || rootDepth.body !== 0 || rootDepth.frameset !== 0) {
+    return false;
+  }
+
   const kids = [...(fragment.childNodes ?? [])];
   while (
     kids.length > 0 &&
@@ -87,6 +122,14 @@ const verifyHtml = (html, nonce) => {
     (startOffset > 0 && html[startOffset - 1] !== "\n" && html[startOffset - 1] !== "\r") ||
     !lastEl.sourceCodeLocation?.endTag
   ) {
+    return false;
+  }
+
+  // Reject document-level `<frameset>` replacing `<body>` (e.g. `<frameset></frameset>`).
+  const doc = parse(html);
+  const htmlNode = doc.childNodes?.find((n) => n.nodeName === "html");
+  const bodyNode = htmlNode?.childNodes?.find((n) => n.nodeName === "body");
+  if (!htmlNode || !bodyNode) {
     return false;
   }
   const pKids = [...(lastEl.childNodes ?? [])];

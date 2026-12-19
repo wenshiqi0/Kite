@@ -264,6 +264,30 @@ class PrReviewGateTests(unittest.TestCase):
             f'<object data="a">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
             f"<template>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"intro\n\n<template>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            # Round 10 B-15: unclosed document-level roots (`<body>`/`<html>`) and `<frameset>` MUST be rejected.
+            f"<body>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<html>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f'<body style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f'<html style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f"<body hidden>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<html hidden>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<frameset>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<frameset></frameset>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f'<body lang="en">ok</body>\n<body style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f'<body lang="en">ok</body>\n<html hidden>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f'<html lang="en"><body>text</body>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            # Unclosed document roots after prose, nested inside closed `<html>`, duplicated, inline, or closed only inside inert `<template>`.
+            f"Findings above.\n\n<body>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"Findings above.\n\n<html>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"Findings above.\n\n<frameset>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f'<html lang="en"><body lang="en">x</body><body style="display:none"></html>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f'<html lang="en"><body lang="en">x</body><html style="display:none"></html>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f'<html lang="en"><body lang="en">x</body><frameset></html>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f'<body lang="en">x<body style="display:none">y</body>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f'hi <body style="display:none">\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f'<body style="display:none"><template></body></template>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f"<!DOCTYPE html><frameset></frameset>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f'<html lang="en"><head></head><frameset></frameset></html>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
             # Round 7 B-11: non-formatting inline end tags MUST NOT cross over a special `<p>` across paragraphs.
             *(
                 f"<{tag}>\n\nx</{tag}>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS"
@@ -343,9 +367,17 @@ class PrReviewGateTests(unittest.TestCase):
                 f"<{tag}>\n<p>fallback</{tag}>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED"
                 for tag in ("applet", "marquee", "template", "button", "center", "dir", "listing")
             ),
-            # Round 9 B-14: closed attributed `<body>`/`<html>` prefixes MUST NOT discard following BLOCKED.
+            # Round 9 B-14: closed attributed `<body>`/`<html>` prefixes (standalone or after prose/containers) MUST NOT discard following BLOCKED.
             f'<body lang="en">text</body>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
             f'<html lang="en">text</html>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            f'<html lang="en"><body lang="en">text</body></html>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            f'Findings above.\n\n<body lang="en">text</body>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            f'Findings above.\n\n<html lang="en">text</html>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            f'See <body lang="en">text</body> here.\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            f'<div><body lang="en">text</body></div>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            f'<p><body lang="en">text</body></p>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            f'<svg><foreignObject><body lang="en">x</body></foreignObject></svg>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            f'<template><body style="display:none"></template>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
             # Astral Unicode emoji before marker verifies Python-to-JS provenance nonce slicing.
             f"🚀 Findings listed above\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             # CommonMark §2.1 bare CR line ending.
@@ -707,7 +739,10 @@ class PrReviewGateTests(unittest.TestCase):
 
             shared_parse5 = root / "node_modules" / "parse5" / "dist" / "index.js"
             shared_parse5.parent.mkdir(parents=True)
-            shared_parse5.write_text("export function parseFragment() {}\n", encoding="utf-8")
+            shared_parse5.write_text(
+                "export function parse() {}\nexport class Parser { static getFragmentParser() {} }\n",
+                encoding="utf-8",
+            )
 
             env = {k: v for k, v in os.environ.items() if k != "KITE_PR_REVIEW_PARSE5"}
             with patch.dict(os.environ, env, clear=True), \
