@@ -56,7 +56,7 @@ def plan(
     markers = list(review_markers(reviews + comments))
     if any(m.round < 1 for m in markers):
         return {"action": "pause", "reason": "invalid previous round"}
-    if any(head.lower().startswith(m.head) for m in markers):
+    if any(m.head == head.lower() for m in markers):
         return {"action": "stop", "reason": "current head already reviewed"}
     number = max((m.round for m in markers), default=0) + 1
     if approved_round is not None and approved_round != f"{number}@{head}":

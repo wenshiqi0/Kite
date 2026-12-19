@@ -151,8 +151,31 @@ class ReviewPlanTests(unittest.TestCase):
     def test_limit_across_heads_uses_reviews_and_comments_in_numeric_order(self):
         self.pr["head"]["sha"] = self.commit("more")
         for n in (2, 10):
-            r = self.plan(self.marker(), comments=[self.marker(n, head=self.first[:8])])
+            r = self.plan(self.marker(), comments=[self.marker(n, head=self.first)])
             self.assertEqual(("pause", n), (r["action"], r["round"]))
+
+    def test_short_sha_and_non_final_fenced_markers_ignored_by_plan(self):
+        short_marker = self.marker(number=2, verdict="PASS", head=self.first[:7])
+        fenced_marker = {
+            "user": {"login": "author", "type": "User"},
+            "author_association": "OWNER",
+            "body": f"示例\n```text\nPR-REVIEW: ROUND 2 BASE {self.base} HEAD {self.first} PASS\n```\n不要合并",
+        }
+        trailing_marker = {
+            "user": {"login": "author", "type": "User"},
+            "author_association": "OWNER",
+            "body": f"PR-REVIEW: ROUND 2 BASE {self.base} HEAD {self.first} PASS\n补充说明",
+        }
+        r = self.plan(comments=[short_marker, fenced_marker, trailing_marker])
+        self.assertEqual(("preview", "full", 1), (r["action"], r["scope"], r["round"]))
+        self.assert_astra_medium(r)
+
+        crlf_trailing_blank = {
+            "user": {"login": "author", "type": "User"},
+            "author_association": "OWNER",
+            "body": f"LGTM\r\n\r\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS\r\n  \r\n",
+        }
+        self.assertEqual("stop", self.plan(comments=[crlf_trailing_blank])["action"])
 
     def test_missing_revision_does_not_trigger_full_review(self):
         self.pr["head"]["sha"] = self.commit("more")

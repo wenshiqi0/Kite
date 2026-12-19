@@ -68,11 +68,68 @@ class PrReviewGateTests(unittest.TestCase):
         self.assertEqual(state, "success")
         self.assertIn("ROUND 1 PASS", desc)
 
-    def test_pass_marker_with_short_sha_in_comment_succeeds(self) -> None:
-        comments = [trusted_comment(f"range-diff equivalent\nPR-REVIEW: ROUND 2 BASE {BASE[:7]} HEAD {HEAD[:7]} PASS")]
+    def test_pass_marker_with_full_sha_in_comment_succeeds(self) -> None:
+        comments = [trusted_comment(f"range-diff equivalent\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS")]
         state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=[], comments=comments)
         self.assertEqual(state, "success")
         self.assertIn("ROUND 2 PASS", desc)
+
+    def test_pass_marker_with_uppercase_40char_sha_succeeds(self) -> None:
+        comments = [trusted_comment(f"LGTM\n\nPR-REVIEW: ROUND 1 BASE {BASE.upper()} HEAD {HEAD.upper()} PASS\n\n")]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=[], comments=comments)
+        self.assertEqual(state, "success")
+        self.assertIn("ROUND 1 PASS", desc)
+
+    def test_short_sha_markers_are_rejected(self) -> None:
+        for body in (
+            f"PR-REVIEW: ROUND 1 BASE {BASE[:7]} HEAD {HEAD[:7]} PASS",
+            f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD[:7]} PASS",
+            f"PR-REVIEW: ROUND 1 BASE {BASE[:7]} HEAD {HEAD} PASS",
+            f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD[:39]} PASS",
+        ):
+            with self.subTest(body=body):
+                state, _ = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=[], comments=[trusted_comment(body)])
+                self.assertEqual(state, "failure")
+
+    def test_fenced_example_or_non_final_marker_is_rejected(self) -> None:
+        cases = (
+            f"示例\n```text\nPR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS\n```\n请勿合并",
+            f"示例\n```text\nPR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS\n```",
+            f"示例\n```text\nPR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS",
+            f"示例\n~~~text\nPR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS",
+            f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS\n还有待修复项",
+            f"    PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS",
+            f"> PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS",
+        )
+        for body in cases:
+            with self.subTest(body=body):
+                state, _ = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=[trusted_review(body)], comments=[])
+                self.assertEqual(state, "failure")
+
+    def test_only_final_standalone_marker_counts_when_body_has_earlier_example_or_marker(self) -> None:
+        fenced_then_blocked = (
+            f"引用示例：\n```text\nPR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS\n```\n\n"
+            f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} BLOCKED\r\n\r\n"
+        )
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=[trusted_review(fenced_then_blocked)], comments=[])
+        self.assertEqual(state, "failure")
+        self.assertIn("ROUND 1 BLOCKED", desc)
+
+        multiple_markers = (
+            f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS\n"
+            f"PR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED"
+        )
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=[trusted_review(multiple_markers)], comments=[])
+        self.assertEqual(state, "failure")
+        self.assertIn("ROUND 2 BLOCKED", desc)
+
+        inline_backticks_before_pass = (
+            f"已检查 ```PR-REVIEW``` 格式。\n\n"
+            f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS\r\n   \r\n"
+        )
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=[trusted_review(inline_backticks_before_pass)], comments=[])
+        self.assertEqual(state, "success")
+        self.assertIn("ROUND 1 PASS", desc)
 
     def test_blocked_marker_fails_without_human_approval(self) -> None:
         reviews = [trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} BLOCKED")]

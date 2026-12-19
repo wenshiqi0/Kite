@@ -150,11 +150,11 @@ EOF
 
 第 2 轮起，正文末尾结论标记之前放一张**未闭合条目表**：编号、首次轮次、当前状态（`open` / `fixed-待复核` / `disputed` / `已裁决`），只列未闭合条目。
 
-正文末尾单独一行放结论标记，供机器判断：
+正文**最后一行非空文本**必须为独立结论标记（不得包在代码围栏内，不得缩进或引用，其后不得再附正文，且 `BASE` 与 `HEAD` 必须使用**完整 40 位十六进制 SHA**，门禁与预检脚本只解析此行并要求精确匹配当前 HEAD）：
 
 ```text
-PR-REVIEW: ROUND <n> BASE <base-sha> HEAD <head-sha> PASS
-PR-REVIEW: ROUND <n> BASE <base-sha> HEAD <head-sha> BLOCKED
+PR-REVIEW: ROUND <n> BASE <40-char-base-sha> HEAD <40-char-head-sha> PASS
+PR-REVIEW: ROUND <n> BASE <40-char-base-sha> HEAD <40-char-head-sha> BLOCKED
 ```
 
 发表前再次核对远端 HEAD，若已变化，停止发表并告知实现方。发到 PR 的命令为 `gh pr review <n> --comment --body-file <正文文件>`，可定位的 Blocking 写明文件与行号。

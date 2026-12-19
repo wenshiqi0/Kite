@@ -22,9 +22,10 @@ from typing import Any, Iterator, NamedTuple
 STATUS_CONTEXT = "pr-review-gate"
 TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 MARKER_RE = re.compile(
-    r"^PR-REVIEW:\s+ROUND\s+(\d+)\s+BASE\s+([0-9a-f]{7,40})\s+HEAD\s+([0-9a-f]{7,40})\s+(PASS|BLOCKED)\s*$",
-    re.MULTILINE,
+    r"^PR-REVIEW:[ \t]+ROUND[ \t]+(\d+)[ \t]+BASE[ \t]+([0-9a-fA-F]{40})[ \t]+HEAD[ \t]+([0-9a-fA-F]{40})[ \t]+(PASS|BLOCKED)[ \t]*$",
+    re.ASCII,
 )
 
 
@@ -53,16 +54,42 @@ class Marker(NamedTuple):
     verdict: str
 
 
+def _final_marker_match(body: str) -> re.Match[str] | None:
+    lines = re.split(r"\r?\n", body)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return None
+    fence_char: str | None = None
+    fence_len = 0
+    for line in lines[:-1]:
+        if fence_char is None:
+            opened = FENCE_OPEN_RE.match(line)
+            if opened:
+                delim, info = opened.groups()
+                if delim[0] == "`" and "`" in info:
+                    continue
+                fence_char, fence_len = delim[0], len(delim)
+        else:
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                fence_char, fence_len = None, 0
+    if fence_char is not None:
+        return None
+    return MARKER_RE.match(lines[-1])
+
+
 def review_markers(entries: list[dict[str, Any]]) -> Iterator[Marker]:
     for entry in entries:
         if not isinstance(entry, dict) or str(entry.get("state") or "").upper() in {"DISMISSED", "PENDING"}:
             continue
         if not is_trusted_author(entry):
             continue
+        match = _final_marker_match(str(entry.get("body") or ""))
+        if not match:
+            continue
         ts = str(entry.get("submitted_at") or entry.get("updated_at") or entry.get("created_at") or "")
-        for match in MARKER_RE.finditer(str(entry.get("body") or "")):
-            number, base, head, verdict = match.groups()
-            yield Marker(int(number), ts, base.lower(), head.lower(), verdict)
+        number, base, head, verdict = match.groups()
+        yield Marker(int(number), ts, base.lower(), head.lower(), verdict)
 
 
 def human_decisions(head_sha: str, pr_author: str, reviews: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
@@ -109,12 +136,13 @@ def evaluate_gate(
     if changes_requested_by:
         return "failure", f"Changes requested by @{changes_requested_by[-1]} for {sha7}"
 
-    # 1. Find latest valid PR-REVIEW marker matching head_sha across active trusted reviews and comments.
+    # 1. Find latest valid PR-REVIEW marker matching exact 40-char head_sha across active trusted reviews/comments.
     latest_marker = None
+    target_head = head_sha.lower()
     for marker in review_markers(reviews + comments):
         if marker.round < 1:
             continue
-        if head_sha.lower().startswith(marker.head) and (latest_marker is None or marker[:2] >= latest_marker[:2]):
+        if marker.head == target_head and (latest_marker is None or marker[:2] >= latest_marker[:2]):
             latest_marker = marker
 
     if latest_marker is not None and latest_marker.verdict == "PASS":

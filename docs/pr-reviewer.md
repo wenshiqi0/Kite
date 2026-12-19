@@ -21,11 +21,11 @@
 
 ## 结论
 
-使用中文输出（代码标识符、路径、配置 key、model id 与协议名用英文）。正文末尾单独一行放结论标记，供机器判断：
+使用中文输出（代码标识符、路径、配置 key、model id 与协议名用英文）。正文**最后一行非空文本**必须为独立结论标记（不得包在代码围栏内，其后不得再附正文，`BASE` 与 `HEAD` 必须使用**完整 40 位十六进制 SHA**），供机器判断：
 
 ```text
-PR-REVIEW: ROUND <n> BASE <base-sha> HEAD <head-sha> PASS
-PR-REVIEW: ROUND <n> BASE <base-sha> HEAD <head-sha> BLOCKED
+PR-REVIEW: ROUND <n> BASE <40-char-base-sha> HEAD <40-char-head-sha> PASS
+PR-REVIEW: ROUND <n> BASE <40-char-base-sha> HEAD <40-char-head-sha> BLOCKED
 ```
 
 PR 模式下仅当远端 HEAD 仍等于受审版本才发表；已漂移时停止并告知实现方，禁止自行重开一轮。
