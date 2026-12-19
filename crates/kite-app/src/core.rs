@@ -558,6 +558,8 @@ pub struct AppCore {
     post_snapshot_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     #[cfg(test)]
     watcher_close_exit_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    #[cfg(test)]
+    pre_spawn_watcher_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     uploads: Mutex<BTreeMap<AgentKey, Vec<Upload>>>,
     skill_drafts: Mutex<BTreeMap<AgentKey, SkillDraft>>,
     session_book: Arc<Mutex<SessionBook>>,
@@ -751,6 +753,8 @@ impl AppCore {
             post_snapshot_hook: Mutex::new(None),
             #[cfg(test)]
             watcher_close_exit_hook: Mutex::new(None),
+            #[cfg(test)]
+            pre_spawn_watcher_hook: Mutex::new(None),
             uploads: Mutex::new(BTreeMap::new()),
             skill_drafts: Mutex::new(BTreeMap::new()),
             session_book: base.map(|b| b.session_book.clone()).unwrap_or_default(),
@@ -2160,8 +2164,7 @@ impl AppCore {
                 .is_some_and(|current| Arc::ptr_eq(current, &client));
             let mut retired = self.prune_closed_chat_clients(&mut clients);
             let _ = observer.borrow_and_update();
-            let (runtime, observed_closed) = observer.snapshot();
-            let closed = observed_closed || client.is_closed();
+            let (runtime, closed) = observer.snapshot();
             let valid_target = self.generation.load(Ordering::SeqCst) == generation
                 && !c.ssh.is_closed()
                 && self.chat_invalidation_epoch(&key) == started_epoch
@@ -2225,7 +2228,12 @@ impl AppCore {
                         // watcher is still unwinding (`!job.is_finished()`).
                         let _ = observer.borrow_and_update();
                         let (fresh_runtime, fresh_closed) = observer.snapshot();
-                        let fresh_closed = fresh_closed || client.is_closed();
+                        #[cfg(test)]
+                        if !fresh_closed
+                            && let Some(hook) = lock(&self.pre_spawn_watcher_hook).take()
+                        {
+                            hook();
+                        }
                         if fresh_closed {
                             closed_during_commit = true;
                             if bound(live)

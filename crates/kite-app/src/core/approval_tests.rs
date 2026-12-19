@@ -3577,6 +3577,154 @@ async fn idle_eof_with_existing_watcher_before_update_live_never_restores_ready(
     fixture.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn responding_eof_after_state_snapshot_before_watcher_spawn_delivers_failed_and_clears_ready()
+{
+    let t1 = "11111111-1111-1111-1111-111111111111";
+    let fixture = MultiProxyFixture::start(&[t1]).await;
+    let core = &fixture.core;
+    let agent = MultiProxyFixture::make_agent(t1);
+    let conversation = ConversationKey::new("pool-host", &agent.terminal_id);
+    let key = AgentKey::new("pool-host", &agent);
+
+    core.select(Some(conversation.clone()), |s| {
+        s.selected_host = Some("pool-host".into());
+        s.agents = vec![agent.clone()];
+    });
+    core.update_live(&conversation, |live| {
+        live.publish_conversation(
+            vec![Arc::new(Item::new(
+                "u-1".into(),
+                Role::User,
+                vec![Block::Text("hello".into())],
+            ))],
+            true,
+        );
+    });
+    core.refresh_composer(&fixture.connection, &conversation, &agent, 0)
+        .await;
+
+    // Drive client into Responding with a streamed assistant delta.
+    for event in [
+        json!({"method":"turn/started","params":{"threadId":t1,"turn":{"id":"turn-live"}}}),
+        json!({"method":"item/started","params":{"threadId":t1,"turnId":"turn-live","item":{"id":"msg-live","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":t1,"turnId":"turn-live","itemId":"msg-live","delta":"Streaming..."}}),
+    ] {
+        fixture.push_server_event(t1, event).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snapshot = core.snapshot();
+        if snapshot.response_activity == ResponseActivity::Responding
+            && snapshot
+                .conversation
+                .iter()
+                .any(|m| m.id == "msg-live" && m.text() == "Streaming...")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "streamed delta was not published"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Remove the existing watcher so `refresh_composer` must spawn a fresh `watch_client_runtime`
+    // using the SAME `observer` whose `borrow_and_update()` ran right before `observer.snapshot()`.
+    let client_ref = core
+        .chat_clients
+        .lock()
+        .await
+        .get(&key)
+        .cloned()
+        .expect("client present");
+    let test_obs = client_ref.observer();
+    let wake = core
+        .read_live(&conversation, |live| live.history_wake.clone())
+        .unwrap();
+    core.update_live(&conversation, |live| {
+        if let Some(job) = live.runtime_job.take() {
+            job.abort();
+        }
+        live.runtime_client_id = None;
+        live.composer.ready = false;
+    });
+    let notified = wake.notified();
+    tokio::pin!(notified);
+
+    // Pause `refresh_composer` AFTER `observer.borrow_and_update()` + `observer.snapshot()`
+    // observes `(Responding, fresh_closed = false)` and BEFORE spawning `watch_client_runtime`.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::sync_channel(1);
+    *lock(&core.pre_spawn_watcher_hook) = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = proceed_rx.recv();
+    }));
+
+    let refresh_task = {
+        let core = core.clone();
+        let conn = fixture.connection.clone();
+        let conv = conversation.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            core.refresh_composer(&conn, &conv, &agent, 0).await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("refresh_composer did not reach pre-spawn hook")
+        .unwrap();
+
+    // Server sends EOF and `reader` sets BOTH `ObservedRuntime.closed = true` AND `rx_closed = true`
+    // BEFORE `refresh_composer` spawns `watch_client_runtime`.
+    fixture.close_proxy_from_server(t1).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !(test_obs.snapshot().1 && client_ref.is_closed()) {
+        assert!(
+            Instant::now() < deadline,
+            "reader did not complete EOF teardown before watcher spawn"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(client_ref);
+
+    // Release `refresh_composer` to spawn `watch_client_runtime` with the pre-EOF `observer`:
+    // the spawned watcher must wake immediately, transition Responding -> Failed, clear streamed
+    // message, clear `composer.ready = false`, and wake `history_wake`.
+    proceed_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), refresh_task)
+        .await
+        .expect("refresh_composer did not complete")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), notified)
+        .await
+        .expect("spawned watcher did not trigger history_wake after pre-spawn EOF");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snapshot = core.snapshot();
+        if snapshot.response_activity == ResponseActivity::Failed
+            && !snapshot.composer.ready
+            && snapshot.conversation.len() == 1
+            && snapshot.composer.details.contains("chat connection closed")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "spawned watcher did not deliver terminal Failed + ready=false: activity={:?}, ready={}, len={}, details={:?}",
+            snapshot.response_activity,
+            snapshot.composer.ready,
+            snapshot.conversation.len(),
+            snapshot.composer.details
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fixture.wait_open_proxies(0).await;
+    fixture.stop().await;
+}
+
 #[tokio::test]
 async fn superseded_client_aborts_before_chat_selection_and_never_clobbers_uninitialized_replacement()
  {
