@@ -250,6 +250,14 @@ class PrReviewGateTests(unittest.TestCase):
             f"<menu><li>a\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<table><caption>Cap\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<a><p>x</a>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<my-box><p>x</my-box>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            # Round 7 B-11: ordinary inline end tags MUST NOT cross over a special `<p>` across paragraphs.
+            *(
+                f"<{tag}>\n\nx</{tag}>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS"
+                for tag in ("span", "ruby", "mark", "sub", "sup", "time", "abbr", "q", "samp", "code", "em")
+            ),
+            f"<ruby>字<rt>zi<p>oops</ruby>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"hi <span>\n\nx</span>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             # Non-blank trailing Unicode NBSP / form-feed lines are NOT CommonMark blank lines.
             f"PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS\n\u00a0",
             f"PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS\n\x0c",
@@ -299,6 +307,7 @@ class PrReviewGateTests(unittest.TestCase):
             f"<textarea>\n```text\n</textarea>\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"<details>\n<summary>Logs</summary>\n\n```text\nlog\n```\n\n</details>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"<details>\n<summary>Logs</summary>\nlog\n</details>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<details><summary>Logs</summary><p>x</details>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"<div>x</div>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"hi <code>x</code>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"<ul><li>a</ul>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",

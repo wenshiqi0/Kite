@@ -57,7 +57,7 @@ CONTAINER_OPTIONAL_CHILDREN: dict[str, frozenset[str]] = {
     "menu": frozenset({"li", "p"}),
     "dl": frozenset({"dt", "dd", "p"}),
     "div": frozenset({"dd", "p"}),
-    "ruby": frozenset({"rt", "rp", "p"}),
+    "ruby": frozenset({"rt", "rp"}),
     "select": frozenset({"option", "optgroup"}),
     "optgroup": frozenset({"option"}),
     "datalist": frozenset({"option"}),
@@ -87,10 +87,13 @@ SIBLING_OPTIONAL_CLOSERS: dict[str, frozenset[str]] = {
     "td": frozenset({"caption", "colgroup", "td", "th"}),
     "th": frozenset({"caption", "colgroup", "td", "th"}),
 }
-# WHATWG HTML §13.1.2.4 exception: closing these elements does NOT implicitly close a child `<p>`.
-P_NO_IMPLICIT_CLOSE_PARENTS = frozenset({
-    "a", "audio", "del", "ins", "map", "noscript", "video",
-})
+# WHATWG HTML §13.2.6.4.7: only HTML5 special block/container end tags may implicitly close an
+# open child `<p>`. Ordinary inline end tags (e.g. `span`, `ruby`, `mark`, `code`, `a`) MUST NOT
+# cross over a special `<p>` element to close an outer inline tag.
+BLOCK_CONTAINER_CLOSES_P = (
+    (BLOCK_CLOSES_P_TAGS - {"p", "hr"})
+    | {"li", "dd", "dt", "td", "th", "caption", "thead", "tbody", "tfoot", "tr", "summary"}
+)
 BUN_VERIFY_TIMEOUT_SECS = 15
 
 # Verify candidate Markdown bodies in a single Bun invocation using Bun's native CommonMark/GFM
@@ -343,7 +346,7 @@ class _FinalParagraphParser(HTMLParser):
             self.open_tags.pop()
             return
         optional_children = CONTAINER_OPTIONAL_CHILDREN.get(t)
-        if optional_children is None and t != "p" and t not in P_NO_IMPLICIT_CLOSE_PARENTS and "-" not in t:
+        if optional_children is None and t in BLOCK_CONTAINER_CLOSES_P:
             optional_children = frozenset({"p"})
         if optional_children:
             idx = len(self.open_tags) - 1

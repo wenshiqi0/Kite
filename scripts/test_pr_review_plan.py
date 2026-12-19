@@ -212,6 +212,10 @@ class ReviewPlanTests(unittest.TestCase):
             f"<select><option>a\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"<menu><li>a\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"<table><caption>Cap\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            *(
+                f"<{tag}>\n\nx</{tag}>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS"
+                for tag in ("span", "ruby", "mark", "sub", "sup", "time", "abbr", "q", "samp")
+            ),
         ):
             with self.subTest(rejected=body):
                 swallowed_pass = {
@@ -228,6 +232,7 @@ class ReviewPlanTests(unittest.TestCase):
             f"review\n2. example\n   ~~~\nbody\n   ~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
             f'<img src="x">\n~~~\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
             f"<details>\n<summary>Logs</summary>\nlog\n</details>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f"<details><summary>Logs</summary><p>x</details>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
             f"<div>x</div>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
             f"hi <code>x</code>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
             f"<ul><li>a</ul>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
