@@ -208,6 +208,10 @@ class ReviewPlanTests(unittest.TestCase):
             f"<div>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"<span>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"hi <code>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"<ruby>字<rt>zi\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"<select><option>a\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"<menu><li>a\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"<table><caption>Cap\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
         ):
             with self.subTest(rejected=body):
                 swallowed_pass = {
@@ -218,8 +222,8 @@ class ReviewPlanTests(unittest.TestCase):
                 r = self.plan(comments=[swallowed_pass])
                 self.assertEqual(("preview", "full", 1), (r["action"], r["scope"], r["round"]))
 
-        # Closed top-level fence, closed HTML containers, or HTML type-7 void block followed by blank line
-        # MUST be recognized as reviewed.
+        # Closed top-level fence, closed HTML containers (incl. WHATWG optional end tags), or HTML
+        # type-7 void block followed by blank line MUST be recognized as reviewed.
         for body in (
             f"review\n2. example\n   ~~~\nbody\n   ~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
             f'<img src="x">\n~~~\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
@@ -227,6 +231,14 @@ class ReviewPlanTests(unittest.TestCase):
             f"<div>x</div>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
             f"hi <code>x</code>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
             f"<ul><li>a</ul>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f"<ruby>字<rt>zi</ruby>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f"<ruby>字<rp>(<rt>zi<rp>)</ruby>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f"<select><option>a<option>b</select>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f'<select><optgroup label="g"><option>a<hr><option>b</select>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f"<datalist><option>a<option>b</datalist>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f"<menu><li>a<li>b</menu>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f"<table><caption>Cap<tr><td>a</table>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f"<table><colgroup><col><tr><td>a</table>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
         ):
             with self.subTest(accepted=body):
                 valid_blocked = {

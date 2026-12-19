@@ -44,32 +44,53 @@ RAWTEXT_HTML_TAGS = frozenset({
     "iframe", "noembed", "noscript", "plaintext",
 })
 BLOCK_CLOSES_P_TAGS = frozenset({
-    "address", "article", "aside", "blockquote", "dd", "details", "dialog",
-    "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
-    "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "main", "menu",
-    "nav", "ol", "p", "pre", "search", "section", "table", "ul",
+    "address", "article", "aside", "blockquote", "details", "dialog", "div", "dl",
+    "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4",
+    "h5", "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre",
+    "search", "section", "table", "ul",
 })
+# WHATWG HTML §13.1.2.4 optional end tags: parent elements whose end tag implicitly closes
+# omitted child end tags (never unwinding non-optional tags such as `div`/`details`/`span`/`code`).
 CONTAINER_OPTIONAL_CHILDREN: dict[str, frozenset[str]] = {
-    "ul": frozenset({"li"}),
-    "ol": frozenset({"li"}),
-    "dl": frozenset({"dt", "dd"}),
-    "table": frozenset({"colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
-    "thead": frozenset({"tr", "td", "th"}),
-    "tbody": frozenset({"tr", "td", "th"}),
-    "tfoot": frozenset({"tr", "td", "th"}),
-    "tr": frozenset({"td", "th"}),
+    "ul": frozenset({"li", "p"}),
+    "ol": frozenset({"li", "p"}),
+    "menu": frozenset({"li", "p"}),
+    "dl": frozenset({"dt", "dd", "p"}),
+    "div": frozenset({"dd", "p"}),
+    "ruby": frozenset({"rt", "rp", "p"}),
+    "select": frozenset({"option", "optgroup"}),
+    "optgroup": frozenset({"option"}),
+    "datalist": frozenset({"option"}),
+    "table": frozenset({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th", "p"}),
+    "thead": frozenset({"tr", "td", "th", "p"}),
+    "tbody": frozenset({"tr", "td", "th", "p"}),
+    "tfoot": frozenset({"tr", "td", "th", "p"}),
+    "tr": frozenset({"td", "th", "p"}),
 }
+# WHATWG HTML §13.1.2.4 sibling/following start tags that implicitly close prior optional tags.
 SIBLING_OPTIONAL_CLOSERS: dict[str, frozenset[str]] = {
     "li": frozenset({"li"}),
     "dt": frozenset({"dt", "dd"}),
     "dd": frozenset({"dt", "dd"}),
-    "td": frozenset({"td", "th"}),
-    "th": frozenset({"td", "th"}),
-    "tr": frozenset({"td", "th", "tr"}),
-    "thead": frozenset({"colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
-    "tbody": frozenset({"colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
-    "tfoot": frozenset({"colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
+    "rt": frozenset({"rt", "rp"}),
+    "rp": frozenset({"rt", "rp"}),
+    "option": frozenset({"option"}),
+    "optgroup": frozenset({"option", "optgroup"}),
+    "hr": frozenset({"option", "optgroup"}),
+    "caption": frozenset({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
+    "col": frozenset({"caption"}),
+    "colgroup": frozenset({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
+    "thead": frozenset({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
+    "tbody": frozenset({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
+    "tfoot": frozenset({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
+    "tr": frozenset({"caption", "colgroup", "tr", "td", "th"}),
+    "td": frozenset({"caption", "colgroup", "td", "th"}),
+    "th": frozenset({"caption", "colgroup", "td", "th"}),
 }
+# WHATWG HTML §13.1.2.4 exception: closing these elements does NOT implicitly close a child `<p>`.
+P_NO_IMPLICIT_CLOSE_PARENTS = frozenset({
+    "a", "audio", "del", "ins", "map", "noscript", "video",
+})
 BUN_VERIFY_TIMEOUT_SECS = 15
 
 # Verify candidate Markdown bodies in a single Bun invocation using Bun's native CommonMark/GFM
@@ -218,12 +239,38 @@ class _FinalParagraphParser(HTMLParser):
         self.direct_chunks: list[str] = []
         self.last_top_p_valid = False
 
+    def _unwind_optional_before_starttag(self, t: str) -> None:
+        # WHATWG §13.1.2.4: `<colgroup>` closes before any start tag other than `col` or `template`.
+        if self.open_tags and self.open_tags[-1] == "colgroup" and t not in {"col", "template"}:
+            self.open_tags.pop()
+        if t in BLOCK_CLOSES_P_TAGS:
+            if self.in_top_p:
+                # Close only the top-level `<p>` at index 0; any unclosed inline tags remain on
+                # `open_tags` so subsequent `<p>` elements cannot pass as unenclosed top-level blocks.
+                if self.open_tags and self.open_tags[0] == "p":
+                    self.open_tags.pop(0)
+                self.in_top_p = False
+                self.last_top_p_valid = False
+            elif self.open_tags and self.open_tags[-1] == "p":
+                self.open_tags.pop()
+        closable = SIBLING_OPTIONAL_CLOSERS.get(t)
+        if closable:
+            while self.open_tags:
+                if self.open_tags[-1] in closable:
+                    self.open_tags.pop()
+                elif len(self.open_tags) >= 2 and self.open_tags[-1] == "p" and self.open_tags[-2] in closable:
+                    self.open_tags.pop()
+                    self.open_tags.pop()
+                else:
+                    break
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         if self.rawtext_tag is not None:
             return
         was_line_start = self.at_line_start
         self.at_line_start = False
+        self._unwind_optional_before_starttag(t)
         if t in VOID_HTML_TAGS:
             if self.in_top_p and self.open_tags == ["p"] and t == "br":
                 self.direct_chunks.append("\n")
@@ -239,24 +286,11 @@ class _FinalParagraphParser(HTMLParser):
             return
         if not self.in_top_p:
             self.last_top_p_valid = False
-            auto_close = SIBLING_OPTIONAL_CLOSERS.get(t)
-            if auto_close:
-                while self.open_tags and self.open_tags[-1] in auto_close:
-                    self.open_tags.pop()
             if t == "p" and not attrs and was_line_start and not self.open_tags:
                 self.open_tags.append("p")
                 self.in_top_p = True
                 self.direct_chunks = []
                 return
-            self.open_tags.append(t)
-            return
-        if t in BLOCK_CLOSES_P_TAGS:
-            # Close only the top-level `<p>` at index 0; any unclosed inline tags remain on
-            # `open_tags` so subsequent `<p>` elements cannot pass as unenclosed top-level blocks.
-            if self.open_tags and self.open_tags[0] == "p":
-                self.open_tags.pop(0)
-            self.in_top_p = False
-            self.last_top_p_valid = False
             self.open_tags.append(t)
             return
         self.open_tags.append(t)
@@ -268,6 +302,7 @@ class _FinalParagraphParser(HTMLParser):
         t = tag.lower()
         if t in VOID_HTML_TAGS:
             self.at_line_start = False
+            self._unwind_optional_before_starttag(t)
             if self.in_top_p and self.open_tags == ["p"] and t == "br":
                 self.direct_chunks.append("\n")
             elif not self.in_top_p:
@@ -308,10 +343,8 @@ class _FinalParagraphParser(HTMLParser):
             self.open_tags.pop()
             return
         optional_children = CONTAINER_OPTIONAL_CHILDREN.get(t)
-        if optional_children is None and t in BLOCK_CLOSES_P_TAGS and t != "p":
+        if optional_children is None and t != "p" and t not in P_NO_IMPLICIT_CLOSE_PARENTS and "-" not in t:
             optional_children = frozenset({"p"})
-        elif optional_children is not None:
-            optional_children = optional_children | frozenset({"p"})
         if optional_children:
             idx = len(self.open_tags) - 1
             while idx >= 0 and self.open_tags[idx] in optional_children:
@@ -337,6 +370,8 @@ class _FinalParagraphParser(HTMLParser):
             return
         if data:
             self.at_line_start = data.endswith(("\n", "\r"))
+        if self.open_tags and self.open_tags[-1] == "colgroup" and data.strip(" \t\r\n\f"):
+            self.open_tags.pop()
         if self.in_top_p and self.open_tags == ["p"]:
             self.direct_chunks.append(data)
         elif not self.in_top_p and data.strip():

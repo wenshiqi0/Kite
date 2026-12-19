@@ -236,7 +236,7 @@ class PrReviewGateTests(unittest.TestCase):
             f"hi <p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
             f"`inline\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS`",
             f"**bold\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS**",
-            # Unclosed outer HTML containers across paragraphs MUST NOT wrap a valid PASS (Round 5 B-6).
+            # Unclosed outer HTML containers across paragraphs MUST NOT wrap a valid PASS (Round 5 B-6 + Round 6 B-10).
             f"<details>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<details>\n<summary>Logs</summary>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<code>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
@@ -245,6 +245,11 @@ class PrReviewGateTests(unittest.TestCase):
             f"hi <code>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f'hi <span style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
             f"hi <span style=\"display:none\"><p>x</p>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<ruby>字<rt>zi\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<select><option>a\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<menu><li>a\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<table><caption>Cap\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<a><p>x</a>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             # Non-blank trailing Unicode NBSP / form-feed lines are NOT CommonMark blank lines.
             f"PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS\n\u00a0",
             f"PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS\n\x0c",
@@ -297,7 +302,21 @@ class PrReviewGateTests(unittest.TestCase):
             f"<div>x</div>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"hi <code>x</code>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"<ul><li>a</ul>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<ul><li><p>a<li>b</ul>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<menu><li>a<li>b</menu>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<dl><dt>k<dd>v</dl>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<dl><div><dt>k<dd>v</div></dl>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<ruby>字<rt>zi</ruby>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<ruby>字<rp>(<rt>zi<rp>)</ruby>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<select><option>a<option>b</select>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f'<select><optgroup label="g"><option>a<hr><option>b</select>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            f"<datalist><option>a<option>b</datalist>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"<table><tr><td>a<td>b</table>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<table><caption>Cap<tr><td>a</table>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<table><colgroup><col><tr><td>a</table>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<table><colgroup><col><template><col></template><tbody><tr><td>a</table>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<p>intro\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<p>intro<hr>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             # CommonMark §2.1 bare CR line ending.
             f"review\rPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             # Plain math `<`/`>`, closed inline HTML, void `<img />`, autolinks, and hard line breaks before marker.
