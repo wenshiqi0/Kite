@@ -52,4 +52,5 @@
   2. **协议与夹具验收**：进程内 SSH/模型/ACP 夹具回归。
   3. **真实模型与主机联调**：真实 provider owner、真实工具输出（不以模型自述代替真实工具返回）与真实断线恢复。
   4. **原生设备与正式包验证**：真实设备/受控 UI 帧稳定性、实际视频解码呈现、输入到达以及由 GitHub 标签 CI 产出的正式 Release 包。
+- **独立 PR 评审与机械门禁**：Ready 且适用本地验证完成后，实现方**必须**运行 [scripts/pr_review_plan.py](../../scripts/pr_review_plan.py) 预检并在 `--claim` 返回 `dispatch` 后派出一名全新上下文的[独立评审者](../pr-reviewer.md)，单 PR 同时最多一名评审者、禁止嵌套派发、跨 HEAD 自动最多两轮；默认模型固定为 `gpt-6.3-astra`（`medium`），除非该档不可用且用户明确同意本轮替代档位。额外轮次须取得用户针对具体轮次与 HEAD 的明确授权。合并前当前 HEAD 须通过 [.github/workflows/pr-review-gate.yml](../../.github/workflows/pr-review-gate.yml)（仅接受非 Bot 且 `author_association` 属于 `OWNER` / `MEMBER` / `COLLABORATOR` 的有效 `PR-REVIEW` PASS 标记或非作者可信真人 `APPROVED`，且无有效 `CHANGES_REQUESTED`）。细则与用量预警见 [docs/pr-review-loop.md](../pr-review-loop.md)。
 - **发布交付纪律**：正式版 `vX.Y.Z` 与预发布版 `vX.Y.Z-alpha.N` 必须由 GitHub `Publish Release` 标签 CI 构建并发布至 GitHub Release；签名材料、设备私钥、串流私密凭据与 token 严禁进入源码、附件或日志。详见 [docs/releases.md](../releases.md)。

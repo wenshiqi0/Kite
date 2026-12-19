@@ -11,3 +11,8 @@
 - Android CI 在 main / PR 构建 Release 变体；PR 只生成未签名校验包，不获得签名密钥。标签 CI 同时验证 Android/Linux、Windows 和 Mac 客户端及安装包，通过后将全部产物发布到同一 GitHub Release；对用户交付包以该 Release 附件为准。Mac 采用预构建应用加本机固定证书安装入口时，必须明确本机签名与未公证的边界，不得把 ad hoc 应用直接描述为可运行的正式安装版。
 
 工程架构遵循 [SPEC.md](SPEC.md)（分模块规范见 `docs/spec/`，独立设计提案见 [rfcs/](rfcs/README.md)），发布方法见 [docs/releases.md](docs/releases.md)。
+
+## 所有 PR 的独立评审
+
+- 仅实现方负责派发。草稿、依赖未定和正在修复时先不审。Ready 且适用本地验证完成后，按 [独立评审流程](docs/pr-review-loop.md) 运行 `python3 scripts/pr_review_plan.py <PR号> --claim`。仅 `action=dispatch` 时通过 `kite acp` / `kite_session_spawn` 派出一名使用全新上下文的[独立评审者](docs/pr-reviewer.md)。默认使用 `gpt-6.3-astra`（`medium`，禁止继承 `max`），换档须按评审规范先征得用户确认。已是评审者则直接执行，禁止嵌套派发。
+- 每个 PR 自动最多两轮。首轮检查合并基点到当前 HEAD 的完整 diff，后续按增量或专项复核；按流程记录实际用量（单轮预警 15 万未缓存输入 / 1 万输出 token），达到轮次上限先汇报并交用户决定。合并须满足当前 HEAD 的可信独立 `PASS` 或非作者可信真人 `APPROVED` 及 [pr-review-gate](.github/workflows/pr-review-gate.yml) 通过；禁止自行追加轮次、重复全审或越过门禁。

@@ -10,6 +10,7 @@
 - [Implementation status and next stages](implementation-plan.md): delivered Android features, Herdr Core rollout, desktop nodes and multi-machine MCP.
 - [Development](development.md): source layout, Android / iOS builds and generated bindings.
 - [Testing](testing.md): offline checks, integration fixtures and acceptance boundaries.
+- [PR independent review and quota control](pr-review-loop.md): `gpt-6.3-astra` (`medium`) independent review loop, `pr_review_plan.py` preflight, [reviewer prompt](pr-reviewer.md) and `pr-review-gate` CI contract.
 - [Alpha releases](releases.md): CI, stable signing, version tags and GitHub prereleases.
 - [Product reference](product/2026-10-29/README.md): original chat / desktop mockups and confirmed interaction rules.
 - [Client design guidelines and color palette](spec/client-design.md) shared by Android, iOS, macOS, Windows and Linux.

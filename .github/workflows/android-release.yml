@@ -99,6 +99,9 @@ jobs:
       - name: Check Alpha publisher
         run: python3 -m unittest discover -s android/scripts -p 'test_*.py'
 
+      - name: Check PR review gate and dispatch contract
+        run: python3 -m unittest -v scripts/test_pr_review_gate.py scripts/test_pr_review_plan.py
+
       - name: Install pinned Bun
         run: curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14"
 

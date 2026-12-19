@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/pr_review_gate.py."""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pr_review_gate as gate  # noqa: E402
+
+
+HEAD = "5aae7f02113bb6e0a4a06e6b9c22fb55958c34c0"
+BASE = "fae30bf1aa77dc0c47994cf4bb09a0e5935aafba"
+OTHER = "3bd4b4b85a64ef6091a219e5cae8f172532fb370"
+OWNER = {"login": "alice", "type": "User"}
+REVIEWER = {"login": "bob", "type": "User"}
+STRANGER = {"login": "mallory", "type": "User"}
+BOT = {"login": "github-actions[bot]", "type": "Bot"}
+
+
+def trusted_review(
+    body: str = "",
+    *,
+    user: dict = OWNER,
+    association: str = "OWNER",
+    state: str = "COMMENTED",
+    commit_id: str = HEAD,
+    submitted_at: str = "2026-12-19T08:00:00Z",
+) -> dict:
+    return {
+        "user": user,
+        "author_association": association,
+        "state": state,
+        "commit_id": commit_id,
+        "body": body,
+        "submitted_at": submitted_at,
+    }
+
+
+def trusted_comment(
+    body: str,
+    *,
+    user: dict = OWNER,
+    association: str = "OWNER",
+    created_at: str = "2026-12-19T08:05:00Z",
+) -> dict:
+    return {
+        "user": user,
+        "author_association": association,
+        "body": body,
+        "created_at": created_at,
+    }
+
+
+class PrReviewGateTests(unittest.TestCase):
+    def test_missing_review_fails(self) -> None:
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=[], comments=[])
+        self.assertEqual(state, "failure")
+        self.assertIn("Missing PR-REVIEW PASS", desc)
+
+    def test_pass_marker_in_owner_review_succeeds(self) -> None:
+        reviews = [trusted_review(f"LGTM\n\nPR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS")]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "success")
+        self.assertIn("ROUND 1 PASS", desc)
+
+    def test_pass_marker_with_short_sha_in_comment_succeeds(self) -> None:
+        comments = [trusted_comment(f"range-diff equivalent\nPR-REVIEW: ROUND 2 BASE {BASE[:7]} HEAD {HEAD[:7]} PASS")]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=[], comments=comments)
+        self.assertEqual(state, "success")
+        self.assertIn("ROUND 2 PASS", desc)
+
+    def test_blocked_marker_fails_without_human_approval(self) -> None:
+        reviews = [trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} BLOCKED")]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "failure")
+        self.assertIn("BLOCKED", desc)
+
+    def test_human_approval_overrides_blocked_marker_for_user_ruling(self) -> None:
+        reviews = [
+            trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} BLOCKED", submitted_at="2026-12-19T08:00:00Z"),
+            trusted_review(user=REVIEWER, association="COLLABORATOR", state="APPROVED", submitted_at="2026-12-19T08:05:00Z"),
+        ]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "success")
+        self.assertIn("@bob", desc)
+
+    def test_dismissed_and_pending_reviews_are_ignored_for_markers(self) -> None:
+        reviews = [
+            trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS", state="DISMISSED"),
+            trusted_review(f"PR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS", state="PENDING", submitted_at="2026-12-19T08:01:00Z"),
+        ]
+        state, _ = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "failure")
+
+    def test_later_round_pass_overrides_earlier_blocked_on_same_head(self) -> None:
+        reviews = [
+            trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} BLOCKED", submitted_at="2026-12-19T08:00:00Z"),
+            trusted_review(f"PR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS", submitted_at="2026-12-19T08:10:00Z"),
+        ]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "success")
+        self.assertIn("ROUND 2 PASS", desc)
+
+    def test_stale_head_pass_does_not_satisfy_new_head(self) -> None:
+        reviews = [trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {OTHER} PASS")]
+        state, _ = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "failure")
+
+    def test_human_non_author_approved_review_on_head_succeeds(self) -> None:
+        reviews = [trusted_review(user=REVIEWER, association="MEMBER", state="APPROVED")]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "success")
+        self.assertIn("@bob", desc)
+
+    def test_bot_or_self_approval_does_not_satisfy_human_fallback(self) -> None:
+        for user, assoc in ((OWNER, "OWNER"), (BOT, "OWNER"), (BOT, "NONE")):
+            with self.subTest(user=user, assoc=assoc):
+                reviews = [trusted_review(user=user, association=assoc, state="APPROVED")]
+                state, _ = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+                self.assertEqual(state, "failure")
+
+    def test_human_changes_requested_blocks_fallback(self) -> None:
+        reviews = [
+            trusted_review(user=REVIEWER, association="COLLABORATOR", state="APPROVED"),
+            trusted_review(user=REVIEWER, association="COLLABORATOR", state="CHANGES_REQUESTED"),
+        ]
+        state, _ = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "failure")
+
+    def test_human_changes_requested_blocks_even_with_pass_marker(self) -> None:
+        reviews = [
+            trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS", submitted_at="2026-12-19T08:00:00Z"),
+            trusted_review(user=REVIEWER, association="COLLABORATOR", state="CHANGES_REQUESTED", submitted_at="2026-12-19T08:05:00Z"),
+        ]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "failure")
+        self.assertIn("@bob", desc)
+
+    def test_pass_marker_with_crlf_line_endings_succeeds(self) -> None:
+        reviews = [trusted_review(f"LGTM\r\nPR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS\r\n")]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "success")
+        self.assertIn("ROUND 1 PASS", desc)
+
+    def test_multi_digit_round_uses_numeric_order(self) -> None:
+        reviews = [
+            trusted_review(f"PR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED", submitted_at="2026-12-19T08:00:00Z"),
+            trusted_review(f"PR-REVIEW: ROUND 10 BASE {BASE} HEAD {HEAD} PASS", submitted_at="2026-12-19T08:10:00Z"),
+        ]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "success")
+        self.assertIn("ROUND 10 PASS", desc)
+
+    def test_later_round_blocked_overrides_earlier_pass_on_same_head(self) -> None:
+        reviews = [
+            trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS", submitted_at="2026-12-19T08:00:00Z"),
+            trusted_review(f"PR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED", submitted_at="2026-12-19T08:10:00Z"),
+        ]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "failure")
+        self.assertIn("ROUND 2 BLOCKED", desc)
+
+    def test_stale_commit_human_approval_does_not_satisfy_new_head(self) -> None:
+        reviews = [trusted_review(user=REVIEWER, association="COLLABORATOR", state="APPROVED", commit_id=OTHER)]
+        state, _ = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "failure")
+
+    def test_round_zero_marker_does_not_pass_gate(self) -> None:
+        reviews = [trusted_review(f"PR-REVIEW: ROUND 0 BASE {BASE} HEAD {HEAD} PASS")]
+        state, _ = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "failure")
+
+    def test_public_repo_untrusted_or_missing_association_cannot_spoof_pass(self) -> None:
+        for assoc in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN", "", None):
+            with self.subTest(assoc=assoc):
+                comment = {"user": STRANGER, "body": f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS"}
+                review = {"user": STRANGER, "commit_id": HEAD, "state": "APPROVED"}
+                if assoc is not None:
+                    comment["author_association"] = assoc
+                    review["author_association"] = assoc
+                state, _ = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=[review], comments=[comment])
+                self.assertEqual(state, "failure")
+
+    def test_public_repo_bot_cannot_spoof_marker(self) -> None:
+        for user in (
+            BOT,
+            {"login": "helper[BOT]", "type": "User"},
+            {"login": "bot-user", "type": "bot"},
+            {"login": "org-account", "type": "Organization"},
+            {"login": "ghost-import", "type": "Mannequin"},
+            {"login": "missing-type"},
+            {"login": "empty-type", "type": ""},
+        ):
+            with self.subTest(user=user):
+                comments = [trusted_comment(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS", user=user, association="OWNER")]
+                reviews = [trusted_review(user=user, association="OWNER", state="APPROVED")]
+                state, _ = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=comments)
+                self.assertEqual(state, "failure")
+
+    def test_dismissed_review_does_not_resurrect_superseded_approval_or_changes_requested(self) -> None:
+        # APPROVED -> CHANGES_REQUESTED (dismissed) must not resurrect stale APPROVED.
+        reviews_a = [
+            trusted_review(user=REVIEWER, association="COLLABORATOR", state="APPROVED", submitted_at="2026-12-19T08:00:00Z"),
+            trusted_review(user=REVIEWER, association="COLLABORATOR", state="DISMISSED", submitted_at="2026-12-19T08:05:00Z"),
+        ]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews_a, comments=[])
+        self.assertEqual(state, "failure")
+        self.assertIn("Missing PR-REVIEW PASS", desc)
+
+        # CHANGES_REQUESTED -> APPROVED (dismissed) must not resurrect stale CHANGES_REQUESTED.
+        reviews_b = [
+            trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS", submitted_at="2026-12-19T07:55:00Z"),
+            trusted_review(user=REVIEWER, association="COLLABORATOR", state="CHANGES_REQUESTED", submitted_at="2026-12-19T08:00:00Z"),
+            trusted_review(user=REVIEWER, association="COLLABORATOR", state="DISMISSED", submitted_at="2026-12-19T08:05:00Z"),
+        ]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews_b, comments=[])
+        self.assertEqual(state, "success")
+        self.assertIn("ROUND 1 PASS", desc)
+
+    def test_human_decisions_use_case_insensitive_login_keys(self) -> None:
+        reviews = [
+            trusted_review(user={"login": "Bob", "type": "User"}, association="COLLABORATOR", state="APPROVED"),
+            trusted_review(user={"login": "bob", "type": "User"}, association="COLLABORATOR", state="CHANGES_REQUESTED"),
+        ]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
+        self.assertEqual(state, "failure")
+        self.assertIn("@bob", desc)
+
+        reviews_dismissed = [
+            trusted_review(user={"login": "Bob", "type": "User"}, association="COLLABORATOR", state="APPROVED"),
+            trusted_review(user={"login": "bob", "type": "User"}, association="COLLABORATOR", state="DISMISSED"),
+        ]
+        state, _ = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews_dismissed, comments=[])
+        self.assertEqual(state, "failure")
+
+    def test_gh_api_json_flattens_paginated_slurp_pages(self) -> None:
+        cases = (
+            ('[[{"id": 1}], [{"id": 2}, {"id": 3}]]', [{"id": 1}, {"id": 2}, {"id": 3}]),
+            ('[[]]', []),
+            ('[[], [{"id": 7}], []]', [{"id": 7}]),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw), patch.object(gate.subprocess, "check_output", return_value=raw):
+                self.assertEqual(expected, gate.gh_api_json("repos/wenshiqi0/Kite/pulls/1/reviews?per_page=100", paginate=True))
+
+    def test_public_repo_untrusted_comment_or_review_cannot_poison_valid_pass(self) -> None:
+        reviews = [
+            trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS", submitted_at="2026-12-19T08:00:00Z"),
+            trusted_review(
+                f"PR-REVIEW: ROUND 99 BASE {BASE} HEAD {HEAD} BLOCKED",
+                user=STRANGER,
+                association="NONE",
+                state="CHANGES_REQUESTED",
+                submitted_at="2026-12-19T08:10:00Z",
+            ),
+        ]
+        comments = [
+            trusted_comment(
+                f"PR-REVIEW: ROUND 100 BASE {BASE} HEAD {HEAD} BLOCKED",
+                user=STRANGER,
+                association="CONTRIBUTOR",
+                created_at="2026-12-19T08:11:00Z",
+            ),
+        ]
+        state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=comments)
+        self.assertEqual(state, "success")
+        self.assertIn("ROUND 1 PASS", desc)
+
+    def test_main_skips_draft_closed_and_fork_prs_fail_closed(self) -> None:
+        env = {"GITHUB_REPOSITORY": "wenshiqi0/Kite", "PR_NUMBER": "42", "GITHUB_RUN_ID": "123"}
+        cases = (
+            {"state": "closed", "draft": False, "head": {"repo": {"full_name": "wenshiqi0/Kite"}, "sha": HEAD}},
+            {"state": "open", "draft": True, "head": {"repo": {"full_name": "wenshiqi0/Kite"}, "sha": HEAD}},
+            {"state": "open", "draft": False, "head": {"repo": {"full_name": "mallory/Kite"}, "sha": HEAD}},
+            {"state": "open", "draft": False, "head": {"repo": None, "sha": HEAD}},
+        )
+        for pr in cases:
+            with self.subTest(pr=pr), patch.dict(os.environ, env, clear=False), \
+                    patch.object(gate, "gh_api_json", return_value=pr), \
+                    patch.object(gate, "_post_status") as post:
+                self.assertEqual(0, gate.main())
+                post.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
