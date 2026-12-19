@@ -1103,7 +1103,12 @@ export class Owner {
       closeSync(fd);
     }
   }
-  private persistMessage(id: string, role: string, value: Json | undefined): ObjectValue[] {
+  private persistMessage(
+    id: string,
+    role: "user" | "assistant",
+    value: Json | undefined,
+    skillNames?: string[],
+  ): ObjectValue[] {
     const content = projectContent(value, this.pinnedCwd);
     if (content.length)
       this.record(id, {
@@ -1111,14 +1116,23 @@ export class Owner {
         role,
         content,
         _kite_content_fingerprint: contentFingerprint(value),
+        _kite_skill_names: skillNames,
       });
     return content;
   }
 
-  private message(role: string, value: Json | undefined, id: string = crypto.randomUUID()): void {
+  private userMessage(blocks: NativeBlock[], id: string = crypto.randomUUID()): void {
     this.flushStream();
-    const content = this.persistMessage(id, role, value);
-    if (role === "assistant" && content.length)
+    // Keep the original text and fingerprint. An empty list distinguishes a typed
+    // $name from legacy history that did not record the picker selection.
+    const names = blocks.flatMap((block) => (block.type === "skill" ? [block.name] : []));
+    this.persistMessage(id, "user", textContent(blocks), names);
+  }
+
+  private assistantMessage(value: Json | undefined, id: string = crypto.randomUUID()): void {
+    this.flushStream();
+    const content = this.persistMessage(id, "assistant", value);
+    if (content.length)
       this.notify("item/completed", {
         turnId: this.turn,
         item: { id, type: "agentMessage", text: textContent(content) },
@@ -1202,7 +1216,7 @@ export class Owner {
       const id = `${this.epoch}:${value.seq ?? crypto.randomUUID()}`;
       const content = optionalObject(data.message).content;
       if (typeof data.delta === "string") this.streamMessage(id, content, data.delta);
-      else this.message("assistant", content, id);
+      else this.assistantMessage(content, id);
       return;
     }
     this.flushStream();
@@ -1545,7 +1559,7 @@ export class Owner {
         if (this.closeController.signal.aborted || this.turn !== turn) return;
         markDelivered();
         this.flushStream();
-        if (output !== undefined) this.message("assistant", output);
+        if (output !== undefined) this.assistantMessage(output);
         const next = await this.serialize(() => {
           if (this.turn !== turn) return undefined;
           const pending = !this.cancelled ? this.queued[0] : undefined;
@@ -1878,7 +1892,6 @@ export class Owner {
     const efforts = row.supportedReasoningEfforts.map((e) => e.reasoningEffort);
     check(efforts.includes(effort) || (!efforts.length && !effort), "reasoning effort unavailable");
     const blocks = nativeInput(p.input, row, this.effectiveHasSkills),
-      prompt = textContent(blocks),
       settings =
         p.sessionSettings === undefined &&
         (p.model === undefined || p.model === null || p.model === "") &&
@@ -1909,7 +1922,7 @@ export class Owner {
         this.queuedDirty = false;
       }
       this.appends++;
-      this.message("user", prompt);
+      this.userMessage(blocks);
       return { turn: { id: this.turn, status: "inProgress" } };
     }
     if (this.native) {
@@ -1935,7 +1948,7 @@ export class Owner {
     try {
       this.state("working");
       this.stateDirty = undefined;
-      this.message("user", prompt, `${turn}:user`);
+      this.userMessage(blocks, `${turn}:user`);
     } catch (error) {
       this.finish(turn, "failed", { message: "Cannot persist harness input" });
       throw error;

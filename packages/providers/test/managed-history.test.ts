@@ -147,7 +147,7 @@ test("tool and user boundaries preserve order, failure and independent message i
     data: { message: { toolCallId: "tool", content: [{ type: "text", text: "ok" }] } },
   });
   update("after", "after", "two");
-  owner["message"]("user", "follow-up");
+  owner["userMessage"]([{ type: "text", text: "follow-up" }]);
   update("again", "again", "three");
   owner["finish"]("t", "failed");
   expect(lines().map((r) => object(r.payload).type)).toEqual([

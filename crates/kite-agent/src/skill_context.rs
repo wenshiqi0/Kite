@@ -98,6 +98,51 @@ pub(crate) fn selection_body<'a>(item: &'a Item, labels: &[SkillLabel]) -> Optio
         .then_some(body)
 }
 
+/// Managed owners keep the picker names beside the original prompt. Only an
+/// exact match may hide its first line, including the order of multiple skills.
+pub(crate) fn managed_selection(item: &mut Item, names: &serde_json::Value) {
+    let Some(names) = names.as_array().filter(|names| names.len() <= 22) else {
+        return;
+    };
+    let Some(labels) = names
+        .iter()
+        .map(|value| {
+            let name = value.as_str()?;
+            if name.is_empty()
+                || name.encode_utf16().count() > 256
+                || name.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return None;
+            }
+            Some(SkillLabel {
+                name: name.into(),
+                label: name.into(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    if selection_body(item, &labels).is_some() {
+        item.skill_labels = labels;
+    }
+}
+
+/// Older Antigravity owners recorded no selection. A bare dollar header
+/// alone is ambiguous. Require the actual Swarm tool for this opening prompt.
+pub(crate) fn recover_swarm(item: &mut Item, call_id: &str) {
+    if let Some(turn) = item.id.strip_suffix(":user")
+        && !turn.is_empty()
+        && call_id.split_once(':').is_some_and(|(id, _)| id == turn)
+        && matches!(selection_header(item), Some(("$swarm", _)))
+    {
+        item.skill_labels = vec![SkillLabel {
+            name: "swarm".into(),
+            label: "swarm".into(),
+        }];
+    }
+}
+
 fn context_names(block: &Block) -> Option<Vec<&str>> {
     match block {
         Block::Text(text) => Some(
@@ -246,6 +291,92 @@ mod tests {
             matches!(&blocks[1], Block::SkillContext { name, path, content }
             if name == "plugin:review" && path == "/skills/plugin:review/SKILL.md" && content.ends_with("检查修改。"))
         );
+    }
+
+    #[test]
+    fn managed_history_keeps_selected_skills_across_reload_without_rewriting_the_prompt() {
+        let prompt = "$swarm $review\n\n检查测试。预算 $100。";
+        let row = json!({"type":"response_item","id":"turn:user","payload":{
+            "type":"message","role":"user","content":[{"type":"text","text":prompt}],
+            "_kite_skill_names":["swarm","review"]
+        }});
+        for provider in ["antigravity", "pi"] {
+            let items = parse_history(provider, row.to_string().as_bytes());
+            let saved = serde_json::to_vec(&items[0]).unwrap();
+            let restored: Item = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(restored.text(), prompt);
+            assert_eq!(restored.preview_text(), "检查测试。预算 $100。");
+            assert_eq!(
+                restored.presentation().blocks,
+                [
+                    Block::SkillSelection {
+                        names: vec!["swarm".into(), "review".into()]
+                    },
+                    Block::Text("检查测试。预算 $100。".into()),
+                ]
+            );
+        }
+        for names in [
+            json!([]),
+            json!(["review", "swarm"]),
+            json!(["swarm", null]),
+            json!("swarm"),
+        ] {
+            let mut invalid = row.clone();
+            invalid["payload"]["_kite_skill_names"] = names;
+            let items = parse_history("antigravity", invalid.to_string().as_bytes());
+            assert_eq!(items[0].presentation().text(), prompt);
+            assert!(items[0].skill_labels.is_empty());
+        }
+    }
+
+    #[test]
+    fn old_antigravity_swarm_header_requires_a_matching_tool_in_the_same_turn() {
+        let prompt = "$swarm\n\n检查初始化耗时。";
+        let user = json!({"type":"response_item","id":"turn:user","payload":{
+            "type":"message","role":"user","content":[{"type":"text","text":prompt}]
+        }});
+        let call = |turn: &str, name: &str| {
+            json!({"type":"response_item","payload":{
+                "type":"function_call","call_id":format!("{turn}:call"),"name":name,"arguments":"{}"
+            }})
+        };
+        let swarm = call("turn", "Run swarm");
+        let data = format!("{user}\n{swarm}");
+        let items = parse_history("antigravity", data.as_bytes());
+        assert_eq!(items[0].text(), prompt);
+        assert_eq!(
+            items[0].presentation().blocks,
+            [
+                Block::SkillSelection {
+                    names: vec!["swarm".into()]
+                },
+                Block::Text("检查初始化耗时。".into()),
+            ]
+        );
+        assert_eq!(items[1].tool().unwrap().name, "Run swarm");
+        let mut typed = user.clone();
+        typed["payload"]["_kite_skill_names"] = json!([]);
+        for (provider, history) in [
+            ("pi", data),
+            ("antigravity", user.to_string()),
+            (
+                "antigravity",
+                format!("{user}\n{}", call("other", "Run swarm")),
+            ),
+            (
+                "antigravity",
+                format!("{user}\n{}", call("turn", "Run swarm_wait")),
+            ),
+            ("antigravity", format!("{typed}\n{swarm}")),
+        ] {
+            assert_eq!(
+                parse_history(provider, history.as_bytes())[0]
+                    .presentation()
+                    .text(),
+                prompt
+            );
+        }
     }
 
     #[test]

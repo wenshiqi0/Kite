@@ -139,6 +139,8 @@ test("Antigravity steers a running owner, keeps streaming and cancels the latest
       "assistant",
     ]);
     expect(new Set(messages.map((row) => row.id)).size).toBe(messages.length);
+    expect(object(messages[2]?.payload)._kite_skill_names).toEqual(["kite"]);
+    expect(object(messages[3]?.payload)._kite_skill_names).toBeUndefined();
     expect(history).toContain("Restored");
     expect(read("agy-fixture-methods").match(/^session\/list$/gm)).toHaveLength(1);
 
@@ -149,8 +151,35 @@ test("Antigravity steers a running owner, keeps streaming and cancels the latest
     await owner.request("turn/interrupt", { threadId, turnId: object(object(next).turn).id });
     await waitFor(() => status() === "cancelled");
     expect(read("agy-fixture-methods").match(/^session\/cancel$/gm)).toHaveLength(1);
-    await start("continue");
+    const prompt = "$swarm\n\ncheck startup";
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      input: [
+        { type: "text", text: prompt },
+        { type: "skill", name: "swarm", path: "/swarm" },
+      ],
+    });
     await waitFor(() => status() === "done");
+    await start(prompt);
+    await waitFor(() => status() === "done");
+    const projected = await historyProjection(
+      join(root, "history.jsonl"),
+      undefined,
+      undefined,
+      "antigravity",
+    );
+    const prompts = projected
+      .toString()
+      .split("\n")
+      .filter((line) => line.includes("$swarm"))
+      .map((line) => object(object(parse(line)).payload));
+    expect(prompts.map((p) => p._kite_skill_names)).toEqual([["swarm"], []]);
+    expect(prompts[0]?.content).toEqual([{ type: "text", text: prompt }]);
+    expect(prompts[0]?._kite_content_fingerprint).toBe(prompts[1]?._kite_content_fingerprint);
+    expect(prompts[0]).not.toHaveProperty("path");
+    expect(read("agy-fixture-prompts")).toContain(JSON.stringify("/swarm\n\ncheck startup"));
   } finally {
     owner.close();
     rmSync(root, { recursive: true, force: true });

@@ -37,7 +37,26 @@ impl LiveSession {
     /// Keep a bounded acknowledgement receipt so an already prepared history
     /// page cannot resurrect a local row or briefly erase its canonical echo.
     pub(super) fn publish_conversation(&mut self, mut proposed: Vec<ItemRef>, available: bool) {
-        proposed.retain(|m| !m.id.starts_with("local-"));
+        // A full backfill can replace cached rows after the pending receipts
+        // have expired. Keep picker labels only on the same unchanged prompt.
+        let labeled: std::collections::HashMap<_, _> = self
+            .base_conversation
+            .iter()
+            .filter(|m| !m.skill_labels.is_empty())
+            .map(|m| (m.id.as_str(), m))
+            .collect();
+        proposed.retain_mut(|m| {
+            if m.id.starts_with("local-") {
+                return false;
+            }
+            if m.role == Role::User
+                && let Some(old) = labeled.get(m.id.as_str())
+                && old.blocks == m.blocks
+            {
+                inherit_skill_labels(m, old);
+            }
+            true
+        });
         if !self.pending.is_empty() {
             let mut acknowledged: BTreeSet<_> = self
                 .pending
@@ -290,6 +309,44 @@ mod tests {
                 Block::Text("检查测试。".into()),
             ]
         );
+    }
+    #[test]
+    fn a_full_history_refresh_retains_cached_picker_labels_without_a_pending_receipt() {
+        let (core, _) = core();
+        let skills = [composer::skills::Skill {
+            name: "swarm".into(),
+            display_name: Some("Swarm".into()),
+            description: String::new(),
+            short_description: None,
+            path: "/swarm".into(),
+        }];
+        let raw = Item::new(
+            "turn:user".into(),
+            Role::User,
+            composer::prompt_blocks("检查耗时。", &[], &skills),
+        );
+        publish(
+            &core,
+            vec![Arc::new(raw.clone().with_selected_skills(&skills))],
+        );
+        let mut repeated = raw.clone();
+        repeated.id = "typed".into();
+        publish(&core, vec![Arc::new(raw.clone()), Arc::new(repeated)]);
+        let snapshot = core.snapshot();
+        assert_eq!(
+            snapshot.conversation[0].presentation().blocks,
+            [
+                Block::SkillSelection {
+                    names: vec!["Swarm".into()]
+                },
+                Block::Text("检查耗时。".into()),
+            ]
+        );
+        assert_eq!(snapshot.conversation[1].presentation().text(), raw.text());
+        let mut edited = raw;
+        edited.blocks = vec![Block::Text("$swarm\n\n别的内容".into())];
+        publish(&core, vec![Arc::new(edited)]);
+        assert!(core.snapshot().conversation[0].skill_labels.is_empty());
     }
     #[test]
     fn local_first_is_replaced_once_and_a_prepared_page_cannot_resurrect_it() {

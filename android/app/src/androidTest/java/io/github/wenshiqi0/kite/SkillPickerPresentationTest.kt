@@ -23,11 +23,14 @@ import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.wenshiqi0.kite.core.ChatSkillInfo
 import io.github.wenshiqi0.kite.core.BlockInfo
+import io.github.wenshiqi0.kite.core.ConversationDeltaInfo
+import io.github.wenshiqi0.kite.core.ConversationEditInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ItemRole
 import io.github.wenshiqi0.kite.core.SkillDraftInfo
 import io.github.wenshiqi0.kite.ui.ChatEntry
 import io.github.wenshiqi0.kite.ui.ChatEntryContent
+import io.github.wenshiqi0.kite.ui.ChatTimelineState
 import io.github.wenshiqi0.kite.ui.SkillDrafts
 import io.github.wenshiqi0.kite.ui.SkillPicker
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
@@ -201,6 +204,35 @@ class SkillPickerPresentationTest {
                 val text = bounds(body) ?: return@waitFor false
                 first.bottom <= second.top && second.bottom <= text.top
             }
+        }
+    }
+
+    @Test fun historyUpdateReplacesTheRawSwarmHeaderWithATagOnTheSameRow() {
+        val timeline = ChatTimelineState()
+        val body = "看看 Codex 会话初始化为什么变慢了，检查一下有没有优化的可能。"
+        val cached = ItemInfo("turn:user", ItemRole.USER, listOf(BlockInfo.Text("\$swarm\n\n$body")), false, null)
+        val restored = cached.copy(blocks = listOf(BlockInfo.SkillSelection(listOf("swarm")), BlockInfo.Text(body)))
+        timeline.prepareContext("host/thread")
+        timeline.apply(ConversationDeltaInfo(timeline.context, 1uL, true, listOf(ConversationEditInfo(0uL, 0uL, listOf(cached)))))
+        overlay({
+            Column(Modifier.fillMaxSize().background(KiteColors.Background).statusBarsPadding().padding(12.dp)) {
+                ChatEntryContent(timeline.rows.single()) { _, _ -> }
+            }
+        }) {
+            waitFor("Cached header") { find(text = "\$swarm") != null }
+            main {
+                timeline.apply(ConversationDeltaInfo(timeline.context, 2uL, false, listOf(ConversationEditInfo(0uL, 1uL, listOf(restored)))))
+            }
+            waitFor("Restored tag and body") {
+                find(text = "\$swarm") == null && find(text = "swarm") != null && find(text = body) != null
+            }
+            fun bounds(text: String) = Rect().also { requireNotNull(find(text = text)).getBoundsInScreen(it) }
+            assertTrue(bounds("swarm").bottom <= bounds(body).top)
+            val capture = requireNotNull(test.uiAutomation.takeScreenshot())
+            File(test.targetContext.getExternalFilesDir(null), "restored-swarm-tag.png").outputStream().use {
+                capture.compress(Bitmap.CompressFormat.PNG, 100, it)
+            }
+            capture.recycle()
         }
     }
 
