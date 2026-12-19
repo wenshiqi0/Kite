@@ -10,15 +10,14 @@ association (`OWNER`, `MEMBER`, `COLLABORATOR`) are accepted for both `PR-REVIEW
 human GitHub review decisions; entries with missing or untrusted associations fail closed.
 
 Candidate `PR-REVIEW:` markers on the final non-empty line are verified against GitHub-compatible
-CommonMark/GFM parsing via `Bun.markdown` (`bun` runtime) + stdlib `html.parser` so code fences,
-HTML blocks (types 1-7), lists, blockquotes, tables, and inline wrappers/HTML tags cannot spoof
-or swallow a standalone conclusion marker.
+CommonMark/GFM parsing via `Bun.markdown` (`bun` runtime) and WHATWG HTML5 tree construction via
+`parse5`, so code fences, HTML blocks (types 1-7), lists, blockquotes, tables, and inline
+wrappers/HTML tags cannot spoof or swallow a standalone conclusion marker.
 """
 
 from __future__ import annotations
 
 import argparse
-from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -35,86 +34,99 @@ MARKER_RE = re.compile(
     r"^PR-REVIEW:[ \t]+ROUND[ \t]+(\d+)[ \t]+BASE[ \t]+([0-9a-fA-F]{40})[ \t]+HEAD[ \t]+([0-9a-fA-F]{40})[ \t]+(PASS|BLOCKED)[ \t]*$",
     re.ASCII,
 )
-VOID_HTML_TAGS = frozenset({
-    "area", "base", "br", "col", "embed", "hr", "img",
-    "input", "link", "meta", "param", "source", "track", "wbr",
-})
-RAWTEXT_HTML_TAGS = frozenset({
-    "script", "style", "textarea", "title", "xmp",
-    "iframe", "noembed", "noscript", "plaintext",
-})
-BLOCK_CLOSES_P_TAGS = frozenset({
-    "address", "article", "aside", "blockquote", "details", "dialog", "div", "dl",
-    "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4",
-    "h5", "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre",
-    "search", "section", "table", "ul",
-})
-# WHATWG HTML §13.1.2.4 optional end tags: parent elements whose end tag implicitly closes
-# omitted child end tags (never unwinding non-optional tags such as `div`/`details`/`span`/`code`).
-CONTAINER_OPTIONAL_CHILDREN: dict[str, frozenset[str]] = {
-    "ul": frozenset({"li", "p"}),
-    "ol": frozenset({"li", "p"}),
-    "menu": frozenset({"li", "p"}),
-    "dl": frozenset({"dt", "dd", "p"}),
-    "div": frozenset({"dd", "p"}),
-    "ruby": frozenset({"rt", "rp"}),
-    "select": frozenset({"option", "optgroup"}),
-    "optgroup": frozenset({"option"}),
-    "datalist": frozenset({"option"}),
-    "table": frozenset({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th", "p"}),
-    "thead": frozenset({"tr", "td", "th", "p"}),
-    "tbody": frozenset({"tr", "td", "th", "p"}),
-    "tfoot": frozenset({"tr", "td", "th", "p"}),
-    "tr": frozenset({"td", "th", "p"}),
-}
-# WHATWG HTML §13.1.2.4 sibling/following start tags that implicitly close prior optional tags.
-SIBLING_OPTIONAL_CLOSERS: dict[str, frozenset[str]] = {
-    "li": frozenset({"li"}),
-    "dt": frozenset({"dt", "dd"}),
-    "dd": frozenset({"dt", "dd"}),
-    "rt": frozenset({"rt", "rp"}),
-    "rp": frozenset({"rt", "rp"}),
-    "option": frozenset({"option"}),
-    "optgroup": frozenset({"option", "optgroup"}),
-    "hr": frozenset({"option", "optgroup"}),
-    "caption": frozenset({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
-    "col": frozenset({"caption"}),
-    "colgroup": frozenset({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
-    "thead": frozenset({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
-    "tbody": frozenset({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
-    "tfoot": frozenset({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
-    "tr": frozenset({"caption", "colgroup", "tr", "td", "th"}),
-    "td": frozenset({"caption", "colgroup", "td", "th"}),
-    "th": frozenset({"caption", "colgroup", "td", "th"}),
-}
-# WHATWG HTML §13.2.6.4.7: only HTML5 special block/container end tags may implicitly close an
-# open child `<p>`. Ordinary inline end tags (e.g. `span`, `ruby`, `mark`, `code`, `a`) MUST NOT
-# cross over a special `<p>` element to close an outer inline tag.
-BLOCK_CONTAINER_CLOSES_P = (
-    (BLOCK_CLOSES_P_TAGS - {"p", "hr"})
-    | {"li", "dd", "dt", "td", "th", "caption", "thead", "tbody", "tfoot", "tr", "summary"}
-)
 BUN_VERIFY_TIMEOUT_SECS = 15
 
-# Verify candidate Markdown bodies in a single Bun invocation using Bun's native CommonMark/GFM
-# parser (`Bun.markdown.render` + `Bun.markdown.html`). Zero shell interpolation; payload comes
-# via stdin JSON.
+# Verify candidate Markdown bodies in a single Bun invocation using:
+#   Layer 1: Bun's native CommonMark/GFM parser (`Bun.markdown.render`)
+#   Layer 2: WHATWG HTML5 Living Standard tree construction (`parse5.parse(Bun.markdown.html(...))`)
+# Zero shell interpolation; payload (including resolved parse5 entry path) comes via stdin JSON.
 _BUN_MARKDOWN_VERIFIER_JS = r"""
 import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
 const GFM = { tables: true, strikethrough: true, tasklists: true, autolinks: true };
-const items = JSON.parse(readFileSync(0, "utf8"));
-if (!Array.isArray(items)) {
-  throw new Error("Expected JSON array of verification candidates");
+const HTML_NS = "http://www.w3.org/1999/xhtml";
+const payload = JSON.parse(readFileSync(0, "utf8"));
+if (!payload || typeof payload.parse5Entry !== "string" || !Array.isArray(payload.items)) {
+  throw new Error("Expected JSON object with parse5Entry and items");
 }
 
-const results = items.map(({ body, marker }) => {
+const { parse } = await import(pathToFileURL(payload.parse5Entry).href);
+if (typeof parse !== "function") {
+  throw new Error("Loaded parse5 module does not export parse()");
+}
+
+const isAsciiWhitespace = (value) => !/[^\t\n\f\r ]/.test(value);
+
+const verifyHtml = (html, marker) => {
+  const doc = parse(html);
+  const htmlNode = doc.childNodes?.find((n) => n.nodeName === "html");
+  if (!htmlNode || (htmlNode.attrs?.length ?? 0) !== 0) {
+    return false;
+  }
+  const bodyNode = htmlNode.childNodes?.find((n) => n.nodeName === "body");
+  if (!bodyNode || (bodyNode.attrs?.length ?? 0) !== 0) {
+    return false;
+  }
+  const bodyKids = [...(bodyNode.childNodes ?? [])];
+  while (
+    bodyKids.length > 0 &&
+    bodyKids[bodyKids.length - 1].nodeName === "#text" &&
+    isAsciiWhitespace(bodyKids[bodyKids.length - 1].value)
+  ) {
+    bodyKids.pop();
+  }
+  const lastEl = bodyKids[bodyKids.length - 1];
+  if (
+    !lastEl ||
+    lastEl.nodeName !== "p" ||
+    lastEl.namespaceURI !== HTML_NS ||
+    (lastEl.attrs?.length ?? 0) !== 0
+  ) {
+    return false;
+  }
+  const pKids = [...(lastEl.childNodes ?? [])];
+  while (
+    pKids.length > 0 &&
+    pKids[pKids.length - 1].nodeName === "#text" &&
+    isAsciiWhitespace(pKids[pKids.length - 1].value)
+  ) {
+    pKids.pop();
+  }
+  if (pKids.length === 0) {
+    return false;
+  }
+  const lineParts = [];
+  for (let i = pKids.length - 1; i >= 0; i--) {
+    const child = pKids[i];
+    if (child.nodeName === "br") {
+      break;
+    }
+    if (child.nodeName !== "#text") {
+      return false;
+    }
+    let value = child.value.replace(/\r\n?/g, "\n");
+    if (lineParts.length === 0) {
+      value = value.replace(/\n+$/, "");
+    }
+    const nl = value.lastIndexOf("\n");
+    if (nl !== -1) {
+      lineParts.push(value.slice(nl + 1));
+      break;
+    }
+    lineParts.push(value);
+  }
+  const finalLine = lineParts.reverse().join("").replace(/[ \t]+$/, "");
+  return finalLine === marker;
+};
+
+const results = payload.items.map(({ body, marker }) => {
   if (typeof body !== "string" || typeof marker !== "string" || body.includes("\0")) {
-    return { ok: false, html: "" };
+    return false;
   }
   const tok = "K" + crypto.randomUUID().replaceAll("-", "");
   if (body.includes(tok)) {
-    return { ok: false, html: "" };
+    return false;
   }
   const nodes = [];
   const block = (kind) => (children) => {
@@ -156,20 +168,20 @@ const results = items.map(({ body, marker }) => {
     topIds.push(Number(match[1]));
   }
   if (topIds.length === 0 || rendered.replace(tokenRe, "").trim() !== "") {
-    return { ok: false, html: "" };
+    return false;
   }
   const last = nodes[topIds[topIds.length - 1]];
   if (!last || last.kind !== "paragraph") {
-    return { ok: false, html: "" };
+    return false;
   }
   const lines = last.children.split("\n");
   while (lines.length > 0 && lines[lines.length - 1] === "") {
     lines.pop();
   }
   if (lines.length === 0 || lines[lines.length - 1] !== marker) {
-    return { ok: false, html: "" };
+    return false;
   }
-  return { ok: true, html: Bun.markdown.html(body, GFM) };
+  return verifyHtml(Bun.markdown.html(body, GFM), marker);
 });
 
 process.stdout.write(JSON.stringify(results));
@@ -231,168 +243,57 @@ def _resolve_bun_binary() -> str:
     raise RuntimeError("bun runtime is required to verify PR-REVIEW Markdown markers")
 
 
-class _FinalParagraphParser(HTMLParser):
-    def __init__(self, expected_line: str) -> None:
-        super().__init__(convert_charrefs=True)
-        self.expected_line = expected_line
-        self.at_line_start = True
-        self.rawtext_tag: str | None = None
-        self.open_tags: list[str] = []
-        self.in_top_p = False
-        self.direct_chunks: list[str] = []
-        self.last_top_p_valid = False
+def _resolve_parse5_entry() -> str:
+    override = os.environ.get("KITE_PR_REVIEW_PARSE5")
+    if override is not None:
+        candidate = override.strip()
+        if candidate and os.path.isfile(candidate):
+            return str(Path(candidate).resolve())
+        raise RuntimeError(f"Configured KITE_PR_REVIEW_PARSE5 does not exist: {override!r}")
 
-    def _unwind_optional_before_starttag(self, t: str) -> None:
-        # WHATWG §13.1.2.4: `<colgroup>` closes before any start tag other than `col` or `template`.
-        if self.open_tags and self.open_tags[-1] == "colgroup" and t not in {"col", "template"}:
-            self.open_tags.pop()
-        if t in BLOCK_CLOSES_P_TAGS:
-            if self.in_top_p:
-                # Close only the top-level `<p>` at index 0; any unclosed inline tags remain on
-                # `open_tags` so subsequent `<p>` elements cannot pass as unenclosed top-level blocks.
-                if self.open_tags and self.open_tags[0] == "p":
-                    self.open_tags.pop(0)
-                self.in_top_p = False
-                self.last_top_p_valid = False
-            elif self.open_tags and self.open_tags[-1] == "p":
-                self.open_tags.pop()
-        closable = SIBLING_OPTIONAL_CLOSERS.get(t)
-        if closable:
-            while self.open_tags:
-                if self.open_tags[-1] in closable:
-                    self.open_tags.pop()
-                elif len(self.open_tags) >= 2 and self.open_tags[-1] == "p" and self.open_tags[-2] in closable:
-                    self.open_tags.pop()
-                    self.open_tags.pop()
-                else:
-                    break
+    repo_root = Path(__file__).resolve().parent.parent
+    local_entry = repo_root / "node_modules" / "parse5" / "dist" / "index.js"
+    if local_entry.is_file():
+        return str(local_entry)
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        t = tag.lower()
-        if self.rawtext_tag is not None:
-            return
-        was_line_start = self.at_line_start
-        self.at_line_start = False
-        self._unwind_optional_before_starttag(t)
-        if t in VOID_HTML_TAGS:
-            if self.in_top_p and self.open_tags == ["p"] and t == "br":
-                self.direct_chunks.append("\n")
-            elif not self.in_top_p:
-                self.last_top_p_valid = False
-            return
-        if t in RAWTEXT_HTML_TAGS:
-            self.rawtext_tag = t
-            self.last_top_p_valid = False
-            if self.in_top_p:
-                self.direct_chunks.append("\n\0")
-            self.open_tags.append(t)
-            return
-        if not self.in_top_p:
-            self.last_top_p_valid = False
-            if t == "p" and not attrs and was_line_start and not self.open_tags:
-                self.open_tags.append("p")
-                self.in_top_p = True
-                self.direct_chunks = []
-                return
-            self.open_tags.append(t)
-            return
-        self.open_tags.append(t)
-        self.direct_chunks.append("\n\0")
-
-    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if self.rawtext_tag is not None:
-            return
-        t = tag.lower()
-        if t in VOID_HTML_TAGS:
-            self.at_line_start = False
-            self._unwind_optional_before_starttag(t)
-            if self.in_top_p and self.open_tags == ["p"] and t == "br":
-                self.direct_chunks.append("\n")
-            elif not self.in_top_p:
-                self.last_top_p_valid = False
-            return
-        # HTML5 ignores trailing `/` on non-void tags (e.g. `<span />`, `<code />`, `<script />`);
-        # they remain open and wrap subsequent text.
-        self.handle_starttag(tag, attrs)
-
-    def handle_endtag(self, tag: str) -> None:
-        t = tag.lower()
-        if self.rawtext_tag is not None:
-            if self.rawtext_tag == "plaintext" or t != self.rawtext_tag:
-                return
-            self.rawtext_tag = None
-            self.at_line_start = False
-            if self.open_tags and self.open_tags[-1] == t:
-                self.open_tags.pop()
-            return
-        self.at_line_start = False
-        if t == "p" and self.in_top_p:
-            if self.open_tags == ["p"]:
-                self.open_tags.pop()
-                self.in_top_p = False
-                lines = re.split(r"\r\n|\r|\n", "".join(self.direct_chunks))
-                while lines and not lines[-1]:
-                    lines.pop()
-                self.last_top_p_valid = bool(lines and lines[-1] == self.expected_line)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        proc = None
+    if proc is not None and proc.returncode == 0:
+        common_raw = proc.stdout.strip()
+        if common_raw:
+            common_dir = Path(common_raw)
+            if not common_dir.is_absolute():
+                common_dir = (repo_root / common_dir).resolve()
             else:
-                # Unclosed inline tags inside `<p>` stay on `open_tags` across `</p>`.
-                if self.open_tags and self.open_tags[0] == "p":
-                    self.open_tags.pop(0)
-                self.in_top_p = False
-                self.last_top_p_valid = False
-            return
-        self.last_top_p_valid = False
-        if self.open_tags and self.open_tags[-1] == t:
-            self.open_tags.pop()
-            return
-        optional_children = CONTAINER_OPTIONAL_CHILDREN.get(t)
-        if optional_children is None and t in BLOCK_CONTAINER_CLOSES_P:
-            optional_children = frozenset({"p"})
-        if optional_children:
-            idx = len(self.open_tags) - 1
-            while idx >= 0 and self.open_tags[idx] in optional_children:
-                idx -= 1
-            if idx >= 0 and self.open_tags[idx] == t:
-                del self.open_tags[idx:]
-                return
-        # For misnested inline closing tags inside the current top-level `<p>`, pop only the
-        # matching tag without discarding still-open sibling/child tags.
-        if self.in_top_p:
-            for idx in range(len(self.open_tags) - 1, 0, -1):
-                if self.open_tags[idx] == t:
-                    self.open_tags.pop(idx)
-                    break
+                common_dir = common_dir.resolve()
+            shared_entry = common_dir.parent / "node_modules" / "parse5" / "dist" / "index.js"
+            if shared_entry.is_file():
+                return str(shared_entry)
 
-    def handle_comment(self, data: str) -> None:
-        if self.rawtext_tag is not None:
-            return
-        self.at_line_start = False
-
-    def handle_data(self, data: str) -> None:
-        if self.rawtext_tag is not None:
-            return
-        if data:
-            self.at_line_start = data.endswith(("\n", "\r"))
-        if self.open_tags and self.open_tags[-1] == "colgroup" and data.strip(" \t\r\n\f"):
-            self.open_tags.pop()
-        if self.in_top_p and self.open_tags == ["p"]:
-            self.direct_chunks.append(data)
-        elif not self.in_top_p and data.strip():
-            self.last_top_p_valid = False
-
-
-def _final_paragraph_marker_is_direct_text(html: str, expected_line: str) -> bool:
-    parser = _FinalParagraphParser(expected_line)
-    parser.feed(html)
-    parser.close()
-    return parser.rawtext_tag is None and not parser.open_tags and not parser.in_top_p and parser.last_top_p_valid
+    raise RuntimeError(
+        "parse5 package is required to verify PR-REVIEW Markdown markers (run `bun install --frozen-lockfile`)"
+    )
 
 
 def _verify_markdown_markers(candidates: list[tuple[str, str]]) -> list[bool]:
     if not candidates:
         return []
     bun = _resolve_bun_binary()
-    payload = json.dumps([{"body": body, "marker": expected} for body, expected in candidates])
+    parse5_entry = _resolve_parse5_entry()
+    payload = json.dumps(
+        {
+            "parse5Entry": parse5_entry,
+            "items": [{"body": body, "marker": expected} for body, expected in candidates],
+        }
+    )
     try:
         proc = subprocess.run(
             [bun, "-e", _BUN_MARKDOWN_VERIFIER_JS],
@@ -411,17 +312,9 @@ def _verify_markdown_markers(candidates: list[tuple[str, str]]) -> list[bool]:
         parsed = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"Invalid JSON from Bun Markdown verifier: {exc}") from exc
-    if not isinstance(parsed, list) or len(parsed) != len(candidates):
+    if not isinstance(parsed, list) or len(parsed) != len(candidates) or not all(isinstance(v, bool) for v in parsed):
         raise RuntimeError("Unexpected result shape from Bun Markdown verifier")
-
-    verified: list[bool] = []
-    for (_, expected_line), item in zip(candidates, parsed):
-        if not isinstance(item, dict) or not item.get("ok"):
-            verified.append(False)
-            continue
-        html = item.get("html")
-        verified.append(isinstance(html, str) and _final_paragraph_marker_is_direct_text(html, expected_line))
-    return verified
+    return parsed
 
 
 def _final_marker_match(body: str) -> re.Match[str] | None:

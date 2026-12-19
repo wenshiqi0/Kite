@@ -208,10 +208,14 @@ class ReviewPlanTests(unittest.TestCase):
             f"<div>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"<span>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"hi <code>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
-            f"<ruby>字<rt>zi\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"<ruby>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"<select><option>a\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"<menu><li>a\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"<table><caption>Cap\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f'<object data="a">\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS',
+            f"<template>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f'<body style="display:none">\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS',
+            f"<span>PR-</span>REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             *(
                 f"<{tag}>\n\nx</{tag}>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS"
                 for tag in ("span", "ruby", "mark", "sub", "sup", "time", "abbr", "q", "samp")
@@ -244,6 +248,11 @@ class ReviewPlanTests(unittest.TestCase):
             f"<menu><li>a<li>b</menu>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
             f"<table><caption>Cap<tr><td>a</table>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
             f"<table><colgroup><col><tr><td>a</table>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f'<object data="a">\n<p>fallback</object>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            *(
+                f"<{tag}>\n<p>fallback</{tag}>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED"
+                for tag in ("applet", "marquee", "template", "button", "center", "dir", "listing")
+            ),
         ):
             with self.subTest(accepted=body):
                 valid_blocked = {

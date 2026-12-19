@@ -51,6 +51,9 @@ jobs:
           curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14"
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
 
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
       - name: Evaluate PR review gate and report commit status
         env:
           GH_TOKEN: ${{ github.token }}

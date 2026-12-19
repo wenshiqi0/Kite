@@ -109,6 +109,7 @@ The domain and foundation suites use in-process SSH / HTTP fixtures and do not r
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all --check
+bun install --frozen-lockfile
 python3 -m unittest -v scripts/test_pr_review_gate.py scripts/test_pr_review_plan.py
 ./android/gradlew -p android :app:assembleDebug :app:lintDebug :app:testDebugUnitTest
 ```

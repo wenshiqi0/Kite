@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -228,36 +230,41 @@ class PrReviewGateTests(unittest.TestCase):
             f"review <textarea>x</p><p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
             f"review <title>x</p><p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
             f"review <xmp>x</p><p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
-            f'review <span style="display:none">x</p><p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS',
             f"review <code>x</p><p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
             f"review <plaintext>x\n\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
             f"hi <script>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
             f"hi <code>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
-            f"hi <p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f'hi <p class="x">\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS',
+            f"<span>PR-</span>REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"`inline\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS`",
             f"**bold\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS**",
-            # Unclosed outer HTML containers across paragraphs MUST NOT wrap a valid PASS (Round 5 B-6 + Round 6 B-10).
+            # Unclosed outer HTML containers / active formatting / body attrs MUST NOT wrap a valid PASS (B-6, B-10, B-11, B-12).
             f"<details>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<details>\n<summary>Logs</summary>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<code>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<div>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<span>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f'<span style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
             f"hi <code>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
-            f'hi <span style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
-            f"hi <span style=\"display:none\"><p>x</p>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
-            f"<ruby>字<rt>zi\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<em>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"hi <em>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f'<a href="x">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f'hi <a href="x">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f"<ruby>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<select><option>a\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<menu><li>a\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f"<table><caption>Cap\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
-            f"<a><p>x</a>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
-            f"<my-box><p>x</my-box>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
-            # Round 7 B-11: ordinary inline end tags MUST NOT cross over a special `<p>` across paragraphs.
+            f'<object data="a">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f"<template>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"intro\n\n<template>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f'<body style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f'<html style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f"<frameset></frameset>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            # Round 7 B-11: non-formatting inline end tags MUST NOT cross over a special `<p>` across paragraphs.
             *(
                 f"<{tag}>\n\nx</{tag}>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS"
-                for tag in ("span", "ruby", "mark", "sub", "sup", "time", "abbr", "q", "samp", "code", "em")
+                for tag in ("span", "ruby", "mark", "sub", "sup", "time", "abbr", "q", "samp", "my-box")
             ),
-            f"<ruby>字<rt>zi<p>oops</ruby>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
-            f"hi <span>\n\nx</span>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             # Non-blank trailing Unicode NBSP / form-feed lines are NOT CommonMark blank lines.
             f"PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS\n\u00a0",
             f"PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS\n\x0c",
@@ -326,6 +333,12 @@ class PrReviewGateTests(unittest.TestCase):
             f"<table><colgroup><col><template><col></template><tbody><tr><td>a</table>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"<p>intro\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"<p>intro<hr>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # Round 8 B-12: WHATWG "in body" end-tag containers implicitly closing `<p>`.
+            f'<object data="a">\n<p>fallback</object>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            *(
+                f"<{tag}>\n<p>fallback</{tag}>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED"
+                for tag in ("applet", "marquee", "template", "button", "center", "dir", "listing")
+            ),
             # CommonMark §2.1 bare CR line ending.
             f"review\rPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             # Plain math `<`/`>`, closed inline HTML, void `<img />`, autolinks, and hard line breaks before marker.
@@ -350,24 +363,28 @@ class PrReviewGateTests(unittest.TestCase):
                 self.assertEqual(state, "failure")
                 self.assertIn("ROUND 3 BLOCKED", desc)
 
-    def test_missing_bun_fails_closed_for_candidate_markers_and_skips_non_candidates(self) -> None:
-        with patch.dict(os.environ, {"KITE_PR_REVIEW_BUN": "/nonexistent/bun-missing"}, clear=False):
-            # Comments without a raw PR-REVIEW final line never invoke bun.
-            state, _ = gate.evaluate_gate(
-                head_sha=HEAD,
-                pr_author="alice",
-                reviews=[trusted_review("ordinary comment")],
-                comments=[],
-            )
-            self.assertEqual(state, "failure")
-            # A candidate marker MUST fail closed when bun is unavailable.
-            with self.assertRaises(RuntimeError):
-                gate.evaluate_gate(
+    def test_missing_bun_or_parse5_fails_closed_for_candidate_markers_and_skips_non_candidates(self) -> None:
+        for env_override in (
+            {"KITE_PR_REVIEW_BUN": "/nonexistent/bun-missing"},
+            {"KITE_PR_REVIEW_PARSE5": "/nonexistent/parse5-missing.js"},
+        ):
+            with self.subTest(env=env_override), patch.dict(os.environ, env_override, clear=False):
+                # Comments without a raw PR-REVIEW final line never invoke bun or parse5.
+                state, _ = gate.evaluate_gate(
                     head_sha=HEAD,
                     pr_author="alice",
-                    reviews=[trusted_review(f"LGTM\n\nPR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS")],
+                    reviews=[trusted_review("ordinary comment")],
                     comments=[],
                 )
+                self.assertEqual(state, "failure")
+                # A candidate marker MUST fail closed when bun or parse5 is unavailable.
+                with self.assertRaises(RuntimeError):
+                    gate.evaluate_gate(
+                        head_sha=HEAD,
+                        pr_author="alice",
+                        reviews=[trusted_review(f"LGTM\n\nPR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS")],
+                        comments=[],
+                    )
 
     def test_blocked_marker_fails_without_human_approval(self) -> None:
         reviews = [trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} BLOCKED")]
@@ -581,13 +598,7 @@ class PrReviewGateTests(unittest.TestCase):
                 self.assertEqual(0, gate.main([]))
                 post.assert_not_called()
 
-    def test_main_posts_error_status_when_bun_verifier_fails(self) -> None:
-        env = {
-            "GITHUB_REPOSITORY": "wenshiqi0/Kite",
-            "PR_NUMBER": "42",
-            "GITHUB_RUN_ID": "123",
-            "KITE_PR_REVIEW_BUN": "/nonexistent/bun-missing",
-        }
+    def test_main_posts_error_status_when_bun_or_parse5_verifier_fails(self) -> None:
         pr = {
             "state": "open",
             "draft": False,
@@ -595,15 +606,25 @@ class PrReviewGateTests(unittest.TestCase):
             "head": {"repo": {"full_name": "wenshiqi0/Kite"}, "sha": HEAD},
         }
         blocked = [trusted_comment(f"PR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED")]
-        with patch.dict(os.environ, env, clear=False), \
-                patch.object(gate, "gh_api_json", side_effect=[pr, [], blocked]), \
-                patch.object(gate, "_post_status") as post:
-            self.assertEqual(1, gate.main([]))
-            post.assert_called_once()
-            repo_arg, sha_arg, state_arg, desc_arg, url_arg = post.call_args[0]
-            self.assertEqual(("wenshiqi0/Kite", HEAD, "error"), (repo_arg, sha_arg, state_arg))
-            self.assertIn("pr-review-gate error:", desc_arg)
-            self.assertEqual("https://github.com/wenshiqi0/Kite/actions/runs/123", url_arg)
+        for extra_env in (
+            {"KITE_PR_REVIEW_BUN": "/nonexistent/bun-missing"},
+            {"KITE_PR_REVIEW_PARSE5": "/nonexistent/parse5-missing.js"},
+        ):
+            env = {
+                "GITHUB_REPOSITORY": "wenshiqi0/Kite",
+                "PR_NUMBER": "42",
+                "GITHUB_RUN_ID": "123",
+                **extra_env,
+            }
+            with self.subTest(env=extra_env), patch.dict(os.environ, env, clear=False), \
+                    patch.object(gate, "gh_api_json", side_effect=[pr, [], blocked]), \
+                    patch.object(gate, "_post_status") as post:
+                self.assertEqual(1, gate.main([]))
+                post.assert_called_once()
+                repo_arg, sha_arg, state_arg, desc_arg, url_arg = post.call_args[0]
+                self.assertEqual(("wenshiqi0/Kite", HEAD, "error"), (repo_arg, sha_arg, state_arg))
+                self.assertIn("pr-review-gate error:", desc_arg)
+                self.assertEqual("https://github.com/wenshiqi0/Kite/actions/runs/123", url_arg)
 
     def test_main_post_error_flag_overrides_stale_success_without_bun_and_skips_ineligible_prs(self) -> None:
         env = {
@@ -611,6 +632,7 @@ class PrReviewGateTests(unittest.TestCase):
             "PR_NUMBER": "42",
             "GITHUB_RUN_ID": "999",
             "KITE_PR_REVIEW_BUN": "/nonexistent/bun-missing",
+            "KITE_PR_REVIEW_PARSE5": "/nonexistent/parse5-missing.js",
         }
         open_pr = {
             "state": "open",
@@ -653,6 +675,35 @@ class PrReviewGateTests(unittest.TestCase):
                         patch.object(gate, "_post_status") as post:
                     self.assertEqual(0, gate.main(flag))
                     post.assert_not_called()
+
+    def test_resolve_parse5_entry_falls_back_to_git_common_dir_in_detached_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            wt = Path(tmp) / "worktree"
+            root.mkdir()
+            git = lambda *args: subprocess.run(
+                ["git", "-C", str(root), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            git("init", "-q")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            (root / "scripts").mkdir()
+            (root / "scripts" / "pr_review_gate.py").write_text("# stub\n", encoding="utf-8")
+            git("add", "scripts/pr_review_gate.py")
+            git("commit", "-q", "-m", "init")
+            git("worktree", "add", "-q", "--detach", str(wt), "HEAD")
+
+            shared_parse5 = root / "node_modules" / "parse5" / "dist" / "index.js"
+            shared_parse5.parent.mkdir(parents=True)
+            shared_parse5.write_text("export function parse() {}\n", encoding="utf-8")
+
+            env = {k: v for k, v in os.environ.items() if k != "KITE_PR_REVIEW_PARSE5"}
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(gate, "__file__", str(wt / "scripts" / "pr_review_gate.py")):
+                self.assertEqual(str(shared_parse5.resolve()), gate._resolve_parse5_entry())
 
 
 if __name__ == "__main__":
