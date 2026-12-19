@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   attachCoreTerminal,
+  authoritativeBudget,
   budgetCommand,
+  configure,
   cpuTopology,
   currentScopeOomBaseline,
   diagnoseScopeOom,
@@ -1336,5 +1338,113 @@ test("nativeExecHarnessCommand and budgetCommand prefer native kite-node exec-ha
     if (prevBin === undefined) delete process.env.KITE_NODE_BIN;
     else process.env.KITE_NODE_BIN = prevBin;
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("B-8: launch-admission configure preserves concurrent locked budget reductions (parity with Rust exec-harness)", async () => {
+  const gib8 = 8 * 1024 * MIB;
+  const high8 = Math.floor(gib8 * 0.85);
+  const gib4 = 4 * 1024 * MIB;
+  const high4 = Math.floor(gib4 * 0.85);
+
+  // 1. authoritativeBudget unit parity with Rust exec_harness::authoritative_budget
+  expect(authoritativeBudget({ limit_bytes: gib4, high_bytes: high4 }, gib8, high8)).toEqual({
+    limit: gib4,
+    high: high4,
+  });
+  expect(authoritativeBudget({}, gib8, high8)).toEqual({ limit: gib8, high: high8 });
+  expect(
+    authoritativeBudget({ limit_bytes: MIN_CGROUP - 1, high_bytes: high4 }, gib8, high8),
+  ).toEqual({
+    limit: gib8,
+    high: high8,
+  });
+  expect(authoritativeBudget({ limit_bytes: gib4, high_bytes: 0 }, gib8, high8)).toEqual({
+    limit: gib8,
+    high: high8,
+  });
+
+  // 2. End-to-end configure() with preferLockedBudget (admit() / exec-agent / Bun exec-harness)
+  const root = mkdtempSync(join(tmpdir(), "kite-b8-configure-"));
+  const savedHome = process.env.HOME;
+  process.env.HOME = root;
+  try {
+    const manager = "/user.slice/user-1000.slice/user@1000.service";
+    const cgroupRoot = join(root, "cgroup");
+    const sliceDir = join(cgroupRoot, manager, "kite.slice", SLICE);
+    mkdirSync(sliceDir, { recursive: true });
+    writeFileSync(join(sliceDir, "memory.current"), "4096\n");
+    writeFileSync(join(sliceDir, "memory.swap.max"), "0\n");
+
+    const appliedLimits: Array<{ maximum: number; highLimit: number }> = [];
+    const applyFakeSlice = async (maximum: number, highLimit: number) => {
+      appliedLimits.push({ maximum, highLimit });
+      writeFileSync(join(sliceDir, "memory.max"), `${maximum}\n`);
+      writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+      writeFileSync(join(sliceDir, "memory.swap.max"), "0\n");
+    };
+    const fakeOwner = {
+      pane: "hc:t9",
+      pid: 4242,
+      start_ticks: "999001",
+      registry_managed: false,
+      bootstrap_pid: 4242,
+      delegate_scope: true,
+    };
+    const fakeProc = {
+      pid: 4242,
+      ppid: 1,
+      uid: 1000,
+      started: "999001",
+      name: "codex",
+      ticks: 10,
+      rss: 32 * MIB,
+      reserved: 0,
+      cgroup: `${manager}/app.slice/hc.service`,
+    };
+    const commonOpts = {
+      cgroupRoot,
+      uid: 1000,
+      readProc: () => ({ started: "999001" }),
+      resolveManager: async () => manager,
+      prepareLimit: async () => {},
+      setSlicePropertiesFast: applyFakeSlice,
+      attach: async () => {},
+    };
+
+    // First launch on an empty ledger adopts the admitted 8 GiB budget.
+    const first = (await configure(gib8, high8, "", false, [fakeOwner, [fakeProc]], {
+      ...commonOpts,
+      preferLockedBudget: true,
+    })) as { effective_limit_bytes: number };
+    expect(first.effective_limit_bytes).toBe(gib8);
+    expect(Number(readFileSync(join(sliceDir, "memory.max"), "utf8").trim())).toBe(gib8);
+
+    // Explicit user budget reduction (`resources configure`, preferLockedBudget=false) shrinks 8 GiB -> 4 GiB.
+    const shrunk = (await configure(gib4, high4, "", false, undefined, commonOpts)) as {
+      effective_limit_bytes: number;
+    };
+    expect(shrunk.effective_limit_bytes).toBe(gib4);
+    expect(Number(readFileSync(join(sliceDir, "memory.max"), "utf8").trim())).toBe(gib4);
+    expect(JSON.parse(readFileSync(join(resourceRoot(), "budget.json"), "utf8")).limit_bytes).toBe(
+      gib4,
+    );
+
+    // Concurrent launch admission carrying stale pre-lock 8 GiB snapshot MUST NOT revert 4 GiB -> 8 GiB.
+    appliedLimits.length = 0;
+    const admitted = (await configure(gib8, high8, "", false, [fakeOwner, [fakeProc]], {
+      ...commonOpts,
+      preferLockedBudget: true,
+    })) as { effective_limit_bytes: number };
+    expect(admitted.effective_limit_bytes).toBe(gib4);
+    expect(appliedLimits).toEqual([]);
+    expect(Number(readFileSync(join(sliceDir, "memory.max"), "utf8").trim())).toBe(gib4);
+    expect(JSON.parse(readFileSync(join(resourceRoot(), "budget.json"), "utf8")).limit_bytes).toBe(
+      gib4,
+    );
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    rmSync(root, { recursive: true, force: true });
   }
 });

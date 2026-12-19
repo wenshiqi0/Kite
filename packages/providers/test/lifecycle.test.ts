@@ -1654,14 +1654,20 @@ process.exit(0);
     writeMode({ fgName: "vim", fgArgv: ["vim", "notes.txt"], includeAgentLabel: false });
     expect((await codexLifecycleFact(rec, fakeHc)).idle).toBe(false);
 
-    // 4. B-7 regression: non-Codex Node script pointing at `codex-*.sock` -> idle=false (must never be reaped).
-    writeMode({
-      fgName: "node",
-      fgArgv: ["node", "inspect.js", "--remote", `unix://${socket}`],
-      agentStatus: "idle",
-      includeAgentLabel: true,
-    });
-    expect((await codexLifecycleFact(rec, fakeHc)).idle).toBe(false);
+    // 4. B-7 regression: non-Codex Node script or unknown wrapper flag value masquerading as `codex` -> idle=false.
+    for (const fgArgv of [
+      ["node", "inspect.js", "--remote", `unix://${socket}`],
+      ["node", "--diagnostic-dir", "codex", "inspect.js", "--remote", `unix://${socket}`],
+      ["node", "--unknown-flag", "codex", "inspect.js", "--remote", `unix://${socket}`],
+    ]) {
+      writeMode({
+        fgName: "node",
+        fgArgv,
+        agentStatus: "idle",
+        includeAgentLabel: true,
+      });
+      expect((await codexLifecycleFact(rec, fakeHc)).idle).toBe(false);
+    }
   } finally {
     server.stop(true);
     ownerProc.kill("SIGTERM");

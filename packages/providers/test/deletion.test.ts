@@ -413,6 +413,21 @@ test("sessionDelete terminates wrapped and path-named direct Codex terminals but
       ],
       expectTuiStopped: false,
     },
+    {
+      label: "unknown-node-flag-value-codex-not-killed",
+      fgName: "node",
+      fgArgv: (socket: string, thread: string) => [
+        "node",
+        "--diagnostic-dir",
+        "codex",
+        "inspect.js",
+        "--remote",
+        `unix://${socket}`,
+        "resume",
+        thread,
+      ],
+      expectTuiStopped: false,
+    },
   ] as const;
 
   for (const [idx, c] of cases.entries()) {

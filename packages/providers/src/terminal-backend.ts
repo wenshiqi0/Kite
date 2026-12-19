@@ -208,23 +208,81 @@ export function isShellForegroundName(name: string): boolean {
 
 const CODEX_ENTRYPOINT_RE =
   /^codex(?:-(?:x86_64|aarch64|arm64|linux|darwin|macos|win32)[a-z0-9._-]*)?(?:\.(?:js|mjs|cjs|exe|cmd))?$/;
-const RUNTIME_VALUE_FLAGS = new Set([
-  "-r",
-  "--require",
-  "--import",
-  "--loader",
-  "--experimental-loader",
-  "-C",
-  "--conditions",
-  "--env-file",
-  "--env-file-if-exists",
-  "--title",
-  "--redirect-warnings",
-  "--max-old-space-size",
-  "--preload",
-  "--config",
-]);
+const ENV_ZERO_FLAGS = new Set(["-i", "--ignore-environment"]);
 const ENV_VALUE_FLAGS = new Set(["-u", "--unset", "-C", "--chdir"]);
+const ENV_EQ_PREFIXES = ["--unset=", "--chdir="];
+
+interface WrapperFlagSpec {
+  zero: ReadonlySet<string>;
+  value: ReadonlySet<string>;
+  eqPrefixes: readonly string[];
+  allowRunSubcommand?: boolean;
+}
+
+const NODE_WRAPPER_FLAGS: WrapperFlagSpec = {
+  zero: new Set([
+    "--no-warnings",
+    "--enable-source-maps",
+    "--experimental-sqlite",
+    "--experimental-strip-types",
+    "--no-deprecation",
+    "--trace-deprecation",
+    "--trace-warnings",
+    "--preserve-symlinks",
+    "--preserve-symlinks-main",
+    "--inspect",
+    "--inspect-brk",
+    "--inspect-wait",
+  ]),
+  value: new Set([
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+    "-C",
+    "--conditions",
+    "--env-file",
+    "--env-file-if-exists",
+    "--title",
+    "--redirect-warnings",
+  ]),
+  eqPrefixes: [
+    "--max-old-space-size=",
+    "--require=",
+    "--import=",
+    "--loader=",
+    "--experimental-loader=",
+    "--conditions=",
+    "--env-file=",
+    "--env-file-if-exists=",
+    "--title=",
+    "--redirect-warnings=",
+    "--inspect=",
+    "--inspect-brk=",
+    "--inspect-wait=",
+  ],
+};
+
+const BUN_WRAPPER_FLAGS: WrapperFlagSpec = {
+  zero: new Set(["--smol", "--inspect", "--inspect-brk", "--inspect-wait"]),
+  value: new Set(["-r", "--preload", "-c", "--config"]),
+  eqPrefixes: ["--preload=", "--config=", "--inspect=", "--inspect-brk=", "--inspect-wait="],
+  allowRunSubcommand: true,
+};
+
+const DENO_WRAPPER_FLAGS: WrapperFlagSpec = {
+  zero: new Set(),
+  value: new Set(),
+  eqPrefixes: [],
+  allowRunSubcommand: true,
+};
+
+const TSX_WRAPPER_FLAGS: WrapperFlagSpec = {
+  zero: new Set(),
+  value: new Set(),
+  eqPrefixes: [],
+};
 
 function isCodexEntrypoint(token: string): boolean {
   if (!token || token.startsWith("-") || token.includes("://") || token.endsWith(".sock")) {
@@ -234,20 +292,20 @@ function isCodexEntrypoint(token: string): boolean {
   return CODEX_ENTRYPOINT_RE.test(base);
 }
 
-function isWrapperRuntime(token: string): boolean {
+function wrapperFlagSpec(token: string): WrapperFlagSpec | undefined {
   const base = token.replaceAll("\\", "/").split("/").at(-1)?.toLowerCase() ?? "";
-  return (
-    base === "node" ||
-    base === "nodejs" ||
-    /^node\d+(?:\.\d+)*$/.test(base) ||
-    base === "bun" ||
-    base === "deno" ||
-    base === "tsx"
-  );
+  if (base === "node" || base === "nodejs" || /^node\d+(?:\.\d+)*$/.test(base)) {
+    return NODE_WRAPPER_FLAGS;
+  }
+  if (base === "bun") return BUN_WRAPPER_FLAGS;
+  if (base === "deno") return DENO_WRAPPER_FLAGS;
+  if (base === "tsx") return TSX_WRAPPER_FLAGS;
+  return undefined;
 }
 
 function resolveWrapperEntrypoint(argv: string[]): string | undefined {
   let i = 0;
+  let spec: WrapperFlagSpec | undefined;
   const first = argv[0] ?? "";
   const firstBase = first.replaceAll("\\", "/").split("/").at(-1)?.toLowerCase() ?? "";
   if (firstBase === "env") {
@@ -258,49 +316,52 @@ function resolveWrapperEntrypoint(argv: string[]): string | undefined {
         i += 1;
         break;
       }
-      if (arg === "--remote" || arg.startsWith("--remote=")) return undefined;
-      if (ENV_VALUE_FLAGS.has(arg)) {
-        i += 2;
-        continue;
-      }
-      if (arg.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
         i += 1;
         continue;
+      }
+      if (arg.startsWith("-")) {
+        if (ENV_ZERO_FLAGS.has(arg) || ENV_EQ_PREFIXES.some((prefix) => arg.startsWith(prefix))) {
+          i += 1;
+          continue;
+        }
+        if (ENV_VALUE_FLAGS.has(arg)) {
+          if (i + 1 >= argv.length) return undefined;
+          i += 2;
+          continue;
+        }
+        // Fail closed on any unrecognized `env` option (e.g. `-S` / `--split-string`).
+        return undefined;
       }
       break;
     }
     const cmd = argv[i];
     if (!cmd) return undefined;
     if (isCodexEntrypoint(cmd)) return cmd;
-    if (!isWrapperRuntime(cmd)) return undefined;
+    spec = wrapperFlagSpec(cmd);
+    if (!spec) return undefined;
     i += 1;
-  } else if (isWrapperRuntime(first)) {
-    i = 1;
   } else {
-    return undefined;
+    spec = wrapperFlagSpec(first);
+    if (!spec) return undefined;
+    i = 1;
   }
-  const runtimeBase = (argv[i - 1] ?? "").replaceAll("\\", "/").split("/").at(-1)?.toLowerCase();
-  if ((runtimeBase === "bun" || runtimeBase === "deno") && argv[i] === "run") i += 1;
+  if (spec.allowRunSubcommand && argv[i] === "run") i += 1;
   while (i < argv.length) {
     const arg = argv[i] ?? "";
-    if (arg === "--remote" || arg.startsWith("--remote=")) return undefined;
-    if (
-      arg === "-e" ||
-      arg === "--eval" ||
-      arg.startsWith("--eval=") ||
-      arg === "-p" ||
-      arg === "--print" ||
-      arg.startsWith("--print=")
-    )
-      return undefined;
     if (arg === "--") return argv[i + 1];
-    if (RUNTIME_VALUE_FLAGS.has(arg)) {
-      i += 2;
-      continue;
-    }
     if (arg.startsWith("-")) {
-      i += 1;
-      continue;
+      if (spec.zero.has(arg) || spec.eqPrefixes.some((prefix) => arg.startsWith(prefix))) {
+        i += 1;
+        continue;
+      }
+      if (spec.value.has(arg)) {
+        if (i + 1 >= argv.length) return undefined;
+        i += 2;
+        continue;
+      }
+      // Fail closed on any unrecognized runtime option so its argument can never masquerade as Codex.
+      return undefined;
     }
     return arg;
   }

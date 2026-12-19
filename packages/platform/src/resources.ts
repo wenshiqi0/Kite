@@ -704,17 +704,48 @@ export async function cleanupFailedScope(unit: string): Promise<void> {
     /* best-effort ledger cleanup */
   }
 }
+/**
+ * Under `budget.lock`, launch-admission callers prefer the locked ledger's
+ * authoritative budget over a stale pre-lock `resource-admit` snapshot so a
+ * concurrent budget reduction (`resources configure`) is never reverted.
+ */
+export function authoritativeBudget(
+  value: Pick<Ledger, "limit_bytes" | "high_bytes">,
+  admittedLimit: number,
+  admittedHigh: number,
+): { limit: number; high: number } {
+  if (
+    typeof value.limit_bytes === "number" &&
+    Number.isSafeInteger(value.limit_bytes) &&
+    value.limit_bytes >= MIN_CGROUP &&
+    typeof value.high_bytes === "number" &&
+    Number.isSafeInteger(value.high_bytes) &&
+    value.high_bytes > 0
+  ) {
+    return { limit: value.limit_bytes, high: value.high_bytes };
+  }
+  return { limit: admittedLimit, high: admittedHigh };
+}
+export interface ConfigureOptions extends SliceBudgetDeps {
+  preferLockedBudget?: boolean;
+  uid?: number;
+  readProc?: (pid: number) => Pick<ProcessFact, "started">;
+  resolveManager?: () => Promise<string>;
+  attach?: (unit: string, items: ProcessFact[], core: boolean) => Promise<void>;
+}
 export async function configure(
   limit: number,
   high: number,
   binary: string,
   adopt = true,
   extra?: [OwnerIdentity, ProcessFact[]],
+  options: ConfigureOptions = {},
 ): Promise<Json> {
   check(
     Number.isSafeInteger(limit) && limit >= MIN_CGROUP && Number.isSafeInteger(high) && high > 0,
     "invalid memory budget",
   );
+  const expectedUid = options.uid ?? process.getuid?.();
   return locked(join(resourceRoot(), "budget.lock"), async () => {
     const value = ledger();
     let owners: [OwnerIdentity, ProcessFact[]][];
@@ -723,15 +754,19 @@ export async function configure(
       value.legacy = liveLegacy(value, table);
       owners = await host().managed(binary, table);
     } else {
-      value.legacy = liveLegacyTargeted(value);
+      value.legacy = liveLegacyTargeted(value, options.readProc);
       owners = [];
     }
     if (extra) owners.push(extra);
-    const manager = await resolveUserManagerCgroup();
+    const manager = options.resolveManager
+      ? await options.resolveManager()
+      : await resolveUserManagerCgroup(
+          options.cgroupRoot ? { cgroupRoot: options.cgroupRoot } : {},
+        );
     for (const [owner, items] of owners)
       for (const p of items) {
         check(
-          p.uid === process.getuid?.() && p.cgroup.startsWith(`${manager}/`),
+          p.uid === expectedUid && p.cgroup.startsWith(`${manager}/`),
           "process is outside the managed user hierarchy",
         );
         if (!insideBudget(p) && p.pid !== owner.bootstrap_pid)
@@ -741,7 +776,16 @@ export async function configure(
             reserved: p.reserved,
           };
       }
-    const { reserved, maximum } = await applySliceBudget(value, manager, limit, high);
+    const effective = options.preferLockedBudget
+      ? authoritativeBudget(value, limit, high)
+      : { limit, high };
+    const { reserved, maximum } = await applySliceBudget(
+      value,
+      manager,
+      effective.limit,
+      effective.high,
+      options,
+    );
     for (const [owner, items] of owners) {
       const unit = scopeName(owner.pane, owner.pid, owner.start_ticks),
         oldGroups = new Set(
@@ -750,13 +794,12 @@ export async function configure(
             .map((p) => p.cgroup),
         ),
         stable = [...oldGroups].every((g) => g.endsWith(`/${unit}`));
-      await attachScope(
-        unit,
-        owner.bootstrap_pid
-          ? items
-          : items.filter((p) => !insideBudget(p) || (!stable && oldGroups.has(p.cgroup))),
-        Boolean(owner.delegate_scope || owner.pane.startsWith("hc:")),
-      );
+      const targetItems = owner.bootstrap_pid
+        ? items
+        : items.filter((p) => !insideBudget(p) || (!stable && oldGroups.has(p.cgroup)));
+      const delegate = Boolean(owner.delegate_scope || owner.pane.startsWith("hc:"));
+      if (options.attach) await options.attach(unit, targetItems, delegate);
+      else await attachScope(unit, targetItems, delegate);
       value.units[unit] = {
         pane: owner.pane,
         pid: owner.pid,
@@ -1609,10 +1652,14 @@ export async function admit(
     ...(shellPid ? { shell_pid: shellPid } : {}),
     ...(options?.delegateScope ? { delegate_scope: true } : {}),
   };
-  await configure(integer(admission.limit_bytes), integer(admission.high_bytes), "", false, [
-    owner,
-    processTree([pid, ...(shellPid ? [shellPid] : [])]),
-  ]);
+  await configure(
+    integer(admission.limit_bytes),
+    integer(admission.high_bytes),
+    "",
+    false,
+    [owner, processTree([pid, ...(shellPid ? [shellPid] : [])])],
+    { preferLockedBudget: true },
+  );
   return { ...owner, budget_unit: scopeName(pane, pid, ticks) };
 }
 export async function execBudgeted(

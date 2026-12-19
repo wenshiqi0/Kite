@@ -760,12 +760,22 @@ test("isCodexForegroundProcess verifies executable/wrapper entrypoint and never 
       name: "node",
       argv: ["node", "--inspect", "/opt/codex/codex.js", "--remote", sock],
     },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--max-old-space-size=4096", "/opt/codex/codex.js", "--remote", sock],
+    },
     { pid: 10, name: "bun", argv: ["bun", "run", "/opt/codex/codex.js", "--remote", sock] },
+    {
+      pid: 10,
+      name: "bun",
+      argv: ["bun", "--preload", "/tmp/p.js", "/opt/codex/codex.js", "--remote", sock],
+    },
   ]) {
     expect(isCodexForegroundProcess(proc, 10)).toBe(true);
   }
 
-  // Negative (B-7): non-Codex scripts pointing at the same `codex-*.sock` MUST return false.
+  // Negative (B-7): non-Codex scripts and ANY unrecognized runtime/env options fail closed.
   for (const proc of [
     { pid: 10, name: "node", argv: ["node", "inspect.js", "--remote", sock] },
     { pid: 10, name: "node", argv: ["node", "-e", "console.log('codex')", "--remote", sock] },
@@ -775,6 +785,36 @@ test("isCodexForegroundProcess verifies executable/wrapper entrypoint and never 
       argv: ["node", "--eval=console.log(1)", "codex.js", "--remote", sock],
     },
     { pid: 10, name: "node", argv: ["node", "--print=1", "codex.js", "--remote", sock] },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--diagnostic-dir", "codex", "inspect.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--unknown-flag", "codex", "inspect.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "node",
+      argv: ["node", "--max-old-space-size", "codex", "inspect.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "bun",
+      argv: ["bun", "--unknown-flag", "codex", "inspect.js", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "env",
+      argv: ["env", "-S", "node inspect.js", "codex", "--remote", sock],
+    },
+    {
+      pid: 10,
+      name: "env",
+      argv: ["env", "--unknown", "codex", "inspect.js", "--remote", sock],
+    },
     {
       pid: 10,
       name: "node",
