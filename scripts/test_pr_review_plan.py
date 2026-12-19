@@ -196,12 +196,18 @@ class ReviewPlanTests(unittest.TestCase):
                 self.assertEqual(("pause", 2), (r["action"], r["round"]))
 
     def test_paragraph_ordered_list_boundary_in_plan(self):
-        # Unclosed top-level fences (after `2. example`, Unicode `١. example`, or `<img src="x">`)
+        # Unclosed top-level fences or unclosed outer HTML containers across paragraphs
         # MUST NOT mark current head reviewed.
         for body in (
             f"review\n2. example\n   ~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"review\n\u0661. example\n   ~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f'<img src="x">\n~~~\n\n~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS',
+            f"<details>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"<details>\n<summary>Logs</summary>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"<code>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"<div>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"<span>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"hi <code>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
         ):
             with self.subTest(rejected=body):
                 swallowed_pass = {
@@ -212,10 +218,15 @@ class ReviewPlanTests(unittest.TestCase):
                 r = self.plan(comments=[swallowed_pass])
                 self.assertEqual(("preview", "full", 1), (r["action"], r["scope"], r["round"]))
 
-        # Closed top-level fence or HTML type-7 block followed by blank line MUST be recognized as reviewed.
+        # Closed top-level fence, closed HTML containers, or HTML type-7 void block followed by blank line
+        # MUST be recognized as reviewed.
         for body in (
             f"review\n2. example\n   ~~~\nbody\n   ~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
             f'<img src="x">\n~~~\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f"<details>\n<summary>Logs</summary>\nlog\n</details>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f"<div>x</div>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f"hi <code>x</code>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f"<ul><li>a</ul>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
         ):
             with self.subTest(accepted=body):
                 valid_blocked = {

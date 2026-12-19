@@ -39,6 +39,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Mark pr-review-gate pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: python3 scripts/pr_review_gate.py --post-pending "Evaluating pr-review-gate"
+
       - name: Install pinned Bun
         run: |
           curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14"
@@ -50,3 +57,11 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: python3 scripts/pr_review_gate.py
+
+      - name: Mark pr-review-gate error on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: python3 scripts/pr_review_gate.py --post-error "pr-review-gate workflow failed; check Actions log"

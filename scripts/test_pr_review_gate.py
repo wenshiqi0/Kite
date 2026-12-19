@@ -236,6 +236,15 @@ class PrReviewGateTests(unittest.TestCase):
             f"hi <p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
             f"`inline\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS`",
             f"**bold\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS**",
+            # Unclosed outer HTML containers across paragraphs MUST NOT wrap a valid PASS (Round 5 B-6).
+            f"<details>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<details>\n<summary>Logs</summary>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<code>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<div>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<span>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"hi <code>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f'hi <span style="display:none">\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            f"hi <span style=\"display:none\"><p>x</p>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             # Non-blank trailing Unicode NBSP / form-feed lines are NOT CommonMark blank lines.
             f"PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS\n\u00a0",
             f"PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS\n\x0c",
@@ -279,11 +288,16 @@ class PrReviewGateTests(unittest.TestCase):
             # 4-space indented `~~~` after paragraph (continuation) or after blank (indented code) is NOT a fence.
             f"review\n    ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"review\n\n    ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
-            # HTML comment / pre / textarea / details (with blank line) wrapping code fence.
+            # HTML comment / pre / textarea / details / div / code / list / table (properly closed) before marker.
             f"<!--\n```text\n-->\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"<pre>\n```text\n</pre>\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"<textarea>\n```text\n</textarea>\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"<details>\n<summary>Logs</summary>\n\n```text\nlog\n```\n\n</details>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<details>\n<summary>Logs</summary>\nlog\n</details>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<div>x</div>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"hi <code>x</code>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<ul><li>a</ul>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<table><tr><td>a<td>b</table>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             # CommonMark §2.1 bare CR line ending.
             f"review\rPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             # Plain math `<`/`>`, closed inline HTML, void `<img />`, autolinks, and hard line breaks before marker.
@@ -536,8 +550,81 @@ class PrReviewGateTests(unittest.TestCase):
             with self.subTest(pr=pr), patch.dict(os.environ, env, clear=False), \
                     patch.object(gate, "gh_api_json", return_value=pr), \
                     patch.object(gate, "_post_status") as post:
-                self.assertEqual(0, gate.main())
+                self.assertEqual(0, gate.main([]))
                 post.assert_not_called()
+
+    def test_main_posts_error_status_when_bun_verifier_fails(self) -> None:
+        env = {
+            "GITHUB_REPOSITORY": "wenshiqi0/Kite",
+            "PR_NUMBER": "42",
+            "GITHUB_RUN_ID": "123",
+            "KITE_PR_REVIEW_BUN": "/nonexistent/bun-missing",
+        }
+        pr = {
+            "state": "open",
+            "draft": False,
+            "user": {"login": "alice"},
+            "head": {"repo": {"full_name": "wenshiqi0/Kite"}, "sha": HEAD},
+        }
+        blocked = [trusted_comment(f"PR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} BLOCKED")]
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(gate, "gh_api_json", side_effect=[pr, [], blocked]), \
+                patch.object(gate, "_post_status") as post:
+            self.assertEqual(1, gate.main([]))
+            post.assert_called_once()
+            repo_arg, sha_arg, state_arg, desc_arg, url_arg = post.call_args[0]
+            self.assertEqual(("wenshiqi0/Kite", HEAD, "error"), (repo_arg, sha_arg, state_arg))
+            self.assertIn("pr-review-gate error:", desc_arg)
+            self.assertEqual("https://github.com/wenshiqi0/Kite/actions/runs/123", url_arg)
+
+    def test_main_post_error_flag_overrides_stale_success_without_bun_and_skips_ineligible_prs(self) -> None:
+        env = {
+            "GITHUB_REPOSITORY": "wenshiqi0/Kite",
+            "PR_NUMBER": "42",
+            "GITHUB_RUN_ID": "999",
+            "KITE_PR_REVIEW_BUN": "/nonexistent/bun-missing",
+        }
+        open_pr = {
+            "state": "open",
+            "draft": False,
+            "user": {"login": "alice"},
+            "head": {"repo": {"full_name": "wenshiqi0/Kite"}, "sha": HEAD},
+        }
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(gate, "gh_api_json", return_value=open_pr), \
+                patch.object(gate, "_post_status") as post:
+            self.assertEqual(0, gate.main(["--post-pending", "Evaluating pr-review-gate"]))
+            post.assert_called_once_with(
+                "wenshiqi0/Kite",
+                HEAD,
+                "pending",
+                "Evaluating pr-review-gate",
+                "https://github.com/wenshiqi0/Kite/actions/runs/999",
+            )
+
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(gate, "gh_api_json", return_value=open_pr), \
+                patch.object(gate, "_post_status") as post:
+            self.assertEqual(0, gate.main(["--post-error", "pr-review-gate workflow failed; check Actions log"]))
+            post.assert_called_once_with(
+                "wenshiqi0/Kite",
+                HEAD,
+                "error",
+                "pr-review-gate workflow failed; check Actions log",
+                "https://github.com/wenshiqi0/Kite/actions/runs/999",
+            )
+
+        for skipped_pr in (
+            {"state": "closed", "draft": False, "head": {"repo": {"full_name": "wenshiqi0/Kite"}, "sha": HEAD}},
+            {"state": "open", "draft": True, "head": {"repo": {"full_name": "wenshiqi0/Kite"}, "sha": HEAD}},
+            {"state": "open", "draft": False, "head": {"repo": {"full_name": "mallory/Kite"}, "sha": HEAD}},
+        ):
+            for flag in (["--post-pending", "pending"], ["--post-error", "workflow failed"]):
+                with self.subTest(pr=skipped_pr, flag=flag), patch.dict(os.environ, env, clear=False), \
+                        patch.object(gate, "gh_api_json", return_value=skipped_pr), \
+                        patch.object(gate, "_post_status") as post:
+                    self.assertEqual(0, gate.main(flag))
+                    post.assert_not_called()
 
 
 if __name__ == "__main__":

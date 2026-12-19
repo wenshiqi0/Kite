@@ -17,6 +17,7 @@ or swallow a standalone conclusion marker.
 
 from __future__ import annotations
 
+import argparse
 from html.parser import HTMLParser
 import json
 import os
@@ -42,6 +43,33 @@ RAWTEXT_HTML_TAGS = frozenset({
     "script", "style", "textarea", "title", "xmp",
     "iframe", "noembed", "noscript", "plaintext",
 })
+BLOCK_CLOSES_P_TAGS = frozenset({
+    "address", "article", "aside", "blockquote", "dd", "details", "dialog",
+    "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+    "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "main", "menu",
+    "nav", "ol", "p", "pre", "search", "section", "table", "ul",
+})
+CONTAINER_OPTIONAL_CHILDREN: dict[str, frozenset[str]] = {
+    "ul": frozenset({"li"}),
+    "ol": frozenset({"li"}),
+    "dl": frozenset({"dt", "dd"}),
+    "table": frozenset({"colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
+    "thead": frozenset({"tr", "td", "th"}),
+    "tbody": frozenset({"tr", "td", "th"}),
+    "tfoot": frozenset({"tr", "td", "th"}),
+    "tr": frozenset({"td", "th"}),
+}
+SIBLING_OPTIONAL_CLOSERS: dict[str, frozenset[str]] = {
+    "li": frozenset({"li"}),
+    "dt": frozenset({"dt", "dd"}),
+    "dd": frozenset({"dt", "dd"}),
+    "td": frozenset({"td", "th"}),
+    "th": frozenset({"td", "th"}),
+    "tr": frozenset({"td", "th", "tr"}),
+    "thead": frozenset({"colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
+    "tbody": frozenset({"colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
+    "tfoot": frozenset({"colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}),
+}
 BUN_VERIFY_TIMEOUT_SECS = 15
 
 # Verify candidate Markdown bodies in a single Bun invocation using Bun's native CommonMark/GFM
@@ -185,10 +213,10 @@ class _FinalParagraphParser(HTMLParser):
         self.expected_line = expected_line
         self.at_line_start = True
         self.rawtext_tag: str | None = None
-        self.in_p = False
-        self.inner_tags: list[str] = []
+        self.open_tags: list[str] = []
+        self.in_top_p = False
         self.direct_chunks: list[str] = []
-        self.last_p_valid = False
+        self.last_top_p_valid = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -196,24 +224,43 @@ class _FinalParagraphParser(HTMLParser):
             return
         was_line_start = self.at_line_start
         self.at_line_start = False
-        if not self.in_p:
-            if t == "p" and was_line_start:
-                self.in_p = True
-                self.inner_tags = []
-                self.direct_chunks = []
-                self.last_p_valid = False
-            elif t in RAWTEXT_HTML_TAGS:
-                self.rawtext_tag = t
-            return
-        if t == "br":
-            if not self.inner_tags:
+        if t in VOID_HTML_TAGS:
+            if self.in_top_p and self.open_tags == ["p"] and t == "br":
                 self.direct_chunks.append("\n")
+            elif not self.in_top_p:
+                self.last_top_p_valid = False
             return
-        if t not in VOID_HTML_TAGS:
-            self.inner_tags.append(t)
-            self.direct_chunks.append("\n\0")
-            if t in RAWTEXT_HTML_TAGS:
-                self.rawtext_tag = t
+        if t in RAWTEXT_HTML_TAGS:
+            self.rawtext_tag = t
+            self.last_top_p_valid = False
+            if self.in_top_p:
+                self.direct_chunks.append("\n\0")
+            self.open_tags.append(t)
+            return
+        if not self.in_top_p:
+            self.last_top_p_valid = False
+            auto_close = SIBLING_OPTIONAL_CLOSERS.get(t)
+            if auto_close:
+                while self.open_tags and self.open_tags[-1] in auto_close:
+                    self.open_tags.pop()
+            if t == "p" and not attrs and was_line_start and not self.open_tags:
+                self.open_tags.append("p")
+                self.in_top_p = True
+                self.direct_chunks = []
+                return
+            self.open_tags.append(t)
+            return
+        if t in BLOCK_CLOSES_P_TAGS:
+            # Close only the top-level `<p>` at index 0; any unclosed inline tags remain on
+            # `open_tags` so subsequent `<p>` elements cannot pass as unenclosed top-level blocks.
+            if self.open_tags and self.open_tags[0] == "p":
+                self.open_tags.pop(0)
+            self.in_top_p = False
+            self.last_top_p_valid = False
+            self.open_tags.append(t)
+            return
+        self.open_tags.append(t)
+        self.direct_chunks.append("\n\0")
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if self.rawtext_tag is not None:
@@ -221,8 +268,10 @@ class _FinalParagraphParser(HTMLParser):
         t = tag.lower()
         if t in VOID_HTML_TAGS:
             self.at_line_start = False
-            if self.in_p and not self.inner_tags and t == "br":
+            if self.in_top_p and self.open_tags == ["p"] and t == "br":
                 self.direct_chunks.append("\n")
+            elif not self.in_top_p:
+                self.last_top_p_valid = False
             return
         # HTML5 ignores trailing `/` on non-void tags (e.g. `<span />`, `<code />`, `<script />`);
         # they remain open and wrap subsequent text.
@@ -235,31 +284,48 @@ class _FinalParagraphParser(HTMLParser):
                 return
             self.rawtext_tag = None
             self.at_line_start = False
-            if self.in_p:
-                for idx in range(len(self.inner_tags) - 1, -1, -1):
-                    if self.inner_tags[idx] == t:
-                        del self.inner_tags[idx:]
-                        break
+            if self.open_tags and self.open_tags[-1] == t:
+                self.open_tags.pop()
             return
         self.at_line_start = False
-        if not self.in_p:
+        if t == "p" and self.in_top_p:
+            if self.open_tags == ["p"]:
+                self.open_tags.pop()
+                self.in_top_p = False
+                lines = re.split(r"\r\n|\r|\n", "".join(self.direct_chunks))
+                while lines and not lines[-1]:
+                    lines.pop()
+                self.last_top_p_valid = bool(lines and lines[-1] == self.expected_line)
+            else:
+                # Unclosed inline tags inside `<p>` stay on `open_tags` across `</p>`.
+                if self.open_tags and self.open_tags[0] == "p":
+                    self.open_tags.pop(0)
+                self.in_top_p = False
+                self.last_top_p_valid = False
             return
-        if t == "p" and not self.inner_tags:
-            lines = re.split(r"\r\n|\r|\n", "".join(self.direct_chunks))
-            while lines and not lines[-1]:
-                lines.pop()
-            self.last_p_valid = bool(lines and lines[-1] == self.expected_line)
-            self.in_p = False
+        self.last_top_p_valid = False
+        if self.open_tags and self.open_tags[-1] == t:
+            self.open_tags.pop()
             return
-        if t == "p":
-            self.last_p_valid = False
-            self.in_p = False
-            self.inner_tags = []
-            return
-        for idx in range(len(self.inner_tags) - 1, -1, -1):
-            if self.inner_tags[idx] == t:
-                del self.inner_tags[idx:]
-                break
+        optional_children = CONTAINER_OPTIONAL_CHILDREN.get(t)
+        if optional_children is None and t in BLOCK_CLOSES_P_TAGS and t != "p":
+            optional_children = frozenset({"p"})
+        elif optional_children is not None:
+            optional_children = optional_children | frozenset({"p"})
+        if optional_children:
+            idx = len(self.open_tags) - 1
+            while idx >= 0 and self.open_tags[idx] in optional_children:
+                idx -= 1
+            if idx >= 0 and self.open_tags[idx] == t:
+                del self.open_tags[idx:]
+                return
+        # For misnested inline closing tags inside the current top-level `<p>`, pop only the
+        # matching tag without discarding still-open sibling/child tags.
+        if self.in_top_p:
+            for idx in range(len(self.open_tags) - 1, 0, -1):
+                if self.open_tags[idx] == t:
+                    self.open_tags.pop(idx)
+                    break
 
     def handle_comment(self, data: str) -> None:
         if self.rawtext_tag is not None:
@@ -271,15 +337,17 @@ class _FinalParagraphParser(HTMLParser):
             return
         if data:
             self.at_line_start = data.endswith(("\n", "\r"))
-        if self.in_p and not self.inner_tags:
+        if self.in_top_p and self.open_tags == ["p"]:
             self.direct_chunks.append(data)
+        elif not self.in_top_p and data.strip():
+            self.last_top_p_valid = False
 
 
 def _final_paragraph_marker_is_direct_text(html: str, expected_line: str) -> bool:
     parser = _FinalParagraphParser(expected_line)
     parser.feed(html)
     parser.close()
-    return parser.rawtext_tag is None and not parser.in_p and parser.last_p_valid
+    return parser.rawtext_tag is None and not parser.open_tags and not parser.in_top_p and parser.last_top_p_valid
 
 
 def _verify_markdown_markers(candidates: list[tuple[str, str]]) -> list[bool]:
@@ -455,7 +523,26 @@ def _post_status(repo: str, head_sha: str, state: str, description: str, target_
     subprocess.check_call(cmd, stdout=subprocess.DEVNULL)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    status_modes = parser.add_mutually_exclusive_group()
+    status_modes.add_argument(
+        "--post-pending",
+        metavar="MESSAGE",
+        help="post commit status state=pending for eligible open same-repo PR without invoking bun",
+    )
+    status_modes.add_argument(
+        "--post-error",
+        metavar="MESSAGE",
+        help="post commit status state=error for eligible open same-repo PR without invoking bun",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="evaluate gate without posting a GitHub commit status",
+    )
+    args = parser.parse_args(argv)
+
     repo = os.environ["GITHUB_REPOSITORY"].strip()
     pr_number = os.environ["PR_NUMBER"].strip()
     server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
@@ -477,18 +564,45 @@ def main() -> int:
     head_sha = str((pr.get("head") or {}).get("sha") or "")
     if not SHA_RE.match(head_sha):
         raise ValueError(f"Invalid PR head SHA: {head_sha!r}")
-    pr_author = str((pr.get("user") or {}).get("login") or "")
-    reviews = gh_api_json(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100", paginate=True)
-    comments = gh_api_json(f"repos/{repo}/issues/{pr_number}/comments?per_page=100", paginate=True)
 
-    state, description = evaluate_gate(
-        head_sha=head_sha,
-        pr_author=pr_author,
-        reviews=reviews,
-        comments=comments,
-    )
+    if args.post_pending is not None:
+        description = args.post_pending.strip() or "Evaluating pr-review-gate"
+        print(f"PR #{pr_number} ({head_sha[:7]}): pending — {description}")
+        if not args.dry_run:
+            _post_status(repo, head_sha, "pending", description, target_url)
+        return 0
+
+    if args.post_error is not None:
+        description = args.post_error.strip() or "pr-review-gate workflow failed; check Actions log"
+        print(f"PR #{pr_number} ({head_sha[:7]}): error — {description}")
+        if not args.dry_run:
+            _post_status(repo, head_sha, "error", description, target_url)
+        return 0
+
+    try:
+        pr_author = str((pr.get("user") or {}).get("login") or "")
+        reviews = gh_api_json(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100", paginate=True)
+        comments = gh_api_json(f"repos/{repo}/issues/{pr_number}/comments?per_page=100", paginate=True)
+
+        state, description = evaluate_gate(
+            head_sha=head_sha,
+            pr_author=pr_author,
+            reviews=reviews,
+            comments=comments,
+        )
+    except Exception as exc:
+        err_desc = f"pr-review-gate error: {exc}"
+        print(f"PR #{pr_number} ({head_sha[:7]}): error — {err_desc}", file=sys.stderr)
+        if not args.dry_run:
+            try:
+                _post_status(repo, head_sha, "error", err_desc, target_url)
+            except Exception as post_exc:
+                print(f"Failed to post error status for {head_sha[:7]}: {post_exc}", file=sys.stderr)
+        return 1
+
     print(f"PR #{pr_number} ({head_sha[:7]}): {state} — {description}")
-    _post_status(repo, head_sha, state, description, target_url)
+    if not args.dry_run:
+        _post_status(repo, head_sha, state, description, target_url)
     return 0
 
 
