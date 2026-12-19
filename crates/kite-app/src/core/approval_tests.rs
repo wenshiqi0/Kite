@@ -1793,6 +1793,12 @@ async fn pi_provider_discovery_session_creation_activation_and_swarm_guard() {
 
 type InitializeGate = (Arc<Notify>, Arc<Notify>);
 
+#[derive(Clone)]
+enum ResumeAction {
+    NoRollout,
+    Gate(InitializeGate),
+}
+
 struct MultiProxyPeer {
     threads: Vec<String>,
     open_proxies: Arc<std::sync::atomic::AtomicUsize>,
@@ -1801,6 +1807,7 @@ struct MultiProxyPeer {
     proxy_channels: Arc<Mutex<BTreeSet<ChannelId>>>,
     proxy_handles: Arc<Mutex<BTreeMap<String, (ChannelId, russh::server::Handle)>>>,
     initialize_gates: Arc<Mutex<BTreeMap<String, InitializeGate>>>,
+    resume_scripts: Arc<Mutex<BTreeMap<String, std::collections::VecDeque<ResumeAction>>>>,
     catalog: Arc<Mutex<Value>>,
     terminal_api_barrier: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
 }
@@ -1978,6 +1985,41 @@ impl server::Handler for MultiProxyPeer {
                     continue;
                 }
             }
+            if method == "thread/resume" {
+                let thread = request["params"]["threadId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let action = lock(&self.resume_scripts)
+                    .get_mut(&thread)
+                    .and_then(|queue| queue.pop_front());
+                match action {
+                    Some(ResumeAction::NoRollout) => {
+                        send(
+                            session,
+                            channel,
+                            json!({"id": request["id"], "error": "no rollout found for thread id"}),
+                        )?;
+                        continue;
+                    }
+                    Some(ResumeAction::Gate((started, release))) => {
+                        let handle = session.handle();
+                        let reply = json!({
+                            "id": request["id"],
+                            "result": {"thread": {"id": thread, "status": {"type": "active"}}}
+                        });
+                        tokio::spawn(async move {
+                            started.notify_one();
+                            release.notified().await;
+                            let _ = handle
+                                .data(channel, format!("{reply}\n").into_bytes())
+                                .await;
+                        });
+                        continue;
+                    }
+                    None => {}
+                }
+            }
             let result = match method {
                 "initialize" => json!({"serverInfo":{"name":"multi-proxy-fixture"}}),
                 "model/list" => json!({
@@ -2037,6 +2079,7 @@ struct MultiProxyFixture {
     proxy_channels: Arc<Mutex<BTreeSet<ChannelId>>>,
     proxy_handles: Arc<Mutex<BTreeMap<String, (ChannelId, russh::server::Handle)>>>,
     initialize_gates: Arc<Mutex<BTreeMap<String, InitializeGate>>>,
+    resume_scripts: Arc<Mutex<BTreeMap<String, std::collections::VecDeque<ResumeAction>>>>,
     terminal_api_barrier: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
     _directory: tempfile::TempDir,
     server: JoinHandle<()>,
@@ -2049,6 +2092,7 @@ impl MultiProxyFixture {
         let proxy_channels = Arc::new(Mutex::new(BTreeSet::new()));
         let proxy_handles = Arc::new(Mutex::new(BTreeMap::new()));
         let initialize_gates = Arc::new(Mutex::new(BTreeMap::new()));
+        let resume_scripts = Arc::new(Mutex::new(BTreeMap::new()));
         let catalog = Arc::new(Mutex::new(json!({"revision":1,"now_ms":1,"sessions":[]})));
         let terminal_api_barrier = Arc::new(Mutex::new(None));
         let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[21; 32]));
@@ -2064,6 +2108,7 @@ impl MultiProxyFixture {
         let peer_channels = proxy_channels.clone();
         let peer_handles = proxy_handles.clone();
         let peer_gates = initialize_gates.clone();
+        let peer_resumes = resume_scripts.clone();
         let peer_catalog = catalog.clone();
         let peer_barrier = terminal_api_barrier.clone();
         let server = tokio::spawn(async move {
@@ -2076,6 +2121,7 @@ impl MultiProxyFixture {
                 proxy_channels: peer_channels,
                 proxy_handles: peer_handles,
                 initialize_gates: peer_gates,
+                resume_scripts: peer_resumes,
                 catalog: peer_catalog,
                 terminal_api_barrier: peer_barrier,
             };
@@ -2132,10 +2178,15 @@ impl MultiProxyFixture {
             proxy_channels,
             proxy_handles,
             initialize_gates,
+            resume_scripts,
             terminal_api_barrier,
             _directory: directory,
             server,
         }
+    }
+
+    fn script_resume(&self, thread: &str, actions: Vec<ResumeAction>) {
+        lock(&self.resume_scripts).insert(thread.to_owned(), actions.into());
     }
 
     fn gate_initialize(&self, thread: &str) -> InitializeGate {
@@ -3039,6 +3090,8 @@ async fn same_key_waiter_exits_without_reconnecting_on_archive_and_delete() {
     tokio::time::timeout(Duration::from_secs(2), a_started.notified())
         .await
         .expect("A1 did not reach initialize handshake");
+    let a2_waiting = Arc::new(Notify::new());
+    *lock(&core.connect_wait_hook) = Some(a2_waiting.clone());
     let a2 = {
         let core = core.clone();
         let conn = fixture.connection.clone();
@@ -3048,8 +3101,10 @@ async fn same_key_waiter_exits_without_reconnecting_on_archive_and_delete() {
             core.refresh_composer(&conn, &conv_a, &agent, 0).await;
         })
     };
-    // Ensure A2 is parked in ConnectPlan::Wait before archiving.
-    tokio::task::yield_now().await;
+    // Wait deterministically until A2 has entered ConnectPlan::Wait before archiving.
+    tokio::time::timeout(Duration::from_secs(2), a2_waiting.notified())
+        .await
+        .expect("A2 did not enter ConnectPlan::Wait");
     assert_eq!(fixture.total_proxy_opens.load(Ordering::SeqCst), 1);
 
     core.archive_session(archive_session_id, true)
@@ -3092,6 +3147,8 @@ async fn same_key_waiter_exits_without_reconnecting_on_archive_and_delete() {
     tokio::time::timeout(Duration::from_secs(2), b_started.notified())
         .await
         .expect("B1 did not reach initialize handshake");
+    let b2_waiting = Arc::new(Notify::new());
+    *lock(&core.connect_wait_hook) = Some(b2_waiting.clone());
     let b2 = {
         let core = core.clone();
         let conn = fixture.connection.clone();
@@ -3101,7 +3158,9 @@ async fn same_key_waiter_exits_without_reconnecting_on_archive_and_delete() {
             core.refresh_composer(&conn, &conv_b, &agent, 0).await;
         })
     };
-    tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_secs(2), b2_waiting.notified())
+        .await
+        .expect("B2 did not enter ConnectPlan::Wait");
     assert_eq!(fixture.total_proxy_opens.load(Ordering::SeqCst), 2);
 
     core.delete_session("pool-host".into(), delete_session_id)
@@ -3125,5 +3184,183 @@ async fn same_key_waiter_exits_without_reconnecting_on_archive_and_delete() {
     assert!(core.chat_clients.lock().await.is_empty());
     assert_eq!(fixture.total_proxy_opens.load(Ordering::SeqCst), 2);
     fixture.wait_open_proxies(0).await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn stale_observe_thread_cannot_clobber_replacement_client_composer_or_watcher() {
+    let t1 = "11111111-1111-1111-1111-111111111111";
+    let fixture = MultiProxyFixture::start(&[t1]).await;
+    let core = &fixture.core;
+    let agent = MultiProxyFixture::make_agent(t1);
+    let conversation = ConversationKey::new("pool-host", &agent.terminal_id);
+    let key = AgentKey::new("pool-host", &agent);
+
+    core.select(Some(conversation.clone()), |s| {
+        s.selected_host = Some("pool-host".into());
+        s.agents = vec![agent.clone()];
+    });
+    core.update_live(&conversation, |live| {
+        live.publish_conversation(
+            vec![Arc::new(Item::new(
+                "u-1".into(),
+                Role::User,
+                vec![Block::Text("hello".into())],
+            ))],
+            true,
+        );
+    });
+
+    // Part 1 (Medium-03): Client dies during observe_thread() with no replacement yet ->
+    // refresh_composer must prune it and MUST NOT mark Composer.ready = true.
+    let (x_started, _x_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    fixture.script_resume(
+        t1,
+        vec![
+            ResumeAction::NoRollout,
+            ResumeAction::Gate((x_started.clone(), _x_release.clone())),
+        ],
+    );
+    let task_x = {
+        let core = core.clone();
+        let conn = fixture.connection.clone();
+        let conv = conversation.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            core.refresh_composer(&conn, &conv, &agent, 0).await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), x_started.notified())
+        .await
+        .expect("client X did not reach observe_thread");
+    fixture.close_proxy_from_server(t1).await;
+    tokio::time::timeout(Duration::from_secs(2), task_x)
+        .await
+        .expect("task X did not exit after server close")
+        .unwrap();
+    assert!(!core.snapshot().composer.ready);
+    assert!(core.chat_clients.lock().await.is_empty());
+    fixture.wait_open_proxies(0).await;
+
+    // Part 2 (Medium-02): Client A installs and blocks inside observe_thread(); A is replaced in
+    // chat_clients by fresh Client B; then A's observe_thread() succeeds late -> B's composer,
+    // runtime_client_id, and live stream watcher must stay intact and un-clobbered.
+    let (a_started, a_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    fixture.script_resume(
+        t1,
+        vec![
+            ResumeAction::NoRollout,
+            ResumeAction::Gate((a_started.clone(), a_release.clone())),
+        ],
+    );
+    let task_a = {
+        let core = core.clone();
+        let conn = fixture.connection.clone();
+        let conv = conversation.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            core.refresh_composer(&conn, &conv, &agent, 0).await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), a_started.notified())
+        .await
+        .expect("client A did not reach observe_thread");
+
+    // Evict A from chat_clients (keeping A's proxy alive so its observe_thread stays pending) and
+    // connect replacement Client B for the same AgentKey.
+    let held_a = core
+        .chat_clients
+        .lock()
+        .await
+        .remove(&key)
+        .expect("client A installed before observe_thread");
+    let client_a_id = held_a.id();
+
+    core.refresh_composer(&fixture.connection, &conversation, &agent, 0)
+        .await;
+    let client_b_id = core
+        .chat_clients
+        .lock()
+        .await
+        .get(&key)
+        .expect("client B installed")
+        .id();
+    assert!(client_b_id > client_a_id);
+    assert!(core.snapshot().composer.ready);
+    assert_eq!(
+        core.read_live(&conversation, |live| live.runtime_client_id),
+        Some(Some(client_b_id))
+    );
+
+    // Push a live delta on replacement Client B and confirm B's watcher publishes it.
+    for event in [
+        json!({"method":"turn/started","params":{"threadId":t1,"turn":{"id":"turn-b"}}}),
+        json!({"method":"item/started","params":{"threadId":t1,"turnId":"turn-b","item":{"id":"msg-b","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":t1,"turnId":"turn-b","itemId":"msg-b","delta":"From B"}}),
+    ] {
+        fixture.push_server_event(t1, event).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if core
+            .snapshot()
+            .conversation
+            .iter()
+            .any(|m| m.id == "msg-b" && m.text() == "From B")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "client B delta not published");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Now unblock stale Client A's observe_thread() and let task A finish.
+    a_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), task_a)
+        .await
+        .expect("stale task A did not finish")
+        .unwrap();
+
+    // Client B's chat_clients entry, composer, runtime_client_id, and live watcher must remain
+    // completely intact.
+    assert_eq!(
+        core.chat_clients.lock().await.get(&key).map(|c| c.id()),
+        Some(client_b_id)
+    );
+    assert!(core.snapshot().composer.ready);
+    assert_eq!(
+        core.read_live(&conversation, |live| (
+            live.runtime_client_id,
+            live.runtime_job.as_ref().is_some_and(|j| !j.is_finished())
+        )),
+        Some((Some(client_b_id), true))
+    );
+
+    // Confirm B's watcher is still actively processing events after A exited.
+    fixture
+        .push_server_event(
+            t1,
+            json!({"method":"item/agentMessage/delta","params":{"threadId":t1,"turnId":"turn-b","itemId":"msg-b","delta":" + intact"}}),
+        )
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if core
+            .snapshot()
+            .conversation
+            .iter()
+            .any(|m| m.id == "msg-b" && m.text() == "From B + intact")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "client B watcher stopped updating after stale task A finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    drop(held_a);
+    fixture.wait_open_proxies(1).await;
     fixture.stop().await;
 }
