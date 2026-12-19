@@ -55,50 +55,71 @@ if (!payload || typeof payload.parse5Entry !== "string" || !Array.isArray(payloa
   throw new Error("Expected JSON object with parse5Entry and items");
 }
 
-const { parse, Parser } = await import(pathToFileURL(payload.parse5Entry).href);
-if (typeof parse !== "function" || typeof Parser?.getFragmentParser !== "function") {
-  throw new Error("Loaded parse5 module does not export parse() and Parser.getFragmentParser()");
+const { parseFragment, Parser, InsertionMode } = await import(pathToFileURL(payload.parse5Entry).href);
+if (
+  typeof parseFragment !== "function" ||
+  typeof Parser !== "function" ||
+  !InsertionMode ||
+  typeof InsertionMode.AFTER_BODY !== "number"
+) {
+  throw new Error("Loaded parse5 module does not export parseFragment, Parser, and InsertionMode");
 }
 
 const ROOT_TAGS = new Set(["html", "body", "frameset"]);
 const isAsciiWhitespace = (value) => !/[^\t\n\f\r ]/.test(value);
 
-const verifyHtml = (html, nonce) => {
-  const parser = Parser.getFragmentParser(null, { sourceCodeLocationInfo: true });
+const verifyDocumentRootBalance = (html) => {
+  const docParser = new Parser({ sourceCodeLocationInfo: true });
   const seenStart = new WeakSet();
   const seenEnd = new WeakSet();
   const rootDepth = { html: 0, body: 0, frameset: 0 };
 
-  const origStart = parser._startTagOutsideForeignContent.bind(parser);
-  parser._startTagOutsideForeignContent = (token) => {
+  const origStart = docParser._startTagOutsideForeignContent.bind(docParser);
+  docParser._startTagOutsideForeignContent = (token) => {
     if (!seenStart.has(token)) {
       seenStart.add(token);
-      if (parser.openElements.tmplCount === 0 && ROOT_TAGS.has(token.tagName)) {
+      if (docParser.openElements.tmplCount === 0 && ROOT_TAGS.has(token.tagName)) {
         rootDepth[token.tagName] += 1;
       }
     }
     return origStart(token);
   };
 
-  const origEnd = parser._endTagOutsideForeignContent.bind(parser);
-  parser._endTagOutsideForeignContent = (token) => {
-    if (!seenEnd.has(token)) {
+  const origEnd = docParser._endTagOutsideForeignContent.bind(docParser);
+  docParser._endTagOutsideForeignContent = (token) => {
+    const first = !seenEnd.has(token);
+    if (first) {
       seenEnd.add(token);
-      if (parser.openElements.tmplCount === 0 && ROOT_TAGS.has(token.tagName)) {
-        if (rootDepth[token.tagName] > 0) {
-          rootDepth[token.tagName] -= 1;
-        }
+    }
+    const inMain = first && docParser.openElements.tmplCount === 0;
+    const beforeMode = docParser.insertionMode;
+    const beforeTop = docParser.openElements.stackTop;
+    const result = origEnd(token);
+    if (inMain && ROOT_TAGS.has(token.tagName)) {
+      const accepted =
+        (token.tagName === "body" && docParser.insertionMode === InsertionMode.AFTER_BODY) ||
+        (token.tagName === "html" && docParser.insertionMode === InsertionMode.AFTER_AFTER_BODY) ||
+        (token.tagName === "frameset" &&
+          beforeMode === InsertionMode.IN_FRAMESET &&
+          docParser.openElements.stackTop < beforeTop);
+      if (accepted && rootDepth[token.tagName] > 0) {
+        rootDepth[token.tagName] -= 1;
       }
     }
-    return origEnd(token);
+    return result;
   };
 
-  parser.tokenizer.write(html, true);
-  const fragment = parser.getFragment();
+  docParser.tokenizer.write(html, true);
   if (rootDepth.html !== 0 || rootDepth.body !== 0 || rootDepth.frameset !== 0) {
     return false;
   }
+  const htmlNode = docParser.document.childNodes?.find((n) => n.nodeName === "html");
+  const bodyNode = htmlNode?.childNodes?.find((n) => n.nodeName === "body");
+  return Boolean(htmlNode && bodyNode);
+};
 
+const verifyHtml = (html, nonce) => {
+  const fragment = parseFragment(html, { sourceCodeLocationInfo: true });
   const kids = [...(fragment.childNodes ?? [])];
   while (
     kids.length > 0 &&
@@ -124,12 +145,7 @@ const verifyHtml = (html, nonce) => {
   ) {
     return false;
   }
-
-  // Reject document-level `<frameset>` replacing `<body>` (e.g. `<frameset></frameset>`).
-  const doc = parse(html);
-  const htmlNode = doc.childNodes?.find((n) => n.nodeName === "html");
-  const bodyNode = htmlNode?.childNodes?.find((n) => n.nodeName === "body");
-  if (!htmlNode || !bodyNode) {
+  if (!verifyDocumentRootBalance(html)) {
     return false;
   }
   const pKids = [...(lastEl.childNodes ?? [])];

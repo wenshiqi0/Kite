@@ -288,6 +288,19 @@ class PrReviewGateTests(unittest.TestCase):
             f'<body style="display:none"><template></body></template>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
             f"<!DOCTYPE html><frameset></frameset>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             f'<html lang="en"><head></head><frameset></frameset></html>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS',
+            # Round 11 B-15: HTML5-ignored `</body>`/`</html>` inside WHATWG scoping boundaries MUST NOT close unclosed `<body>`/`<html>`.
+            *(
+                f"<body hidden><{tag}></body></{tag}>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS"
+                for tag in ("table", "object", "applet", "marquee", "select")
+            ),
+            *(
+                f"<html hidden><{tag}></html></{tag}>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS"
+                for tag in ("table", "object", "applet", "marquee", "select")
+            ),
+            f"<body hidden><table><td></body></td></table>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<body hidden><table><caption></body></caption></table>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<body hidden><svg><foreignObject></body></foreignObject></svg>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
+            f"<body hidden><math><mtext></body></mtext></math>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS",
             # Round 7 B-11: non-formatting inline end tags MUST NOT cross over a special `<p>` across paragraphs.
             *(
                 f"<{tag}>\n\nx</{tag}>\n\nPR-REVIEW: ROUND 2 BASE {BASE} HEAD {HEAD} PASS"
@@ -376,7 +389,6 @@ class PrReviewGateTests(unittest.TestCase):
             f'See <body lang="en">text</body> here.\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
             f'<div><body lang="en">text</body></div>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
             f'<p><body lang="en">text</body></p>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
-            f'<svg><foreignObject><body lang="en">x</body></foreignObject></svg>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
             f'<template><body style="display:none"></template>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
             # Astral Unicode emoji before marker verifies Python-to-JS provenance nonce slicing.
             f"🚀 Findings listed above\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
@@ -740,7 +752,7 @@ class PrReviewGateTests(unittest.TestCase):
             shared_parse5 = root / "node_modules" / "parse5" / "dist" / "index.js"
             shared_parse5.parent.mkdir(parents=True)
             shared_parse5.write_text(
-                "export function parse() {}\nexport class Parser { static getFragmentParser() {} }\n",
+                "export function parseFragment() {}\nexport class Parser {}\nexport const InsertionMode = { AFTER_BODY: 18, IN_FRAMESET: 19, AFTER_AFTER_BODY: 21 };\n",
                 encoding="utf-8",
             )
 
