@@ -3364,3 +3364,263 @@ async fn stale_observe_thread_cannot_clobber_replacement_client_composer_or_watc
     fixture.wait_open_proxies(1).await;
     fixture.stop().await;
 }
+
+#[tokio::test]
+async fn idle_eof_between_snapshot_and_ready_clears_composer_ready_unconditionally() {
+    let t1 = "11111111-1111-1111-1111-111111111111";
+    let fixture = MultiProxyFixture::start(&[t1]).await;
+    let core = &fixture.core;
+    let agent = MultiProxyFixture::make_agent(t1);
+    let conversation = ConversationKey::new("pool-host", &agent.terminal_id);
+    let key = AgentKey::new("pool-host", &agent);
+
+    core.select(Some(conversation.clone()), |s| {
+        s.selected_host = Some("pool-host".into());
+        s.agents = vec![agent.clone()];
+    });
+    core.refresh_composer(&fixture.connection, &conversation, &agent, 0)
+        .await;
+    assert!(core.snapshot().composer.ready);
+
+    // Take an observer (zero Arc<ChatClient> retention) while client is in pure Idle phase with no
+    // pending interactions, then reset live watcher/ready to re-enter the post-observe commit path.
+    let mut test_obs = core
+        .chat_clients
+        .lock()
+        .await
+        .get(&key)
+        .expect("client present")
+        .observer();
+    let (idle_state, initially_closed) = test_obs.snapshot();
+    assert_eq!(idle_state.phase(), ResponseActivity::Idle);
+    assert!(!idle_state.has_protected_activity());
+    assert!(!initially_closed);
+    let initial_history = idle_state.history_revision();
+
+    core.update_live(&conversation, |live| {
+        if let Some(job) = live.runtime_job.take() {
+            job.abort();
+        }
+        live.runtime_client_id = None;
+        live.composer.ready = false;
+    });
+
+    // Pause refresh_composer AFTER taking `(Idle, closed = false)` snapshot and BEFORE setting
+    // `live.composer.ready = true` and spawning `watch_client_runtime`.
+    let entered = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    *lock(&core.post_snapshot_hook) = Some((entered.clone(), proceed.clone()));
+    let refresh_task = {
+        let core = core.clone();
+        let conn = fixture.connection.clone();
+        let conv = conversation.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            core.refresh_composer(&conn, &conv, &agent, 0).await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("refresh_composer did not reach post-snapshot hook");
+
+    // Peer sends EOF while phase is pure Idle (stream/history revisions unchanged!) BEFORE
+    // refresh_composer publishes `ready = true`.
+    fixture.close_proxy_from_server(t1).await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        test_obs.wait_for_history_or_close(initial_history),
+    )
+    .await
+    .expect("observer did not wake on Idle EOF");
+    assert!(
+        test_obs.snapshot().1,
+        "client must be closed before release"
+    );
+
+    // Let refresh_composer finish publishing `ready = true` and spawning `watch_client_runtime`:
+    // the `(stream_rev, history_rev, false -> true)` watch transition must unconditionally wake
+    // the watcher and clear `live.composer.ready` back to `false`.
+    proceed.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), refresh_task)
+        .await
+        .expect("refresh_composer did not complete")
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let ready = core.snapshot().composer.ready;
+        let watcher_done = core
+            .read_live(&conversation, |live| {
+                live.runtime_job.as_ref().is_some_and(|j| j.is_finished())
+            })
+            .unwrap_or(false);
+        if !ready && watcher_done {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watch_client_runtime did not clear composer.ready after Idle EOF (ready={ready}, watcher_done={watcher_done})"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fixture.wait_open_proxies(0).await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn superseded_client_aborts_before_chat_selection_and_never_clobbers_uninitialized_replacement()
+ {
+    let t1 = "11111111-1111-1111-1111-111111111111";
+    let fixture = MultiProxyFixture::start(&[t1]).await;
+    let core = &fixture.core;
+    let agent = MultiProxyFixture::make_agent(t1);
+    let conversation = ConversationKey::new("pool-host", &agent.terminal_id);
+    let key = AgentKey::new("pool-host", &agent);
+    let draft_key = AgentKey::draft_model(&conversation.host, &conversation.conversation);
+
+    core.select(Some(conversation.clone()), |s| {
+        s.selected_host = Some("pool-host".into());
+        s.agents = vec![agent.clone()];
+    });
+
+    // Seed a draft model selection in `chat-settings` so we can prove stale Client A never calls
+    // `chat_selection()` (which removes the draft entry on consumption).
+    {
+        let store = lock(&core.store);
+        let store = store.as_ref().unwrap();
+        let mut settings: BTreeMap<AgentKey, Selection> = BTreeMap::new();
+        settings.insert(
+            draft_key.clone(),
+            Selection {
+                model: "fixture".into(),
+                effort: "high".into(),
+                ..Selection::default()
+            },
+        );
+        store.write_document("chat-settings", &settings).unwrap();
+    }
+
+    // Pause Client A right after `observe_thread()` finishes, before the post-observe commit lock.
+    let a_entered = Arc::new(Notify::new());
+    let a_proceed = Arc::new(Notify::new());
+    *lock(&core.post_observe_hook) = Some((a_entered.clone(), a_proceed.clone()));
+    let task_a = {
+        let core = core.clone();
+        let conn = fixture.connection.clone();
+        let conv = conversation.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            core.refresh_composer(&conn, &conv, &agent, 0).await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), a_entered.notified())
+        .await
+        .expect("client A did not reach post-observe hook");
+
+    // Evict Client A from `chat_clients` and install replacement Client B while B is still gated
+    // inside `observe_thread()` — so `live.runtime_client_id` is STILL `None`!
+    let held_a = core
+        .chat_clients
+        .lock()
+        .await
+        .remove(&key)
+        .expect("client A installed");
+    let client_a_id = held_a.id();
+
+    let (b_started, b_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    fixture.script_resume(
+        t1,
+        vec![
+            ResumeAction::NoRollout,
+            ResumeAction::Gate((b_started.clone(), b_release.clone())),
+        ],
+    );
+    let task_b = {
+        let core = core.clone();
+        let conn = fixture.connection.clone();
+        let conv = conversation.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            core.refresh_composer(&conn, &conv, &agent, 0).await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), b_started.notified())
+        .await
+        .expect("client B did not install and enter observe_thread");
+    let client_b_id = core
+        .chat_clients
+        .lock()
+        .await
+        .get(&key)
+        .expect("client B installed in chat_clients")
+        .id();
+    assert!(client_b_id > client_a_id);
+    assert_eq!(
+        core.read_live(&conversation, |live| live.runtime_client_id),
+        Some(None),
+        "replacement client B has not set runtime_client_id yet"
+    );
+
+    // Resume stale Client A: it must see `Arc::ptr_eq` mismatch under `chat_clients` lock and exit
+    // cleanly WITHOUT consuming the draft via `chat_selection()` or writing into `live`.
+    a_proceed.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), task_a)
+        .await
+        .expect("stale task A did not finish")
+        .unwrap();
+
+    assert!(!core.snapshot().composer.ready);
+    assert_eq!(
+        core.read_live(&conversation, |live| (
+            live.runtime_client_id,
+            live.runtime_job.is_some()
+        )),
+        Some((None, false))
+    );
+    {
+        let store = lock(&core.store);
+        let settings: BTreeMap<AgentKey, Selection> = store
+            .as_ref()
+            .unwrap()
+            .read_document("chat-settings")
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            settings.contains_key(&draft_key),
+            "superseded client A must not consume draft settings"
+        );
+    }
+
+    // Now unblock replacement Client B: B consumes the draft, marks ready, and installs its watcher.
+    b_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), task_b)
+        .await
+        .expect("replacement task B did not finish")
+        .unwrap();
+    assert!(core.snapshot().composer.ready);
+    assert_eq!(
+        core.read_live(&conversation, |live| (
+            live.runtime_client_id,
+            live.runtime_job.as_ref().is_some_and(|j| !j.is_finished())
+        )),
+        Some((Some(client_b_id), true))
+    );
+    {
+        let store = lock(&core.store);
+        let settings: BTreeMap<AgentKey, Selection> = store
+            .as_ref()
+            .unwrap()
+            .read_document("chat-settings")
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            !settings.contains_key(&draft_key),
+            "replacement client B should consume the preserved draft settings"
+        );
+        assert!(settings.contains_key(&key));
+    }
+
+    drop(held_a);
+    fixture.wait_open_proxies(1).await;
+    fixture.stop().await;
+}

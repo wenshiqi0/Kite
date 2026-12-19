@@ -552,6 +552,10 @@ pub struct AppCore {
     runtime_watcher_hook: Mutex<Option<RuntimeWatcherHook>>,
     #[cfg(test)]
     connect_wait_hook: Mutex<Option<Arc<Notify>>>,
+    #[cfg(test)]
+    post_observe_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    #[cfg(test)]
+    post_snapshot_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     uploads: Mutex<BTreeMap<AgentKey, Vec<Upload>>>,
     skill_drafts: Mutex<BTreeMap<AgentKey, SkillDraft>>,
     session_book: Arc<Mutex<SessionBook>>,
@@ -739,6 +743,10 @@ impl AppCore {
             runtime_watcher_hook: Mutex::new(None),
             #[cfg(test)]
             connect_wait_hook: Mutex::new(None),
+            #[cfg(test)]
+            post_observe_hook: Mutex::new(None),
+            #[cfg(test)]
+            post_snapshot_hook: Mutex::new(None),
             uploads: Mutex::new(BTreeMap::new()),
             skill_drafts: Mutex::new(BTreeMap::new()),
             session_book: base.map(|b| b.session_book.clone()).unwrap_or_default(),
@@ -2127,28 +2135,27 @@ impl AppCore {
             client.refresh_usage(false);
         }
         let _ = client.observe_thread().await;
-        let stored = self
-            .chat_selection(conversation, &key, &client)
-            .unwrap_or_else(|_| client.initial.clone());
-        let mut selected =
-            composer::selection(&client.models, &stored).unwrap_or_else(|_| client.initial.clone());
-        selected.settings.retain(|id, value| {
-            client.settings.iter().any(|setting| {
-                setting.id == *id && setting.options.iter().any(|option| option.value == *value)
-            })
-        });
-        let settings = client.displayed_settings(&selected);
-        let uploads = lock(&self.uploads).get(&key).cloned().unwrap_or_default();
-        // Re-verify under `chat_clients` lock that this exact `ChatClient` is still the active,
-        // un-replaced client for `key` before mutating `live.composer` or replacing any watcher.
+        #[cfg(test)]
+        {
+            let hook = lock(&self.post_observe_hook).take();
+            if let Some((entered, proceed)) = hook {
+                entered.notify_one();
+                proceed.notified().await;
+            }
+        }
+        // Hold `chat_clients` across the entire synchronous post-observe commit
+        // boundary (identity + generation + epoch + active re-check, draft
+        // consumption via `chat_selection()`, `live` mutation, and watcher
+        // spawn) so a superseded client can never consume drafts or clobber a
+        // replacement client before it sets `runtime_client_id`.
         let mut observer = client.observer();
-        let _ = observer.borrow_and_update();
-        let (still_current, retired, runtime, closed) = {
+        let (retired, pending_snapshot) = {
             let mut clients = self.chat_clients.lock().await;
             let was_current = clients
                 .get(&key)
                 .is_some_and(|current| Arc::ptr_eq(current, &client));
             let mut retired = self.prune_closed_chat_clients(&mut clients);
+            let _ = observer.borrow_and_update();
             let (runtime, observed_closed) = observer.snapshot();
             let closed = observed_closed || client.is_closed();
             let valid_target = self.generation.load(Ordering::SeqCst) == generation
@@ -2161,17 +2168,12 @@ impl AppCore {
                 }
                 lock(&self.chat_client_used).remove(&key);
             }
-            (valid_target && was_current, retired, runtime, closed)
-        };
-        drop(retired);
-        if !still_current {
-            return;
-        }
-        if closed {
-            // Never mark `Composer.ready = true` on a dead client; route its final closed state
-            // cleanly without touching any replacement client's watcher.
-            if self.generation.load(Ordering::SeqCst) == generation {
-                self.update_live(conversation, |live| {
+            let pending_snapshot = if !valid_target || !was_current {
+                None
+            } else if closed {
+                // Never mark `Composer.ready = true` on a dead client; route its
+                // final closed state cleanly while still under `chat_clients`.
+                self.update_live_deferred(conversation, |live| {
                     if bound(live) && live.runtime_client_id.is_none_or(|id| id == client.id()) {
                         live.composer.ready = false;
                         live.composer.loading = false;
@@ -2180,57 +2182,81 @@ impl AppCore {
                             live.composer.details.clone_from(error);
                         }
                     }
-                });
-            }
-            return;
-        }
-        let last_history = runtime.history_revision();
-        let failure_item_id = runtime.failure_item_id().map(str::to_owned);
-        let error_details = runtime.error.clone().unwrap_or_default();
-        if self.generation.load(Ordering::SeqCst) == generation {
-            self.update_live(conversation, |live| {
-                if self.generation.load(Ordering::SeqCst) == generation
-                    && self.chat_invalidation_epoch(&key) == started_epoch
-                    && bound(live)
-                    && live.runtime_client_id.is_none_or(|id| id <= client.id())
+                })
+                .1
+            } else {
+                #[cfg(test)]
                 {
-                    live.composer = Composer {
-                        ready: true,
-                        details: error_details,
-                        failure_item_id,
-                        models: client.models.clone(),
-                        selection: selected,
-                        settings,
-                        uploads,
-                        skills: lock(&self.skill_drafts)
-                            .get(&key)
-                            .cloned()
-                            .unwrap_or_default(),
-                        usage: client.usage(),
-                        ..Composer::default()
-                    };
-                    let same_watcher = live.runtime_client_id == Some(client.id())
-                        && live
-                            .runtime_job
-                            .as_ref()
-                            .is_some_and(|job| !job.is_finished());
-                    if !same_watcher {
-                        if let Some(old) = live.runtime_job.take() {
-                            old.abort();
-                        }
-                        live.runtime_client_id = Some(client.id());
-                        live.apply_streamed(runtime.streamed_messages());
-                        live.runtime_job = Some(tokio::spawn(watch_client_runtime(
-                            self.self_weak.clone(),
-                            conversation.clone(),
-                            key.clone(),
-                            observer,
-                            last_history,
-                            generation,
-                        )));
+                    let hook = lock(&self.post_snapshot_hook).take();
+                    if let Some((entered, proceed)) = hook {
+                        entered.notify_one();
+                        proceed.notified().await;
                     }
                 }
-            });
+                let stored = self
+                    .chat_selection(conversation, &key, &client)
+                    .unwrap_or_else(|_| client.initial.clone());
+                let mut selected = composer::selection(&client.models, &stored)
+                    .unwrap_or_else(|_| client.initial.clone());
+                selected.settings.retain(|id, value| {
+                    client.settings.iter().any(|setting| {
+                        setting.id == *id
+                            && setting.options.iter().any(|option| option.value == *value)
+                    })
+                });
+                let settings = client.displayed_settings(&selected);
+                let uploads = lock(&self.uploads).get(&key).cloned().unwrap_or_default();
+                let skills = lock(&self.skill_drafts)
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_default();
+                let last_history = runtime.history_revision();
+                let failure_item_id = runtime.failure_item_id().map(str::to_owned);
+                let error_details = runtime.error.clone().unwrap_or_default();
+                let usage = client.usage();
+                self.update_live_deferred(conversation, |live| {
+                    if bound(live) && live.runtime_client_id.is_none_or(|id| id <= client.id()) {
+                        live.composer = Composer {
+                            ready: true,
+                            details: error_details,
+                            failure_item_id,
+                            models: client.models.clone(),
+                            selection: selected,
+                            settings,
+                            uploads,
+                            skills,
+                            usage,
+                            ..Composer::default()
+                        };
+                        let same_watcher = live.runtime_client_id == Some(client.id())
+                            && live
+                                .runtime_job
+                                .as_ref()
+                                .is_some_and(|job| !job.is_finished());
+                        if !same_watcher {
+                            if let Some(old) = live.runtime_job.take() {
+                                old.abort();
+                            }
+                            live.runtime_client_id = Some(client.id());
+                            live.apply_streamed(runtime.streamed_messages());
+                            live.runtime_job = Some(tokio::spawn(watch_client_runtime(
+                                self.self_weak.clone(),
+                                conversation.clone(),
+                                key.clone(),
+                                observer,
+                                last_history,
+                                generation,
+                            )));
+                        }
+                    }
+                })
+                .1
+            };
+            (retired, pending_snapshot)
+        };
+        drop(retired);
+        if let Some(snapshot) = pending_snapshot {
+            self.observer.changed(snapshot);
         }
     }
 
@@ -3798,6 +3824,10 @@ async fn watch_client_runtime(
                 || live.runtime_client_id != Some(observer.id())
             {
                 return false;
+            }
+            if closed {
+                live.composer.ready = false;
+                live.composer.loading = false;
             }
             live.route(&runtime);
             if let Some(error) = &runtime.error {

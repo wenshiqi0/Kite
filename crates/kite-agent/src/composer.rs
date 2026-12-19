@@ -215,12 +215,16 @@ struct ObservedRuntime {
 }
 
 impl ObservedRuntime {
-    fn revisions(&self) -> (u64, u64) {
-        (self.state.stream_revision(), self.state.history_revision())
+    fn revisions(&self) -> (u64, u64, bool) {
+        (
+            self.state.stream_revision(),
+            self.state.history_revision(),
+            self.closed,
+        )
     }
 }
 
-fn publish_revisions(updates: &watch::Sender<(u64, u64)>, revisions: (u64, u64)) {
+fn publish_revisions(updates: &watch::Sender<(u64, u64, bool)>, revisions: (u64, u64, bool)) {
     updates.send_if_modified(|current| {
         if *current != revisions {
             *current = revisions;
@@ -236,7 +240,7 @@ fn publish_revisions(updates: &watch::Sender<(u64, u64)>, revisions: (u64, u64))
 /// `updates` revisions.
 fn mutate_observed_if_open(
     runtime: &Mutex<ObservedRuntime>,
-    updates: &watch::Sender<(u64, u64)>,
+    updates: &watch::Sender<(u64, u64, bool)>,
     f: impl FnOnce(&mut RuntimeState),
 ) -> bool {
     let mut observed = lock(runtime);
@@ -248,7 +252,10 @@ fn mutate_observed_if_open(
     true
 }
 
-fn close_observed_on_eof(runtime: &Mutex<ObservedRuntime>, updates: &watch::Sender<(u64, u64)>) {
+fn close_observed_on_eof(
+    runtime: &Mutex<ObservedRuntime>,
+    updates: &watch::Sender<(u64, u64, bool)>,
+) {
     let mut observed = lock(runtime);
     if observed.closed {
         return;
@@ -316,7 +323,7 @@ impl Drop for WriteGuard<'_> {
 pub struct ClientObserver {
     id: u64,
     runtime: Arc<Mutex<ObservedRuntime>>,
-    updates: watch::Receiver<(u64, u64)>,
+    updates: watch::Receiver<(u64, u64, bool)>,
 }
 
 impl ClientObserver {
@@ -332,10 +339,10 @@ impl ClientObserver {
         let observed = lock(&self.runtime);
         (observed.state.clone(), observed.closed)
     }
-    pub fn revisions(&self) -> (u64, u64) {
+    pub fn revisions(&self) -> (u64, u64, bool) {
         *self.updates.borrow()
     }
-    pub fn borrow_and_update(&mut self) -> (u64, u64) {
+    pub fn borrow_and_update(&mut self) -> (u64, u64, bool) {
         *self.updates.borrow_and_update()
     }
     pub async fn changed(&mut self) -> bool {
@@ -344,7 +351,7 @@ impl ClientObserver {
     pub async fn wait_for_history_or_close(&mut self, last_history: u64) {
         let _ = self
             .updates
-            .wait_for(|(_, history_rev)| *history_rev != last_history)
+            .wait_for(|(_, history_rev, closed)| *closed || *history_rev != last_history)
             .await;
     }
 }
@@ -354,7 +361,7 @@ pub struct Client {
     rpc: Arc<Rpc>,
     reader: JoinHandle<()>,
     runtime: Arc<Mutex<ObservedRuntime>>,
-    updates: watch::Sender<(u64, u64)>,
+    updates: watch::Sender<(u64, u64, bool)>,
     usage: Arc<Mutex<usage::Tracker>>,
     usage_job: Mutex<Option<JoinHandle<()>>>,
     subscribed: AtomicBool,
@@ -498,7 +505,7 @@ impl Client {
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown, _) = watch::channel(false);
         let runtime = Arc::new(Mutex::new(ObservedRuntime::default()));
-        let (updates, _) = watch::channel((0, 0));
+        let (updates, _) = watch::channel((0, 0, false));
         let usage = Arc::new(Mutex::new(usage::Tracker::default()));
         let rx_usage = usage.clone();
         let rx_updates = updates.clone();
@@ -714,7 +721,7 @@ impl Client {
     pub fn runtime(&self) -> RuntimeState {
         lock(&self.runtime).state.clone()
     }
-    pub fn subscribe(&self) -> watch::Receiver<(u64, u64)> {
+    pub fn subscribe(&self) -> watch::Receiver<(u64, u64, bool)> {
         self.updates.subscribe()
     }
     pub fn observer(&self) -> ClientObserver {
@@ -1842,7 +1849,8 @@ mod tests {
         }
         assert_eq!(client.phase(), crate::interaction::Activity::Idle);
         assert!(client.has_protected_activity());
-        let (before_stream_rev, before_history_rev) = observer.borrow_and_update();
+        let (before_stream_rev, before_history_rev, before_closed) = observer.borrow_and_update();
+        assert!(!before_closed);
 
         // Peer closes while phase is Idle: stale non-blocking question must be cleared
         // and stream revision incremented without fabricating a bogus Failed phase.
@@ -1857,7 +1865,8 @@ mod tests {
             .expect("stream must drop on EOF")
             .unwrap();
 
-        let (after_stream_rev, after_history_rev) = observer.borrow_and_update();
+        let (after_stream_rev, after_history_rev, after_closed) = observer.borrow_and_update();
+        assert!(after_closed);
         let (final_runtime, closed) = observer.snapshot();
         assert!(closed);
         assert!(after_stream_rev > before_stream_rev);
@@ -2319,7 +2328,8 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             tokio::task::yield_now().await;
         }
-        let (before_stream_rev, _) = observer.borrow_and_update();
+        let (before_stream_rev, _, before_closed) = observer.borrow_and_update();
+        assert!(!before_closed);
 
         drop(peer);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -2332,7 +2342,8 @@ mod tests {
             .expect("stream must drop on EOF")
             .unwrap();
 
-        let (after_stream_rev, _) = observer.borrow_and_update();
+        let (after_stream_rev, _, after_closed) = observer.borrow_and_update();
+        assert!(after_closed);
         let (final_runtime, closed) = observer.snapshot();
         assert!(closed);
         assert!(after_stream_rev > before_stream_rev);

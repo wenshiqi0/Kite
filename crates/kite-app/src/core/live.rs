@@ -722,6 +722,29 @@ impl AppCore {
         }
         Some(value)
     }
+    /// Mutates a `LiveSession` and returns any reconciled `Snapshot` for the
+    /// caller to deliver to `self.observer` *after* releasing outer locks (such
+    /// as `chat_clients`).
+    pub(super) fn update_live_deferred<T>(
+        &self,
+        key: &ConversationKey,
+        f: impl FnOnce(&mut LiveSession) -> T,
+    ) -> (Option<T>, Option<Snapshot>) {
+        let mut state = lock(&self.state);
+        let Some(live) = state.live.get_mut(key) else {
+            return (None, None);
+        };
+        let value = f(live);
+        let snapshot = if state.selected.as_ref() == Some(key) {
+            self.reconcile(&mut state);
+            state.snapshot.unread_count = self.unread_notifications.load(Ordering::SeqCst);
+            state.snapshot.revision = state.snapshot.revision.saturating_add(1);
+            Some(state.snapshot.clone())
+        } else {
+            None
+        };
+        (Some(value), snapshot)
+    }
     pub(super) fn read_live<T>(
         &self,
         key: &ConversationKey,
