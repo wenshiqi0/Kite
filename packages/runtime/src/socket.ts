@@ -2,8 +2,9 @@ import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { dirname, resolve } from "node:path";
 import { Readable } from "node:stream";
-import { check, type Json, object, parse } from "@kite/protocol";
-import { bounded } from "./index";
+import { check, type Json, object, parse, RPC_LIMIT } from "@kite/protocol";
+import { bounded, lines } from "./index";
+import { type ClientRpcOptions, RpcClient } from "./rpc";
 /** Check an owned Unix endpoint, including Codex's single socket alias on macOS. */
 export function requirePrivateSocket(path: string): void {
   const link = lstatSync(path),
@@ -63,6 +64,36 @@ export async function socketRequest(path: string, value: Json, limit = 4096): Pr
     clearTimeout(timer);
     socket.destroy();
   }
+}
+export function unixSocketRpc(path: string, options?: ClientRpcOptions): RpcClient {
+  requirePrivateSocket(path);
+  const socket = createConnection(path);
+  // Prevent unhandled EventEmitter errors; incoming stream error/EOF closes RpcClient cleanly.
+  socket.on("error", () => {});
+  const incoming = lines(Readable.toWeb(socket) as ReadableStream<Uint8Array>, RPC_LIMIT);
+  return new RpcClient(
+    {
+      incoming,
+      alive: () => !socket.destroyed && !socket.readableEnded && !socket.writableEnded,
+      write(data) {
+        check(
+          !socket.destroyed && !socket.writableEnded && !socket.readableEnded,
+          "native runtime is closed",
+        );
+        const line = data.endsWith("\n") ? data.slice(0, -1) : data;
+        options?.onWrite?.(line);
+        socket.write(data, (error) => {
+          if (error) socket.destroy();
+        });
+      },
+      close() {
+        socket.destroy();
+      },
+    },
+    options?.notification,
+    options?.request,
+    options?.onClose,
+  );
 }
 export async function bridgeSocket(path: string): Promise<void> {
   const socket = createConnection(path);

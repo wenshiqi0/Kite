@@ -2913,3 +2913,64 @@ test("Pi host lifecycle: scan, open, models/skills/approval/cancel, cold-start r
     if (startTicks(pid)) process.kill(pid, "SIGTERM");
   }
 }, 15_000);
+
+test("session-create-open CLI atomically creates draft, opens session, and retains draft on open failure", async () => {
+  const home = fresh();
+  const id = "d".repeat(32);
+  const failedId = "e".repeat(32);
+  const configured = {
+    KITE_ENABLE_ANTIGRAVITY: "1",
+    KITE_ANTIGRAVITY_COMMAND: JSON.stringify([
+      process.execPath,
+      resolve("packages/host/test/fixtures/antigravity.ts"),
+    ]),
+  };
+  let pid = 0;
+  try {
+    const opened = await command(
+      home,
+      ["session-create-open", "--terminal-path", "none"],
+      JSON.stringify({ id, provider: "antigravity", title: "", cwd: home }),
+      { ...configured, KITE_FIXTURE_AGY_SIGNED_IN: "1" },
+    );
+    expect(opened.code, opened.stderr.toString()).toBe(0);
+    const body = object(parse(opened.stdout.toString()));
+    const ref = object(object(body.agent).agent_session);
+    expect(ref).toMatchObject({ agent: "antigravity", source: "kite:harness", kind: "id" });
+    expect(body.record).toMatchObject({
+      id,
+      provider: "antigravity",
+      automatic_title: true,
+      archived: false,
+      cwd: home,
+    });
+    expect(typeof body.revision).toBe("number");
+    const thread = string(ref.value);
+    pid = Number(
+      object(parse(readFileSync(join(home, "harnesses", thread, "state.json"), "utf8"))).pid,
+    );
+
+    const failed = await command(
+      home,
+      ["session-create-open"],
+      JSON.stringify({ id: failedId, provider: "antigravity", title: "Retained Draft", cwd: home }),
+      { ...configured, KITE_FIXTURE_AGY_SIGNED_IN: "0" },
+    );
+    expect(failed.code).not.toBe(0);
+    const catalog = await command(home, ["catalog-read"]);
+    expect(catalog.code, catalog.stderr.toString()).toBe(0);
+    const rows = array(object(parse(catalog.stdout.toString())).sessions).map(object);
+    expect(rows.find((entry) => entry.id === failedId)).toMatchObject({
+      id: failedId,
+      provider: "antigravity",
+      title: "Retained Draft",
+      automatic_title: false,
+      archived: false,
+    });
+  } finally {
+    if (pid && startTicks(pid)) {
+      process.kill(pid, "SIGTERM");
+      for (let i = 0; i < 100 && startTicks(pid); i++) await sleep(20);
+    }
+  }
+}, 15_000);

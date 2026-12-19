@@ -22,6 +22,7 @@ import {
   registryPath,
   reportSessionBinding,
   sameReference,
+  sessionCreateOpen,
   sessionOpen,
   terminalRequest,
 } from "../src/codex";
@@ -266,39 +267,75 @@ test("owner handles are validated independently of the native thread source", as
 
 test("Core launches the owner with its PTY shell, direct Codex remains shell-free", () => {
   const launch = ["codex", "app-server", "--listen", "unix:///private/test.sock"];
-  for (const [pane, bin] of [
-    ["hc:t5", "/opt/kite/herdr-core"],
-    ["hc:t9", "/usr/local/bin/hc"],
-  ] as const) {
-    expect(budgetedCodexCommand(pane, bin, launch).slice(2)).toEqual([
+  const savedExecHarness = process.env.KITE_NODE_EXEC_HARNESS;
+  const savedNodeBin = process.env.KITE_NODE_BIN;
+  const fakeNode = join(root, "fake-kite-node-codex");
+  writeFileSync(fakeNode, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  try {
+    delete process.env.KITE_NODE_EXEC_HARNESS;
+    for (const [pane, bin] of [
+      ["hc:t5", "/opt/kite/herdr-core"],
+      ["hc:t9", "/usr/local/bin/hc"],
+    ] as const) {
+      expect(budgetedCodexCommand(pane, bin, launch).slice(2)).toEqual([
+        "resources",
+        "exec-agent",
+        "--pane",
+        pane,
+        "--terminal-path",
+        bin,
+        "--",
+        ...launch,
+      ]);
+    }
+    const direct = "codex:11111111-2222-3333-4444-555555555555";
+    expect(budgetedCodexCommand(direct, "none", launch).slice(2)).toEqual([
       "resources",
-      "exec-agent",
+      "exec-harness",
       "--pane",
-      pane,
-      "--terminal-path",
-      bin,
+      direct,
       "--",
       ...launch,
     ]);
+    expect(budgetedCodexCommand(direct, "none", launch, { delegateScope: true }).slice(2)).toEqual([
+      "resources",
+      "exec-harness",
+      "--pane",
+      direct,
+      "--delegate",
+      "--",
+      ...launch,
+    ]);
+
+    if (process.platform === "linux") {
+      process.env.KITE_NODE_EXEC_HARNESS = "1";
+      process.env.KITE_NODE_BIN = fakeNode;
+      expect(budgetedCodexCommand(direct, "none", launch, { delegateScope: true })).toEqual([
+        fakeNode,
+        "exec-harness",
+        "--pane",
+        direct,
+        "--delegate",
+        "--",
+        ...launch,
+      ]);
+      expect(budgetedCodexCommand("hc:t5", "/opt/kite/herdr-core", launch).slice(2)).toEqual([
+        "resources",
+        "exec-agent",
+        "--pane",
+        "hc:t5",
+        "--terminal-path",
+        "/opt/kite/herdr-core",
+        "--",
+        ...launch,
+      ]);
+    }
+  } finally {
+    if (savedExecHarness === undefined) delete process.env.KITE_NODE_EXEC_HARNESS;
+    else process.env.KITE_NODE_EXEC_HARNESS = savedExecHarness;
+    if (savedNodeBin === undefined) delete process.env.KITE_NODE_BIN;
+    else process.env.KITE_NODE_BIN = savedNodeBin;
   }
-  const direct = "codex:11111111-2222-3333-4444-555555555555";
-  expect(budgetedCodexCommand(direct, "none", launch).slice(2)).toEqual([
-    "resources",
-    "exec-harness",
-    "--pane",
-    direct,
-    "--",
-    ...launch,
-  ]);
-  expect(budgetedCodexCommand(direct, "none", launch, { delegateScope: true }).slice(2)).toEqual([
-    "resources",
-    "exec-harness",
-    "--pane",
-    direct,
-    "--delegate",
-    "--",
-    ...launch,
-  ]);
 });
 
 function createDirectCodexEnv(
@@ -851,5 +888,123 @@ if (args.includes("app-server")) {
     }
     expect(exited).toBe(true);
     expect(existsSync(registryPath(directPane))).toBe(false);
+  });
+});
+
+test("sessionCreateOpen atomically creates draft, opens session, and retains draft if open fails", async () => {
+  const envDir = createDirectCodexEnv("create-open-");
+  await withDirectEnv(envDir, async () => {
+    const id = "8".repeat(32);
+    const opened = object(
+      await sessionCreateOpen(
+        {
+          id,
+          provider: "codex",
+          title: "",
+          cwd: envDir.dir,
+          handoff: {
+            from_session_id: "9".repeat(32),
+            from_provider: "codex",
+            from_title: "Parent",
+            handed_off_at_ms: 0,
+          },
+        },
+        envDir.fakeHc,
+      ),
+    );
+    expect(opened.agent).toMatchObject({
+      pane_id: "hc:t7",
+      agent: "codex",
+      agent_session: { value: envDir.createdThread },
+    });
+    expect(opened.record).toMatchObject({
+      id,
+      provider: "codex",
+      automatic_title: true,
+      archived: false,
+      pane_id: "hc:t7",
+      reference: { value: envDir.createdThread },
+    });
+    expect(typeof opened.revision).toBe("number");
+    const cat = await catalogRead();
+    expect(cat.sessions).toHaveLength(1);
+    expect(cat.sessions[0]?.handoff?.handed_off_at_ms).toBeGreaterThan(0);
+
+    // Validation failures reject before writing to catalog.
+    await expect(
+      sessionCreateOpen({ id: "bad", provider: "codex", title: "" }, "none"),
+    ).rejects.toThrow("invalid session ID");
+    await expect(
+      sessionCreateOpen(
+        { id: "a".repeat(32), provider: "codex", title: "", cwd: "relative" },
+        "none",
+      ),
+    ).rejects.toThrow("invalid session parameters");
+    await expect(
+      sessionCreateOpen({ id: "a".repeat(32), provider: "codex", title: "中".repeat(171) }, "none"),
+    ).rejects.toThrow("invalid session parameters");
+    await expect(
+      sessionCreateOpen(
+        { id: "a".repeat(32), provider: "codex", title: "", cwd: `/${"中".repeat(1366)}` },
+        "none",
+      ),
+    ).rejects.toThrow("invalid session parameters");
+
+    // Existing cross-provider or archived session with the same ID must be rejected.
+    await expect(
+      sessionCreateOpen(
+        { id, provider: "antigravity", title: "Mismatch", cwd: envDir.dir },
+        "none",
+      ),
+    ).rejects.toThrow("session ID already exists");
+    const archivedId = "b".repeat(32);
+    const currentCatalog = await catalogRead();
+    await catalogWrite({
+      revision: currentCatalog.revision,
+      sessions: [
+        ...currentCatalog.sessions,
+        {
+          id: archivedId,
+          provider: "codex",
+          title: "Archived Session",
+          cwd: envDir.dir,
+          archived: true,
+          reference: null,
+        },
+      ],
+    });
+    await expect(
+      sessionCreateOpen(
+        { id: archivedId, provider: "codex", title: "Should Not Unarchive", cwd: envDir.dir },
+        envDir.fakeHc,
+      ),
+    ).rejects.toThrow("session ID already exists");
+    expect((await catalogRead()).sessions.find((r) => r.id === archivedId)?.archived).toBe(true);
+
+    // Idempotent retry on an existing active same-provider session succeeds.
+    const retried = object(
+      await sessionCreateOpen({ id, provider: "codex", title: "", cwd: envDir.dir }, envDir.fakeHc),
+    );
+    expect(retried.record).toMatchObject({ id, provider: "codex", archived: false });
+  });
+
+  // If sessionOpen fails after draft creation, the draft row MUST persist for retry/FailureCode::AgentStart.
+  const failingEnv = createDirectCodexEnv("create-open-fail-", { hcRunFails: true });
+  await withDirectEnv(failingEnv, async () => {
+    const failId = "c".repeat(32);
+    await expect(
+      sessionCreateOpen(
+        { id: failId, provider: "codex", title: "Draft Kept", cwd: failingEnv.dir },
+        failingEnv.fakeHc,
+      ),
+    ).rejects.toThrow("simulated hc run failure");
+    const saved = (await catalogRead()).sessions.find((r) => r.id === failId);
+    expect(saved).toMatchObject({
+      id: failId,
+      provider: "codex",
+      title: "Draft Kept",
+      automatic_title: false,
+      archived: false,
+    });
   });
 });

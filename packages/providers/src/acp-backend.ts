@@ -16,11 +16,11 @@ import {
   type SessionSelection,
   string,
 } from "@kite/protocol";
-import { home, run, selfCommand } from "@kite/runtime";
-import { type RpcClient, RpcProcess } from "@kite/runtime/rpc";
+import { run } from "@kite/runtime";
+import type { RpcClient } from "@kite/runtime/rpc";
 import { optionalObject } from "@kite/runtime/socket";
-import { observeCodexProxyLine, readRegistry, sessionOpen } from "./codex";
-import { websocketRpc } from "./websocket";
+import { sessionOpen } from "./codex";
+import { connectPaneRpc } from "./pane-transport";
 
 export interface AcpBackend {
   thread: string;
@@ -281,26 +281,11 @@ export async function connectBackend(
   const notifyClosed = () => {
     if (emitClose) event({ method: "_kite/backend_closed", params: { threadId: thread } });
   };
-  let rpc: RpcClient;
-  let processRpc: RpcProcess | undefined;
-  if (record.provider === "codex" && !pane.startsWith("kite-harness-")) {
-    // Connect directly to the Codex app-server Unix WebSocket in-process instead of
-    // spawning a per-session Bun proxy child process.
-    rpc = websocketRpc(readRegistry(pane).socket, {
-      notification: event,
-      request,
-      onClose: notifyClosed,
-      onWrite: (line) => observeCodexProxyLine(pane, line),
-    });
-  } else {
-    processRpc = new RpcProcess(
-      selfCommand("proxy", "--pane", pane),
-      record.cwd || home(),
-      event,
-      request,
-    );
-    rpc = processRpc;
-  }
+  const rpc = connectPaneRpc(pane, {
+    notification: event,
+    request,
+    onClose: notifyClosed,
+  });
   try {
     await rpc.call("initialize", {
       clientInfo: { name: "kite-acp", version: "1" },
@@ -356,7 +341,6 @@ export async function connectBackend(
     backend.status = optionalString(optionalObject(resumed.status).type) || "unknown";
     check(rpc.alive(), "native runtime disconnected");
     emitClose = true;
-    if (processRpc) void processRpc.child.exited.then(notifyClosed);
     return backend;
   } catch (error) {
     rpc.close();

@@ -19,6 +19,12 @@ export class RpcTimeoutError extends Error {
     super("native request timed out; delivery may have occurred");
   }
 }
+export interface ClientRpcOptions {
+  notification?: ((value: RpcMessage) => void) | undefined;
+  request?: ((value: RpcMessage) => void) | undefined;
+  onClose?: (() => void) | undefined;
+  onWrite?: ((line: string) => void) | undefined;
+}
 interface RpcTransport {
   incoming: AsyncIterable<string | Uint8Array>;
   write(data: string): void;

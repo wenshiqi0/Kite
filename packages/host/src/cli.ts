@@ -28,6 +28,7 @@ import {
   installResourceHooks,
   proxy,
   readRegistry,
+  sessionCreateOpen,
   sessionOpen,
   terminalRequest,
 } from "@kite/providers/codex";
@@ -334,6 +335,12 @@ export async function main(argv: string[]): Promise<void> {
     case "image-read":
       process.stdout.write(readGeneratedImage(arg("id")));
       break;
+    case "session-create-open": {
+      const terminalPath =
+        typeof values["terminal-path"] === "string" ? values["terminal-path"] : "none";
+      output(await sessionCreateOpen(parse((await input(256 * 1024)).toString()), terminalPath));
+      break;
+    }
     case "session-open":
       output(
         await sessionOpen(

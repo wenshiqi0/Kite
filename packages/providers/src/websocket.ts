@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import { Readable } from "node:stream";
-import { check, type RpcMessage } from "@kite/protocol";
-import { RpcClient } from "@kite/runtime/rpc";
+import { check } from "@kite/protocol";
+import { type ClientRpcOptions, RpcClient } from "@kite/runtime/rpc";
 
 const LIMIT = 2 * 1024 * 1024;
 class Bytes {
@@ -160,12 +160,7 @@ class WebSocketConnection {
   }
 }
 
-export interface WebSocketRpcOptions {
-  notification?: ((value: RpcMessage) => void) | undefined;
-  request?: ((value: RpcMessage) => void) | undefined;
-  onClose?: (() => void) | undefined;
-  onWrite?: ((data: string) => void) | undefined;
-}
+export type WebSocketRpcOptions = ClientRpcOptions;
 
 export function websocketRpc(path: string, options?: WebSocketRpcOptions): RpcClient {
   const connection = new WebSocketConnection(path);

@@ -3,6 +3,7 @@ import { basename, isAbsolute, join } from "node:path";
 import {
   admit,
   attachCoreTerminal,
+  budgetCommand,
   cleanupFailedScope,
   descendants,
   type OwnerIdentity,
@@ -16,6 +17,7 @@ import {
   array,
   check,
   integer,
+  isChatProvider,
   isManagedProvider,
   type Json,
   json,
@@ -24,8 +26,11 @@ import {
   optionalString,
   parse,
   reference as parseReference,
+  SESSION_ID,
   type SessionHandoffOrigin,
   type SessionRecord,
+  session,
+  sessionHandoffOrigin,
   string,
   UUID,
 } from "@kite/protocol";
@@ -45,7 +50,7 @@ import {
   sleep,
   startTicks,
 } from "@kite/runtime";
-import { type RpcClient, RpcProcess } from "@kite/runtime/rpc";
+import type { RpcClient } from "@kite/runtime/rpc";
 import {
   bridgeSocket,
   listening,
@@ -55,8 +60,11 @@ import {
 import {
   catalogRead,
   catalogRoot,
+  catalogUnlocked,
   patchSessionWithRevision,
   registryKey,
+  saveCatalogUnlocked,
+  sessionDeleted,
   sessionLock,
   stateDir,
 } from "./catalog";
@@ -65,6 +73,7 @@ import { harnessDirectory, harnessInfo, openHarness } from "./harness";
 import { hcRequest } from "./herdr-core";
 import { codexConfigOverrides, kiteSystemPrompt } from "./kite-context";
 import { sanitizedProxyEnv } from "./native/acp";
+import { connectPaneRpc, resolvePaneEndpoint } from "./pane-transport";
 import { sessionForUpdate } from "./retired-owner";
 import { attachSubagents, codexSubagents } from "./subagents";
 import {
@@ -289,15 +298,7 @@ export function budgetedCodexCommand(
       ...launch,
     );
   }
-  return selfCommand(
-    "resources",
-    "exec-harness",
-    "--pane",
-    pane,
-    ...(options?.delegateScope ? ["--delegate"] : []),
-    "--",
-    ...launch,
-  );
+  return budgetCommand(pane, launch, options);
 }
 
 interface EnsureOptions {
@@ -489,10 +490,7 @@ async function withBackendRpc<T>(
   timeout: number,
   run: (rpc: RpcClient) => Promise<T>,
 ): Promise<T> {
-  if (!pane.startsWith("kite-harness-")) {
-    return withSocketRpc(readRegistry(pane).socket, timeout, run);
-  }
-  const rpc = new RpcProcess(selfCommand("proxy", "--pane", pane), home());
+  const rpc = connectPaneRpc(pane);
   try {
     await rpc.call(
       "initialize",
@@ -816,12 +814,80 @@ function observeCodexProxyInput(
 }
 
 export async function proxy(pane: string): Promise<void> {
-  if (pane.startsWith("kite-harness-")) {
-    const path = harnessDirectory(pane.slice("kite-harness-".length));
-    await bridgeSocket(join(path, "owner.sock"));
+  const endpoint = resolvePaneEndpoint(pane);
+  if (endpoint.kind === "harness") {
+    await bridgeSocket(endpoint.socket);
     return;
   }
-  await websocketProxy(readRegistry(pane).socket, observeCodexProxyInput(pane, Bun.stdin.stream()));
+  await websocketProxy(endpoint.socket, observeCodexProxyInput(pane, Bun.stdin.stream()));
+}
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+/** Atomically create a draft session row (if absent) and open it in one host process. */
+export async function sessionCreateOpen(rawParams: unknown, binary: string): Promise<Json> {
+  const p = object(rawParams);
+  const id = string(p.id);
+  const provider = string(p.provider);
+  const title = p.title === undefined ? "" : string(p.title);
+  check(SESSION_ID.test(id), "invalid session ID");
+  check(provider === "claude" || isChatProvider(provider), "invalid provider");
+  check(Buffer.byteLength(title) <= 512, "invalid session parameters");
+  let cwd: string | null = null;
+  if (p.cwd !== undefined && p.cwd !== null) {
+    const trimmed = string(p.cwd).trim();
+    if (trimmed) {
+      check(
+        trimmed.startsWith("/") && Buffer.byteLength(trimmed) <= 4096 && !hasControlChar(trimmed),
+        "invalid session parameters",
+      );
+      cwd = trimmed;
+    }
+  }
+  const now = Date.now();
+  let handoff: SessionHandoffOrigin | undefined;
+  if (p.handoff !== undefined && p.handoff !== null) {
+    handoff = sessionHandoffOrigin(p.handoff);
+    if (!handoff.handed_off_at_ms || handoff.handed_off_at_ms <= 0) {
+      handoff = { ...handoff, handed_off_at_ms: now };
+    }
+  }
+  await locked(join(catalogRoot(), "sessions.lock"), () => {
+    const current = catalogUnlocked();
+    const existing = current.sessions.find((row) => row.id === id);
+    if (existing) {
+      check(existing.provider === provider && !existing.archived, "session ID already exists");
+      return;
+    }
+    const draft = session({
+      id,
+      provider,
+      reference: null,
+      automatic_title: title.length === 0,
+      title,
+      cwd,
+      preview: "",
+      archived: false,
+      created_ms: now,
+      updated_ms: now,
+      terminal_id: "",
+      pane_id: "",
+      workspace_id: "",
+      agent_name: "",
+      subagents: [],
+      ...(handoff ? { handoff } : {}),
+    });
+    check(!sessionDeleted(draft), "session has been deleted");
+    current.sessions.push(draft);
+    saveCatalogUnlocked(current);
+  });
+  return sessionOpen(id, binary, true, handoff);
 }
 export async function sessionOpen(
   id: string,

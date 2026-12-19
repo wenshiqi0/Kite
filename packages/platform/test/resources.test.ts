@@ -4,18 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   attachCoreTerminal,
+  budgetCommand,
   cpuTopology,
   currentScopeOomBaseline,
   diagnoseScopeOom,
   isUnsupportedOomPolicyError,
   liveLegacyTargeted,
   MIN_CGROUP,
+  nativeExecHarnessCommand,
   parseScopeOomJournal,
   prepareMemoryLimit,
   proc,
   processTree,
   readScopeOomKills,
   reclaimableMemory,
+  resolveKiteNodeBinary,
   resolveUserManagerCgroup,
   resourceRoot,
   SLICE,
@@ -1184,9 +1187,154 @@ test("attachCoreTerminal reserves pre-migration legacy memory, enforces effectiv
       loweredLimit - rebuiltTui.reserved,
     );
     expect(JSON.parse(readFileSync(ledgerPath, "utf8")).limit_bytes).toBe(loweredLimit);
+
+    // Warm-slice SetUnitProperties fast-path skips systemctl fallback when memory.max/high match.
+    const fastTui = { ...tuiFact, pid: 2005, started: "22222", reserved: 32 * MIB };
+    writeFileSync(join(sliceDir, "memory.max"), `${loweredLimit}\n`);
+    writeFileSync(join(sliceDir, "memory.high"), `${loweredHigh}\n`);
+    let fastCalls = 0;
+    let fallbackCalls = 0;
+    await attachCoreTerminal(unit, "hc:t14", 1000, "55555", 2005, {
+      platform: "linux",
+      uid,
+      cgroupRoot: cgRoot,
+      readProc: (pid) => (pid === 1000 ? ownerFact : fastTui),
+      readTree: () => [fastTui],
+      resolveManager: async () => manager,
+      prepareLimit: async () => {},
+      setSlicePropertiesFast: async (max, highLimit) => {
+        fastCalls += 1;
+        writeFileSync(join(sliceDir, "memory.max"), `${max}\n`);
+        writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+      },
+      applySlicePropertiesFallback: async () => {
+        fallbackCalls += 1;
+      },
+      attach: async () => {},
+    });
+    expect(fastCalls).toBe(1);
+    expect(fallbackCalls).toBe(0);
+
+    // When SetUnitProperties throws, applySliceBudget falls back cleanly to systemctl path.
+    const fbTui = { ...tuiFact, pid: 2006, started: "33333", reserved: 48 * MIB };
+    writeFileSync(join(sliceDir, "memory.max"), `${loweredLimit}\n`);
+    writeFileSync(join(sliceDir, "memory.high"), `${loweredHigh}\n`);
+    await attachCoreTerminal(unit, "hc:t15", 1000, "55555", 2006, {
+      platform: "linux",
+      uid,
+      cgroupRoot: cgRoot,
+      readProc: (pid) => (pid === 1000 ? ownerFact : fbTui),
+      readTree: () => [fbTui],
+      resolveManager: async () => manager,
+      prepareLimit: async () => {},
+      setSlicePropertiesFast: async () => {
+        fastCalls += 1;
+        throw new Error("D-Bus transient error");
+      },
+      applySlicePropertiesFallback: async (max, highLimit) => {
+        fallbackCalls += 1;
+        writeFileSync(join(sliceDir, "memory.max"), `${max}\n`);
+        writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+      },
+      attach: async () => {},
+    });
+    expect(fastCalls).toBe(2);
+    expect(fallbackCalls).toBe(1);
+    expect(Number(readFileSync(join(sliceDir, "memory.max"), "utf8").trim())).toBe(
+      loweredLimit - fbTui.reserved,
+    );
   } finally {
     if (savedHome === undefined) delete process.env.HOME;
     else process.env.HOME = savedHome;
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("nativeExecHarnessCommand and budgetCommand prefer native kite-node exec-harness on Linux when advertised", () => {
+  const launch = ["codex", "app-server", "--listen", "unix:///tmp/a.sock"];
+  const pane = "codex:11111111-2222-3333-4444-555555555555";
+  const bin = "/opt/kite/bin/kite-node";
+
+  expect(resolveKiteNodeBinary({ KITE_NODE_BIN: bin })).toBe(bin);
+  expect(resolveKiteNodeBinary({ KITE_NODE_BIN: "relative/kite-node" })).toContain(
+    ".local/bin/kite-node",
+  );
+
+  // Enabled on Linux + binary exists -> native kite-node exec-harness.
+  expect(
+    nativeExecHarnessCommand(pane, launch, {
+      platform: "linux",
+      env: { KITE_NODE_EXEC_HARNESS: "1", KITE_NODE_BIN: bin },
+      exists: (p) => p === bin,
+    }),
+  ).toEqual([bin, "exec-harness", "--pane", pane, "--", ...launch]);
+  expect(
+    nativeExecHarnessCommand(pane, launch, {
+      delegateScope: true,
+      platform: "linux",
+      env: { KITE_NODE_EXEC_HARNESS: "1", KITE_NODE_BIN: bin },
+      exists: (p) => p === bin,
+    }),
+  ).toEqual([bin, "exec-harness", "--pane", pane, "--delegate", "--", ...launch]);
+
+  // Disabled, non-Linux, or missing binary -> undefined (falls back to Bun resources exec-harness).
+  expect(
+    nativeExecHarnessCommand(pane, launch, {
+      platform: "darwin",
+      env: { KITE_NODE_EXEC_HARNESS: "1", KITE_NODE_BIN: bin },
+      exists: () => true,
+    }),
+  ).toBeUndefined();
+  expect(
+    nativeExecHarnessCommand(pane, launch, {
+      platform: "linux",
+      env: { KITE_NODE_EXEC_HARNESS: "0", KITE_NODE_BIN: bin },
+      exists: () => true,
+    }),
+  ).toBeUndefined();
+  expect(
+    nativeExecHarnessCommand(pane, launch, {
+      platform: "linux",
+      env: { KITE_NODE_EXEC_HARNESS: "1", KITE_NODE_BIN: bin },
+      exists: () => false,
+    }),
+  ).toBeUndefined();
+
+  // budgetCommand honors KITE_NODE_EXEC_HARNESS when set in process.env and falls back cleanly.
+  const prevFlag = process.env.KITE_NODE_EXEC_HARNESS;
+  const prevBin = process.env.KITE_NODE_BIN;
+  const tmpDir = mkdtempSync(join(tmpdir(), "kite-native-exec-"));
+  const fakeNode = join(tmpDir, "kite-node");
+  writeFileSync(fakeNode, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  try {
+    delete process.env.KITE_NODE_EXEC_HARNESS;
+    expect(budgetCommand(pane, launch, { delegateScope: true }).slice(2)).toEqual([
+      "resources",
+      "exec-harness",
+      "--pane",
+      pane,
+      "--delegate",
+      "--",
+      ...launch,
+    ]);
+    if (process.platform === "linux") {
+      process.env.KITE_NODE_EXEC_HARNESS = "1";
+      process.env.KITE_NODE_BIN = fakeNode;
+      expect(budgetCommand(pane, launch, { delegateScope: true })).toEqual([
+        fakeNode,
+        "exec-harness",
+        "--pane",
+        pane,
+        "--delegate",
+        "--",
+        ...launch,
+      ]);
+    }
+  } finally {
+    if (prevFlag === undefined) delete process.env.KITE_NODE_EXEC_HARNESS;
+    else process.env.KITE_NODE_EXEC_HARNESS = prevFlag;
+    if (prevBin === undefined) delete process.env.KITE_NODE_BIN;
+    else process.env.KITE_NODE_BIN = prevBin;
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

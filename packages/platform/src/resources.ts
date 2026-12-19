@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { cpus, loadavg } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { check, integer, type Json, object, type SessionRecord, string } from "@kite/protocol";
 import {
   atomic,
@@ -473,6 +473,8 @@ export interface SliceBudgetDeps {
   resolveSliceDir?: () => Promise<string | undefined>;
   prepareLimit?: (path: string, maximum: number) => Promise<void>;
   applySliceProperties?: (maximum: number, highLimit: number) => Promise<void>;
+  setSlicePropertiesFast?: (maximum: number, highLimit: number) => Promise<void>;
+  applySlicePropertiesFallback?: (maximum: number, highLimit: number) => Promise<void>;
 }
 export interface AttachCoreTerminalOptions extends SliceBudgetDeps {
   platform?: NodeJS.Platform;
@@ -523,33 +525,79 @@ async function applySliceBudget(
   value.limit_bytes = limit;
   value.high_bytes = high;
   if (!sliceMatchesConfig(sliceDir, maximum, highLimit)) {
-    const existing = deps.resolveSliceDir ? await deps.resolveSliceDir() : await group(SLICE);
+    const warmSliceDir = !deps.resolveSliceDir && existsSync(sliceDir) ? sliceDir : undefined;
+    const existing = deps.resolveSliceDir
+      ? await deps.resolveSliceDir()
+      : (warmSliceDir ?? (await group(SLICE)));
     if (existing) {
       if (deps.prepareLimit) await deps.prepareLimit(existing, maximum);
       else await prepareMemoryLimit(existing, maximum);
     }
     atomic(join(resourceRoot(), "budget.json"), value);
+    let fastApplied = false;
     if (deps.applySliceProperties) {
       await deps.applySliceProperties(maximum, highLimit);
     } else {
-      await command([
-        "systemctl",
-        "--user",
-        "set-property",
-        "--runtime",
-        SLICE,
-        "MemoryAccounting=yes",
-        `MemoryMax=${maximum}`,
-        `MemoryHigh=${highLimit}`,
-        "MemorySwapMax=0",
-      ]);
-      await command(["systemctl", "--user", "start", SLICE]);
+      if (existing && (warmSliceDir || deps.setSlicePropertiesFast)) {
+        try {
+          if (deps.setSlicePropertiesFast) {
+            await deps.setSlicePropertiesFast(maximum, highLimit);
+          } else {
+            await bus(
+              "SetUnitProperties",
+              "sba(sv)",
+              SLICE,
+              "true",
+              4,
+              "MemoryAccounting",
+              "b",
+              "true",
+              "MemoryMax",
+              "t",
+              maximum,
+              "MemoryHigh",
+              "t",
+              highLimit,
+              "MemorySwapMax",
+              "t",
+              0,
+            );
+          }
+          fastApplied = sliceMatchesConfig(existing, maximum, highLimit);
+        } catch {
+          fastApplied = false;
+        }
+      }
+      if (!fastApplied) {
+        if (deps.applySlicePropertiesFallback) {
+          await deps.applySlicePropertiesFallback(maximum, highLimit);
+        } else {
+          await command([
+            "systemctl",
+            "--user",
+            "set-property",
+            "--runtime",
+            SLICE,
+            "MemoryAccounting=yes",
+            `MemoryMax=${maximum}`,
+            `MemoryHigh=${highLimit}`,
+            "MemorySwapMax=0",
+          ]);
+          await command(["systemctl", "--user", "start", SLICE]);
+        }
+      }
     }
-    const path = deps.resolveSliceDir ? await deps.resolveSliceDir() : await group(SLICE);
-    check(
-      path && readFileSync(join(path, "memory.max"), "utf8").trim() === String(maximum),
-      "kernel memory limit was not applied",
-    );
+    if (!fastApplied) {
+      const path = deps.resolveSliceDir
+        ? await deps.resolveSliceDir()
+        : existsSync(sliceDir)
+          ? sliceDir
+          : await group(SLICE);
+      check(
+        path && readFileSync(join(path, "memory.max"), "utf8").trim() === String(maximum),
+        "kernel memory limit was not applied",
+      );
+    }
   }
   return { reserved, maximum, highLimit };
 }
@@ -1489,10 +1537,38 @@ export async function sample(): Promise<Json> {
       })),
   };
 }
+export function resolveKiteNodeBinary(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.KITE_NODE_BIN?.trim();
+  if (configured && isAbsolute(configured) && !configured.includes("\0")) return configured;
+  return join(home(), ".local/bin/kite-node");
+}
+export function nativeExecHarnessCommand(
+  pane: string,
+  command: string[],
+  options?: {
+    delegateScope?: boolean;
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+    exists?: (path: string) => boolean;
+  },
+): string[] | undefined {
+  const platform = options?.platform ?? process.platform;
+  const env = options?.env ?? process.env;
+  if (platform !== "linux" || env.KITE_NODE_EXEC_HARNESS !== "1") return undefined;
+  const nodeBin = resolveKiteNodeBinary(env);
+  if (!(options?.exists ?? existsSync)(nodeBin)) return undefined;
+  return [
+    nodeBin,
+    "exec-harness",
+    "--pane",
+    pane,
+    ...(options?.delegateScope ? ["--delegate"] : []),
+    "--",
+    ...command,
+  ];
+}
 export async function node(...args: string[]): Promise<Json> {
-  return JSON.parse(
-    (await run([join(home(), ".local/bin/kite-node"), ...args])).stdout.toString(),
-  ) as Json;
+  return JSON.parse((await run([resolveKiteNodeBinary(), ...args])).stdout.toString()) as Json;
 }
 export async function ready(owner: OwnerIdentity): Promise<void> {
   if (owner.budget_unit)
@@ -1548,5 +1624,18 @@ export async function execBudgeted(
   await admit(pane, process.pid, shellPid, options);
   return exec(command);
 }
-export const budgetCommand = (pane: string, command: string[]) =>
-  selfCommand("resources", "exec-harness", "--pane", pane, "--", ...command);
+export const budgetCommand = (
+  pane: string,
+  command: string[],
+  options?: { delegateScope?: boolean },
+) =>
+  nativeExecHarnessCommand(pane, command, options) ??
+  selfCommand(
+    "resources",
+    "exec-harness",
+    "--pane",
+    pane,
+    ...(options?.delegateScope ? ["--delegate"] : []),
+    "--",
+    ...command,
+  );

@@ -12,7 +12,7 @@ import {
   type PeerCatalog,
   type ServerAuthResolveOptions,
 } from "@kite/auth";
-import { proc, userManagerCgroup } from "@kite/platform/resources";
+import { proc, resolveKiteNodeBinary, userManagerCgroup } from "@kite/platform/resources";
 import {
   array,
   boolean,
@@ -67,6 +67,45 @@ import { optionalObject } from "@kite/runtime/socket";
 export { acpToken, connectPeer, type Peer };
 
 const authRegistry = defaultAuthRegistry();
+
+/** One-time Linux capability probe enabling native `kite-node exec-harness` for daemon lifetime. */
+export async function probeNativeExecHarness(
+  options: {
+    node?: string | undefined;
+    nodeSocket?: string | undefined;
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+  } = {},
+): Promise<boolean> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  if (platform !== "linux" || env.KITE_NODE_EXEC_HARNESS !== undefined) return false;
+  const node = options.node ?? env.KITE_ACP_NODE;
+  const nodeSocket = options.nodeSocket ?? env.KITE_ACP_NODE_SOCKET;
+  const candidate = node && isAbsolute(node) ? node : resolveKiteNodeBinary(env);
+  if (!existsSync(candidate)) return false;
+  try {
+    const probe = await run([candidate, "--version"], {
+      timeout: 1500,
+      limit: 8192,
+      allowFailure: true,
+    });
+    if (probe.code === 0) {
+      const info = object(parse(probe.stdout.toString()));
+      if (info.execHarnessApi === 1) {
+        env.KITE_NODE_EXEC_HARNESS = "1";
+        env.KITE_NODE_BIN = candidate;
+        if (nodeSocket && isAbsolute(nodeSocket) && !env.KITE_NODE_SOCKET) {
+          env.KITE_NODE_SOCKET = nodeSocket;
+        }
+        return true;
+      }
+    }
+  } catch {
+    /* fall back to Bun resources exec-harness */
+  }
+  return false;
+}
 
 function writeWire(stream: NodeJS.WriteStream, value: Json | RpcMessage): void {
   const line = `${JSON.stringify(value)}\n`;
@@ -1152,6 +1191,7 @@ export async function acpMain(argv: string[]): Promise<void> {
     );
     const node = process.env.KITE_ACP_NODE;
     const nodeSocket = process.env.KITE_ACP_NODE_SOCKET;
+    await probeNativeExecHarness({ node, nodeSocket });
     const connector = kiteAcpConnector({
       machine,
       workspaces: values.workspace,
