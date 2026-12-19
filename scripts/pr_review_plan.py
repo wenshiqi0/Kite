@@ -204,6 +204,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, subprocess.CalledProcessError, KeyError, ValueError) as exc:
+    except (OSError, subprocess.CalledProcessError, KeyError, ValueError, RuntimeError) as exc:
         print(f"Review preflight stopped: {exc}", file=sys.stderr)
         sys.exit(1)

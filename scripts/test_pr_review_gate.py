@@ -213,6 +213,38 @@ class PrReviewGateTests(unittest.TestCase):
             # Unclosed opaque HTML blocks (comment / pre) hide or enclose PASS.
             f"<!--\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
             f"<pre>\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            # HTML type-7 block (`<img src="x">`) followed by unclosed fence swallows PASS (Round 4 B-6).
+            f'<img src="x">\n~~~\n\n~~~\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS',
+            # HTML type-6 block (`<p>` or `</details>` without blank line) is NOT a Markdown paragraph.
+            f"<p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"<details>\n<summary>Logs</summary>\n\n```text\nlog\n```\n\n</details>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            # Unicode Arabic-Indic digit `١.` is NOT an ASCII CommonMark ordered list marker (Round 4 B-6).
+            f"review\n\u0661. example\n   ~~~\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            # Inline raw HTML wrappers or Markdown inline wrappers enclosing the marker line.
+            f'hi <span style="display:none">\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS',
+            f'review <span style="display:none" />\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS',
+            f"review <code />\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"review <script />\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"review <textarea>x</p><p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"review <title>x</p><p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"review <xmp>x</p><p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f'review <span style="display:none">x</p><p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS',
+            f"review <code>x</p><p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"review <plaintext>x\n\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"hi <script>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"hi <code>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"hi <p>\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"`inline\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS`",
+            f"**bold\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS**",
+            # Non-blank trailing Unicode NBSP / form-feed lines are NOT CommonMark blank lines.
+            f"PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS\n\u00a0",
+            f"PR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS\n\x0c",
+            # Lazy continuation into blockquote/list or GFM table row is NOT a top-level paragraph.
+            f"> quote\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"- item\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            f"| a |\n| - |\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS",
+            # Link reference definition title swallowing marker.
+            f'[x]: /y "title\nPR-REVIEW: ROUND 4 BASE {BASE} HEAD {HEAD} PASS"',
             # Lazy paragraph continuation inside blockquote followed by top-level fence.
             f"> para\nlazy\n~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
             # Setext heading closes paragraph, followed by unclosed top-level fence.
@@ -228,11 +260,13 @@ class PrReviewGateTests(unittest.TestCase):
                 )
                 self.assertEqual(state, "failure")
 
-        # Exact B-6 reproducer #2 and related valid closed-fence / non-fence cases MUST recognize BLOCKED over old PASS.
+        # Exact B-6 reproducers (Round 3 + Round 4) and valid closed-fence / non-fence cases MUST recognize BLOCKED over old PASS.
         accepted_blocked_bodies = (
             f"review\n2. example\n   ~~~\nbody\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"review\r\n2. example\r\n   ~~~\r\nbody\r\n   ~~~\r\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED\r\n\r\n",
             f"review\n2. example\n   ```text\nbody\n   ```\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # Round 4 B-6 exact reproducer: HTML type-7 `<img src="x">` absorbs `~~~`; blank line ends HTML block.
+            f'<img src="x">\n~~~\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
             # Non-empty `1.` / `1)` / `-` DO interrupt a paragraph and own their indented fences.
             f"review\n1. example\n   ~~~\n   body\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"review\n1) example\n   ~~~\n   body\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
@@ -245,10 +279,20 @@ class PrReviewGateTests(unittest.TestCase):
             # 4-space indented `~~~` after paragraph (continuation) or after blank (indented code) is NOT a fence.
             f"review\n    ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"review\n\n    ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
-            # HTML comment / pre / details wrapping code fence.
+            # HTML comment / pre / textarea / details (with blank line) wrapping code fence.
             f"<!--\n```text\n-->\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             f"<pre>\n```text\n</pre>\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
-            f"<details>\n<summary>Logs</summary>\n\n```text\nlog\n```\n\n</details>\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<textarea>\n```text\n</textarea>\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<details>\n<summary>Logs</summary>\n\n```text\nlog\n```\n\n</details>\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # CommonMark §2.1 bare CR line ending.
+            f"review\rPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # Plain math `<`/`>`, closed inline HTML, void `<img />`, autolinks, and hard line breaks before marker.
+            f"1 < 2 and 3 > 1\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"hi <span>ok</span>\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f'hi <img src="x" />\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED',
+            f"see https://example.com\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"LGTM  \nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"LGTM\\\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
             # Tab-indented list fence.
             f"-\t```text\n\tlog\n\t```\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
         )
@@ -263,6 +307,25 @@ class PrReviewGateTests(unittest.TestCase):
                 )
                 self.assertEqual(state, "failure")
                 self.assertIn("ROUND 3 BLOCKED", desc)
+
+    def test_missing_bun_fails_closed_for_candidate_markers_and_skips_non_candidates(self) -> None:
+        with patch.dict(os.environ, {"KITE_PR_REVIEW_BUN": "/nonexistent/bun-missing"}, clear=False):
+            # Comments without a raw PR-REVIEW final line never invoke bun.
+            state, _ = gate.evaluate_gate(
+                head_sha=HEAD,
+                pr_author="alice",
+                reviews=[trusted_review("ordinary comment")],
+                comments=[],
+            )
+            self.assertEqual(state, "failure")
+            # A candidate marker MUST fail closed when bun is unavailable.
+            with self.assertRaises(RuntimeError):
+                gate.evaluate_gate(
+                    head_sha=HEAD,
+                    pr_author="alice",
+                    reviews=[trusted_review(f"LGTM\n\nPR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS")],
+                    comments=[],
+                )
 
     def test_blocked_marker_fails_without_human_approval(self) -> None:
         reviews = [trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} BLOCKED")]

@@ -11,7 +11,7 @@
 
 ## 实现方派发前必须执行
 
-在 PR 已推送 HEAD 的干净工作区运行 [pr_review_plan.py](../scripts/pr_review_plan.py)。需要 Python 3、Git、对 `wenshiqi0/Kite` 有读取权限的 `gh` 和本地提交对象。预检只读 GitHub，不调用模型、不写远端。预览可选，真正派发前必须加 `--claim`。
+在 PR 已推送 HEAD 的干净工作区运行 [pr_review_plan.py](../scripts/pr_review_plan.py)。需要 Python 3、Bun（与仓库一致的 `1.3.14+`，用于 CommonMark/GFM 结论行核验）、Git、对 `wenshiqi0/Kite` 有读取权限的 `gh` 和本地提交对象。预检只读 GitHub，不调用模型、不写远端。预览可选，真正派发前必须加 `--claim`。
 
 ```bash
 python3 scripts/pr_review_plan.py "$PR"
@@ -150,7 +150,7 @@ EOF
 
 第 2 轮起，正文末尾结论标记之前放一张**未闭合条目表**：编号、首次轮次、当前状态（`open` / `fixed-待复核` / `disputed` / `已裁决`），只列未闭合条目。
 
-正文**最后一行非空文本**必须为独立结论标记（不得包在代码围栏内，不得缩进或引用，其后不得再附正文，且 `BASE` 与 `HEAD` 必须使用**完整 40 位十六进制 SHA**，门禁与预检脚本只解析此行并要求精确匹配当前 HEAD）：
+正文**最后一行非空文本**必须为独立顶层段落的结论标记（若前文为列表、引用、表格、代码围栏或 HTML 块如 `</details>`，须空一行再写结论标记；不得包在代码围栏、行内格式或未闭合 HTML 标签/注释内，不得缩进或引用，其后不得再附正文，且 `BASE` 与 `HEAD` 必须使用**完整 40 位十六进制 SHA**；门禁与预检脚本经 `Bun.markdown` CommonMark/GFM 解析校验此行并要求精确匹配当前 HEAD）：
 
 ```text
 PR-REVIEW: ROUND <n> BASE <40-char-base-sha> HEAD <40-char-head-sha> PASS

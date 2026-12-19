@@ -196,22 +196,34 @@ class ReviewPlanTests(unittest.TestCase):
                 self.assertEqual(("pause", 2), (r["action"], r["round"]))
 
     def test_paragraph_ordered_list_boundary_in_plan(self):
-        # Unclosed top-level fence after `review\n2. example\n   ~~~` must NOT mark current head reviewed.
-        swallowed_pass = {
-            "user": {"login": "author", "type": "User"},
-            "author_association": "OWNER",
-            "body": f"review\n2. example\n   ~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
-        }
-        r = self.plan(comments=[swallowed_pass])
-        self.assertEqual(("preview", "full", 1), (r["action"], r["scope"], r["round"]))
+        # Unclosed top-level fences (after `2. example`, Unicode `١. example`, or `<img src="x">`)
+        # MUST NOT mark current head reviewed.
+        for body in (
+            f"review\n2. example\n   ~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"review\n\u0661. example\n   ~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f'<img src="x">\n~~~\n\n~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS',
+        ):
+            with self.subTest(rejected=body):
+                swallowed_pass = {
+                    "user": {"login": "author", "type": "User"},
+                    "author_association": "OWNER",
+                    "body": body,
+                }
+                r = self.plan(comments=[swallowed_pass])
+                self.assertEqual(("preview", "full", 1), (r["action"], r["scope"], r["round"]))
 
-        # Closed top-level fence after `review\n2. example\n   ~~~\nbody\n   ~~~` MUST be recognized as reviewed.
-        valid_blocked = {
-            "user": {"login": "author", "type": "User"},
-            "author_association": "OWNER",
-            "body": f"review\n2. example\n   ~~~\nbody\n   ~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
-        }
-        self.assertEqual("stop", self.plan(comments=[valid_blocked])["action"])
+        # Closed top-level fence or HTML type-7 block followed by blank line MUST be recognized as reviewed.
+        for body in (
+            f"review\n2. example\n   ~~~\nbody\n   ~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+            f'<img src="x">\n~~~\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+        ):
+            with self.subTest(accepted=body):
+                valid_blocked = {
+                    "user": {"login": "author", "type": "User"},
+                    "author_association": "OWNER",
+                    "body": body,
+                }
+                self.assertEqual("stop", self.plan(comments=[valid_blocked])["action"])
 
     def test_missing_revision_does_not_trigger_full_review(self):
         self.pr["head"]["sha"] = self.commit("more")

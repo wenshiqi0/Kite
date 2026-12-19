@@ -8,13 +8,21 @@ status without running any LLM in CI.
 Because `wenshiqi0/Kite` is a public repository, only non-bot users with a trusted repository
 association (`OWNER`, `MEMBER`, `COLLABORATOR`) are accepted for both `PR-REVIEW` markers and
 human GitHub review decisions; entries with missing or untrusted associations fail closed.
+
+Candidate `PR-REVIEW:` markers on the final non-empty line are verified against GitHub-compatible
+CommonMark/GFM parsing via `Bun.markdown` (`bun` runtime) + stdlib `html.parser` so code fences,
+HTML blocks (types 1-7), lists, blockquotes, tables, and inline wrappers/HTML tags cannot spoof
+or swallow a standalone conclusion marker.
 """
 
 from __future__ import annotations
 
+from html.parser import HTMLParser
 import json
 import os
+from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any, Iterator, NamedTuple
@@ -22,21 +30,98 @@ from typing import Any, Iterator, NamedTuple
 STATUS_CONTEXT = "pr-review-gate"
 TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
-THEMATIC_BREAK_RE = re.compile(r"^[ ]{0,3}(?:(?:\*[ ]*){3,}|(?:-[ ]*){3,}|(?:_[ ]*){3,})$")
-SETEXT_UNDERLINE_RE = re.compile(r"^[ ]{0,3}(?:=+|-+)[ ]*$")
-ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ ]|$)")
-LIST_MARKER_RE = re.compile(r"^([ ]{0,3})([-+*]|\d{1,9}[.)])(?:([ ]+)(.*)|([ ]*))$")
-FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
-HTML_TYPE1_OPEN_RE = re.compile(r"^[ ]{0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE)
-HTML_TYPE1_CLOSE_RE = re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE)
-HTML_TYPE6_OPEN_RE = re.compile(
-    r"^[ ]{0,3}</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t/>]|$)",
-    re.IGNORECASE,
-)
 MARKER_RE = re.compile(
     r"^PR-REVIEW:[ \t]+ROUND[ \t]+(\d+)[ \t]+BASE[ \t]+([0-9a-fA-F]{40})[ \t]+HEAD[ \t]+([0-9a-fA-F]{40})[ \t]+(PASS|BLOCKED)[ \t]*$",
     re.ASCII,
 )
+VOID_HTML_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img",
+    "input", "link", "meta", "param", "source", "track", "wbr",
+})
+RAWTEXT_HTML_TAGS = frozenset({
+    "script", "style", "textarea", "title", "xmp",
+    "iframe", "noembed", "noscript", "plaintext",
+})
+BUN_VERIFY_TIMEOUT_SECS = 15
+
+# Verify candidate Markdown bodies in a single Bun invocation using Bun's native CommonMark/GFM
+# parser (`Bun.markdown.render` + `Bun.markdown.html`). Zero shell interpolation; payload comes
+# via stdin JSON.
+_BUN_MARKDOWN_VERIFIER_JS = r"""
+import { readFileSync } from "node:fs";
+
+const GFM = { tables: true, strikethrough: true, tasklists: true, autolinks: true };
+const items = JSON.parse(readFileSync(0, "utf8"));
+if (!Array.isArray(items)) {
+  throw new Error("Expected JSON array of verification candidates");
+}
+
+const results = items.map(({ body, marker }) => {
+  if (typeof body !== "string" || typeof marker !== "string" || body.includes("\0")) {
+    return { ok: false, html: "" };
+  }
+  const tok = "K" + crypto.randomUUID().replaceAll("-", "");
+  if (body.includes(tok)) {
+    return { ok: false, html: "" };
+  }
+  const nodes = [];
+  const block = (kind) => (children) => {
+    const id = nodes.length;
+    nodes.push({ kind, children: typeof children === "string" ? children : "" });
+    return `\x00${tok}:${id}\x00`;
+  };
+  const inlineSentinel = `\x00${tok}:I\x00`;
+  const inline = () => inlineSentinel;
+
+  const rendered = Bun.markdown.render(
+    body,
+    {
+      heading: block("heading"),
+      paragraph: block("paragraph"),
+      blockquote: block("blockquote"),
+      code: block("code"),
+      list: block("list"),
+      listItem: block("listItem"),
+      table: block("table"),
+      hr: block("hr"),
+      html: block("html"),
+      strong: inline,
+      emphasis: inline,
+      codespan: inline,
+      link: inline,
+      image: inline,
+      strikethrough: inline,
+      text: (value) => value,
+      softbreak: () => "\n",
+      linebreak: () => "\n",
+    },
+    GFM,
+  );
+
+  const tokenRe = new RegExp(`\\x00${tok}:(\\d+)\\x00`, "g");
+  const topIds = [];
+  for (const match of rendered.matchAll(tokenRe)) {
+    topIds.push(Number(match[1]));
+  }
+  if (topIds.length === 0 || rendered.replace(tokenRe, "").trim() !== "") {
+    return { ok: false, html: "" };
+  }
+  const last = nodes[topIds[topIds.length - 1]];
+  if (!last || last.kind !== "paragraph") {
+    return { ok: false, html: "" };
+  }
+  const lines = last.children.split("\n");
+  while (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  if (lines.length === 0 || lines[lines.length - 1] !== marker) {
+    return { ok: false, html: "" };
+  }
+  return { ok: true, html: Bun.markdown.html(body, GFM) };
+});
+
+process.stdout.write(JSON.stringify(results));
+"""
 
 
 def _is_bot(user: dict[str, Any] | None) -> bool:
@@ -64,225 +149,203 @@ class Marker(NamedTuple):
     verdict: str
 
 
-def _html_block_open(rest: str) -> int | None:
-    if HTML_TYPE1_OPEN_RE.match(rest):
-        return 1
-    stripped = rest.lstrip(" ")
-    if len(rest) - len(stripped) > 3:
-        return None
-    if stripped.startswith("<!--"):
-        return 2
-    if stripped.startswith("<?"):
-        return 3
-    if len(stripped) >= 3 and stripped.startswith("<!") and stripped[2].isalpha():
-        return 4
-    if stripped.startswith("<![CDATA["):
-        return 5
-    if HTML_TYPE6_OPEN_RE.match(rest):
-        return 6
-    return None
-
-
-def _html_block_closes(kind: int, rest: str) -> bool:
-    if kind == 1:
-        return bool(HTML_TYPE1_CLOSE_RE.search(rest))
-    if kind == 2:
-        return "-->" in rest
-    if kind == 3:
-        return "?>" in rest
-    if kind == 4:
-        return ">" in rest
-    if kind == 5:
-        return "]]>" in rest
-    return False
-
-
-def _final_marker_match(body: str) -> re.Match[str] | None:
-    lines = re.split(r"\r?\n", body)
-    while lines and not lines[-1].strip():
+def _raw_final_marker(body: str) -> tuple[str, re.Match[str]] | None:
+    # CommonMark §2.1 line endings (CRLF, bare CR, LF) and blank lines ([ \t]*).
+    lines = re.split(r"\r\n|\r|\n", body)
+    while lines and not lines[-1].strip(" \t"):
         lines.pop()
     if not lines:
         return None
-    # Track CommonMark block containers (blockquotes and list items) and leaf blocks
-    # (paragraph, fenced code, indented code, HTML blocks 1-6) per CommonMark §4-§5 so
-    # paragraph continuation, list-interruption rules (ordered list interrupts paragraph
-    # only for non-empty `1.`/`1)`; bullet list only when non-empty), and nested fences
-    # match real CommonMark/GFM block boundaries.
-    containers: list[tuple[str, int]] = []
-    leaf: tuple[Any, ...] | None = None
-    for raw_line in lines[:-1]:
-        line = raw_line.expandtabs(4)
-        pos = 0
-        matched = 0
-        for kind, req_indent in containers:
-            if kind == "quote":
-                spaces = len(line[pos:]) - len(line[pos:].lstrip(" "))
-                if spaces <= 3 and line[pos + spaces : pos + spaces + 1] == ">":
-                    pos += spaces + 1
-                    if line[pos : pos + 1] == " ":
-                        pos += 1
-                    matched += 1
-                else:
-                    break
-            else:
-                rest = line[pos:]
-                if not rest.strip():
-                    pos = len(line)
-                    matched += 1
-                else:
-                    spaces = len(rest) - len(rest.lstrip(" "))
-                    if spaces >= req_indent:
-                        pos += req_indent
-                        matched += 1
-                    else:
-                        break
-        all_matched = matched == len(containers)
-
-        if leaf is not None and leaf[0] == "fence":
-            if all_matched:
-                _, fence_char, fence_len = leaf
-                if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ ]*$", line[pos:]):
-                    leaf = None
-                continue
-            containers = containers[:matched]
-            leaf = None
-        elif leaf is not None and leaf[0] == "html":
-            if all_matched:
-                html_kind = leaf[1]
-                rest = line[pos:]
-                if html_kind == 6:
-                    if not rest.strip():
-                        leaf = None
-                elif _html_block_closes(html_kind, rest):
-                    leaf = None
-                continue
-            containers = containers[:matched]
-            leaf = None
-        elif leaf is not None and leaf[0] == "indented_code":
-            if all_matched:
-                rest = line[pos:]
-                if not rest.strip() or (len(rest) - len(rest.lstrip(" "))) >= 4:
-                    continue
-                leaf = None
-            else:
-                containers = containers[:matched]
-                leaf = None
-
-        if not line[pos:].strip():
-            containers = containers[:matched]
-            leaf = None
-            continue
-
-        interrupting = leaf == ("paragraph",) and all_matched
-        new_containers: list[tuple[str, int]] = []
-        cur_pos = pos
-        closed_line = False
-        while cur_pos < len(line):
-            rest = line[cur_pos:]
-            spaces = len(rest) - len(rest.lstrip(" "))
-            if spaces > 3:
-                break
-            if rest[spaces : spaces + 1] == ">":
-                new_containers.append(("quote", 0))
-                cur_pos += spaces + 1
-                if line[cur_pos : cur_pos + 1] == " ":
-                    cur_pos += 1
-                interrupting = False
-                continue
-            if interrupting and not new_containers and all_matched and SETEXT_UNDERLINE_RE.match(rest):
-                leaf = None
-                closed_line = True
-                break
-            if THEMATIC_BREAK_RE.match(rest):
-                containers = containers[:matched] + new_containers
-                leaf = None
-                closed_line = True
-                break
-            item = LIST_MARKER_RE.match(rest)
-            if item:
-                indent_str, marker, after_spaces, tail, _ = item.groups()
-                has_content = bool((tail or "").strip())
-                if interrupting:
-                    if marker[-1] in ".)":
-                        can_interrupt = has_content and int(marker[:-1]) == 1
-                    else:
-                        can_interrupt = has_content
-                    if not can_interrupt:
-                        break
-                after_len = len(after_spaces or "")
-                if not has_content or after_len >= 5:
-                    req_indent = len(indent_str) + len(marker) + 1
-                    advance = len(indent_str) + len(marker) + (1 if after_len >= 1 else 0)
-                else:
-                    req_indent = len(indent_str) + len(marker) + after_len
-                    advance = req_indent
-                new_containers.append(("list", req_indent))
-                cur_pos += advance
-                interrupting = False
-                continue
-            break
-        if closed_line:
-            continue
-
-        rest = line[cur_pos:]
-        if not rest.strip():
-            containers = containers[:matched] + new_containers
-            leaf = None
-            continue
-        spaces = len(rest) - len(rest.lstrip(" "))
-        if spaces >= 4:
-            if leaf == ("paragraph",) and not new_containers:
-                continue
-            containers = containers[:matched] + new_containers
-            leaf = ("indented_code",)
-            continue
-        if ATX_HEADING_RE.match(rest):
-            containers = containers[:matched] + new_containers
-            leaf = None
-            continue
-        opened = FENCE_OPEN_RE.match(rest)
-        if opened:
-            delim, info = opened.groups()
-            if not (delim[0] == "`" and "`" in info):
-                containers = containers[:matched] + new_containers
-                leaf = ("fence", delim[0], len(delim))
-                continue
-        if THEMATIC_BREAK_RE.match(rest):
-            containers = containers[:matched] + new_containers
-            leaf = None
-            continue
-        html_kind = _html_block_open(rest)
-        if html_kind is not None:
-            containers = containers[:matched] + new_containers
-            leaf = None if _html_block_closes(html_kind, rest) else ("html", html_kind)
-            continue
-        if new_containers:
-            containers = containers[:matched] + new_containers
-            leaf = ("paragraph",)
-        elif leaf == ("paragraph",):
-            # Paragraph continuation (including lazy continuation if not all_matched).
-            continue
-        else:
-            containers = containers[:matched]
-            leaf = ("paragraph",)
-
-    # MARKER_RE requires column 0 ("^PR-REVIEW:"), which exits any open quote/list container
-    # (and any non-lazy fence/HTML block nested inside it). Only an unclosed top-level fenced
-    # code block or opaque HTML block (types 1-5: pre/script/style/textarea/comment/PI/CDATA)
-    # can enclose or hide lines[-1].
-    if not containers and leaf is not None and (leaf[0] == "fence" or (leaf[0] == "html" and leaf[1] in {1, 2, 3, 4, 5})):
+    raw_line = lines[-1]
+    match = MARKER_RE.match(raw_line)
+    if not match:
         return None
-    return MARKER_RE.match(lines[-1])
+    return raw_line.rstrip(" \t"), match
+
+
+def _resolve_bun_binary() -> str:
+    override = os.environ.get("KITE_PR_REVIEW_BUN")
+    if override is not None:
+        candidate = override.strip()
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+        raise RuntimeError(f"Configured KITE_PR_REVIEW_BUN is not executable: {override!r}")
+    found = shutil.which("bun")
+    if found:
+        return found
+    fallback = Path.home() / ".bun" / "bin" / "bun"
+    if fallback.is_file() and os.access(fallback, os.X_OK):
+        return str(fallback)
+    raise RuntimeError("bun runtime is required to verify PR-REVIEW Markdown markers")
+
+
+class _FinalParagraphParser(HTMLParser):
+    def __init__(self, expected_line: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.expected_line = expected_line
+        self.at_line_start = True
+        self.rawtext_tag: str | None = None
+        self.in_p = False
+        self.inner_tags: list[str] = []
+        self.direct_chunks: list[str] = []
+        self.last_p_valid = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if self.rawtext_tag is not None:
+            return
+        was_line_start = self.at_line_start
+        self.at_line_start = False
+        if not self.in_p:
+            if t == "p" and was_line_start:
+                self.in_p = True
+                self.inner_tags = []
+                self.direct_chunks = []
+                self.last_p_valid = False
+            elif t in RAWTEXT_HTML_TAGS:
+                self.rawtext_tag = t
+            return
+        if t == "br":
+            if not self.inner_tags:
+                self.direct_chunks.append("\n")
+            return
+        if t not in VOID_HTML_TAGS:
+            self.inner_tags.append(t)
+            self.direct_chunks.append("\n\0")
+            if t in RAWTEXT_HTML_TAGS:
+                self.rawtext_tag = t
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.rawtext_tag is not None:
+            return
+        t = tag.lower()
+        if t in VOID_HTML_TAGS:
+            self.at_line_start = False
+            if self.in_p and not self.inner_tags and t == "br":
+                self.direct_chunks.append("\n")
+            return
+        # HTML5 ignores trailing `/` on non-void tags (e.g. `<span />`, `<code />`, `<script />`);
+        # they remain open and wrap subsequent text.
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self.rawtext_tag is not None:
+            if self.rawtext_tag == "plaintext" or t != self.rawtext_tag:
+                return
+            self.rawtext_tag = None
+            self.at_line_start = False
+            if self.in_p:
+                for idx in range(len(self.inner_tags) - 1, -1, -1):
+                    if self.inner_tags[idx] == t:
+                        del self.inner_tags[idx:]
+                        break
+            return
+        self.at_line_start = False
+        if not self.in_p:
+            return
+        if t == "p" and not self.inner_tags:
+            lines = re.split(r"\r\n|\r|\n", "".join(self.direct_chunks))
+            while lines and not lines[-1]:
+                lines.pop()
+            self.last_p_valid = bool(lines and lines[-1] == self.expected_line)
+            self.in_p = False
+            return
+        if t == "p":
+            self.last_p_valid = False
+            self.in_p = False
+            self.inner_tags = []
+            return
+        for idx in range(len(self.inner_tags) - 1, -1, -1):
+            if self.inner_tags[idx] == t:
+                del self.inner_tags[idx:]
+                break
+
+    def handle_comment(self, data: str) -> None:
+        if self.rawtext_tag is not None:
+            return
+        self.at_line_start = False
+
+    def handle_data(self, data: str) -> None:
+        if self.rawtext_tag is not None:
+            return
+        if data:
+            self.at_line_start = data.endswith(("\n", "\r"))
+        if self.in_p and not self.inner_tags:
+            self.direct_chunks.append(data)
+
+
+def _final_paragraph_marker_is_direct_text(html: str, expected_line: str) -> bool:
+    parser = _FinalParagraphParser(expected_line)
+    parser.feed(html)
+    parser.close()
+    return parser.rawtext_tag is None and not parser.in_p and parser.last_p_valid
+
+
+def _verify_markdown_markers(candidates: list[tuple[str, str]]) -> list[bool]:
+    if not candidates:
+        return []
+    bun = _resolve_bun_binary()
+    payload = json.dumps([{"body": body, "marker": expected} for body, expected in candidates])
+    try:
+        proc = subprocess.run(
+            [bun, "-e", _BUN_MARKDOWN_VERIFIER_JS],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=BUN_VERIFY_TIMEOUT_SECS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"Failed to verify PR-REVIEW Markdown via bun: {exc}") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"Bun Markdown verifier exited with {proc.returncode}: {detail}")
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON from Bun Markdown verifier: {exc}") from exc
+    if not isinstance(parsed, list) or len(parsed) != len(candidates):
+        raise RuntimeError("Unexpected result shape from Bun Markdown verifier")
+
+    verified: list[bool] = []
+    for (_, expected_line), item in zip(candidates, parsed):
+        if not isinstance(item, dict) or not item.get("ok"):
+            verified.append(False)
+            continue
+        html = item.get("html")
+        verified.append(isinstance(html, str) and _final_paragraph_marker_is_direct_text(html, expected_line))
+    return verified
+
+
+def _final_marker_match(body: str) -> re.Match[str] | None:
+    raw = _raw_final_marker(body)
+    if raw is None:
+        return None
+    expected_line, match = raw
+    return match if _verify_markdown_markers([(body, expected_line)])[0] else None
 
 
 def review_markers(entries: list[dict[str, Any]]) -> Iterator[Marker]:
+    candidates: list[tuple[dict[str, Any], str, str, re.Match[str]]] = []
     for entry in entries:
         if not isinstance(entry, dict) or str(entry.get("state") or "").upper() in {"DISMISSED", "PENDING"}:
             continue
         if not is_trusted_author(entry):
             continue
-        match = _final_marker_match(str(entry.get("body") or ""))
-        if not match:
+        body = str(entry.get("body") or "")
+        raw = _raw_final_marker(body)
+        if raw is None:
+            continue
+        expected_line, match = raw
+        candidates.append((entry, body, expected_line, match))
+
+    if not candidates:
+        return
+
+    verdicts = _verify_markdown_markers([(body, expected) for _, body, expected, _ in candidates])
+    for (entry, _, _, match), ok in zip(candidates, verdicts):
+        if not ok:
             continue
         ts = str(entry.get("submitted_at") or entry.get("updated_at") or entry.get("created_at") or "")
         number, base, head, verdict = match.groups()
