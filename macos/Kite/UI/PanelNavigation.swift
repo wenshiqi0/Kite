@@ -48,8 +48,8 @@ struct PanelResultList<ID: Hashable, Content: View>: View {
             .focusEffectDisabled()
             .overlay {
                 if focused && cursor.confirmedRow(in: rows) == nil {
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(SessionIslandStyle.focus, lineWidth: 2)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(KitePalette.focus, lineWidth: 2)
                         .padding(.horizontal, 4)
                         .allowsHitTesting(false)
                 }
@@ -101,6 +101,8 @@ struct PanelFilterStrip<ID: Hashable>: View {
 
     @FocusState private var hasFocus: Bool
     @State private var focusedOption: ID?
+    @Environment(\.kiteMotion) private var motion
+    @Namespace private var underlineNamespace
 
     var body: some View {
         ScrollViewReader { scroll in
@@ -133,7 +135,9 @@ struct PanelFilterStrip<ID: Hashable>: View {
             .onKeyPress(keys: [.return, .space], phases: .down) { press in
                 guard hasFocus, allowsKeyboardFocus, press.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
                       let focusedOption, options.contains(where: { $0.id == focusedOption }) else { return .ignored }
-                select(focusedOption)
+                withAnimation(motion.micro) {
+                    select(focusedOption)
+                }
                 return .handled
             }
             .onChange(of: hasFocus) { _, value in
@@ -157,17 +161,20 @@ struct PanelFilterStrip<ID: Hashable>: View {
     }
 
     private var buttons: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 2) {
             ForEach(options) { option in
                 let selected = selection == option.id
                 let focused = allowsKeyboardFocus && hasFocus && (focusedOption ?? selection) == option.id
                 Button {
-                    select(option.id)
+                    withAnimation(motion.micro) {
+                        select(option.id)
+                    }
                     if hasFocus { focusedOption = option.id }
                 } label: {
                     PanelFilterLabel(
                         label: option.label, count: option.count, selected: selected,
-                        focused: focused, compact: compact
+                        focused: focused, compact: compact,
+                        underlineNamespace: underlineNamespace
                     )
                 }
                 .buttonStyle(.plain)
@@ -191,11 +198,17 @@ private struct PanelFilterLabel: View {
     let selected: Bool
     let focused: Bool
     let compact: Bool
+    let underlineNamespace: Namespace.ID
+    @Environment(\.kiteMotion) private var motion
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 6)
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         let layout = compact ? AnyLayout(VStackLayout(spacing: 3)) : AnyLayout(HStackLayout(spacing: 4))
+        let countColor: Color = selected ? KitePalette.link : (hovering || focused ? KitePalette.muted : KitePalette.muted.opacity(0.7))
+        let textColor: Color = selected || hovering || focused ? KitePalette.text : KitePalette.muted
+
         layout {
             Text(label)
                 .font(.system(size: 12, weight: selected ? .semibold : .medium))
@@ -203,32 +216,29 @@ private struct PanelFilterLabel: View {
                 .multilineTextAlignment(.center)
             Text("\(count)")
                 .font(.system(size: 11, weight: .medium).monospacedDigit())
-                .foregroundStyle(selected ? SessionIslandStyle.text : SessionIslandStyle.mutedText)
+                .foregroundStyle(countColor)
                 .fixedSize()
         }
-        .foregroundStyle(selected || hovering || focused ? SessionIslandStyle.text : SessionIslandStyle.secondaryText)
-        .padding(.horizontal, 7)
-        .frame(minWidth: compact ? 0 : nil, maxWidth: compact ? .infinity : nil, minHeight: compact ? 44 : 32)
-        .background(hovering ? SessionIslandStyle.highlightedCard : .clear, in: shape)
+        .foregroundStyle(textColor)
+        .padding(.horizontal, 8)
+        .frame(minWidth: compact ? 0 : nil, maxWidth: compact ? .infinity : nil, minHeight: compact ? 44 : 28)
+        .background(hovering ? KitePalette.filterHover : .clear, in: shape)
         .overlay(alignment: .bottom) {
             if selected {
                 Capsule()
-                    .fill(SessionIslandStyle.running)
+                    .fill(KitePalette.link)
                     .frame(height: 2)
-                    .padding(.horizontal, compact ? 12 : 7)
-                    .padding(.bottom, 2)
+                    .matchedGeometryEffect(id: "panelFilterUnderline", in: underlineNamespace)
+                    .padding(.horizontal, compact ? 12 : 8)
+                    .padding(.bottom, 1)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
         }
-        .overlay {
-            if focused {
-                shape.strokeBorder(SessionIslandStyle.focus, lineWidth: 2)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
+        .kiteFocusRing(active: focused, cornerRadius: 6, lineWidth: 1.5)
         .contentShape(Rectangle())
+        .animation(motion.micro, value: selected)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         .onHover { hovering = $0 }
     }
 }

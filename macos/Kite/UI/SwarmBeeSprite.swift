@@ -2,22 +2,34 @@ import AppKit
 import SwiftUI
 
 enum SwarmPalette {
-    static let background = color(0x111316)
-    static let surface = color(0x191C20)
-    static let raised = color(0x23272D)
-    static let line = color(0x343B44)
-    static let text = color(0xE5E9EE)
-    static let muted = color(0x9AA4B1)
-    static let accent = color(0x9BBEF5)
-    static let accentSurface = color(0x23334A)
-    static let warning = color(0xF2C66D)
-    static let warningSurface = color(0x3A301C)
-    static let success = color(0xA4D8B3)
-    static let issue = color(0xFFAAA3)
+    static let background = KitePalette.background
+    static let surface = KitePalette.surface
+    static let raised = KitePalette.field
+    static let line = KitePalette.line
+    static let outline = KitePalette.outline
+    static let text = KitePalette.text
+    static let muted = KitePalette.muted
+    static let accent = KitePalette.link
+    static let accentSurface = KitePalette.selected
+    static let running = KitePalette.running
+    static let runningSurface = KitePalette.runningSurface
+    static let warning = KitePalette.warning
+    static let warningSurface = KitePalette.warningCapsule
+    static let success = KitePalette.success
+    static let successSurface = KitePalette.successCapsule
+    static let issue = KitePalette.error
+    static let issueSurface = KitePalette.errorCapsule
+    static let focus = KitePalette.focus
     static let honey = color(0xF7CE5B)
 
     static func color(_ rgb: UInt32) -> Color {
-        Color(red: Double((rgb >> 16) & 255) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
+        Color(
+            .sRGB,
+            red: Double((rgb >> 16) & 255) / 255,
+            green: Double((rgb >> 8) & 255) / 255,
+            blue: Double(rgb & 255) / 255,
+            opacity: 1
+        )
     }
 }
 

@@ -8,6 +8,11 @@ final class SessionIslandController: NSObject {
     static let workspaceContentID = NSUserInterfaceItemIdentifier("KiteSessionIslandContent")
     static let contentSize = SessionIslandPlacement.expandedSize
 
+    private enum ResizeStyle {
+        case immediate
+        case smooth
+    }
+
     let controls = SessionIslandControls()
     private let content: WorkspaceView
     private let animateTransitions: Bool
@@ -23,6 +28,8 @@ final class SessionIslandController: NSObject {
     private var hoverTask: Task<Void, Never>?
     private var resizeTask: Task<Void, Never>?
     private var appliedPreferredSize = WorkspacePanelSize(height: SessionIslandPlacement.initialContentHeight)
+    private var frameAnimationTarget: NSRect?
+    private var frameAnimationGeneration: UInt64 = 0
     private var waitForPointerExit = false
 
     var isWorkspaceFocused: Bool {
@@ -35,6 +42,7 @@ final class SessionIslandController: NSObject {
         self.content = content
         self.animateTransitions = animateTransitions
         super.init()
+        controls.motionEnabled = animateTransitions
         controls.onActivate = { [weak self] in self?.showWorkspace() }
         controls.onCollapse = { [weak self] in self?.collapseWorkspace() }
         controls.onPinChange = { [weak self] in self?.updateWindowLevel() }
@@ -97,6 +105,8 @@ final class SessionIslandController: NSObject {
         waitForPointerExit = screen.map { SessionIslandPlacement(screen: $0).collapsedFrame.contains(NSEvent.mouseLocation) } ?? false
         // Dropping key status through AppKit also gives text input and native popovers a normal focus transition.
         if window.isKeyWindow {
+            frameAnimationGeneration &+= 1
+            frameAnimationTarget = nil
             window.presentation = .collapsed
             window.orderOut(nil)
         }
@@ -138,9 +148,16 @@ final class SessionIslandController: NSObject {
     }
 
     @discardableResult
-    private func present(_ presentation: SessionIslandPresentation, on screen: NSScreen?, animated: Bool = true) -> SessionIslandPanel? {
+    private func present(
+        _ presentation: SessionIslandPresentation,
+        on screen: NSScreen?,
+        animated: Bool = true,
+        resize: ResizeStyle = .immediate
+    ) -> SessionIslandPanel? {
         guard let screen else {
             controls.currentDisplayID = nil
+            frameAnimationGeneration &+= 1
+            frameAnimationTarget = nil
             window?.orderOut(nil)
             placeNotch(nil)
             return nil
@@ -166,10 +183,19 @@ final class SessionIslandController: NSObject {
         }
         placeNotch(notch)
         if presentation == .collapsed, notch != nil {
+            frameAnimationGeneration &+= 1
+            frameAnimationTarget = nil
             if window.isVisible { window.orderOut(nil) }
         } else {
             let frame = presentation == .collapsed ? placement.collapsedFrame : expandedFrame
-            setFrame(frame, on: window, animated: animated && sameDisplay && presentationChanged)
+            let animatePresentation = animated && sameDisplay && presentationChanged
+            let animateResize = resize == .smooth && sameDisplay && presentation == .interactive
+            setFrame(
+                frame,
+                on: window,
+                animated: animatePresentation || animateResize,
+                presentationChange: animatePresentation
+            )
             if !window.isVisible { window.orderFrontRegardless() }
         }
         return window
@@ -396,9 +422,10 @@ final class SessionIslandController: NSObject {
         guard controls.presentation != .collapsed, appliedPreferredSize != controls.preferredContentSize else { return }
         resizeTask?.cancel()
         resizeTask = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(45)) } catch { return }
+            await Task.yield()
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
             guard let self, self.controls.presentation != .collapsed, !self.isSizeUpdateSuspended else { return }
-            self.present(self.controls.presentation, on: self.selectedScreen, animated: false)
+            self.present(self.controls.presentation, on: self.selectedScreen, animated: false, resize: .smooth)
         }
     }
 
@@ -451,6 +478,15 @@ final class SessionIslandController: NSObject {
         guard let window, controls.isInteractive, window.attachedSheet == nil,
               let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) else { return }
         isDragging = true
+        resizeTask?.cancel()
+        if frameAnimationTarget != nil {
+            frameAnimationGeneration &+= 1
+            frameAnimationTarget = nil
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                window.animator().setFrame(window.frame, display: false)
+            }
+        }
         let placement = SessionIslandPlacement(screen: screen)
         let width = placement.expandedFrame(preferredContentSize: appliedPreferredSize).width
         let proposed = NSPoint(x: pointer.x - min(width, offset.x), y: pointer.y + offset.y)
@@ -477,17 +513,45 @@ final class SessionIslandController: NSObject {
         if controls.isDockedToTop != isDocked { controls.isDockedToTop = isDocked }
     }
 
-    private func setFrame(_ frame: NSRect, on window: SessionIslandPanel, animated: Bool) {
-        guard window.frame != frame else { return }
-        if animated && animateTransitions && window.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+    private func setFrame(
+        _ frame: NSRect,
+        on window: SessionIslandPanel,
+        animated: Bool,
+        presentationChange: Bool
+    ) {
+        let currentTarget = frameAnimationTarget ?? window.frame
+        guard currentTarget != frame else { return }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if animated && animateTransitions && window.isVisible && !reduceMotion && !isDragging {
+            let reference = window.frame
+            let widthChanged = abs(frame.width - reference.width) >= 0.5
+            let heightDelta = abs(frame.height - reference.height)
+            let duration: Double = if presentationChange {
+                KiteMotion.pageDuration
+            } else if widthChanged || heightDelta >= 24 {
+                KiteMotion.windowDuration
+            } else {
+                0.12
+            }
+            frameAnimationGeneration &+= 1
+            let generation = frameAnimationGeneration
+            frameAnimationTarget = frame
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.20
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                context.duration = duration
+                context.timingFunction = KiteMotion.windowCurve
+                context.allowsImplicitAnimation = true
                 window.animator().setFrame(frame, display: true)
-            } completionHandler: { [weak window] in
-                window?.invalidateShadow()
+            } completionHandler: { [weak self, weak window] in
+                MainActor.assumeIsolated {
+                    if self?.frameAnimationGeneration == generation {
+                        self?.frameAnimationTarget = nil
+                    }
+                    window?.invalidateShadow()
+                }
             }
         } else {
+            frameAnimationGeneration &+= 1
+            frameAnimationTarget = nil
             window.setFrame(frame, display: true)
             window.invalidateShadow()
         }

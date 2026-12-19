@@ -26,22 +26,65 @@ struct HostEditor: View {
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text(tr(draft.hostID.isEmpty ? "add_host" : "edit_host")).font(.title2.weight(.semibold))
+            Text(tr(draft.hostID.isEmpty ? "add_host" : "edit_host"))
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(KitePalette.text)
             Form {
-                TextField(tr("host_alias"), text: $draft.alias, prompt: Text(tr("host_alias_placeholder")))
-                TextField(tr("ssh_host_address"), text: $draft.address)
-                TextField(tr("ssh_port"), text: $draft.port)
-                TextField(tr("ssh_username"), text: $draft.username)
+                LabeledContent(tr("host_alias")) {
+                    TextField("", text: $draft.alias, prompt: Text(tr("host_alias_placeholder")))
+                        .labelsHidden()
+                        .accessibilityLabel(tr("host_alias"))
+                }
+                LabeledContent(tr("ssh_host_address")) {
+                    TextField("", text: $draft.address)
+                        .labelsHidden()
+                        .accessibilityLabel(tr("ssh_host_address"))
+                }
+                LabeledContent(tr("ssh_port")) {
+                    TextField("", text: $draft.port)
+                        .labelsHidden()
+                        .accessibilityLabel(tr("ssh_port"))
+                }
+                LabeledContent(tr("ssh_username")) {
+                    TextField("", text: $draft.username)
+                        .labelsHidden()
+                        .accessibilityLabel(tr("ssh_username"))
+                }
                 DisclosureGroup(tr("advanced")) {
-                    TextField(tr("terminal_path"), text: $draft.terminalPath)
-                    Text(tr("terminal_optional_hint")).font(.caption).foregroundStyle(.secondary)
-                    TextField(tr("stream_address"), text: $draft.streamHost)
-                    TextField(tr("sunshine_port"), text: $draft.sunshinePort)
+                    VStack(alignment: .leading, spacing: 8) {
+                        LabeledContent(tr("terminal_path")) {
+                            TextField("", text: $draft.terminalPath)
+                                .labelsHidden()
+                                .accessibilityLabel(tr("terminal_path"))
+                        }
+                        Text(tr("terminal_optional_hint")).font(.caption).foregroundStyle(KitePalette.muted)
+                        LabeledContent(tr("stream_address")) {
+                            TextField("", text: $draft.streamHost)
+                                .labelsHidden()
+                                .accessibilityLabel(tr("stream_address"))
+                        }
+                        LabeledContent(tr("sunshine_port")) {
+                            TextField("", text: $draft.sunshinePort)
+                                .labelsHidden()
+                                .accessibilityLabel(tr("sunshine_port"))
+                        }
+                    }
+                    .padding(.top, 6)
                 }.disclosureGroupStyle(FullWidthDisclosureStyle())
-            }.textFieldStyle(.roundedBorder).disabled(saving)
-            Text(tr("host_setup_hint")).font(.callout).foregroundStyle(.secondary)
+            }
+            .scrollContentBackground(.hidden)
+            .textFieldStyle(KiteTextFieldStyle())
+            .disabled(saving)
+            Text(tr("host_setup_hint")).font(.callout).foregroundStyle(KitePalette.muted)
             HostEditorActions(model: model, validation: validation, saving: saving, cancel: { dismiss() }, save: save)
-        }.padding(24).frame(width: WorkspaceView.sheetWidth).interactiveDismissDisabled(saving)
+        }
+        .padding(24)
+        .frame(width: WorkspaceView.sheetWidth)
+        .background(KitePalette.surface)
+        .foregroundStyle(KitePalette.text)
+        .tint(KitePalette.link)
+        .environment(\.colorScheme, .dark)
+        .interactiveDismissDisabled(saving)
     }
     private func save() {
         let address = draft.address.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -71,19 +114,36 @@ private struct HostEditorActions: View {
 
     var body: some View {
         let snapshot = model.snapshot
+        let keyShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         Group {
             if let key = snapshot?.deviceKey?.publicKeyOpenssh {
-                Text(key).font(.caption.monospaced()).lineLimit(3).textSelection(.enabled)
-                Button(tr("copy_public_key")) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(key, forType: .string)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(key)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(KitePalette.text)
+                        .lineLimit(3)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button(tr("copy_public_key")) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(key, forType: .string)
+                    }
+                    .buttonStyle(KiteSecondaryButtonStyle(minHeight: 24, horizontalPadding: 10))
                 }
+                .padding(10)
+                .background(KitePalette.toolSurface, in: keyShape)
+                .overlay { keyShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
             }
-            if let validation { Text(validation).foregroundStyle(.orange).font(.callout) }
-            HStack {
+            if let validation { Text(validation).foregroundStyle(KitePalette.error).font(.callout) }
+            HStack(spacing: 8) {
                 Spacer()
-                Button(tr("cancel"), action: cancel).keyboardShortcut(.cancelAction).disabled(saving)
-                Button(tr("save"), action: save).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                Button(tr("cancel"), action: cancel)
+                    .buttonStyle(KiteSecondaryButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(saving)
+                Button(tr("save"), action: save)
+                    .buttonStyle(KitePrimaryButtonStyle())
+                    .keyboardShortcut(.defaultAction)
                     .disabled(saving || snapshot?.initialized != true)
             }
         }
@@ -94,29 +154,49 @@ struct TrustSheet: View {
     let model: ClientModel
     let pending: HostKeyConfirmation
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Label(tr("verify_host"), systemImage: "lock.shield").font(.title2.weight(.semibold))
-            Text(pending.address).font(.headline)
-            Text(tr("trust_instruction")).foregroundStyle(.secondary)
-            Text(pending.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+        let keyShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        VStack(alignment: .leading, spacing: 18) {
+            Label(tr("verify_host"), systemImage: "lock.shield")
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(KitePalette.text)
+            Text(pending.address)
+                .font(.headline)
+                .foregroundStyle(KitePalette.text)
+            Text(tr("trust_instruction"))
+                .foregroundStyle(KitePalette.muted)
+            Text(pending.fingerprint)
+                .font(.caption.monospaced())
+                .foregroundStyle(KitePalette.text)
+                .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack {
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(KitePalette.toolSurface, in: keyShape)
+                .overlay { keyShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
+            HStack(spacing: 8) {
                 Spacer()
-                Button(tr("cancel")) { model.disconnect() }.keyboardShortcut(.cancelAction)
+                Button(tr("cancel")) { model.disconnect() }
+                    .buttonStyle(KiteSecondaryButtonStyle())
+                    .keyboardShortcut(.cancelAction)
                 Button(tr("trust_connect")) {
                     model.command(scoped: false) { try await $0.trustHost(hostId: pending.hostId, fingerprint: pending.fingerprint) }
-                }.buttonStyle(.borderedProminent)
+                }
+                .buttonStyle(KitePrimaryButtonStyle())
+                .keyboardShortcut(.defaultAction)
             }
-        }.padding(24).frame(width: WorkspaceView.sheetWidth).interactiveDismissDisabled()
+        }
+        .padding(24)
+        .frame(width: WorkspaceView.sheetWidth)
+        .background(KitePalette.surface)
+        .foregroundStyle(KitePalette.text)
+        .tint(KitePalette.link)
+        .environment(\.colorScheme, .dark)
+        .interactiveDismissDisabled()
     }
 }
 
 func providerLabel(_ id: String) -> String {
-    switch id.lowercased() {
-    case "antigravity": "Antigravity"
-    case "pi": "Pi"
-    default: id
-    }
+    HarnessIcon.name(for: id)
 }
 
 struct SessionEditor: View {
@@ -139,11 +219,12 @@ struct SessionEditor: View {
     @State private var cwd = ""
     @State private var saving = false
     @State private var failed = false
+    @Environment(\.workspacePageActive) private var active
     var body: some View {
         WorkspaceDetailPage(title: tr("new_session"), backEnabled: !saving, onBack: onBack) {
             VStack(alignment: .leading, spacing: 0) {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 12) {
                         sessionFields.disabled(saving)
                         if let warning = WorkspaceHostResources.warning(selectedConnection?.resources) {
                             WorkspaceResourceWarning(warning: warning)
@@ -159,22 +240,28 @@ struct SessionEditor: View {
                     }
                     .padding(16)
                 }
-                Divider().overlay(SessionIslandStyle.border)
+                .frame(minHeight: 0, maxHeight: .infinity)
+                Divider().overlay(KitePalette.line)
                 VStack(alignment: .leading, spacing: 8) {
                     if failed {
-                        Text(model.nativeError ?? tr("action_failed")).font(.caption).foregroundStyle(.orange).lineLimit(3)
+                        Text(model.nativeError ?? tr("action_failed")).font(.caption).foregroundStyle(KitePalette.error).lineLimit(3)
                     }
-                    HStack {
+                    HStack(spacing: 8) {
                         if saving { ProgressView().controlSize(.small) }
                         Spacer()
-                        Button(tr("cancel"), action: onBack).disabled(saving)
+                        Button(tr("cancel"), action: onBack)
+                            .buttonStyle(KiteSecondaryButtonStyle())
+                            .keyboardShortcut(active ? .cancelAction : nil)
+                            .disabled(saving)
                         Button(tr("create"), action: create)
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(KitePrimaryButtonStyle())
+                            .keyboardShortcut(active ? .defaultAction : nil)
                             .disabled(!canCreate)
                             .accessibilityIdentifier("workspace-create-session")
                     }
                 }
                 .padding(12)
+                .layoutPriority(1)
             }
         }
         .accessibilityIdentifier("workspace-new-session-page")
@@ -196,7 +283,8 @@ struct SessionEditor: View {
     }
 
     private var sessionFields: some View {
-        Form {
+        let cardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return Form {
             Picker(tr("session_machine"), selection: $machine) {
                 if selectedConnection == nil { Text(tr("choose_execution_host")).tag(machine) }
                 ForEach((model.snapshot?.hosts ?? []).filter { host in connectedHosts.contains { $0.hostId == host.id } }, id: \.id) { host in
@@ -206,10 +294,23 @@ struct SessionEditor: View {
             Picker(tr("harness"), selection: $provider) {
                 ForEach(available, id: \.id) { Text(providerLabel($0.id)).tag($0.id) }
             }
-            TextField(tr("session_title"), text: $title)
-            TextField(tr("working_directory"), text: $cwd)
+            LabeledContent(tr("session_title")) {
+                TextField("", text: $title)
+                    .labelsHidden()
+                    .accessibilityLabel(tr("session_title"))
+            }
+            LabeledContent(tr("working_directory")) {
+                TextField("", text: $cwd)
+                    .labelsHidden()
+                    .accessibilityLabel(tr("working_directory"))
+            }
         }
-        .textFieldStyle(.roundedBorder)
+        .scrollContentBackground(.hidden)
+        .textFieldStyle(KiteTextFieldStyle())
+        .tint(KitePalette.link)
+        .padding(12)
+        .background(KitePalette.surface, in: cardShape)
+        .overlay { cardShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
     }
 
     private func create() {
@@ -234,32 +335,47 @@ struct SettingsView: View {
         Form {
             Section(tr("desktop_settings")) {
                 Toggle(tr("clipboard_sync"), isOn: $model.clipboardEnabled)
-                Text(tr("clipboard_hint")).font(.caption).foregroundStyle(.secondary)
+                Text(tr("clipboard_hint")).font(.caption).foregroundStyle(KitePalette.muted)
                 Toggle(tr("mute"), isOn: $model.muted)
             }
             Section(tr("notifications_settings")) {
                 Toggle(tr("notifications_enabled"), isOn: $model.notificationsEnabled)
-                Text(tr("notifications_hint")).font(.caption).foregroundStyle(.secondary)
+                Text(tr("notifications_hint")).font(.caption).foregroundStyle(KitePalette.muted)
             }
             Section(tr("device_identity")) {
-                Text(tr("identity_hint")).foregroundStyle(.secondary)
+                Text(tr("identity_hint")).foregroundStyle(KitePalette.muted)
                 if let key = model.snapshot?.deviceKey {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(tr("ssh_key_fingerprint")).font(.caption).foregroundStyle(.secondary)
-                        Text(key.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                        Text(tr("ssh_key_fingerprint")).font(.caption).foregroundStyle(KitePalette.muted)
+                        Text(key.fingerprint)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(KitePalette.text)
+                            .textSelection(.enabled)
                     }
                     Button(tr("copy_public_key")) {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(key.publicKeyOpenssh, forType: .string)
                     }
+                    .buttonStyle(KiteSecondaryButtonStyle())
                 }
                 if let deviceId = model.snapshot?.deviceId, !deviceId.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(tr("device_id")).font(.caption).foregroundStyle(.secondary)
-                        Text(deviceId).font(.caption.monospaced()).textSelection(.enabled)
+                        Text(tr("device_id")).font(.caption).foregroundStyle(KitePalette.muted)
+                        Text(deviceId)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(KitePalette.text)
+                            .textSelection(.enabled)
                     }
                 }
             }
-        }.formStyle(.grouped).padding(12).frame(width: Self.windowSize.width, height: Self.windowSize.height)
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .tint(KitePalette.link)
+        .foregroundStyle(KitePalette.text)
+        .padding(12)
+        .frame(width: Self.windowSize.width, height: Self.windowSize.height)
+        .background(KitePalette.background)
+        .environment(\.colorScheme, .dark)
     }
 }

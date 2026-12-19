@@ -109,23 +109,33 @@ struct WorkspaceResourceWarning: View {
     var onDetails: (() -> Void)? = nil
 
     var body: some View {
-        let tint: Color = warning.critical ? .red : SessionIslandStyle.pending
+        let tone: KiteStatusTone = warning.critical ? .error : .warning
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let borderColor = warning.critical ? KitePalette.error : KitePalette.warningBorder
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle").foregroundStyle(tint).accessibilityHidden(true)
+            Image(systemName: "exclamationmark.triangle")
+                .foregroundStyle(tone.foreground)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(tr(warning.title)).font(.callout.weight(.semibold))
+                Text(tr(warning.title))
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(KitePalette.text)
                 if let detail = warning.detail {
-                    Text(tr(detail)).font(.caption).foregroundStyle(.secondary)
+                    Text(tr(detail))
+                        .font(.caption)
+                        .foregroundStyle(KitePalette.muted)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if let onDetails {
-                Button(tr("details"), action: onDetails).controlSize(.small)
+                Button(tr("details"), action: onDetails)
+                    .buttonStyle(KiteSecondaryButtonStyle(minHeight: 24, horizontalPadding: 10))
                     .accessibilityIdentifier("workspace-resource-details")
             }
         }
         .padding(10)
-        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        .background(tone.capsule, in: shape)
+        .overlay { shape.strokeBorder(borderColor, lineWidth: 1).allowsHitTesting(false) }
         .accessibilityElement(children: .contain)
     }
 }
@@ -144,53 +154,105 @@ struct WorkspaceHostResourcesPage: View {
     private var working: Bool { operation.working }
 
     var body: some View {
-        WorkspaceDetailPage(title: tr("host_resources"), subtitle: host.name, backEnabled: !working, onBack: back) {
-            VStack(alignment: .leading, spacing: 0) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        resourceContent
-                        if let failure = operation.failure {
-                            Text(failure).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
+        WorkspaceDetailPage(title: tr("host_resources"), subtitle: host.name,
+                            backEnabled: !working, fitsContent: true, onBack: back) {
+            VStack(alignment: .leading, spacing: 12) {
+                resourceContent
+                if let failure = operation.failure {
+                    Text(failure).font(.callout).foregroundStyle(KitePalette.error).textSelection(.enabled)
                 }
-                Divider().overlay(SessionIslandStyle.border)
-                HStack {
-                    if working { ProgressView().controlSize(.small) }
-                    Spacer()
-                    Button(tr("refresh")) { perform() }
-                        .disabled(!connected || working)
-                        .accessibilityIdentifier("host-resource-refresh")
-                }
-                .padding(12)
             }
+            .padding(16)
+        } footer: {
+            resourceFooter
         }
         .accessibilityIdentifier("workspace-host-resource-page")
     }
 
     @ViewBuilder
+    private var resourceFooter: some View {
+        if editingLimit, connected, let profile = connection?.resources, profile.available {
+            let committed = Double(profile.agentMemoryUsedBytes) + Double(profile.agentStartupReservedBytes)
+            let parsed = WorkspaceHostResources.budgetBytes(limit)
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("", text: $limit, prompt: Text(tr("resource_limit_gib")))
+                    .labelsHidden()
+                    .textFieldStyle(KiteTextFieldStyle())
+                    .disabled(working)
+                    .accessibilityLabel(tr("resource_limit_gib"))
+                    .accessibilityIdentifier("host-resource-limit-value")
+                Text(String(format: tr("resource_limit_hint"), WorkspaceHostResources.bytes(committed)))
+                    .font(.caption).foregroundStyle(KitePalette.muted)
+                Text(tr("resource_limit_effect")).font(.caption).foregroundStyle(KitePalette.muted)
+                if parsed == nil {
+                    Text(tr("resource_limit_range")).font(.caption).foregroundStyle(KitePalette.warning)
+                }
+                HStack(spacing: 8) {
+                    if working { ProgressView().controlSize(.small) }
+                    Spacer()
+                    Button(tr("cancel")) { editingLimit = false }
+                        .buttonStyle(KiteSecondaryButtonStyle())
+                        .disabled(working)
+                    Button(tr("resource_save_limit")) {
+                        if let parsed { perform(limit: parsed) }
+                    }
+                    .buttonStyle(KitePrimaryButtonStyle())
+                    .disabled(parsed == nil || working)
+                    .accessibilityIdentifier("host-resource-limit-save")
+                }
+            }
+        } else {
+            HStack(spacing: 8) {
+                if working { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(tr("refresh")) { perform() }
+                    .buttonStyle(KiteSecondaryButtonStyle())
+                    .disabled(!connected || working)
+                    .accessibilityIdentifier("host-resource-refresh")
+            }
+        }
+    }
+
+    @ViewBuilder
     private var resourceContent: some View {
         if !connected {
-            Text(tr("resource_connect_hint")).foregroundStyle(.secondary)
+            Text(tr("resource_connect_hint")).foregroundStyle(KitePalette.muted)
         } else if let profile = connection?.resources {
             if let warning = WorkspaceHostResources.warning(profile) {
                 WorkspaceResourceWarning(warning: warning)
             }
             if profile.available {
-                memory(profile)
-                agentBudget(profile)
-                Divider()
-                cpu(profile)
-                telemetry(profile)
-                if !profile.processes.isEmpty { processes(profile.processes) }
+                resourceCard {
+                    memory(profile)
+                    Divider().overlay(KitePalette.line)
+                    agentBudget(profile)
+                }
+                resourceCard {
+                    cpu(profile)
+                    telemetry(profile)
+                }
+                if !profile.processes.isEmpty {
+                    resourceCard {
+                        processes(profile.processes)
+                    }
+                }
             } else if let problem = profile.problem, !problem.isEmpty {
-                Text(problem).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                Text(problem).font(.caption).foregroundStyle(KitePalette.muted).textSelection(.enabled)
             }
         } else {
             ProgressView(tr("resource_sampling")).controlSize(.small)
         }
+    }
+
+    private func resourceCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return VStack(alignment: .leading, spacing: 12) {
+            content()
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(KitePalette.surface, in: shape)
+        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
     }
 
     private func back() {
@@ -216,45 +278,25 @@ struct WorkspaceHostResourcesPage: View {
                   fraction: limitBytes > 0 ? committed / Double(limitBytes) : nil, detail: detail)
             Text(tr(profile.limitEnforced ? "resource_limit_enforced" : "resource_limit_not_enforced"))
                 .font(.caption)
-                .foregroundStyle(profile.limitEnforced ? Color.secondary : .orange)
+                .foregroundStyle(profile.limitEnforced ? KitePalette.muted : KitePalette.warning)
             if profile.agentReclaimableBytes > 0 {
                 Text(String(format: tr("resource_reclaimable"), WorkspaceHostResources.bytes(profile.agentReclaimableBytes)))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(KitePalette.muted)
             }
             if profile.agentMigrationReservedBytes > 0 {
                 Text(String(format: tr("resource_migration_reserve"), WorkspaceHostResources.bytes(profile.agentMigrationReservedBytes)))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(KitePalette.muted)
             }
             if profile.agentStartupReservedBytes > 0 {
                 Text(String(format: tr("resource_startup_reserve"), WorkspaceHostResources.bytes(profile.agentStartupReservedBytes)))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(KitePalette.muted)
             }
-            if editingLimit {
-                let parsed = WorkspaceHostResources.budgetBytes(limit)
-                TextField(tr("resource_limit_gib"), text: $limit)
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(working)
-                    .accessibilityIdentifier("host-resource-limit-value")
-                Text(String(format: tr("resource_limit_hint"), WorkspaceHostResources.bytes(committed)))
-                    .font(.caption).foregroundStyle(.secondary)
-                Text(tr("resource_limit_effect")).font(.caption).foregroundStyle(.secondary)
-                if parsed == nil {
-                    Text(tr("resource_limit_range")).font(.caption).foregroundStyle(.orange)
-                }
-                HStack {
-                    Button(tr("cancel")) { editingLimit = false }.disabled(working)
-                    Button(tr("resource_save_limit")) {
-                        if let parsed { perform(limit: parsed) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(parsed == nil || working)
-                    .accessibilityIdentifier("host-resource-limit-save")
-                }
-            } else {
+            if !editingLimit {
                 Button(tr("resource_edit_limit")) {
                     limit = WorkspaceHostResources.budgetInput(limitBytes)
                     editingLimit = true
                 }
+                .buttonStyle(KiteSecondaryButtonStyle())
                 .disabled(working)
                 .accessibilityIdentifier("host-resource-limit-edit")
             }
@@ -279,7 +321,7 @@ struct WorkspaceHostResourcesPage: View {
             let summary = [power.platformProfile, power.epp ?? power.governor, power.driver].compactMap { $0 }
                 .joined(separator: " / ")
             if !summary.isEmpty {
-                Text(String(format: tr("resource_profile"), summary)).font(.caption).foregroundStyle(.secondary)
+                Text(String(format: tr("resource_profile"), summary)).font(.caption).foregroundStyle(KitePalette.muted)
             }
         }
         let thermal = [
@@ -311,23 +353,26 @@ struct WorkspaceHostResourcesPage: View {
             } else { "—" }
             let peak = percent(profile.history.compactMap(\.cpuPercent).max())
             Text(String(format: tr("resource_history_summary"), profile.history.count, range, peak))
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(KitePalette.muted)
         }
     }
 
     private func processes(_ processes: [ResourceProcessInfo]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Divider()
-            Text(tr("resource_top_processes")).font(.callout.weight(.semibold))
+            Text(tr("resource_top_processes"))
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(KitePalette.text)
             ForEach(processes.prefix(showAllProcesses ? 8 : 3), id: \.pid) { process in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(process.name).lineLimit(1)
+                        Text(process.name).foregroundStyle(KitePalette.text).lineLimit(1)
                         Text("PID \(process.pid) · \(tr(process.managed ? "resource_agent_process" : "resource_other_process"))")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(KitePalette.muted)
                     }
                     Spacer()
-                    Text(WorkspaceHostResources.bytes(process.memoryBytes)).monospacedDigit()
+                    Text(WorkspaceHostResources.bytes(process.memoryBytes))
+                        .foregroundStyle(KitePalette.text)
+                        .monospacedDigit()
                 }
                 .font(.callout)
             }
@@ -335,6 +380,7 @@ struct WorkspaceHostResourcesPage: View {
                 Button(tr(showAllProcesses ? "resource_collapse_processes" : "resource_all_processes")) {
                     showAllProcesses.toggle()
                 }
+                .buttonStyle(KiteSecondaryButtonStyle(minHeight: 24, horizontalPadding: 10))
             }
         }
     }
@@ -342,15 +388,17 @@ struct WorkspaceHostResourcesPage: View {
     private func meter(_ title: String, value: String, fraction: Double? = nil, detail: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text(title).fontWeight(.semibold)
+                Text(title).fontWeight(.semibold).foregroundStyle(KitePalette.text)
                 Spacer()
-                Text(value).monospacedDigit().multilineTextAlignment(.trailing)
+                Text(value).foregroundStyle(KitePalette.text).monospacedDigit().multilineTextAlignment(.trailing)
             }
             .font(.callout)
             if let fraction, fraction.isFinite {
-                ProgressView(value: min(1, max(0, fraction))).accessibilityHidden(true)
+                ProgressView(value: min(1, max(0, fraction)))
+                    .tint(KitePalette.link)
+                    .accessibilityHidden(true)
             }
-            if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+            if let detail { Text(detail).font(.caption).foregroundStyle(KitePalette.muted) }
         }
         .accessibilityElement(children: .combine)
     }
@@ -376,39 +424,53 @@ struct WorkspaceReleaseArchivedPage: View {
     let onBack: () -> Void
     @State private var operation = WorkspaceManagementOperation()
     @State private var result: SessionCleanupInfo?
+    @Environment(\.workspacePageActive) private var active
 
     private var working: Bool { operation.working }
     private var canRelease: Bool { !working && !model.busy && host.canReleaseArchived(in: model.snapshot) }
 
     var body: some View {
-        WorkspaceDetailPage(title: tr("release_archived_processes"), subtitle: host.name, backEnabled: !working, onBack: onBack) {
-            VStack(alignment: .leading, spacing: 12) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if let result {
-                            Text(String(format: tr("archived_release_result"), Int(result.reclaimed), Int(result.retained), Int(result.failed)))
-                                .accessibilityIdentifier("host-release-archived-result")
-                        } else {
-                            Text(tr("archived_release_confirmation"))
-                        }
-                        if let failure = operation.failure {
-                            Text(failure).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        WorkspaceDetailPage(title: tr("release_archived_processes"), subtitle: host.name,
+                            backEnabled: !working, fitsContent: true, onBack: onBack) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let result {
+                    Text(String(format: tr("archived_release_result"), Int(result.reclaimed), Int(result.retained), Int(result.failed)))
+                        .font(.callout)
+                        .foregroundStyle(KitePalette.text)
+                        .accessibilityIdentifier("host-release-archived-result")
+                } else {
+                    Text(tr("archived_release_confirmation"))
+                        .font(.callout)
+                        .foregroundStyle(KitePalette.text)
                 }
-                HStack {
-                    if working { ProgressView().controlSize(.small) }
-                    Spacer()
-                    Button(tr(result == nil ? "cancel" : "workspace_done"), action: onBack).disabled(working)
-                    if result == nil {
-                        Button(tr("release_archived_confirm"), action: release)
-                            .disabled(!canRelease)
-                            .accessibilityIdentifier("host-release-archived-confirm")
-                    }
+                if let failure = operation.failure {
+                    Text(failure)
+                        .font(.callout)
+                        .foregroundStyle(KitePalette.error)
+                        .textSelection(.enabled)
                 }
             }
             .padding(16)
+        } footer: {
+            HStack(spacing: 8) {
+                if working { ProgressView().controlSize(.small) }
+                Spacer()
+                if result == nil {
+                    Button(tr("cancel"), action: onBack)
+                        .buttonStyle(KiteSecondaryButtonStyle())
+                        .keyboardShortcut(active ? .cancelAction : nil)
+                        .disabled(working)
+                    Button(tr("release_archived_confirm"), action: release)
+                        .buttonStyle(KitePrimaryButtonStyle())
+                        .disabled(!canRelease)
+                        .accessibilityIdentifier("host-release-archived-confirm")
+                } else {
+                    Button(tr("workspace_done"), action: onBack)
+                        .buttonStyle(KitePrimaryButtonStyle())
+                        .keyboardShortcut(active ? .defaultAction : nil)
+                        .disabled(working)
+                }
+            }
         }
         .accessibilityIdentifier("workspace-release-archived-page")
     }

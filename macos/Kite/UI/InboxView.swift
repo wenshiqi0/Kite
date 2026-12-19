@@ -91,7 +91,10 @@ struct InboxView: View {
     let onOpenSession: (WorkspaceSessionKey, String?) -> Void
     @State private var filter: InboxFilter
     @State private var cursor = PanelRowCursor<InboxRowID>()
+    @State private var markAllReadHovering = false
     @FocusState private var resultsFocused: Bool
+    @FocusState private var markAllReadFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
         model: ClientModel,
@@ -118,13 +121,27 @@ struct InboxView: View {
             VStack(alignment: .leading, spacing: 8) {
                 toolbar(projection)
                 if let problem = model.snapshot?.notificationProblem, !problem.isEmpty {
+                    let bannerShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
                     Label(tr("inbox_problem_banner"), systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(SessionIslandStyle.pending)
+                        .foregroundStyle(KitePalette.warning)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(9)
+                        .padding(.leading, 12)
+                        .padding(.trailing, 10)
+                        .padding(.vertical, 9)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(SessionIslandStyle.pending.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                        .background(KitePalette.surface, in: bannerShape)
+                        .overlay(alignment: .leading) {
+                            Rectangle()
+                                .fill(KitePalette.warning)
+                                .frame(width: 3)
+                                .allowsHitTesting(false)
+                        }
+                        .clipShape(bannerShape)
+                        .overlay {
+                            bannerShape.strokeBorder(KitePalette.warningBorder, lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
                         .help(problem)
                 }
             }
@@ -142,7 +159,7 @@ struct InboxView: View {
                 open: { open($0, in: rows) },
                 escape: onBack
             ) { focusedRow in
-                LazyVStack(alignment: .leading, spacing: 7) {
+                LazyVStack(alignment: .leading, spacing: 6) {
                     if rows.count == 0 {
                         emptyState
                     } else {
@@ -188,27 +205,35 @@ struct InboxView: View {
     }
 
     private var markAllReadButton: some View {
-        Button {
+        let enabled = model.unreadCount > 0
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        return Button {
             model.markAllNotificationsRead()
         } label: {
             Label(tr("inbox_mark_all_read"), systemImage: "checkmark.circle")
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(model.unreadCount > 0 ? SessionIslandStyle.running : SessionIslandStyle.mutedText)
+                .foregroundStyle(enabled ? KitePalette.link : KitePalette.muted)
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 5)
+                .padding(.horizontal, 6)
                 .frame(minHeight: 28)
+                .background(enabled && markAllReadHovering ? KitePalette.filterHover : .clear, in: shape)
+                .kiteFocusRing(active: markAllReadFocused && enabled, cornerRadius: 6, lineWidth: 1.5)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusable(keyboardActive, interactions: .edit)
-        .disabled(model.unreadCount == 0)
+        .focused($markAllReadFocused)
+        .focusEffectDisabled()
+        .disabled(!enabled)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: markAllReadHovering)
+        .onHover { markAllReadHovering = enabled && $0 }
         .accessibilityIdentifier("inbox-mark-all-read")
     }
 
     private var emptyState: some View {
         Text(tr(filter.emptyKey))
             .font(.callout)
-            .foregroundStyle(SessionIslandStyle.secondaryText)
+            .foregroundStyle(KitePalette.muted)
             .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 21)
@@ -238,7 +263,7 @@ struct InboxView: View {
                 host: model.displayHostLabel(for: action.hostId, fallback: action.hostLabel),
                 status: pendingActionKindLabel(action.kind),
                 symbol: pendingActionKindSymbol(action.kind),
-                tone: SessionIslandStyle.pending,
+                tone: .warning,
                 timestamp: action.updatedMs,
                 emphasized: true,
                 unread: false
@@ -248,6 +273,7 @@ struct InboxView: View {
         }
         .buttonStyle(.plain)
         .focusable(false)
+        .focusEffectDisabled()
         .disabled(model.busy)
         .accessibilityIdentifier("inbox-pending-\(action.hostId)-\(action.sessionId)-\(action.kind)")
         .modifier(PanelCardSurface(keyboardFocused: focused))
@@ -275,6 +301,7 @@ struct InboxView: View {
         }
         .buttonStyle(.plain)
         .focusable(false)
+        .focusEffectDisabled()
         .disabled(model.busy)
         .accessibilityValue(Text(notice.read ? "" : tr("inbox_filter_unread")))
         .accessibilityIdentifier("inbox-notice-\(notice.id)")
@@ -286,17 +313,17 @@ struct InboxView: View {
         if let text, !text.isEmpty {
             Text(text)
                 .font(.system(size: 12, design: monospace ? .monospaced : .default))
-                .foregroundStyle(SessionIslandStyle.secondaryText)
+                .foregroundStyle(KitePalette.muted)
                 .lineLimit(monospace ? 1 : 2)
                 .truncationMode(monospace ? .middle : .tail)
         }
     }
 
-    private func noticeTone(_ kind: AgentNoticeKind) -> Color {
+    private func noticeTone(_ kind: AgentNoticeKind) -> KiteStatusTone {
         switch kind {
-        case .completed: SessionIslandStyle.running
-        case .failed: Color(red: 1, green: 0.56, blue: 0.53)
-        case .attention, .question: SessionIslandStyle.secondaryText
+        case .completed: .success
+        case .failed: .error
+        case .attention, .question: .warning
         }
     }
 }
@@ -330,7 +357,7 @@ private struct InboxCard<Details: View>: View {
     let host: String
     let status: String
     let symbol: String
-    let tone: Color
+    let tone: KiteStatusTone
     let timestamp: Int64
     let emphasized: Bool
     let unread: Bool
@@ -338,24 +365,22 @@ private struct InboxCard<Details: View>: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            HarnessIcon(provider: provider, size: 34)
+            HarnessIcon(provider: provider, size: 30)
                 .accessibilityHidden(true)
-                .overlay(alignment: .bottomTrailing) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top, spacing: 6) {
                     if unread {
                         Circle()
-                            .fill(SessionIslandStyle.running)
-                            .frame(width: 7, height: 7)
-                            .padding(2)
-                            .background(SessionIslandStyle.card, in: Circle())
-                            .offset(x: 3, y: 3)
+                            .fill(KitePalette.link)
+                            .frame(width: 6, height: 6)
+                            .padding(.top, 5.5)
                             .accessibilityHidden(true)
                     }
+                    Text(title)
+                        .font(.system(size: 14, weight: emphasized ? .semibold : .medium))
+                        .foregroundStyle(KitePalette.text)
+                        .lineLimit(2)
                 }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 14, weight: emphasized ? .semibold : .medium))
-                    .foregroundStyle(SessionIslandStyle.text)
-                    .lineLimit(2)
                 PanelSessionMetadata(provider: provider, host: host)
 
                 details
@@ -383,7 +408,10 @@ private struct InboxCard<Details: View>: View {
     private var statusLabel: some View {
         Label(status, systemImage: symbol)
             .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(tone)
+            .foregroundStyle(tone.foreground)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(tone.capsule, in: Capsule())
             .fixedSize()
     }
 }

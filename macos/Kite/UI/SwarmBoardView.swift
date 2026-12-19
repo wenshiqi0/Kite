@@ -19,6 +19,7 @@ struct SwarmBoardView: View {
     @State private var scrollTo: UInt32?
     @State private var highlight: UInt32?
     @State private var missing: UInt32?
+    @FocusState private var searchFocused: Bool
 
     private struct Row: Identifiable, Equatable {
         let message: SwarmMessageInfo
@@ -43,6 +44,7 @@ struct SwarmBoardView: View {
                 HStack(spacing: 6) {
                     if loadingEarlier { ProgressView().controlSize(.small).accessibilityLabel(swarmText("loading")) }
                     Button(swarmFormat("load_earlier", Int(snapshot.messagesOffset)), action: loadEarlier)
+                        .buttonStyle(KiteSecondaryButtonStyle(minHeight: 24, horizontalPadding: 10))
                         .disabled(!canLoadEarlier)
                         .accessibilityIdentifier("swarm-load-earlier")
                 }
@@ -87,19 +89,36 @@ struct SwarmBoardView: View {
     }
 
     private var search: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return HStack(spacing: 5) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(SwarmPalette.muted)
+                .accessibilityHidden(true)
             TextField(swarmText("search"), text: $filter.query)
                 .textFieldStyle(.plain)
+                .foregroundStyle(SwarmPalette.text)
+                .focused($searchFocused)
+                .focusEffectDisabled()
                 .accessibilityIdentifier("swarm-board-search")
             if !filter.query.isEmpty {
-                Button { filter.query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel(swarmText("clear_search"))
+                Button { filter.query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(SwarmPalette.muted)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(swarmText("clear_search"))
             }
         }
-        .padding(6)
-        .modifier(SwarmCard())
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(SwarmPalette.raised, in: shape)
+        .overlay {
+            shape.strokeBorder(
+                searchFocused ? SwarmPalette.focus : SwarmPalette.outline,
+                lineWidth: searchFocused ? 1.5 : 1
+            )
+            .allowsHitTesting(false)
+        }
     }
 
     private var filterMenus: some View {
@@ -205,8 +224,13 @@ struct SwarmBoardView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(row.highlighted ? SwarmPalette.accentSurface : SwarmPalette.raised.opacity(0.70),
-                        in: RoundedRectangle(cornerRadius: 8))
+            .background(row.highlighted ? SwarmPalette.accentSurface : SwarmPalette.surface,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(row.highlighted ? SwarmPalette.focus : SwarmPalette.line, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
         }
         .accessibilityIdentifier("swarm-post-\(post.seq)")
     }

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct ChatEntryRow: View {
@@ -29,10 +30,22 @@ struct MessageRow: View {
     var inspect: () -> Void = {}
     var openDesktop: (() -> Void)?
 
+    private enum Segment: Identifiable {
+        case bubble(id: Int, runs: [ChatItemRun])
+        case fullWidth(id: Int, block: BlockInfo)
+        case alignedCard(id: Int, block: BlockInfo)
+
+        var id: Int {
+            switch self {
+            case .bubble(let id, _), .fullWidth(let id, _), .alignedCard(let id, _): id
+            }
+        }
+    }
+
     var body: some View {
         if message.isGlobalChatInstructions {
             Text(tr("global_instructions_loaded"))
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(KitePalette.muted)
                 .frame(maxWidth: .infinity).padding(.vertical, 4)
         } else if message.role == .error {
             ChatTurnFailure(details: message.chatText)
@@ -41,19 +54,91 @@ struct MessageRow: View {
         } else {
             let user = message.role == .user
             let alignment: Alignment = user ? .trailing : .leading
-            let runs = chatItemRuns(message.blocks)
-            content(runs, expandedSpacing: !user)
-                .padding(.horizontal, user ? 12 : 6).padding(.vertical, user ? 10 : 8)
-                .background {
-                    if user { RoundedRectangle(cornerRadius: 19).fill(Color.accentColor.opacity(0.20)) }
+            let segments = buildSegments(chatItemRuns(message.blocks))
+            Group {
+                if segments.count == 1, let only = segments.first {
+                    segmentView(only, user: user, alignment: alignment)
+                } else {
+                    VStack(alignment: user ? .trailing : .leading, spacing: 8) {
+                        ForEach(segments) { segment in
+                            segmentView(segment, user: user, alignment: alignment)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: alignment)
                 }
-                .frame(maxWidth: user ? 340 : 640, alignment: alignment)
-                .frame(maxWidth: .infinity, alignment: alignment)
-                .accessibilityElement(children: .contain).accessibilityLabel(tr(user ? "you" : "agent"))
+            }
+            .accessibilityElement(children: .contain).accessibilityLabel(tr(user ? "you" : "agent"))
         }
     }
 
-    private func content(_ runs: [ChatItemRun], expandedSpacing: Bool = false) -> some View {
+    private func buildSegments(_ runs: [ChatItemRun]) -> [Segment] {
+        var segments: [Segment] = []
+        var pendingBubble: [ChatItemRun] = []
+
+        func flushBubble() {
+            guard let first = pendingBubble.first else { return }
+            segments.append(.bubble(id: first.id, runs: pendingBubble))
+            pendingBubble.removeAll(keepingCapacity: true)
+        }
+
+        for run in runs where isVisibleRun(run) {
+            if case .block(let block) = run.content {
+                switch block {
+                case .tool, .skillContext:
+                    flushBubble()
+                    segments.append(.fullWidth(id: run.id, block: block))
+                case .questionReply:
+                    flushBubble()
+                    segments.append(.alignedCard(id: run.id, block: block))
+                default:
+                    pendingBubble.append(run)
+                }
+            } else {
+                pendingBubble.append(run)
+            }
+        }
+        flushBubble()
+        return segments
+    }
+
+    private func isVisibleRun(_ run: ChatItemRun) -> Bool {
+        switch run.content {
+        case .prose(let markdown, let files):
+            !files.isEmpty || !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .media(let files):
+            !files.isEmpty
+        case .block(let block):
+            switch block {
+            case .attachment, .text: false
+            default: true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func segmentView(_ segment: Segment, user: Bool, alignment: Alignment) -> some View {
+        switch segment {
+        case .bubble(_, let runs):
+            let shape = RoundedRectangle(cornerRadius: 19, style: .continuous)
+            content(runs, expandedSpacing: !user, onUserBubble: user)
+                .foregroundStyle(user ? KitePalette.onUserBubble : KitePalette.text)
+                .environment(\.chatOnUserBubble, user)
+                .padding(.horizontal, user ? 12 : 15)
+                .padding(.vertical, user ? 10 : 11)
+                .background(shape.fill(user ? KitePalette.userBubble : KitePalette.assistantBubble))
+                .frame(maxWidth: user ? 340 : 640, alignment: alignment)
+                .frame(maxWidth: .infinity, alignment: alignment)
+        case .fullWidth(let index, let block):
+            blockContent(block, index: index, onUserBubble: false)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        case .alignedCard(let index, let block):
+            blockContent(block, index: index, onUserBubble: false)
+                .frame(maxWidth: user ? 340 : 640, alignment: alignment)
+                .frame(maxWidth: .infinity, alignment: alignment)
+        }
+    }
+
+    private func content(_ runs: [ChatItemRun], expandedSpacing: Bool = false, onUserBubble: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: expandedSpacing ? 13 : 9) {
             ForEach(runs) { run in
                 switch run.content {
@@ -68,14 +153,14 @@ struct MessageRow: View {
                 case .media(let files):
                     ChatAttachmentContent(model: model, files: files, context: context, inspect: inspect)
                 case .block(let block):
-                    blockContent(block, index: run.id)
+                    blockContent(block, index: run.id, onUserBubble: onUserBubble)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func blockContent(_ block: BlockInfo, index: Int) -> some View {
+    private func blockContent(_ block: BlockInfo, index: Int, onUserBubble: Bool = false) -> some View {
         switch block {
         case .skillSelection(let names):
             SkillTags(names: names)
@@ -89,7 +174,9 @@ struct MessageRow: View {
         case .questionReply(let reply):
             AnsweredQuestionCard(reply: reply, inspect: inspect)
         case .embed:
-            Text(tr("chat_reference_pending")).font(.callout).foregroundStyle(.secondary)
+            Text(tr("chat_reference_pending"))
+                .font(.callout)
+                .foregroundStyle(onUserBubble ? KitePalette.onUserBubble : KitePalette.muted)
         case .attachment, .text:
             EmptyView()
         }
@@ -105,15 +192,16 @@ struct ChatTurnFailure: View {
             .contains { message.localizedCaseInsensitiveContains($0) }
         VStack(alignment: .leading, spacing: 6) {
             Label(tr(capacity ? "response_model_capacity" : "phase_failed"), systemImage: "exclamationmark.triangle")
-                .foregroundStyle(.orange)
+                .fontWeight(.semibold)
+                .foregroundStyle(KitePalette.error)
             if message.isEmpty {
-                Text(tr("response_failure_no_details")).foregroundStyle(.secondary)
+                Text(tr("response_failure_no_details")).foregroundStyle(KitePalette.muted)
             } else {
-                Text(message).foregroundStyle(.orange)
+                Text(message).foregroundStyle(KitePalette.text)
                     .chatTextActions { message }
             }
             if capacity {
-                Text(tr("response_model_capacity_hint")).foregroundStyle(.secondary)
+                Text(tr("response_model_capacity_hint")).foregroundStyle(KitePalette.muted)
             }
         }.font(.callout).fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -134,8 +222,12 @@ private struct SkillTags: View {
     private var tags: some View {
         ForEach(Array(names.enumerated()), id: \.offset) { _, name in
             Label(name, systemImage: "sparkles")
-                .font(.caption).lineLimit(1).padding(.horizontal, 8).padding(.vertical, 4)
-                .background(Color.accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(KitePalette.link)
+                .lineLimit(1)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(KitePalette.selected, in: Capsule())
         }
     }
 }
@@ -148,10 +240,11 @@ private struct SkillTranscriptCard: View {
     @State private var expanded = false
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         DisclosureGroup(isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 8) {
                 let source = String(format: tr("skill_context_source"), path)
-                Text(source).font(.caption).foregroundStyle(.secondary)
+                Text(source).font(.caption).foregroundStyle(KitePalette.muted)
                     .chatTextActions { source }
                 if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     ChatMarkdown(source: content, inspect: inspect)
@@ -160,12 +253,16 @@ private struct SkillTranscriptCard: View {
         } label: {
             Label {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(tr("skill_context_title")).font(.caption).foregroundStyle(.secondary)
-                    Text(name).font(.callout).lineLimit(2)
+                    Text(tr("skill_context_title")).font(.caption).foregroundStyle(KitePalette.muted)
+                    Text(name).font(.callout).foregroundStyle(KitePalette.text).lineLimit(2)
                 }
-            } icon: { Image(systemName: "book.closed") }
+            } icon: {
+                Image(systemName: "book.closed").foregroundStyle(KitePalette.link)
+            }
         }
-        .padding(12).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .padding(12)
+        .background(KitePalette.toolSurface, in: shape)
+        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
         .onChange(of: expanded) { _, open in if open { inspect() } }
     }
 }
@@ -175,15 +272,21 @@ private struct AnsweredQuestionCard: View {
     let inspect: () -> Void
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
-            section(tr("answered_question"), background: Color.primary.opacity(0.06), tint: .secondary) {
+            section(tr("answered_question"), background: KitePalette.surface, tint: KitePalette.muted) {
                 ChatMarkdown(source: reply.question, inspect: inspect)
             }
-            section(tr("answered_reply"), background: Color.accentColor.opacity(0.15), tint: .accentColor) {
-                Text(reply.answer).fixedSize(horizontal: false, vertical: true)
+            Rectangle().fill(KitePalette.line).frame(height: 1)
+            section(tr("answered_reply"), background: KitePalette.selected, tint: KitePalette.link) {
+                Text(reply.answer)
+                    .foregroundStyle(KitePalette.text)
+                    .fixedSize(horizontal: false, vertical: true)
                     .chatTextActions(inspect: inspect) { reply.answer }
             }
-        }.clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
     }
 
     private func section<Content: View>(
@@ -207,9 +310,11 @@ private struct ChatToolGroupCard: View {
     @Environment(\.openChatReadingPage) private var openPage
 
     private var running: Bool { group.calls.contains { !$0.tool.complete } }
+    private var activelyRunning: Bool { running && working }
     private var failedCount: Int { group.calls.count { $0.tool.failed } }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button {
@@ -217,30 +322,38 @@ private struct ChatToolGroupCard: View {
                     expanded.toggle()
                 } label: {
                     HStack(spacing: 9) {
-                        if running && working { ProgressView().controlSize(.small) }
-                        else {
+                        if activelyRunning {
+                            ProgressView().controlSize(.small).tint(KitePalette.running)
+                        } else {
                             Image(systemName: failedCount > 0 ? "exclamationmark.circle" : running ? "terminal" : "checkmark")
-                                .foregroundStyle(failedCount > 0 && !running ? Color.orange : .secondary)
+                                .foregroundStyle(leadingIconColor)
                         }
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(String(format: tr("tool_group_count"), group.calls.count)).font(.callout.weight(.medium))
-                            Text(status).font(.caption).foregroundStyle(failedCount > 0 && !running ? Color.orange : .secondary)
+                            Text(String(format: tr("tool_group_count"), group.calls.count))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(KitePalette.text)
+                            Text(attributedStatus)
+                                .font(.caption)
                                 .lineLimit(1)
                         }.frame(maxWidth: .infinity, alignment: .leading)
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption)
-                            .foregroundStyle(.secondary).accessibilityHidden(true)
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.caption)
+                            .foregroundStyle(KitePalette.muted)
+                            .accessibilityHidden(true)
                     }.contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .accessibilityLabel(String(format: tr(expanded ? "collapse_tool_group" : "expand_tool_group"), group.calls.count))
                 .accessibilityValue(status)
                 if let openDesktop, group.calls.contains(where: { $0.tool.computer }) {
-                    Button(action: openDesktop) { Image(systemName: "display") }
-                        .buttonStyle(.borderless).help(tr("open_desktop")).accessibilityLabel(tr("open_desktop"))
+                    Button(action: openDesktop) { Image(systemName: "display").font(.system(size: 13, weight: .medium)) }
+                        .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
+                        .help(tr("open_desktop")).accessibilityLabel(tr("open_desktop"))
                 }
             }.padding(.horizontal, 12).padding(.vertical, 9)
             if expanded {
-                Divider()
+                Rectangle().fill(KitePalette.line).frame(height: 1)
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(group.calls) { call in callButton(call) }
@@ -249,23 +362,48 @@ private struct ChatToolGroupCard: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.14)).allowsHitTesting(false) }
+        .background(activelyRunning ? KitePalette.runningSurface : KitePalette.toolSurface, in: shape)
+        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
+    }
+
+    private var leadingIconColor: Color {
+        if failedCount > 0 { return KitePalette.error }
+        return running ? KitePalette.muted : KitePalette.success
+    }
+
+    private var statusLabel: String {
+        if activelyRunning { return tr("tool_group_running") }
+        if failedCount > 0 { return String(format: tr("tool_group_failed"), failedCount) }
+        return tr(running ? "tool_group_pending" : "tool_group_completed")
+    }
+
+    private var statusLabelColor: Color {
+        if activelyRunning { return KitePalette.running }
+        if failedCount > 0 { return KitePalette.error }
+        return running ? KitePalette.muted : KitePalette.success
     }
 
     private var status: String {
-        let label: String
-        if running && working { label = tr("tool_group_running") }
-        else if failedCount > 0 { label = String(format: tr("tool_group_failed"), failedCount) }
-        else { label = tr(running ? "tool_group_pending" : "tool_group_completed") }
+        let label = statusLabel
         guard let current = group.currentChatTool else { return label }
         return "\(label) · \(current.chatActionSummary ?? current.chatActionLabel)"
+    }
+
+    private var attributedStatus: AttributedString {
+        var result = AttributedString(statusLabel)
+        result.foregroundColor = statusLabelColor
+        if let current = group.currentChatTool {
+            var suffix = AttributedString(" · \(current.chatActionSummary ?? current.chatActionLabel)")
+            suffix.foregroundColor = KitePalette.muted
+            result += suffix
+        }
+        return result
     }
 
     private func callButton(_ call: ChatToolCall) -> some View {
         let tool = call.tool
         let target = model.destination
-        return Button {
+        return ChatToolCallRow(tool: tool, working: working) {
             guard model.destination == target else { return }
             inspect()
             openPage(ChatReadingPage(title: tool.chatActionLabel) {
@@ -274,27 +412,55 @@ private struct ChatToolGroupCard: View {
                     return location.resolve(call.id, in: model.chatEntries) ?? tool
                 }
             })
-        } label: {
+        }
+    }
+}
+
+private struct ChatToolCallRow: View {
+    let tool: ToolInfo
+    let working: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: tool.computer ? "display" : "terminal")
-                    .foregroundStyle(tool.failed ? Color.orange : .secondary)
+                    .foregroundStyle(tool.failed ? KitePalette.error : KitePalette.muted)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: tool.chatActionLabel).font(.caption.weight(.medium)).lineLimit(1)
+                    Text(verbatim: tool.chatActionLabel)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(KitePalette.text)
+                        .lineLimit(1)
                     if let summary = tool.chatActionSummary {
-                        Text(verbatim: summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(verbatim: summary)
+                            .font(.caption)
+                            .foregroundStyle(KitePalette.muted)
+                            .lineLimit(1)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 if !tool.complete && working {
-                    ProgressView().controlSize(.mini)
+                    ProgressView().controlSize(.mini).tint(KitePalette.running)
                 } else if tool.complete {
                     Image(systemName: tool.failed ? "exclamationmark.circle" : "checkmark")
-                        .foregroundStyle(tool.failed ? Color.orange : .secondary)
+                        .foregroundStyle(tool.failed ? KitePalette.error : KitePalette.success)
                         .accessibilityLabel(tr(tool.failed ? "session_failed" : "tool_group_completed"))
                 }
                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary).accessibilityHidden(true)
-            }.padding(.horizontal, 7).frame(height: 36).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityHint(tr("details"))
+                    .foregroundStyle(KitePalette.muted.opacity(0.6)).accessibilityHidden(true)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 36)
+            .background(
+                hovering ? KitePalette.filterHover : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering = $0 }
+        .accessibilityHint(tr("details"))
     }
 }
 
@@ -371,42 +537,48 @@ struct ChatToolDetails: View {
         let source = section == .input ? tool.arguments : tool.output
         let hasContent = !source.isEmpty
         let copyLabel = "\(tr("copy")) \(section.title)"
+        let detailShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(alignment: .leading, spacing: 12) {
             if !name.isEmpty || summary != nil || tool.failed {
                 VStack(alignment: .leading, spacing: 6) {
                     if !name.isEmpty {
-                        Text(verbatim: name).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        Text(verbatim: name).font(.caption.monospaced()).foregroundStyle(KitePalette.muted)
                             .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                     }
                     if let summary {
-                        Text(verbatim: summary).font(.callout).foregroundStyle(.secondary)
+                        Text(verbatim: summary).font(.callout).foregroundStyle(KitePalette.muted)
                             .textSelection(.enabled)
                     }
                     if tool.failed {
                         Label(chatExtra("tool_failed_status"), systemImage: "exclamationmark.circle")
-                            .font(.caption.weight(.medium)).foregroundStyle(.orange)
+                            .font(.caption.weight(.medium)).foregroundStyle(KitePalette.error)
                     }
                 }
             }
             HStack {
-                Picker(tr("details"), selection: $section) {
-                    Text(Section.input.title).tag(Section.input)
-                    Text(Section.output.title).tag(Section.output)
-                }
-                .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+                ChatToolSectionPicker(
+                    selection: Binding(
+                        get: { section == .input ? 0 : 1 },
+                        set: { section = $0 == 0 ? .input : .output }
+                    ),
+                    titles: [Section.input.title, Section.output.title],
+                    accessibilityLabel: tr("details")
+                )
+                .fixedSize()
                 Spacer()
                 Button {
                     copyChatText(source)
                 } label: {
-                    Image(systemName: "doc.on.doc").iconHitArea(24)
+                    Image(systemName: "doc.on.doc").font(.caption)
                 }
-                .buttonStyle(.borderless).controlSize(.small).disabled(!hasContent)
+                .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
+                .disabled(!hasContent)
                 .help(copyLabel).accessibilityLabel(copyLabel)
             }
             ScrollView {
                 if !hasContent {
                     Text(tr(section == .output && !tool.complete ? "tool_group_pending" : "tool_details_empty"))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(KitePalette.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     ChatToolLiteral(source: source).equatable()
@@ -415,9 +587,226 @@ struct ChatToolDetails: View {
             .id(section)
             .contentMargins(12, for: .scrollContent)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary).allowsHitTesting(false) }
+            .background(KitePalette.toolSurface, in: detailShape)
+            .overlay { detailShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
         }.padding(16)
+    }
+}
+
+private struct ChatToolSectionPicker: NSViewRepresentable {
+    @Binding var selection: Int
+    let titles: [String]
+    let accessibilityLabel: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator { selection = $0 }
+    }
+
+    func makeNSView(context: Context) -> KiteToolSegmentedControl {
+        let control = KiteToolSegmentedControl()
+        control.target = context.coordinator
+        control.action = #selector(Coordinator.changed(_:))
+        control.setAccessibilityLabel(accessibilityLabel)
+        control.apply(titles: titles, selected: selection)
+        return control
+    }
+
+    func updateNSView(_ nsView: KiteToolSegmentedControl, context: Context) {
+        context.coordinator.onSelect = { selection = $0 }
+        nsView.setAccessibilityLabel(accessibilityLabel)
+        nsView.apply(titles: titles, selected: selection)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: KiteToolSegmentedControl, context: Context) -> CGSize? {
+        nsView.intrinsicContentSize
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onSelect: (Int) -> Void
+
+        init(onSelect: @escaping (Int) -> Void) {
+            self.onSelect = onSelect
+        }
+
+        @objc func changed(_ sender: NSSegmentedControl) {
+            guard sender.selectedSegment >= 0 else { return }
+            onSelect(sender.selectedSegment)
+        }
+    }
+}
+
+private final class KiteToolSegmentedControl: NSSegmentedControl {
+    private static let trackHeight: CGFloat = 26
+    private static let trackInset: CGFloat = 2
+    private static let segmentPaddingX: CGFloat = 11
+    private static let minSegmentWidth: CGFloat = 52
+    private static let activeFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    private static let inactiveFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+
+    private var titles: [String] = []
+    private var hoveredSegment: Int?
+    private var tracking: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        focusRingType = .none
+        trackingMode = .selectOne
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize {
+        let maxLabel = titles.map {
+            ceil(($0 as NSString).size(withAttributes: [.font: Self.activeFont]).width)
+        }.max() ?? 0
+        let segmentWidth = max(Self.minSegmentWidth, maxLabel + Self.segmentPaddingX * 2)
+        let totalWidth = Self.trackInset * 2 + segmentWidth * CGFloat(max(1, titles.count))
+        return NSSize(width: totalWidth, height: Self.trackHeight)
+    }
+
+    func apply(titles: [String], selected: Int) {
+        var changed = false
+        if self.titles != titles || segmentCount != titles.count {
+            self.titles = titles
+            segmentCount = titles.count
+            for (index, title) in titles.enumerated() {
+                setLabel(title, forSegment: index)
+            }
+            invalidateIntrinsicContentSize()
+            changed = true
+        }
+        if titles.indices.contains(selected), selectedSegment != selected {
+            selectedSegment = selected
+            changed = true
+        }
+        if changed {
+            needsDisplay = true
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateHover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredSegment != nil {
+            hoveredSegment = nil
+            needsDisplay = true
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        guard let hit = segmentIndex(at: point), hit != selectedSegment else { return }
+        selectedSegment = hit
+        needsDisplay = true
+        _ = sendAction(action, to: target)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard isEnabled, segmentCount > 1 else {
+            super.keyDown(with: event)
+            return
+        }
+        switch event.keyCode {
+        case 123: // left arrow
+            let next = max(0, selectedSegment - 1)
+            if next != selectedSegment {
+                selectedSegment = next
+                needsDisplay = true
+                _ = sendAction(action, to: target)
+            }
+        case 124: // right arrow
+            let next = min(segmentCount - 1, selectedSegment + 1)
+            if next != selectedSegment {
+                selectedSegment = next
+                needsDisplay = true
+                _ = sendAction(action, to: target)
+            }
+        default:
+            super.keyDown(with: event)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let trackRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let trackPath = NSBezierPath(roundedRect: trackRect, xRadius: 8, yRadius: 8)
+        KitePalette.fieldNS.setFill()
+        trackPath.fill()
+        KitePalette.lineNS.setStroke()
+        trackPath.lineWidth = 1
+        trackPath.stroke()
+
+        let count = segmentCount
+        guard count > 0 else { return }
+        for index in 0..<count {
+            let rect = segmentRect(for: index)
+            let isSelected = index == selectedSegment
+            let isHovered = !isSelected && hoveredSegment == index
+            if isSelected {
+                KitePalette.selectedNS.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
+            } else if isHovered {
+                KitePalette.iconHoverNS.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
+            }
+            let title = label(forSegment: index) ?? ""
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: isSelected ? Self.activeFont : Self.inactiveFont,
+                .foregroundColor: (isSelected || isHovered) ? KitePalette.textNS : KitePalette.mutedNS
+            ]
+            let size = (title as NSString).size(withAttributes: attrs)
+            let origin = NSPoint(
+                x: round((rect.midX - size.width / 2) * 2) / 2,
+                y: round((rect.midY - size.height / 2) * 2) / 2
+            )
+            (title as NSString).draw(at: origin, withAttributes: attrs)
+        }
+
+        if window?.isKeyWindow == true && window?.firstResponder === self {
+            let ringRect = bounds.insetBy(dx: 0.75, dy: 0.75)
+            let ringPath = NSBezierPath(roundedRect: ringRect, xRadius: 8, yRadius: 8)
+            KitePalette.focusNS.setStroke()
+            ringPath.lineWidth = 1.5
+            ringPath.stroke()
+        }
+    }
+
+    private func segmentRect(for index: Int) -> NSRect {
+        let inner = bounds.insetBy(dx: Self.trackInset, dy: Self.trackInset)
+        let count = max(1, segmentCount)
+        let width = inner.width / CGFloat(count)
+        return NSRect(x: inner.minX + CGFloat(index) * width, y: inner.minY, width: width, height: inner.height)
+    }
+
+    private func segmentIndex(at point: NSPoint) -> Int? {
+        guard bounds.contains(point), segmentCount > 0 else { return nil }
+        for index in 0..<segmentCount where segmentRect(for: index).contains(point) {
+            return index
+        }
+        return nil
+    }
+
+    private func updateHover(at point: NSPoint) {
+        let next = segmentIndex(at: point)
+        guard hoveredSegment != next else { return }
+        hoveredSegment = next
+        needsDisplay = true
     }
 }
 
@@ -430,7 +819,10 @@ private struct ChatToolLiteral: View, Equatable {
             ForEach(chunks.indices, id: \.self) { index in
                 let chunk = chunks[index]
                 Text(verbatim: chunk.last?.isNewline == true ? String(chunk.dropLast()) : chunk)
-                    .font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(KitePalette.text)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }

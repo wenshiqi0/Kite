@@ -53,6 +53,7 @@ struct SessionHandoffPage: View {
     @State private var submitting = false
     @State private var submitFailed = false
     @State private var confirmSendNow = false
+    @FocusState private var promptFocused: Bool
 
     init(model: ClientModel, source: WorkspaceSessionKey, onBack: @escaping () -> Void, onCompleted: @escaping () -> Void) {
         self.model = model
@@ -89,43 +90,41 @@ struct SessionHandoffPage: View {
     var body: some View {
         WorkspaceDetailPage(title: tr("session_handoff_title"),
                             backLabel: tr(confirmSendNow ? "cancel" : "workspace_back"),
-                            backEnabled: !submitting, onBack: close) {
-            VStack(alignment: .leading, spacing: 0) {
-                Group {
-                    if loading && brief == nil {
-                        ProgressView(tr("session_handoff_loading"))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if loadFailed && brief == nil {
-                        VStack(spacing: 12) {
-                            Text(tr("session_handoff_load_failed"))
-                                .font(.callout)
-                                .foregroundStyle(Color.orange)
-                                .multilineTextAlignment(.center)
-                            Button(tr("retry")) { Task { await loadBrief() } }
-                                .buttonStyle(.borderedProminent)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if let brief {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 14) {
-                                sourceSummaryCard(brief)
-                                targetConfigurationSection
-                            }
-                            .padding(16)
-                        }
-                        .disabled(confirmSendNow)
+                            backEnabled: !submitting, fitsContent: true, onBack: close) {
+            Group {
+                if loading && brief == nil {
+                    ProgressView(tr("session_handoff_loading"))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                        .padding(.horizontal, 16)
+                } else if loadFailed && brief == nil {
+                    VStack(spacing: 12) {
+                        Text(tr("session_handoff_load_failed"))
+                            .font(.callout)
+                            .foregroundStyle(KitePalette.error)
+                            .multilineTextAlignment(.center)
+                        Button(tr("retry")) { Task { await loadBrief() } }
+                            .buttonStyle(KitePrimaryButtonStyle())
                     }
-                }
-                .frame(maxHeight: .infinity)
-                Divider().overlay(SessionIslandStyle.border)
-                VStack(alignment: .leading, spacing: 8) {
-                    if submitFailed {
-                        Text(tr("session_handoff_failed")).font(.caption).foregroundStyle(Color.orange)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 36)
+                    .padding(.horizontal, 16)
+                } else if let brief {
+                    VStack(alignment: .leading, spacing: 14) {
+                        sourceSummaryCard(brief)
+                        targetConfigurationSection
                     }
-                    if confirmSendNow { sendConfirmation }
-                    else { actions }
+                    .padding(16)
+                    .disabled(confirmSendNow)
                 }
-                .padding(12)
+            }
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+                if submitFailed {
+                    Text(tr("session_handoff_failed")).font(.caption).foregroundStyle(KitePalette.error)
+                }
+                if confirmSendNow { sendConfirmation }
+                else { actions }
             }
         }
         .accessibilityIdentifier("workspace-session-handoff-page")
@@ -160,40 +159,71 @@ struct SessionHandoffPage: View {
 
     private var actions: some View {
         HStack(spacing: 8) {
-            Button(tr("cancel"), action: close).disabled(submitting)
+            Button(tr("cancel"), action: close)
+                .buttonStyle(KiteSecondaryButtonStyle())
+                .disabled(submitting)
             Spacer()
             if submitting { ProgressView().controlSize(.small) }
-            Button(tr("session_handoff_send_now")) { confirmSendNow = true }
-                .disabled(!canSubmit)
-                .accessibilityIdentifier("session-handoff-send-now")
+            Button {
+                confirmSendNow = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "paperplane.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(canSubmit ? KitePalette.warning : KitePalette.muted)
+                        .accessibilityHidden(true)
+                    Text(tr("session_handoff_send_now"))
+                }
+            }
+            .buttonStyle(KiteSecondaryButtonStyle())
+            .disabled(!canSubmit)
+            .accessibilityIdentifier("session-handoff-send-now")
             Button(tr("session_handoff_create_draft")) {
                 Task { await execute(sendImmediately: false) }
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(KitePrimaryButtonStyle())
             .disabled(!canSubmit)
             .accessibilityIdentifier("session-handoff-create-draft")
         }
     }
 
     private var sendConfirmation: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(tr("session_handoff_send_confirm_title")).font(.callout.weight(.semibold))
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(KitePalette.warning)
+                    .accessibilityHidden(true)
+                Text(tr("session_handoff_send_confirm_title"))
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(KitePalette.text)
+            }
             Text(tr("session_handoff_send_confirm_message"))
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
+                .font(.caption)
+                .foregroundStyle(KitePalette.muted)
+            HStack(spacing: 8) {
                 Spacer()
-                Button(tr("cancel"), action: close).disabled(submitting)
+                Button(tr("cancel"), action: close)
+                    .buttonStyle(KiteSecondaryButtonStyle())
+                    .disabled(submitting)
                 if submitting { ProgressView().controlSize(.small) }
                 Button(tr("session_handoff_send_now")) {
                     Task { await execute(sendImmediately: true) }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(KiteDestructiveButtonStyle())
                 .disabled(!canSubmit)
                 .accessibilityIdentifier("session-handoff-send-confirm")
             }
         }
-        .padding(10)
-        .background(SessionIslandStyle.card, in: RoundedRectangle(cornerRadius: 8))
+        .padding(.leading, 13)
+        .padding(.trailing, 10)
+        .padding(.vertical, 10)
+        .background(KitePalette.surface, in: shape)
+        .overlay(alignment: .leading) {
+            KitePalette.warning.frame(width: 3).allowsHitTesting(false)
+        }
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(KitePalette.warningBorder, lineWidth: 1).allowsHitTesting(false) }
     }
 
     private func close() {
@@ -206,33 +236,36 @@ struct SessionHandoffPage: View {
         let hostName = model.displayHostLabel(for: brief.sourceHostId, fallback: brief.sourceHostLabel)
         let gitStatus = brief.gitStatusSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let gitDiff = brief.gitDiffStat?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let gitShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return VStack(alignment: .leading, spacing: 6) {
             Text(tr("session_handoff_source_section"))
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(KitePalette.muted)
             HStack(spacing: 6) {
                 Text(brief.title.isEmpty ? tr("untitled_session") : brief.title)
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(KitePalette.text)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Text("\(hostName) · \(providerLabel(brief.sourceProvider))")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(KitePalette.muted)
                     .lineLimit(1)
             }
             if let ws = brief.gitWorkspace {
                 HStack(spacing: 5) {
                     Image(systemName: ws.linked ? "arrow.triangle.branch" : "folder")
                         .font(.caption2)
-                        .foregroundStyle(ws.linked ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(ws.linked ? KitePalette.link : KitePalette.muted)
                     Text("\(ws.repoName)@\(ws.branch)")
                         .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(KitePalette.muted)
                         .lineLimit(1)
                     if ws.writeLocked {
                         Label(tr("worktree_write_locked_badge"), systemImage: "lock.fill")
                             .font(.caption2)
-                            .foregroundStyle(Color.orange)
+                            .foregroundStyle(KitePalette.warning)
                     }
                 }
             }
@@ -240,33 +273,37 @@ struct SessionHandoffPage: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(tr("session_handoff_git_changes"))
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(KitePalette.muted)
                     Text([gitStatus, gitDiff].filter { !$0.isEmpty }.joined(separator: "\n"))
                         .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(KitePalette.muted)
                         .lineLimit(6)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(8)
-                .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
+                .background(KitePalette.toolSurface, in: gitShape)
+                .overlay { gitShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
             }
         }
-        .padding(10)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        .background(KitePalette.surface, in: cardShape)
+        .overlay { cardShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
     }
 
     private var targetConfigurationSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let formShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let promptShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return VStack(alignment: .leading, spacing: 10) {
             Text(tr("session_handoff_target_section"))
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(KitePalette.muted)
 
             if connectedHosts.isEmpty {
                 Text(tr("session_handoff_no_target_hosts"))
                     .font(.caption)
-                    .foregroundStyle(Color.orange)
+                    .foregroundStyle(KitePalette.warning)
             } else {
                 Form {
                     Picker(tr("session_handoff_target_host"), selection: $targetHost) {
@@ -280,10 +317,23 @@ struct SessionHandoffPage: View {
                             Text(providerLabel(provider.id)).tag(provider.id)
                         }
                     }
-                    TextField(tr("session_handoff_target_title"), text: $targetTitle)
-                    TextField(tr("session_handoff_target_cwd"), text: $targetCwd)
+                    LabeledContent(tr("session_handoff_target_title")) {
+                        TextField("", text: $targetTitle)
+                            .labelsHidden()
+                            .accessibilityLabel(tr("session_handoff_target_title"))
+                    }
+                    LabeledContent(tr("session_handoff_target_cwd")) {
+                        TextField("", text: $targetCwd)
+                            .labelsHidden()
+                            .accessibilityLabel(tr("session_handoff_target_cwd"))
+                    }
                 }
-                .textFieldStyle(.roundedBorder)
+                .scrollContentBackground(.hidden)
+                .textFieldStyle(KiteTextFieldStyle())
+                .tint(KitePalette.link)
+                .padding(12)
+                .background(KitePalette.surface, in: formShape)
+                .overlay { formShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
                 .disabled(submitting)
 
                 if !targetHost.isEmpty {
@@ -296,13 +346,23 @@ struct SessionHandoffPage: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(tr("session_handoff_prompt_label"))
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(KitePalette.muted)
                 TextEditor(text: $prompt)
                     .font(.callout)
+                    .foregroundStyle(KitePalette.text)
+                    .scrollContentBackground(.hidden)
+                    .focused($promptFocused)
+                    .focusEffectDisabled()
                     .frame(minHeight: 110, maxHeight: 170)
-                    .padding(4)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+                    .padding(6)
+                    .background(KitePalette.field, in: promptShape)
+                    .overlay {
+                        promptShape.strokeBorder(
+                            promptFocused ? KitePalette.focus : KitePalette.outline,
+                            lineWidth: promptFocused ? 1.5 : 1
+                        )
+                        .allowsHitTesting(false)
+                    }
                     .disabled(submitting)
                     .accessibilityIdentifier("session-handoff-prompt")
             }

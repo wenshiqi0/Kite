@@ -585,3 +585,4 @@
 "archived_release_unavailable" = "此主机暂时无法释放已归档的进程。";
 "panel_status_filters" = "状态筛选";
 "panel_session_results" = "会话列表";
+"session_island_hosts_online" = "%ld/%ld 台在线";

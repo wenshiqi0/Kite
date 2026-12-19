@@ -1165,7 +1165,7 @@ final class MenuBarTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(editor))
         XCTAssertFalse(editor.showsPlaceholder, "The prompt must disappear before the first keystroke")
         XCTAssertTrue(editor.shouldDrawInsertionPoint)
-        XCTAssertEqual(editor.insertionPointColor, NSColor.textColor)
+        XCTAssertEqual(editor.insertionPointColor, KitePalette.focusNS)
         XCTAssertEqual(editor.font, NSFont.systemFont(ofSize: NSFont.systemFontSize))
         let caretScreenRect = editor.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil)
         let caret = editor.convert(window.convertFromScreen(caretScreenRect), from: nil)

@@ -21,6 +21,7 @@ final class SessionIslandControls {
     var currentDisplayID: CGDirectDisplayID?
     var isInteractive: Bool { presentation == .interactive }
 
+    @ObservationIgnored var motionEnabled = false
     @ObservationIgnored private(set) var preferredContentSize = WorkspacePanelSize(height: SessionIslandPlacement.initialContentHeight)
     @ObservationIgnored var onPreferredSizeChange: (() -> Void)?
     @ObservationIgnored var onActivate: (() -> Void)?
@@ -248,7 +249,7 @@ struct SessionIslandSurface: View {
             let bottom = min(SessionIslandPlacement.bottomInset, size.height * 0.05)
 
             ZStack(alignment: .top) {
-                outline.fill(SessionIslandStyle.background)
+                outline.fill(KitePalette.background)
                 SessionIslandWorkspace(controller: workspace, isExpanded: !collapsed)
                     .frame(width: max(0, size.width - side * 2), height: max(0, size.height - bottom))
                     .frame(width: size.width, height: size.height, alignment: .top)
@@ -262,6 +263,13 @@ struct SessionIslandSurface: View {
                     .animation(animate && !reduceMotion ? .easeOut(duration: 0.15) : nil, value: collapsed)
                 if collapsed {
                     outline.stroke(.white.opacity(0.10), lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                } else if controls.isDockedToTop {
+                    SessionIslandOpenTopStroke(isDockedToTop: true)
+                        .stroke(KitePalette.line, style: StrokeStyle(lineWidth: 2, lineCap: .butt))
+                        .allowsHitTesting(false)
+                } else {
+                    outline.stroke(KitePalette.line, lineWidth: 2)
                         .allowsHitTesting(false)
                 }
             }
@@ -305,7 +313,7 @@ private struct SessionIslandBadge: View {
         let connected = model.connected || model.snapshot?.hostConnections.contains { $0.connection == .connected } == true
         let status = connected ? tr("connected") : tr("disconnected")
         let detail = pending > 0 || unread > 0 ? String(format: tr("session_island_inbox_counts"), pending, unread) : status
-        let indicator: Color = pending > 0 ? .orange : unread > 0 ? .cyan : connected ? .green : .gray
+        let indicator: Color = pending > 0 ? KitePalette.warning : unread > 0 ? KitePalette.link : connected ? KitePalette.success : KitePalette.muted
 
         return Button(action: activate) {
             if let notch {
@@ -316,7 +324,7 @@ private struct SessionIslandBadge: View {
                         if count.isEmpty || notch.rightWing >= 30 {
                             Circle().fill(indicator).frame(width: count.isEmpty ? 6 : 4, height: count.isEmpty ? 6 : 4)
                         }
-                        if !count.isEmpty { countText(count) }
+                        if !count.isEmpty { countText(count, pending: pending > 0) }
                     }
                     .frame(width: notch.rightWing)
                 }
@@ -327,7 +335,7 @@ private struct SessionIslandBadge: View {
                 HStack(spacing: 7) {
                     mark
                     Circle().fill(indicator).frame(width: 5, height: 5)
-                    if !count.isEmpty { countText(count) }
+                    if !count.isEmpty { countText(count, pending: pending > 0) }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
@@ -345,13 +353,13 @@ private struct SessionIslandBadge: View {
             .resizable()
             .renderingMode(.template)
             .frame(width: 13, height: 13)
-            .foregroundStyle(.white.opacity(0.88))
+            .foregroundStyle(KitePalette.text.opacity(0.92))
     }
 
-    private func countText(_ count: String) -> some View {
+    private func countText(_ count: String, pending: Bool) -> some View {
         Text(count)
             .font(.system(size: 11, weight: .semibold).monospacedDigit())
-            .foregroundStyle(.white.opacity(0.85))
+            .foregroundStyle(pending ? KitePalette.warning : KitePalette.text)
             .lineLimit(1)
     }
 }
@@ -390,7 +398,17 @@ private struct SessionIslandWorkspace: NSViewRepresentable {
 struct SessionIslandOutline: Shape {
     let isDockedToTop: Bool
 
-    func path(in rect: CGRect) -> Path {
+    struct Metrics {
+        let topY: CGFloat
+        let shoulder: CGFloat
+        let topRadius: CGFloat
+        let sideTopY: CGFloat
+        let left: CGFloat
+        let right: CGFloat
+        let radius: CGFloat
+    }
+
+    static func metrics(in rect: CGRect, isDockedToTop: Bool) -> Metrics {
         let progress = min(1, max(0, (rect.height - SessionIslandPlacement.collapsedSize.height) / 80))
         let shoulder = isDockedToTop ? min(9, rect.width / 12) * progress : 0
         let maximumRadius = min(rect.height, rect.width) / 2
@@ -400,24 +418,58 @@ struct SessionIslandOutline: Shape {
         let left = rect.minX + shoulder
         let right = rect.maxX - shoulder
         let radius = min(12 + 12 * progress, min((right - left) / 2, maximumRadius))
-
-        var path = Path()
         let topY = rect.minY
-        path.move(to: CGPoint(x: rect.minX + topRadius, y: topY))
-        path.addLine(to: CGPoint(x: rect.maxX - topRadius, y: topY))
-        path.addQuadCurve(to: CGPoint(x: right, y: topY + shoulder + topRadius),
-                          control: CGPoint(x: right, y: topY))
-        path.addLine(to: CGPoint(x: right, y: rect.maxY - radius))
-        path.addQuadCurve(to: CGPoint(x: right - radius, y: rect.maxY),
-                          control: CGPoint(x: right, y: rect.maxY))
-        path.addLine(to: CGPoint(x: left + radius, y: rect.maxY))
-        path.addQuadCurve(to: CGPoint(x: left, y: rect.maxY - radius),
-                          control: CGPoint(x: left, y: rect.maxY))
-        path.addLine(to: CGPoint(x: left, y: topY + shoulder + topRadius))
-        path.addQuadCurve(to: CGPoint(x: rect.minX + topRadius, y: topY),
-                          control: CGPoint(x: left, y: topY))
+        return Metrics(
+            topY: topY,
+            shoulder: shoulder,
+            topRadius: topRadius,
+            sideTopY: topY + shoulder + topRadius,
+            left: left,
+            right: right,
+            radius: radius
+        )
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let metrics = Self.metrics(in: rect, isDockedToTop: isDockedToTop)
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + metrics.topRadius, y: metrics.topY))
+        path.addLine(to: CGPoint(x: rect.maxX - metrics.topRadius, y: metrics.topY))
+        path.addQuadCurve(to: CGPoint(x: metrics.right, y: metrics.sideTopY),
+                          control: CGPoint(x: metrics.right, y: metrics.topY))
+        path.addLine(to: CGPoint(x: metrics.right, y: rect.maxY - metrics.radius))
+        path.addQuadCurve(to: CGPoint(x: metrics.right - metrics.radius, y: rect.maxY),
+                          control: CGPoint(x: metrics.right, y: rect.maxY))
+        path.addLine(to: CGPoint(x: metrics.left + metrics.radius, y: rect.maxY))
+        path.addQuadCurve(to: CGPoint(x: metrics.left, y: rect.maxY - metrics.radius),
+                          control: CGPoint(x: metrics.left, y: rect.maxY))
+        path.addLine(to: CGPoint(x: metrics.left, y: metrics.sideTopY))
+        path.addQuadCurve(to: CGPoint(x: rect.minX + metrics.topRadius, y: metrics.topY),
+                          control: CGPoint(x: metrics.left, y: metrics.topY))
         path.closeSubpath()
         return path
+    }
+
+    func openTopPath(in rect: CGRect) -> Path {
+        let metrics = Self.metrics(in: rect, isDockedToTop: isDockedToTop)
+        var path = Path()
+        path.move(to: CGPoint(x: metrics.right, y: metrics.sideTopY))
+        path.addLine(to: CGPoint(x: metrics.right, y: rect.maxY - metrics.radius))
+        path.addQuadCurve(to: CGPoint(x: metrics.right - metrics.radius, y: rect.maxY),
+                          control: CGPoint(x: metrics.right, y: rect.maxY))
+        path.addLine(to: CGPoint(x: metrics.left + metrics.radius, y: rect.maxY))
+        path.addQuadCurve(to: CGPoint(x: metrics.left, y: rect.maxY - metrics.radius),
+                          control: CGPoint(x: metrics.left, y: rect.maxY))
+        path.addLine(to: CGPoint(x: metrics.left, y: metrics.sideTopY))
+        return path
+    }
+}
+
+private struct SessionIslandOpenTopStroke: Shape {
+    let isDockedToTop: Bool
+
+    func path(in rect: CGRect) -> Path {
+        SessionIslandOutline(isDockedToTop: isDockedToTop).openTopPath(in: rect)
     }
 }
 

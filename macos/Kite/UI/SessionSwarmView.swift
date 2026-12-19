@@ -129,7 +129,7 @@ struct SessionSwarmView: View {
         }
         .id(session)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(SwarmPalette.surface)
+        .background(SwarmPalette.background)
         .foregroundStyle(SwarmPalette.text)
         .tint(SwarmPalette.accent)
         .environment(\.colorScheme, .dark)
@@ -166,7 +166,8 @@ private struct SwarmPanelHeader: View {
                     .foregroundStyle(SwarmPalette.muted)
                     .iconHitArea(30)
             }
-            .buttonStyle(SwarmControlStyle())
+            .buttonStyle(SwarmControlStyle(keyboardFocused: backFocused))
+            .focusEffectDisabled()
             .keyboardShortcut(keyboardActive ? .cancelAction : nil)
             .focused($backFocused)
             .disabled(!keyboardActive)
@@ -181,11 +182,16 @@ private struct SwarmPanelHeader: View {
                     if let live {
                         Label(swarmText(live ? "live" : "finished"), systemImage: "circle.fill")
                             .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(live ? SwarmPalette.success : SwarmPalette.muted)
+                            .foregroundStyle(live ? SwarmPalette.running : SwarmPalette.muted)
                             .lineLimit(1)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
-                            .background(SwarmPalette.raised, in: Capsule())
+                            .background(live ? SwarmPalette.runningSurface : SwarmPalette.surface, in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(SwarmPalette.line, lineWidth: 1)
+                                    .allowsHitTesting(false)
+                            }
                             .fixedSize()
                     }
                 }
@@ -304,7 +310,11 @@ struct SwarmEmptyState: View {
                 .font(.headline)
                 .labelStyle(.titleOnly)
             if let detail { Text(detail).font(.callout).foregroundStyle(SwarmPalette.muted) }
-            if let button, let action { Button(button, action: action).padding(.top, 4) }
+            if let button, let action {
+                Button(button, action: action)
+                    .buttonStyle(KiteSecondaryButtonStyle())
+                    .padding(.top, 4)
+            }
         }
         .multilineTextAlignment(.center)
         .padding(22)
@@ -408,7 +418,7 @@ private struct CodexSwarmOverview: View {
                 SwarmHiveMap(board: SwarmHiveBoard(codex: swarm), selected: nil, select: inspect, inspect: inspect, coordinatorAction: onBack)
                 if !swarm.alerts.isEmpty { memberSection(swarmText("alerts"), swarm.alerts, color: SwarmPalette.warning) }
                 if swarm.activeCount > 0 {
-                    memberSection(swarmFormat("active_count", swarm.activeCount), swarm.members.filter(\.active), color: SwarmPalette.accent)
+                    memberSection(swarmFormat("active_count", swarm.activeCount), swarm.members.filter(\.active), color: SwarmPalette.running)
                 }
             }
             .padding(16)
@@ -607,7 +617,10 @@ private struct SwarmMemberHistory: View {
 
 struct SwarmCard: ViewModifier {
     func body(content: Content) -> some View {
-        content.background(SwarmPalette.raised.opacity(0.70), in: RoundedRectangle(cornerRadius: 9))
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        content
+            .background(SwarmPalette.surface, in: shape)
+            .overlay { shape.strokeBorder(SwarmPalette.line, lineWidth: 1).allowsHitTesting(false) }
     }
 }
 
@@ -622,7 +635,13 @@ struct SwarmNotice: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(SwarmPalette.warningSurface.opacity(0.70))
+            .background(SwarmPalette.warningSurface)
+            .overlay(alignment: .leading) {
+                SwarmPalette.warning.frame(width: 3).allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottom) {
+                KitePalette.warningBorder.frame(height: 1).allowsHitTesting(false)
+            }
     }
 }
 
@@ -685,25 +704,40 @@ struct SwarmDetailRow: View {
 
 struct SwarmControlStyle: ButtonStyle {
     var raised = false
+    var keyboardFocused = false
 
     func makeBody(configuration: Configuration) -> some View {
-        Control(configuration: configuration, raised: raised)
+        Control(configuration: configuration, raised: raised, keyboardFocused: keyboardFocused)
     }
 
     private struct Control: View {
         let configuration: Configuration
         let raised: Bool
+        let keyboardFocused: Bool
         @Environment(\.isFocused) private var focused
         @State private var hovered = false
 
         var body: some View {
-            let fill = configuration.isPressed ? SwarmPalette.accentSurface : hovered ? SwarmPalette.raised
-                : raised ? SwarmPalette.raised.opacity(0.70) : Color.clear
+            let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+            let fill: Color = if configuration.isPressed {
+                SwarmPalette.accentSurface
+            } else if hovered {
+                raised ? KitePalette.surfaceHover : KitePalette.iconHover
+            } else if raised {
+                SwarmPalette.surface
+            } else {
+                Color.clear
+            }
             return configuration.label
-                .background(fill, in: RoundedRectangle(cornerRadius: 7))
+                .background(fill, in: shape)
                 .overlay {
-                    if focused { RoundedRectangle(cornerRadius: 7).strokeBorder(SwarmPalette.accent) }
+                    if raised {
+                        shape.strokeBorder(hovered ? SwarmPalette.outline : SwarmPalette.line, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
                 }
+                .focusEffectDisabled()
+                .kiteFocusRing(active: focused || keyboardFocused, cornerRadius: 7, lineWidth: 1.5)
                 .onHover { hovered = $0 }
         }
     }

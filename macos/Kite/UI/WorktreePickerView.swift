@@ -107,6 +107,7 @@ struct WorktreePickerSection: View {
     @State private var loadGeneration: UInt64 = 0
 
     var body: some View {
+        let containerShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 if collapsible {
@@ -114,9 +115,18 @@ struct WorktreePickerSection: View {
                         disclosure.toggle()
                         onDisclosureChange?(showingWorktrees)
                     } label: {
-                        Label(tr("worktree_section_title"), systemImage: showingWorktrees ? "chevron.down" : "chevron.right")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 6) {
+                            Image(systemName: showingWorktrees ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(KitePalette.muted)
+                                .frame(width: 10)
+                                .accessibilityHidden(true)
+                            Text(tr("worktree_section_title"))
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(KitePalette.text)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(creating || removingPath != nil)
@@ -124,7 +134,7 @@ struct WorktreePickerSection: View {
                 } else {
                     Label(tr("worktree_section_title"), systemImage: "arrow.triangle.branch")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(KitePalette.muted)
                     Spacer()
                 }
                 if showingWorktrees { actions }
@@ -132,7 +142,8 @@ struct WorktreePickerSection: View {
             if showingWorktrees { details }
         }
         .padding(10)
-        .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+        .background(KitePalette.surface, in: containerShape)
+        .overlay { containerShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
         .onChange(of: hostId, initial: true) { old, next in
             activeHostId = next
             if old != next {
@@ -164,22 +175,26 @@ struct WorktreePickerSection: View {
                 showCreateForm.toggle()
             }
             .buttonStyle(.link)
-            .font(.caption)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(KitePalette.link)
             .disabled(creating || removingPath != nil || removalTarget != nil)
             .accessibilityIdentifier("worktree-new-toggle")
         }
-        Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
-            .buttonStyle(.borderless)
-            .help(tr("refresh"))
-            .accessibilityLabel(tr("refresh"))
-            .disabled(loading || hostId.isEmpty || creating || removingPath != nil || removalTarget != nil)
+        Button { Task { await load() } } label: {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 12, weight: .medium))
+        }
+        .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
+        .help(tr("refresh"))
+        .accessibilityLabel(tr("refresh"))
+        .disabled(loading || hostId.isEmpty || creating || removingPath != nil || removalTarget != nil)
     }
 
     @ViewBuilder private var details: some View {
         if loadFailed {
-            Text(tr("worktree_load_failed")).font(.caption).foregroundStyle(Color.orange)
+            Text(tr("worktree_load_failed")).font(.caption).foregroundStyle(KitePalette.error)
         } else if let actionError {
-            Text(actionError).font(.caption).foregroundStyle(Color.orange)
+            Text(actionError).font(.caption).foregroundStyle(KitePalette.error)
         }
 
         if let removalTarget {
@@ -195,7 +210,7 @@ struct WorktreePickerSection: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(repo.repoName)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(KitePalette.muted)
                             ForEach(repo.worktrees, id: \.path) { worktree in
                                 worktreeRow(worktree)
                             }
@@ -206,13 +221,14 @@ struct WorktreePickerSection: View {
             .frame(maxHeight: 160)
             .disabled(removalTarget != nil || removingPath != nil)
         } else if !loading && !loadFailed && !hostId.isEmpty {
-            Text(tr("worktree_empty")).font(.caption).foregroundStyle(.secondary)
+            Text(tr("worktree_empty")).font(.caption).foregroundStyle(KitePalette.muted)
         }
     }
 
     private func worktreeRow(_ worktree: WorktreeInfo) -> some View {
         let selected = selectedCwd == worktree.path
         let decision = WorktreeRemovalPolicy.evaluate(worktree)
+        let rowShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return HStack(spacing: 8) {
             Button {
                 selectedCwd = worktree.path
@@ -221,32 +237,33 @@ struct WorktreePickerSection: View {
                     HStack(spacing: 5) {
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                             .font(.caption)
-                            .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                            .foregroundStyle(selected ? KitePalette.link : KitePalette.muted)
                         Text(worktree.branch.isEmpty ? worktree.headSha : worktree.branch)
-                            .font(.caption.weight(.medium))
+                            .font(.caption.weight(selected ? .semibold : .medium))
+                            .foregroundStyle(KitePalette.text)
                             .lineLimit(1)
                         Text(tr(worktree.linked ? "worktree_linked_badge" : "worktree_main_badge"))
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(worktree.linked ? KitePalette.link : KitePalette.muted)
                         if worktree.dirty {
                             Text(tr("worktree_dirty_badge"))
                                 .font(.caption2.weight(.medium))
-                                .foregroundStyle(Color.orange)
+                                .foregroundStyle(KitePalette.warning)
                         }
                         if worktree.writeLockedBy != nil {
                             Label(tr("worktree_write_locked_badge"), systemImage: "lock.fill")
                                 .font(.caption2)
-                                .foregroundStyle(Color.orange)
+                                .foregroundStyle(KitePalette.warning)
                         }
                         if !worktree.activeSessionIds.isEmpty {
                             Text(String(format: tr("worktree_active_sessions_count"), worktree.activeSessionIds.count))
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(KitePalette.muted)
                         }
                     }
                     Text(worktree.path)
                         .font(.caption2.monospaced())
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(KitePalette.mutedPreview)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -260,77 +277,98 @@ struct WorktreePickerSection: View {
                     removalTarget = worktree
                 }
                 .buttonStyle(.borderless)
-                .font(.caption2)
-                .foregroundStyle(Color.secondary)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(KitePalette.muted)
                 .disabled(removingPath != nil || creating)
                 .accessibilityIdentifier("worktree-remove-\(worktree.branch)")
             }
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.vertical, 6)
         .background(
-            selected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.03),
-            in: RoundedRectangle(cornerRadius: 6)
+            selected ? KitePalette.selected : KitePalette.toolSurface,
+            in: rowShape
         )
+        .overlay {
+            rowShape.strokeBorder(selected ? KitePalette.outline : KitePalette.line, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
     }
 
     private func removalConfirmation(_ worktree: WorktreeInfo) -> some View {
         let force = WorktreeRemovalPolicy.evaluate(worktree) == .confirmDirty
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return VStack(alignment: .leading, spacing: 7) {
             Text(tr(force ? "worktree_remove_dirty_title" : "worktree_remove_title"))
                 .font(.callout.weight(.semibold))
-            Text(worktree.path).font(.caption.monospaced()).textSelection(.enabled)
+                .foregroundStyle(KitePalette.text)
+            Text(worktree.path)
+                .font(.caption.monospaced())
+                .foregroundStyle(KitePalette.text)
+                .textSelection(.enabled)
             Text(tr(force ? "worktree_remove_dirty_confirm" : "worktree_remove_confirm"))
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
+                .font(.caption)
+                .foregroundStyle(KitePalette.muted)
+            HStack(spacing: 8) {
                 Spacer()
                 Button(tr("cancel")) { removalTarget = nil }
+                    .buttonStyle(KiteSecondaryButtonStyle(minHeight: 24, horizontalPadding: 10))
                 Button(tr(force ? "worktree_remove_force" : "worktree_remove_button"), role: .destructive) {
                     removalTarget = nil
                     Task { await remove(worktree, force: force) }
                 }
+                .buttonStyle(KiteDestructiveButtonStyle(prominent: true, minHeight: 24, horizontalPadding: 10))
                 .accessibilityIdentifier("worktree-remove-confirm")
             }
-            .controlSize(.small)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(SessionIslandStyle.card, in: RoundedRectangle(cornerRadius: 6))
+        .background(KitePalette.toolSurface, in: shape)
+        .overlay { shape.strokeBorder(KitePalette.error, lineWidth: 1).allowsHitTesting(false) }
     }
 
     private func createWorktreeForm(repos: [WorktreeRepoInfo]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return VStack(alignment: .leading, spacing: 8) {
             Picker(tr("worktree_repo_label"), selection: $createRepoRoot) {
                 ForEach(repos, id: \.repoRoot) { repo in
                     Text(repo.repoName).tag(repo.repoRoot)
                 }
             }
-            TextField(tr("worktree_branch_label"), text: $newBranch, prompt: Text(tr("worktree_branch_placeholder")))
-                .textFieldStyle(.roundedBorder)
-            TextField(tr("worktree_base_ref_label"), text: $newBaseRef)
-                .textFieldStyle(.roundedBorder)
-            HStack {
+            .tint(KitePalette.link)
+            TextField("", text: $newBranch, prompt: Text(tr("worktree_branch_placeholder")))
+                .labelsHidden()
+                .textFieldStyle(KiteTextFieldStyle(minHeight: 26))
+                .accessibilityLabel(tr("worktree_branch_label"))
+            TextField("", text: $newBaseRef, prompt: Text(tr("worktree_base_ref_label")))
+                .labelsHidden()
+                .textFieldStyle(KiteTextFieldStyle(minHeight: 26))
+                .accessibilityLabel(tr("worktree_base_ref_label"))
+            HStack(spacing: 8) {
                 Toggle(tr("worktree_create_branch_toggle"), isOn: $createNewBranch)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
                     .font(.caption)
+                    .foregroundStyle(KitePalette.text)
                 Spacer()
                 if creating { ProgressView().controlSize(.small) }
                 Button(tr("cancel")) {
                     showCreateForm = false
                     actionError = nil
                 }
-                .controlSize(.small)
+                .buttonStyle(KiteSecondaryButtonStyle(minHeight: 24, horizontalPadding: 10))
                 .disabled(creating)
                 Button(tr("worktree_create_submit")) {
                     Task { await create() }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(KitePrimaryButtonStyle(minHeight: 24, horizontalPadding: 12))
                 .disabled(creating || createRepoRoot.isEmpty || newBranch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityIdentifier("worktree-create-submit")
             }
         }
-        .padding(8)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+        .padding(10)
+        .background(KitePalette.toolSurface, in: shape)
+        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
     }
 
     private func load() async {

@@ -5,6 +5,16 @@ struct WorkspacePanelSize: Equatable {
     var height: CGFloat? = nil
 }
 
+enum WorkspacePageSizing: Equatable {
+    case fixed(WorkspacePanelSize)
+    case fit(min: CGFloat, max: CGFloat, width: CGFloat? = nil)
+
+    var isFit: Bool {
+        if case .fit = self { return true }
+        return false
+    }
+}
+
 enum WorkspacePage: Identifiable {
     case newSession
     case controlRoom
@@ -46,19 +56,34 @@ enum WorkspacePage: Identifiable {
         }
     }
 
-    var size: WorkspacePanelSize {
+    var sizing: WorkspacePageSizing {
         switch self {
-        case .newSession: .init(height: 336)
-        case .controlRoom: .init(width: 780, height: 640)
-        case .associatedTasks: .init(height: 540)
-        case .handoff: .init(height: 620)
-        case .resources: .init(height: 550)
-        case .releaseArchived, .delete, .forgetHost: .init(height: 255)
-        case .terminal: .init(height: 500)
-        case .swarm: .init(width: 960, height: 640)
-        case .diagnostic: .init(height: 360)
-        case .reading(let page): .init(width: page.preferredWidth, height: page.preferredWidth == nil ? 480 : 640)
+        case .newSession: .fixed(.init(height: 336))
+        case .controlRoom: .fixed(.init(width: 780, height: 640))
+        case .associatedTasks: .fit(min: 240, max: 540)
+        case .handoff: .fit(min: 320, max: 620)
+        case .resources: .fit(min: 280, max: 550)
+        case .releaseArchived, .delete, .forgetHost: .fit(min: 200, max: 360)
+        case .terminal: .fixed(.init(height: 500))
+        case .swarm: .fixed(.init(width: 960, height: 640))
+        case .diagnostic: .fit(min: 220, max: 480)
+        case .reading(let page): page.sizing
         }
+    }
+
+    var size: WorkspacePanelSize {
+        switch sizing {
+        case .fixed(let size): size
+        case .fit(_, let max, let width): .init(width: width, height: max)
+        }
+    }
+}
+
+struct WorkspacePageFitHeight: PreferenceKey {
+    static let defaultValue: [WorkspacePage.ID: CGFloat] = [:]
+
+    static func reduce(value: inout [WorkspacePage.ID: CGFloat], nextValue: () -> [WorkspacePage.ID: CGFloat]) {
+        value.merge(nextValue(), uniquingKeysWith: +)
     }
 }
 
@@ -101,51 +126,195 @@ struct WorkspaceNavigation {
 extension EnvironmentValues {
     @Entry var workspacePageActive = true
     @Entry var workspaceIsland: SessionIslandControls? = nil
+    @Entry var workspacePageID: WorkspacePage.ID? = nil
 }
 
-struct WorkspaceDetailPage<Content: View>: View {
+struct WorkspaceDetailPage<Accessory: View, Content: View, Footer: View>: View {
     let title: String
     var subtitle: String? = nil
     var backLabel = tr("workspace_back")
     var backEnabled = true
+    var fitsContent = false
     let onBack: () -> Void
+    @ViewBuilder var accessory: Accessory
     @ViewBuilder var content: Content
+    @ViewBuilder var footer: Footer
 
     @Environment(\.workspacePageActive) private var active
     @Environment(\.workspaceIsland) private var island
+    @Environment(\.workspacePageID) private var pageID
+
+    init(
+        title: String,
+        subtitle: String? = nil,
+        backLabel: String = tr("workspace_back"),
+        backEnabled: Bool = true,
+        fitsContent: Bool = false,
+        onBack: @escaping () -> Void,
+        @ViewBuilder accessory: () -> Accessory,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder footer: () -> Footer
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.backLabel = backLabel
+        self.backEnabled = backEnabled
+        self.fitsContent = fitsContent
+        self.onBack = onBack
+        self.accessory = accessory()
+        self.content = content()
+        self.footer = footer()
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                PanelInboxBackButton(
-                    label: backLabel, enabled: active && backEnabled,
-                    autoFocus: active && backEnabled, identifier: "workspace-page-back", close: onBack
-                )
-                .frame(width: IconControl.hitSize, height: IconControl.hitSize)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(SessionIslandStyle.text)
-                        .lineLimit(2)
-                        .accessibilityAddTraits(.isHeader)
-                    if let subtitle {
-                        Text(subtitle)
-                            .font(.caption)
-                            .foregroundStyle(SessionIslandStyle.secondaryText)
-                            .lineLimit(1)
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    PanelInboxBackButton(
+                        label: backLabel, enabled: active && backEnabled,
+                        autoFocus: active && backEnabled, identifier: "workspace-page-back", close: onBack
+                    )
+                    .frame(width: IconControl.hitSize, height: IconControl.hitSize)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(KitePalette.text)
+                            .lineLimit(2)
+                            .accessibilityAddTraits(.isHeader)
+                        if let subtitle {
+                            Text(subtitle)
+                                .font(.caption)
+                                .foregroundStyle(KitePalette.muted)
+                                .lineLimit(1)
+                        }
                     }
+                    .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
+                    .background { if island != nil { SessionIslandDragHandle() } }
+                    accessory
+                        .environment(\.workspacePageID, nil)
+                    WorkspaceIslandButtons(island: island)
                 }
-                .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
-                .background { if island != nil { SessionIslandDragHandle() } }
-                WorkspaceIslandButtons(island: island)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                Divider().overlay(KitePalette.line)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            Divider().overlay(SessionIslandStyle.border)
-            content
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background { fitHeightReporter }
+            .layoutPriority(1)
+
+            if fitsContent {
+                ScrollView(.vertical) {
+                    content
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .environment(\.workspacePageID, nil)
+                        .background { fitHeightReporter }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicators(.automatic)
+                .frame(minHeight: 0, maxHeight: .infinity)
+            } else {
+                content
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .environment(\.workspacePageID, nil)
+            }
+
+            if Footer.self != EmptyView.self {
+                VStack(spacing: 0) {
+                    Divider().overlay(KitePalette.line)
+                    footer
+                        .padding(12)
+                        .environment(\.workspacePageID, nil)
+                }
+                .background { fitHeightReporter }
+                .layoutPriority(1)
+            }
         }
-        .background(SessionIslandStyle.background)
+        .background(KitePalette.background)
+    }
+
+    @ViewBuilder
+    private var fitHeightReporter: some View {
+        if fitsContent, let pageID {
+            GeometryReader { geometry in
+                Color.clear.preference(
+                    key: WorkspacePageFitHeight.self,
+                    value: geometry.size.height > 0 ? [pageID: geometry.size.height] : [:]
+                )
+            }
+        }
+    }
+}
+
+extension WorkspaceDetailPage where Accessory == EmptyView, Footer == EmptyView {
+    init(
+        title: String,
+        subtitle: String? = nil,
+        backLabel: String = tr("workspace_back"),
+        backEnabled: Bool = true,
+        fitsContent: Bool = false,
+        onBack: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            title: title,
+            subtitle: subtitle,
+            backLabel: backLabel,
+            backEnabled: backEnabled,
+            fitsContent: fitsContent,
+            onBack: onBack,
+            accessory: { EmptyView() },
+            content: content,
+            footer: { EmptyView() }
+        )
+    }
+}
+
+extension WorkspaceDetailPage where Footer == EmptyView {
+    init(
+        title: String,
+        subtitle: String? = nil,
+        backLabel: String = tr("workspace_back"),
+        backEnabled: Bool = true,
+        fitsContent: Bool = false,
+        onBack: @escaping () -> Void,
+        @ViewBuilder accessory: () -> Accessory,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            title: title,
+            subtitle: subtitle,
+            backLabel: backLabel,
+            backEnabled: backEnabled,
+            fitsContent: fitsContent,
+            onBack: onBack,
+            accessory: accessory,
+            content: content,
+            footer: { EmptyView() }
+        )
+    }
+}
+
+extension WorkspaceDetailPage where Accessory == EmptyView {
+    init(
+        title: String,
+        subtitle: String? = nil,
+        backLabel: String = tr("workspace_back"),
+        backEnabled: Bool = true,
+        fitsContent: Bool = false,
+        onBack: @escaping () -> Void,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder footer: () -> Footer
+    ) {
+        self.init(
+            title: title,
+            subtitle: subtitle,
+            backLabel: backLabel,
+            backEnabled: backEnabled,
+            fitsContent: fitsContent,
+            onBack: onBack,
+            accessory: { EmptyView() },
+            content: content,
+            footer: footer
+        )
     }
 }
 
@@ -157,21 +326,17 @@ struct WorkspaceIslandButtons: View {
             let pinLabel = tr(island.isPinned ? "session_island_unpin" : "session_island_pin")
             Button(action: island.togglePin) {
                 Image(systemName: island.isPinned ? "pin.fill" : "pin")
-                    .foregroundStyle(island.isPinned ? SessionIslandStyle.running : SessionIslandStyle.secondaryText)
                     .font(.system(size: 13, weight: .medium))
-                    .iconHitArea()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(KiteIconButtonStyle(active: island.isPinned))
             .help(pinLabel)
             .accessibilityLabel(pinLabel)
             .accessibilityIdentifier("workspace-island-pin")
             Button(action: island.collapse) {
                 Image(systemName: "chevron.up")
-                    .foregroundStyle(SessionIslandStyle.secondaryText)
                     .font(.system(size: 12, weight: .semibold))
-                    .iconHitArea()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(KiteIconButtonStyle())
             .help(tr("session_island_collapse"))
             .accessibilityLabel(tr("session_island_collapse"))
             .accessibilityIdentifier("workspace-island-collapse")

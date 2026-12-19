@@ -58,8 +58,10 @@ struct ExpandableChatMarkdownTable: View {
     let inspect: () -> Void
     @Environment(\.chatAttachmentLinks) private var attachmentLinks
     @Environment(\.openChatReadingPage) private var openPage
+    @State private var hovering = false
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         Button {
             inspect()
             openPage(ChatReadingPage(title: chatExtra("table_title"), preferredWidth: 780) {
@@ -71,11 +73,14 @@ struct ExpandableChatMarkdownTable: View {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                     Text(chatExtra("table_expand")).fontWeight(.medium)
                     Spacer(minLength: 5)
-                    Text(table.dimensions).foregroundStyle(.secondary)
+                    Text(table.dimensions).foregroundStyle(KitePalette.muted)
                 }
-                .font(.caption).foregroundStyle(.tint).padding(.horizontal, 10).padding(.vertical, 8)
+                .font(.caption)
+                .foregroundStyle(KitePalette.link)
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .background(hovering ? KitePalette.surfaceHover : KitePalette.surface)
                 ForEach(table.rows.prefix(3)) { row in
-                    Divider()
+                    Rectangle().fill(KitePalette.line).frame(height: 1)
                     let values = table.cells(in: row)
                     let isHeader = row.kind == .tableHeaderRow
                     HStack(spacing: 10) {
@@ -86,16 +91,22 @@ struct ExpandableChatMarkdownTable: View {
                         }
                     }
                     .font(.caption.weight(isHeader ? .semibold : .regular))
-                    .foregroundStyle(isHeader ? .primary : .secondary)
+                    .foregroundStyle(isHeader ? KitePalette.text : KitePalette.muted)
                     .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(isHeader ? Color.primary.opacity(0.05) : Color.clear)
+                    .background(isHeader ? KitePalette.surface : KitePalette.toolSurface)
                 }
             }
-            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary).allowsHitTesting(false) }
+            .background(KitePalette.toolSurface, in: shape)
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(hovering ? KitePalette.outline : KitePalette.line, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering = $0 }
         .accessibilityLabel(chatExtra("table_expand"))
         .accessibilityValue(table.dimensions)
     }
@@ -107,13 +118,16 @@ struct ChatMarkdownTableViewer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                Label(table.dimensions, systemImage: "tablecells").font(.callout).foregroundStyle(.secondary)
+                Label(table.dimensions, systemImage: "tablecells")
+                    .font(.callout)
+                    .foregroundStyle(KitePalette.muted)
                 Spacer()
                 Button {
                     copyChatText(table.copyText)
                 } label: {
                     Label(chatExtra("table_copy"), systemImage: "doc.on.doc")
                 }
+                .buttonStyle(KiteSecondaryButtonStyle())
             }
             ChatMarkdownTableGrid(table: table)
         }
@@ -170,9 +184,13 @@ struct ChatMarkdownTableGrid: View {
                 .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
             }
         }
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary).allowsHitTesting(false) }
+        .background(KitePalette.toolSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(KitePalette.line, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
     }
 
     private func row(_ block: ChatMarkdownDocument.Block, widths: [CGFloat], firstOffset: CGFloat) -> some View {
@@ -184,6 +202,7 @@ struct ChatMarkdownTableGrid: View {
                 let alignment = table.columns[index].alignment
                 let cell = Text(value)
                     .font(.callout.weight(header ? .semibold : .regular))
+                    .foregroundStyle(KitePalette.text)
                     .multilineTextAlignment(alignment == .right ? .trailing : alignment == .center ? .center : .leading)
                     .fixedSize(horizontal: false, vertical: true)
                 Group {
@@ -193,10 +212,12 @@ struct ChatMarkdownTableGrid: View {
                 .padding(.horizontal, 11).padding(.vertical, 7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: alignment == .right ? .topTrailing : alignment == .center ? .top : .topLeading)
-                .background(Color(nsColor: header ? .controlBackgroundColor : .textBackgroundColor))
-                .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
+                .background(header ? KitePalette.surface : KitePalette.toolSurface)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(KitePalette.line).frame(height: 1).allowsHitTesting(false)
+                }
                 .overlay(alignment: .trailing) {
-                    Rectangle().fill(Color.primary.opacity(0.10)).frame(width: 1).allowsHitTesting(false)
+                    Rectangle().fill(KitePalette.line).frame(width: 1).allowsHitTesting(false)
                 }
                 .accessibilityAddTraits(header ? .isHeader : [])
                 .offset(x: index == 0 ? firstOffset : 0)

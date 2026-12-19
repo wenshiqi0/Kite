@@ -83,34 +83,28 @@ struct ControlRoomView: View {
                 fleetSummaryStrip(current)
 
                 HStack(spacing: 8) {
-                    Picker(controlRoomText("tabs"), selection: $tab) {
-                        Text(controlRoomText("tab_usage")).tag(ControlRoomTab.usage)
-                        Text(controlRoomText("tab_hosts")).tag(ControlRoomTab.hosts)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 264)
-                    .accessibilityIdentifier("control-room-tabs")
+                    ControlRoomTabBar(selection: $tab)
+                        .frame(maxWidth: 264)
 
                     Spacer(minLength: 0)
                     refreshButton
                 }
 
                 if failed {
-                    Text(controlRoomText("refresh_failed")).font(.caption).foregroundStyle(SessionIslandStyle.pending)
+                    Text(controlRoomText("refresh_failed")).font(.caption).foregroundStyle(KitePalette.error)
                 }
 
                 if current.hosts.isEmpty {
                     Text(tr("control_room_empty"))
                         .font(.callout)
-                        .foregroundStyle(SessionIslandStyle.secondaryText)
+                        .foregroundStyle(KitePalette.muted)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     tabContents(current)
                 }
             }
             .padding(14)
-            .foregroundStyle(SessionIslandStyle.text)
+            .foregroundStyle(KitePalette.text)
             .disabled(!active)
             .onChange(of: active, initial: true) { _, active in
                 if active && refreshRequest == 0 { refreshRequest = 1 }
@@ -128,7 +122,7 @@ struct ControlRoomView: View {
             HStack(spacing: 6) {
                 Group {
                     if loading {
-                        ProgressView().controlSize(.small)
+                        ProgressView().controlSize(.small).tint(KitePalette.link)
                     } else {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -138,7 +132,7 @@ struct ControlRoomView: View {
                 Text(controlRoomText("refresh"))
             }
         }
-        .controlSize(.small)
+        .buttonStyle(KiteSecondaryButtonStyle(minHeight: 26, horizontalPadding: 10))
         .fixedSize()
         .help(tr("control_room_refresh"))
         .accessibilityLabel(tr("control_room_refresh"))
@@ -174,78 +168,113 @@ struct ControlRoomView: View {
     }
 
     private func fleetSummaryStrip(_ current: ControlRoomSummaryInfo) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let onlineAccent: Color = if current.totalHosts > 0 && current.connectedHosts == current.totalHosts {
+            KitePalette.success
+        } else if current.connectedHosts > 0 {
+            KitePalette.warning
+        } else {
+            KitePalette.muted
+        }
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 statPill(
                     title: tr("control_room_online_hosts"),
                     value: "\(current.connectedHosts)/\(current.totalHosts)",
-                    accent: current.connectedHosts > 0 ? SessionIslandStyle.running : SessionIslandStyle.secondaryText
+                    accent: onlineAccent
                 )
                 statPill(
                     title: tr("control_room_working_sessions"),
                     value: "\(current.workingSessions)",
-                    accent: current.workingSessions > 0 ? .accentColor : SessionIslandStyle.secondaryText
+                    accent: current.workingSessions > 0 ? KitePalette.running : KitePalette.muted
                 )
                 statPill(
                     title: tr("control_room_pending_actions"),
                     value: "\(max(current.pendingActionCount, current.blockedSessions))",
                     accent: (current.pendingActionCount > 0 || current.blockedSessions > 0)
-                        ? SessionIslandStyle.pending : SessionIslandStyle.secondaryText
+                        ? KitePalette.warning : KitePalette.muted
                 )
                 statPill(
                     title: tr("control_room_unread_notices"),
                     value: "\(current.unreadCount)",
-                    accent: current.unreadCount > 0 ? .accentColor : SessionIslandStyle.secondaryText
+                    accent: current.unreadCount > 0 ? KitePalette.link : KitePalette.muted
                 )
             }
             if let recommendedId = current.recommendedHostId, !recommendedId.isEmpty {
                 let fallback = current.hosts.first(where: { $0.hostId == recommendedId })?.hostLabel ?? recommendedId
                 let display = model.displayHostLabel(for: recommendedId, fallback: fallback)
                 HStack(spacing: 6) {
-                    Image(systemName: "sparkles").foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                    Image(systemName: "sparkles").foregroundStyle(KitePalette.link).accessibilityHidden(true)
                     Text(String(format: tr("control_room_recommended_host"), display))
                         .font(.caption.weight(.medium))
+                        .foregroundStyle(KitePalette.link)
                 }
-                .padding(.horizontal, 2)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(KitePalette.selected, in: Capsule())
                 .accessibilityIdentifier("control-room-recommended-host")
             }
         }
     }
 
     private func statPill(title: String, value: String, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return VStack(alignment: .leading, spacing: 3) {
             Text(title)
                 .font(.caption2)
-                .foregroundStyle(SessionIslandStyle.secondaryText)
+                .foregroundStyle(KitePalette.muted)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-            Text(value).font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(accent)
+            Text(value)
+                .font(.system(size: 20, weight: .semibold).monospacedDigit())
+                .foregroundStyle(accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(SessionIslandStyle.card, in: RoundedRectangle(cornerRadius: 8))
+        .background(KitePalette.surface, in: shape)
+        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
         .accessibilityElement(children: .combine)
+    }
+
+    private func hostConnectionColor(_ connection: ConnectionStatus) -> Color {
+        switch connection {
+        case .connected: KitePalette.success
+        case .connecting, .reconnecting, .awaitingTrust: KitePalette.warning
+        case .failed: KitePalette.error
+        case .disconnected: KitePalette.muted
+        }
+    }
+
+    private func hostConnectionTextColor(_ connection: ConnectionStatus) -> Color {
+        switch connection {
+        case .connected: KitePalette.muted
+        case .failed: KitePalette.error
+        case .disconnected, .connecting, .reconnecting, .awaitingTrust: KitePalette.warning
+        }
     }
 
     private func hostCard(_ host: ControlRoomHostSummaryInfo, recommended: Bool) -> some View {
         let display = model.displayHostLabel(for: host.hostId, fallback: ControlRoomUsage.Source(host).name)
         let backendColor = terminalBackendColor(host.terminalBackend)
+        let backendCapsule = host.terminalBackend == .herdrCore ? KiteStatusTone.success.capsule : KiteStatusTone.idle.capsule
+        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let telemetryShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 6) {
                 Circle()
-                    .fill(host.connection == .connected ? SessionIslandStyle.running
-                          : host.connection == .failed ? .red : SessionIslandStyle.mutedText)
+                    .fill(hostConnectionColor(host.connection))
                     .frame(width: 7, height: 7)
                     .accessibilityHidden(true)
-                Text(display).font(.headline).lineLimit(1)
+                Text(display).font(.headline).foregroundStyle(KitePalette.text).lineLimit(1)
                 if recommended {
                     Text(tr("control_room_recommended_badge"))
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Color.black)
-                        .padding(.horizontal, 6)
+                        .foregroundStyle(KitePalette.link)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Color.accentColor, in: Capsule())
+                        .background(KitePalette.selected, in: Capsule())
                 }
                 Spacer(minLength: 4)
                 Text(terminalBackendLabel(host.terminalBackend))
@@ -253,15 +282,15 @@ struct ControlRoomView: View {
                     .foregroundStyle(backendColor)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(backendColor.opacity(0.14), in: Capsule())
+                    .background(backendCapsule, in: Capsule())
                     .accessibilityIdentifier("control-room-backend-\(host.hostId)")
             }
 
             HStack(spacing: 8) {
                 Text(connectionLabel(host.connection))
                     .font(.caption)
-                    .foregroundStyle(host.connection == .connected ? Color.secondary : Color.orange)
-                Text("·").foregroundStyle(.tertiary)
+                    .foregroundStyle(hostConnectionTextColor(host.connection))
+                Text("·").foregroundStyle(KitePalette.muted)
                 Text(String(
                     format: tr("control_room_sessions_summary"),
                     Int(host.activeSessions),
@@ -269,22 +298,22 @@ struct ControlRoomView: View {
                     Int(max(host.blockedSessions, host.pendingActionCount))
                 ))
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(KitePalette.muted)
                 Spacer(minLength: 4)
                 if let score = host.placementScore {
                     Text(String(format: tr("control_room_placement_score"), Int(score)))
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(KitePalette.muted)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(.quaternary.opacity(0.45), in: Capsule())
+                        .background(KitePalette.field, in: Capsule())
                 }
             }
 
             if host.connection == .connected && host.terminalBackend == .none {
                 Text(tr("terminal_backend_none_hint"))
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(KitePalette.muted)
             }
 
             if let telemetry = host.telemetry, telemetry.available {
@@ -295,30 +324,32 @@ struct ControlRoomView: View {
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(memoryPressureColor(telemetry.memoryPressure))
                         if let profile = telemetry.profileLabel, !profile.isEmpty {
-                            Text("·").foregroundStyle(.tertiary)
-                            Text(profile).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            Text("·").foregroundStyle(KitePalette.muted)
+                            Text(profile).font(.caption2).foregroundStyle(KitePalette.muted).lineLimit(1)
                         }
                         if let watts = telemetry.packagePowerWatts {
-                            Text("·").foregroundStyle(.tertiary)
-                            Text(String(format: "%.1f W", watts)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                            Text("·").foregroundStyle(KitePalette.muted)
+                            Text(String(format: "%.1f W", watts)).font(.caption2.monospacedDigit()).foregroundStyle(KitePalette.muted)
                         }
                     }
                     if !chips.isEmpty {
                         Text(chips.joined(separator: " · "))
                             .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(KitePalette.muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 7))
+                .background(KitePalette.toolSurface, in: telemetryShape)
+                .overlay { telemetryShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
             }
 
             HStack(spacing: 8) {
                 Spacer()
                 if host.connection == .disconnected || host.connection == .failed {
                     Button(tr("connect")) { model.connect(host.hostId) }
+                        .buttonStyle(KiteSecondaryButtonStyle(minHeight: 26, horizontalPadding: 10))
                         .disabled(model.busy)
                         .accessibilityLabel(controlRoomFormat("connect_host", display))
                         .accessibilityIdentifier("control-room-connect-\(host.hostId)")
@@ -326,23 +357,24 @@ struct ControlRoomView: View {
                 Button(tr("host_resources")) {
                     openHostResources(WorkspaceHostTarget(id: host.hostId, name: display))
                 }
+                .buttonStyle(KiteSecondaryButtonStyle(minHeight: 26, horizontalPadding: 10))
                 .accessibilityLabel(controlRoomFormat("host_resources", display))
                 .accessibilityIdentifier("control-room-resources-\(host.hostId)")
             }
-            .controlSize(.small)
 
             usageSection(for: host)
         }
-        .padding(10)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(SessionIslandStyle.card, in: RoundedRectangle(cornerRadius: 9))
+        .background(KitePalette.surface, in: cardShape)
+        .overlay { cardShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
         .accessibilityIdentifier("control-room-host-\(host.hostId)")
     }
 
     @ViewBuilder
     private func usageSection(for host: ControlRoomHostSummaryInfo) -> some View {
         if host.providersUsage.isEmpty || host.accountUsageStatus == .unavailable {
-            Text(ControlRoomUsage.Source(host).statusLabel).font(.caption).foregroundStyle(.secondary)
+            Text(ControlRoomUsage.Source(host).statusLabel).font(.caption).foregroundStyle(KitePalette.muted)
         }
 
         ForEach(ControlRoomUsage.services([host])) { service in
@@ -364,5 +396,55 @@ struct ControlRoomView: View {
         } catch {
             failed = true
         }
+    }
+}
+
+private struct ControlRoomTabBar: View {
+    @Binding var selection: ControlRoomTab
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered: ControlRoomTab?
+
+    private static let tabs: [(ControlRoomTab, String)] = [
+        (.usage, "tab_usage"),
+        (.hosts, "tab_hosts")
+    ]
+
+    var body: some View {
+        let trackShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        HStack(spacing: 2) {
+            ForEach(Self.tabs, id: \.0) { value, key in
+                let selected = selection == value
+                let isHovered = hovered == value
+                let pillShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+                let fill: Color = selected ? KitePalette.selected : (isHovered ? KitePalette.filterHover : .clear)
+                Button {
+                    selection = value
+                } label: {
+                    Text(controlRoomText(key))
+                        .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected || isHovered ? KitePalette.text : KitePalette.muted)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: .infinity, minHeight: 24)
+                        .background(fill, in: pillShape)
+                        .contentShape(pillShape)
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .onHover { hovering in
+                    hovered = hovering ? value : (hovered == value ? nil : hovered)
+                }
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(KitePalette.field, in: trackShape)
+        .overlay { trackShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: selection)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(controlRoomText("tabs"))
+        .accessibilityIdentifier("control-room-tabs")
     }
 }

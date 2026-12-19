@@ -56,6 +56,10 @@ struct ChatMarkdown: View, Equatable {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var chatOnUserBubble = false
+}
+
 extension View {
     func chatTextActions(enabled: Bool = true, inspect: @escaping () -> Void = {}, text: @escaping () -> String) -> some View {
         modifier(ChatTextActions(enabled: enabled, inspect: inspect, text: text))
@@ -91,6 +95,7 @@ struct ChatTextSelectionView: View {
     let text: String
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         VStack(spacing: 10) {
             HStack(spacing: 0) {
                 Spacer()
@@ -99,11 +104,13 @@ struct ChatTextSelectionView: View {
                 } label: {
                     Label(chatExtra("copy_all_text"), systemImage: "doc.on.doc")
                 }
+                .buttonStyle(KiteSecondaryButtonStyle())
             }
             ChatSelectableText(text: text)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary).allowsHitTesting(false) }
+                .background(KitePalette.toolSurface, in: shape)
+                .clipShape(shape)
+                .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
         }.padding(16)
     }
 }
@@ -113,11 +120,18 @@ private struct ChatSelectableText: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSTextView.scrollableTextView()
+        scroll.drawsBackground = true
+        scroll.backgroundColor = KitePalette.toolSurfaceNS
         scroll.autohidesScrollers = true
+        scroll.scrollerKnobStyle = .light
         if let textView = scroll.documentView as? NSTextView {
             textView.isEditable = false
             textView.isSelectable = true
             textView.isRichText = false
+            textView.drawsBackground = true
+            textView.backgroundColor = KitePalette.toolSurfaceNS
+            textView.textColor = KitePalette.textNS
+            textView.selectedTextAttributes = [.backgroundColor: KitePalette.selectedNS]
             textView.font = .systemFont(ofSize: NSFont.systemFontSize)
             textView.textContainerInset = NSSize(width: 12, height: 10)
             textView.setAccessibilityLabel(tr("chat_select_text"))
@@ -314,12 +328,16 @@ struct ChatMarkdownDocument {
         result.imageURL = nil
         if result.inlinePresentationIntent?.contains(.code) == true {
             result.font = .system(.callout, design: .monospaced)
-            result.backgroundColor = Color.primary.opacity(0.10)
+            result.foregroundColor = KitePalette.code
+            result.backgroundColor = KitePalette.codeSurface
         }
         if let link = result.link {
             let allowed = allowsAttachmentLinks && link.scheme == "kite-attachment" || isExternalChatLink(link)
             if !interactive || !allowed { result.link = nil }
-            if !interactive && allowed { result.underlineStyle = .single }
+            if allowed {
+                result.foregroundColor = KitePalette.link
+                result.underlineStyle = .single
+            }
         }
         return result
     }
@@ -380,6 +398,7 @@ private struct MarkdownBlocks: View {
 private struct MarkdownBlock: View {
     let block: ChatMarkdownDocument.Block
     let inspect: () -> Void
+    @Environment(\.chatOnUserBubble) private var onUserBubble
 
     var body: some View {
         switch block.kind {
@@ -393,10 +412,12 @@ private struct MarkdownBlock: View {
             list(ordered: false)
         case .blockQuote:
             MarkdownBlocks(blocks: block.children[...], inspect: inspect)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(onUserBubble ? KitePalette.onUserBubble : KitePalette.muted)
                 .padding(.leading, 11)
                 .overlay(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 1).fill(.secondary.opacity(0.45)).frame(width: 3)
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(onUserBubble ? KitePalette.link : KitePalette.outline)
+                        .frame(width: 3)
                 }
         case .codeBlock(let language):
             code(language: language)
@@ -407,7 +428,9 @@ private struct MarkdownBlock: View {
                 MarkdownTable(columns: columns, rows: block.children, precomputedWidths: block.tableColumnWidths)
             }
         case .thematicBreak:
-            Divider()
+            Rectangle()
+                .fill(onUserBubble ? KitePalette.focus : KitePalette.line)
+                .frame(height: 1)
         default:
             MarkdownText(text: block.text)
         }
@@ -420,10 +443,11 @@ private struct MarkdownBlock: View {
                     HStack(alignment: .top, spacing: 7) {
                         if let checked = item.children.first?.taskChecked {
                             Image(systemName: checked ? "checkmark.square.fill" : "square")
-                                .foregroundStyle(checked ? Color.accentColor : .secondary)
+                                .foregroundStyle(checked ? KitePalette.success : (onUserBubble ? KitePalette.onUserBubble : KitePalette.muted))
                                 .accessibilityLabel(tr(checked ? "markdown_task_checked" : "markdown_task_unchecked"))
                         } else {
-                            Text(ordered ? "\(ordinal)." : "•").foregroundStyle(.secondary)
+                            Text(ordered ? "\(ordinal)." : "•")
+                                .foregroundStyle(onUserBubble ? KitePalette.onUserBubble : KitePalette.muted)
                                 .fixedSize().accessibilityHidden(true)
                         }
                         MarkdownBlocks(blocks: item.children[...], inspect: inspect)
@@ -437,30 +461,39 @@ private struct MarkdownBlock: View {
 
     private func code(language: String?) -> some View {
         let literal = String(block.text.characters).trimmingOneTrailingNewline
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 if let language, !language.isEmpty {
-                    Text(verbatim: language).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                    Text(verbatim: language)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(KitePalette.muted)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 0)
                 Button {
                     copyChatText(literal)
                 } label: {
-                    Image(systemName: "doc.on.doc").font(.caption).iconHitArea(24)
+                    Image(systemName: "doc.on.doc").font(.caption)
                 }
-                .buttonStyle(.borderless).disabled(literal.isEmpty)
+                .buttonStyle(KiteIconButtonStyle(hitSize: 24, visualSize: 22, cornerRadius: 6))
+                .disabled(literal.isEmpty)
                 .help(chatExtra("copy_code")).accessibilityLabel(chatExtra("copy_code"))
             }
             .padding(.leading, 10).padding(.trailing, 4).padding(.top, 3)
             ScrollView(.horizontal) {
                 Text(verbatim: literal)
-                    .font(.callout.monospaced()).fixedSize()
+                    .font(.callout.monospaced())
+                    .foregroundStyle(KitePalette.text)
+                    .fixedSize()
                     .lineSpacing(3).padding(.horizontal, 10).padding(.bottom, 10)
             }
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        }.background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .chatTextActions(inspect: inspect) { literal }
+        }
+        .background(KitePalette.toolSurface, in: shape)
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
+        .chatTextActions(inspect: inspect) { literal }
     }
 
     private func headingSize(_ level: Int) -> CGFloat {
@@ -502,6 +535,7 @@ private struct MarkdownTable: View {
     }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         ScrollView(.horizontal) {
             Grid(alignment: .topLeading, horizontalSpacing: 1, verticalSpacing: 1) {
                 ForEach(rows) { row in
@@ -515,13 +549,11 @@ private struct MarkdownTable: View {
                             let alignment = alignment(for: columns[index].alignment)
                             MarkdownText(text: cells[index] ?? AttributedString(" "), alignment: alignment.text)
                                 .font(.callout.weight(header ? .semibold : .regular))
+                                .foregroundStyle(KitePalette.text)
                                 .padding(.vertical, 5).padding(.horizontal, 7)
                                 .frame(width: columnWidths[index], alignment: alignment.frame)
                                 .frame(maxHeight: .infinity, alignment: alignment.frame)
-                                .background {
-                                    Rectangle().fill(Color(nsColor: .textBackgroundColor))
-                                        .overlay { Rectangle().fill(Color.primary.opacity(header ? 0.11 : 0.04)) }
-                                }
+                                .background(header ? KitePalette.surface : KitePalette.toolSurface)
                                 .accessibilityAddTraits(header ? .isHeader : [])
                         }
                     }
@@ -530,10 +562,11 @@ private struct MarkdownTable: View {
             // Let the grid fit its rows while each cell fills its row.
             .fixedSize(horizontal: false, vertical: true)
             .padding(1)
-            .background(Color.primary.opacity(0.15))
+            .background(KitePalette.line)
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
     }
 
     fileprivate static func measureColumnWidths(count: Int, rows: [ChatMarkdownDocument.Block]) -> [CGFloat] {

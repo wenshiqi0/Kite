@@ -34,18 +34,20 @@ struct WorkspaceConversationTitle: View {
                     .frame(maxWidth: .infinity, maxHeight: 92, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     Button(action: copyTitle) {
-                        Image(systemName: "doc.on.doc").iconHitArea()
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 13, weight: .medium))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(KiteIconButtonStyle())
                     .help(tr("session_copy_title"))
                     .accessibilityLabel(tr("session_copy_title"))
                     .accessibilityIdentifier("chat-copy-session-title")
                     Button {
                         inspecting = false
                     } label: {
-                        Image(systemName: "chevron.up").iconHitArea()
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 12, weight: .semibold))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(KiteIconButtonStyle())
                     .help(tr("session_collapse_title"))
                     .accessibilityLabel(tr("session_collapse_title"))
                 }
@@ -69,7 +71,7 @@ struct WorkspaceConversationTitle: View {
     private var fullTitle: some View {
         Text(title)
             .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(SessionIslandStyle.text)
+            .foregroundStyle(KitePalette.text)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
     }
@@ -82,7 +84,7 @@ struct WorkspaceConversationTitle: View {
     private var heading: some View {
         Text(title)
             .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(SessionIslandStyle.text)
+            .foregroundStyle(KitePalette.text)
             .lineLimit(2)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
@@ -165,6 +167,7 @@ struct WorkspaceSessionDeletePage: View {
     let onDeletedSelection: () -> Void
     let onBack: () -> Void
     @State private var operation = WorkspaceManagementOperation()
+    @Environment(\.workspacePageActive) private var active
 
     private var canDelete: Bool {
         !operation.working && !model.busy && target.key.isAvailable(in: model.snapshot)
@@ -172,29 +175,36 @@ struct WorkspaceSessionDeletePage: View {
 
     var body: some View {
         WorkspaceDetailPage(title: tr("delete_session"), subtitle: target.hostName,
-                            backEnabled: !operation.working, onBack: { respond(.cancel) }) {
-            VStack(alignment: .leading, spacing: 12) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(target.title).font(.headline)
-                        Text(tr("delete_session_confirmation")).font(.callout)
-                        if let failure = operation.failure {
-                            Text(failure).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                HStack {
-                    if operation.working { ProgressView().controlSize(.small) }
-                    Spacer()
-                    Button(tr("cancel")) { respond(.cancel) }
-                        .disabled(operation.working)
-                    Button(tr("delete_session"), role: .destructive) { respond(.confirm) }
-                        .disabled(!canDelete)
-                        .accessibilityIdentifier("session-delete-confirm")
+                            backEnabled: !operation.working, fitsContent: true,
+                            onBack: { respond(.cancel) }) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(target.title)
+                    .font(.headline)
+                    .foregroundStyle(KitePalette.text)
+                Text(tr("delete_session_confirmation"))
+                    .font(.callout)
+                    .foregroundStyle(KitePalette.muted)
+                if let failure = operation.failure {
+                    Text(failure)
+                        .font(.callout)
+                        .foregroundStyle(KitePalette.error)
+                        .textSelection(.enabled)
                 }
             }
             .padding(16)
+        } footer: {
+            HStack(spacing: 8) {
+                if operation.working { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(tr("cancel")) { respond(.cancel) }
+                    .buttonStyle(KiteSecondaryButtonStyle())
+                    .keyboardShortcut(active ? .cancelAction : nil)
+                    .disabled(operation.working)
+                Button(tr("delete_session"), role: .destructive) { respond(.confirm) }
+                    .buttonStyle(KiteDestructiveButtonStyle(prominent: true))
+                    .disabled(!canDelete)
+                    .accessibilityIdentifier("session-delete-confirm")
+            }
         }
         .accessibilityIdentifier("workspace-session-delete-page")
     }
@@ -267,12 +277,14 @@ struct WorkspaceTerminalPage: View {
         let state = model.snapshot
         let matches = target.matches(state)
         let output = matches && target.agent != nil ? state?.agentOutput ?? "" : ""
+        let terminalShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         WorkspaceDetailPage(title: tr("terminal_output"), backEnabled: !sending, onBack: onBack) {
             VStack(alignment: .leading, spacing: 10) {
                 if target.agent != nil && matches {
                     HStack(spacing: 6) {
                         ForEach(WorkspaceTerminalKey.allCases) { key in
                             Button(key.label) { send(key) }
+                                .buttonStyle(KiteSecondaryButtonStyle(minHeight: 24, horizontalPadding: 10, cornerRadius: 7))
                                 .accessibilityLabel(key.accessibilityLabel)
                                 .accessibilityIdentifier("terminal-key-\(key.rawValue)")
                         }
@@ -282,13 +294,17 @@ struct WorkspaceTerminalPage: View {
                 ScrollView {
                     Text(output.isEmpty ? tr(matches ? "terminal_output_empty" : "session_action_unavailable") : output)
                         .font(.system(.callout, design: .monospaced))
+                        .foregroundStyle(output.isEmpty ? KitePalette.muted : KitePalette.text)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(12)
                 }
-                .background(SessionIslandStyle.card, in: RoundedRectangle(cornerRadius: 8))
+                .background(KitePalette.toolSurface, in: terminalShape)
+                .overlay { terminalShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
                 .accessibilityIdentifier("workspace-terminal-content")
-                if let failure { Text(failure).font(.callout).foregroundStyle(.orange).textSelection(.enabled) }
+                if let failure {
+                    Text(failure).font(.callout).foregroundStyle(KitePalette.error).textSelection(.enabled)
+                }
             }
             .padding(16)
         }

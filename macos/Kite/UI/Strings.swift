@@ -34,14 +34,14 @@ func sessionStatusLabel(_ status: String, connection: ConnectionStatus) -> Strin
 
 func sessionStatusColor(_ status: String, connection: ConnectionStatus) -> Color {
     guard connection == .connected else {
-        return connection == .failed ? .red : connection == .disconnected ? .gray : .orange
+        return connection == .failed ? KitePalette.error : connection == .disconnected ? KitePalette.muted : KitePalette.warning
     }
     switch status {
-    case "working", "starting": return .cyan
-    case "question", "blocked", "paused": return .orange
-    case "done", "completed": return .green
-    case "failed", "error": return .red
-    default: return .gray
+    case "working", "starting": return KitePalette.running
+    case "question", "blocked", "paused": return KitePalette.warning
+    case "done", "completed": return KitePalette.success
+    case "failed", "error": return KitePalette.error
+    default: return KitePalette.muted
     }
 }
 
@@ -65,9 +65,9 @@ func noticeKindSymbol(_ kind: AgentNoticeKind) -> String {
 
 func noticeKindColor(_ kind: AgentNoticeKind) -> Color {
     switch kind {
-    case .completed: .green
-    case .attention, .question: .orange
-    case .failed: .red
+    case .completed: KitePalette.success
+    case .attention, .question: KitePalette.warning
+    case .failed: KitePalette.error
     }
 }
 
@@ -113,13 +113,13 @@ func desktopAgentStatusColor(
     responsePhase: ResponsePhase
 ) -> Color {
     guard connection == .connected else {
-        return connection == .failed ? .red : connection == .disconnected ? .gray : .orange
+        return connection == .failed ? KitePalette.error : connection == .disconnected ? KitePalette.muted : KitePalette.warning
     }
-    if hasApproval || hasQuestion || sessionStatus == "blocked" || sessionStatus == "question" { return .orange }
-    if sessionStatus == "working" || [.sending, .thinking, .tool, .responding].contains(responsePhase) { return .cyan }
-    if sessionStatus == "done" || sessionStatus == "completed" { return .green }
-    if sessionStatus == "failed" || sessionStatus == "error" { return .red }
-    return .gray
+    if hasApproval || hasQuestion || sessionStatus == "blocked" || sessionStatus == "question" { return KitePalette.warning }
+    if sessionStatus == "working" || [.sending, .thinking, .tool, .responding].contains(responsePhase) { return KitePalette.running }
+    if sessionStatus == "done" || sessionStatus == "completed" { return KitePalette.success }
+    if sessionStatus == "failed" || sessionStatus == "error" { return KitePalette.error }
+    return KitePalette.muted
 }
 
 func formatDesktopHandoffDraft(
@@ -156,8 +156,8 @@ func terminalBackendLabel(_ backend: TerminalBackendKind) -> String {
 
 func terminalBackendColor(_ backend: TerminalBackendKind) -> Color {
     switch backend {
-    case .herdrCore: .green
-    case .none: .mint
+    case .herdrCore: KitePalette.success
+    case .none: KitePalette.muted
     }
 }
 
@@ -172,10 +172,10 @@ func memoryPressureLabel(_ pressure: HostMemoryPressure) -> String {
 
 func memoryPressureColor(_ pressure: HostMemoryPressure) -> Color {
     switch pressure {
-    case .normal: .green
-    case .warning: .orange
-    case .critical: .red
-    case .unknown: .secondary
+    case .normal: KitePalette.success
+    case .warning: KitePalette.warning
+    case .critical: KitePalette.error
+    case .unknown: KitePalette.muted
     }
 }
 
@@ -209,19 +209,19 @@ func delegationPolicyLabel(_ policy: String?, inheritedFromParent: Bool) -> Stri
 
 func delegationPolicyColor(_ policy: String?, inheritedFromParent: Bool) -> Color {
     guard let raw = policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
-        return .secondary
+        return KitePalette.muted
     }
     switch raw {
     case "auto":
-        return inheritedFromParent ? .orange : .orange
+        return KitePalette.warning
     case "isolated_auto":
-        return .mint
+        return KitePalette.running
     case "human_in_the_loop":
-        return .cyan
+        return KitePalette.link
     case "strict":
-        return .secondary
+        return KitePalette.muted
     default:
-        return .secondary
+        return KitePalette.muted
     }
 }
 

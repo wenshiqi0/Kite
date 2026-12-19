@@ -29,7 +29,7 @@ struct AntigravitySwarmOverview: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(swarmFormat("open_tasks_count", live.count))
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(SwarmPalette.accent)
+                                .foregroundStyle(SwarmPalette.running)
                                 .accessibilityAddTraits(.isHeader)
                                 .padding(.bottom, 3)
                             taskRows(live, members: members)
@@ -127,7 +127,8 @@ struct AntigravitySwarmOverview: View {
     }
 
     private func threadDetail(_ thread: SwarmThreadInfo, members: [String: SwarmMemberInfo]) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(thread.title).font(.system(size: 13, weight: .semibold)).accessibilityAddTraits(.isHeader)
@@ -160,7 +161,8 @@ struct AntigravitySwarmOverview: View {
             }
         }
         .padding(10)
-        .background(SwarmPalette.accentSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 9))
+        .background(SwarmPalette.accentSurface, in: shape)
+        .overlay { shape.strokeBorder(SwarmPalette.outline, lineWidth: 1).allowsHitTesting(false) }
         .accessibilityIdentifier("swarm-selected-thread")
     }
 

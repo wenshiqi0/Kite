@@ -5,12 +5,14 @@ struct ComposerEditor: NSViewRepresentable {
     let onEdit: (String) -> Void
     let onSubmit: () -> Void
     var keyboardActive = true
+    var onFocusChange: ((Bool) -> Void)? = nil
 
     func makeNSView(context: Context) -> ComposerScrollView { ComposerScrollView(frame: .zero) }
 
     func updateNSView(_ view: ComposerScrollView, context: Context) {
         view.editor.onEdit = onEdit
         view.editor.onSubmit = onSubmit
+        view.onFocusChange = onFocusChange
         view.editor.applyDraft(text)
         view.editor.setKeyboardActive(keyboardActive)
     }
@@ -25,6 +27,7 @@ final class ComposerScrollView: NSScrollView {
     static let minimumEditorHeight: CGFloat = 54
     static let maximumEditorHeight: CGFloat = 108
     let editor = ComposerTextView(placeholder: tr("message_input"))
+    var onFocusChange: ((Bool) -> Void)?
     private var measurement: (draft: String, width: CGFloat, height: CGFloat)?
     private var editorFocused = false
 
@@ -33,12 +36,10 @@ final class ComposerScrollView: NSScrollView {
         drawsBackground = false
         hasVerticalScroller = true
         autohidesScrollers = true
+        scrollerKnobStyle = .light
+        focusRingType = .none
         automaticallyAdjustsContentInsets = false
         documentView = editor
-        wantsLayer = true
-        layer?.cornerRadius = 9
-        layer?.borderWidth = 1
-        updateBorder()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -67,21 +68,10 @@ final class ComposerScrollView: NSScrollView {
         return height
     }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateBorder()
-    }
-
     func setEditorFocused(_ focused: Bool) {
         guard editorFocused != focused else { return }
         editorFocused = focused
-        updateBorder()
-    }
-
-    private func updateBorder() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.borderColor = (editorFocused ? NSColor.keyboardFocusIndicatorColor : NSColor.separatorColor).cgColor
-        }
+        onFocusChange?(focused)
     }
 
     override func layout() {
@@ -118,16 +108,18 @@ final class ComposerTextView: NSTextView {
         isRichText = false
         allowsUndo = true
         drawsBackground = false
+        focusRingType = .none
         isHorizontallyResizable = false
         isVerticallyResizable = true
         maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         autoresizingMask = [.width]
         self.textContainer?.widthTracksTextView = true
         self.textContainer?.lineFragmentPadding = 0
-        textContainerInset = NSSize(width: 10, height: 7)
+        textContainerInset = NSSize(width: 14, height: 8)
         font = .systemFont(ofSize: NSFont.systemFontSize)
-        textColor = .textColor
-        insertionPointColor = .textColor
+        textColor = KitePalette.textNS
+        insertionPointColor = KitePalette.focusNS
+        selectedTextAttributes = [.backgroundColor: KitePalette.selectedNS]
         setAccessibilityLabel(placeholder)
     }
 
@@ -156,7 +148,7 @@ final class ComposerTextView: NSTextView {
         super.draw(dirtyRect)
         if showsPlaceholder, let font {
             (placeholder as NSString).draw(at: textContainerOrigin, withAttributes: [
-                .font: font, .foregroundColor: NSColor.placeholderTextColor
+                .font: font, .foregroundColor: KitePalette.mutedNS
             ])
         }
     }

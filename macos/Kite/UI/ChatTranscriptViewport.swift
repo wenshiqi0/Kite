@@ -139,6 +139,7 @@ private final class ChatTranscriptControls {
 
 private struct ChatLatestButton: View {
     let controls: ChatTranscriptControls
+    @State private var hovering = false
 
     var body: some View {
         if controls.showJump {
@@ -146,13 +147,20 @@ private struct ChatLatestButton: View {
                 controls.jumpAction?()
             } label: {
                 Image(systemName: "arrow.down")
-                    .font(.callout.weight(.semibold)).foregroundStyle(Color.primary)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(KitePalette.link)
                     .frame(width: 34, height: 34)
-                    .background(Color(nsColor: .controlBackgroundColor), in: Circle())
-                    .overlay { Circle().strokeBorder(Color.primary.opacity(0.24)).allowsHitTesting(false) }
+                    .background(hovering ? KitePalette.surfaceHover : KitePalette.surface, in: Circle())
+                    .overlay {
+                        Circle()
+                            .strokeBorder(hovering ? KitePalette.outline : KitePalette.line, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .onHover { hovering = $0 }
             .help(tr("latest")).accessibilityLabel(tr("latest"))
             .accessibilityIdentifier("chat-latest")
             .padding(.trailing, 14).padding(.bottom, 12)
@@ -173,7 +181,7 @@ private struct ChatTranscriptCellBody<Content: View>: View {
             .frame(width: width > 0 ? width : nil, alignment: .topLeading)
             .frame(maxWidth: width > 0 ? nil : .infinity, alignment: .topLeading)
             .id(rowID)
-            .tint(Color(red: 0.25, green: 0.78, blue: 0.77))
+            .tint(KitePalette.link)
             .environment(\.colorScheme, colorScheme)
             .environment(\.openURL, openURL)
             .environment(\.openChatReadingPage, openChatReadingPage)
@@ -289,6 +297,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
+        scrollView.scrollerKnobStyle = .light
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.verticalScrollElasticity = .allowed
         scrollView.horizontalScrollElasticity = .none

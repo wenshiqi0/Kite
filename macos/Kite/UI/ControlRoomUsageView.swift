@@ -13,7 +13,7 @@ struct ControlRoomUsageView: View {
                 if services.isEmpty {
                     Text(controlRoomText("no_readings"))
                         .font(.callout)
-                        .foregroundStyle(SessionIslandStyle.secondaryText)
+                        .foregroundStyle(KitePalette.muted)
                 }
                 ForEach(services) { service in
                     VStack(alignment: .leading, spacing: 6) {
@@ -21,6 +21,7 @@ struct ControlRoomUsageView: View {
                             HarnessIcon(provider: service.id, size: 17)
                             Text(accountUsageProviderName(service.id))
                                 .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(KitePalette.text)
                                 .accessibilityAddTraits(.isHeader)
                         }
                         ForEach(service.observations) { observation in
@@ -42,10 +43,11 @@ struct ControlRoomUsageView: View {
                             }
                         }
                         .font(.caption)
-                        .foregroundStyle(SessionIslandStyle.secondaryText)
+                        .foregroundStyle(KitePalette.muted)
                         .padding(.top, 4)
                     }
                     .font(.callout)
+                    .foregroundStyle(KitePalette.text)
                     .accessibilityIdentifier("control-room-source-status")
                 }
             }
@@ -65,6 +67,7 @@ struct ControlRoomQuotaRow: View {
     var body: some View {
         let reading = ControlRoomQuotaReading(provider: provider, usage: usage)
         let now = Date.now
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         Group {
             if usage.updatedMs != nil || !usage.buckets.isEmpty || usage.resetCredits != nil || usage.ordinaryUsageAllowed == false
                 || sources.count > 1 {
@@ -81,15 +84,22 @@ struct ControlRoomQuotaRow: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(SessionIslandStyle.card, in: RoundedRectangle(cornerRadius: 8))
+        .background(KitePalette.surface, in: shape)
+        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
     }
 
     private func summary(_ reading: ControlRoomQuotaReading, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let statusColor: Color = if usage.status == .failed {
+            KitePalette.error
+        } else if usage.stale {
+            KitePalette.warning
+        } else {
+            KitePalette.muted
+        }
+        return VStack(alignment: .leading, spacing: 4) {
             summaryHeading(plan: reading.plan)
             if let status = statusText(reading) {
-                Text(status).foregroundStyle(usage.stale || usage.status == .failed
-                                             ? SessionIslandStyle.pending : SessionIslandStyle.secondaryText)
+                Text(status).foregroundStyle(statusColor)
             }
             if !expanded {
                 ViewThatFits(in: .horizontal) {
@@ -111,14 +121,14 @@ struct ControlRoomQuotaRow: View {
     @ViewBuilder
     private func quotaFacts(_ reading: ControlRoomQuotaReading, now: Date) -> some View {
         if let remaining = reading.remainingSummary {
-            Text(remaining).foregroundStyle(usage.stale ? SessionIslandStyle.secondaryText : SessionIslandStyle.text)
+            Text(remaining).foregroundStyle(usage.stale ? KitePalette.muted : KitePalette.text)
         }
         if let balance = reading.balanceSummary {
-            Text(balance).foregroundStyle(SessionIslandStyle.secondaryText)
+            Text(balance).foregroundStyle(KitePalette.muted)
         }
         let timing = [reading.resetSummary(now: now), reading.resetCardsExpiry(now: now)].compactMap { $0 }
         if !timing.isEmpty {
-            Text(timing.joined(separator: " · ")).foregroundStyle(SessionIslandStyle.secondaryText)
+            Text(timing.joined(separator: " · ")).foregroundStyle(KitePalette.muted)
         }
     }
 
@@ -131,13 +141,13 @@ struct ControlRoomQuotaRow: View {
     private func summaryHeading(plan: String?) -> some View {
         let title = HStack(spacing: 6) {
             if sources.isEmpty { HarnessIcon(provider: provider, size: 14) }
-            Text(self.title).font(.callout.weight(.medium))
+            Text(self.title).font(.callout.weight(.medium)).foregroundStyle(KitePalette.text)
         }
         let tokens = [accountLabel, plan].compactMap { $0 }.filter { !$0.isEmpty }
         if tokens.isEmpty {
             title.lineLimit(expanded ? nil : 1)
         } else {
-            let metadata = Text(tokens.joined(separator: " · ")).foregroundStyle(SessionIslandStyle.secondaryText)
+            let metadata = Text(tokens.joined(separator: " · ")).foregroundStyle(KitePalette.muted)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 6) {
                     title.fixedSize()
@@ -172,38 +182,39 @@ struct ControlRoomQuotaRow: View {
     private func details(_ reading: ControlRoomQuotaReading, now: Date) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             if reading.isClaudePlanOnly, usage.stale {
-                Text(tr("usage_claude_plan_only")).foregroundStyle(.secondary)
+                Text(tr("usage_claude_plan_only")).foregroundStyle(KitePalette.muted)
             }
             if usage.ordinaryUsageAllowed == false {
-                Text(controlRoomText("included_unavailable")).foregroundStyle(.orange)
+                Text(controlRoomText("included_unavailable")).foregroundStyle(KitePalette.warning)
             }
             ForEach(Array(usage.buckets.enumerated()), id: \.offset) { _, bucket in
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(reading.bucketTitle(bucket)).fontWeight(.medium)
+                    Text(reading.bucketTitle(bucket)).fontWeight(.medium).foregroundStyle(KitePalette.text)
                     ForEach(Array([bucket.primary, bucket.secondary].compactMap { $0 }.enumerated()), id: \.offset) { _, window in
                         let remaining = min(window.remainingPercent, 100)
                         Text(String(format: tr(usage.stale ? "usage_window_previous" : "usage_window_detail"),
                                     reading.windowTitle(window), remaining, 100 - remaining))
+                            .foregroundStyle(KitePalette.text)
                         ProgressView(value: Double(remaining), total: 100)
-                            .tint(usage.stale ? .secondary : .accentColor)
+                            .tint(usage.stale ? KitePalette.muted : KitePalette.link)
                             .accessibilityHidden(true)
                         if let reset = window.resetsAt, reset > 0 {
                             Text(String(format: tr("usage_resets"), reading.dateLabel(reset)))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(KitePalette.muted)
                         }
                     }
                     if let credits = bucket.credits {
-                        Text(reading.creditBalance(credits)).foregroundStyle(.secondary)
+                        Text(reading.creditBalance(credits)).foregroundStyle(KitePalette.muted)
                     }
-                    if bucket.limitReached { Text(tr("usage_limit_reached")).foregroundStyle(.orange) }
-                    if bucket.spendControlReached { Text(tr("usage_spend_limit")).foregroundStyle(.orange) }
+                    if bucket.limitReached { Text(tr("usage_limit_reached")).foregroundStyle(KitePalette.warning) }
+                    if bucket.spendControlReached { Text(tr("usage_spend_limit")).foregroundStyle(KitePalette.warning) }
                 }
             }
-            if let count = reading.resetCardsBalance { Text(count) }
-            if let expiry = reading.resetCardsExpiry(now: now) { Text(expiry).foregroundStyle(.secondary) }
+            if let count = reading.resetCardsBalance { Text(count).foregroundStyle(KitePalette.text) }
+            if let expiry = reading.resetCardsExpiry(now: now) { Text(expiry).foregroundStyle(KitePalette.muted) }
             if let updated = usage.updatedMs {
                 Text(String(format: tr("usage_updated"), reading.dateLabel(updated / 1000)))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(KitePalette.muted)
             }
         }
         .font(.caption)

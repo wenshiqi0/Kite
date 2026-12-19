@@ -8,9 +8,14 @@ struct ChatPane: View {
     var body: some View {
         VStack(spacing: 0) {
             ChatTranscriptSection(model: model, openDesktop: openDesktop, keyboardActive: keyboardActive)
-            Divider()
+            Rectangle()
+                .fill(KitePalette.line)
+                .frame(height: 1)
             ChatComposer(model: model, keyboardActive: keyboardActive)
-        }.background(Color(nsColor: .textBackgroundColor))
+                .background(KitePalette.surface)
+        }
+        .foregroundStyle(KitePalette.text)
+        .background(KitePalette.background)
     }
 }
 
@@ -59,6 +64,8 @@ private struct ChatTranscriptSection: View {
         ChatTranscriptViewport(
             scope: ChatTranscriptScope(host: destination.host, conversation: destination.conversation),
             rows: rows,
+            contentInset: 12,
+            rowSpacing: 8,
             keyboardActive: keyboardActive,
             scrollToID: model.questionReopenTarget.map { Row.ID.request($0) },
             didScrollToID: { id in
@@ -70,9 +77,9 @@ private struct ChatTranscriptSection: View {
             switch row {
             case .empty(let waiting, let loading):
                 VStack(spacing: 10) {
-                    if loading { ProgressView().controlSize(.small) }
+                    if loading { ProgressView().controlSize(.small).tint(KitePalette.running) }
                     Text(tr(waiting ? "history_waiting" : "chat_no_messages"))
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.callout).foregroundStyle(KitePalette.muted)
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 24)
             case .entry(let entry, let entryContext, let working, let streaming, let canOpenDesktop):
@@ -88,6 +95,7 @@ private struct ChatTranscriptSection: View {
                 )
             case .retryHistory:
                 Button(tr("retry_history")) { model.command { try await $0.retryHistory() } }
+                    .buttonStyle(KiteSecondaryButtonStyle())
             case .approval(let approval, let target):
                 ApprovalCard(model: model, approval: approval, target: target)
             case .question(let question, let target):
@@ -96,14 +104,17 @@ private struct ChatTranscriptSection: View {
                 ChatTurnFailure(details: details)
             case .phase(let phase):
                 HStack(spacing: 8) {
-                    if phase != .waiting { ProgressView().controlSize(.small) }
-                    Text(phaseLabel(phase)).font(.caption).foregroundStyle(.secondary)
+                    if phase != .waiting { ProgressView().controlSize(.small).tint(KitePalette.running) }
+                    Text(phaseLabel(phase))
+                        .font(.caption)
+                        .foregroundStyle(phase == .waiting ? KitePalette.warning : KitePalette.running)
                 }
             }
         }
         .overlay(alignment: .topTrailing) {
             if pane.historyLoading, !entries.isEmpty {
                 ProgressView().controlSize(.small)
+                    .tint(KitePalette.running)
                     .padding(10)
                     .allowsHitTesting(false)
             }
@@ -172,6 +183,27 @@ private struct ChatTranscriptSection: View {
     }
 }
 
+private struct KiteWarningCardModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        content
+            .padding(.leading, 3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(KitePalette.surface)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(KitePalette.warning)
+                    .frame(width: 3)
+                    .allowsHitTesting(false)
+            }
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(KitePalette.warningBorder, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
 struct ApprovalCard: View {
     let model: ClientModel
     let approval: ApprovalInfo
@@ -180,41 +212,58 @@ struct ApprovalCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label(tr("approval_required"), systemImage: "hand.raised").fontWeight(.medium).foregroundStyle(.orange)
+                Label(tr("approval_required"), systemImage: "hand.raised")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(KitePalette.warning)
                 Spacer()
-                if model.chatAction == .approving { ProgressView().controlSize(.small) }
+                if model.chatAction == .approving {
+                    ProgressView().controlSize(.small).tint(KitePalette.running)
+                }
             }
             ViewThatFits(in: .vertical) {
                 details.fixedSize(horizontal: false, vertical: true)
                 ScrollView { details }
             }.frame(maxHeight: 240)
             if approval.id.hasPrefix("rpc-") {
-                Text(tr("chat_approval_once_hint")).font(.caption).foregroundStyle(.secondary)
+                Text(tr("chat_approval_once_hint")).font(.caption).foregroundStyle(KitePalette.muted)
             }
             ViewThatFits(in: .horizontal) {
-                HStack { choices }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading) { choices }
+                HStack(spacing: 8) { choices }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 8) { choices }
             }.disabled(!model.canRespond(to: approval, for: target))
-        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+        }
+        .padding(16)
+        .modifier(KiteWarningCardModifier())
     }
 
     private var details: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let commandShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return VStack(alignment: .leading, spacing: 8) {
             if let operation = approval.operation {
-                Text(operationLabel(operation)).font(.callout.weight(.semibold))
+                Text(operationLabel(operation))
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(KitePalette.text)
             }
             if approval.command == nil && (approval.operation == nil || approval.details.isEmpty) && !approval.prompt.isEmpty {
-                Text(approval.prompt).font(.callout)
+                Text(approval.prompt)
+                    .font(.callout)
+                    .foregroundStyle(KitePalette.text)
                     .chatTextActions { approval.prompt }
             } else if let explanation = approval.explanation, !explanation.isEmpty {
                 ChatMarkdown(source: explanation)
             }
             if let command = approval.command, !command.isEmpty {
-                Text(command).font(.callout.monospaced())
+                Text(command)
+                    .font(.callout.monospaced())
+                    .foregroundStyle(KitePalette.text)
                     .chatTextActions { command }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                    .padding(8)
+                    .background(KitePalette.toolSurface, in: commandShape)
+                    .overlay {
+                        commandShape.strokeBorder(KitePalette.line, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
             }
             if let cwd = approval.workingDirectory, !cwd.isEmpty { detail(tr("chat_approval_directory"), value: cwd) }
             ForEach(Array(approval.details.enumerated()), id: \.offset) { _, argument in
@@ -225,21 +274,76 @@ struct ApprovalCard: View {
 
     private func detail(_ title: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.callout.monospaced())
+            Text(title).font(.caption).foregroundStyle(KitePalette.muted)
+            Text(value).font(.callout.monospaced()).foregroundStyle(KitePalette.text)
                 .chatTextActions { value }
         }
     }
 
+    private enum ApprovalChoiceRole {
+        case primary, destructive, secondary
+    }
+
     private var choices: some View {
         ForEach(Array(approval.choices.enumerated()), id: \.offset) { index, choice in
-            Button {
-                model.respond(to: approval, choice: index, for: target)
-            } label: {
-                Text(choiceLabel(choice.label)).fixedSize(horizontal: false, vertical: true)
-            }
-            .accessibilityIdentifier("chat-approval-choice-\(index)")
+            choiceButton(choice, index: index, role: choiceRole(at: index))
         }
+    }
+
+    @ViewBuilder
+    private func choiceButton(_ choice: ApprovalChoice, index: Int, role: ApprovalChoiceRole) -> some View {
+        let button = Button {
+            model.respond(to: approval, choice: index, for: target)
+        } label: {
+            Text(choiceLabel(choice.label)).fixedSize(horizontal: false, vertical: true)
+        }
+        switch role {
+        case .primary:
+            button.buttonStyle(KitePrimaryButtonStyle())
+                .accessibilityIdentifier("chat-approval-choice-\(index)")
+        case .destructive:
+            button.buttonStyle(KiteDestructiveButtonStyle())
+                .accessibilityIdentifier("chat-approval-choice-\(index)")
+        case .secondary:
+            button.buttonStyle(KiteSecondaryButtonStyle())
+                .accessibilityIdentifier("chat-approval-choice-\(index)")
+        }
+    }
+
+    private func choiceRole(at index: Int) -> ApprovalChoiceRole {
+        let normalized = approval.choices[index].label
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if normalized == "no"
+            || normalized.contains("deny")
+            || normalized.contains("reject")
+            || normalized.contains("decline")
+            || normalized.contains("拒绝") {
+            return .destructive
+        }
+        let isPrimaryAllow = normalized == "yes"
+            || normalized == "allow"
+            || normalized == "approve"
+            || normalized == "allow once"
+            || normalized == "允许"
+            || normalized == "允许一次"
+            || normalized == "批准"
+        if isPrimaryAllow {
+            return .primary
+        }
+        let isAnyAllow = normalized.contains("allow")
+            || normalized.contains("approve")
+            || normalized.contains("允许")
+            || normalized.contains("批准")
+        if isAnyAllow {
+            let hasEarlierAllow = approval.choices[..<index].contains { prior in
+                let text = prior.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return text == "yes" || text.contains("allow") || text.contains("approve")
+                    || text.contains("允许") || text.contains("批准")
+            }
+            return hasEarlierAllow ? .secondary : .primary
+        }
+        return .secondary
     }
 
     private func choiceLabel(_ label: String) -> String {
@@ -279,57 +383,72 @@ struct QuestionCard: View {
             let field = question.fields[page]
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Label(tr("question_required"), systemImage: "questionmark.bubble").fontWeight(.medium)
+                    Label(tr("question_required"), systemImage: "questionmark.bubble")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(KitePalette.warning)
                     Spacer()
                     if draft.expanded {
                         if last > 0 {
                             Text(String(format: tr("chat_question_progress"), page + 1, question.fields.count))
-                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                .font(.caption).monospacedDigit().foregroundStyle(KitePalette.muted)
                         }
                         Button(tr("chat_answer_later")) {
                             editingAnswer = false
                             model.dismissQuestion(request)
-                        }.buttonStyle(.link).accessibilityIdentifier("chat-answer-later")
+                        }
+                        .buttonStyle(.link)
+                        .foregroundStyle(KitePalette.link)
+                        .accessibilityIdentifier("chat-answer-later")
                     } else {
-                        Button(tr("chat_go_answer")) { model.reopenQuestion(request) }.buttonStyle(.link)
+                        Button(tr("chat_go_answer")) { model.reopenQuestion(request) }
+                            .buttonStyle(.link)
+                            .foregroundStyle(KitePalette.link)
                     }
                 }
                 if draft.expanded {
                     Text(tr(question.blocking ? "chat_question_blocking_hint" : "chat_question_async_hint"))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(KitePalette.muted)
                     ViewThatFits(in: .vertical) {
                         answerField(field, draft: draft).fixedSize(horizontal: false, vertical: true)
                         ScrollView { answerField(field, draft: draft) }
                     }.frame(maxHeight: 220).id(field.id)
                         .disabled(!model.canAnswer(request))
-                    HStack {
+                    HStack(spacing: 8) {
                         if page > 0 {
                             Button(tr("chat_question_previous")) {
                                 editingAnswer = false
                                 model.editQuestion(request) { $0.page = page - 1 }
-                            }.disabled(!model.canAnswer(request))
+                            }
+                            .buttonStyle(KiteSecondaryButtonStyle())
+                            .disabled(!model.canAnswer(request))
                         }
                         Spacer()
-                        if model.chatAction == .answering { ProgressView().controlSize(.small) }
+                        if model.chatAction == .answering {
+                            ProgressView().controlSize(.small).tint(KitePalette.running)
+                        }
                         let fieldsToCheck = page == last ? question.fields : [field]
                         Button(tr(page == last ? "submit_answer" : "chat_question_next")) {
                             editingAnswer = false
                             if page == last { model.answerQuestion(question, for: request) }
                             else { model.editQuestion(request) { $0.page = page + 1 } }
-                        }.buttonStyle(.borderedProminent)
-                            .disabled(!model.canAnswer(request) || fieldsToCheck.contains { draft.value(for: $0).isEmpty })
-                            .accessibilityIdentifier(page == last ? "chat-submit-answer" : "chat-next-question")
+                        }
+                        .buttonStyle(KitePrimaryButtonStyle())
+                        .disabled(!model.canAnswer(request) || fieldsToCheck.contains { draft.value(for: $0).isEmpty })
+                        .accessibilityIdentifier(page == last ? "chat-submit-answer" : "chat-next-question")
                     }
                 }
-            }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                .background(.cyan.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+            }
+            .padding(14)
+            .modifier(KiteWarningCardModifier())
         }
     }
 
     private func answerField(_ field: QuestionFieldInfo, draft: ChatQuestionDraft) -> some View {
         let answer = draft.answers[field.id] ?? ChatQuestionAnswerDraft()
+        let optionShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let secretShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return VStack(alignment: .leading, spacing: 8) {
-            if !field.header.isEmpty { Text(field.header).font(.caption).foregroundStyle(.secondary) }
+            if !field.header.isEmpty { Text(field.header).font(.caption).foregroundStyle(KitePalette.muted) }
             ChatMarkdown(source: field.text)
             ForEach(Array(field.options.enumerated()), id: \.offset) { _, option in
                 let selected = answer.selected.contains(option.label)
@@ -340,17 +459,26 @@ struct QuestionCard: View {
                 } label: {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: selectionSymbol(selected, multiSelect: field.multiSelect))
+                            .foregroundStyle(selected ? KitePalette.link : KitePalette.muted)
                         VStack(alignment: .leading, spacing: 3) {
                             ChatMarkdownLabel(source: option.label)
+                                .foregroundStyle(KitePalette.text)
                             if !option.description.isEmpty {
-                                ChatMarkdownLabel(source: option.description).font(.caption).foregroundStyle(.secondary)
+                                ChatMarkdownLabel(source: option.description)
+                                    .font(.caption)
+                                    .foregroundStyle(KitePalette.muted)
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.padding(7).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                    .background(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.04),
-                                in: RoundedRectangle(cornerRadius: 6))
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    }.padding(8).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .background(selected ? KitePalette.selected : KitePalette.field, in: optionShape)
+                .overlay {
+                    optionShape.strokeBorder(selected ? KitePalette.focus : KitePalette.line, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
             if field.options.isEmpty || field.allowOther {
                 let value = Binding(
@@ -362,8 +490,29 @@ struct QuestionCard: View {
                     }
                 )
                 let title = tr(field.options.isEmpty ? "answer" : "chat_question_custom")
-                if field.secret { SecureField(title, text: value).focused($editingAnswer) }
-                else { TextField(title, text: value, axis: .vertical).lineLimit(1...4).focused($editingAnswer) }
+                if field.secret {
+                    SecureField(title, text: value)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .foregroundStyle(KitePalette.text)
+                        .focused($editingAnswer)
+                        .focusEffectDisabled()
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .frame(minHeight: 28)
+                        .background(KitePalette.field, in: secretShape)
+                        .overlay {
+                            secretShape.strokeBorder(
+                                editingAnswer ? KitePalette.focus : KitePalette.outline,
+                                lineWidth: editingAnswer ? 1.5 : 1
+                            ).allowsHitTesting(false)
+                        }
+                } else {
+                    TextField(title, text: value, axis: .vertical)
+                        .lineLimit(1...4)
+                        .focused($editingAnswer)
+                        .textFieldStyle(KiteTextFieldStyle(focused: editingAnswer))
+                }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -378,6 +527,7 @@ struct SkillPicker: View {
     let model: ClientModel
     let target: Destination
     @State private var search = ""
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         if model.destination == target, let skills = model.snapshot?.composer.skills {
@@ -387,25 +537,46 @@ struct SkillPicker: View {
                     || skill.description.localizedCaseInsensitiveContains(query)
             }
             let selectedPaths = Set(skills.selected.map(\.path))
+            let searchShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                    TextField(tr("search_skills"), text: $search).textFieldStyle(.plain)
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(KitePalette.muted)
+                        .accessibilityHidden(true)
+                    TextField(tr("search_skills"), text: $search)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .foregroundStyle(KitePalette.text)
+                        .focused($searchFocused)
+                        .focusEffectDisabled()
                         .accessibilityIdentifier("chat-skill-search")
                     if !search.isEmpty {
                         Button {
                             search = ""
                         } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }.buttonStyle(.plain).accessibilityLabel(chatExtra("clear_search"))
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(KitePalette.muted)
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .accessibilityLabel(chatExtra("clear_search"))
                     }
-                    if skills.loading { ProgressView().controlSize(.small) }
+                    if skills.loading { ProgressView().controlSize(.small).tint(KitePalette.running) }
                 }
-                .padding(.horizontal, 10).padding(.vertical, 8)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(KitePalette.field, in: searchShape)
+                .overlay {
+                    searchShape.strokeBorder(
+                        searchFocused ? KitePalette.focus : KitePalette.outline,
+                        lineWidth: searchFocused ? 1.5 : 1
+                    ).allowsHitTesting(false)
+                }
                 if matches.isEmpty && !skills.loading {
                     Text(chatExtra(query.isEmpty ? "skills_empty" : "skills_no_match"))
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.callout).foregroundStyle(KitePalette.muted)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
@@ -417,27 +588,44 @@ struct SkillPicker: View {
                                 } label: {
                                     HStack(alignment: .firstTextBaseline, spacing: 10) {
                                         VStack(alignment: .leading, spacing: 4) {
-                                            Text(skill.displayName ?? skill.name).font(.callout.weight(.medium))
+                                            Text(skill.displayName ?? skill.name)
+                                                .font(.callout.weight(.medium))
+                                                .foregroundStyle(KitePalette.text)
                                             Text(skill.shortDescription ?? skill.description)
-                                                .font(.caption).foregroundStyle(.secondary)
+                                                .font(.caption)
+                                                .foregroundStyle(KitePalette.muted)
                                         }
                                         Spacer(minLength: 8)
                                         if selected {
-                                            Image(systemName: "checkmark").foregroundStyle(.tint).accessibilityHidden(true)
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(KitePalette.link)
+                                                .accessibilityHidden(true)
                                         }
                                     }
                                     .padding(.horizontal, 8).padding(.vertical, 9)
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        selected ? KitePalette.selected : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
                                     .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain).disabled(!model.canChooseSkills)
+                                .buttonStyle(.plain)
+                                .focusEffectDisabled()
+                                .disabled(!model.canChooseSkills)
                                 .accessibilityAddTraits(selected ? .isSelected : [])
-                                Divider().padding(.horizontal, 8)
+                                Rectangle()
+                                    .fill(KitePalette.line)
+                                    .frame(height: 1)
+                                    .padding(.horizontal, 8)
                             }
                         }
                     }.scrollBounceBehavior(.basedOnSize)
                 }
-            }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            .foregroundStyle(KitePalette.text)
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 }
@@ -484,54 +672,62 @@ struct AccountUsageDetails: View {
     let usage: AccountUsageInfo
     let provider: String?
     var body: some View {
+        let cardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(alignment: .leading, spacing: 10) {
             if usage.status == .failed || usage.stale {
                 Text(tr(usage.updatedMs == nil ? "usage_failed" : "usage_stale"))
-                    .font(.caption).foregroundStyle(.orange)
+                    .font(.caption)
+                    .foregroundStyle(usage.status == .failed && usage.updatedMs == nil ? KitePalette.error : KitePalette.warning)
             }
             if usage.status == .unavailable {
-                Text(tr(unavailableKey)).font(.caption).foregroundStyle(.secondary)
+                Text(tr(unavailableKey)).font(.caption).foregroundStyle(KitePalette.muted)
             }
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(Array(usage.buckets.enumerated()), id: \.offset) { _, bucket in
                     VStack(alignment: .leading, spacing: 6) {
                         Text(bucket.name?.isEmpty == false ? bucket.name! : (bucket.id.isEmpty ? accountUsageProviderName(provider ?? "codex") : bucket.id))
                             .font(.subheadline.weight(.medium))
+                            .foregroundStyle(KitePalette.text)
                         ForEach(Array([bucket.primary, bucket.secondary].compactMap { $0 }.enumerated()), id: \.offset) { _, window in
                             let remaining = min(window.remainingPercent, 100)
                             let used = 100 - remaining
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(String(format: tr(usage.stale ? "usage_window_previous" : "usage_window_detail"), usageWindowLabel(window.durationMins), remaining, used))
                                     .font(.caption)
+                                    .foregroundStyle(KitePalette.text)
                                 ProgressView(value: Double(remaining), total: 100)
-                                    .tint(usage.stale ? .secondary : .accentColor)
+                                    .tint(usage.stale ? KitePalette.muted : KitePalette.link)
                                 if let resetsAt = window.resetsAt, resetsAt > 0 {
                                     let date = Date(timeIntervalSince1970: TimeInterval(resetsAt))
                                     Text(String(format: tr("usage_resets"), date.formatted(date: .abbreviated, time: .shortened)))
-                                        .font(.caption2).foregroundStyle(.secondary)
+                                        .font(.caption2).foregroundStyle(KitePalette.muted)
                                 }
                             }
                         }
                         if bucket.limitReached {
-                            Text(tr("usage_limit_reached")).font(.caption).foregroundStyle(.orange)
+                            Text(tr("usage_limit_reached")).font(.caption).foregroundStyle(KitePalette.warning)
                         }
                         if bucket.spendControlReached {
-                            Text(tr("usage_spend_limit")).font(.caption).foregroundStyle(.orange)
+                            Text(tr("usage_spend_limit")).font(.caption).foregroundStyle(KitePalette.warning)
                         }
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                    .background(KitePalette.toolSurface, in: cardShape)
+                    .overlay {
+                        cardShape.strokeBorder(KitePalette.line, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
                 }
             }
             if let credits = usage.resetCredits {
                 Text(String(format: tr("usage_reset_cards"), credits.availableCount))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(KitePalette.muted)
             }
             if let updatedMs = usage.updatedMs {
                 let date = Date(timeIntervalSince1970: TimeInterval(updatedMs) / 1000)
                 Text(String(format: tr("usage_updated"), date.formatted(date: .omitted, time: .shortened)))
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(KitePalette.muted)
             }
         }
     }

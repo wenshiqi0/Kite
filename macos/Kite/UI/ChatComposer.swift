@@ -4,61 +4,83 @@ struct ChatComposer: View {
     @Bindable var model: ClientModel
     var keyboardActive = true
     @Environment(\.openChatReadingPage) private var openPage
+    @FocusState private var interruptFocused: Bool
+    @State private var editorFocused = false
 
     var body: some View {
         let target = model.destination
         let scope = ChatTranscriptScope(host: target.host, conversation: target.conversation)
         let provider = model.composerProvider
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             if let session = model.sessionNeedingResume {
                 resumeControls(session, for: target)
             } else if let issue = model.composerIssue, issue != "disconnected" {
                 HStack {
-                    Text(tr(issue)).font(.caption).foregroundStyle(.secondary)
+                    Text(tr(issue)).font(.caption).foregroundStyle(KitePalette.muted)
                     if issue == "chat_backend_unavailable" {
                         Button(tr("retry")) {
                             guard model.destination == target else { return }
                             model.command { try await $0.reloadComposer() }
-                        }.buttonStyle(.link)
+                        }
+                        .buttonStyle(.link)
+                        .foregroundStyle(KitePalette.link)
                     }
                 }
             }
             if let notice = model.handoffNotice {
                 HStack(spacing: 6) {
-                    Image(systemName: "display").foregroundStyle(.secondary)
-                    Text(notice).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Image(systemName: "display").foregroundStyle(KitePalette.muted)
+                    Text(notice).font(.caption).foregroundStyle(KitePalette.muted).lineLimit(2)
                     Spacer(minLength: 4)
-                    Button { model.dismissHandoffNotice() } label: { Image(systemName: "xmark") }
-                        .buttonStyle(.plain).font(.caption2).foregroundStyle(.secondary)
+                    Button { model.dismissHandoffNotice() } label: { Image(systemName: "xmark").font(.caption2) }
+                        .buttonStyle(KiteIconButtonStyle(hitSize: 24, visualSize: 20, cornerRadius: 6))
                         .accessibilityLabel(tr("dismiss_error"))
                 }
             }
             if let question = model.snapshot?.question, !question.fields.isEmpty {
                 let request = ChatRequestTarget(destination: target, request: question.id)
-                HStack {
-                    Label(tr("question_required"), systemImage: "questionmark.bubble").font(.caption)
+                HStack(spacing: 6) {
+                    Image(systemName: "questionmark.bubble")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(KitePalette.warning)
+                        .accessibilityHidden(true)
+                    Text(tr("question_required"))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(KitePalette.text)
                     Spacer()
                     Button(tr("chat_go_answer")) { model.reopenQuestion(request) }
-                        .buttonStyle(.link).accessibilityIdentifier("chat-go-answer")
+                        .buttonStyle(.link)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(KitePalette.link)
+                        .accessibilityIdentifier("chat-go-answer")
                 }
             }
             if let composer = model.snapshot?.composer, target.agent != nil {
                 drafts(composer, for: target)
             }
+            let editorShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
             ComposerEditor(text: model.draft, onEdit: { text in
                 guard model.destination.host == scope.host, model.destination.conversation == scope.conversation else { return }
                 model.draft = text
             }, onSubmit: {
                 guard model.destination.host == scope.host, model.destination.conversation == scope.conversation else { return }
                 send(for: model.destination)
-            }, keyboardActive: keyboardActive)
+            }, keyboardActive: keyboardActive, onFocusChange: { focused in
+                editorFocused = focused
+            })
                 .id(scope)
                 .frame(maxWidth: .infinity)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
-                .clipShape(RoundedRectangle(cornerRadius: 9))
+                .background(KitePalette.field, in: editorShape)
+                .clipShape(editorShape)
+                .overlay {
+                    editorShape.strokeBorder(
+                        editorFocused ? KitePalette.focus : KitePalette.outline,
+                        lineWidth: editorFocused ? 1.5 : 1
+                    ).allowsHitTesting(false)
+                }
             HStack(spacing: 4) {
                 if provider?.attachments == true || provider?.skills == true {
-                    Menu {
+                    ComposerAddMenu {
                         if provider?.attachments == true {
                             Button(tr("attach_file")) { chooseFiles(for: target) }.disabled(!model.canAddAttachment)
                         }
@@ -72,44 +94,65 @@ struct ChatComposer: View {
                                 })
                             }.disabled(!model.canChooseSkills)
                         }
-                    } label: { IconMenuLabel.addToMessage }
-                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                        .help(tr("add_to_message")).accessibilityLabel(tr("add_to_message"))
+                    }
                 }
                 if target.agent != nil,
                    provider?.models != false || provider?.usage == true || model.snapshot?.composer.settings.isEmpty == false {
                     Button {
                         guard keyboardActive, model.destination == target else { return }
-                        openPage(ChatReadingPage(title: tr("session_options")) {
+                        openPage(ChatReadingPage(
+                            title: tr("session_options"),
+                            fitsContent: true,
+                            fitRange: 220...560,
+                            accessory: AnyView(ChatSessionOptionsAccessory(model: model, target: target, page: nil))
+                        ) {
                             ChatSessionOptions(model: model, target: target)
                         })
-                    } label: { Image(systemName: "slider.horizontal.3").font(.title3).iconHitArea() }
-                        .buttonStyle(.borderless)
-                        .help(tr("session_options")).accessibilityLabel(tr("session_options"))
-                        .accessibilityValue(model.snapshot?.composer.model ?? "")
-                        .accessibilityIdentifier("chat-session-options")
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                    .buttonStyle(KiteIconButtonStyle())
+                    .help(tr("session_options")).accessibilityLabel(tr("session_options"))
+                    .accessibilityValue(model.snapshot?.composer.model ?? "")
+                    .accessibilityIdentifier("chat-session-options")
                 }
-                if model.editingComposerDraft { ProgressView().controlSize(.small) }
+                if model.editingComposerDraft { ProgressView().controlSize(.small).tint(KitePalette.running) }
                 Spacer()
                 if model.showsInterrupt {
                     Button { model.interrupt(for: target) } label: {
-                        actionIcon("stop.fill", busy: model.chatAction == .interrupting)
+                        ChatInterruptButtonLabel(busy: model.chatAction == .interrupting)
                     }
-                    .buttonStyle(.borderedProminent).disabled(!model.canInterrupt)
+                    .buttonStyle(.plain)
+                    .focused($interruptFocused)
+                    .focusEffectDisabled()
+                    .kiteFocusRing(active: interruptFocused && model.canInterrupt, cornerRadius: 18, lineWidth: 2, inset: -2)
+                    .disabled(!model.canInterrupt)
                     .help(tr("chat_interrupt")).accessibilityLabel(tr("chat_interrupt"))
                     .accessibilityIdentifier("chat-interrupt")
                 } else {
                     Button { send(for: target) } label: {
-                        actionIcon("arrow.up", busy: model.chatAction == .sending)
+                        if model.chatAction == .sending {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(KitePalette.onAction)
+                                .frame(width: 36, height: 36)
+                                .background(KitePalette.action, in: Circle())
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 15, weight: .semibold))
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(KiteSendButtonStyle())
                     .keyboardShortcut(keyboardActive ? KeyboardShortcut(.return, modifiers: .command) : nil)
                     .help(tr("send_shortcut")).accessibilityLabel(tr("send")).accessibilityHint(tr("send_shortcut"))
                     .accessibilityIdentifier("chat-send").disabled(!model.canSend)
                 }
             }
-        }.padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 5)
-            .disabled(!keyboardActive)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .disabled(!keyboardActive)
     }
 
     private func send(for target: Destination) {
@@ -119,24 +162,18 @@ struct ChatComposer: View {
         model.send(for: target)
     }
 
-    private func actionIcon(_ symbol: String, busy: Bool) -> some View {
-        Group {
-            if busy { ProgressView().controlSize(.small) }
-            else { Image(systemName: symbol).font(.body.weight(.semibold)) }
-        }.iconHitArea()
-    }
-
     private func resumeControls(_ session: SessionInfo, for target: Destination) -> some View {
         let action = session.archived ? "chat_restore_and_continue" :
             session.provider == "claude" && !session.recorded ? "chat_connect_claude" : "chat_continue_session"
         let status = session.archived ? "chat_session_archived" :
             session.provider == "claude" && !session.recorded ? "chat_claude_not_connected" : "chat_session_not_running"
-        return HStack {
+        return HStack(spacing: 8) {
             Text(tr(model.connected && !model.resumeProviderAvailable ? "chat_provider_unavailable" : status))
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(KitePalette.muted)
             Spacer()
-            if model.chatAction == .resuming { ProgressView().controlSize(.small) }
+            if model.chatAction == .resuming { ProgressView().controlSize(.small).tint(KitePalette.running) }
             Button(tr(action)) { model.resumeSession(session, for: target) }
+                .buttonStyle(KitePrimaryButtonStyle())
                 .disabled(!model.canResumeSession).accessibilityIdentifier("chat-resume-session")
         }
     }
@@ -145,14 +182,29 @@ struct ChatComposer: View {
         Group {
             if !composer.skills.selected.isEmpty {
                 ScrollView(.horizontal) {
-                    HStack {
+                    HStack(spacing: 6) {
                         ForEach(composer.skills.selected, id: \.path) { skill in
                             Button { model.selectSkill(skill.path, selected: false, for: target) } label: {
-                                Label(skill.displayName ?? skill.name, systemImage: "xmark.circle.fill")
-                            }.buttonStyle(.bordered).font(.caption).disabled(!model.canChooseSkills)
+                                HStack(spacing: 5) {
+                                    Text(skill.displayName ?? skill.name)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(KitePalette.link)
+                                        .lineLimit(1)
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(KitePalette.muted)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(KitePalette.selected, in: Capsule())
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .focusEffectDisabled()
+                            .disabled(!model.canChooseSkills)
                         }
                     }
-                }.frame(height: 28)
+                }.scrollIndicators(.hidden).frame(height: 28)
             }
             if !composer.uploads.isEmpty {
                 ScrollView(.horizontal) {
@@ -167,25 +219,37 @@ struct ChatComposer: View {
     }
 
     private func attachmentDraft(_ upload: UploadInfo, for target: Destination) -> some View {
-        HStack(spacing: 6) {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return HStack(spacing: 6) {
             Image(systemName: upload.failed ? "exclamationmark.circle" : "paperclip")
-                .foregroundStyle(upload.failed ? Color.orange : Color.secondary)
+                .foregroundStyle(upload.failed ? KitePalette.error : KitePalette.muted)
             VStack(alignment: .leading, spacing: 3) {
-                Text(upload.file.name).lineLimit(1).frame(maxWidth: 140, alignment: .leading)
+                Text(upload.file.name)
+                    .foregroundStyle(KitePalette.text)
+                    .lineLimit(1)
+                    .frame(maxWidth: 140, alignment: .leading)
                 if upload.failed {
                     Button(tr("chat_attachment_retry")) { model.retryAttachment(upload, for: target) }
-                        .buttonStyle(.link).disabled(!model.canEditAttachments || upload.localPath.isEmpty)
+                        .buttonStyle(.link)
+                        .foregroundStyle(KitePalette.link)
+                        .disabled(!model.canEditAttachments || upload.localPath.isEmpty)
                 } else if !upload.ready {
                     let fraction = Double(min(upload.sent, upload.file.size)) / Double(max(1, upload.file.size))
-                    ProgressView(value: fraction).frame(width: 104)
+                    ProgressView(value: fraction)
+                        .tint(KitePalette.link)
+                        .frame(width: 104)
                         .accessibilityLabel(tr("chat_attachment_uploading"))
                 }
             }
-            Button { model.removeAttachment(upload, for: target) } label: { Image(systemName: "xmark").iconHitArea(24) }
-                .buttonStyle(.plain).help(tr("remove_attachment")).accessibilityLabel(tr("remove_attachment"))
+            Button { model.removeAttachment(upload, for: target) } label: { Image(systemName: "xmark").font(.caption2) }
+                .buttonStyle(KiteIconButtonStyle(hitSize: 24, visualSize: 20, cornerRadius: 6))
+                .help(tr("remove_attachment")).accessibilityLabel(tr("remove_attachment"))
                 .disabled(!model.canEditAttachments || (!upload.ready && !upload.failed))
-        }.font(.caption).padding(.leading, 7).padding(.trailing, 2).padding(.vertical, 4)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+        }
+        .font(.caption)
+        .padding(.leading, 8).padding(.trailing, 4).padding(.vertical, 5)
+        .background(KitePalette.field, in: shape)
+        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
     }
 
     private func chooseFiles(for target: Destination) {
@@ -195,6 +259,128 @@ struct ChatComposer: View {
         panel.canChooseDirectories = false
         panel.message = String(format: tr("chat_attachment_limit"), model.attachmentSlots)
         if panel.runModal() == .OK { model.upload(panel.urls, for: target) }
+    }
+}
+
+private struct ComposerAddMenu<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    var body: some View {
+        Menu(content: content) {
+            IconMenuLabel.addToMessage
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .background {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(hovering && isEnabled ? KitePalette.iconHover : Color.clear)
+                .frame(width: 28, height: 28)
+                .allowsHitTesting(false)
+        }
+        .focusEffectDisabled()
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        .onHover { hovering = isEnabled && $0 }
+        .help(tr("add_to_message"))
+        .accessibilityLabel(tr("add_to_message"))
+    }
+}
+
+private struct ChatInterruptButtonLabel: View {
+    let busy: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    var body: some View {
+        Group {
+            if busy {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(KitePalette.link)
+            } else {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(isEnabled ? KitePalette.link : KitePalette.muted)
+            }
+        }
+        .frame(width: 36, height: 36)
+        .background(hovering && isEnabled ? KitePalette.secondaryHover : KitePalette.field, in: Circle())
+        .overlay {
+            Circle()
+                .strokeBorder(isEnabled ? KitePalette.outline : KitePalette.line, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .contentShape(Circle().inset(by: -4))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        .onHover { hovering = isEnabled && $0 }
+    }
+}
+
+struct ChatSessionOptionsAccessory: View {
+    let model: ClientModel
+    let target: Destination
+    var page: ChatSessionOptions.Page? = nil
+    @Environment(\.kiteMotion) private var motion
+
+    var body: some View {
+        if model.destination == target, let state = model.snapshot, target.agent != nil {
+            let composer = state.composer
+            let provider = model.composerProvider
+            if page == .usage {
+                slot(
+                    loading: composer.usage.loading,
+                    disabled: state.connection != .connected || !composer.ready || composer.usage.loading,
+                    labelKey: "usage_refresh"
+                ) {
+                    try await $0.refreshAccountUsage()
+                }
+            } else if (page == nil || page == .models), provider?.models != false {
+                slot(
+                    loading: composer.loading,
+                    disabled: composer.loading,
+                    labelKey: "refresh_models"
+                ) {
+                    try await $0.reloadComposer()
+                }
+            }
+        }
+    }
+
+    private func slot(
+        loading: Bool,
+        disabled: Bool,
+        labelKey: String,
+        action: @escaping @MainActor (KiteCore) async throws -> Void
+    ) -> some View {
+        ZStack {
+            if loading {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(KitePalette.running)
+                    .frame(width: 28, height: 28)
+                    .transition(.opacity)
+            } else {
+                Button {
+                    guard model.destination == target else { return }
+                    model.command(action)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .buttonStyle(KiteIconButtonStyle())
+                .disabled(disabled)
+                .help(tr(labelKey))
+                .accessibilityLabel(tr(labelKey))
+                .transition(.opacity)
+            }
+        }
+        .frame(width: IconControl.hitSize, height: IconControl.hitSize)
+        .contentTransition(.opacity)
+        .animation(motion.micro, value: loading)
     }
 }
 
@@ -208,35 +394,45 @@ struct ChatSessionOptions: View {
 
     enum Page: Equatable { case models, effort, setting(String), usage }
 
+    private enum ConversationRow: Identifiable {
+        case model(name: String, disabled: Bool)
+        case effort(value: String, disabled: Bool)
+        case setting(SessionSettingInfo, disabled: Bool)
+
+        var id: String {
+            switch self {
+            case .model: "model"
+            case .effort: "effort"
+            case .setting(let setting, _): "setting-\(setting.id)"
+            }
+        }
+    }
+
     var body: some View {
         if model.destination == target, let state = model.snapshot, let agent = target.agent {
             let composer = state.composer
             let provider = model.composerProvider
-            VStack(alignment: .leading, spacing: 12) {
-                if page == .usage {
-                    HStack {
-                        Spacer()
-                        if composer.usage.loading { ProgressView().controlSize(.small) }
-                        refreshButton("usage_refresh") { try await $0.refreshAccountUsage() }
-                            .disabled(state.connection != .connected || !composer.ready || composer.usage.loading)
-                    }
-                } else if (page == nil || page == .models), provider?.models != false {
-                    HStack {
-                        Spacer()
-                        if composer.loading { ProgressView().controlSize(.small) }
-                        refreshButton("refresh_models") { try await $0.reloadComposer() }.disabled(composer.loading)
-                    }
-                }
-                ViewThatFits(in: .vertical) {
-                    pageContent(composer, provider: provider, agent: agent).fixedSize(horizontal: false, vertical: true)
-                    ScrollView { pageContent(composer, provider: provider, agent: agent) }
-                }
-            }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            pageContent(composer, provider: provider, agent: agent)
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 16)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
         }
     }
 
     private func show(_ page: Page, title: String) {
-        openPage(ChatReadingPage(title: title) {
+        let accessory: AnyView? = switch page {
+        case .models, .usage:
+            AnyView(ChatSessionOptionsAccessory(model: model, target: target, page: page))
+        case .effort, .setting:
+            nil
+        }
+        openPage(ChatReadingPage(
+            title: title,
+            fitsContent: true,
+            fitRange: 220...560,
+            accessory: accessory
+        ) {
             ChatSessionOptions(model: model, target: target, page: page)
         })
     }
@@ -246,142 +442,205 @@ struct ChatSessionOptions: View {
         let host = target.host ?? ""
         switch page {
         case .models:
-            VStack(spacing: 0) {
-                ForEach(composer.models, id: \.model) { choice in
-                    choiceRow(modelName(choice), selected: choice.model == composer.model) {
-                        select { try await $0.setChatModel(hostId: host, agentId: agent, model: choice.model, effort: choice.defaultEffort) }
+            if !composer.models.isEmpty {
+                SessionOptionsCard {
+                    ForEach(Array(composer.models.enumerated()), id: \.element.model) { index, choice in
+                        if index > 0 { rowDivider }
+                        SessionChoiceRow(
+                            title: modelName(choice),
+                            selected: choice.model == composer.model
+                        ) {
+                            select { try await $0.setChatModel(hostId: host, agentId: agent, model: choice.model, effort: choice.defaultEffort) }
+                        }
                     }
                 }
-            }.disabled(composer.loading)
+                .disabled(composer.loading)
+            }
         case .effort:
-            VStack(spacing: 0) {
-                ForEach(selected?.efforts ?? [], id: \.self) { effort in
-                    choiceRow(effortLabel(effort), selected: effort == composer.effort) {
-                        select { try await $0.setChatModel(hostId: host, agentId: agent, model: composer.model, effort: effort) }
+            let efforts = selected?.efforts ?? []
+            if !efforts.isEmpty {
+                SessionOptionsCard {
+                    ForEach(Array(efforts.enumerated()), id: \.element) { index, effort in
+                        if index > 0 { rowDivider }
+                        SessionChoiceRow(
+                            title: effortLabel(effort),
+                            selected: effort == composer.effort
+                        ) {
+                            select { try await $0.setChatModel(hostId: host, agentId: agent, model: composer.model, effort: effort) }
+                        }
                     }
                 }
-            }.disabled(composer.loading)
+                .disabled(composer.loading)
+            }
         case .setting(let id):
-            if let setting = composer.settings.first(where: { $0.id == id }) {
-                VStack(spacing: 2) {
-                    ForEach(setting.options, id: \.value) { choice in
-                        choiceRow(setting.label(for: choice.value, fallback: choice.name),
-                                  description: setting.description(for: choice.value), selected: choice.value == setting.currentValue) {
+            if let setting = composer.settings.first(where: { $0.id == id }), !setting.options.isEmpty {
+                SessionOptionsCard {
+                    ForEach(Array(setting.options.enumerated()), id: \.element.value) { index, choice in
+                        if index > 0 { rowDivider }
+                        SessionChoiceRow(
+                            title: setting.label(for: choice.value, fallback: choice.name),
+                            description: setting.description(for: choice.value),
+                            selected: choice.value == setting.currentValue
+                        ) {
                             select { try await $0.setChatSetting(hostId: host, agentId: agent, setting: id, value: choice.value) }
                         }
                     }
-                }.disabled(!composer.ready || composer.loading)
+                }
+                .disabled(!composer.ready || composer.loading)
             }
         case .usage:
             VStack(alignment: .leading, spacing: 8) {
                 if let plan = composer.usage.plan, !plan.isEmpty {
-                    Text(plan.capitalized).font(.caption).foregroundStyle(.secondary)
+                    Text(plan.capitalized)
+                        .font(.caption)
+                        .foregroundStyle(KitePalette.muted)
+                        .padding(.horizontal, 4)
                 } else if provider?.id == "antigravity" {
-                    Text("Antigravity").font(.caption).foregroundStyle(.secondary)
+                    Text("Antigravity")
+                        .font(.caption)
+                        .foregroundStyle(KitePalette.muted)
+                        .padding(.horizontal, 4)
                 }
-                AccountUsageDetails(usage: composer.usage, provider: provider?.id)
-            }.frame(maxWidth: .infinity, alignment: .leading)
+                SessionOptionsCard {
+                    AccountUsageDetails(usage: composer.usage, provider: provider?.id)
+                        .padding(12)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         case nil:
-            VStack(alignment: .leading, spacing: 4) {
-                if provider?.models != false {
-                    modelRow(selected.map(modelName) ?? composer.model)
-                        .disabled(composer.models.isEmpty || composer.loading)
-                    if let selected, !selected.efforts.isEmpty {
-                        optionRow(tr("reasoning_effort"), value: effortLabel(composer.effort)) {
-                            show(.effort, title: tr("reasoning_effort"))
+            let conversationRows = buildConversationRows(composer: composer, provider: provider, selected: selected)
+            let permissions = composer.settings.filter(\.isPermission)
+            VStack(alignment: .leading, spacing: 10) {
+                if !conversationRows.isEmpty {
+                    SessionOptionsCard {
+                        ForEach(Array(conversationRows.enumerated()), id: \.element.id) { index, row in
+                            if index > 0 { rowDivider }
+                            conversationRowView(row)
                         }
-                            .disabled(composer.loading)
                     }
-                }
-                ForEach(composer.settings.filter { !$0.isPermission }, id: \.id) { setting in
-                    settingRow(setting).disabled(!composer.ready || composer.loading)
                 }
                 if provider?.usage == true {
-                    optionRow(tr("usage_title"), value: usageSummary(composer.usage, model: composer.model),
-                              valueColor: composer.usage.stale || composer.usage.status == .failed ? .orange : .secondary) {
-                        show(.usage, title: tr("usage_title"))
-                        command { try await $0.refreshAccountUsage() }
+                    let usageColor = composer.usage.status == .failed && composer.usage.updatedMs == nil
+                        ? KitePalette.error
+                        : (composer.usage.stale || composer.usage.status == .failed ? KitePalette.warning : KitePalette.muted)
+                    SessionOptionsCard {
+                        SessionOptionRow(
+                            title: tr("usage_title"),
+                            value: usageSummary(composer.usage, model: composer.model),
+                            valueColor: usageColor
+                        ) {
+                            show(.usage, title: tr("usage_title"))
+                            command { try await $0.refreshAccountUsage() }
+                        }
                     }
                 }
-                let permissions = composer.settings.filter(\.isPermission)
                 if !permissions.isEmpty {
-                    Divider().padding(.vertical, 4)
-                    DisclosureGroup(tr("permission_settings"), isExpanded: $permissionsExpanded) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(permissions, id: \.id) { setting in
-                                VStack(alignment: .leading, spacing: 1) {
-                                    settingRow(setting).disabled(!composer.ready || composer.loading)
-                                    if let description = setting.description(for: setting.currentValue) {
-                                        Text(description).font(.caption).foregroundStyle(.secondary)
+                    SessionOptionsCard {
+                        DisclosureGroup(isExpanded: $permissionsExpanded) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(permissions.enumerated()), id: \.element.id) { _, setting in
+                                    rowDivider
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        settingRow(setting)
+                                            .disabled(!composer.ready || composer.loading)
+                                        if let description = setting.description(for: setting.currentValue) {
+                                            Text(description)
+                                                .font(.caption)
+                                                .foregroundStyle(KitePalette.muted)
+                                                .lineLimit(nil)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .padding(.horizontal, 12)
+                                                .padding(.bottom, 8)
+                                        }
                                     }
                                 }
                             }
-                            Text(tr("permission_next_message")).font(.caption).foregroundStyle(.secondary)
-                        }.padding(.top, 4)
-                    }.disclosureGroupStyle(FullWidthDisclosureStyle())
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(tr("permission_settings"))
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(KitePalette.text)
+                                Spacer(minLength: 8)
+                                if !permissionsExpanded {
+                                    Text("\(permissions.count)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(KitePalette.muted)
+                                }
+                            }
+                        }
+                        .disclosureGroupStyle(FullWidthDisclosureStyle(horizontalPadding: 12, minHeight: 36))
+                    }
+                    if permissionsExpanded {
+                        Text(tr("permission_next_message"))
+                            .font(.caption)
+                            .foregroundStyle(KitePalette.muted)
+                            .padding(.horizontal, 4)
+                    }
                 }
             }
         }
+    }
+
+    private func buildConversationRows(
+        composer: ComposerInfo,
+        provider: ProviderInfo?,
+        selected: ChatModelInfo?
+    ) -> [ConversationRow] {
+        var rows: [ConversationRow] = []
+        if provider?.models != false {
+            rows.append(.model(
+                name: selected.map(modelName) ?? composer.model,
+                disabled: composer.models.isEmpty || composer.loading
+            ))
+            if let selected, !selected.efforts.isEmpty {
+                rows.append(.effort(value: effortLabel(composer.effort), disabled: composer.loading))
+            }
+        }
+        for setting in composer.settings where !setting.isPermission {
+            rows.append(.setting(setting, disabled: !composer.ready || composer.loading))
+        }
+        return rows
+    }
+
+    @ViewBuilder
+    private func conversationRowView(_ row: ConversationRow) -> some View {
+        switch row {
+        case .model(let name, let disabled):
+            SessionOptionRow(
+                title: tr("model"),
+                value: name,
+                valueMaxWidth: 230,
+                helpText: name
+            ) {
+                show(.models, title: tr("model"))
+            }
+            .disabled(disabled)
+        case .effort(let value, let disabled):
+            SessionOptionRow(title: tr("reasoning_effort"), value: value) {
+                show(.effort, title: tr("reasoning_effort"))
+            }
+            .disabled(disabled)
+        case .setting(let setting, let disabled):
+            settingRow(setting)
+                .disabled(disabled)
+        }
+    }
+
+    private var rowDivider: some View {
+        Rectangle()
+            .fill(KitePalette.line)
+            .frame(height: 1)
+            .padding(.leading, 12)
     }
 
     private func modelName(_ model: ChatModelInfo) -> String {
         model.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? model.model : model.name
     }
 
-    private func modelRow(_ name: String) -> some View {
-        Button { show(.models, title: tr("model")) } label: {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(tr("model")).font(.caption).foregroundStyle(.secondary)
-                    Text(verbatim: name).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                }.frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-            }
-            .padding(8)
-            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel(tr("model")).accessibilityValue(name)
-    }
-
     private func settingRow(_ setting: SessionSettingInfo) -> some View {
-        optionRow(setting.optionTitle, value: setting.currentLabel) {
+        SessionOptionRow(title: setting.optionTitle, value: setting.currentLabel) {
             show(.setting(setting.id), title: setting.optionTitle)
         }
-    }
-
-    private func optionRow(_ title: String, value: String, valueColor: Color = .secondary, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Text(title).lineLimit(2).fixedSize(horizontal: false, vertical: true).layoutPriority(1)
-                Spacer(minLength: 0)
-                Text(value).foregroundStyle(valueColor).lineLimit(1)
-                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-            }
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel(title).accessibilityValue(value)
-    }
-
-    private func choiceRow(_ title: String, description: String? = nil, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                    if let description { Text(description).font(.caption).foregroundStyle(.secondary) }
-                }.fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
-                if selected { Image(systemName: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor) }
-            }
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func refreshButton(_ label: String, action: @escaping @MainActor (KiteCore) async throws -> Void) -> some View {
-        Button { command(action) } label: { Image(systemName: "arrow.clockwise").iconHitArea() }
-            .buttonStyle(.borderless).help(tr(label)).accessibilityLabel(tr(label))
     }
 
     private func select(_ action: @escaping @MainActor (KiteCore) async throws -> Void) {
@@ -393,6 +652,122 @@ struct ChatSessionOptions: View {
     private func command(_ action: @escaping @MainActor (KiteCore) async throws -> Void) {
         guard model.destination == target else { return }
         model.command(action)
+    }
+}
+
+private struct SessionOptionsCard<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(KitePalette.surface, in: shape)
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(KitePalette.line, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct SessionOptionRow: View {
+    let title: String
+    let value: String
+    var valueColor: Color = KitePalette.muted
+    var valueMaxWidth: CGFloat? = nil
+    var helpText: String? = nil
+    let action: () -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.kiteMotion) private var motion
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 13))
+                    .foregroundStyle(KitePalette.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
+                Spacer(minLength: 10)
+                Text(value)
+                    .font(.system(size: 13))
+                    .foregroundStyle(valueColor)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: valueMaxWidth, alignment: .trailing)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(KitePalette.muted.opacity(0.6))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+            .background(hovering && isEnabled ? KitePalette.filterHover : Color.clear)
+            .opacity(isEnabled ? 1 : 0.45)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .animation(motion.micro, value: hovering)
+        .onHover { hovering = isEnabled && $0 }
+        .help(helpText ?? "")
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
+    }
+}
+
+private struct SessionChoiceRow: View {
+    let title: String
+    var description: String? = nil
+    let selected: Bool
+    let action: () -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.kiteMotion) private var motion
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(KitePalette.text)
+                        .lineLimit(nil)
+                    if let description {
+                        Text(description)
+                            .font(.caption)
+                            .foregroundStyle(KitePalette.muted)
+                            .lineLimit(nil)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Spacer(minLength: 8)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(KitePalette.link)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+            .background(hovering && isEnabled ? KitePalette.filterHover : Color.clear)
+            .opacity(isEnabled ? 1 : 0.45)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .animation(motion.micro, value: hovering)
+        .onHover { hovering = isEnabled && $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

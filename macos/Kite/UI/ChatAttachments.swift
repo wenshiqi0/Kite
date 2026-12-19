@@ -179,20 +179,27 @@ struct ChatAttachmentContent: View {
     }
 
     private func fileLabel(_ file: AttachmentInfo) -> some View {
-        Label {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return Label {
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: file.name).font(.callout).lineLimit(2).truncationMode(.middle)
+                Text(verbatim: file.name)
+                    .font(.callout)
+                    .foregroundStyle(KitePalette.text)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
                 if file.size > 0 {
                     Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: file.size), countStyle: .file))
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(.caption2)
+                        .foregroundStyle(KitePalette.muted)
                 }
             }
         } icon: {
-            Image(systemName: ChatAttachmentKind(file).icon).foregroundStyle(.tint)
+            Image(systemName: ChatAttachmentKind(file).icon).foregroundStyle(KitePalette.link)
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 7))
+        .background(KitePalette.toolSurface, in: shape)
+        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
         .contentShape(Rectangle())
     }
 }
@@ -216,9 +223,11 @@ private struct ChatAttachmentThumbnail: View {
     var body: some View {
         let request = Request(target: target, file: file, attempt: attempt)
         let result = loaded?.0 == request ? loaded?.1 : nil
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let badgeShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         Group {
-            if square { Color.primary.opacity(0.07).aspectRatio(1, contentMode: .fit) }
-            else { Color.primary.opacity(0.07).frame(height: 156) }
+            if square { KitePalette.toolSurface.aspectRatio(1, contentMode: .fit) }
+            else { KitePalette.toolSurface.frame(height: 156) }
         }
         .overlay {
             switch result {
@@ -234,29 +243,53 @@ private struct ChatAttachmentThumbnail: View {
                                 .background(isSVGChatAttachment(file) ? Color.white : Color.clear)
                                 .overlay(alignment: .bottomTrailing) {
                                     if long {
-                                        Image(systemName: "arrow.up.left.and.arrow.down.right").font(.caption)
-                                            .padding(6).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
+                                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                            .font(.caption)
+                                            .foregroundStyle(KitePalette.text)
+                                            .padding(6)
+                                            .background(KitePalette.surface.opacity(0.88), in: badgeShape)
+                                            .overlay {
+                                                badgeShape.strokeBorder(KitePalette.line, lineWidth: 1)
+                                                    .allowsHitTesting(false)
+                                            }
                                             .padding(6).accessibilityHidden(true)
                                     }
                                 }
                         } else {
-                            Label(file.name, systemImage: "photo").lineLimit(2).font(.caption)
+                            Label(file.name, systemImage: "photo")
+                                .lineLimit(2)
+                                .font(.caption)
+                                .foregroundStyle(KitePalette.muted)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     }.contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).help(file.name)
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .help(file.name)
                 .accessibilityLabel(file.name).accessibilityHint(tr("chat_attachment_open"))
             case .failure:
-                VStack(spacing: 3) {
-                    Text(tr("chat_attachment_failed")).font(.caption2).multilineTextAlignment(.center)
-                    Button(tr("retry")) { attempt += 1 }.controlSize(.small)
-                }.padding(3)
+                VStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(KitePalette.error)
+                        .accessibilityHidden(true)
+                    Text(tr("chat_attachment_failed"))
+                        .font(.caption2)
+                        .foregroundStyle(KitePalette.error)
+                        .multilineTextAlignment(.center)
+                    Button(tr("retry")) { attempt += 1 }
+                        .buttonStyle(KiteSecondaryButtonStyle(minHeight: 22, horizontalPadding: 8, cornerRadius: 6))
+                }.padding(4)
             case nil:
-                ProgressView().controlSize(.small).accessibilityLabel(tr("chat_attachment_loading"))
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(KitePalette.running)
+                    .accessibilityLabel(tr("chat_attachment_loading"))
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
         .task(id: request, priority: .utility) {
             do {
                 let data = try await Self.downloads.load {
@@ -463,15 +496,21 @@ struct ChatAttachmentPreview: View {
                     if file.size > 0 {
                         Label(ByteCountFormatter.string(fromByteCount: Int64(clamping: file.size), countStyle: .file),
                               systemImage: ChatAttachmentKind(file).icon)
-                            .font(.callout).foregroundStyle(.secondary)
+                            .font(.callout).foregroundStyle(KitePalette.muted)
                     }
                     Spacer(minLength: 4)
                     Button(action: chooseSaveLocation) {
                         Label(tr("chat_attachment_save_as"), systemImage: "arrow.down.to.line")
-                    }.disabled(saveURL != nil || bytes == nil)
+                    }
+                    .buttonStyle(KiteSecondaryButtonStyle())
+                    .disabled(saveURL != nil || bytes == nil)
                 }
                 preview.frame(maxWidth: .infinity, maxHeight: .infinity)
-                if saveFailed { Text(tr("chat_attachment_save_failed")).foregroundStyle(.orange).font(.callout) }
+                if saveFailed {
+                    Label(tr("chat_attachment_save_failed"), systemImage: "exclamationmark.circle")
+                        .foregroundStyle(KitePalette.error)
+                        .font(.callout)
+                }
             }
             .padding(16)
             .task(id: attempt) { await load() }
@@ -481,32 +520,45 @@ struct ChatAttachmentPreview: View {
 
     @ViewBuilder
     private var preview: some View {
+        let textShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         switch state {
         case .loading:
             ProgressView(tr("chat_attachment_loading"))
+                .tint(KitePalette.running)
+                .foregroundStyle(KitePalette.muted)
         case .failed, .loaded(_, .failed):
             VStack(spacing: 10) {
-                Text(tr("chat_attachment_failed")).foregroundStyle(.secondary)
-                Button(tr("retry")) { attempt += 1 }.disabled(saveURL != nil)
+                Label(tr("chat_attachment_failed"), systemImage: "exclamationmark.circle")
+                    .foregroundStyle(KitePalette.error)
+                Button(tr("retry")) { attempt += 1 }
+                    .buttonStyle(KiteSecondaryButtonStyle())
+                    .disabled(saveURL != nil)
             }
         case .loaded(_, .unsupported):
-            Label(tr("chat_attachment_unsupported"), systemImage: "doc").foregroundStyle(.secondary)
+            Label(tr("chat_attachment_unsupported"), systemImage: "doc").foregroundStyle(KitePalette.muted)
         case .loaded(_, .image(let image, let animation)):
             ChatAttachmentImagePreview(image: image, name: file.name,
                                        svg: isSVGChatAttachment(file), animation: animation)
         case .loaded(_, .text(let value)):
             if value.text.isEmpty {
-                Text(tr("chat_attachment_empty_text")).foregroundStyle(.secondary)
+                Text(tr("chat_attachment_empty_text")).foregroundStyle(KitePalette.muted)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
-                    if value.truncated { Text(tr("chat_attachment_text_truncated")).font(.caption).foregroundStyle(.orange) }
+                    if value.truncated {
+                        Text(tr("chat_attachment_text_truncated"))
+                            .font(.caption)
+                            .foregroundStyle(KitePalette.warning)
+                    }
                     ScrollView {
-                        Text(verbatim: value.text).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                        Text(verbatim: value.text)
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundStyle(KitePalette.text)
+                            .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .contentMargins(12, for: .scrollContent)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary).allowsHitTesting(false) }
+                    .background(KitePalette.toolSurface, in: textShape)
+                    .overlay { textShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
                 }
             }
         case .loaded(_, .media(let file)):
@@ -623,11 +675,13 @@ private struct ChatAttachmentImagePreview: View {
             }
             HStack(spacing: 4) {
                 Spacer()
-                Button { zoom = max(1, zoom / 2) } label: { Image(systemName: "minus.magnifyingglass").iconHitArea() }
+                Button { zoom = max(1, zoom / 2) } label: { Image(systemName: "minus.magnifyingglass").font(.system(size: 13, weight: .medium)) }
+                    .buttonStyle(KiteIconButtonStyle())
                     .help(tr("chat_attachment_zoom_out")).accessibilityLabel(tr("chat_attachment_zoom_out")).disabled(zoom <= 1)
-                Button { zoom = min(8, zoom * 2) } label: { Image(systemName: "plus.magnifyingglass").iconHitArea() }
+                Button { zoom = min(8, zoom * 2) } label: { Image(systemName: "plus.magnifyingglass").font(.system(size: 13, weight: .medium)) }
+                    .buttonStyle(KiteIconButtonStyle())
                     .help(tr("chat_attachment_zoom_in")).accessibilityLabel(tr("chat_attachment_zoom_in")).disabled(zoom >= 8)
-            }.buttonStyle(.borderless)
+            }
         }
     }
 }
@@ -664,13 +718,15 @@ private struct ChatAttachmentMediaPreview: View {
         Group {
             if failed {
                 VStack(spacing: 10) {
-                    Text(tr("chat_attachment_playback_failed")).foregroundStyle(.secondary)
+                    Label(tr("chat_attachment_playback_failed"), systemImage: "exclamationmark.circle")
+                        .foregroundStyle(KitePalette.error)
                     Button(tr("retry")) { attempt += 1 }
+                        .buttonStyle(KiteSecondaryButtonStyle())
                 }
             } else if let player, let item = player.currentItem {
                 ChatAttachmentPlayerView(player: active ? player : nil)
                     .frame(height: audio ? 72 : nil)
-                    .overlay { if loading { ProgressView().controlSize(.small) } }
+                    .overlay { if loading { ProgressView().controlSize(.small).tint(KitePalette.running) } }
                     .onReceive(item.publisher(for: \.status).receive(on: RunLoop.main)) { status in
                         guard self.player?.currentItem === item else { return }
                         loading = status == .unknown
@@ -681,6 +737,8 @@ private struct ChatAttachmentMediaPreview: View {
                     }
             } else {
                 ProgressView(tr("chat_attachment_loading"))
+                    .tint(KitePalette.running)
+                    .foregroundStyle(KitePalette.muted)
             }
         }
         .task(id: attempt) {

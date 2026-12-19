@@ -19,14 +19,16 @@ struct WorkflowStagePill: Identifiable, Equatable {
     let label: String
     var id: String { kind.rawValue }
 
-    var color: Color {
+    var tone: KiteStatusTone {
         switch kind {
-        case .running: .cyan
-        case .waitingApproval, .waitingQuestion: .orange
-        case .completed: .green
-        case .failed: .red
+        case .running: .running
+        case .waitingApproval, .waitingQuestion: .warning
+        case .completed: .success
+        case .failed: .error
         }
     }
+
+    var color: Color { tone.foreground }
 }
 
 enum WorkflowStageSummaryFormatting {
@@ -60,11 +62,11 @@ struct WorkflowStageSummaryView: View {
             HStack(spacing: 4) {
                 ForEach(pills) { pill in
                     Text(pill.label)
-                        .font(.caption2.weight(.medium).monospacedDigit())
-                        .foregroundStyle(pill.color)
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(pill.tone.foreground)
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(pill.color.opacity(0.14), in: Capsule())
+                        .padding(.vertical, 2)
+                        .background(pill.tone.capsule, in: Capsule())
                         .lineLimit(1)
                 }
             }
@@ -80,12 +82,21 @@ struct DelegationPolicyBadge: View {
         if let text = delegationPolicyLabel(policy, inheritedFromParent: inheritedFromParent) {
             let color = delegationPolicyColor(policy, inheritedFromParent: inheritedFromParent)
             Text(text)
-                .font(.caption2.weight(.semibold))
+                .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(color)
                 .padding(.horizontal, 6)
-                .padding(.vertical, 1)
-                .background(color.opacity(0.14), in: Capsule())
+                .padding(.vertical, 1.5)
+                .background(capsuleBackground, in: Capsule())
                 .lineLimit(1)
+        }
+    }
+
+    private var capsuleBackground: Color {
+        switch policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "auto": KiteStatusTone.warning.capsule
+        case "isolated_auto": KiteStatusTone.running.capsule
+        case "human_in_the_loop": KiteStatusTone.unread.capsule
+        default: KiteStatusTone.idle.capsule
         }
     }
 }
@@ -165,8 +176,8 @@ struct SubagentTreeHeaderLabel: View {
 
     private var countLabel: some View {
         Text(String(format: tr("subagents_count"), count))
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(KitePalette.muted)
             .lineLimit(1)
     }
 
@@ -204,11 +215,19 @@ struct SubagentTree: View {
     var body: some View {
         if !agents.isEmpty || failed {
             DisclosureGroup(isExpanded: $expanded) {
-                AssociatedTaskRows(model: model, tasks: agents, failed: failed, connected: connected, inspect: inspect)
-                    .padding(.bottom, 4)
+                AssociatedTaskRows(
+                    model: model,
+                    tasks: agents,
+                    failed: failed,
+                    connected: connected,
+                    indented: true,
+                    inspect: inspect
+                )
+                .padding(.bottom, 4)
             } label: {
                 SubagentTreeHeaderLabel(count: agents.count, workflowSummary: workflowSummary)
-            }.disclosureGroupStyle(FullWidthDisclosureStyle())
+            }
+            .disclosureGroupStyle(FullWidthDisclosureStyle(minHeight: 26))
             .onChange(of: searching, initial: true) { _, value in expanded = value }
         }
     }
@@ -219,40 +238,123 @@ private struct AssociatedTaskRows: View {
     let tasks: [SubagentInfo]
     let failed: Bool
     let connected: Bool
+    var indented = false
     let inspect: (String) -> Void
 
     var body: some View {
-        if failed { Text(tr("subagents_unavailable")).foregroundStyle(.orange).font(.caption) }
-        ForEach(tasks, id: \.id) { task in
-            Button { inspect(task.id) } label: { row(task) }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("associated-task-row-\(task.id)")
+        if indented {
+            VStack(alignment: .leading, spacing: 2) {
+                rows
+            }
+            .padding(.leading, 14)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(KitePalette.line)
+                    .frame(width: 1)
+                    .padding(.leading, 4.5)
+                    .padding(.vertical, 3)
+                    .allowsHitTesting(false)
+            }
+        } else {
+            rows
         }
     }
 
-    private func row(_ task: SubagentInfo) -> some View {
-        HStack(spacing: 6) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(task.associatedTaskTitle).font(.caption).lineLimit(1)
-                    DelegationPolicyBadge(policy: task.delegationPolicy, inheritedFromParent: task.inheritedFromParent)
+    @ViewBuilder
+    private var rows: some View {
+        if failed {
+            Text(tr("subagents_unavailable"))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(KitePalette.warning)
+                .padding(.horizontal, indented ? 6 : 0)
+                .padding(.vertical, 2)
+        }
+        ForEach(tasks, id: \.id) { task in
+            AssociatedTaskRowButton(
+                model: model,
+                task: task,
+                failed: failed,
+                connected: connected,
+                indented: indented,
+                action: { inspect(task.id) }
+            )
+        }
+    }
+}
+
+private struct AssociatedTaskRowButton: View {
+    let model: ClientModel
+    let task: SubagentInfo
+    let failed: Bool
+    let connected: Bool
+    let indented: Bool
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    private var metadataLine: String {
+        let source = task.associatedTaskSource(machine: model.displayMachine(for: task))
+        return [source, task.associatedTaskRoleTag]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: indented ? 6 : 9, style: .continuous)
+        let fill: Color = if indented {
+            hovering ? KitePalette.filterHover : .clear
+        } else {
+            hovering ? KitePalette.surfaceHover : KitePalette.surface
+        }
+
+        Button(action: action) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(task.associatedTaskTitle)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(KitePalette.text)
+                            .lineLimit(1)
+                        DelegationPolicyBadge(policy: task.delegationPolicy, inheritedFromParent: task.inheritedFromParent)
+                    }
+                    if !metadataLine.isEmpty {
+                        Text(metadataLine)
+                            .font(.system(size: 11))
+                            .foregroundStyle(KitePalette.muted)
+                            .lineLimit(1)
+                    }
+                    if let executor = task.associatedTaskExecutor {
+                        Text(executor)
+                            .font(.system(size: 11))
+                            .foregroundStyle(KitePalette.mutedPreview)
+                            .lineLimit(1)
+                    }
                 }
-                let source = task.associatedTaskSource(machine: model.displayMachine(for: task))
-                if !source.isEmpty { Text(source).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
-                if let roleTag = task.associatedTaskRoleTag {
-                    Text(roleTag).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                }
-                if let executor = task.associatedTaskExecutor {
-                    Text(executor).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 4)
+                AssociatedTaskStatus(
+                    status: task.status,
+                    available: task.isAvailable(parentConnected: connected),
+                    unreliable: failed && task.sessionId == nil
+                )
+            }
+            .padding(.horizontal, indented ? 6 : 10)
+            .padding(.vertical, indented ? 4 : 8)
+            .frame(maxWidth: .infinity, minHeight: indented ? 28 : 40, alignment: .leading)
+            .background(fill, in: shape)
+            .overlay {
+                if !indented {
+                    shape.strokeBorder(hovering ? KitePalette.outline : KitePalette.line, lineWidth: 1)
+                        .allowsHitTesting(false)
                 }
             }
-            Spacer(minLength: 4)
-            AssociatedTaskStatus(status: task.status, available: task.isAvailable(parentConnected: connected),
-                                 unreliable: failed && task.sessionId == nil)
+            .contentShape(shape)
         }
-        .padding(.vertical, 3)
-        .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        .onHover { hovering = $0 }
+        .accessibilityIdentifier("associated-task-row-\(task.id)")
     }
 }
 
@@ -279,21 +381,31 @@ private struct AssociatedTaskStatus: View {
     let unreliable: Bool
 
     var body: some View {
-        Text(tr(statusKey)).font(.caption2).foregroundStyle(statusColor)
+        HStack(spacing: 4) {
+            Circle()
+                .fill(tone.foreground)
+                .frame(width: 5, height: 5)
+                .accessibilityHidden(true)
+            Text(tr(statusKey))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(tone.foreground)
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var statusKey: String {
         associatedTaskStatusKey(status: status, available: available, unreliable: unreliable)
     }
 
-    private var statusColor: Color {
-        if !available || unreliable { return .secondary }
+    private var tone: KiteStatusTone {
+        if !available || unreliable { return .idle }
         switch status {
-        case "working", "starting": return .cyan
-        case "blocked", "question": return .orange
-        case "failed": return .red
-        case "done": return .green
-        default: return .secondary
+        case "working", "starting": return .running
+        case "blocked", "question": return .warning
+        case "failed": return .error
+        case "done": return .success
+        default: return .idle
         }
     }
 }
@@ -303,6 +415,7 @@ struct AssociatedTaskPage: View {
     let selection: AssociatedTaskSelection
     let onBack: () -> Void
     let takeOver: (WorkspaceSessionKey) -> Void
+    @Environment(\.kiteMotion) private var motion
     @State private var childID: String?
 
     init(model: ClientModel, selection: AssociatedTaskSelection, onBack: @escaping () -> Void,
@@ -318,62 +431,88 @@ struct AssociatedTaskPage: View {
         let group = AssociatedTasks(parent: selection.parent, in: model.snapshot)
         let task = childID.flatMap { group?.task(id: $0) }
         let hasParentList = selection.childID == nil
-        return WorkspaceDetailPage(
-            title: task?.associatedTaskTitle ?? tr("associated_tasks_title"),
-            backLabel: tr(hasParentList && childID != nil ? "associated_tasks_title" : "workspace_back"),
-            onBack: back
-        ) {
-            ZStack(alignment: .topLeading) {
-                if hasParentList, let group {
-                    let listVisible = childID == nil
-                    VStack(alignment: .leading, spacing: 8) {
-                        if let summary = group.workflowSummary, summary.total > 0 {
-                            WorkflowStageSummaryView(summary: summary)
+        let title = task?.associatedTaskTitle ?? tr("associated_tasks_title")
+        let backLabel = tr(hasParentList && childID != nil ? "associated_tasks_title" : "workspace_back")
+
+        Group {
+            if let task, let group, task.takeoverTarget != nil {
+                let canOpen = group.takeoverTarget(for: task.id) != nil && !model.busy
+                WorkspaceDetailPage(
+                    title: title,
+                    backLabel: backLabel,
+                    fitsContent: true,
+                    onBack: back,
+                    content: {
+                        taskDetailContent(group, task: task)
+                    },
+                    footer: {
+                        HStack {
+                            Spacer()
+                            Button(tr("associated_take_over")) { openTask(task.id) }
+                                .buttonStyle(KitePrimaryButtonStyle())
+                                .disabled(!canOpen)
+                                .accessibilityIdentifier("associated-task-open-session")
                         }
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 6) {
-                                AssociatedTaskRows(model: model, tasks: group.tasks, failed: group.failed, connected: group.connected) {
-                                    childID = $0
+                    }
+                )
+            } else {
+                WorkspaceDetailPage(
+                    title: title,
+                    backLabel: backLabel,
+                    fitsContent: true,
+                    onBack: back
+                ) {
+                    if let task, let group {
+                        taskDetailContent(group, task: task)
+                    } else if hasParentList, let group {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if let summary = group.workflowSummary, summary.total > 0 {
+                                WorkflowStageSummaryView(summary: summary)
+                            }
+                            VStack(alignment: .leading, spacing: 6) {
+                                AssociatedTaskRows(model: model, tasks: group.tasks, failed: group.failed, connected: group.connected) { id in
+                                    withAnimation(motion.page) { childID = id }
                                 }
                             }
                         }
+                        .padding(16)
+                    } else {
+                        Text(tr(childID == nil ? "subagents_unavailable" : "associated_task_history_unavailable"))
+                            .foregroundStyle(KitePalette.muted)
+                            .padding(16)
                     }
-                    .opacity(listVisible ? 1 : 0)
-                    .allowsHitTesting(listVisible)
-                    .accessibilityHidden(!listVisible)
-                    .disabled(!listVisible)
-                }
-                if let task, let group {
-                    let scope = AssociatedTaskPreview.Scope(parent: selection.parent, childID: task.id, target: task.takeoverTarget)
-                    let canOpen = group.takeoverTarget(for: task.id) != nil && !model.busy
-                    VStack(alignment: .leading, spacing: 12) {
-                        taskMetadata(group, task: task)
-                        Divider().overlay(SessionIslandStyle.border)
-                        AssociatedTaskPreview(
-                            model: model, scope: scope,
-                            available: task.isAvailable(parentConnected: group.connected),
-                            working: task.status == "working" && !(group.failed && task.sessionId == nil),
-                            canOpenChildSession: canOpen,
-                            openChildSession: task.takeoverTarget == nil ? nil : { openTask(task.id) }
-                        ) {
-                            try await model.inspectTask(host: scope.parent.hostId,
-                                                        parent: scope.parent.sessionId, child: scope.childID)
-                        }
-                        .id(scope)
-                    }
-                } else if childID != nil || group == nil {
-                    Text(tr(childID == nil ? "subagents_unavailable" : "associated_task_history_unavailable"))
-                        .foregroundStyle(.secondary)
                 }
             }
-            .padding(16)
         }
         .accessibilityIdentifier("workspace-associated-task-page")
     }
 
+    private func taskDetailContent(_ group: AssociatedTasks, task: SubagentInfo) -> some View {
+        let scope = AssociatedTaskPreview.Scope(parent: selection.parent, childID: task.id, target: task.takeoverTarget)
+        return VStack(alignment: .leading, spacing: 12) {
+            taskMetadata(group, task: task)
+            Divider().overlay(KitePalette.line)
+            AssociatedTaskPreview(
+                model: model,
+                scope: scope,
+                available: task.isAvailable(parentConnected: group.connected),
+                working: task.status == "working" && !(group.failed && task.sessionId == nil),
+                historyMaxHeight: 260
+            ) {
+                try await model.inspectTask(host: scope.parent.hostId,
+                                            parent: scope.parent.sessionId, child: scope.childID)
+            }
+            .id(scope)
+        }
+        .padding(16)
+    }
+
     private func back() {
-        if childID != nil && selection.childID == nil { childID = nil }
-        else { onBack() }
+        if childID != nil && selection.childID == nil {
+            withAnimation(motion.page) { childID = nil }
+        } else {
+            onBack()
+        }
     }
 
     private func openTask(_ id: String) {
@@ -383,20 +522,28 @@ struct AssociatedTaskPage: View {
 
     private func taskMetadata(_ group: AssociatedTasks, task: SubagentInfo) -> some View {
         let source = task.associatedTaskSource(machine: model.displayMachine(for: task))
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                if !source.isEmpty { Text(source).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                if !source.isEmpty { Text(source).font(.caption).foregroundStyle(KitePalette.muted).lineLimit(1) }
                 DelegationPolicyBadge(policy: task.delegationPolicy, inheritedFromParent: task.inheritedFromParent)
                 AssociatedTaskStatus(status: task.status, available: task.isAvailable(parentConnected: group.connected),
                                      unreliable: group.failed && task.sessionId == nil)
             }
             if let roleTag = task.associatedTaskRoleTag {
-                Text(roleTag).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(roleTag).font(.caption).foregroundStyle(KitePalette.muted).lineLimit(1)
             }
             if let executor = task.associatedTaskExecutor {
                 Text(String(format: tr("associated_task_executor"), executor))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .font(.caption).foregroundStyle(KitePalette.muted).lineLimit(1)
             }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(KitePalette.surface, in: shape)
+        .overlay {
+            shape.strokeBorder(KitePalette.line, lineWidth: 1)
+                .allowsHitTesting(false)
         }
     }
 }
@@ -426,6 +573,7 @@ struct AssociatedTaskPreview: View {
     let working: Bool
     var canOpenChildSession = false
     var openChildSession: (() -> Void)? = nil
+    var historyMaxHeight: CGFloat? = nil
     let load: () async throws -> SubagentInspectionInfo?
     @Environment(\.workspacePageActive) private var active
     @State private var history = AssociatedTaskHistory()
@@ -455,25 +603,29 @@ struct AssociatedTaskPreview: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text(tr(history.hasOlder ? "associated_task_recent_history" : "associated_task_readonly_history"))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption)
+                    .foregroundStyle(KitePalette.muted)
                 Spacer()
                 if let openChildSession {
                     Button(tr("associated_take_over"), action: openChildSession)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(KitePrimaryButtonStyle())
                         .disabled(!canOpenChildSession)
                         .accessibilityIdentifier("associated-task-open-session")
                 }
                 if loading {
-                    ProgressView().controlSize(.small).accessibilityLabel(tr("associated_task_loading"))
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(KitePalette.running)
+                        .accessibilityLabel(tr("associated_task_loading"))
                 }
                 Button {
                     guard active, available, completedRequest == request, refresh == request.refresh else { return }
                     refresh &+= 1
                 } label: {
-                    Image(systemName: "arrow.clockwise").iconHitArea()
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .medium))
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(KiteIconButtonStyle())
                 .help(tr("associated_task_refresh"))
                 .accessibilityLabel(tr("associated_task_refresh"))
                 .accessibilityIdentifier("associated-task-refresh")
@@ -481,7 +633,8 @@ struct AssociatedTaskPreview: View {
             }
             if !available || (!loading && history.failed) {
                 Text(tr(available && history.entries != nil ? "associated_task_refresh_failed" : "associated_task_history_unavailable"))
-                    .font(.caption).foregroundStyle(.orange)
+                    .font(.caption)
+                    .foregroundStyle(KitePalette.warning)
             }
             if let entries = history.entries, !entries.isEmpty {
                 let rows = entries.map { entry -> SubagentRow in
@@ -493,7 +646,7 @@ struct AssociatedTaskPreview: View {
                     }
                     return SubagentRow(entry: entry, working: rowWorking)
                 }
-                ChatTranscriptViewport(
+                let viewport = ChatTranscriptViewport(
                     scope: ChatTranscriptScope(host: scope.parent.hostId, conversation: scope.childID),
                     rows: rows,
                     contentInset: 0,
@@ -503,11 +656,16 @@ struct AssociatedTaskPreview: View {
                     ChatEntryRow(model: model, entry: row.entry, context: nil,
                                  working: row.working, inspect: hold, openDesktop: nil)
                 }
+                if let historyMaxHeight {
+                    viewport.frame(height: historyMaxHeight)
+                } else {
+                    viewport
+                }
             } else if available && !loading && !history.failed {
-                Text(tr("associated_task_history_empty")).foregroundStyle(.secondary)
+                Text(tr("associated_task_history_empty")).foregroundStyle(KitePalette.muted)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: historyMaxHeight == nil ? .infinity : nil, alignment: .topLeading)
         .task(id: active ? request : nil) {
             guard active, completedRequest != request else { return }
             await loadHistory(request)

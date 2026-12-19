@@ -12,7 +12,7 @@ struct SwarmStatusMark {
         } else if member.completed {
             ("checkmark", SwarmPalette.success)
         } else if member.active {
-            ("bolt.fill", SwarmPalette.accent)
+            ("bolt.fill", SwarmPalette.running)
         } else if member.attention {
             ("exclamationmark", member.status == "failed" || member.status == "error" ? SwarmPalette.issue : SwarmPalette.warning)
         } else {
@@ -24,7 +24,7 @@ struct SwarmStatusMark {
     static func task(_ state: String) -> Self {
         switch state {
         case "done": Self(label: swarmText("completed"), symbol: "checkmark", color: SwarmPalette.success)
-        case "running": Self(label: swarmText("running"), symbol: "bolt.fill", color: SwarmPalette.accent)
+        case "running": Self(label: swarmText("running"), symbol: "bolt.fill", color: SwarmPalette.running)
         case "blocked", "needs", "waiting": Self(label: swarmText("needs_attention"), symbol: "exclamationmark", color: SwarmPalette.warning)
         case "stuck", "failed": Self(label: swarmText("blocked"), symbol: "exclamationmark.triangle", color: SwarmPalette.issue)
         case "queued": Self(label: swarmText("queued"), symbol: "clock", color: SwarmPalette.muted)
@@ -37,7 +37,7 @@ struct SwarmStatusMark {
             return Self(label: swarmText("retired"), symbol: "stop", color: SwarmPalette.muted)
         }
         return switch member.status {
-        case "working": Self(label: swarmText("running"), symbol: "bolt.fill", color: SwarmPalette.accent)
+        case "working": Self(label: swarmText("running"), symbol: "bolt.fill", color: SwarmPalette.running)
         case "waiting_on": Self(label: member.waitingOn.map { swarmFormat("waiting_on", $0) } ?? swarmText("waiting"),
                                 symbol: "hourglass", color: SwarmPalette.warning)
         case "needs_you": Self(label: swarmText("needs_attention"), symbol: "exclamationmark", color: SwarmPalette.warning)
@@ -75,11 +75,11 @@ struct SwarmHiveEntry: Identifiable {
 
         var fill: Color {
             switch self {
-            case .queen: SwarmPalette.color(0x1C1B22)
-            case .working: SwarmPalette.color(0x1D2736)
-            case .done: SwarmPalette.color(0x1C2922)
-            case .waiting: SwarmPalette.color(0x2B241A)
-            case .stuck: SwarmPalette.color(0x2F1E20)
+            case .queen: SwarmPalette.color(0x1D2533)
+            case .working: SwarmPalette.runningSurface
+            case .done: SwarmPalette.successSurface
+            case .waiting: SwarmPalette.warningSurface
+            case .stuck: SwarmPalette.issueSurface
             case .idle: SwarmPalette.surface
             }
         }
@@ -87,7 +87,7 @@ struct SwarmHiveEntry: Identifiable {
         var accent: Color {
             switch self {
             case .queen: SwarmPalette.honey
-            case .working: SwarmPalette.accent
+            case .working: SwarmPalette.running
             case .done: SwarmPalette.success
             case .waiting: SwarmPalette.warning
             case .stuck: SwarmPalette.issue
@@ -340,6 +340,7 @@ struct SwarmHiveMap: View {
     @State private var zoom: CGFloat = 1
 
     var body: some View {
+        let stageShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 4) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -364,7 +365,8 @@ struct SwarmHiveMap: View {
                     }
                     .defaultScrollAnchor(.center)
                     .scrollIndicators(.hidden)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .clipShape(stageShape)
+                    .overlay { stageShape.strokeBorder(SwarmPalette.line, lineWidth: 1).allowsHitTesting(false) }
                 }
             }
         }
@@ -376,12 +378,14 @@ struct SwarmHiveMap: View {
     }
 
     private func zoomButton(_ symbol: String, title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        return Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(SwarmPalette.muted.opacity(enabled ? 1 : 0.40))
                 .iconHitArea(25)
-                .background(SwarmPalette.background.opacity(0.80), in: RoundedRectangle(cornerRadius: 5))
+                .background(SwarmPalette.raised, in: shape)
+                .overlay { shape.strokeBorder(SwarmPalette.line, lineWidth: 1).allowsHitTesting(false) }
         }
         .buttonStyle(SwarmControlStyle())
         .disabled(!enabled)
@@ -428,6 +432,7 @@ struct SwarmHiveMap: View {
             SwarmHiveCell(entry: entry, isQueen: isQueen, radius: radius, selected: isSelected)
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .disabled(!canSelect)
         .accessibilityLabel(entry.title)
         .accessibilityValue(value)
@@ -492,7 +497,7 @@ private struct SwarmHiveCell: View {
                                           center: .center, startRadius: 2, endRadius: radius))
             }
             if hovered || selected { shape.fill(entry.tone.accent.opacity(0.09)) }
-            shape.stroke(emphasized ? SwarmPalette.accent : entry.tone.accent.opacity(isQueen ? 0.54 : hovered ? 0.56 : 0.21),
+            shape.stroke(focused ? SwarmPalette.focus : selected ? SwarmPalette.accent : entry.tone.accent.opacity(isQueen ? 0.54 : hovered ? 0.56 : 0.28),
                          style: StrokeStyle(lineWidth: emphasized ? 1.8 : 1, lineJoin: .round))
             if entry.progress > 0 {
                 SwarmFlatHexagon(inset: 2.7, startDegrees: -120)
