@@ -29,6 +29,27 @@ pub(super) struct SessionBook {
     #[serde(default, skip_serializing)]
     pub(super) histories: BTreeMap<String, CachedConversation>,
 }
+impl SessionBook {
+    pub(super) fn is_archived_only(&self, host: &str, session_id: &str) -> bool {
+        let Some(records) = self.catalogs.get(host) else {
+            return false;
+        };
+        let Some(record) = records.iter().find(|r| r.id == session_id) else {
+            return false;
+        };
+        record.archived
+            && !records.iter().any(|other| {
+                other.id != record.id
+                    && !other.archived
+                    && (record
+                        .reference
+                        .as_ref()
+                        .zip(other.reference.as_ref())
+                        .is_some_and(|(a, b)| a == b)
+                        || (!record.pane_id.is_empty() && record.pane_id == other.pane_id))
+            })
+    }
+}
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

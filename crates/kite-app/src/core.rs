@@ -378,11 +378,19 @@ const MAX_CHAT_CLIENTS: usize = 3;
 const MAX_OPEN_CHAT_CLIENTS: usize = 4;
 const CHAT_CLIENT_CAPACITY_ERROR: &str = "Too many active chat sessions are open on this host; wait for a running turn or pending request to finish, then retry.";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectOutcome {
+    Pending,
+    Installed,
+    Cancelled,
+}
+
 struct ConnectingSlot {
     token: u64,
     generation: u64,
-    done_tx: watch::Sender<bool>,
-    done_rx: watch::Receiver<bool>,
+    invalidation_epoch: u64,
+    done_tx: Arc<watch::Sender<ConnectOutcome>>,
+    done_rx: watch::Receiver<ConnectOutcome>,
     cancelled: bool,
 }
 
@@ -396,7 +404,7 @@ struct ConnectSlotGuard<'a> {
 impl ConnectSlotGuard<'_> {
     /// Removes the slot under the caller's `chat_clients` synchronization and returns
     /// whether the connect remained valid/uncancelled plus the waiter notifier.
-    fn finish(mut self) -> (bool, Option<watch::Sender<bool>>) {
+    fn finish(mut self) -> (bool, Option<Arc<watch::Sender<ConnectOutcome>>>) {
         self.active = false;
         let mut slots = lock(self.slots);
         if slots.get(&self.key).is_some_and(|s| s.token == self.token) {
@@ -422,9 +430,15 @@ impl Drop for ConnectSlotGuard<'_> {
             }
         };
         if let Some(done_tx) = done_tx {
-            let _ = done_tx.send(true);
+            let _ = done_tx.send(ConnectOutcome::Cancelled);
         }
     }
+}
+
+#[cfg(test)]
+struct RuntimeWatcherHook {
+    entered_coalesce: Arc<Notify>,
+    proceed_after_coalesce: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -530,9 +544,12 @@ pub struct AppCore {
     agent_starts: Mutex<BTreeMap<String, PendingAgentStart>>,
     chat_clients: AsyncMutex<BTreeMap<AgentKey, Arc<ChatClient>>>,
     chat_connecting: Mutex<BTreeMap<AgentKey, ConnectingSlot>>,
+    chat_invalidated_epochs: Mutex<BTreeMap<AgentKey, u64>>,
     chat_client_used: Mutex<BTreeMap<AgentKey, u64>>,
     chat_client_clock: AtomicU64,
     chat_failures: Mutex<BTreeMap<AgentKey, Instant>>,
+    #[cfg(test)]
+    runtime_watcher_hook: Mutex<Option<RuntimeWatcherHook>>,
     uploads: Mutex<BTreeMap<AgentKey, Vec<Upload>>>,
     skill_drafts: Mutex<BTreeMap<AgentKey, SkillDraft>>,
     session_book: Arc<Mutex<SessionBook>>,
@@ -712,9 +729,12 @@ impl AppCore {
             agent_starts: Mutex::new(BTreeMap::new()),
             chat_clients: AsyncMutex::new(BTreeMap::new()),
             chat_connecting: Mutex::new(BTreeMap::new()),
+            chat_invalidated_epochs: Mutex::new(BTreeMap::new()),
             chat_client_used: Mutex::new(BTreeMap::new()),
             chat_client_clock: AtomicU64::new(0),
             chat_failures: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            runtime_watcher_hook: Mutex::new(None),
             uploads: Mutex::new(BTreeMap::new()),
             skill_drafts: Mutex::new(BTreeMap::new()),
             session_book: base.map(|b| b.session_book.clone()).unwrap_or_default(),
@@ -1716,9 +1736,76 @@ impl AppCore {
             .count()
     }
 
+    fn chat_invalidation_epoch(&self, key: &AgentKey) -> u64 {
+        lock(&self.chat_invalidated_epochs)
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn cancel_chat_connect(&self, key: &AgentKey) {
-        if let Some(slot) = lock(&self.chat_connecting).get_mut(key) {
-            slot.cancelled = true;
+        {
+            let mut epochs = lock(&self.chat_invalidated_epochs);
+            let entry = epochs.entry(key.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        let done_tx = {
+            let mut slots = lock(&self.chat_connecting);
+            if let Some(slot) = slots.get_mut(key) {
+                slot.cancelled = true;
+                Some(slot.done_tx.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(done_tx) = done_tx {
+            let _ = done_tx.send(ConnectOutcome::Cancelled);
+        }
+    }
+
+    fn is_chat_target_active(
+        &self,
+        c: &Connected,
+        conversation: &ConversationKey,
+        key: &AgentKey,
+        agent: &Agent,
+    ) -> bool {
+        if lock(&self.session_book).is_archived_only(&c.host.id, &conversation.conversation) {
+            return false;
+        }
+        let state = lock(&self.state);
+        state.snapshot.agents.iter().any(|a| {
+            a.terminal_id == agent.terminal_id
+                && a.pane_id == agent.pane_id
+                && AgentKey::new(&c.host.id, a) == *key
+        })
+    }
+
+    fn report_chat_capacity_error(
+        &self,
+        conversation: &ConversationKey,
+        generation: u64,
+        bound: &impl Fn(&LiveSession) -> bool,
+    ) {
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let already_reported = self
+            .read_live(conversation, |live| {
+                !live.composer.ready
+                    && !live.composer.loading
+                    && live.composer.details == CHAT_CLIENT_CAPACITY_ERROR
+            })
+            .unwrap_or(false);
+        if !already_reported {
+            self.update_live(conversation, |live| {
+                if bound(live) {
+                    live.composer = Composer {
+                        details: CHAT_CLIENT_CAPACITY_ERROR.into(),
+                        ..Composer::default()
+                    };
+                }
+            });
         }
     }
 
@@ -1792,20 +1879,34 @@ impl AppCore {
         let bound = |live: &LiveSession| live.active_agent().is_some_and(|a| a.key == key);
         enum ConnectPlan<'a> {
             Ready(Arc<ChatClient>),
-            Wait(watch::Receiver<bool>),
+            Wait(watch::Receiver<ConnectOutcome>),
             Connect(ConnectSlotGuard<'a>),
             CapacityExceeded,
             Skip,
         }
+        enum ConnectErrorReport {
+            Capacity,
+            Details(String),
+        }
+        let started_epoch = self.chat_invalidation_epoch(&key);
         let client = loop {
-            if self.generation.load(Ordering::SeqCst) != generation || c.ssh.is_closed() {
+            if self.generation.load(Ordering::SeqCst) != generation
+                || c.ssh.is_closed()
+                || self.chat_invalidation_epoch(&key) != started_epoch
+            {
                 return;
             }
             let (plan, retired) = {
                 let mut clients = self.chat_clients.lock().await;
                 let mut retired = self.prune_closed_chat_clients(&mut clients);
                 let in_flight = self.in_flight_chat_connects(generation);
-                let plan = if let Some(existing) = clients.get(&key).cloned() {
+                let plan = if self.generation.load(Ordering::SeqCst) != generation
+                    || c.ssh.is_closed()
+                    || self.chat_invalidation_epoch(&key) != started_epoch
+                    || !self.is_chat_target_active(c, conversation, &key, agent)
+                {
+                    ConnectPlan::Skip
+                } else if let Some(existing) = clients.get(&key).cloned() {
                     self.touch_chat_client(&key);
                     retired.extend(self.evict_idle_chat_clients(
                         &mut clients,
@@ -1814,12 +1915,21 @@ impl AppCore {
                         Some(&key),
                     ));
                     ConnectPlan::Ready(existing)
-                } else if let Some(done_rx) = lock(&self.chat_connecting)
+                } else if let Some((cancelled, done_rx)) = lock(&self.chat_connecting)
                     .get(&key)
                     .filter(|slot| slot.generation == generation)
-                    .map(|slot| slot.done_rx.clone())
+                    .map(|slot| {
+                        (
+                            slot.cancelled || slot.invalidation_epoch != started_epoch,
+                            slot.done_rx.clone(),
+                        )
+                    })
                 {
-                    ConnectPlan::Wait(done_rx)
+                    if cancelled {
+                        ConnectPlan::Skip
+                    } else {
+                        ConnectPlan::Wait(done_rx)
+                    }
                 } else if lock(&self.chat_failures)
                     .get(&key)
                     .is_some_and(|retry| Instant::now() < *retry)
@@ -1843,14 +1953,15 @@ impl AppCore {
                     if clients.len().saturating_add(in_flight) >= MAX_OPEN_CHAT_CLIENTS {
                         ConnectPlan::CapacityExceeded
                     } else {
-                        let (done_tx, done_rx) = watch::channel(false);
+                        let (done_tx, done_rx) = watch::channel(ConnectOutcome::Pending);
                         let token = self.chat_client_clock.fetch_add(1, Ordering::Relaxed) + 1;
                         lock(&self.chat_connecting).insert(
                             key.clone(),
                             ConnectingSlot {
                                 token,
                                 generation,
-                                done_tx,
+                                invalidation_epoch: started_epoch,
+                                done_tx: Arc::new(done_tx),
                                 done_rx,
                                 cancelled: false,
                             },
@@ -1870,29 +1981,18 @@ impl AppCore {
                 ConnectPlan::Ready(existing) => break existing,
                 ConnectPlan::Skip => return,
                 ConnectPlan::Wait(mut done_rx) => {
-                    let _ = done_rx.wait_for(|done| *done).await;
+                    let outcome = done_rx
+                        .wait_for(|state| *state != ConnectOutcome::Pending)
+                        .await
+                        .map(|state| *state)
+                        .unwrap_or(ConnectOutcome::Cancelled);
+                    if outcome != ConnectOutcome::Installed {
+                        return;
+                    }
                     continue;
                 }
                 ConnectPlan::CapacityExceeded => {
-                    if self.generation.load(Ordering::SeqCst) == generation {
-                        let already_reported = self
-                            .read_live(conversation, |live| {
-                                !live.composer.ready
-                                    && !live.composer.loading
-                                    && live.composer.details == CHAT_CLIENT_CAPACITY_ERROR
-                            })
-                            .unwrap_or(false);
-                        if !already_reported {
-                            self.update_live(conversation, |live| {
-                                if bound(live) {
-                                    live.composer = Composer {
-                                        details: CHAT_CLIENT_CAPACITY_ERROR.into(),
-                                        ..Composer::default()
-                                    };
-                                }
-                            });
-                        }
-                    }
+                    self.report_chat_capacity_error(conversation, generation, &bound);
                     return;
                 }
                 ConnectPlan::Connect(guard) => {
@@ -1905,13 +2005,15 @@ impl AppCore {
                     // `self.chat_clients` so other healthy sessions never block behind it.
                     let connected_result =
                         ChatClient::connect(&c.ssh, &agent.pane_id, &reference.value).await;
-                    let (installed, stale_client, done_tx, retired, report_error) = {
+                    let (installed, stale_client, done_tx, outcome, retired, report_error) = {
                         let mut clients = self.chat_clients.lock().await;
                         let mut retired = self.prune_closed_chat_clients(&mut clients);
                         let (slot_valid, done_tx) = guard.finish();
                         let still_valid = slot_valid
                             && self.generation.load(Ordering::SeqCst) == generation
-                            && !c.ssh.is_closed();
+                            && !c.ssh.is_closed()
+                            && self.chat_invalidation_epoch(&key) == started_epoch
+                            && self.is_chat_target_active(c, conversation, &key, agent);
                         match connected_result {
                             Ok(connected) => {
                                 if still_valid {
@@ -1930,41 +2032,76 @@ impl AppCore {
                                         in_flight,
                                         Some(&key),
                                     ));
-                                    (Some(connected), None, done_tx, retired, None)
+                                    (
+                                        Some(connected),
+                                        None,
+                                        done_tx,
+                                        ConnectOutcome::Installed,
+                                        retired,
+                                        None,
+                                    )
                                 } else {
-                                    (None, Some(connected), done_tx, retired, None)
+                                    (
+                                        None,
+                                        Some(connected),
+                                        done_tx,
+                                        ConnectOutcome::Cancelled,
+                                        retired,
+                                        None,
+                                    )
                                 }
                             }
+                            Err(composer::Error::Ssh(SshError::PersistentStreamLimit)) => (
+                                None,
+                                None,
+                                done_tx,
+                                ConnectOutcome::Cancelled,
+                                retired,
+                                still_valid.then_some(ConnectErrorReport::Capacity),
+                            ),
                             Err(error) => {
                                 let report_error = if still_valid {
                                     lock(&self.chat_failures).insert(
                                         key.clone(),
                                         Instant::now() + Duration::from_secs(5),
                                     );
-                                    Some(error.to_string())
+                                    Some(ConnectErrorReport::Details(error.to_string()))
                                 } else {
                                     None
                                 };
-                                (None, None, done_tx, retired, report_error)
+                                (
+                                    None,
+                                    None,
+                                    done_tx,
+                                    ConnectOutcome::Cancelled,
+                                    retired,
+                                    report_error,
+                                )
                             }
                         }
                     };
                     drop(retired);
                     drop(stale_client);
                     if let Some(tx) = done_tx {
-                        let _ = tx.send(true);
+                        let _ = tx.send(outcome);
                     }
-                    if let Some(details) = report_error
-                        && self.generation.load(Ordering::SeqCst) == generation
-                    {
-                        self.update_live(conversation, |live| {
-                            if bound(live) {
-                                live.composer = Composer {
-                                    details,
-                                    ..Composer::default()
-                                };
-                            }
-                        });
+                    match report_error {
+                        Some(ConnectErrorReport::Capacity) => {
+                            self.report_chat_capacity_error(conversation, generation, &bound);
+                        }
+                        Some(ConnectErrorReport::Details(details))
+                            if self.generation.load(Ordering::SeqCst) == generation =>
+                        {
+                            self.update_live(conversation, |live| {
+                                if bound(live) {
+                                    live.composer = Composer {
+                                        details,
+                                        ..Composer::default()
+                                    };
+                                }
+                            });
+                        }
+                        _ => {}
                     }
                     match installed {
                         Some(connected) => break connected,
@@ -1994,11 +2131,12 @@ impl AppCore {
         });
         let settings = client.displayed_settings(&selected);
         let uploads = lock(&self.uploads).get(&key).cloned().unwrap_or_default();
-        // Mark the subscription before taking the initial snapshot. Events arriving
+        // Mark the subscription before taking the atomic initial snapshot. Events arriving
         // before the new task is first polled must still wake the watcher.
         let mut observer = client.observer();
-        let last_history = observer.borrow_and_update().1;
-        let runtime = observer.runtime();
+        let _ = observer.borrow_and_update();
+        let (runtime, closed) = observer.snapshot();
+        let last_history = runtime.history_revision();
         let failure_item_id = runtime.failure_item_id().map(str::to_owned);
         let error_details = runtime.error.clone().unwrap_or_default();
         if self.generation.load(Ordering::SeqCst) == generation {
@@ -2019,25 +2157,32 @@ impl AppCore {
                         usage: client.usage(),
                         ..Composer::default()
                     };
-                    let same_watcher = live.runtime_client_id == Some(client.id())
-                        && live
-                            .runtime_job
-                            .as_ref()
-                            .is_some_and(|job| !job.is_finished());
-                    if !same_watcher {
-                        if let Some(old) = live.runtime_job.take() {
-                            old.abort();
+                    if closed {
+                        live.route(&runtime);
+                        if let Some(error) = &runtime.error {
+                            live.composer.details.clone_from(error);
                         }
-                        live.runtime_client_id = Some(client.id());
-                        live.apply_streamed(runtime.streamed_messages());
-                        live.runtime_job = Some(tokio::spawn(watch_client_runtime(
-                            self.self_weak.clone(),
-                            conversation.clone(),
-                            key.clone(),
-                            observer,
-                            last_history,
-                            generation,
-                        )));
+                    } else {
+                        let same_watcher = live.runtime_client_id == Some(client.id())
+                            && live
+                                .runtime_job
+                                .as_ref()
+                                .is_some_and(|job| !job.is_finished());
+                        if !same_watcher {
+                            if let Some(old) = live.runtime_job.take() {
+                                old.abort();
+                            }
+                            live.runtime_client_id = Some(client.id());
+                            live.apply_streamed(runtime.streamed_messages());
+                            live.runtime_job = Some(tokio::spawn(watch_client_runtime(
+                                self.self_weak.clone(),
+                                conversation.clone(),
+                                key.clone(),
+                                observer,
+                                last_history,
+                                generation,
+                            )));
+                        }
                     }
                 }
             });
@@ -2443,12 +2588,13 @@ impl AppCore {
             let mut clients = self.chat_clients.lock().await;
             let retired = std::mem::take(&mut *clients);
             let cancelled = std::mem::take(&mut *lock(&self.chat_connecting));
+            lock(&self.chat_invalidated_epochs).clear();
             lock(&self.chat_client_used).clear();
             (retired, cancelled)
         };
         drop(retired_clients);
         for slot in cancelled_connects.into_values() {
-            let _ = slot.done_tx.send(true);
+            let _ = slot.done_tx.send(ConnectOutcome::Cancelled);
         }
         lock(&self.chat_failures).clear();
         for files in lock(&self.uploads).values_mut() {
@@ -3567,20 +3713,35 @@ async fn watch_client_runtime(
             && observer.phase() == ResponseActivity::Responding
             && observer.revisions().1 == last_history
         {
+            #[cfg(test)]
+            let test_hook = weak
+                .upgrade()
+                .and_then(|core| lock(&core.runtime_watcher_hook).take());
+            #[cfg(test)]
+            if let Some(hook) = &test_hook {
+                hook.entered_coalesce.notify_one();
+            }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(33)) => {}
                 _ = observer.wait_for_history_or_close(last_history) => {}
             }
+            #[cfg(test)]
+            if let Some(hook) = test_hook {
+                hook.proceed_after_coalesce.notified().await;
+            }
         }
-        let (_, history_rev) = observer.borrow_and_update();
+        // Mark the watch value seen BEFORE taking the atomic snapshot so any
+        // concurrent disconnect is either reflected in `snapshot()` or wakes
+        // the next `changed().await`.
+        let _ = observer.borrow_and_update();
         let Some(core) = weak.upgrade() else {
             break;
         };
         if core.generation.load(Ordering::SeqCst) != generation {
             break;
         }
-        let runtime = observer.runtime();
-        let closed = observer.is_closed();
+        let (runtime, closed) = observer.snapshot();
+        let history_rev = runtime.history_revision();
         let history_advanced = history_rev != last_history;
         last_history = history_rev;
         if !channel_open && !closed && !history_advanced {

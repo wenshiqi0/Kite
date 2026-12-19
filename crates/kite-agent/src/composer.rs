@@ -204,11 +204,31 @@ struct Rpc {
     sequence: AtomicU64,
     closed: Arc<AtomicBool>,
     shutdown: watch::Sender<bool>,
+    deadline: Duration,
 }
 static CLIENT_IDS: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Default)]
+struct ObservedRuntime {
+    state: RuntimeState,
+    closed: bool,
+}
+
 async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|closed| *closed).await;
+}
+
+struct ReplyGuard<'a> {
+    replies: &'a Replies,
+    id: Option<String>,
+}
+
+impl Drop for ReplyGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            lock(self.replies).remove(&id);
+        }
+    }
 }
 
 struct WriteGuard<'a> {
@@ -239,12 +259,12 @@ impl Drop for WriteGuard<'_> {
 
 /// Lightweight observer of a [`Client`]'s runtime state and revision updates.
 /// Holds no `Rpc`, `ByteStream`, or reader handle, so retaining it cannot keep
-/// the underlying SSH channel open, yet it still preserves the final disconnect
-/// state even after the last `Arc<Client>` has been pruned and dropped.
+/// the underlying SSH channel open, yet it still delivers an atomic
+/// `(RuntimeState, closed)` snapshot even after the last `Arc<Client>` has
+/// been pruned and dropped.
 pub struct ClientObserver {
     id: u64,
-    runtime: Arc<Mutex<RuntimeState>>,
-    closed: Arc<AtomicBool>,
+    runtime: Arc<Mutex<ObservedRuntime>>,
     updates: watch::Receiver<(u64, u64)>,
 }
 
@@ -253,13 +273,13 @@ impl ClientObserver {
         self.id
     }
     pub fn phase(&self) -> crate::interaction::Activity {
-        lock(&self.runtime).phase()
+        lock(&self.runtime).state.phase()
     }
-    pub fn runtime(&self) -> RuntimeState {
-        lock(&self.runtime).clone()
-    }
-    pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+    /// Atomically reads `(RuntimeState, closed)` under the same mutex so
+    /// observers never witness a torn `(Responding, closed = true)` transition.
+    pub fn snapshot(&self) -> (RuntimeState, bool) {
+        let observed = lock(&self.runtime);
+        (observed.state.clone(), observed.closed)
     }
     pub fn revisions(&self) -> (u64, u64) {
         *self.updates.borrow()
@@ -282,7 +302,7 @@ pub struct Client {
     id: u64,
     rpc: Arc<Rpc>,
     reader: JoinHandle<()>,
-    runtime: Arc<Mutex<RuntimeState>>,
+    runtime: Arc<Mutex<ObservedRuntime>>,
     updates: watch::Sender<(u64, u64)>,
     usage: Arc<Mutex<usage::Tracker>>,
     usage_job: Mutex<Option<JoinHandle<()>>>,
@@ -312,7 +332,7 @@ impl Rpc {
         }
         bytes.push(b'\n');
         let mut shutdown_rx = self.shutdown.subscribe();
-        let outcome = tokio::time::timeout(DEADLINE, async {
+        let outcome = tokio::time::timeout(self.deadline, async {
             let mut guard = tokio::select! {
                 biased;
                 _ = wait_shutdown(&mut shutdown_rx) => {
@@ -367,15 +387,13 @@ impl Rpc {
         let id = format!("kite-{}", self.sequence.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         lock(&self.replies).insert(id.clone(), tx);
-        if let Err(e) = self
-            .write(json!({"id":id,"method":method,"params":params}))
-            .await
-        {
-            lock(&self.replies).remove(&id);
-            return Err(e);
-        }
-        let response = tokio::time::timeout(DEADLINE, rx).await;
-        lock(&self.replies).remove(&id);
+        let _reply_guard = ReplyGuard {
+            replies: &self.replies,
+            id: Some(id.clone()),
+        };
+        self.write(json!({"id":id,"method":method,"params":params}))
+            .await?;
+        let response = tokio::time::timeout(self.deadline, rx).await;
         response
             .map_err(|_| Error::Timeout)?
             .map_err(|_| Error::Remote("backend disconnected".into()))?
@@ -400,12 +418,23 @@ impl Client {
             return Err(Error::Invalid("thread ID"));
         }
         let stream = ssh
-            .open_command(&helper_command(&format!("proxy --pane {}", quote(pane))))
+            .open_persistent_command(&helper_command(&format!("proxy --pane {}", quote(pane))))
             .await?;
         Self::from_stream(stream, thread).await
     }
 
     async fn from_stream<S>(stream: S, thread: &str) -> Result<Self, Error>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::from_stream_with_deadline(stream, thread, DEADLINE).await
+    }
+
+    async fn from_stream_with_deadline<S>(
+        stream: S,
+        thread: &str,
+        deadline: Duration,
+    ) -> Result<Self, Error>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
@@ -415,7 +444,7 @@ impl Client {
         let replies: Replies = Arc::new(Mutex::new(BTreeMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown, _) = watch::channel(false);
-        let runtime = Arc::new(Mutex::new(RuntimeState::default()));
+        let runtime = Arc::new(Mutex::new(ObservedRuntime::default()));
         let (updates, _) = watch::channel((0, 0));
         let usage = Arc::new(Mutex::new(usage::Tracker::default()));
         let rx_usage = usage.clone();
@@ -444,9 +473,12 @@ impl Client {
                     }
                 };
                 let revisions = {
-                    let mut state = lock(&rx_runtime);
-                    state.ingest(&value, &rx_thread);
-                    (state.stream_revision(), state.history_revision())
+                    let mut observed = lock(&rx_runtime);
+                    observed.state.ingest(&value, &rx_thread);
+                    (
+                        observed.state.stream_revision(),
+                        observed.state.history_revision(),
+                    )
                 };
                 rx_updates.send_if_modified(|current| {
                     if *current != revisions {
@@ -470,17 +502,25 @@ impl Client {
             }
             // Abort any blocked writer first so teardown cannot stall behind backpressure.
             let _ = rx_shutdown.send(true);
-            // Publish final disconnect state and wake observers BEFORE flipping
-            // `rx_closed`, so closed-client pruning can never drop the final state.
+            // Atomically publish final disconnect state AND mark `closed = true`
+            // under the same mutex before waking observers or flipping `rx_closed`,
+            // so observers never witness a torn `(Responding, closed = true)` pair
+            // and closed-client pruning can never drop the final state.
             let revisions = {
-                let mut state = lock(&rx_runtime);
+                let mut observed = lock(&rx_runtime);
                 if !matches!(
-                    state.phase(),
+                    observed.state.phase(),
                     crate::interaction::Activity::Idle | crate::interaction::Activity::Failed
                 ) {
-                    state.disconnected();
+                    observed.state.disconnected();
+                } else {
+                    observed.state.clear_pending_interactions();
                 }
-                (state.stream_revision(), state.history_revision())
+                observed.closed = true;
+                (
+                    observed.state.stream_revision(),
+                    observed.state.history_revision(),
+                )
             };
             rx_updates.send_if_modified(|current| {
                 if *current != revisions {
@@ -508,6 +548,7 @@ impl Client {
                 sequence: AtomicU64::new(1),
                 closed,
                 shutdown,
+                deadline,
             }),
             reader,
             runtime,
@@ -647,13 +688,13 @@ impl Client {
         self.id
     }
     pub fn phase(&self) -> crate::interaction::Activity {
-        lock(&self.runtime).phase()
+        lock(&self.runtime).state.phase()
     }
     pub fn has_protected_activity(&self) -> bool {
-        lock(&self.runtime).has_protected_activity()
+        lock(&self.runtime).state.has_protected_activity()
     }
     pub fn runtime(&self) -> RuntimeState {
-        lock(&self.runtime).clone()
+        lock(&self.runtime).state.clone()
     }
     pub fn subscribe(&self) -> watch::Receiver<(u64, u64)> {
         self.updates.subscribe()
@@ -662,14 +703,16 @@ impl Client {
         ClientObserver {
             id: self.id,
             runtime: self.runtime.clone(),
-            closed: self.rpc.closed.clone(),
             updates: self.updates.subscribe(),
         }
     }
     fn notify_runtime(&self) {
         let revisions = {
-            let state = lock(&self.runtime);
-            (state.stream_revision(), state.history_revision())
+            let observed = lock(&self.runtime);
+            (
+                observed.state.stream_revision(),
+                observed.state.history_revision(),
+            )
         };
         self.updates.send_if_modified(|current| {
             if *current != revisions {
@@ -720,7 +763,7 @@ impl Client {
         }));
     }
     pub fn reconcile_async(&self, history: &crate::async_input::History) {
-        lock(&self.runtime).reconcile_async(history);
+        lock(&self.runtime).state.reconcile_async(history);
         self.notify_runtime();
     }
     pub fn is_observing(&self) -> bool {
@@ -743,14 +786,14 @@ impl Client {
                 }
                 self.subscribed.store(true, Ordering::SeqCst);
                 if value["thread"].get("status").is_some() {
-                    lock(&self.runtime).ingest(&json!({"method":"thread/status/changed","params":{"threadId":self.thread,"status":value["thread"]["status"]}}),&self.thread);
+                    lock(&self.runtime).state.ingest(&json!({"method":"thread/status/changed","params":{"threadId":self.thread,"status":value["thread"]["status"]}}),&self.thread);
                 }
                 if value["thread"]["status"]["type"] == "idle" {
-                    let revision = lock(&self.runtime).turn_revision();
+                    let revision = lock(&self.runtime).state.turn_revision();
                     if let Ok(page) = self.request("thread/turns/list", json!({"threadId":self.thread,"limit":1,"itemsView":"notLoaded","sortDirection":"desc"})).await
                         && let Some(turn) = page["data"].as_array().and_then(|turns| turns.first())
                     {
-                        lock(&self.runtime).restore_failed_turn(revision, turn);
+                        lock(&self.runtime).state.restore_failed_turn(revision, turn);
                     }
                 }
                 self.notify_runtime();
@@ -763,23 +806,23 @@ impl Client {
         }
     }
     pub async fn answer(&self, id: &str, answers: &[Answer]) -> Result<(), Error> {
-        let follow_up = lock(&self.runtime).async_reply(id, answers)?;
+        let follow_up = lock(&self.runtime).state.async_reply(id, answers)?;
         if let Some(text) = follow_up {
             let turns = self.request("thread/turns/list", json!({"threadId":self.thread,"limit":1,"itemsView":"notLoaded","sortDirection":"desc"})).await?;
             let (method, params) = follow_up_request(&self.thread, &text, &turns)?;
             self.request(method, params).await?;
         } else {
-            let reply = lock(&self.runtime).question_reply(id, answers)?;
+            let reply = lock(&self.runtime).state.question_reply(id, answers)?;
             self.write(reply).await?;
         }
-        lock(&self.runtime).answered(id);
+        lock(&self.runtime).state.answered(id);
         self.notify_runtime();
         Ok(())
     }
     pub async fn approve(&self, id: &str, choice: u32) -> Result<(), Error> {
-        let reply = lock(&self.runtime).approval_reply(id, choice)?;
+        let reply = lock(&self.runtime).state.approval_reply(id, choice)?;
         self.write(reply).await?;
-        lock(&self.runtime).answered(id);
+        lock(&self.runtime).state.answered(id);
         self.notify_runtime();
         Ok(())
     }
@@ -818,12 +861,12 @@ impl Client {
             .ok_or(Error::Invalid("model unavailable"))?;
         let input = turn_input(blocks, skills, model)?;
         settings::validate(&self.settings, &selected.settings)?;
-        let unanswered = lock(&self.runtime).unanswered_question_replies();
+        let unanswered = lock(&self.runtime).state.unanswered_question_replies();
         for (id, reply) in unanswered {
             self.write(reply).await?;
-            lock(&self.runtime).answered(&id);
+            lock(&self.runtime).state.answered(&id);
         }
-        lock(&self.runtime).begin();
+        lock(&self.runtime).state.begin();
         self.notify_runtime();
         let mut params = json!({"threadId":self.thread,"input":input,"model":selected.model,"effort":selected.effort});
         if let Some(tier) = selected.service_tier {
@@ -836,11 +879,11 @@ impl Client {
             &self.configuration,
         );
         if let Err(error) = self.request("turn/start", params).await {
-            lock(&self.runtime).failed(error.to_string());
+            lock(&self.runtime).state.failed(error.to_string());
             self.notify_runtime();
             return Err(error);
         }
-        lock(&self.runtime).accepted();
+        lock(&self.runtime).state.accepted();
         self.notify_runtime();
         for _ in 0..3 {
             let _ = self.observe_thread().await;
@@ -1683,17 +1726,261 @@ mod tests {
             .unwrap();
 
         // Observer must still deliver final Failed state, cleared streamed messages,
-        // "chat connection closed" error, and advanced history revision.
-        let (_, final_history) = observer.borrow_and_update();
-        assert!(final_history > initial_history);
-        assert!(observer.is_closed());
-        let final_runtime = observer.runtime();
+        // "chat connection closed" error, and advanced history revision via atomic snapshot.
+        let _ = observer.borrow_and_update();
+        let (final_runtime, closed) = observer.snapshot();
+        assert!(closed);
+        assert!(final_runtime.history_revision() > initial_history);
         assert_eq!(final_runtime.phase(), crate::interaction::Activity::Failed);
         assert_eq!(
             final_runtime.error.as_deref(),
             Some("chat connection closed")
         );
         assert!(final_runtime.streamed_messages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_eof_in_idle_phase_clears_pending_non_blocking_question_and_bumps_revision() {
+        const THREAD: &str = "12345678-1234-1234-1234-123456789abc";
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (drop_tx, drop_rx) = oneshot::channel();
+        let stream = TrackedStream {
+            inner: client_io,
+            dropped: dropped.clone(),
+            on_drop: Some(drop_tx),
+            write_blocked: None,
+        };
+        let server_task =
+            tokio::spawn(
+                async move { serve_handshake(server_io, THREAD, vec![THREAD.into()]).await },
+            );
+
+        let client = Arc::new(Client::from_stream(stream, THREAD).await.unwrap());
+        let mut peer = server_task.await.unwrap();
+        let mut observer = client.observer();
+
+        // Deliver a non-blocking question while the thread remains in Idle phase.
+        let question_event = json!({
+            "id": "nb-q-1",
+            "method": "item/tool/requestUserInput",
+            "params": {
+                "threadId": THREAD,
+                "turnId": "turn-idle",
+                "isBlocking": false,
+                "questions": [{
+                    "id": "choice",
+                    "header": "Optional",
+                    "question": "Pick if you want",
+                    "isOther": false,
+                    "options": [{"label": "Yes", "description": "Yes"}]
+                }]
+            }
+        });
+        let mut line = serde_json::to_vec(&question_event).unwrap();
+        line.push(b'\n');
+        peer.write_all(&line).await.unwrap();
+        peer.flush().await.unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while client.runtime().question().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(client.phase(), crate::interaction::Activity::Idle);
+        assert!(client.has_protected_activity());
+        let (before_stream_rev, before_history_rev) = observer.borrow_and_update();
+
+        // Peer closes while phase is Idle: stale non-blocking question must be cleared
+        // and stream revision incremented without fabricating a bogus Failed phase.
+        drop(peer);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !client.is_closed() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), drop_rx)
+            .await
+            .expect("stream must drop on EOF")
+            .unwrap();
+
+        let (after_stream_rev, after_history_rev) = observer.borrow_and_update();
+        let (final_runtime, closed) = observer.snapshot();
+        assert!(closed);
+        assert!(after_stream_rev > before_stream_rev);
+        assert_eq!(after_history_rev, before_history_rev);
+        assert_eq!(final_runtime.phase(), crate::interaction::Activity::Idle);
+        assert!(final_runtime.question().is_none());
+        assert!(final_runtime.approval().is_none());
+        assert!(!final_runtime.has_protected_activity());
+    }
+
+    #[tokio::test]
+    async fn cancelled_rpc_requests_always_clean_up_pending_replies_on_drop() {
+        const THREAD: &str = "12345678-1234-1234-1234-123456789abc";
+        let (client_io, server_io) = tokio::io::duplex(256);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (drop_tx, _drop_rx) = oneshot::channel();
+        let write_blocked = Arc::new(tokio::sync::Notify::new());
+        let stream = TrackedStream {
+            inner: client_io,
+            dropped: dropped.clone(),
+            on_drop: Some(drop_tx),
+            write_blocked: Some(write_blocked.clone()),
+        };
+        let server_task =
+            tokio::spawn(
+                async move { serve_handshake(server_io, THREAD, vec![THREAD.into()]).await },
+            );
+
+        let client = Arc::new(Client::from_stream(stream, THREAD).await.unwrap());
+        let peer = server_task.await.unwrap();
+        let (peer_read, mut peer_write) = tokio::io::split(peer);
+        let mut peer_reader = BufReader::new(peer_read);
+
+        // (a) Cancel request 2 while blocked waiting on the writer mutex held by request 1.
+        let c1 = client.clone();
+        let big_payload = "z".repeat(4096);
+        let req1 =
+            tokio::spawn(
+                async move { c1.request("first/slow", json!({"blob": big_payload})).await },
+            );
+        tokio::time::timeout(Duration::from_secs(2), write_blocked.notified())
+            .await
+            .expect("first request must hit write backpressure");
+
+        let c2 = client.clone();
+        let req2 = tokio::spawn(async move { c2.request("second/queued", json!({})).await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while lock(&client.rpc.replies).len() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+        req2.abort();
+        let _ = req2.await;
+        assert_eq!(
+            lock(&client.rpc.replies).len(),
+            1,
+            "cancelling queued request while waiting for writer lock must remove its pending reply"
+        );
+        assert!(!client.is_closed());
+
+        // Drain request 1 from peer and verify it still succeeds cleanly.
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), peer_reader.read_line(&mut line))
+            .await
+            .expect("peer must read first request")
+            .unwrap();
+        let req1_json: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req1_json["method"], "first/slow");
+        let mut reply =
+            serde_json::to_vec(&json!({"id": req1_json["id"], "result": {"ok": true}})).unwrap();
+        reply.push(b'\n');
+        peer_write.write_all(&reply).await.unwrap();
+        peer_write.flush().await.unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(2), req1)
+            .await
+            .expect("first request must complete")
+            .unwrap()
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert!(lock(&client.rpc.replies).is_empty());
+
+        // (b) Cancel request 3 AFTER its write completes while awaiting server response.
+        let c3 = client.clone();
+        let req3 = tokio::spawn(async move { c3.request("third/awaiting", json!({})).await });
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), peer_reader.read_line(&mut line))
+            .await
+            .expect("peer must read third request")
+            .unwrap();
+        let req3_json: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req3_json["method"], "third/awaiting");
+        assert_eq!(lock(&client.rpc.replies).len(), 1);
+        req3.abort();
+        let _ = req3.await;
+        assert!(
+            lock(&client.rpc.replies).is_empty(),
+            "cancelling request while awaiting reply must remove its pending reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_deadline_expiry_discards_writer_and_fails_queued_writer_fast() {
+        const THREAD: &str = "12345678-1234-1234-1234-123456789abc";
+        let (client_io, server_io) = tokio::io::duplex(256);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (drop_tx, drop_rx) = oneshot::channel();
+        let write_blocked = Arc::new(tokio::sync::Notify::new());
+        let stream = TrackedStream {
+            inner: client_io,
+            dropped: dropped.clone(),
+            on_drop: Some(drop_tx),
+            write_blocked: Some(write_blocked.clone()),
+        };
+        let server_task =
+            tokio::spawn(
+                async move { serve_handshake(server_io, THREAD, vec![THREAD.into()]).await },
+            );
+
+        let client = Arc::new(
+            Client::from_stream_with_deadline(stream, THREAD, Duration::from_millis(80))
+                .await
+                .unwrap(),
+        );
+        let mut peer = server_task.await.unwrap();
+
+        // Writer 1 blocks on backpressure; Writer 2 queues on the writer mutex.
+        let c1 = client.clone();
+        let big_payload = "w".repeat(4096);
+        let req1 = tokio::spawn(async move {
+            c1.request("timeout/writer", json!({"blob": big_payload}))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), write_blocked.notified())
+            .await
+            .expect("writer 1 must hit backpressure");
+
+        let c2 = client.clone();
+        let req2 = tokio::spawn(async move { c2.request("queued/contender", json!({})).await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while lock(&client.rpc.replies).len() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+
+        // Real 80ms write deadline expires: Writer 1 gets Timeout, WriteGuard discards writer &
+        // fires shutdown, Writer 2 fails fast with disconnected error, stream drops cleanly.
+        let err1 = tokio::time::timeout(Duration::from_secs(1), req1)
+            .await
+            .expect("writer 1 must time out")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err1, Error::Timeout));
+        let err2 = tokio::time::timeout(Duration::from_millis(500), req2)
+            .await
+            .expect("queued writer 2 must fail fast after writer 1 times out")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err2, Error::Remote(_)));
+
+        tokio::time::timeout(Duration::from_millis(500), drop_rx)
+            .await
+            .expect("stream must drop promptly after write timeout")
+            .unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(client.is_closed());
+        assert!(lock(&client.rpc.replies).is_empty());
+
+        let mut remaining = Vec::new();
+        tokio::time::timeout(Duration::from_millis(500), peer.read_to_end(&mut remaining))
+            .await
+            .expect("peer must observe EOF without corrupted queued frame")
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&remaining).contains("queued/contender"),
+            "queued contender must never write onto discarded stream"
+        );
     }
 }
 #[test]
