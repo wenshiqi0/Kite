@@ -375,6 +375,18 @@ impl RuntimeState {
             self.activity
         }
     }
+    pub fn has_protected_activity(&self) -> bool {
+        self.approval.is_some()
+            || !self.questions.is_empty()
+            || matches!(
+                self.phase(),
+                Activity::Sending
+                    | Activity::Thinking
+                    | Activity::Tool
+                    | Activity::Responding
+                    | Activity::Waiting
+            )
+    }
     pub fn begin(&mut self) {
         if matches!(self.activity, Activity::Idle | Activity::Failed) {
             self.prune_for_new_turn();
@@ -411,6 +423,18 @@ impl RuntimeState {
         self.messages.clear();
         self.saw_turn_start = false;
         self.failed("chat connection closed".into());
+    }
+    /// Clears stale pending approval/question requests when the live transport
+    /// closes in an `Idle` or `Failed` phase (for example, an unanswered
+    /// non-blocking question) without manufacturing a bogus turn failure.
+    pub fn clear_pending_interactions(&mut self) -> bool {
+        if self.approval.is_none() && self.questions.is_empty() {
+            return false;
+        }
+        self.approval = None;
+        self.questions.clear();
+        self.bump_stream();
+        true
     }
     pub fn ingest(&mut self, value: &Value, thread: &str) {
         let Some(method) = value["method"].as_str() else {

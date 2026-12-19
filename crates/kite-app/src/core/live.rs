@@ -722,6 +722,29 @@ impl AppCore {
         }
         Some(value)
     }
+    /// Mutates a `LiveSession` and returns any reconciled `Snapshot` for the
+    /// caller to deliver to `self.observer` *after* releasing outer locks (such
+    /// as `chat_clients`).
+    pub(super) fn update_live_deferred<T>(
+        &self,
+        key: &ConversationKey,
+        f: impl FnOnce(&mut LiveSession) -> T,
+    ) -> (Option<T>, Option<Snapshot>) {
+        let mut state = lock(&self.state);
+        let Some(live) = state.live.get_mut(key) else {
+            return (None, None);
+        };
+        let value = f(live);
+        let snapshot = if state.selected.as_ref() == Some(key) {
+            self.reconcile(&mut state);
+            state.snapshot.unread_count = self.unread_notifications.load(Ordering::SeqCst);
+            state.snapshot.revision = state.snapshot.revision.saturating_add(1);
+            Some(state.snapshot.clone())
+        } else {
+            None
+        };
+        (Some(value), snapshot)
+    }
     pub(super) fn read_live<T>(
         &self,
         key: &ConversationKey,
@@ -842,7 +865,7 @@ impl AppCore {
         f: impl FnOnce(&mut CoreState),
     ) {
         let seed = next.as_ref().and_then(|key| self.live_seed(key));
-        let evicted = self.update_state(|state| {
+        let (evicted, selected_agent_key) = self.update_state(|state| {
             if let Some(key) = &next {
                 state.live.view(key, seed);
             }
@@ -859,8 +882,20 @@ impl AppCore {
             f(state);
             // Promote (including the destination's seed) before applying the bound.
             self.reconcile(state);
-            state.live.evict(state.selected.as_ref())
+            let selected_agent_key = state
+                .selected
+                .as_ref()
+                .and_then(|key| state.live.get(key))
+                .and_then(|live| live.agent.as_ref())
+                .map(|agent| agent.key.clone());
+            (
+                state.live.evict(state.selected.as_ref()),
+                selected_agent_key,
+            )
         });
+        if let Some(key) = selected_agent_key {
+            self.touch_chat_client(&key);
+        }
         self.retire(evicted);
     }
     /// Approvals and questions reach their own conversation while another is on

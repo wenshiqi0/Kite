@@ -202,9 +202,13 @@ mod tests {
                 host: "127.0.0.1".into(),
                 peer_ip: std::net::IpAddr::from([127, 0, 0, 1]),
             },
+            SshError::PersistentStreamLimit,
         ] {
             assert!(!retryable(&AppError::Ssh(error)));
         }
+        assert!(!retryable(&AppError::Composer(composer::Error::Ssh(
+            SshError::PersistentStreamLimit
+        ))));
         assert!(retryable(&AppError::Ssh(SshError::Timeout("connecting"))));
         assert!(!retryable(&AppError::TerminalProbe(
             kite_terminal::CheckError::NotFound
