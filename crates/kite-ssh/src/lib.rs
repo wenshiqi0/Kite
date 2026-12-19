@@ -257,7 +257,6 @@ impl Session {
             MAX_SESSION_CHANNELS,
             MAX_COMMAND_STREAMS,
         ));
-        let kill_switch = Arc::new(TransportKillSwitch::default());
         let handler = HostKeyHandler {
             trusted: trusted.clone(),
             presented: presented.clone(),
@@ -265,7 +264,7 @@ impl Session {
             channels: Arc::clone(&channels),
         };
 
-        let stream = AbortableStream::new(socket, Arc::clone(&kill_switch));
+        let (stream, kill_switch) = abortable_tcp_stream(socket)?;
         let connecting = client::connect_stream(config, stream, handler);
         let mut handle = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
             Err(_) => return Err(SshError::Timeout("connecting")),
@@ -352,7 +351,6 @@ impl Session {
             MAX_SESSION_CHANNELS,
             MAX_COMMAND_STREAMS,
         ));
-        let kill_switch = Arc::new(TransportKillSwitch::default());
         let handler = HostKeyHandler {
             trusted: None,
             presented: presented.clone(),
@@ -360,7 +358,7 @@ impl Session {
             channels: Arc::clone(&channels),
         };
 
-        let stream = AbortableStream::new(socket, Arc::clone(&kill_switch));
+        let (stream, kill_switch) = abortable_tcp_stream(socket)?;
         let connecting = client::connect_stream(config, stream, handler);
         let mut handle = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
             .await
@@ -740,10 +738,17 @@ enum ChannelQuota {
 
 /// Concurrency permits bounding active SSH session channels below OpenSSH's
 /// default `MaxSessions 10`.
+///
+/// Field declaration order is load-bearing: Rust drops struct fields top to
+/// bottom, so permits are released in strict reverse acquisition order
+/// (`session_slots` -> `stream_slots` -> `persistent_stream_slots`). Releasing
+/// `_persistent` last guarantees that a waiting persistent opener cannot wake
+/// and grab one of the 2 reserved `stream_slots` before the departing
+/// persistent stream has returned its own `stream_slots` permit.
 struct SessionPermit {
-    _persistent: Option<OwnedSemaphorePermit>,
-    _stream: Option<OwnedSemaphorePermit>,
     _session: OwnedSemaphorePermit,
+    _stream: Option<OwnedSemaphorePermit>,
+    _persistent: Option<OwnedSemaphorePermit>,
 }
 
 /// Shared ownership of a channel's concurrency permit and remote-close status.
@@ -1344,37 +1349,68 @@ impl AsyncWrite for ByteStream {
 }
 
 #[derive(Default)]
-struct KillSwitchWakers {
+struct KillSwitchState {
     read: Option<std::task::Waker>,
     write: Option<std::task::Waker>,
+    /// Optional OS-level transport shutdown hook (e.g. cloned
+    /// `std::net::TcpStream::shutdown(Shutdown::Both)`), cleared in
+    /// `AbortableStream::drop` so normal teardown leaks no duplicated FDs.
+    on_kill: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// Physical transport kill-switch for `AbortableStream`.
 ///
 /// Untouched during normal operation and graceful `Session::close()`. Tripped
-/// only when a hard channel-open deadline poisons the session so even a
-/// backpressured `russh` loop blocked in `poll_write`/`poll_read` immediately
-/// observes `BrokenPipe` and drops the underlying socket.
+/// only when a hard channel-open deadline poisons the session: invokes any
+/// OS-level shutdown callback (terminating TCP immediately even if `russh`'s
+/// event loop is wedged on an internal MPSC `chan.send().await` and never
+/// re-polls `AbortableStream`) and wakes read/write wakers so `AbortableStream`
+/// observes `BrokenPipe` and drops its underlying stream.
 #[derive(Default)]
 struct TransportKillSwitch {
     killed: AtomicBool,
-    wakers: Mutex<KillSwitchWakers>,
+    state: Mutex<KillSwitchState>,
 }
 
 impl TransportKillSwitch {
+    fn with_on_kill(on_kill: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            killed: AtomicBool::new(false),
+            state: Mutex::new(KillSwitchState {
+                read: None,
+                write: None,
+                on_kill: Some(Box::new(on_kill)),
+            }),
+        }
+    }
+
     fn is_killed(&self) -> bool {
         self.killed.load(Ordering::Acquire)
     }
 
+    fn clear_on_kill(&self) {
+        let on_kill = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.on_kill.take()
+        };
+        drop(on_kill);
+    }
+
     fn kill(&self) {
-        let (read, write) = {
-            let mut wakers = self
-                .wakers
+        let (read, write, on_kill) = {
+            let mut state = self
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.killed.store(true, Ordering::SeqCst);
-            (wakers.read.take(), wakers.write.take())
+            (state.read.take(), state.write.take(), state.on_kill.take())
         };
+        if let Some(on_kill) = on_kill {
+            on_kill();
+        }
         if let Some(waker) = read {
             waker.wake();
         }
@@ -1384,28 +1420,43 @@ impl TransportKillSwitch {
     }
 
     fn register_read_and_check_killed(&self, waker: &std::task::Waker) -> bool {
-        let mut wakers = self
-            .wakers
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.killed.load(Ordering::SeqCst) {
             return true;
         }
-        wakers.read = Some(waker.clone());
+        state.read = Some(waker.clone());
         false
     }
 
     fn register_write_and_check_killed(&self, waker: &std::task::Waker) -> bool {
-        let mut wakers = self
-            .wakers
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.killed.load(Ordering::SeqCst) {
             return true;
         }
-        wakers.write = Some(waker.clone());
+        state.write = Some(waker.clone());
         false
     }
+}
+
+fn abortable_tcp_stream(
+    socket: TcpStream,
+) -> std::io::Result<(AbortableStream<TcpStream>, Arc<TransportKillSwitch>)> {
+    let std_stream = socket.into_std()?;
+    let shutdown_handle = std_stream.try_clone()?;
+    let tokio_stream = TcpStream::from_std(std_stream)?;
+    let kill_switch = Arc::new(TransportKillSwitch::with_on_kill(move || {
+        let _ = shutdown_handle.shutdown(std::net::Shutdown::Both);
+    }));
+    Ok((
+        AbortableStream::new(tokio_stream, Arc::clone(&kill_switch)),
+        kill_switch,
+    ))
 }
 
 struct AbortableStream<S> {
@@ -1423,7 +1474,14 @@ impl<S> AbortableStream<S> {
 
     fn kill_error(&mut self) -> std::io::Error {
         self.inner = None;
+        self.kill_switch.clear_on_kill();
         std::io::Error::new(std::io::ErrorKind::BrokenPipe, "SSH transport killed")
+    }
+}
+
+impl<S> Drop for AbortableStream<S> {
+    fn drop(&mut self) {
+        self.kill_switch.clear_on_kill();
     }
 }
 
@@ -2016,6 +2074,7 @@ mod tests {
         rejected_opens: std::sync::atomic::AtomicUsize,
         exec_started: std::sync::atomic::AtomicUsize,
         disconnected_sessions: std::sync::atomic::AtomicUsize,
+        flood_packets_sent: std::sync::atomic::AtomicUsize,
         pending_session_replies: Mutex<Vec<server::ChannelOpenHandle>>,
         pending_direct_tcpip_replies: Mutex<Vec<server::ChannelOpenHandle>>,
         open_exec_handles: Mutex<Vec<(ChannelId, server::Handle)>>,
@@ -2038,6 +2097,7 @@ mod tests {
                 rejected_opens: std::sync::atomic::AtomicUsize::new(0),
                 exec_started: std::sync::atomic::AtomicUsize::new(0),
                 disconnected_sessions: std::sync::atomic::AtomicUsize::new(0),
+                flood_packets_sent: std::sync::atomic::AtomicUsize::new(0),
                 pending_session_replies: Mutex::new(Vec::new()),
                 pending_direct_tcpip_replies: Mutex::new(Vec::new()),
                 open_exec_handles: Mutex::new(Vec::new()),
@@ -2289,6 +2349,30 @@ mod tests {
                 session.close(channel)?;
                 self.state.exec_started.fetch_add(1, Ordering::SeqCst);
                 self.state.state_changed.notify_waiters();
+                return Ok(());
+            }
+            if cmd == "flood-data" {
+                let handle = session.handle();
+                let state = Arc::clone(&self.state);
+                self.state
+                    .open_exec_handles
+                    .lock()
+                    .unwrap()
+                    .push((channel, handle.clone()));
+                self.state.exec_started.fetch_add(1, Ordering::SeqCst);
+                self.state.state_changed.notify_waiters();
+                tokio::spawn(async move {
+                    // Blast 200 distinct CHANNEL_DATA packets (exceeding russh's
+                    // 100-item ChannelRef MPSC buffer) so an unread client
+                    // ByteStream wedges russh's Session::run in `chan.send().await`.
+                    for _ in 0..200 {
+                        if handle.data(channel, b"x".to_vec()).await.is_err() {
+                            break;
+                        }
+                        state.flood_packets_sent.fetch_add(1, Ordering::SeqCst);
+                        state.state_changed.notify_waiters();
+                    }
+                });
                 return Ok(());
             }
             if cmd.starts_with("barrier:") {
@@ -3424,6 +3508,8 @@ mod tests {
         struct StallWriteStream {
             inner: TcpStream,
             stall_writes: Arc<AtomicBool>,
+            write_stalled_flag: Arc<AtomicBool>,
+            write_stalled: Arc<tokio::sync::Notify>,
         }
 
         impl AsyncRead for StallWriteStream {
@@ -3443,6 +3529,8 @@ mod tests {
                 buf: &[u8],
             ) -> Poll<std::io::Result<usize>> {
                 if self.stall_writes.load(Ordering::SeqCst) {
+                    self.write_stalled_flag.store(true, Ordering::SeqCst);
+                    self.write_stalled.notify_waiters();
                     return Poll::Pending;
                 }
                 Pin::new(&mut self.inner).poll_write(cx, buf)
@@ -3453,6 +3541,8 @@ mod tests {
                 cx: &mut Context<'_>,
             ) -> Poll<std::io::Result<()>> {
                 if self.stall_writes.load(Ordering::SeqCst) {
+                    self.write_stalled_flag.store(true, Ordering::SeqCst);
+                    self.write_stalled.notify_waiters();
                     return Poll::Pending;
                 }
                 Pin::new(&mut self.inner).poll_flush(cx)
@@ -3463,6 +3553,8 @@ mod tests {
                 cx: &mut Context<'_>,
             ) -> Poll<std::io::Result<()>> {
                 if self.stall_writes.load(Ordering::SeqCst) {
+                    self.write_stalled_flag.store(true, Ordering::SeqCst);
+                    self.write_stalled.notify_waiters();
                     return Poll::Pending;
                 }
                 Pin::new(&mut self.inner).poll_shutdown(cx)
@@ -3474,11 +3566,15 @@ mod tests {
 
         let (socket, _) = connect_tcp(&target, true).await.unwrap();
         let stall_writes = Arc::new(AtomicBool::new(false));
+        let write_stalled_flag = Arc::new(AtomicBool::new(false));
+        let write_stalled = Arc::new(tokio::sync::Notify::new());
         let presented = Arc::new(Mutex::new(None));
         let channels = Arc::new(ChannelRegistry::new(
             MAX_SESSION_CHANNELS,
             MAX_COMMAND_STREAMS,
         ));
+        // Deliberately omit OS `on_kill` here so this test specifically proves
+        // `AbortableStream`'s write-waker `BrokenPipe` path breaks a stalled `poll_write`.
         let kill_switch = Arc::new(TransportKillSwitch::default());
         let handler = HostKeyHandler {
             trusted: None,
@@ -3492,6 +3588,8 @@ mod tests {
                 StallWriteStream {
                     inner: socket,
                     stall_writes: Arc::clone(&stall_writes),
+                    write_stalled_flag: Arc::clone(&write_stalled_flag),
+                    write_stalled: Arc::clone(&write_stalled),
                 },
                 Arc::clone(&kill_switch),
             ),
@@ -3521,9 +3619,24 @@ mod tests {
             .wait_until(|st| st.pending_session_replies.lock().unwrap().len() == 1)
             .await;
 
-        // Permanently stall outbound TCP writes so russh's flush loop blocks on
-        // `poll_write` when `handle.disconnect` attempts to send SSH_MSG_DISCONNECT.
+        // Permanently stall outbound TCP writes and trigger an outbound write so
+        // russh's event loop deterministically enters `poll_write -> Pending`
+        // (registering `AbortableStream`'s write waker) BEFORE tripping the gate.
         stall_writes.store(true, Ordering::SeqCst);
+        let s_probe = Arc::clone(&session);
+        let probe = tokio::spawn(async move { s_probe.exec("echo trigger-write", b"").await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = write_stalled.notified();
+                if write_stalled_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("russh event loop must deterministically enter stalled poll_write");
+
         timeout_gate.notify_waiters();
 
         let err = tokio::time::timeout(Duration::from_secs(2), stuck)
@@ -3532,6 +3645,12 @@ mod tests {
             .unwrap()
             .expect_err("stuck exec must fail with Disconnect");
         assert!(matches!(err, SshError::Protocol(_)));
+        let probe_err = tokio::time::timeout(Duration::from_secs(2), probe)
+            .await
+            .expect("probing exec must fail promptly after kill switch")
+            .unwrap()
+            .expect_err("probing exec must fail with Disconnect");
+        assert!(matches!(probe_err, SshError::Protocol(_)));
         assert!(kill_switch.is_killed());
         assert!(session.is_closed());
         session.channels.wait_for_in_flight_opens(0).await;
@@ -3539,6 +3658,65 @@ mod tests {
         server
             .wait_until(|st| st.disconnected_sessions.load(Ordering::SeqCst) >= 1)
             .await;
+    }
+
+    #[tokio::test]
+    async fn hard_timeout_kill_switch_disconnects_even_when_russh_blocked_on_mpsc() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (target, server) = spawn_strict_host(10).await;
+            let timeout_gate = Arc::new(tokio::sync::Notify::new());
+            let session = Arc::new(
+                Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                    .await
+                    .unwrap()
+                    .with_channel_open_hard_timeout(Duration::ZERO)
+                    .with_channel_open_timeout_gate(Arc::clone(&timeout_gate))
+                    .with_hard_timeout_disconnect_grace(Duration::from_millis(50)),
+            );
+
+            // Open a ByteStream and deliberately NEVER read from it while the
+            // server blasts 200 distinct CHANNEL_DATA packets, saturating russh's
+            // 100-item ChannelRef MPSC so `Session::run` wedges in `chan.send().await`
+            // and stops polling `AbortableStream`.
+            let unread_stream = session.open_command("flood-data").await.unwrap();
+            server
+                .wait_until(|st| st.flood_packets_sent.load(Ordering::SeqCst) >= 200)
+                .await;
+
+            // Start a second open while `unread_stream` is still held unread.
+            // Because russh's event loop is wedged in `chan.send().await`, this
+            // open cannot confirm and must be broken by hard timeout + OS-level
+            // `TcpStream::shutdown(Shutdown::Both)`.
+            let s = Arc::clone(&session);
+            let stuck = tokio::spawn(async move { s.exec("echo blocked-by-mpsc", b"").await });
+            session.channels.wait_for_in_flight_opens(1).await;
+
+            timeout_gate.notify_waiters();
+
+            let err = tokio::time::timeout(Duration::from_secs(2), stuck)
+                .await
+                .expect("hard timeout OS socket shutdown must fail stuck open promptly")
+                .unwrap()
+                .expect_err("stuck exec must fail with Disconnect");
+            assert!(matches!(err, SshError::Protocol(_)));
+            assert!(session.kill_switch.is_killed());
+            assert!(session.is_closed());
+            session.channels.wait_for_in_flight_opens(0).await;
+
+            // Server MUST observe TCP disconnect promptly WHILE `unread_stream`
+            // is still held unread (proving OS-level shutdown bypassed the wedged
+            // russh MPSC loop).
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                server.wait_until(|st| st.disconnected_sessions.load(Ordering::SeqCst) >= 1),
+            )
+            .await
+            .expect("server must observe TCP disconnect while unread ByteStream is still held");
+
+            drop(unread_stream);
+        })
+        .await
+        .expect("hard_timeout_kill_switch_disconnects_even_when_russh_blocked_on_mpsc timed out");
     }
 
     #[tokio::test]
