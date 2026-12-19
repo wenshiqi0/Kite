@@ -44,7 +44,7 @@
 
 ## 3. 会话与 Owner 生命周期（RFC 0007 / 0020）
 
-- **主机会话目录**：使用原子修订号写入与单会话恢复租约锁；记录、运行进程与客户端连接三者生命周期独立。
+- **主机会话目录与统一传输**：使用原子修订号写入与单会话恢复租约锁（支持 `session-create-open` 合并创建与打开）；记录、运行进程与客户端连接三者生命周期独立。服务端内部经 `@kite/providers` `connectPaneRpc`（基于 `@kite/runtime` `unixSocketRpc` 与 Codex Unix WebSocket）统一进程内直连全部 5 个结构化聊天 provider 的本地 owner，跨主机客户端经原生 `kite-node backend proxy --pane` 桥接。
 - **统一资源释放协议**：资源释放是托管 harness 的统一能力（`HarnessLifecycle`），客户端与自动归档复用同一结构化命令（`sessions-release-archived`）。
 - **归档回收策略**：
   - 归档保留正在执行中的主任务，任务结束并确认上下文已落盘可恢复后，才回收前台终端进程、app-server / owner 及其本地工具子进程；当 Core 终端已消失（`pane_not_found`）、或归档空/失败子任务已无加载线程（`loaded.length == 0`）、或 Codex 会话附带受管原生 subagent 线程时，均按权威 owner/thread 状态核验后正常回收，不遗留孤儿进程；

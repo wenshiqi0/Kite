@@ -195,6 +195,24 @@ class ReviewPlanTests(unittest.TestCase):
                 r = self.plan(comments=[pass_r1, blocked_r2])
                 self.assertEqual(("pause", 2), (r["action"], r["round"]))
 
+    def test_paragraph_ordered_list_boundary_in_plan(self):
+        # Unclosed top-level fence after `review\n2. example\n   ~~~` must NOT mark current head reviewed.
+        swallowed_pass = {
+            "user": {"login": "author", "type": "User"},
+            "author_association": "OWNER",
+            "body": f"review\n2. example\n   ~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+        }
+        r = self.plan(comments=[swallowed_pass])
+        self.assertEqual(("preview", "full", 1), (r["action"], r["scope"], r["round"]))
+
+        # Closed top-level fence after `review\n2. example\n   ~~~\nbody\n   ~~~` MUST be recognized as reviewed.
+        valid_blocked = {
+            "user": {"login": "author", "type": "User"},
+            "author_association": "OWNER",
+            "body": f"review\n2. example\n   ~~~\nbody\n   ~~~\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
+        }
+        self.assertEqual("stop", self.plan(comments=[valid_blocked])["action"])
+
     def test_missing_revision_does_not_trigger_full_review(self):
         self.pr["head"]["sha"] = self.commit("more")
         with self.assertRaises(subprocess.CalledProcessError):

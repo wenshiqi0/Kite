@@ -1,13 +1,13 @@
 # 主机节点、资源预算与运维能力规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-15
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-20
 > 相关提案：[RFC 0014](../../rfcs/0014-linux-host-node.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0017](../../rfcs/0017-agent-notifications.md)、[RFC 0018](../../rfcs/0018-live-node-upgrade.md)、[RFC 0019](../../rfcs/0019-agent-docs-and-linux-desktop.md)、[RFC 0022](../../rfcs/0022-host-resources-and-agent-budget.md)、[RFC 0028-docker](../../rfcs/0028-docker-linux-host.md)、[RFC 0029](../../rfcs/0029-macos-host.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. 主机节点架构（Linux & macOS）
 
 ### 1.1 Linux 主机节点（RFC 0014）
 
-- 使用 `kite-app::host_node` 可选运行时统一承载私有 IPC、服务策略、主机适配器调度与 MCP；`kite-node` CLI 仅处理参数与退出码。
+- 使用 `kite-app::host_node` 可选运行时统一承载私有 IPC、服务策略、主机适配器调度、原生统一 pane 端点代理（`kite-node backend proxy --pane <pane>`，原生桥接受管 harness `0600` Unix NDJSON `owner.sock` 与 Codex `0600` Unix WebSocket `codex-*.sock` 及 `turn/start.approvalPolicy` 旁路状态，替代每连接拉起 Bun `proxy` 子进程）、Linux 预 Tokio 单线程 `kite-node exec-harness` 启动器与 MCP；`kite-node` CLI 仅处理参数与退出码。
 - `kite-desktop`（GTK 面板与常驻托盘）共用同一状态轮询器，仅调用结构化 CLI，不实现服务领域逻辑；面板负责图标、文案、单实例窗口与登录自启动。
 - 节点仅复用或启动明确配置的服务，不得停止外部拥有的 provider、Herdr 或 Sunshine；关闭面板或退出托盘不得停止后台节点或运行中的 agent。
 
@@ -39,7 +39,8 @@
 
 ## 4. 主机资源、工况遥测与共享 Agent 内存预算（RFC 0022）
 
-- 独立轻量工具 crate（`crates/kite-telemetry`）在 Linux 上以零子进程方式直接读取内核 `/proc`、`/sys` 与 cgroup v2，统一采集电源工况（`power_profile`）、CPU 物理核数/逻辑线程数/频率/占用/负载、GPU 利用率/显存/温度/频率、温度与功耗传感器及内存/Agent 预算事实；`@kite/platform` 负责 cgroup v2 写入与范围收编；Rust 管理 CPU 差分（cgroup 占比按逻辑线程数归一化）、热态调度惩罚、内存预警、共享预算与启动预留。
+- 独立轻量工具 crate（`crates/kite-telemetry`）在 Linux 上以零子进程方式直接读取内核 `/proc`、`/sys` 与 cgroup v2，统一采集电源工况（`power_profile`）、CPU 物理核数/逻辑线程数/频率/占用/负载、GPU 利用率/显存/温度/频率、温度与功耗传感器及内存/Agent 预算事实；Rust 管理 CPU 差分（cgroup 占比按逻辑线程数归一化）、热态调度惩罚、内存预警、共享预算与启动预留。
+- **Linux cgroup v2 写入与范围收编双端同一契约**：Rust `kite-node exec-harness`（单线程预 Tokio 路径，由 Node 默认与 ACP 探测按能力启用）负责受管/Codex 新建 owner 的启动准入、热 slice 快速校验 / D-Bus `SetUnitProperties`、transient scope 收编与原地 `execve`；`@kite/platform` 负责 `configure` / `set_limit`、`exec-agent`、`attachCoreTerminal`、账本核对与孤儿回收、OOM 诊断及非原生 `exec-harness` 回退。两端**必须**共享同一 v1 `budget.lock` / `budget.json` 账本与 `kite-agents.slice` 契约；所有非显式 `set_limit` 的启动准入与迁移路径在持 `budget.lock` 后**必须**以账本内现行权威预算（`limit_bytes` / `high_bytes`）为准，严禁以锁外过期准入快照反向抬高已被调低的内核硬上限。
 - `TelemetryRecorder` 以有界环形缓冲定点记录最近工况历史（默认 60s 采样、温度/CPU 突变 15s 补记、每 5 分钟惰性原子落盘至 `telemetry-history.json`，常驻内存 < 30 KiB），经 `resources` / `resources --history` 与 `status.telemetry` 暴露给前端与 CLI，资源同步独立于聊天通道。
 - **预算口径**：
   - 所有受管 provider 及本地工具子进程的实际常驻内存计入共享 agent 预算；

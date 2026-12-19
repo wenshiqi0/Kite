@@ -187,6 +187,83 @@ class PrReviewGateTests(unittest.TestCase):
                 )
                 self.assertEqual(state, "failure")
 
+    def test_commonmark_paragraph_vs_list_interruption_and_html_blocks(self) -> None:
+        pass_r1 = trusted_comment(
+            f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} PASS",
+            created_at="2026-12-19T08:00:00Z",
+        )
+        # Non-1 ordered list markers and empty markers cannot interrupt a paragraph:
+        # subsequent 3-space fence is top-level (NOT nested in a list).
+        rejected_bodies = (
+            # Exact B-6 reproducer #1: unclosed top-level tilde fence swallows PASS.
+            f"review\n2. example\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            f"review\n2. example\n   ```text\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            f"review\n0. example\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            f"review\n10. example\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            f"review\n  2. example\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            # Empty list markers cannot interrupt a paragraph (`-` is Setext H2, `*`/`+`/`1.` stay paragraph).
+            f"review\n1.\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            f"review\n-\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            f"review\n*\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            f"review\n+\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            # Same-line fence on `2. ~~~text` cannot interrupt paragraph; `   ~~~` opens unclosed top-level fence.
+            f"review\n2. ~~~text\n   log\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            # Closing fence with trailing non-space text does not close the fence.
+            f"```text\nbody\n``` not-closing\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            # Unclosed opaque HTML blocks (comment / pre) hide or enclose PASS.
+            f"<!--\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            f"<pre>\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            # Lazy paragraph continuation inside blockquote followed by top-level fence.
+            f"> para\nlazy\n~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+            # Setext heading closes paragraph, followed by unclosed top-level fence.
+            f"review\n===\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} PASS",
+        )
+        for body in rejected_bodies:
+            with self.subTest(rejected=body):
+                state, _ = gate.evaluate_gate(
+                    head_sha=HEAD,
+                    pr_author="alice",
+                    reviews=[trusted_review(body)],
+                    comments=[],
+                )
+                self.assertEqual(state, "failure")
+
+        # Exact B-6 reproducer #2 and related valid closed-fence / non-fence cases MUST recognize BLOCKED over old PASS.
+        accepted_blocked_bodies = (
+            f"review\n2. example\n   ~~~\nbody\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"review\r\n2. example\r\n   ~~~\r\nbody\r\n   ~~~\r\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED\r\n\r\n",
+            f"review\n2. example\n   ```text\nbody\n   ```\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # Non-empty `1.` / `1)` / `-` DO interrupt a paragraph and own their indented fences.
+            f"review\n1. example\n   ~~~\n   body\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"review\n1) example\n   ~~~\n   body\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"review\n- item\n  ~~~\n  body\n  ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"review\n1. ~~~text\n   log\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # Blank line / ATX heading / thematic break end paragraph so `2.` IS a real list item.
+            f"review\n\n2. example\n   ~~~\n   body\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"review\n# Heading\n2. example\n   ~~~\n   body\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"review\n***\n2. example\n   ~~~\n   body\n   ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # 4-space indented `~~~` after paragraph (continuation) or after blank (indented code) is NOT a fence.
+            f"review\n    ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"review\n\n    ~~~\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # HTML comment / pre / details wrapping code fence.
+            f"<!--\n```text\n-->\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<pre>\n```text\n</pre>\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            f"<details>\n<summary>Logs</summary>\n\n```text\nlog\n```\n\n</details>\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+            # Tab-indented list fence.
+            f"-\t```text\n\tlog\n\t```\n\nPR-REVIEW: ROUND 3 BASE {BASE} HEAD {HEAD} BLOCKED",
+        )
+        for body in accepted_blocked_bodies:
+            with self.subTest(accepted=body):
+                blocked_r3 = trusted_comment(body, created_at="2026-12-19T08:10:00Z")
+                state, desc = gate.evaluate_gate(
+                    head_sha=HEAD,
+                    pr_author="alice",
+                    reviews=[],
+                    comments=[pass_r1, blocked_r3],
+                )
+                self.assertEqual(state, "failure")
+                self.assertIn("ROUND 3 BLOCKED", desc)
+
     def test_blocked_marker_fails_without_human_approval(self) -> None:
         reviews = [trusted_review(f"PR-REVIEW: ROUND 1 BASE {BASE} HEAD {HEAD} BLOCKED")]
         state, desc = gate.evaluate_gate(head_sha=HEAD, pr_author="alice", reviews=reviews, comments=[])
