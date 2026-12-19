@@ -206,6 +206,19 @@ export function isShellForegroundName(name: string): boolean {
   return SHELL_NAMES.has(base);
 }
 
+/** True when a foreground process entry matches direct, path-named, or wrapped Codex. */
+export function isCodexForegroundProcess(proc: ObjectValue, pid: number): boolean {
+  if (proc.pid !== pid) return false;
+  const name = optionalString(proc.name);
+  if (isShellForegroundName(name)) return false;
+  if (knownHcProvider(name) === "codex") return true;
+  return (
+    Array.isArray(proc.argv) &&
+    proc.argv.includes("--remote") &&
+    proc.argv.some((arg) => typeof arg === "string" && arg.toLowerCase().includes("codex"))
+  );
+}
+
 /** True only when `pane.process_info` represents an idle shell (not a direct-launched agent). */
 export function isIdleShellProcessInfo(info: ObjectValue): boolean {
   if (info.foreground_known === false) return false;

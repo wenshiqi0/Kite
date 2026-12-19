@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionRecord } from "@kite/protocol";
@@ -219,6 +219,7 @@ test("sessionDelete terminates a direct-launched Codex terminal where shell_pid 
       },
     },
   });
+  chmodSync(socket, 0o600);
   const fakeHc = join(root, "herdr-core");
   writeFileSync(
     fakeHc,
@@ -448,6 +449,7 @@ test("sessionDelete terminates wrapped and path-named direct Codex terminals but
         },
       },
     });
+    chmodSync(socket, 0o600);
     const hcDir = join(root, `wrap-hc-${idx}`);
     mkdirSync(hcDir, { recursive: true });
     const fakeHc = join(hcDir, "herdr-core");

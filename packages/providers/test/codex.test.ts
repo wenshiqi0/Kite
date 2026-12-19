@@ -320,9 +320,10 @@ function createDirectCodexEnv(
   writeFileSync(
     fakeCodex,
     `#!${process.execPath}
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args.includes("app-server")) {
+  process.umask(0o077);
   const listenIdx = args.indexOf("--listen");
   const listen = listenIdx >= 0 ? args[listenIdx + 1] : "";
   const unixPath = listen.replace(/^unix:\\/\\//, "");
@@ -369,6 +370,7 @@ if (args.includes("app-server")) {
       },
     },
   });
+  chmodSync(unixPath, 0o600);
   process.on("SIGTERM", () => {
     server.stop(true);
     process.exit(0);
@@ -695,6 +697,7 @@ test("sessionOpen rolls back fresh Codex owner on hc run failure but preserves r
     );
     try {
       for (let i = 0; i < 40 && !existsSync(reusedSocket); i++) await Bun.sleep(20);
+      chmodSync(reusedSocket, 0o600);
       const reusedTicks = startTicks(reusedProc.pid) ?? "";
       expect(reusedTicks).toBeTruthy();
       writeFileSync(
@@ -781,9 +784,10 @@ test("sessionOpen in direct none mode rolls back fresh owner if unpersisted thre
   writeFileSync(
     envDir.fakeCodex,
     `#!${process.execPath}
-import { writeFileSync } from "node:fs";
+import { chmodSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args.includes("app-server")) {
+  process.umask(0o077);
   const listenIdx = args.indexOf("--listen");
   const unixPath = (listenIdx >= 0 ? args[listenIdx + 1] : "").replace(/^unix:\\/\\//, "");
   writeFileSync(${JSON.stringify(envDir.serverPidFile)}, String(process.pid));
@@ -807,6 +811,7 @@ if (args.includes("app-server")) {
       },
     },
   });
+  chmodSync(unixPath, 0o600);
   process.on("SIGTERM", () => {
     server.stop(true);
     process.exit(0);

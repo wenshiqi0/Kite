@@ -88,6 +88,7 @@ import { historyFiles, questionRecords } from "./history";
 import { pruneRetiredOwner, sessionForUpdate } from "./retired-owner";
 import { codexSubagents } from "./subagents";
 import {
+  isCodexForegroundProcess,
   isDirectCodexHandle,
   isHerdrCoreHandle,
   isIdleShellProcessInfo,
@@ -189,13 +190,14 @@ export async function codexLifecycleFact(
     }
   }
   const first = front[0],
+    firstPid = Number(first?.pid),
     remote =
       !paneMissing &&
-      Boolean(startTicks(Number(first?.pid))) &&
+      Boolean(startTicks(firstPid)) &&
       front.length === 1 &&
-      first?.name === "codex" &&
-      array(first.argv).includes("--remote") &&
-      array(first.argv).includes(`unix://${owner.socket}`);
+      Boolean(first && isCodexForegroundProcess(first, firstPid)) &&
+      array(first?.argv).includes("--remote") &&
+      array(first?.argv).includes(`unix://${owner.socket}`);
   const loaded = array(object(await backendRpc(pane, "thread/loaded/list", {}, 2000)).data).map(
     string,
   );

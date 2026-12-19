@@ -47,9 +47,8 @@ import {
 import { sessionForUpdate } from "./retired-owner";
 import {
   detectTerminalBackend,
+  isCodexForegroundProcess,
   isDirectCodexHandle,
-  isShellForegroundName,
-  knownHcProvider,
 } from "./terminal-backend";
 
 export interface SessionTerminator {
@@ -201,17 +200,6 @@ async function stopProcessGroup(owner: OwnerIdentity): Promise<void> {
   for (const p of remaining) if (live(p.pid, p.started)) process.kill(p.pid, "SIGKILL");
   for (const p of remaining)
     await waitStopped({ pane: owner.pane, pid: p.pid, start_ticks: p.started });
-}
-function isCodexForegroundProcess(proc: ObjectValue, pid: number): boolean {
-  if (proc.pid !== pid) return false;
-  const name = optionalString(proc.name);
-  if (isShellForegroundName(name)) return false;
-  if (knownHcProvider(name) === "codex") return true;
-  return (
-    Array.isArray(proc.argv) &&
-    proc.argv.includes("--remote") &&
-    proc.argv.some((arg) => typeof arg === "string" && arg.toLowerCase().includes("codex"))
-  );
 }
 async function terminateTerminal(
   record: SessionRecord,

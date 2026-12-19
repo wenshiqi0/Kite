@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  attachCoreTerminal,
   cpuTopology,
   currentScopeOomBaseline,
   diagnoseScopeOom,
@@ -15,6 +16,8 @@ import {
   processTree,
   readScopeOomKills,
   reclaimableMemory,
+  resolveUserManagerCgroup,
+  resourceRoot,
   SLICE,
   sliceMatchesConfig,
   startTransientScope,
@@ -916,5 +919,232 @@ test("liveLegacyTargeted and processTree inspect targeted PIDs and descendants w
       child.kill("SIGKILL");
       await child.exited;
     }
+  }
+});
+
+test("resolveUserManagerCgroup rejects root derivation and falls back to systemctl", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-manager-cg-"));
+  try {
+    const cgRoot = join(root, "cgroup");
+    const manager = "/user.slice/user-1000.slice/user@1000.service";
+    mkdirSync(join(cgRoot, manager), { recursive: true });
+
+    // Valid derived manager path avoids systemctl.
+    const validProcCg = join(root, "valid-self-cgroup");
+    writeFileSync(validProcCg, `0::${manager}/app.slice/kite-node.service\n`);
+    let systemctlCalls = 0;
+    expect(
+      await resolveUserManagerCgroup({
+        cgroupRoot: cgRoot,
+        procSelfCgroup: validProcCg,
+        runSystemctl: async () => {
+          systemctlCalls += 1;
+          return manager;
+        },
+      }),
+    ).toBe(manager);
+    expect(systemctlCalls).toBe(0);
+
+    // Namespaced root-relative `/app.slice/...` derives "/" and MUST fall back to systemctl.
+    const rootProcCg = join(root, "root-self-cgroup");
+    writeFileSync(rootProcCg, "0::/app.slice/kite-node.service\n");
+    expect(
+      await resolveUserManagerCgroup({
+        cgroupRoot: cgRoot,
+        procSelfCgroup: rootProcCg,
+        runSystemctl: async () => {
+          systemctlCalls += 1;
+          return manager;
+        },
+      }),
+    ).toBe(manager);
+    expect(systemctlCalls).toBe(1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("attachCoreTerminal reserves pre-migration legacy memory, enforces effective slice limit, and fails closed", async () => {
+  const savedHome = process.env.HOME;
+  const root = mkdtempSync(join(tmpdir(), "kite-attach-core-"));
+  process.env.HOME = root;
+  try {
+    const cgRoot = join(root, "cgroup");
+    const manager = "/user.slice/user-1000.slice/user@1000.service";
+    const sliceDir = join(cgRoot, manager, "kite.slice", SLICE);
+    const unit = "kite-agent-1000-55555.scope";
+    mkdirSync(join(sliceDir, unit), { recursive: true });
+
+    const limit = 2 * 1024 * MIB;
+    const high = Math.floor(limit * 0.85);
+    const tuiReserved = 128 * MIB;
+    const expectedMax = limit - tuiReserved;
+    const expectedHigh = Math.max(MIN_CGROUP, Math.min(expectedMax, high - tuiReserved));
+    writeFileSync(join(sliceDir, "memory.max"), `${limit}\n`);
+    writeFileSync(join(sliceDir, "memory.high"), `${high}\n`);
+    writeFileSync(join(sliceDir, "memory.swap.max"), "0\n");
+    writeFileSync(join(sliceDir, "memory.current"), `${16 * MIB}\n`);
+
+    const ledgerPath = join(resourceRoot(), "budget.json");
+    writeFileSync(
+      ledgerPath,
+      JSON.stringify({
+        version: 1,
+        limit_bytes: limit,
+        high_bytes: high,
+        legacy: {},
+        units: {
+          [unit]: {
+            pane: "codex:11111111-2222-3333-4444-555555555555",
+            pid: 1000,
+            started: "55555",
+            created_ms: 10,
+          },
+        },
+      }),
+    );
+
+    const uid = 1000;
+    const ownerFact = {
+      pid: 1000,
+      ppid: 1,
+      uid,
+      name: "codex",
+      started: "55555",
+      ticks: 10,
+      rss: 32 * MIB,
+      cgroup: `${manager}/kite.slice/${SLICE}/${unit}`,
+      reserved: 32 * MIB,
+    };
+    const tuiFact = {
+      pid: 2000,
+      ppid: 500,
+      uid,
+      name: "codex",
+      started: "66666",
+      ticks: 5,
+      rss: tuiReserved,
+      cgroup: `${manager}/app.slice/herdr-core.service`,
+      reserved: tuiReserved,
+    };
+
+    const events: string[] = [];
+    let appliedMax = 0;
+    let appliedHigh = 0;
+    await attachCoreTerminal(unit, "hc:t9", 1000, "55555", 2000, {
+      platform: "linux",
+      uid,
+      cgroupRoot: cgRoot,
+      readProc: (pid) => (pid === 1000 ? ownerFact : tuiFact),
+      readTree: () => [tuiFact],
+      resolveManager: async () => manager,
+      resolveSliceDir: async () => sliceDir,
+      prepareLimit: async (_path, max) => {
+        events.push(`prepare:${max}`);
+      },
+      applySliceProperties: async (max, highLimit) => {
+        events.push(`set:${max}:${highLimit}`);
+        appliedMax = max;
+        appliedHigh = highLimit;
+        writeFileSync(join(sliceDir, "memory.max"), `${max}\n`);
+        writeFileSync(join(sliceDir, "memory.high"), `${highLimit}\n`);
+      },
+      attach: async (u, items, core) => {
+        events.push(`attach:${u}:${items.map((i) => i.pid).join(",")}:${core}`);
+      },
+    });
+
+    expect(appliedMax).toBe(expectedMax);
+    expect(appliedHigh).toBe(expectedHigh);
+    // Budget tightening MUST happen strictly BEFORE scope adoption.
+    expect(events).toEqual([
+      `prepare:${expectedMax}`,
+      `set:${expectedMax}:${expectedHigh}`,
+      `attach:${unit}:2000:true`,
+    ]);
+    const saved = JSON.parse(readFileSync(ledgerPath, "utf8"));
+    expect(saved.legacy["2000:66666"]).toEqual({
+      pid: 2000,
+      started: "66666",
+      reserved: tuiReserved,
+    });
+    expect(saved.units[unit].pane).toBe("hc:t9");
+
+    // Over-budget TUI migration MUST fail closed without modifying slice limits or attaching.
+    let attachCalled = false;
+    let setCalled = false;
+    const hugeTui = { ...tuiFact, pid: 2001, started: "77777", reserved: limit - MIN_CGROUP + MIB };
+    await expect(
+      attachCoreTerminal(unit, "hc:t10", 1000, "55555", 2001, {
+        platform: "linux",
+        uid,
+        cgroupRoot: cgRoot,
+        readProc: (pid) => (pid === 1000 ? ownerFact : pid === 2000 ? tuiFact : hugeTui),
+        readTree: () => [hugeTui],
+        resolveManager: async () => manager,
+        resolveSliceDir: async () => sliceDir,
+        prepareLimit: async () => {},
+        applySliceProperties: async () => {
+          setCalled = true;
+        },
+        attach: async () => {
+          attachCalled = true;
+        },
+      }),
+    ).rejects.toThrow("agent memory budget is below existing allocations");
+    expect(setCalled).toBe(false);
+    expect(attachCalled).toBe(false);
+    expect(JSON.parse(readFileSync(ledgerPath, "utf8")).units[unit].pane).toBe("hc:t9");
+
+    // Out-of-hierarchy TUI MUST fail closed without attaching.
+    const foreignTui = {
+      ...tuiFact,
+      pid: 2002,
+      started: "88888",
+      cgroup: "/system.slice/other.service",
+    };
+    await expect(
+      attachCoreTerminal(unit, "hc:t11", 1000, "55555", 2002, {
+        platform: "linux",
+        uid,
+        cgroupRoot: cgRoot,
+        readProc: (pid) => (pid === 1000 ? ownerFact : pid === 2000 ? tuiFact : foreignTui),
+        readTree: () => [foreignTui],
+        resolveManager: async () => manager,
+        resolveSliceDir: async () => sliceDir,
+        prepareLimit: async () => {},
+        applySliceProperties: async () => {},
+        attach: async () => {
+          attachCalled = true;
+        },
+      }),
+    ).rejects.toThrow("process is outside the managed user hierarchy");
+    expect(attachCalled).toBe(false);
+
+    // Failed kernel memory.max verification MUST fail closed without attaching.
+    const nextTui = { ...tuiFact, pid: 2003, started: "99999", reserved: 32 * MIB };
+    await expect(
+      attachCoreTerminal(unit, "hc:t12", 1000, "55555", 2003, {
+        platform: "linux",
+        uid,
+        cgroupRoot: cgRoot,
+        readProc: (pid) => (pid === 1000 ? ownerFact : pid === 2000 ? tuiFact : nextTui),
+        readTree: () => [nextTui],
+        resolveManager: async () => manager,
+        resolveSliceDir: async () => sliceDir,
+        prepareLimit: async () => {},
+        applySliceProperties: async () => {
+          // Deliberately leave memory.max unchanged so kernel enforcement check rejects.
+        },
+        attach: async () => {
+          attachCalled = true;
+        },
+      }),
+    ).rejects.toThrow("kernel memory limit was not applied");
+    expect(attachCalled).toBe(false);
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    rmSync(root, { recursive: true, force: true });
   }
 });

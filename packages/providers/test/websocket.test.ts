@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -201,6 +201,7 @@ test("websocketRpc pipelines concurrent requests, observes writes, dispatches no
       },
     },
   });
+  chmodSync(path, 0o600);
   try {
     const rpc = websocketRpc(path, {
       notification: (message) => notifications.push(message),
@@ -254,7 +255,16 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
   process.env.KITE_AGENT_RESOURCE_CONTROL = "0";
 
   const socketPath = join(dir, "codex-owner.sock");
-  const inFlightWave = new Set<string>();
+  // Hold replies for kite-acp's 3-request init wave until ALL 3 are concurrently in flight.
+  // If connectBackend ever regresses to serial execution, the bounded timer fails the wave.
+  const acpSockets = new WeakSet<object>();
+  const waveMethods = new Set<string>();
+  const pendingWave: Array<{
+    ws: { send(data: string): void };
+    id: number;
+    reply: unknown;
+  }> = [];
+  let waveTimer: ReturnType<typeof setTimeout> | undefined;
   let sawConcurrentWave = false;
   let activeWs: { close(): void } | undefined;
 
@@ -269,9 +279,17 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
         activeWs = ws;
       },
       message(ws, raw) {
-        const msg = JSON.parse(String(raw)) as { id?: number; method?: string; params?: unknown };
+        const msg = JSON.parse(String(raw)) as {
+          id?: number;
+          method?: string;
+          params?: { clientInfo?: { name?: string } };
+        };
         if (!msg.id) return;
         if (msg.method === "initialize") {
+          if (msg.params?.clientInfo?.name === "kite-acp") {
+            acpSockets.add(ws);
+            activeWs = ws;
+          }
           ws.send(JSON.stringify({ id: msg.id, result: { userAgent: "fake-codex" } }));
           return;
         }
@@ -280,8 +298,6 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
           msg.method === "config/read" ||
           msg.method === "thread/read"
         ) {
-          inFlightWave.add(msg.method);
-          if (inFlightWave.size === 3) sawConcurrentWave = true;
           const reply =
             msg.method === "model/list"
               ? {
@@ -299,7 +315,30 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
               : msg.method === "config/read"
                 ? { config: { model: "gpt-5.4", model_reasoning_effort: "high" } }
                 : { thread: { id: thread, path: rollout, status: { type: "idle" } } };
-          setTimeout(() => ws.send(JSON.stringify({ id: msg.id, result: reply })), 10);
+          if (!acpSockets.has(ws)) {
+            ws.send(JSON.stringify({ id: msg.id, result: reply }));
+            return;
+          }
+          waveMethods.add(msg.method);
+          pendingWave.push({ ws, id: msg.id, reply });
+          if (waveMethods.size === 3) {
+            if (waveTimer) clearTimeout(waveTimer);
+            sawConcurrentWave = true;
+            for (const entry of pendingWave.splice(0)) {
+              entry.ws.send(JSON.stringify({ id: entry.id, result: entry.reply }));
+            }
+          } else if (!waveTimer) {
+            waveTimer = setTimeout(() => {
+              for (const entry of pendingWave.splice(0)) {
+                entry.ws.send(
+                  JSON.stringify({
+                    id: entry.id,
+                    error: { code: -32000, message: "expected concurrent 3-RPC init wave" },
+                  }),
+                );
+              }
+            }, 1500);
+          }
           return;
         }
         if (msg.method === "thread/loaded/list") {
@@ -328,6 +367,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
       },
     },
   });
+  chmodSync(socketPath, 0o600);
 
   const ownerProc = Bun.spawn(
     [process.execPath, "-e", "setInterval(() => {}, 1000)", "app-server", `unix://${socketPath}`],
@@ -390,6 +430,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
     expect(existsSync(socketPath)).toBe(true);
     backend.close();
   } finally {
+    if (waveTimer) clearTimeout(waveTimer);
     server.stop(true);
     ownerProc.kill("SIGTERM");
     await ownerProc.exited;
@@ -481,6 +522,7 @@ test("connectBackend never returns a dead Codex WebSocket without emitting _kite
       },
     },
   });
+  chmodSync(socketPath, 0o600);
   const ownerProc = Bun.spawn(
     [process.execPath, "-e", "setInterval(() => {}, 1000)", "app-server", `unix://${socketPath}`],
     { stdout: "ignore", stderr: "ignore" },

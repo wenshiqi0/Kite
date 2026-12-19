@@ -1484,7 +1484,7 @@ test("managedLifecycleFact enforces explicit native_created/native_delivered mar
   expect((await managedLifecycleFact(piRecord)).persisted).toBe(false);
 });
 
-test("codexLifecycleFact does not treat direct-launched Codex terminals (shell_pid === fg_pid) as idle shells", async () => {
+test("codexLifecycleFact handles direct, wrapped, path-named Codex, idle shell, and unrelated foreground", async () => {
   const thread = "88888888-9999-4aaa-8bbb-cccccccccccc";
   const pane = "hc:t6";
   const socket = join(root, "direct-lc.sock");
@@ -1518,6 +1518,7 @@ test("codexLifecycleFact does not treat direct-launched Codex terminals (shell_p
       },
     },
   });
+  chmodSync(socket, 0o600);
   const ownerProc = Bun.spawn(
     [process.execPath, "-e", "setInterval(() => {}, 1000)", "app-server", `unix://${socket}`],
     { stdout: "ignore", stderr: "ignore" },
@@ -1537,20 +1538,29 @@ test("codexLifecycleFact does not treat direct-launched Codex terminals (shell_p
   const lcDir = join(root, "direct-lc-bin");
   mkdirSync(lcDir, { recursive: true });
   const fakeHc = join(lcDir, "herdr-core");
+  const modeFile = join(root, "direct-lc-mode.json");
+  const writeMode = (mode: {
+    fgName: string;
+    fgArgv: string[];
+    agentStatus?: string;
+    includeAgentLabel?: boolean;
+  }) => writeFileSync(modeFile, JSON.stringify(mode));
   writeFileSync(
     fakeHc,
     `#!${process.execPath}
+import { readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "--version") { console.log("hc 0.1.23"); process.exit(0); }
+const mode = JSON.parse(readFileSync(${JSON.stringify(modeFile)}, "utf8"));
 const terminal = {
   address: "t6",
   name: "direct-codex",
   state: "live",
   turn: 2,
   pid: ${tuiProc.pid},
-  agent_status: "working",
-  labels: { kite_agent: "codex", kite_session_id: ${JSON.stringify(thread)} },
-  foreground: { pid: ${tuiProc.pid}, pgid: ${tuiProc.pid}, name: "codex", argv: ["codex", "--remote", ${JSON.stringify(`unix://${socket}`)}] }
+  ...(mode.agentStatus ? { agent_status: mode.agentStatus } : {}),
+  labels: mode.includeAgentLabel === false ? {} : { kite_agent: "codex", kite_session_id: ${JSON.stringify(thread)} },
+  foreground: { pid: ${tuiProc.pid}, pgid: ${tuiProc.pid}, name: mode.fgName, argv: mode.fgArgv }
 };
 if (args[0] === "ls") {
   console.log(JSON.stringify({ hidden_finished: 0, terminals: [terminal] }));
@@ -1600,15 +1610,49 @@ process.exit(0);
       agent_name: "direct-codex",
       reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
     };
-    const activeFact = await codexLifecycleFact(rec, fakeHc);
-    // shell_pid === fg_pid for direct `codex`, so it MUST NOT be misclassified as an idle shell!
-    expect(activeFact.idle).toBe(false);
-    expect(activeFact.owner.pid).toBe(ownerProc.pid);
 
+    // 1. Direct, wrapped (node), and full-path Codex frontends: active -> idle=false, idle -> idle=true.
+    for (const variant of [
+      {
+        fgName: "codex",
+        fgArgv: ["codex", "--remote", `unix://${socket}`, "resume", thread],
+      },
+      {
+        fgName: "node",
+        fgArgv: [
+          "node",
+          "/usr/local/lib/node_modules/@openai/codex/bin/codex.js",
+          "--remote",
+          `unix://${socket}`,
+          "resume",
+          thread,
+        ],
+      },
+      {
+        fgName: "/opt/homebrew/bin/codex",
+        fgArgv: ["/opt/homebrew/bin/codex", "--remote", `unix://${socket}`, "resume", thread],
+      },
+    ]) {
+      writeMode({ ...variant, agentStatus: "working" });
+      remoteStatus = "active";
+      const activeFact = await codexLifecycleFact(rec, fakeHc);
+      expect(activeFact.idle).toBe(false);
+      expect(activeFact.owner.pid).toBe(ownerProc.pid);
+
+      remoteStatus = "idle";
+      const idleFact = await codexLifecycleFact(rec, fakeHc);
+      expect(idleFact.idle).toBe(true);
+      expect(idleFact.owner.pid).toBe(ownerProc.pid);
+    }
+
+    // 2. Real idle shell (/bin/sh, no running agent) -> idle=true.
     remoteStatus = "idle";
-    const idleFact = await codexLifecycleFact(rec, fakeHc);
-    expect(idleFact.idle).toBe(true);
-    expect(idleFact.owner.pid).toBe(ownerProc.pid);
+    writeMode({ fgName: "sh", fgArgv: ["/bin/sh"], includeAgentLabel: false });
+    expect((await codexLifecycleFact(rec, fakeHc)).idle).toBe(true);
+
+    // 3. Unrelated foreground process (vim) -> idle=false (must never be reaped).
+    writeMode({ fgName: "vim", fgArgv: ["vim", "notes.txt"], includeAgentLabel: false });
+    expect((await codexLifecycleFact(rec, fakeHc)).idle).toBe(false);
   } finally {
     server.stop(true);
     ownerProc.kill("SIGTERM");

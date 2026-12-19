@@ -468,30 +468,166 @@ export async function attachScope(
   }
   throw new Error("resource scope adoption was not confirmed");
 }
+export interface SliceBudgetDeps {
+  cgroupRoot?: string;
+  resolveSliceDir?: () => Promise<string | undefined>;
+  prepareLimit?: (path: string, maximum: number) => Promise<void>;
+  applySliceProperties?: (maximum: number, highLimit: number) => Promise<void>;
+}
+export interface AttachCoreTerminalOptions extends SliceBudgetDeps {
+  limitBytes?: number;
+  highBytes?: number;
+  platform?: NodeJS.Platform;
+  uid?: number;
+  readProc?: (pid: number) => ProcessFact;
+  readTree?: (roots: number[]) => ProcessFact[];
+  resolveManager?: () => Promise<string>;
+  attach?: (unit: string, items: ProcessFact[], core: boolean) => Promise<void>;
+}
+export async function resolveUserManagerCgroup(
+  options: {
+    cgroupRoot?: string;
+    procSelfCgroup?: string;
+    runSystemctl?: () => Promise<string>;
+  } = {},
+): Promise<string> {
+  const cgroupRoot = options.cgroupRoot ?? "/sys/fs/cgroup";
+  const derivedManager = deriveUserManagerCgroupSync(readCgroupV2Path(options.procSelfCgroup));
+  const manager =
+    derivedManager &&
+    derivedManager !== "/" &&
+    !derivedManager.split("/").includes("..") &&
+    existsSync(join(cgroupRoot, derivedManager))
+      ? derivedManager
+      : options.runSystemctl
+        ? await options.runSystemctl()
+        : await command(["systemctl", "--user", "show", "-p", "ControlGroup", "--value"]);
+  check(manager && manager !== "/", "user resource delegation unavailable");
+  return manager;
+}
+async function applySliceBudget(
+  value: Ledger,
+  manager: string,
+  limit: number,
+  high: number,
+  deps: SliceBudgetDeps = {},
+): Promise<{ reserved: number; maximum: number; highLimit: number }> {
+  check(
+    Number.isSafeInteger(limit) && limit >= MIN_CGROUP && Number.isSafeInteger(high) && high > 0,
+    "invalid memory budget",
+  );
+  const reserved = Object.values(value.legacy).reduce((n, p) => n + p.reserved, 0),
+    maximum = limit - reserved;
+  check(maximum >= MIN_CGROUP, "agent memory budget is below existing allocations");
+  const highLimit = Math.max(MIN_CGROUP, Math.min(maximum, high - reserved));
+  const cgroupRoot = deps.cgroupRoot ?? "/sys/fs/cgroup";
+  const sliceDir = join(cgroupRoot, manager, "kite.slice", SLICE);
+  value.limit_bytes = limit;
+  value.high_bytes = high;
+  if (!sliceMatchesConfig(sliceDir, maximum, highLimit)) {
+    const existing = deps.resolveSliceDir ? await deps.resolveSliceDir() : await group(SLICE);
+    if (existing) {
+      if (deps.prepareLimit) await deps.prepareLimit(existing, maximum);
+      else await prepareMemoryLimit(existing, maximum);
+    }
+    atomic(join(resourceRoot(), "budget.json"), value);
+    if (deps.applySliceProperties) {
+      await deps.applySliceProperties(maximum, highLimit);
+    } else {
+      await command([
+        "systemctl",
+        "--user",
+        "set-property",
+        "--runtime",
+        SLICE,
+        "MemoryAccounting=yes",
+        `MemoryMax=${maximum}`,
+        `MemoryHigh=${highLimit}`,
+        "MemorySwapMax=0",
+      ]);
+      await command(["systemctl", "--user", "start", SLICE]);
+    }
+    const path = deps.resolveSliceDir ? await deps.resolveSliceDir() : await group(SLICE);
+    check(
+      path && readFileSync(join(path, "memory.max"), "utf8").trim() === String(maximum),
+      "kernel memory limit was not applied",
+    );
+  }
+  return { reserved, maximum, highLimit };
+}
 export async function attachCoreTerminal(
   unit: string,
   pane: string,
   ownerPid: number,
   ownerStarted: string,
   terminalPid: number,
+  options: AttachCoreTerminalOptions = {},
 ): Promise<void> {
-  if (process.platform !== "linux") return;
+  if ((options.platform ?? process.platform) !== "linux") return;
   check(SCOPE_UNIT_RE.test(unit), "invalid resource scope identity");
+  const expectedUid = options.uid ?? process.getuid?.();
+  const readProc = options.readProc ?? proc;
+  const readTree = options.readTree ?? processTree;
   await locked(join(resourceRoot(), "budget.lock"), async () => {
-    const owner = proc(ownerPid);
+    const owner = readProc(ownerPid);
     check(
-      owner.uid === process.getuid?.() &&
+      owner.uid === expectedUid &&
         owner.started === ownerStarted &&
         owner.cgroup.endsWith(`/${unit}`),
       "resource owner identity changed",
     );
-    const items = processTree([terminalPid]).filter((p) => p.uid === process.getuid?.());
+    const items = readTree([terminalPid]);
     check(
       items.some((p) => p.pid === terminalPid),
       "terminal process unavailable for scope adoption",
     );
-    await attachScope(unit, items, true);
     const value = ledger();
+    value.legacy = options.readProc
+      ? Object.fromEntries(
+          Object.entries(value.legacy).filter(([, r]) => {
+            try {
+              const p = readProc(r.pid);
+              return p.started === r.started && p.uid === expectedUid;
+            } catch {
+              return false;
+            }
+          }),
+        )
+      : liveLegacyTargeted(value);
+    const limit = options.limitBytes ?? value.limit_bytes;
+    const high = options.highBytes ?? value.high_bytes;
+    check(
+      typeof limit === "number" &&
+        Number.isSafeInteger(limit) &&
+        limit >= MIN_CGROUP &&
+        typeof high === "number" &&
+        Number.isSafeInteger(high) &&
+        high > 0,
+      "invalid memory budget",
+    );
+    const manager = options.resolveManager
+      ? await options.resolveManager()
+      : await resolveUserManagerCgroup(
+          options.cgroupRoot ? { cgroupRoot: options.cgroupRoot } : {},
+        );
+    check(manager && manager !== "/", "user resource delegation unavailable");
+    for (const p of items) {
+      check(
+        p.uid === expectedUid && p.cgroup.startsWith(`${manager}/`),
+        "process is outside the managed user hierarchy",
+      );
+      if (!insideBudget(p)) {
+        value.legacy[`${p.pid}:${p.started}`] ??= {
+          pid: p.pid,
+          started: p.started,
+          reserved: p.reserved,
+        };
+      }
+    }
+    await applySliceBudget(value, manager, limit, high, options);
+    const toAttach = items.filter((p) => !p.cgroup.endsWith(`/${unit}`));
+    if (options.attach) await options.attach(unit, toAttach, true);
+    else await attachScope(unit, toAttach, true);
     value.units[unit] = {
       pane,
       pid: ownerPid,
@@ -543,15 +679,7 @@ export async function configure(
       owners = [];
     }
     if (extra) owners.push(extra);
-    const derivedManager = deriveUserManagerCgroupSync(readCgroupV2Path());
-    const manager =
-      derivedManager &&
-      derivedManager !== "/" &&
-      !derivedManager.split("/").includes("..") &&
-      existsSync(join("/sys/fs/cgroup", derivedManager))
-        ? derivedManager
-        : await command(["systemctl", "--user", "show", "-p", "ControlGroup", "--value"]);
-    check(manager && manager !== "/", "user resource delegation unavailable");
+    const manager = await resolveUserManagerCgroup();
     for (const [owner, items] of owners)
       for (const p of items) {
         check(
@@ -565,35 +693,7 @@ export async function configure(
             reserved: p.reserved,
           };
       }
-    const reserved = Object.values(value.legacy).reduce((n, p) => n + p.reserved, 0),
-      maximum = limit - reserved;
-    check(maximum >= MIN_CGROUP, "agent memory budget is below existing allocations");
-    const highLimit = Math.max(MIN_CGROUP, Math.min(maximum, high - reserved));
-    const sliceDir = join("/sys/fs/cgroup", manager, "kite.slice", SLICE);
-    value.limit_bytes = limit;
-    value.high_bytes = high;
-    if (!sliceMatchesConfig(sliceDir, maximum, highLimit)) {
-      const existing = await group(SLICE);
-      if (existing) await prepareMemoryLimit(existing, maximum);
-      atomic(join(resourceRoot(), "budget.json"), value);
-      await command([
-        "systemctl",
-        "--user",
-        "set-property",
-        "--runtime",
-        SLICE,
-        "MemoryAccounting=yes",
-        `MemoryMax=${maximum}`,
-        `MemoryHigh=${highLimit}`,
-        "MemorySwapMax=0",
-      ]);
-      await command(["systemctl", "--user", "start", SLICE]);
-      const path = await group(SLICE);
-      check(
-        path && readFileSync(join(path, "memory.max"), "utf8").trim() === String(maximum),
-        "kernel memory limit was not applied",
-      );
-    }
+    const { reserved, maximum } = await applySliceBudget(value, manager, limit, high);
     for (const [owner, items] of owners) {
       const unit = scopeName(owner.pane, owner.pid, owner.start_ticks),
         oldGroups = new Set(
@@ -1402,12 +1502,21 @@ export async function ready(owner: OwnerIdentity): Promise<void> {
       /* startup reservation expires during handover */
     }
 }
-export async function reserveExisting(owner: OwnerIdentity): Promise<void> {
-  if (process.env.KITE_AGENT_RESOURCE_CONTROL !== "1") return;
+export async function reserveExisting(
+  owner: OwnerIdentity,
+): Promise<{ limitBytes: number; highBytes: number } | undefined> {
+  if (process.env.KITE_AGENT_RESOURCE_CONTROL !== "1") return undefined;
   const admission = object(
     await node("resource-admit", "--pane", owner.pane, "--pid", String(owner.pid)),
   );
   check(admission.allowed, "agent resource admission denied");
+  if (process.platform === "linux") {
+    return {
+      limitBytes: integer(admission.limit_bytes),
+      highBytes: integer(admission.high_bytes),
+    };
+  }
+  return undefined;
 }
 export async function admit(
   pane: string,
