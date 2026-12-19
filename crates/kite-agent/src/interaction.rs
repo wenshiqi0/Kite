@@ -375,6 +375,18 @@ impl RuntimeState {
             self.activity
         }
     }
+    pub fn has_protected_activity(&self) -> bool {
+        self.approval.is_some()
+            || !self.questions.is_empty()
+            || matches!(
+                self.phase(),
+                Activity::Sending
+                    | Activity::Thinking
+                    | Activity::Tool
+                    | Activity::Responding
+                    | Activity::Waiting
+            )
+    }
     pub fn begin(&mut self) {
         if matches!(self.activity, Activity::Idle | Activity::Failed) {
             self.prune_for_new_turn();

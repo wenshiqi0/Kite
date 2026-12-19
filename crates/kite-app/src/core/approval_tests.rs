@@ -1791,11 +1791,15 @@ async fn pi_provider_discovery_session_creation_activation_and_swarm_guard() {
     fixture.stop().await;
 }
 
+type InitializeGate = (Arc<Notify>, Arc<Notify>);
+
 struct MultiProxyPeer {
     threads: Vec<String>,
     open_proxies: Arc<std::sync::atomic::AtomicUsize>,
     channels: BTreeMap<ChannelId, (String, Vec<u8>)>,
-    proxy_channels: BTreeSet<ChannelId>,
+    proxy_channels: Arc<Mutex<BTreeSet<ChannelId>>>,
+    proxy_handles: Arc<Mutex<BTreeMap<String, (ChannelId, russh::server::Handle)>>>,
+    initialize_gates: Arc<Mutex<BTreeMap<String, InitializeGate>>>,
 }
 
 impl server::Handler for MultiProxyPeer {
@@ -1821,7 +1825,7 @@ impl server::Handler for MultiProxyPeer {
         _: &mut ServerSession,
     ) -> Result<(), Self::Error> {
         self.channels.remove(&channel);
-        if self.proxy_channels.remove(&channel) {
+        if lock(&self.proxy_channels).remove(&channel) {
             self.open_proxies.fetch_sub(1, Ordering::SeqCst);
         }
         Ok(())
@@ -1839,18 +1843,33 @@ impl server::Handler for MultiProxyPeer {
             return finish(
                 session,
                 channel,
-                json!({"api":1,"backendProtocol":6,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"none"}),
+                json!({"api":1,"backendProtocol":6,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
             );
         }
         if command.contains("session-facts") {
             return finish(session, channel, json!({"facts":[]}));
         }
+        if command.ends_with("harness-scan") {
+            let agents: Vec<_> = self
+                .threads
+                .iter()
+                .map(|t| MultiProxyFixture::make_agent_json(t))
+                .collect();
+            return finish(session, channel, json!({"providers":[],"agents":agents}));
+        }
+        if command.contains("terminal-api") {
+            self.channels.insert(channel, (command, vec![]));
+            return Ok(());
+        }
         assert!(
             command.contains("proxy --pane"),
             "unexpected command {command}"
         );
-        self.proxy_channels.insert(channel);
+        lock(&self.proxy_channels).insert(channel);
         self.open_proxies.fetch_add(1, Ordering::SeqCst);
+        if let Some(thread) = self.threads.iter().find(|t| command.contains(t.as_str())) {
+            lock(&self.proxy_handles).insert(thread.clone(), (channel, session.handle()));
+        }
         self.channels.insert(channel, (command, vec![]));
         Ok(())
     }
@@ -1861,16 +1880,50 @@ impl server::Handler for MultiProxyPeer {
         data: &[u8],
         session: &mut ServerSession,
     ) -> Result<(), Self::Error> {
-        let (_, buffer) = self.channels.get_mut(&channel).unwrap();
+        let (command, buffer) = self.channels.get_mut(&channel).unwrap();
+        let command = command.clone();
         buffer.extend_from_slice(data);
         while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
             let line: Vec<_> = buffer.drain(..=end).collect();
             let request: Value = serde_json::from_slice(&line).unwrap();
+            if command.contains("terminal-api") {
+                let result = match request["method"].as_str().unwrap() {
+                    "ping" => json!({"type":"pong","version":"fixture"}),
+                    "agent.list" => json!({"type":"agent_list","agents":[]}),
+                    other => panic!("unexpected terminal-api method {other}"),
+                };
+                return finish(
+                    session,
+                    channel,
+                    json!({"id": request["id"], "result": result}),
+                );
+            }
             let Some(method) = request["method"].as_str() else {
                 continue;
             };
             if method == "initialized" {
                 continue;
+            }
+            if method == "initialize" {
+                let gate = lock(&self.initialize_gates)
+                    .iter()
+                    .find(|(key, _)| command.contains(key.as_str()))
+                    .map(|(_, pair)| pair.clone());
+                if let Some((started, release)) = gate {
+                    let handle = session.handle();
+                    let reply = json!({
+                        "id": request["id"],
+                        "result": {"serverInfo":{"name":"multi-proxy-fixture"}}
+                    });
+                    tokio::spawn(async move {
+                        started.notify_one();
+                        release.notified().await;
+                        let _ = handle
+                            .data(channel, format!("{reply}\n").into_bytes())
+                            .await;
+                    });
+                    continue;
+                }
             }
             let result = match method {
                 "initialize" => json!({"serverInfo":{"name":"multi-proxy-fixture"}}),
@@ -1906,7 +1959,7 @@ impl server::Handler for MultiProxyPeer {
                 }
                 "fixture/close" => {
                     send(session, channel, json!({"id": request["id"], "result": {}}))?;
-                    if self.proxy_channels.remove(&channel) {
+                    if lock(&self.proxy_channels).remove(&channel) {
                         self.open_proxies.fetch_sub(1, Ordering::SeqCst);
                     }
                     return close_exec(session, channel, 0);
@@ -1927,6 +1980,9 @@ struct MultiProxyFixture {
     core: Arc<AppCore>,
     connection: Arc<Connected>,
     open_proxies: Arc<std::sync::atomic::AtomicUsize>,
+    proxy_channels: Arc<Mutex<BTreeSet<ChannelId>>>,
+    proxy_handles: Arc<Mutex<BTreeMap<String, (ChannelId, russh::server::Handle)>>>,
+    initialize_gates: Arc<Mutex<BTreeMap<String, InitializeGate>>>,
     _directory: tempfile::TempDir,
     server: JoinHandle<()>,
 }
@@ -1934,6 +1990,9 @@ struct MultiProxyFixture {
 impl MultiProxyFixture {
     async fn start(threads: &[&str]) -> Self {
         let open_proxies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let proxy_channels = Arc::new(Mutex::new(BTreeSet::new()));
+        let proxy_handles = Arc::new(Mutex::new(BTreeMap::new()));
+        let initialize_gates = Arc::new(Mutex::new(BTreeMap::new()));
         let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[21; 32]));
         let config = Arc::new(server::Config {
             keys: vec![host_key],
@@ -1943,13 +2002,18 @@ impl MultiProxyFixture {
         let port = listener.local_addr().unwrap().port();
         let thread_list: Vec<String> = threads.iter().map(|t| (*t).to_owned()).collect();
         let peer_open = open_proxies.clone();
+        let peer_channels = proxy_channels.clone();
+        let peer_handles = proxy_handles.clone();
+        let peer_gates = initialize_gates.clone();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let peer = MultiProxyPeer {
                 threads: thread_list,
                 open_proxies: peer_open,
                 channels: BTreeMap::new(),
-                proxy_channels: BTreeSet::new(),
+                proxy_channels: peer_channels,
+                proxy_handles: peer_handles,
+                initialize_gates: peer_gates,
             };
             let _ = russh::server::run_stream(config, socket, peer)
                 .await
@@ -1985,8 +2049,11 @@ impl MultiProxyFixture {
                 stream_host: None,
                 sunshine_port: 47989,
             },
-            ssh,
-            terminal: TerminalClient::None,
+            ssh: ssh.clone(),
+            terminal: TerminalClient::HerdrCore(Arc::new(TerminalApi::new(
+                ssh,
+                "/fixture/herdr-core",
+            ))),
             version: None,
             path: None,
             capability: None,
@@ -1997,13 +2064,45 @@ impl MultiProxyFixture {
             core,
             connection,
             open_proxies,
+            proxy_channels,
+            proxy_handles,
+            initialize_gates,
             _directory: directory,
             server,
         }
     }
 
-    fn make_agent(thread: &str) -> Agent {
-        serde_json::from_value(json!({
+    fn gate_initialize(&self, thread: &str) -> InitializeGate {
+        let pair = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        lock(&self.initialize_gates).insert(thread.to_owned(), pair.clone());
+        pair
+    }
+
+    async fn push_server_event(&self, thread: &str, event: Value) {
+        let (channel, handle) = lock(&self.proxy_handles)
+            .get(thread)
+            .cloned()
+            .expect("proxy handle registered");
+        let _ = handle
+            .data(channel, format!("{event}\n").into_bytes())
+            .await;
+    }
+
+    async fn close_proxy_from_server(&self, thread: &str) {
+        let (channel, handle) = lock(&self.proxy_handles)
+            .get(thread)
+            .cloned()
+            .expect("proxy handle registered");
+        if lock(&self.proxy_channels).remove(&channel) {
+            self.open_proxies.fetch_sub(1, Ordering::SeqCst);
+        }
+        let _ = handle.exit_status_request(channel, 0).await;
+        let _ = handle.eof(channel).await;
+        let _ = handle.close(channel).await;
+    }
+
+    fn make_agent_json(thread: &str) -> Value {
+        json!({
             "terminal_id": format!("kite-harness-{thread}"),
             "name": "dsh",
             "agent": "dsh",
@@ -2023,8 +2122,11 @@ impl MultiProxyFixture {
                 "kind": "id",
                 "value": thread
             }
-        }))
-        .unwrap()
+        })
+    }
+
+    fn make_agent(thread: &str) -> Agent {
+        serde_json::from_value(Self::make_agent_json(thread)).unwrap()
     }
 
     async fn wait_open_proxies(&self, expected: usize) {
@@ -2342,5 +2444,411 @@ async fn chat_clients_eviction_protects_selected_approval_question_and_active_tu
         assert!(clients.contains_key(&akey(&agents[4])));
     }
     fixture.wait_open_proxies(MAX_CHAT_CLIENTS).await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn chat_clients_hard_cap_blocks_fifth_protected_proxy_without_starving_terminal_api() {
+    let t1 = "11111111-1111-1111-1111-111111111111";
+    let t2 = "22222222-2222-2222-2222-222222222222";
+    let t3 = "33333333-3333-3333-3333-333333333333";
+    let t4 = "44444444-4444-4444-4444-444444444444";
+    let t5 = "55555555-5555-5555-5555-555555555555";
+    let fixture = MultiProxyFixture::start(&[t1, t2, t3, t4, t5]).await;
+    let core = &fixture.core;
+    let agents = [
+        MultiProxyFixture::make_agent(t1),
+        MultiProxyFixture::make_agent(t2),
+        MultiProxyFixture::make_agent(t3),
+        MultiProxyFixture::make_agent(t4),
+        MultiProxyFixture::make_agent(t5),
+    ];
+    let conv = |agent: &Agent| ConversationKey::new("pool-host", &agent.terminal_id);
+    let akey = |agent: &Agent| AgentKey::new("pool-host", agent);
+
+    core.select(Some(conv(&agents[0])), |s| {
+        s.selected_host = Some("pool-host".into());
+        s.agents = agents.to_vec();
+    });
+
+    // Open 4 distinct protected chat clients (approval, question, and two active turns).
+    for (idx, event) in [
+        (
+            0,
+            json!({"id":"perm-1","method":"item/commandExecution/requestApproval","params":{"threadId":t1,"turnId":"turn-1","toolName":"bash","command":"ls","cwd":"/owned","availableDecisions":["accept","decline"]}}),
+        ),
+        (
+            1,
+            json!({"id":"q-1","method":"item/tool/requestUserInput","params":{"threadId":t2,"turnId":"turn-2","isBlocking":true,"questions":[{"id":"choice","header":"Pick","question":"Choose one","isOther":false,"options":[{"label":"Yes","description":"Yes"}]}]}}),
+        ),
+        (
+            2,
+            json!({"method":"turn/started","params":{"threadId":t3,"turn":{"id":"turn-3"}}}),
+        ),
+        (
+            3,
+            json!({"method":"turn/started","params":{"threadId":t4,"turn":{"id":"turn-4"}}}),
+        ),
+    ] {
+        core.select(Some(conv(&agents[idx])), |_| {});
+        core.refresh_composer(&fixture.connection, &conv(&agents[idx]), &agents[idx], 0)
+            .await;
+        let client = core
+            .chat_clients
+            .lock()
+            .await
+            .get(&akey(&agents[idx]))
+            .cloned()
+            .unwrap();
+        client.request("fixture/notify", event).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !client.has_protected_activity() {
+            assert!(
+                Instant::now() < deadline,
+                "client {idx} did not become protected"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert_eq!(core.chat_clients.lock().await.len(), MAX_OPEN_CHAT_CLIENTS);
+    fixture.wait_open_proxies(MAX_OPEN_CHAT_CLIENTS).await;
+
+    // Attempting to open a 5th proxy must fail fast with a capacity error and keep proxies at 4.
+    core.select(Some(conv(&agents[4])), |_| {});
+    core.refresh_composer(&fixture.connection, &conv(&agents[4]), &agents[4], 0)
+        .await;
+    {
+        let clients = core.chat_clients.lock().await;
+        assert_eq!(clients.len(), MAX_OPEN_CHAT_CLIENTS);
+        assert!(!clients.contains_key(&akey(&agents[4])));
+        for agent in &agents[0..4] {
+            assert!(clients.contains_key(&akey(agent)));
+        }
+    }
+    fixture.wait_open_proxies(MAX_OPEN_CHAT_CLIENTS).await;
+    let snapshot = core.snapshot();
+    assert!(!snapshot.composer.ready);
+    assert!(!snapshot.composer.loading);
+    assert_eq!(snapshot.composer.details, CHAT_CLIENT_CAPACITY_ERROR);
+
+    // Concurrent terminal-api open_command RPCs must succeed without starving behind the 4 proxies.
+    let (a, b) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(
+            fixture.connection.terminal.agents(),
+            fixture.connection.terminal.agents(),
+        )
+    })
+    .await
+    .expect("terminal-api RPCs timed out under 4 open chat proxies")
+    .expect("terminal-api RPCs failed under 4 open chat proxies");
+    assert!(a.is_empty() && b.is_empty());
+
+    // Once one protected turn completes, retrying the 5th session evicts it and connects cleanly.
+    {
+        let client4 = core
+            .chat_clients
+            .lock()
+            .await
+            .get(&akey(&agents[3]))
+            .cloned()
+            .unwrap();
+        client4
+            .request(
+                "fixture/notify",
+                json!({"method":"turn/completed","params":{"threadId":t4,"turn":{"id":"turn-4","status":"completed"}}}),
+            )
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client4.has_protected_activity() {
+            assert!(Instant::now() < deadline, "client 4 did not become idle");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    core.refresh_composer(&fixture.connection, &conv(&agents[4]), &agents[4], 0)
+        .await;
+    {
+        let clients = core.chat_clients.lock().await;
+        assert_eq!(clients.len(), MAX_OPEN_CHAT_CLIENTS);
+        assert!(!clients.contains_key(&akey(&agents[3])));
+        assert!(clients.contains_key(&akey(&agents[4])));
+    }
+    fixture.wait_open_proxies(MAX_OPEN_CHAT_CLIENTS).await;
+    let snapshot = core.snapshot();
+    assert!(snapshot.composer.ready);
+    assert!(snapshot.composer.details.is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn peer_disconnect_pruning_preserves_final_failed_state_and_history_wake() {
+    let t1 = "11111111-1111-1111-1111-111111111111";
+    let fixture = MultiProxyFixture::start(&[t1]).await;
+    let core = &fixture.core;
+    let agent = MultiProxyFixture::make_agent(t1);
+    let conversation = ConversationKey::new("pool-host", &agent.terminal_id);
+    let key = AgentKey::new("pool-host", &agent);
+
+    core.select(Some(conversation.clone()), |s| {
+        s.selected_host = Some("pool-host".into());
+        s.agents = vec![agent.clone()];
+    });
+    core.update_live(&conversation, |live| {
+        live.publish_conversation(
+            vec![Arc::new(Item::new(
+                "u-1".into(),
+                Role::User,
+                vec![Block::Text("hello".into())],
+            ))],
+            true,
+        );
+    });
+    core.refresh_composer(&fixture.connection, &conversation, &agent, 0)
+        .await;
+
+    // Drive the session into Responding with a streamed assistant message using server pushes so
+    // no test variable ever holds an extra Arc<ChatClient>.
+    for event in [
+        json!({"method":"turn/started","params":{"threadId":t1,"turn":{"id":"turn-live"}}}),
+        json!({"method":"item/started","params":{"threadId":t1,"turnId":"turn-live","item":{"id":"msg-live","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":t1,"turnId":"turn-live","itemId":"msg-live","delta":"Streaming..."}}),
+    ] {
+        fixture.push_server_event(t1, event).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snapshot = core.snapshot();
+        if snapshot.response_activity == ResponseActivity::Responding
+            && snapshot
+                .conversation
+                .iter()
+                .any(|m| m.id == "msg-live" && m.text() == "Streaming...")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "streamed delta was not published"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Confirm ONLY `core.chat_clients` owns the strong `Arc<ChatClient>`.
+    {
+        let clients = core.chat_clients.lock().await;
+        let only_ref = clients.get(&key).expect("chat client present");
+        assert_eq!(Arc::strong_count(only_ref), 1);
+    }
+
+    let wake = core
+        .read_live(&conversation, |live| live.history_wake.clone())
+        .unwrap();
+    let notified = wake.notified();
+    tokio::pin!(notified);
+
+    // Push a fresh delta (entering watch_client_runtime's 33ms Responding coalescing window) and
+    // immediately close the proxy channel from the server.
+    fixture
+        .push_server_event(
+            t1,
+            json!({"method":"item/agentMessage/delta","params":{"threadId":t1,"turnId":"turn-live","itemId":"msg-live","delta":" more"}}),
+        )
+        .await;
+    fixture.close_proxy_from_server(t1).await;
+
+    // Wait for `is_closed()` without cloning the Arc, then immediately prune and drop the LAST
+    // `Arc<ChatClient>` while the watcher is waking from the 33ms window.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let retired = {
+            let mut clients = core.chat_clients.lock().await;
+            if clients.get(&key).is_some_and(|c| c.is_closed()) {
+                Some(core.prune_closed_chat_clients(&mut clients))
+            } else {
+                None
+            }
+        };
+        if let Some(retired) = retired {
+            assert_eq!(retired.len(), 1);
+            assert_eq!(Arc::strong_count(&retired[0]), 1);
+            drop(retired);
+            break;
+        }
+        assert!(Instant::now() < deadline, "client did not mark closed");
+        tokio::task::yield_now().await;
+    }
+    assert!(core.chat_clients.lock().await.is_empty());
+
+    // Even with zero Arc<ChatClient> remaining, ClientObserver must still deliver Failed, clear
+    // the temporary streamed message, record the disconnect error, and wake history_wake.
+    tokio::time::timeout(Duration::from_secs(2), notified)
+        .await
+        .expect("peer disconnect must wake history_wake after client pruning");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snapshot = core.snapshot();
+        if snapshot.response_activity == ResponseActivity::Failed
+            && snapshot.conversation.len() == 1
+            && snapshot.composer.details.contains("chat connection closed")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "final disconnect state not delivered: activity={:?}, len={}, details={:?}",
+            snapshot.response_activity,
+            snapshot.conversation.len(),
+            snapshot.composer.details
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fixture.wait_open_proxies(0).await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn stalled_chat_connect_does_not_block_healthy_sessions_and_discards_stale_result() {
+    let t_slow = "11111111-1111-1111-1111-111111111111";
+    let t_healthy = "22222222-2222-2222-2222-222222222222";
+    let t_stale = "33333333-3333-3333-3333-333333333333";
+    let fixture = MultiProxyFixture::start(&[t_slow, t_healthy, t_stale]).await;
+    let core = &fixture.core;
+    let slow_agent = MultiProxyFixture::make_agent(t_slow);
+    let healthy_agent = MultiProxyFixture::make_agent(t_healthy);
+    let stale_agent = MultiProxyFixture::make_agent(t_stale);
+    let conv = |agent: &Agent| ConversationKey::new("pool-host", &agent.terminal_id);
+    let akey = |agent: &Agent| AgentKey::new("pool-host", agent);
+
+    // 1. Connect healthy session B first and stage a pending RPC approval on it.
+    core.select(Some(conv(&healthy_agent)), |s| {
+        s.selected_host = Some("pool-host".into());
+        s.agents = vec![
+            slow_agent.clone(),
+            healthy_agent.clone(),
+            stale_agent.clone(),
+        ];
+    });
+    core.refresh_composer(
+        &fixture.connection,
+        &conv(&healthy_agent),
+        &healthy_agent,
+        0,
+    )
+    .await;
+    assert_eq!(core.chat_clients.lock().await.len(), 1);
+    fixture.wait_open_proxies(1).await;
+    fixture
+        .push_server_event(
+            t_healthy,
+            json!({"id":"perm-b","method":"item/commandExecution/requestApproval","params":{"threadId":t_healthy,"turnId":"turn-b","toolName":"bash","command":"echo ok","cwd":"/owned","availableDecisions":["accept","decline"]}}),
+        )
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let approval_id = loop {
+        if let Some(approval) = core.snapshot().approval {
+            break approval.id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "healthy session approval did not arrive"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // 2. Stall session A inside ChatClient::connect (initialize handshake gated).
+    let (slow_started, slow_release) = fixture.gate_initialize(t_slow);
+    let slow_task_1 = {
+        let core = core.clone();
+        let conn = fixture.connection.clone();
+        let conv_a = conv(&slow_agent);
+        let agent_a = slow_agent.clone();
+        tokio::spawn(async move {
+            core.refresh_composer(&conn, &conv_a, &agent_a, 0).await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), slow_started.notified())
+        .await
+        .expect("session A did not reach initialize handshake");
+
+    // Launch a concurrent duplicate refresh_composer for A (must deduplicate and wait).
+    let slow_task_2 = {
+        let core = core.clone();
+        let conn = fixture.connection.clone();
+        let conv_a = conv(&slow_agent);
+        let agent_a = slow_agent.clone();
+        tokio::spawn(async move {
+            core.refresh_composer(&conn, &conv_a, &agent_a, 0).await;
+        })
+    };
+
+    // While A is stalled inside connect, healthy session B must complete background refresh,
+    // composer refresh, and foreground respond_approval immediately without blocking.
+    tokio::time::timeout(Duration::from_millis(500), async {
+        core.refresh_session_activity(&fixture.connection, 0).await;
+        core.refresh_composer(
+            &fixture.connection,
+            &conv(&healthy_agent),
+            &healthy_agent,
+            0,
+        )
+        .await;
+        core.respond_approval(healthy_agent.terminal_id.clone(), approval_id, 0)
+            .await
+            .expect("respond_approval on healthy session B must succeed");
+    })
+    .await
+    .expect("healthy session operations blocked behind stalled ChatClient::connect");
+    assert!(core.snapshot().approval.is_none());
+
+    // Same-key dedup: only 2 proxy channels open (B + single in-flight A).
+    assert_eq!(fixture.open_proxies.load(Ordering::SeqCst), 2);
+
+    // Unblock A and verify both A callers succeed with one shared proxy.
+    slow_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        slow_task_1.await.unwrap();
+        slow_task_2.await.unwrap();
+    })
+    .await
+    .expect("deduplicated connect tasks did not complete");
+    {
+        let clients = core.chat_clients.lock().await;
+        assert_eq!(clients.len(), 2);
+        assert!(clients.contains_key(&akey(&slow_agent)));
+        assert!(clients.contains_key(&akey(&healthy_agent)));
+    }
+    fixture.wait_open_proxies(2).await;
+
+    // 3. Stall session C, cancel it (as archive/delete does) while connect is in flight, then
+    // unblock: C's late ChatClient must be discarded without entering chat_clients or leaking.
+    let (stale_started, stale_release) = fixture.gate_initialize(t_stale);
+    let stale_task = {
+        let core = core.clone();
+        let conn = fixture.connection.clone();
+        let conv_c = conv(&stale_agent);
+        let agent_c = stale_agent.clone();
+        tokio::spawn(async move {
+            core.refresh_composer(&conn, &conv_c, &agent_c, 0).await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), stale_started.notified())
+        .await
+        .expect("session C did not reach initialize handshake");
+    {
+        let _clients = core.chat_clients.lock().await;
+        core.cancel_chat_connect(&akey(&stale_agent));
+    }
+    stale_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), stale_task)
+        .await
+        .expect("cancelled connect task did not finish")
+        .unwrap();
+    {
+        let clients = core.chat_clients.lock().await;
+        assert_eq!(clients.len(), 2);
+        assert!(!clients.contains_key(&akey(&stale_agent)));
+    }
+    fixture.wait_open_proxies(2).await;
     fixture.stop().await;
 }

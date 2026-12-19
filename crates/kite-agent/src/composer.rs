@@ -203,8 +203,80 @@ struct Rpc {
     replies: Replies,
     sequence: AtomicU64,
     closed: Arc<AtomicBool>,
+    shutdown: watch::Sender<bool>,
 }
 static CLIENT_IDS: AtomicU64 = AtomicU64::new(1);
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|closed| *closed).await;
+}
+
+struct WriteGuard<'a> {
+    rpc: &'a Rpc,
+    guard: tokio::sync::MutexGuard<'a, Option<BoxWriter>>,
+    writer: Option<BoxWriter>,
+}
+
+impl WriteGuard<'_> {
+    fn restore(mut self) {
+        if let Some(writer) = self.writer.take() {
+            *self.guard = Some(writer);
+        }
+    }
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            // Cancelled, timed out, or errored mid-write: discard the writer
+            // so buffered ChannelTx state is never reused, and wake the reader
+            // task to publish disconnect state and drop ReadHalf.
+            drop(writer);
+            self.rpc.trigger_shutdown();
+        }
+    }
+}
+
+/// Lightweight observer of a [`Client`]'s runtime state and revision updates.
+/// Holds no `Rpc`, `ByteStream`, or reader handle, so retaining it cannot keep
+/// the underlying SSH channel open, yet it still preserves the final disconnect
+/// state even after the last `Arc<Client>` has been pruned and dropped.
+pub struct ClientObserver {
+    id: u64,
+    runtime: Arc<Mutex<RuntimeState>>,
+    closed: Arc<AtomicBool>,
+    updates: watch::Receiver<(u64, u64)>,
+}
+
+impl ClientObserver {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn phase(&self) -> crate::interaction::Activity {
+        lock(&self.runtime).phase()
+    }
+    pub fn runtime(&self) -> RuntimeState {
+        lock(&self.runtime).clone()
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+    pub fn revisions(&self) -> (u64, u64) {
+        *self.updates.borrow()
+    }
+    pub fn borrow_and_update(&mut self) -> (u64, u64) {
+        *self.updates.borrow_and_update()
+    }
+    pub async fn changed(&mut self) -> bool {
+        self.updates.changed().await.is_ok()
+    }
+    pub async fn wait_for_history_or_close(&mut self, last_history: u64) {
+        let _ = self
+            .updates
+            .wait_for(|(_, history_rev)| *history_rev != last_history)
+            .await;
+    }
+}
 
 pub struct Client {
     id: u64,
@@ -224,8 +296,14 @@ pub struct Client {
     session_service_tier: Option<String>,
 }
 impl Rpc {
+    fn is_disconnected(&self) -> bool {
+        self.closed.load(Ordering::SeqCst) || *self.shutdown.borrow()
+    }
+    fn trigger_shutdown(&self) {
+        let _ = self.shutdown.send(true);
+    }
     async fn write(&self, value: Value) -> Result<(), Error> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.is_disconnected() {
             return Err(Error::Remote("backend disconnected".into()));
         }
         let mut bytes = serde_json::to_vec(&value)?;
@@ -233,20 +311,57 @@ impl Rpc {
             return Err(Error::Invalid("request too large"));
         }
         bytes.push(b'\n');
-        tokio::time::timeout(DEADLINE, async {
-            let mut w = self.writer.lock().await;
-            let Some(writer) = w.as_mut() else {
+        let mut shutdown_rx = self.shutdown.subscribe();
+        let outcome = tokio::time::timeout(DEADLINE, async {
+            let mut guard = tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => {
+                    return Err(Error::Remote("backend disconnected".into()));
+                }
+                guard = self.writer.lock() => guard,
+            };
+            if self.is_disconnected() {
+                drop(guard.take());
+                return Err(Error::Remote("backend disconnected".into()));
+            }
+            let Some(writer) = guard.take() else {
                 return Err(Error::Remote("backend disconnected".into()));
             };
-            writer.write_all(&bytes).await?;
-            writer.flush().await?;
-            Ok(())
+            let mut active = WriteGuard {
+                rpc: self,
+                guard,
+                writer: Some(writer),
+            };
+            let io_result = tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => {
+                    return Err(Error::Remote("backend disconnected".into()));
+                }
+                res = async {
+                    let w = active.writer.as_mut().expect("writer taken");
+                    w.write_all(&bytes).await?;
+                    w.flush().await
+                } => res,
+            };
+            match io_result {
+                Ok(()) => {
+                    active.restore();
+                    Ok(())
+                }
+                Err(err) => Err(Error::Io(err)),
+            }
         })
-        .await
-        .map_err(|_| Error::Timeout)?
+        .await;
+        match outcome {
+            Ok(result) => result,
+            Err(_) => {
+                self.trigger_shutdown();
+                Err(Error::Timeout)
+            }
+        }
     }
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, Error> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.is_disconnected() {
             return Err(Error::Remote("backend disconnected".into()));
         }
         let id = format!("kite-{}", self.sequence.fetch_add(1, Ordering::Relaxed));
@@ -270,11 +385,11 @@ impl Rpc {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        self.rpc.closed.store(true, Ordering::SeqCst);
         self.reader.abort();
         if let Some(job) = lock(&self.usage_job).take() {
             job.abort();
         }
+        self.rpc.trigger_shutdown();
     }
 }
 
@@ -299,12 +414,14 @@ impl Client {
             Arc::new(AsyncMutex::new(Some(Box::new(writer))));
         let replies: Replies = Arc::new(Mutex::new(BTreeMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let (shutdown, _) = watch::channel(false);
         let runtime = Arc::new(Mutex::new(RuntimeState::default()));
         let (updates, _) = watch::channel((0, 0));
         let usage = Arc::new(Mutex::new(usage::Tracker::default()));
         let rx_usage = usage.clone();
         let rx_updates = updates.clone();
         let rx_writer = writer.clone();
+        let rx_shutdown = shutdown.clone();
         let (rx_replies, rx_closed, rx_runtime, rx_thread) = (
             replies.clone(),
             closed.clone(),
@@ -312,8 +429,20 @@ impl Client {
             thread.to_owned(),
         );
         let reader = tokio::spawn(async move {
+            let mut shutdown_rx = rx_shutdown.subscribe();
             let mut reader = BufReader::new(reader);
-            while let Ok(value) = read_json(&mut reader).await {
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let value = tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown_rx) => break,
+                    res = read_json(&mut reader) => match res {
+                        Ok(value) => value,
+                        Err(_) => break,
+                    }
+                };
                 let revisions = {
                     let mut state = lock(&rx_runtime);
                     state.ingest(&value, &rx_thread);
@@ -339,7 +468,10 @@ impl Client {
                     let _ = reply.send(result);
                 }
             }
-            rx_closed.store(true, Ordering::SeqCst);
+            // Abort any blocked writer first so teardown cannot stall behind backpressure.
+            let _ = rx_shutdown.send(true);
+            // Publish final disconnect state and wake observers BEFORE flipping
+            // `rx_closed`, so closed-client pruning can never drop the final state.
             let revisions = {
                 let mut state = lock(&rx_runtime);
                 if !matches!(
@@ -361,6 +493,7 @@ impl Client {
             for (_, reply) in std::mem::take(&mut *lock(&rx_replies)) {
                 let _ = reply.send(Err("backend channel closed".into()));
             }
+            rx_closed.store(true, Ordering::SeqCst);
             // Drop both split halves inside the Tokio task so the underlying
             // ByteStream (and its SSH channel/permit) closes immediately even
             // while an Arc<Client> is still retained by callers.
@@ -374,6 +507,7 @@ impl Client {
                 replies,
                 sequence: AtomicU64::new(1),
                 closed,
+                shutdown,
             }),
             reader,
             runtime,
@@ -515,11 +649,22 @@ impl Client {
     pub fn phase(&self) -> crate::interaction::Activity {
         lock(&self.runtime).phase()
     }
+    pub fn has_protected_activity(&self) -> bool {
+        lock(&self.runtime).has_protected_activity()
+    }
     pub fn runtime(&self) -> RuntimeState {
         lock(&self.runtime).clone()
     }
     pub fn subscribe(&self) -> watch::Receiver<(u64, u64)> {
         self.updates.subscribe()
+    }
+    pub fn observer(&self) -> ClientObserver {
+        ClientObserver {
+            id: self.id,
+            runtime: self.runtime.clone(),
+            closed: self.rpc.closed.clone(),
+            updates: self.updates.subscribe(),
+        }
     }
     fn notify_runtime(&self) {
         let revisions = {
@@ -1149,6 +1294,7 @@ mod tests {
         inner: tokio::io::DuplexStream,
         dropped: Arc<AtomicBool>,
         on_drop: Option<oneshot::Sender<()>>,
+        write_blocked: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl Drop for TrackedStream {
@@ -1176,7 +1322,13 @@ mod tests {
             cx: &mut std::task::Context<'_>,
             buf: &[u8],
         ) -> std::task::Poll<std::io::Result<usize>> {
-            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+            let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            if poll.is_pending()
+                && let Some(notify) = &self.write_blocked
+            {
+                notify.notify_one();
+            }
+            poll
         }
         fn poll_flush(
             mut self: std::pin::Pin<&mut Self>,
@@ -1275,6 +1427,7 @@ mod tests {
             inner: client_io,
             dropped: dropped.clone(),
             on_drop: Some(drop_tx),
+            write_blocked: None,
         };
         let server_task =
             tokio::spawn(
@@ -1339,6 +1492,7 @@ mod tests {
             inner: client_io,
             dropped: dropped.clone(),
             on_drop: Some(drop_tx),
+            write_blocked: None,
         };
         let server_task =
             tokio::spawn(
@@ -1357,6 +1511,189 @@ mod tests {
             .expect("underlying stream must drop promptly when Client is dropped")
             .unwrap();
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn peer_eof_aborts_backpressured_write_and_drops_stream_promptly() {
+        const THREAD: &str = "12345678-1234-1234-1234-123456789abc";
+        let (client_io, server_io) = tokio::io::duplex(256);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (drop_tx, drop_rx) = oneshot::channel();
+        let write_blocked = Arc::new(tokio::sync::Notify::new());
+        let stream = TrackedStream {
+            inner: client_io,
+            dropped: dropped.clone(),
+            on_drop: Some(drop_tx),
+            write_blocked: Some(write_blocked.clone()),
+        };
+        let server_task =
+            tokio::spawn(
+                async move { serve_handshake(server_io, THREAD, vec![THREAD.into()]).await },
+            );
+
+        let client = Arc::new(Client::from_stream(stream, THREAD).await.unwrap());
+        let peer = server_task.await.unwrap();
+
+        // Peer stops reading while client writes a payload larger than the 256-byte buffer.
+        let writer_client = client.clone();
+        let big_payload = "x".repeat(4096);
+        let write_task = tokio::spawn(async move {
+            writer_client
+                .write(json!({"method": "big", "params": {"blob": big_payload}}))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), write_blocked.notified())
+            .await
+            .expect("write must hit backpressure");
+        assert!(!write_task.is_finished());
+
+        // Peer EOF must abort the blocked write immediately (< 500ms) and drop the stream.
+        drop(peer);
+        let err = tokio::time::timeout(Duration::from_millis(500), write_task)
+            .await
+            .expect("blocked write must abort promptly on peer EOF")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, Error::Remote(_)));
+        tokio::time::timeout(Duration::from_millis(500), drop_rx)
+            .await
+            .expect("underlying stream must drop promptly after EOF aborts blocked write")
+            .unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(client.is_closed());
+    }
+
+    #[tokio::test]
+    async fn cancelled_backpressured_write_discards_writer_and_tears_down_session() {
+        const THREAD: &str = "12345678-1234-1234-1234-123456789abc";
+        let (client_io, server_io) = tokio::io::duplex(256);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (drop_tx, drop_rx) = oneshot::channel();
+        let write_blocked = Arc::new(tokio::sync::Notify::new());
+        let stream = TrackedStream {
+            inner: client_io,
+            dropped: dropped.clone(),
+            on_drop: Some(drop_tx),
+            write_blocked: Some(write_blocked.clone()),
+        };
+        let server_task =
+            tokio::spawn(
+                async move { serve_handshake(server_io, THREAD, vec![THREAD.into()]).await },
+            );
+
+        let client = Arc::new(Client::from_stream(stream, THREAD).await.unwrap());
+        let mut peer = server_task.await.unwrap();
+
+        let writer_client = client.clone();
+        let big_payload = "y".repeat(4096);
+        let write_task = tokio::spawn(async move {
+            writer_client
+                .write(json!({"method": "big", "params": {"blob": big_payload}}))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), write_blocked.notified())
+            .await
+            .expect("write must hit backpressure");
+
+        // Cancel the in-flight write mid-backpressure: WriteGuard must discard the
+        // writer (never reusing partial state) and trigger full teardown.
+        write_task.abort();
+        let _ = write_task.await;
+
+        tokio::time::timeout(Duration::from_millis(500), drop_rx)
+            .await
+            .expect("cancelling mid-write must drop the underlying stream promptly")
+            .unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
+
+        // Subsequent RPCs must fail fast with disconnected error, never writing to the peer.
+        let req_err = tokio::time::timeout(
+            Duration::from_millis(500),
+            client.request("after/cancel", json!({})),
+        )
+        .await
+        .expect("request after cancelled write must fail fast")
+        .unwrap_err();
+        assert!(matches!(req_err, Error::Remote(_)));
+        assert!(client.is_closed());
+
+        // Peer only sees the partial prefix written prior to cancel, then EOF (no second frame).
+        let mut remaining = Vec::new();
+        tokio::time::timeout(Duration::from_millis(500), peer.read_to_end(&mut remaining))
+            .await
+            .expect("peer must observe EOF after discarded writer drops")
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&remaining).contains("after/cancel"),
+            "subsequent request must never write onto discarded writer"
+        );
+    }
+
+    #[tokio::test]
+    async fn observer_retains_final_disconnect_state_even_after_client_dropped() {
+        const THREAD: &str = "12345678-1234-1234-1234-123456789abc";
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (drop_tx, drop_rx) = oneshot::channel();
+        let stream = TrackedStream {
+            inner: client_io,
+            dropped: dropped.clone(),
+            on_drop: Some(drop_tx),
+            write_blocked: None,
+        };
+        let server_task =
+            tokio::spawn(
+                async move { serve_handshake(server_io, THREAD, vec![THREAD.into()]).await },
+            );
+
+        let client = Arc::new(Client::from_stream(stream, THREAD).await.unwrap());
+        let mut peer = server_task.await.unwrap();
+        let mut observer = client.observer();
+        let initial_history = observer.borrow_and_update().1;
+
+        // Put client into active Responding phase with a streamed message.
+        for event in [
+            json!({"method":"turn/started","params":{"threadId":THREAD,"turn":{"id":"turn-1"}}}),
+            json!({"method":"item/started","params":{"threadId":THREAD,"turnId":"turn-1","item":{"id":"msg-1","type":"agentMessage","phase":"final_answer"}}}),
+            json!({"method":"item/agentMessage/delta","params":{"threadId":THREAD,"turnId":"turn-1","itemId":"msg-1","delta":"Partial"}}),
+        ] {
+            let mut line = serde_json::to_vec(&event).unwrap();
+            line.push(b'\n');
+            peer.write_all(&line).await.unwrap();
+        }
+        peer.flush().await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while client.phase() != crate::interaction::Activity::Responding {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+        assert!(client.has_protected_activity());
+
+        // Drop peer -> wait for `is_closed()` -> drop the ONLY Arc<Client> BEFORE polling observer!
+        drop(peer);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !client.is_closed() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), drop_rx)
+            .await
+            .expect("stream must drop")
+            .unwrap();
+
+        // Observer must still deliver final Failed state, cleared streamed messages,
+        // "chat connection closed" error, and advanced history revision.
+        let (_, final_history) = observer.borrow_and_update();
+        assert!(final_history > initial_history);
+        assert!(observer.is_closed());
+        let final_runtime = observer.runtime();
+        assert_eq!(final_runtime.phase(), crate::interaction::Activity::Failed);
+        assert_eq!(
+            final_runtime.error.as_deref(),
+            Some("chat connection closed")
+        );
+        assert!(final_runtime.streamed_messages().is_empty());
     }
 }
 #[test]

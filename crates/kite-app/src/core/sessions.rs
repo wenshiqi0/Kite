@@ -422,7 +422,13 @@ impl AppCore {
                 routed.push((ConversationKey::new(&c.host.id, &session.id), runtime));
             }
         }
-        retired.extend(self.evict_idle_chat_clients(&mut clients, MAX_CHAT_CLIENTS, None));
+        let in_flight = self.in_flight_chat_connects(generation);
+        retired.extend(self.evict_idle_chat_clients(
+            &mut clients,
+            MAX_CHAT_CLIENTS,
+            in_flight,
+            None,
+        ));
         drop(clients);
         drop(retired);
         if self.generation.load(Ordering::SeqCst) == generation {
@@ -1191,6 +1197,30 @@ impl AppCore {
             let before = core.snapshot();
             let catalog = Repository::new(&c.ssh).archive(&id, archived).await?;
             c.invalidate_provider_scan();
+            if archived
+                && let Some(record) = core.session_record(&c.host.id, &id)
+                && !catalog.sessions.iter().any(|other| {
+                    other.id != record.id
+                        && !other.archived
+                        && (record
+                            .reference
+                            .as_ref()
+                            .zip(other.reference.as_ref())
+                            .is_some_and(|(a, b)| a == b)
+                            || (!record.pane_id.is_empty() && record.pane_id == other.pane_id))
+                })
+            {
+                let key = AgentKey::for_source(
+                    &c.host.id,
+                    &record
+                        .reference
+                        .as_ref()
+                        .map(ConversationKey::history_key)
+                        .unwrap_or_else(|| fingerprint(&record.terminal_id)),
+                );
+                let _clients = core.chat_clients.lock().await;
+                core.cancel_chat_connect(&key);
+            }
             core.apply_session_archive(&c.host.id, &id, archived, &catalog, &before)?;
             let agents = core.snapshot().agents;
             drop(_guard);
@@ -1244,8 +1274,12 @@ impl AppCore {
                         .map(ConversationKey::history_key)
                         .unwrap_or_else(|| fingerprint(&record.terminal_id)),
                 );
-                let retired = core.chat_clients.lock().await.remove(&key);
-                lock(&core.chat_client_used).remove(&key);
+                let retired = {
+                    let mut clients = core.chat_clients.lock().await;
+                    core.cancel_chat_connect(&key);
+                    lock(&core.chat_client_used).remove(&key);
+                    clients.remove(&key)
+                };
                 drop(retired);
                 lock(&core.chat_failures).remove(&key);
                 lock(&core.paused_processes).remove(&pane_key(&c.host.id, &record.terminal_id));
@@ -1358,8 +1392,12 @@ impl AppCore {
                         .map(ConversationKey::history_key)
                         .unwrap_or_else(|| fingerprint(&record.terminal_id)),
                 );
-                let retired = core.chat_clients.lock().await.remove(&key);
-                lock(&core.chat_client_used).remove(&key);
+                let retired = {
+                    let mut clients = core.chat_clients.lock().await;
+                    core.cancel_chat_connect(&key);
+                    lock(&core.chat_client_used).remove(&key);
+                    clients.remove(&key)
+                };
                 drop(retired);
                 lock(&core.chat_failures).remove(&key);
                 lock(&core.uploads).remove(&key);
