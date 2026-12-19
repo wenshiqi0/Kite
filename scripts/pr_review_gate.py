@@ -66,20 +66,35 @@ if (
 }
 
 const ROOT_TAGS = new Set(["html", "body", "frameset"]);
+const SCOPE_TAGS_BY_NS = new Map([
+  [HTML_NS, new Set(["applet", "caption", "marquee", "object", "select", "table", "td", "template", "th"])],
+  ["http://www.w3.org/2000/svg", new Set(["desc", "foreignObject", "title"])],
+  ["http://www.w3.org/1998/Math/MathML", new Set(["annotation-xml", "mi", "mn", "mo", "ms", "mtext"])],
+]);
 const isAsciiWhitespace = (value) => !/[^\t\n\f\r ]/.test(value);
+
+const currentScopeAnchor = (openElements) => {
+  for (let idx = openElements.stackTop; idx > 0; idx = openElements.slotBelow(idx)) {
+    const el = openElements.items[idx];
+    if (el && SCOPE_TAGS_BY_NS.get(el.namespaceURI)?.has(el.nodeName)) {
+      return el;
+    }
+  }
+  return null;
+};
 
 const verifyDocumentRootBalance = (html) => {
   const docParser = new Parser({ sourceCodeLocationInfo: true });
   const seenStart = new WeakSet();
   const seenEnd = new WeakSet();
-  const rootDepth = { html: 0, body: 0, frameset: 0 };
+  const openRoots = { html: [], body: [], frameset: [] };
 
   const origStart = docParser._startTagOutsideForeignContent.bind(docParser);
   docParser._startTagOutsideForeignContent = (token) => {
     if (!seenStart.has(token)) {
       seenStart.add(token);
       if (docParser.openElements.tmplCount === 0 && ROOT_TAGS.has(token.tagName)) {
-        rootDepth[token.tagName] += 1;
+        openRoots[token.tagName].push(currentScopeAnchor(docParser.openElements));
       }
     }
     return origStart(token);
@@ -92,25 +107,27 @@ const verifyDocumentRootBalance = (html) => {
       seenEnd.add(token);
     }
     const inMain = first && docParser.openElements.tmplCount === 0;
+    const scopeAnchor = inMain && ROOT_TAGS.has(token.tagName) ? currentScopeAnchor(docParser.openElements) : null;
     const beforeMode = docParser.insertionMode;
     const beforeTop = docParser.openElements.stackTop;
     const result = origEnd(token);
     if (inMain && ROOT_TAGS.has(token.tagName)) {
-      const accepted =
+      const stack = openRoots[token.tagName];
+      const acceptedByParser =
         (token.tagName === "body" && docParser.insertionMode === InsertionMode.AFTER_BODY) ||
         (token.tagName === "html" && docParser.insertionMode === InsertionMode.AFTER_AFTER_BODY) ||
         (token.tagName === "frameset" &&
           beforeMode === InsertionMode.IN_FRAMESET &&
           docParser.openElements.stackTop < beforeTop);
-      if (accepted && rootDepth[token.tagName] > 0) {
-        rootDepth[token.tagName] -= 1;
+      if (stack.length > 0 && (acceptedByParser || scopeAnchor === stack[stack.length - 1])) {
+        stack.pop();
       }
     }
     return result;
   };
 
   docParser.tokenizer.write(html, true);
-  if (rootDepth.html !== 0 || rootDepth.body !== 0 || rootDepth.frameset !== 0) {
+  if (openRoots.html.length !== 0 || openRoots.body.length !== 0 || openRoots.frameset.length !== 0) {
     return false;
   }
   const htmlNode = docParser.document.childNodes?.find((n) => n.nodeName === "html");

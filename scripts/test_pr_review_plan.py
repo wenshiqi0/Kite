@@ -236,6 +236,8 @@ class ReviewPlanTests(unittest.TestCase):
             f"<body hidden><table><caption></body></caption></table>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"<body hidden><svg><foreignObject></body></foreignObject></svg>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
             f"<body hidden><math><mtext></body></mtext></math>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f"<table><body hidden></table><table></body></table>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
+            f'<body hidden><table><body lang="en">x</body></body></table>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS',
             f'<div style="display:none">\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS',
             f'<span style="display:none">\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS',
             f"hi <p>\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} PASS",
@@ -283,6 +285,21 @@ class ReviewPlanTests(unittest.TestCase):
             f'<html lang="en">text</html>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
             f'Findings above.\n\n<body lang="en">text</body>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
             f'<template><body style="display:none"></template>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            *(
+                f'<{tag}><{root} lang="en">x</{root}></{tag}>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED'
+                for tag in ("table", "object", "applet", "marquee", "select")
+                for root in ("body", "html")
+            ),
+            f'<table><td><body lang="en">x</body></td></table>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f'<table><th><html lang="en">x</html></th></table>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f'<table><caption><body lang="en">x</body></caption></table>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f'<svg><foreignObject><body lang="en">x</body></foreignObject></svg>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f'<svg><title><html lang="en">x</html></title></svg>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f'<svg><desc><body lang="en">x</body></desc></svg>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f'<math><mtext><body lang="en">x</body></mtext></math>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f'<math><mi><html lang="en">x</html></mi></math>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f'<math><annotation-xml encoding="text/html"><body lang="en">x</body></annotation-xml></math>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED',
+            f"Findings above.\n\n<frameset></frameset>\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
             f"🚀 Findings\n\nPR-REVIEW: ROUND 1 BASE {self.base} HEAD {self.first} BLOCKED",
         ):
             with self.subTest(accepted=body):
