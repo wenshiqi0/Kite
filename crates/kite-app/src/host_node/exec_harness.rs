@@ -1414,7 +1414,10 @@ mod tests {
     #[test]
     fn sync_rpc_talks_to_local_unix_listener_under_umask_0022() {
         use std::os::unix::net::UnixListener;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("ke-")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| tempfile::tempdir().unwrap());
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let sock = dir.path().join("host.sock");
         let listener = UnixListener::bind(&sock).unwrap();

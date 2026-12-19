@@ -1109,8 +1109,14 @@ where
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
-    use tempfile::tempdir;
     use tokio::net::UnixListener;
+
+    fn short_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("kp-")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| tempfile::tempdir().unwrap())
+    }
 
     fn make_private_dir(path: &Path) {
         fs::create_dir_all(path).unwrap();
@@ -1223,7 +1229,7 @@ mod tests {
 
     #[tokio::test]
     async fn require_private_socket_enforces_mode_parent_and_single_symlink_hop() {
-        let root = tempdir().unwrap();
+        let root = short_tempdir();
         let private = root.path().join("priv");
         make_private_dir(&private);
         let uid = test_uid(root.path());
@@ -1254,7 +1260,7 @@ mod tests {
 
     #[tokio::test]
     async fn harness_ndjson_bridges_stream_and_exits_cleanly_while_client_stdin_open() {
-        let root = tempdir().unwrap();
+        let root = short_tempdir();
         let thread = "11111111-2222-3333-4444-555555555555";
         let harness_root = root.path().join("harnesses");
         let thread_dir = harness_root.join(thread);
@@ -1325,7 +1331,7 @@ mod tests {
 
     #[tokio::test]
     async fn codex_websocket_handles_fragments_ping_close_and_sideband() {
-        let root = tempdir().unwrap();
+        let root = short_tempdir();
         let state_dir = root.path().join("codex");
         make_private_dir(&state_dir);
         let sock = state_dir.join("codex-test.sock");
@@ -1436,7 +1442,7 @@ mod tests {
 
     #[tokio::test]
     async fn codex_websocket_reports_abrupt_disconnect_and_rejects_oversized_or_newline_frames() {
-        let root = tempdir().unwrap();
+        let root = short_tempdir();
         let state_dir = root.path().join("codex");
         make_private_dir(&state_dir);
         let uid = test_uid(root.path());
@@ -1564,7 +1570,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn read_codex_registry_validates_pid_ticks_argv_and_socket() {
-        let root = tempdir().unwrap();
+        let root = short_tempdir();
         let state_dir = root.path().join("codex");
         make_private_dir(&state_dir);
         let uid = test_uid(root.path());
@@ -1647,7 +1653,7 @@ mod tests {
 
     #[tokio::test]
     async fn cooperative_cancellation_never_corrupts_wire_or_emits_after_exit() {
-        let root = tempdir().unwrap();
+        let root = short_tempdir();
         let state_dir = root.path().join("codex");
         make_private_dir(&state_dir);
         let uid = test_uid(root.path());

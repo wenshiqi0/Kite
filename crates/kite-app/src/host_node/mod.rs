@@ -2426,7 +2426,10 @@ mod tests {
 
     #[tokio::test]
     async fn session_create_open_allowlist_and_native_proxy_bypass_bun() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("kn-")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| tempfile::tempdir().unwrap());
         let state = root.path().join("node");
         fs::create_dir_all(&state).unwrap();
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
