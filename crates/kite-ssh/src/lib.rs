@@ -45,6 +45,21 @@ const MAX_SESSION_CHANNELS: usize = 8;
 /// `MAX_SESSION_CHANNELS - MAX_COMMAND_STREAMS = 2` session slots remain
 /// dedicated to `exec`).
 const MAX_COMMAND_STREAMS: usize = 6;
+/// Cap concurrent persistent `open_persistent_command` streams (such as chat
+/// proxies) at 4 so at least `MAX_COMMAND_STREAMS -
+/// MAX_PERSISTENT_STREAM_CHANNELS = 2` command-stream slots always remain
+/// physically reserved for short-lived `open_command` RPCs (`terminal-api`,
+/// attachment/image transfers, and tunnel fallbacks), even while cancelled or
+/// evicted persistent streams are still closing or stuck in background open.
+const MAX_PERSISTENT_STREAM_CHANNELS: usize = 4;
+/// Bounded wait when acquiring a persistent stream slot so normal LRU eviction
+/// handoffs (~1 ms async close) succeed without spurious errors, while genuine
+/// saturation fails fast with `SshError::PersistentStreamLimit` without
+/// touching `stream_slots` or `session_slots`.
+const PERSISTENT_STREAM_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Graceful disconnect wait window on hard channel-open timeout before tripping
+/// the physical transport kill-switch.
+const HARD_TIMEOUT_DISCONNECT_GRACE: Duration = Duration::from_secs(2);
 /// Bound concurrent in-flight `direct-tcpip` channel opens so an unresponsive
 /// peer cannot accumulate unbounded background open tasks.
 const MAX_IN_FLIGHT_DIRECT_TCPIP_OPENS: usize = 16;
@@ -89,6 +104,8 @@ pub enum SshError {
     AuthRejected(String),
     #[error("server refused to run the command")]
     ExecRejected,
+    #[error("too many active persistent SSH streams (limit {MAX_PERSISTENT_STREAM_CHANNELS})")]
+    PersistentStreamLimit,
     #[error("command output exceeded the size limit")]
     OutputTooLarge,
     #[error("timed out while {0}")]
@@ -123,10 +140,16 @@ pub struct Session {
     handle: Arc<Handle<HostKeyHandler>>,
     host_key: PublicKey,
     channels: Arc<ChannelRegistry>,
+    kill_switch: Arc<TransportKillSwitch>,
+    persistent_stream_slots: Arc<Semaphore>,
     session_slots: Arc<Semaphore>,
     stream_slots: Arc<Semaphore>,
     direct_tcpip_open_slots: Arc<Semaphore>,
     channel_open_hard_timeout: Duration,
+    persistent_stream_wait_timeout: Duration,
+    hard_timeout_disconnect_grace: Duration,
+    #[cfg(test)]
+    channel_open_timeout_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Session {
@@ -134,7 +157,9 @@ impl Session {
         handle: Handle<HostKeyHandler>,
         host_key: PublicKey,
         channels: Arc<ChannelRegistry>,
+        kill_switch: Arc<TransportKillSwitch>,
     ) -> Self {
+        let persistent_stream_slots = Arc::clone(&channels.persistent_stream_slots);
         let session_slots = Arc::clone(&channels.session_slots);
         let stream_slots = Arc::clone(&channels.stream_slots);
         let direct_tcpip_open_slots = Arc::clone(&channels.direct_tcpip_open_slots);
@@ -142,10 +167,16 @@ impl Session {
             handle: Arc::new(handle),
             host_key,
             channels,
+            kill_switch,
+            persistent_stream_slots,
             session_slots,
             stream_slots,
             direct_tcpip_open_slots,
             channel_open_hard_timeout: CHANNEL_OPEN_HARD_TIMEOUT,
+            persistent_stream_wait_timeout: PERSISTENT_STREAM_WAIT_TIMEOUT,
+            hard_timeout_disconnect_grace: HARD_TIMEOUT_DISCONNECT_GRACE,
+            #[cfg(test)]
+            channel_open_timeout_gate: None,
         }
     }
 
@@ -153,6 +184,29 @@ impl Session {
     fn with_channel_open_hard_timeout(mut self, timeout: Duration) -> Self {
         self.channel_open_hard_timeout = timeout;
         self
+    }
+
+    #[cfg(test)]
+    fn with_channel_open_timeout_gate(mut self, gate: Arc<tokio::sync::Notify>) -> Self {
+        self.channel_open_timeout_gate = Some(gate);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_persistent_stream_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.persistent_stream_wait_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_hard_timeout_disconnect_grace(mut self, grace: Duration) -> Self {
+        self.hard_timeout_disconnect_grace = grace;
+        self
+    }
+
+    #[cfg(test)]
+    fn available_persistent_stream_permits(&self) -> usize {
+        self.persistent_stream_slots.available_permits()
     }
     /// Connects using [`AuthRegistry::default`] for keyless-first auth, falling back
     /// to strict host-key verification against `trusted_host_key` and `private_key_openssh`
@@ -203,6 +257,7 @@ impl Session {
             MAX_SESSION_CHANNELS,
             MAX_COMMAND_STREAMS,
         ));
+        let kill_switch = Arc::new(TransportKillSwitch::default());
         let handler = HostKeyHandler {
             trusted: trusted.clone(),
             presented: presented.clone(),
@@ -210,7 +265,8 @@ impl Session {
             channels: Arc::clone(&channels),
         };
 
-        let connecting = client::connect_stream(config, socket, handler);
+        let stream = AbortableStream::new(socket, Arc::clone(&kill_switch));
+        let connecting = client::connect_stream(config, stream, handler);
         let mut handle = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
             Err(_) => return Err(SshError::Timeout("connecting")),
             Ok(Err(russh::Error::UnknownKey)) => {
@@ -233,7 +289,7 @@ impl Session {
             .await
             .map_err(|_| SshError::Timeout("authenticating"))??;
             if auth_result.success() {
-                return Ok(Self::new(handle, host_key, channels));
+                return Ok(Self::new(handle, host_key, channels, kill_switch));
             }
             // Server rejected `none` auth (e.g. standard sshd on a Tailscale IP).
             // Enforce strict host-key verification before sending or signing with the client key.
@@ -263,13 +319,20 @@ impl Session {
             return Err(SshError::AuthRejected(target.username.clone()));
         }
 
-        Ok(Self::new(handle, host_key, channels))
+        Ok(Self::new(handle, host_key, channels, kill_switch))
     }
 
     /// Connects strictly via `kite-auth` keyless `none` authentication with no public-key
     /// fallback, rejecting unauthorized peers before starting the SSH handshake.
     pub async fn connect_keyless(target: &Target, auth: &AuthRegistry) -> Result<Self, SshError> {
-        let config = client_config();
+        Self::connect_keyless_with_config(target, auth, client_config()).await
+    }
+
+    async fn connect_keyless_with_config(
+        target: &Target,
+        auth: &AuthRegistry,
+        config: Arc<client::Config>,
+    ) -> Result<Self, SshError> {
         let (socket, peer_ip) = connect_tcp(target, config.nodelay).await?;
         let peer_context = SshPeerContext {
             host: &target.host,
@@ -289,6 +352,7 @@ impl Session {
             MAX_SESSION_CHANNELS,
             MAX_COMMAND_STREAMS,
         ));
+        let kill_switch = Arc::new(TransportKillSwitch::default());
         let handler = HostKeyHandler {
             trusted: None,
             presented: presented.clone(),
@@ -296,7 +360,8 @@ impl Session {
             channels: Arc::clone(&channels),
         };
 
-        let connecting = client::connect_stream(config, socket, handler);
+        let stream = AbortableStream::new(socket, Arc::clone(&kill_switch));
+        let connecting = client::connect_stream(config, stream, handler);
         let mut handle = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
             .await
             .map_err(|_| SshError::Timeout("connecting"))??;
@@ -317,7 +382,7 @@ impl Session {
             return Err(SshError::AuthRejected(target.username.clone()));
         }
 
-        Ok(Self::new(handle, host_key, channels))
+        Ok(Self::new(handle, host_key, channels, kill_switch))
     }
 
     /// The host key the server presented, as an OpenSSH public key line.
@@ -347,25 +412,44 @@ impl Session {
             .map_err(|_| SshError::Timeout("executing command"))?
     }
 
-    async fn acquire_session_permit(
-        &self,
-        reserve_stream_slot: bool,
-    ) -> Result<SessionPermit, SshError> {
+    async fn acquire_session_permit(&self, quota: ChannelQuota) -> Result<SessionPermit, SshError> {
         if self.is_closed() {
             return Err(russh::Error::Disconnect.into());
         }
-        // Always acquire `stream_slots` before `session_slots` to preserve a
-        // strict lock ordering and guarantee at least 2 dedicated `exec` slots.
-        let stream = if reserve_stream_slot {
-            Some(acquire_semaphore_permit(&self.stream_slots, &self.channels).await?)
-        } else {
-            None
+        // Strict permit lock ordering:
+        //   persistent_stream_slots (4) -> stream_slots (6) -> session_slots (8)
+        let persistent = match quota {
+            ChannelQuota::PersistentStream => {
+                match tokio::time::timeout(
+                    self.persistent_stream_wait_timeout,
+                    acquire_semaphore_permit(&self.persistent_stream_slots, &self.channels),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => Some(permit),
+                    Ok(Err(err)) => return Err(err.into()),
+                    Err(_) => {
+                        if self.is_closed() {
+                            return Err(russh::Error::Disconnect.into());
+                        }
+                        return Err(SshError::PersistentStreamLimit);
+                    }
+                }
+            }
+            ChannelQuota::Exec | ChannelQuota::CommandStream => None,
+        };
+        let stream = match quota {
+            ChannelQuota::PersistentStream | ChannelQuota::CommandStream => {
+                Some(acquire_semaphore_permit(&self.stream_slots, &self.channels).await?)
+            }
+            ChannelQuota::Exec => None,
         };
         let session = acquire_semaphore_permit(&self.session_slots, &self.channels).await?;
         if self.is_closed() {
             return Err(russh::Error::Disconnect.into());
         }
         Ok(SessionPermit {
+            _persistent: persistent,
             _stream: stream,
             _session: session,
         })
@@ -396,7 +480,11 @@ impl Session {
         let runtime = tokio::runtime::Handle::current();
         let handle = Arc::clone(&self.handle);
         let channels = Arc::clone(&self.channels);
+        let kill_switch = Arc::clone(&self.kill_switch);
         let hard_timeout = self.channel_open_hard_timeout;
+        let disconnect_grace = self.hard_timeout_disconnect_grace;
+        #[cfg(test)]
+        let timeout_gate = self.channel_open_timeout_gate.clone();
         let lease = ChannelLease::new(permit);
         let open_guard = OpenRegistrationGuard::begin(Arc::clone(&channels));
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -405,8 +493,9 @@ impl Session {
         // hard deadline so dropping/timing out the caller future while awaiting
         // `CHANNEL_OPEN_CONFIRMATION` still receives the confirmed channel,
         // sends `SSH_MSG_CHANNEL_CLOSE`, and only then releases permits. If the
-        // server never confirms before `hard_timeout`, poison and disconnect
-        // the stuck SSH transport instead of releasing permits on a live link.
+        // server never confirms before `hard_timeout`, poison, disconnect, and
+        // physically kill the stuck SSH transport instead of releasing permits
+        // on a live link.
         let task_runtime = runtime.clone();
         runtime.spawn(async move {
             let _open_permit = open_permit;
@@ -415,11 +504,40 @@ impl Session {
                 lease.release();
                 return;
             }
-            match tokio::time::timeout(hard_timeout, open_fn(Arc::clone(&handle))).await {
+            let open_outcome = {
+                #[cfg(not(test))]
+                {
+                    tokio::time::timeout(hard_timeout, open_fn(Arc::clone(&handle))).await
+                }
+                #[cfg(test)]
+                {
+                    let deadline = async move {
+                        if let Some(gate) = timeout_gate {
+                            gate.notified().await;
+                        }
+                        if !hard_timeout.is_zero() {
+                            tokio::time::sleep(hard_timeout).await;
+                        }
+                    };
+                    tokio::select! {
+                        res = open_fn(Arc::clone(&handle)) => Ok(res),
+                        () = deadline => Err(()),
+                    }
+                }
+            };
+            match open_outcome {
                 Ok(Ok(channel)) => {
-                    let managed =
-                        ManagedChannel::new(channel, open_guard, channels, lease, task_runtime);
-                    if let Err(Ok(abandoned)) = tx.send(Ok(managed)) {
+                    let managed = ManagedChannel::new(
+                        channel,
+                        open_guard,
+                        Arc::clone(&channels),
+                        lease,
+                        task_runtime,
+                    );
+                    if channels.is_disconnected() {
+                        managed.close().await;
+                        let _ = tx.send(Err(russh::Error::Disconnect));
+                    } else if let Err(Ok(abandoned)) = tx.send(Ok(managed)) {
                         abandoned.close().await;
                     }
                 }
@@ -434,11 +552,25 @@ impl Session {
                     );
                     drop(open_guard);
                     channels.on_disconnected();
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
+                    match tokio::time::timeout(
+                        disconnect_grace,
                         handle.disconnect(Disconnect::ByApplication, "channel open timed out", ""),
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            log::warn!(
+                                "SSH hard-timeout disconnect failed: {err}; tripping transport kill switch"
+                            );
+                        }
+                        Err(_) => {
+                            log::warn!(
+                                "SSH hard-timeout disconnect timed out after {disconnect_grace:?}; tripping transport kill switch"
+                            );
+                        }
+                    }
+                    kill_switch.kill();
                     lease.release();
                     let _ = tx.send(Err(russh::Error::Disconnect));
                 }
@@ -446,14 +578,20 @@ impl Session {
         });
 
         match rx.await {
-            Ok(Ok(managed)) => Ok(managed),
+            Ok(Ok(managed)) => {
+                if self.channels.is_disconnected() {
+                    managed.close().await;
+                    return Err(russh::Error::Disconnect.into());
+                }
+                Ok(managed)
+            }
             Ok(Err(err)) => Err(err.into()),
             Err(_) => Err(russh::Error::Disconnect.into()),
         }
     }
 
     async fn exec_inner(&self, command: &str, stdin: &[u8]) -> Result<ExecOutput, SshError> {
-        let permit = self.acquire_session_permit(false).await?;
+        let permit = self.acquire_session_permit(ChannelQuota::Exec).await?;
         let mut channel = self
             .open_channel_guarded(Some(permit), None, |handle| async move {
                 handle.channel_open_session().await
@@ -509,13 +647,32 @@ impl Session {
     }
 
     pub async fn open_command(&self, command: &str) -> Result<ByteStream, SshError> {
-        tokio::time::timeout(CONNECT_TIMEOUT, self.open_command_inner(command))
-            .await
-            .map_err(|_| SshError::Timeout("opening command channel"))?
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.open_command_inner(command, ChannelQuota::CommandStream),
+        )
+        .await
+        .map_err(|_| SshError::Timeout("opening command channel"))?
     }
 
-    async fn open_command_inner(&self, command: &str) -> Result<ByteStream, SshError> {
-        let permit = self.acquire_session_permit(true).await?;
+    /// Opens a long-lived command stream (e.g. a persistent chat proxy) bounded
+    /// by `MAX_PERSISTENT_STREAM_CHANNELS` (4) so short-lived `open_command`
+    /// RPCs always retain at least 2 physically reserved stream slots.
+    pub async fn open_persistent_command(&self, command: &str) -> Result<ByteStream, SshError> {
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.open_command_inner(command, ChannelQuota::PersistentStream),
+        )
+        .await
+        .map_err(|_| SshError::Timeout("opening command channel"))?
+    }
+
+    async fn open_command_inner(
+        &self,
+        command: &str,
+        quota: ChannelQuota,
+    ) -> Result<ByteStream, SshError> {
+        let permit = self.acquire_session_permit(quota).await?;
         let channel = self
             .open_channel_guarded(Some(permit), None, |handle| async move {
                 handle.channel_open_session().await
@@ -553,7 +710,8 @@ impl Session {
                 // Tailscale SSH disables `direct-tcpip` channels by default while allowing `exec`.
                 Err(SshError::Protocol(russh::Error::ChannelOpenFailure(_))) => {
                     let cmd = tcp_bridge_command(host, port);
-                    self.open_command_inner(&cmd).await
+                    self.open_command_inner(&cmd, ChannelQuota::CommandStream)
+                        .await
                 }
                 Err(err) => Err(err),
             }
@@ -573,9 +731,17 @@ impl Session {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ChannelQuota {
+    Exec,
+    CommandStream,
+    PersistentStream,
+}
+
 /// Concurrency permits bounding active SSH session channels below OpenSSH's
 /// default `MaxSessions 10`.
 struct SessionPermit {
+    _persistent: Option<OwnedSemaphorePermit>,
     _stream: Option<OwnedSemaphorePermit>,
     _session: OwnedSemaphorePermit,
 }
@@ -677,6 +843,7 @@ struct ChannelRegistryState {
 struct ChannelRegistry {
     state: Mutex<ChannelRegistryState>,
     disconnected: AtomicBool,
+    persistent_stream_slots: Arc<Semaphore>,
     session_slots: Arc<Semaphore>,
     stream_slots: Arc<Semaphore>,
     direct_tcpip_open_slots: Arc<Semaphore>,
@@ -691,6 +858,7 @@ impl ChannelRegistry {
         Self {
             state: Mutex::new(ChannelRegistryState::default()),
             disconnected: AtomicBool::new(false),
+            persistent_stream_slots: Arc::new(Semaphore::new(MAX_PERSISTENT_STREAM_CHANNELS)),
             session_slots: Arc::new(Semaphore::new(max_sessions)),
             stream_slots: Arc::new(Semaphore::new(max_streams)),
             direct_tcpip_open_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_DIRECT_TCPIP_OPENS)),
@@ -834,6 +1002,7 @@ impl ChannelRegistry {
             state.early_closed.clear();
             std::mem::take(&mut state.leases)
         };
+        self.persistent_stream_slots.close();
         self.session_slots.close();
         self.stream_slots.close();
         self.direct_tcpip_open_slots.close();
@@ -1171,6 +1340,178 @@ impl AsyncWrite for ByteStream {
             return Poll::Ready(Ok(()));
         };
         writer.as_mut().poll_shutdown(cx)
+    }
+}
+
+#[derive(Default)]
+struct KillSwitchWakers {
+    read: Option<std::task::Waker>,
+    write: Option<std::task::Waker>,
+}
+
+/// Physical transport kill-switch for `AbortableStream`.
+///
+/// Untouched during normal operation and graceful `Session::close()`. Tripped
+/// only when a hard channel-open deadline poisons the session so even a
+/// backpressured `russh` loop blocked in `poll_write`/`poll_read` immediately
+/// observes `BrokenPipe` and drops the underlying socket.
+#[derive(Default)]
+struct TransportKillSwitch {
+    killed: AtomicBool,
+    wakers: Mutex<KillSwitchWakers>,
+}
+
+impl TransportKillSwitch {
+    fn is_killed(&self) -> bool {
+        self.killed.load(Ordering::Acquire)
+    }
+
+    fn kill(&self) {
+        let (read, write) = {
+            let mut wakers = self
+                .wakers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.killed.store(true, Ordering::SeqCst);
+            (wakers.read.take(), wakers.write.take())
+        };
+        if let Some(waker) = read {
+            waker.wake();
+        }
+        if let Some(waker) = write {
+            waker.wake();
+        }
+    }
+
+    fn register_read_and_check_killed(&self, waker: &std::task::Waker) -> bool {
+        let mut wakers = self
+            .wakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.killed.load(Ordering::SeqCst) {
+            return true;
+        }
+        wakers.read = Some(waker.clone());
+        false
+    }
+
+    fn register_write_and_check_killed(&self, waker: &std::task::Waker) -> bool {
+        let mut wakers = self
+            .wakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.killed.load(Ordering::SeqCst) {
+            return true;
+        }
+        wakers.write = Some(waker.clone());
+        false
+    }
+}
+
+struct AbortableStream<S> {
+    inner: Option<S>,
+    kill_switch: Arc<TransportKillSwitch>,
+}
+
+impl<S> AbortableStream<S> {
+    fn new(inner: S, kill_switch: Arc<TransportKillSwitch>) -> Self {
+        Self {
+            inner: Some(inner),
+            kill_switch,
+        }
+    }
+
+    fn kill_error(&mut self) -> std::io::Error {
+        self.inner = None;
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "SSH transport killed")
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for AbortableStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.kill_switch.is_killed() {
+            return Poll::Ready(Err(self.kill_error()));
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(Err(self.kill_error()));
+        };
+        match Pin::new(inner).poll_read(cx, buf) {
+            Poll::Pending => {
+                if self.kill_switch.register_read_and_check_killed(cx.waker()) {
+                    Poll::Ready(Err(self.kill_error()))
+                } else {
+                    Poll::Pending
+                }
+            }
+            ready => ready,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for AbortableStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.kill_switch.is_killed() {
+            return Poll::Ready(Err(self.kill_error()));
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(Err(self.kill_error()));
+        };
+        match Pin::new(inner).poll_write(cx, buf) {
+            Poll::Pending => {
+                if self.kill_switch.register_write_and_check_killed(cx.waker()) {
+                    Poll::Ready(Err(self.kill_error()))
+                } else {
+                    Poll::Pending
+                }
+            }
+            ready => ready,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.kill_switch.is_killed() {
+            return Poll::Ready(Err(self.kill_error()));
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(Err(self.kill_error()));
+        };
+        match Pin::new(inner).poll_flush(cx) {
+            Poll::Pending => {
+                if self.kill_switch.register_write_and_check_killed(cx.waker()) {
+                    Poll::Ready(Err(self.kill_error()))
+                } else {
+                    Poll::Pending
+                }
+            }
+            ready => ready,
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.kill_switch.is_killed() {
+            return Poll::Ready(Err(self.kill_error()));
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(Err(self.kill_error()));
+        };
+        match Pin::new(inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                if self.kill_switch.register_write_and_check_killed(cx.waker()) {
+                    Poll::Ready(Err(self.kill_error()))
+                } else {
+                    Poll::Pending
+                }
+            }
+            ready => ready,
+        }
     }
 }
 
@@ -2153,12 +2494,14 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             while session.session_slots.available_permits() != MAX_SESSION_CHANNELS
                 || session.stream_slots.available_permits() != MAX_COMMAND_STREAMS
+                || session.persistent_stream_slots.available_permits()
+                    != MAX_PERSISTENT_STREAM_CHANNELS
             {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("timed out waiting for all session/stream permits to be released");
+        .expect("timed out waiting for all session/stream/persistent permits to be released");
     }
 
     #[tokio::test]
@@ -2676,10 +3019,14 @@ mod tests {
             allow_unpinned_host_key: Arc::new(AtomicBool::new(true)),
             channels: Arc::clone(&channels),
         };
-        let mut handle =
-            client::connect_stream(client_config(), ShutdownNotConnectedStream(socket), handler)
-                .await
-                .unwrap();
+        let kill_switch = Arc::new(TransportKillSwitch::default());
+        let mut handle = client::connect_stream(
+            client_config(),
+            AbortableStream::new(ShutdownNotConnectedStream(socket), Arc::clone(&kill_switch)),
+            handler,
+        )
+        .await
+        .unwrap();
         let host_key = presented.lock().unwrap().take().unwrap();
         assert!(
             handle
@@ -2688,7 +3035,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let session = Arc::new(Session::new(handle, host_key, channels));
+        let session = Arc::new(Session::new(handle, host_key, channels, kill_switch));
 
         let mut streams = Vec::new();
         for _ in 0..MAX_COMMAND_STREAMS {
@@ -2745,11 +3092,13 @@ mod tests {
     #[tokio::test]
     async fn unresponsive_channel_open_session_triggers_hard_timeout_and_disconnects() {
         let (target, server) = spawn_strict_host(10).await;
+        let timeout_gate = Arc::new(tokio::sync::Notify::new());
         let session = Arc::new(
             Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
                 .await
                 .unwrap()
-                .with_channel_open_hard_timeout(Duration::from_millis(120)),
+                .with_channel_open_hard_timeout(Duration::ZERO)
+                .with_channel_open_timeout_gate(Arc::clone(&timeout_gate)),
         );
 
         // Hold MAX_SESSION_CHANNELS - 1 slots open so one stuck open saturates all permits.
@@ -2787,8 +3136,11 @@ mod tests {
         session.channels.wait_for_pending_waiters(1).await;
         assert!(!waiter.is_finished());
 
-        // Do NOT confirm the stuck open: the background hard deadline must
-        // poison/disconnect the stuck SSH transport and wake waiters promptly.
+        // Release the gated hard deadline now that setup is 100% established:
+        // the background hard deadline must poison/disconnect the stuck transport
+        // and wake waiters promptly.
+        timeout_gate.notify_waiters();
+
         let waiter_err = tokio::time::timeout(Duration::from_secs(2), waiter)
             .await
             .expect("hard channel-open timeout must disconnect transport and wake waiters")
@@ -2817,11 +3169,13 @@ mod tests {
     async fn unresponsive_direct_tcpip_is_bounded_and_hard_timeout_disconnects() {
         let (target, server) = spawn_strict_host(10).await;
         server.pause_direct_tcpip_open.store(true, Ordering::SeqCst);
+        let timeout_gate = Arc::new(tokio::sync::Notify::new());
         let session = Arc::new(
             Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
                 .await
                 .unwrap()
-                .with_channel_open_hard_timeout(Duration::from_millis(120)),
+                .with_channel_open_hard_timeout(Duration::ZERO)
+                .with_channel_open_timeout_gate(Arc::clone(&timeout_gate)),
         );
 
         // Saturate MAX_IN_FLIGHT_DIRECT_TCPIP_OPENS (= 16) concurrent opens.
@@ -2857,11 +3211,15 @@ mod tests {
         );
 
         // Abort the 16 original callers; background open tasks retain their permits
-        // until the hard timeout fires and disconnects the stuck transport.
+        // until the gated hard deadline fires and disconnects the stuck transport.
         for caller in callers {
             caller.abort();
             let _ = caller.await;
         }
+        assert_eq!(session.direct_tcpip_open_slots.available_permits(), 0);
+        assert!(!session.is_closed());
+
+        timeout_gate.notify_waiters();
 
         let err = tokio::time::timeout(Duration::from_secs(2), extra_waiter)
             .await
@@ -2878,123 +3236,459 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn byte_stream_half_close_eof_delivers_full_response() {
+    async fn persistent_stream_limit_preserves_open_command_headroom_under_cancelled_opens() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (target, server) = spawn_strict_host(10).await;
-        let session = Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
-            .await
-            .unwrap();
+        server.pause_session_open.store(true, Ordering::SeqCst);
+        let session = Arc::new(
+            Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                .await
+                .unwrap()
+                .with_persistent_stream_wait_timeout(Duration::from_millis(80)),
+        );
 
-        let mut stream = session.open_command("eof-then-reply").await.unwrap();
-        stream.write_all(b"download-request-body").await.unwrap();
-        stream.flush().await.unwrap();
-        // Send SSH CHANNEL_EOF so the server knows request input is complete
-        // and emits the response payload.
-        stream.shutdown().await.unwrap();
+        // Launch 4 `open_persistent_command` calls that stall awaiting confirmation,
+        // then abort all 4 callers so their background open tasks keep holding all 4
+        // `persistent_stream_slots` (and 4 of 6 `stream_slots`).
+        let mut callers = Vec::with_capacity(MAX_PERSISTENT_STREAM_CHANNELS);
+        for _ in 0..MAX_PERSISTENT_STREAM_CHANNELS {
+            let s = Arc::clone(&session);
+            callers.push(tokio::spawn(async move {
+                s.open_persistent_command("hang").await
+            }));
+        }
+        server
+            .wait_until(|st| {
+                st.pending_session_replies.lock().unwrap().len() == MAX_PERSISTENT_STREAM_CHANNELS
+            })
+            .await;
+        for caller in callers {
+            caller.abort();
+            let _ = caller.await;
+        }
+        assert_eq!(session.available_persistent_stream_permits(), 0);
+        assert_eq!(
+            session.stream_slots.available_permits(),
+            MAX_COMMAND_STREAMS - MAX_PERSISTENT_STREAM_CHANNELS
+        );
 
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await.unwrap();
-        assert_eq!(response, b"reply:download-request-body");
+        // 5th `open_persistent_command` must fail fast with `PersistentStreamLimit`
+        // without touching `stream_slots` or opening a 5th SSH channel.
+        let limit_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            session.open_persistent_command("hang"),
+        )
+        .await
+        .expect("5th open_persistent_command must fail fast")
+        .err()
+        .expect("5th open_persistent_command must reject at PersistentStreamLimit");
+        assert!(
+            matches!(limit_err, SshError::PersistentStreamLimit),
+            "expected PersistentStreamLimit, got {limit_err:?}"
+        );
+        assert_eq!(
+            server.pending_session_replies.lock().unwrap().len(),
+            MAX_PERSISTENT_STREAM_CHANNELS
+        );
 
-        drop(stream);
+        // Meanwhile, allow new short-lived `open_command` calls (`terminal-api`)
+        // to proceed: 2 concurrent `open_command` streams + `exec` MUST succeed
+        // simultaneously using the 2 physically reserved `stream_slots`.
+        server.pause_session_open.store(false, Ordering::SeqCst);
+        let (res1, res2, exec_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                session.open_command("echo-stream"),
+                session.open_command("echo-stream"),
+                session.exec("echo headroom", b""),
+            )
+        })
+        .await
+        .expect("2 concurrent open_command + exec must succeed while 4 persistent opens are stuck");
+        let mut cmd1 = res1.unwrap();
+        let mut cmd2 = res2.unwrap();
+        let exec_out = exec_res.unwrap();
+        assert_eq!(exec_out.stdout, b"echo headroom");
+
+        // Exercise both short-lived command streams concurrently while the 4
+        // abandoned persistent opens are still stuck in flight.
+        cmd1.write_all(b"rpc1").await.unwrap();
+        cmd2.write_all(b"rpc2").await.unwrap();
+        let mut b1 = [0u8; 4];
+        let mut b2 = [0u8; 4];
+        cmd1.read_exact(&mut b1).await.unwrap();
+        cmd2.read_exact(&mut b2).await.unwrap();
+        assert_eq!(&b1, b"rpc1");
+        assert_eq!(&b2, b"rpc2");
+        drop(cmd1);
+        drop(cmd2);
+
+        // Release the 4 abandoned persistent confirmations -> client immediately
+        // closes them and restores all permits (persistent, stream, and session).
+        assert_eq!(
+            server.release_pending_session_opens().await,
+            MAX_PERSISTENT_STREAM_CHANNELS
+        );
         server.wait_until(|st| st.active_session_count() == 0).await;
         wait_for_full_permits(&session).await;
+        assert_eq!(server.rejected_count(), 0);
+
+        // Verify disconnect wakes a waiter parked on `persistent_stream_slots`
+        // with `Protocol(Disconnect)`, NOT `PersistentStreamLimit`.
+        let session_long = Arc::new(
+            Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                .await
+                .unwrap()
+                .with_persistent_stream_wait_timeout(Duration::from_secs(10)),
+        );
+        let mut persistent = Vec::new();
+        for _ in 0..MAX_PERSISTENT_STREAM_CHANNELS {
+            persistent.push(session_long.open_persistent_command("hang").await.unwrap());
+        }
+        let s_wait = Arc::clone(&session_long);
+        let persistent_waiter =
+            tokio::spawn(async move { s_wait.open_persistent_command("hang").await });
+        session_long.channels.wait_for_pending_waiters(1).await;
+        session_long.close().await.unwrap();
+
+        let dc_err = tokio::time::timeout(Duration::from_secs(2), persistent_waiter)
+            .await
+            .expect("disconnect must wake persistent_stream_slots waiter promptly")
+            .unwrap()
+            .err()
+            .expect("open_persistent_command on closed session must fail");
+        assert!(
+            matches!(dc_err, SshError::Protocol(_)),
+            "expected Protocol(Disconnect), got {dc_err:?}"
+        );
+        drop(persistent);
+    }
+
+    #[tokio::test]
+    async fn late_confirmation_after_disconnect_never_delivers_channel() {
+        // Verify BOTH session (`exec`) and `direct-tcpip` (`open_tunnel`) opens
+        // never deliver a `ManagedChannel` when the server confirms right after
+        // the transport has already been marked disconnected (poisoned).
+        let (target, server) = spawn_strict_host(10).await;
+        server.pause_session_open.store(true, Ordering::SeqCst);
+        server.pause_direct_tcpip_open.store(true, Ordering::SeqCst);
+        let session = Arc::new(
+            Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                .await
+                .unwrap(),
+        );
+
+        let s1 = Arc::clone(&session);
+        let session_open = tokio::spawn(async move { s1.open_command("hang").await });
+        let s2 = Arc::clone(&session);
+        let tcpip_open = tokio::spawn(async move { s2.open_tunnel("127.0.0.1", 8080).await });
+
+        server
+            .wait_until(|st| {
+                st.pending_session_replies.lock().unwrap().len() == 1
+                    && st.pending_direct_tcpip_replies.lock().unwrap().len() == 1
+            })
+            .await;
+
+        // Poison the channel registry BEFORE releasing the late server confirmations
+        // (while TCP is still alive so russh actually delivers `Ok(channel)` to the
+        // background tasks!).
+        session.channels.on_disconnected();
+        assert_eq!(server.release_pending_session_opens().await, 1);
+        assert_eq!(server.release_pending_direct_tcpip_opens().await, 1);
+
+        let err1 = tokio::time::timeout(Duration::from_secs(2), session_open)
+            .await
+            .expect("session open must fail promptly after poison")
+            .unwrap()
+            .err()
+            .expect("late session confirmation on poisoned transport must never succeed");
+        assert!(matches!(err1, SshError::Protocol(_)));
+
+        let err2 = tokio::time::timeout(Duration::from_secs(2), tcpip_open)
+            .await
+            .expect("direct-tcpip open must fail promptly after poison")
+            .unwrap()
+            .err()
+            .expect("late direct-tcpip confirmation on poisoned transport must never succeed");
+        assert!(matches!(err2, SshError::Protocol(_)));
+        session.channels.wait_for_in_flight_opens(0).await;
+    }
+
+    #[tokio::test]
+    async fn hard_timeout_kill_switch_tears_down_stalled_transport_when_disconnect_blocked() {
+        // Wraps a real TCP stream whose `poll_write` stalls forever once `stall_writes`
+        // is enabled, simulating a backpressured/wedged transport where graceful
+        // `handle.disconnect()` cannot flush and only `TransportKillSwitch::kill()`
+        // can terminate the russh task and close the socket.
+        struct StallWriteStream {
+            inner: TcpStream,
+            stall_writes: Arc<AtomicBool>,
+        }
+
+        impl AsyncRead for StallWriteStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for StallWriteStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.stall_writes.load(Ordering::SeqCst) {
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.stall_writes.load(Ordering::SeqCst) {
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.stall_writes.load(Ordering::SeqCst) {
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (target, server) = spawn_strict_host(10).await;
+        server.pause_session_open.store(true, Ordering::SeqCst);
+
+        let (socket, _) = connect_tcp(&target, true).await.unwrap();
+        let stall_writes = Arc::new(AtomicBool::new(false));
+        let presented = Arc::new(Mutex::new(None));
+        let channels = Arc::new(ChannelRegistry::new(
+            MAX_SESSION_CHANNELS,
+            MAX_COMMAND_STREAMS,
+        ));
+        let kill_switch = Arc::new(TransportKillSwitch::default());
+        let handler = HostKeyHandler {
+            trusted: None,
+            presented: Arc::clone(&presented),
+            allow_unpinned_host_key: Arc::new(AtomicBool::new(true)),
+            channels: Arc::clone(&channels),
+        };
+        let mut handle = client::connect_stream(
+            client_config(),
+            AbortableStream::new(
+                StallWriteStream {
+                    inner: socket,
+                    stall_writes: Arc::clone(&stall_writes),
+                },
+                Arc::clone(&kill_switch),
+            ),
+            handler,
+        )
+        .await
+        .unwrap();
+        let host_key = presented.lock().unwrap().take().unwrap();
+        assert!(
+            handle
+                .authenticate_none(target.username.clone())
+                .await
+                .unwrap()
+                .success()
+        );
+        let timeout_gate = Arc::new(tokio::sync::Notify::new());
+        let session = Arc::new(
+            Session::new(handle, host_key, channels, Arc::clone(&kill_switch))
+                .with_channel_open_hard_timeout(Duration::ZERO)
+                .with_channel_open_timeout_gate(Arc::clone(&timeout_gate))
+                .with_hard_timeout_disconnect_grace(Duration::from_millis(50)),
+        );
+
+        let s = Arc::clone(&session);
+        let stuck = tokio::spawn(async move { s.exec("echo stalled", b"").await });
+        server
+            .wait_until(|st| st.pending_session_replies.lock().unwrap().len() == 1)
+            .await;
+
+        // Permanently stall outbound TCP writes so russh's flush loop blocks on
+        // `poll_write` when `handle.disconnect` attempts to send SSH_MSG_DISCONNECT.
+        stall_writes.store(true, Ordering::SeqCst);
+        timeout_gate.notify_waiters();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), stuck)
+            .await
+            .expect("hard timeout kill switch must fail stuck caller promptly")
+            .unwrap()
+            .expect_err("stuck exec must fail with Disconnect");
+        assert!(matches!(err, SshError::Protocol(_)));
+        assert!(kill_switch.is_killed());
+        assert!(session.is_closed());
+        session.channels.wait_for_in_flight_opens(0).await;
+        // Proves AbortableStream physically dropped the TCP socket despite stalled writes.
+        server
+            .wait_until(|st| st.disconnected_sessions.load(Ordering::SeqCst) >= 1)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn byte_stream_half_close_eof_delivers_full_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (target, server) = spawn_strict_host(10).await;
+            let session = Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                .await
+                .unwrap();
+
+            let mut stream = session.open_command("eof-then-reply").await.unwrap();
+            stream.write_all(b"download-request-body").await.unwrap();
+            stream.flush().await.unwrap();
+            // Send SSH CHANNEL_EOF so the server knows request input is complete
+            // and emits the response payload.
+            stream.shutdown().await.unwrap();
+
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, b"reply:download-request-body");
+
+            drop(stream);
+            server.wait_until(|st| st.active_session_count() == 0).await;
+            wait_for_full_permits(&session).await;
+        })
+        .await
+        .expect("byte_stream_half_close_eof_delivers_full_response timed out");
     }
 
     #[tokio::test]
     async fn byte_stream_large_bidirectional_transfer_exceeding_window() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // Small server window (64 KiB) and packet size (16 KiB) force multiple
-        // packet splits and SSH_MSG_CHANNEL_WINDOW_ADJUST cycles in both directions.
-        let (target, server) =
-            spawn_strict_host_with_window(10, Some(64 * 1024), Some(16 * 1024)).await;
-        let session = Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // Configure BOTH client and server with small 64 KiB windows and
+            // 16 KiB max packet sizes so 256 KiB full-duplex transfers provably
+            // exercise multiple packet splits and SSH_MSG_CHANNEL_WINDOW_ADJUST
+            // cycles in both directions.
+            let (target, server) =
+                spawn_strict_host_with_window(10, Some(64 * 1024), Some(16 * 1024)).await;
+            let client_cfg = Arc::new(client::Config {
+                keepalive_interval: Some(KEEPALIVE_INTERVAL),
+                keepalive_max: 3,
+                nodelay: true,
+                window_size: 64 * 1024,
+                maximum_packet_size: 16 * 1024,
+                ..Default::default()
+            });
+            let session = Session::connect_keyless_with_config(
+                &target,
+                &AuthRegistry::loopback_for_test(),
+                client_cfg,
+            )
             .await
             .unwrap();
 
-        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
-        let stream = session.open_command("echo-stream").await.unwrap();
-        let (mut reader, mut writer) = tokio::io::split(stream);
+            let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+            let stream = session.open_command("echo-stream").await.unwrap();
+            let (mut reader, mut writer) = tokio::io::split(stream);
 
-        let expected = payload.clone();
-        let write_task = tokio::spawn(async move {
-            writer.write_all(&payload).await.unwrap();
-            writer.flush().await.unwrap();
-            writer.shutdown().await.unwrap();
-            writer
-        });
+            let expected = payload.clone();
+            let write_task = tokio::spawn(async move {
+                writer.write_all(&payload).await.unwrap();
+                writer.flush().await.unwrap();
+                writer.shutdown().await.unwrap();
+                writer
+            });
 
-        let mut received = Vec::with_capacity(expected.len());
-        let mut chunk = [0u8; 4093]; // prime-sized chunks exercise read_buf partial slicing
-        while received.len() < expected.len() {
-            let n = reader.read(&mut chunk).await.unwrap();
-            assert!(n > 0, "unexpected EOF after {} bytes", received.len());
-            received.extend_from_slice(&chunk[..n]);
-        }
-        assert_eq!(received.len(), expected.len());
-        assert_eq!(received, expected);
+            let mut received = Vec::with_capacity(expected.len());
+            let mut chunk = [0u8; 4093]; // prime-sized chunks exercise read_buf partial slicing
+            while received.len() < expected.len() {
+                let n = reader.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF after {} bytes", received.len());
+                received.extend_from_slice(&chunk[..n]);
+            }
+            assert_eq!(received.len(), expected.len());
+            assert_eq!(received, expected);
 
-        let writer = write_task.await.unwrap();
-        drop(reader);
-        drop(writer);
-        server.wait_until(|st| st.active_session_count() == 0).await;
-        wait_for_full_permits(&session).await;
+            let writer = write_task.await.unwrap();
+            drop(reader);
+            drop(writer);
+            server.wait_until(|st| st.active_session_count() == 0).await;
+            wait_for_full_permits(&session).await;
+        })
+        .await
+        .expect("byte_stream_large_bidirectional_transfer_exceeding_window timed out");
     }
 
     #[tokio::test]
     async fn byte_stream_drop_outside_tokio_runtime_closes_channel() {
-        let (target, server) = spawn_strict_host(10).await;
-        let session = Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
-            .await
-            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (target, server) = spawn_strict_host(10).await;
+            let session = Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                .await
+                .unwrap();
 
-        let stream = session.open_command("hang").await.unwrap();
-        server
-            .wait_until(|st| st.open_exec_handles.lock().unwrap().len() == 1)
-            .await;
+            let stream = session.open_command("hang").await.unwrap();
+            server
+                .wait_until(|st| st.open_exec_handles.lock().unwrap().len() == 1)
+                .await;
 
-        std::thread::spawn(move || {
-            assert!(
-                tokio::runtime::Handle::try_current().is_err(),
-                "test thread must have no active Tokio runtime"
-            );
-            drop(stream);
+            std::thread::spawn(move || {
+                assert!(
+                    tokio::runtime::Handle::try_current().is_err(),
+                    "test thread must have no active Tokio runtime"
+                );
+                drop(stream);
+            })
+            .join()
+            .expect("dropping ByteStream outside Tokio runtime must not panic");
+
+            server.wait_until(|st| st.active_session_count() == 0).await;
+            wait_for_full_permits(&session).await;
         })
-        .join()
-        .expect("dropping ByteStream outside Tokio runtime must not panic");
-
-        server.wait_until(|st| st.active_session_count() == 0).await;
-        wait_for_full_permits(&session).await;
+        .await
+        .expect("byte_stream_drop_outside_tokio_runtime_closes_channel timed out");
     }
 
     #[tokio::test]
     async fn byte_stream_interleaved_channel_messages_yields_exact_stdout_and_eof() {
         use tokio::io::AsyncReadExt;
 
-        let (target, server) = spawn_strict_host(10).await;
-        let session = Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
-            .await
-            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (target, server) = spawn_strict_host(10).await;
+            let session = Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+                .await
+                .unwrap();
 
-        let mut stream = session.open_command("interleaved").await.unwrap();
-        let mut out = Vec::new();
-        let mut small = [0u8; 3];
-        loop {
-            let n = stream.read(&mut small).await.unwrap();
-            if n == 0 {
-                break;
+            let mut stream = session.open_command("interleaved").await.unwrap();
+            let mut out = Vec::new();
+            let mut small = [0u8; 3];
+            loop {
+                let n = stream.read(&mut small).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&small[..n]);
             }
-            out.extend_from_slice(&small[..n]);
-        }
-        assert_eq!(out, b"hello world!");
-        // Subsequent read after EOF must cleanly stay at 0 bytes.
-        assert_eq!(stream.read(&mut small).await.unwrap(), 0);
+            assert_eq!(out, b"hello world!");
+            // Subsequent read after EOF must cleanly stay at 0 bytes.
+            assert_eq!(stream.read(&mut small).await.unwrap(), 0);
 
-        drop(stream);
-        server.wait_until(|st| st.active_session_count() == 0).await;
-        wait_for_full_permits(&session).await;
+            drop(stream);
+            server.wait_until(|st| st.active_session_count() == 0).await;
+            wait_for_full_permits(&session).await;
+        })
+        .await
+        .expect("byte_stream_interleaved_channel_messages_yields_exact_stdout_and_eof timed out");
     }
 
     #[tokio::test]
