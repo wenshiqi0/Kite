@@ -30,34 +30,41 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: write
-      actions: write
+      contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Verify release deploy key secret is configured
+        env:
+          HAS_RELEASE_DEPLOY_KEY: ${{ secrets.RELEASE_DEPLOY_KEY != '' }}
+        run: |
+          if [ "$HAS_RELEASE_DEPLOY_KEY" != "true" ]; then
+            echo "::error::Missing repository secret RELEASE_DEPLOY_KEY required to push release commits and tags to protected main."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
-          persist-credentials: false
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+          ssh-strict: true
+          persist-credentials: true
       - name: Prepare version, source commit and annotated tag
         id: release
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_NOTES: ${{ inputs.notes }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          gh auth setup-git
           python3 android/scripts/prepare-release.py --version "$RELEASE_VERSION"
           git push --atomic origin HEAD:refs/heads/main "refs/tags/v$RELEASE_VERSION"
-      - name: Start the build for the immutable source tag
+      - name: Record triggered release build summary
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
-          # GITHUB_TOKEN pushes do not trigger push workflows. Dispatch explicitly.
-          gh workflow run android-release.yml --ref "$RELEASE_TAG"
-          printf '## Release build started\n\nTag: `%s`\n\n[Build progress](https://github.com/%s/actions/workflows/android-release.yml)\n' \
+          # Pushing with the write-enabled deploy key bypasses the protected main ruleset and
+          # automatically triggers `android-release.yml` on `push.tags: ['v*.*.*']`. Do not also
+          # call `gh workflow run`, which would trigger a duplicate build for the same tag.
+          printf '## Release build triggered\n\nTag: `%s`\n\n[Build progress](https://github.com/%s/actions/workflows/android-release.yml)\n' \
             "$RELEASE_TAG" "$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
 
   recover:
