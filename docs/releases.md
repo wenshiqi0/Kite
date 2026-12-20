@@ -4,7 +4,7 @@ Formal delivery uses GitHub-built, verified Release attachments. Local tests and
 
 ## Publish from GitHub
 
-Open **Actions → Publish Release → Run workflow**, select `main`, enter a new version (for example `0.2.1`) and optional Markdown release notes. The workflow increments Android versionCode, commits `android/version.properties` and the notes, creates an annotated `v<version>` tag, and explicitly starts **Release Build** for that tag. No local release packaging is required.
+Open **Actions → Publish Release → Run workflow**, select `main`, enter a new version (for example `0.2.1`) and optional Markdown release notes. The workflow increments Android versionCode, commits `android/version.properties` and the notes, creates an annotated `v<version>` tag, and atomically pushes `main` and the tag using the configured write-enabled SSH deploy key (`RELEASE_DEPLOY_KEY`, bypassing the `main` Repository Ruleset), which automatically triggers **Release Build** for that tag. No local release packaging is required.
 
 Stable `X.Y.Z` versions publish as normal GitHub Releases and become latest. `X.Y.Z-alpha.N` versions remain prereleases and never become latest. Versions and existing tags cannot be reused or overwritten. If main changes during preparation, the atomic push fails without publishing the tag. If a build fails after the tag was pushed, rerun that tag's failed **Release Build** jobs; do not prepare the same version again.
 
