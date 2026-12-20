@@ -1161,7 +1161,11 @@ final class MenuBarTests: XCTestCase {
         XCTAssertTrue(editor.showsPlaceholder)
         XCTAssertEqual(editor.frame.height, scroll.contentSize.height)
         let lowerEdge = editor.convert(NSPoint(x: 10, y: editor.bounds.maxY - 3), to: scroll.superview)
-        XCTAssertTrue(scroll.hitTest(lowerEdge) === editor, "Clicks at the bottom of the empty field must reach its editor")
+        let lowerEdgeHit = scroll.hitTest(lowerEdge)
+        XCTAssertTrue(
+            lowerEdgeHit === editor,
+            "Clicks at the bottom of the empty field must reach its editor (hit=\(String(describing: lowerEdgeHit)), lowerEdge=\(lowerEdge), scroll.frame=\(scroll.frame), contentView.frame=\(scroll.contentView.frame), contentView.bounds=\(scroll.contentView.bounds), editor.frame=\(editor.frame), editor.bounds=\(editor.bounds), editor.subviews=\(editor.subviews), scroll.subviews=\(scroll.subviews))"
+        )
         XCTAssertTrue(window.makeFirstResponder(editor))
         XCTAssertFalse(editor.showsPlaceholder, "The prompt must disappear before the first keystroke")
         XCTAssertTrue(editor.shouldDrawInsertionPoint)
