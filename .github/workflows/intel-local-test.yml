@@ -21,7 +21,10 @@ jobs:
           curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14"
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
       - name: Install server bundle dependencies
-        run: bun install --frozen-lockfile
+        run: |
+          sed -i '' 's|https://registry.npmmirror.com/|https://registry.npmjs.org/|g' bun.lock
+          bun install --frozen-lockfile --registry https://registry.npmjs.org
+          git restore -- bun.lock
       - name: Build and verify Intel client
         env:
           KITE_MAC_ADHOC: '1'
