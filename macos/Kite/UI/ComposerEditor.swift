@@ -153,6 +153,13 @@ final class ComposerTextView: NSTextView {
         }
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let hit = super.hitTest(point) { return hit }
+        guard !isHidden, let superview,
+              bounds.contains(convert(point, from: superview)) else { return nil }
+        return self
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         windowObservers.forEach(NotificationCenter.default.removeObserver)
