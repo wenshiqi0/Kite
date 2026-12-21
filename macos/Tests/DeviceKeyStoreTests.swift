@@ -352,12 +352,12 @@ final class DeviceKeyStoreTests: XCTestCase {
         if [ "${1:-}" = "warmup" ]; then
             exit 0
         fi
+        trap '' TERM
         if [ "${1:-}" = "runner" ]; then
             echo "$$" > "\(runnerPidFile.path)"
         else
             echo "$$" > "\(storePidFile.path)"
         fi
-        trap '' TERM
         exec /bin/sleep 10
         """, in: dir, name: "ignore-term.sh")
         // Warm macOS first-exec scan so trap '' TERM and exec /bin/sleep 10 are active well before timeout.
@@ -662,5 +662,439 @@ final class DeviceKeyStoreTests: XCTestCase {
 
         await fulfillment(of: [secondWave], timeout: 5)
         XCTAssertEqual(delivered, [50, 51])
+    }
+
+    private final class FakeClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: TimeInterval
+
+        init(_ initial: TimeInterval = 1_000) {
+            self.current = initial
+        }
+
+        func now() -> TimeInterval {
+            lock.withLock { current }
+        }
+
+        func advance(by delta: TimeInterval) {
+            lock.withLock { current += delta }
+        }
+
+        func set(_ value: TimeInterval) {
+            lock.withLock { current = value }
+        }
+    }
+
+    private final class InFlightInvalidationHook: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var store: DeviceKeyStore?
+        private var targetName: String?
+
+        func arm(store: DeviceKeyStore, name: String) {
+            lock.withLock {
+                self.store = store
+                self.targetName = name
+            }
+        }
+
+        func triggerOnceIfArmed() {
+            let (armedStore, armedName): (DeviceKeyStore?, String?) = lock.withLock {
+                let pair = (store, targetName)
+                targetName = nil
+                return pair
+            }
+            if let armedStore, let armedName {
+                armedStore.invalidate(name: armedName)
+            }
+        }
+    }
+
+    private struct CountingHelperHarness {
+        let helper: URL
+        let countFile: URL
+        let modeFile: URL
+        let storeDir: URL
+
+        func invocationCount() -> Int {
+            guard let text = try? String(contentsOf: countFile, encoding: .utf8) else { return 0 }
+            return text.split(separator: "\n").count
+        }
+
+        func setMode(_ mode: String) throws {
+            try Data(mode.utf8).write(to: modeFile)
+        }
+
+        func writeBackingSecret(name: String, value: String) throws {
+            try Data(value.utf8).write(to: storeDir.appendingPathComponent(name))
+        }
+
+        func removeBackingSecret(name: String) throws {
+            try FileManager.default.removeItem(at: storeDir.appendingPathComponent(name))
+        }
+    }
+
+    private static func makeCountingHelper(
+        in dir: URL,
+        initialSecrets: [String: String]
+    ) throws -> CountingHelperHarness {
+        let countFile = dir.appendingPathComponent("invocations.log")
+        let modeFile = dir.appendingPathComponent("mode.txt")
+        let storeDir = dir.appendingPathComponent("store", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+        for (name, value) in initialSecrets {
+            try Data(value.utf8).write(to: storeDir.appendingPathComponent(name))
+        }
+        try Data("normal".utf8).write(to: modeFile)
+
+        let helper = try writeExecutableScript("""
+        #!/bin/sh
+        set -eu
+        echo "$1 $2" >> "\(countFile.path)"
+        MODE=$(cat "\(modeFile.path)")
+        if [ "$MODE" = "fail-write" ] && [ "$1" = "write" ]; then
+            echo "simulated write failure" >&2
+            exit 1
+        fi
+        if [ "$MODE" = "fail-read" ] && [ "$1" = "read" ]; then
+            echo "simulated read failure" >&2
+            exit 1
+        fi
+        FILE="\(storeDir.path)/$2"
+        if [ "$1" = "read" ]; then
+            if [ ! -f "$FILE" ]; then
+                exit 44
+            fi
+            cat "$FILE"
+        elif [ "$1" = "write" ]; then
+            cat > "$FILE"
+        fi
+        """, in: dir, name: "counting-helper.sh")
+
+        return CountingHelperHarness(
+            helper: helper,
+            countFile: countFile,
+            modeFile: modeFile,
+            storeDir: storeDir
+        )
+    }
+
+    func testCacheTTLExpiryRotationDeletionAndFailClosed() throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        XCTAssertEqual(DeviceKeyStore.defaultCacheTTL, 300)
+
+        let harness = try Self.makeCountingHelper(in: dir, initialSecrets: ["ssh-ed25519": "v1"])
+        let clock = FakeClock(1_000)
+        let store = DeviceKeyStore(
+            helper: harness.helper,
+            validate: { _ in },
+            cacheTTL: 300,
+            now: { clock.now() }
+        )
+
+        // 1. Initial read caches v1 with expiresAt = 1300; read before expiresAt hits cache.
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("v1".utf8))
+        XCTAssertEqual(harness.invocationCount(), 1)
+
+        try harness.writeBackingSecret(name: "ssh-ed25519", value: "v2")
+        clock.set(1_299.999)
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("v1".utf8))
+        XCTAssertEqual(harness.invocationCount(), 1)
+
+        // 2. At exact expiry boundary (now == expiresAt), re-query helper, pick up v2, and refresh TTL to 1600.
+        clock.set(1_300)
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("v2".utf8))
+        XCTAssertEqual(harness.invocationCount(), 2)
+
+        try harness.writeBackingSecret(name: "ssh-ed25519", value: "v3")
+        clock.set(1_599)
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("v2".utf8))
+        XCTAssertEqual(harness.invocationCount(), 2)
+
+        // 3. External Keychain deletion after expiry (exit 44 -> nil) evicts stale cache and returns nil.
+        try harness.removeBackingSecret(name: "ssh-ed25519")
+        clock.set(1_600)
+        XCTAssertNil(try store.read(name: "ssh-ed25519"))
+        XCTAssertEqual(harness.invocationCount(), 3)
+
+        // Subsequent read after deletion still hits helper (nil not cached) and observes restored secret.
+        try harness.writeBackingSecret(name: "ssh-ed25519", value: "v3")
+        clock.set(1_601)
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("v3".utf8))
+        XCTAssertEqual(harness.invocationCount(), 4)
+
+        // 4. Fail-closed on expiry: helper failure throws and evicts expired cache (never serves stale v3).
+        try harness.setMode("fail-read")
+        clock.set(1_905)
+        XCTAssertThrowsError(try store.read(name: "ssh-ed25519")) { error in
+            XCTAssertEqual(error as? SecretStoreError, .Failure(details: "simulated read failure"))
+        }
+        XCTAssertEqual(harness.invocationCount(), 5)
+
+        try harness.setMode("normal")
+        try harness.writeBackingSecret(name: "ssh-ed25519", value: "v4")
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("v4".utf8))
+        XCTAssertEqual(harness.invocationCount(), 6)
+
+        // 5. Expiry timestamp is computed after invoke() returns so slow helper latency does not eat TTL.
+        let latencyClock = FakeClock(2_000)
+        let slowStore = DeviceKeyStore(
+            helper: harness.helper,
+            validate: { _ in latencyClock.advance(by: 15) },
+            cacheTTL: 60,
+            now: { latencyClock.now() }
+        )
+        XCTAssertEqual(try slowStore.read(name: "ssh-ed25519"), Data("v4".utf8))
+        XCTAssertEqual(harness.invocationCount(), 7)
+        // Call started at 2000, helper finished at 2015 -> expiresAt = 2075 (not 2060).
+        latencyClock.set(2_070)
+        XCTAssertEqual(try slowStore.read(name: "ssh-ed25519"), Data("v4".utf8))
+        XCTAssertEqual(harness.invocationCount(), 7)
+
+        try harness.writeBackingSecret(name: "ssh-ed25519", value: "v5")
+        latencyClock.set(2_075)
+        XCTAssertEqual(try slowStore.read(name: "ssh-ed25519"), Data("v5".utf8))
+        XCTAssertEqual(harness.invocationCount(), 8)
+    }
+
+    func testWriteTTLRefreshFailureInvalidationAndDisabledCacheTTL() throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let harness = try Self.makeCountingHelper(in: dir, initialSecrets: ["ssh-ed25519": "v1"])
+        let clock = FakeClock(1_000)
+        let store = DeviceKeyStore(
+            helper: harness.helper,
+            validate: { _ in },
+            cacheTTL: 100,
+            now: { clock.now() }
+        )
+
+        // 1. Read populates cache until 1100; write at 1080 refreshes TTL to 1180.
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("v1".utf8))
+        XCTAssertEqual(harness.invocationCount(), 1)
+
+        clock.set(1_080)
+        try store.write(name: "ssh-ed25519", value: Data("v2".utf8))
+        XCTAssertEqual(harness.invocationCount(), 2)
+
+        // Past original 1100 expiry, still within refreshed 1180 expiry.
+        clock.set(1_150)
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("v2".utf8))
+        XCTAssertEqual(harness.invocationCount(), 2)
+
+        // At refreshed 1180 boundary, external rotation is observed and TTL resets to 1280.
+        try harness.writeBackingSecret(name: "ssh-ed25519", value: "v3")
+        clock.set(1_180)
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("v3".utf8))
+        XCTAssertEqual(harness.invocationCount(), 3)
+
+        // 2. Failed write before TTL expiry invalidates cached entry immediately.
+        clock.set(1_190)
+        try harness.setMode("fail-write")
+        XCTAssertThrowsError(try store.write(name: "ssh-ed25519", value: Data("v4".utf8))) { error in
+            XCTAssertEqual(error as? SecretStoreError, .Failure(details: "simulated write failure"))
+        }
+        XCTAssertEqual(harness.invocationCount(), 4)
+
+        try harness.setMode("normal")
+        try harness.writeBackingSecret(name: "ssh-ed25519", value: "v5")
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("v5".utf8))
+        XCTAssertEqual(harness.invocationCount(), 5)
+
+        // 3. cacheTTL <= 0 disables caching completely (both 0 and negative values).
+        for disabledTTL in [0.0, -10.0] {
+            let disabledClock = FakeClock(2_000)
+            let disabledStore = DeviceKeyStore(
+                helper: harness.helper,
+                validate: { _ in },
+                cacheTTL: disabledTTL,
+                now: { disabledClock.now() }
+            )
+            let startCount = harness.invocationCount()
+
+            XCTAssertEqual(try disabledStore.read(name: "ssh-ed25519"), Data("v5".utf8))
+            XCTAssertEqual(harness.invocationCount(), startCount + 1)
+            XCTAssertEqual(try disabledStore.read(name: "ssh-ed25519"), Data("v5".utf8))
+            XCTAssertEqual(harness.invocationCount(), startCount + 2)
+
+            try disabledStore.write(name: "ssh-ed25519", value: Data("v6-\(Int(disabledTTL))".utf8))
+            XCTAssertEqual(harness.invocationCount(), startCount + 3)
+            XCTAssertEqual(try disabledStore.read(name: "ssh-ed25519"), Data("v6-\(Int(disabledTTL))".utf8))
+            XCTAssertEqual(harness.invocationCount(), startCount + 4)
+
+            try harness.writeBackingSecret(name: "ssh-ed25519", value: "v5")
+        }
+    }
+
+    func testExplicitCacheInvalidation() throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let harness = try Self.makeCountingHelper(
+            in: dir,
+            initialSecrets: [
+                "ssh-ed25519": "ssh-v1",
+                "sunshine-identity": "sun-v1"
+            ]
+        )
+        let clock = FakeClock(1_000)
+        let store = DeviceKeyStore(
+            helper: harness.helper,
+            validate: { _ in },
+            cacheTTL: 300,
+            now: { clock.now() }
+        )
+
+        // Populate both keys.
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("ssh-v1".utf8))
+        XCTAssertEqual(try store.read(name: "sunshine-identity"), Data("sun-v1".utf8))
+        XCTAssertEqual(harness.invocationCount(), 2)
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("ssh-v1".utf8))
+        XCTAssertEqual(try store.read(name: "sunshine-identity"), Data("sun-v1".utf8))
+        XCTAssertEqual(harness.invocationCount(), 2)
+
+        // Rotate both backing secrets, then invalidate only ssh-ed25519.
+        try harness.writeBackingSecret(name: "ssh-ed25519", value: "ssh-v2")
+        try harness.writeBackingSecret(name: "sunshine-identity", value: "sun-v2")
+        store.invalidate(name: "ssh-ed25519")
+
+        // sunshine-identity remains cached; ssh-ed25519 re-queries helper and caches ssh-v2.
+        XCTAssertEqual(try store.read(name: "sunshine-identity"), Data("sun-v1".utf8))
+        XCTAssertEqual(harness.invocationCount(), 2)
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("ssh-v2".utf8))
+        XCTAssertEqual(harness.invocationCount(), 3)
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("ssh-v2".utf8))
+        XCTAssertEqual(harness.invocationCount(), 3)
+
+        // Unknown key invalidation is a safe no-op.
+        store.invalidate(name: "unknown-key")
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("ssh-v2".utf8))
+        XCTAssertEqual(try store.read(name: "sunshine-identity"), Data("sun-v1".utf8))
+        XCTAssertEqual(harness.invocationCount(), 3)
+
+        // invalidateAll() clears both keys.
+        try harness.writeBackingSecret(name: "ssh-ed25519", value: "ssh-v3")
+        store.invalidateAll()
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("ssh-v3".utf8))
+        XCTAssertEqual(try store.read(name: "sunshine-identity"), Data("sun-v2".utf8))
+        XCTAssertEqual(harness.invocationCount(), 5)
+        XCTAssertEqual(try store.read(name: "ssh-ed25519"), Data("ssh-v3".utf8))
+        XCTAssertEqual(try store.read(name: "sunshine-identity"), Data("sun-v2".utf8))
+        XCTAssertEqual(harness.invocationCount(), 5)
+
+        // Invalidation during an in-flight read does not deadlock and prevents caching pre-invalidation data.
+        let hook = InFlightInvalidationHook()
+        let racingStore = DeviceKeyStore(
+            helper: harness.helper,
+            validate: { _ in hook.triggerOnceIfArmed() },
+            cacheTTL: 300,
+            now: { clock.now() }
+        )
+        hook.arm(store: racingStore, name: "ssh-ed25519")
+        XCTAssertEqual(try racingStore.read(name: "ssh-ed25519"), Data("ssh-v3".utf8))
+        XCTAssertEqual(harness.invocationCount(), 6)
+
+        try harness.writeBackingSecret(name: "ssh-ed25519", value: "ssh-v4")
+        XCTAssertEqual(try racingStore.read(name: "ssh-ed25519"), Data("ssh-v4".utf8))
+        XCTAssertEqual(harness.invocationCount(), 7)
+        // Now that no invalidation interrupted the read, ssh-v4 is cached.
+        XCTAssertEqual(try racingStore.read(name: "ssh-ed25519"), Data("ssh-v4".utf8))
+        XCTAssertEqual(harness.invocationCount(), 7)
+
+        // Invalidation during an in-flight write also prevents repopulating stale cached data.
+        hook.arm(store: racingStore, name: "ssh-ed25519")
+        try racingStore.write(name: "ssh-ed25519", value: Data("ssh-v5".utf8))
+        XCTAssertEqual(harness.invocationCount(), 8)
+        try harness.writeBackingSecret(name: "ssh-ed25519", value: "ssh-v6")
+        XCTAssertEqual(try racingStore.read(name: "ssh-ed25519"), Data("ssh-v6".utf8))
+        XCTAssertEqual(harness.invocationCount(), 9)
+    }
+
+    func testReadSizeBoundaryExit44OverflowAndUTF8Diagnostics() throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let exactPayloadFile = dir.appendingPathComponent("exact-64k.bin")
+        let overflowPayloadFile = dir.appendingPathComponent("overflow-64k1.bin")
+        let exactPayload = Data(repeating: 0x61, count: 64 * 1024)
+        let overflowPayload = Data(repeating: 0x62, count: 64 * 1024 + 1)
+        try exactPayload.write(to: exactPayloadFile)
+        try overflowPayload.write(to: overflowPayloadFile)
+
+        let utf8DiagFile = dir.appendingPathComponent("utf8-diag.bin")
+        // 1100 three-byte CJK characters (3300 bytes) crosses raw byte 1024 mid-codepoint and >1024 chars.
+        let cjkMessage = String(repeating: "钥", count: 1_100)
+        try Data((cjkMessage + "\n").utf8).write(to: utf8DiagFile)
+
+        let invalidUtf8DiagFile = dir.appendingPathComponent("invalid-utf8-diag.bin")
+        var invalidDiagBytes = Data("Keychain error: ".utf8)
+        invalidDiagBytes.append(contentsOf: [0xFF, 0xFE])
+        invalidDiagBytes.append(contentsOf: " detail\n".utf8)
+        try invalidDiagBytes.write(to: invalidUtf8DiagFile)
+
+        let exactHelper = try Self.writeExecutableScript("""
+        #!/bin/sh
+        cat "\(exactPayloadFile.path)"
+        """, in: dir, name: "exact-64k.sh")
+
+        let overflowExit0Helper = try Self.writeExecutableScript("""
+        #!/bin/sh
+        cat "\(overflowPayloadFile.path)"
+        exit 0
+        """, in: dir, name: "overflow-exit0.sh")
+
+        let overflowExit44Helper = try Self.writeExecutableScript("""
+        #!/bin/sh
+        cat "\(overflowPayloadFile.path)"
+        exit 44
+        """, in: dir, name: "overflow-exit44.sh")
+
+        let utf8DiagHelper = try Self.writeExecutableScript("""
+        #!/bin/sh
+        cat "\(utf8DiagFile.path)" >&2
+        exit 1
+        """, in: dir, name: "utf8-diag.sh")
+
+        let invalidUtf8DiagHelper = try Self.writeExecutableScript("""
+        #!/bin/sh
+        cat "\(invalidUtf8DiagFile.path)" >&2
+        exit 1
+        """, in: dir, name: "invalid-utf8-diag.sh")
+
+        // 1. Exact 64 KiB read succeeds intact.
+        let exactStore = DeviceKeyStore(helper: exactHelper, validate: { _ in }, timeout: 5)
+        XCTAssertEqual(try exactStore.read(name: "ssh-ed25519"), exactPayload)
+
+        // 2. 64 KiB + 1 read with exit 0 fails.
+        let overflow0Store = DeviceKeyStore(helper: overflowExit0Helper, validate: { _ in }, timeout: 5)
+        XCTAssertThrowsError(try overflow0Store.read(name: "ssh-ed25519")) { error in
+            XCTAssertEqual(error as? SecretStoreError, .Failure(details: "Keychain component unavailable"))
+        }
+
+        // 3. 64 KiB + 1 read with exit 44 must fail (never return nil and trigger identity regeneration).
+        let overflow44Store = DeviceKeyStore(helper: overflowExit44Helper, validate: { _ in }, timeout: 5)
+        XCTAssertThrowsError(try overflow44Store.read(name: "ssh-ed25519")) { error in
+            XCTAssertEqual(error as? SecretStoreError, .Failure(details: "Keychain component unavailable"))
+        }
+
+        // 4. Multi-byte UTF-8 stderr crossing byte 1024 preserves decoded diagnostic (truncated to 1024 chars).
+        let utf8Store = DeviceKeyStore(helper: utf8DiagHelper, validate: { _ in }, timeout: 5)
+        XCTAssertThrowsError(try utf8Store.read(name: "ssh-ed25519")) { error in
+            XCTAssertEqual(error as? SecretStoreError, .Failure(details: String(repeating: "钥", count: 1_024)))
+        }
+
+        // 5. Invalid UTF-8 bytes in stderr still preserve surrounding diagnostic instead of discarding stderr.
+        let invalidUtf8Store = DeviceKeyStore(helper: invalidUtf8DiagHelper, validate: { _ in }, timeout: 5)
+        XCTAssertThrowsError(try invalidUtf8Store.read(name: "ssh-ed25519")) { error in
+            guard case .Failure(let details) = error as? SecretStoreError else {
+                XCTFail("Expected SecretStoreError.Failure, got \(error)")
+                return
+            }
+            XCTAssertTrue(details.hasPrefix("Keychain error: "), "Unexpected details: \(details)")
+            XCTAssertTrue(details.hasSuffix(" detail"), "Unexpected details: \(details)")
+            XCTAssertNotEqual(details, "Keychain component unavailable")
+        }
     }
 }

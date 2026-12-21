@@ -71,11 +71,12 @@ final class LocalHostModel {
                 throw HostFailure.message("Host response exceeded its size limit")
             }
             guard result.terminationReason == .exit, result.terminationStatus == 0 else {
-                let message = String(data: result.stderr, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .prefix(1000)
-                    .description
-                throw HostFailure.message((message?.isEmpty == false ? message : nil) ?? "Host command failed")
+                let message = String(
+                    String(decoding: result.stderr, as: UTF8.self)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .prefix(1000)
+                )
+                throw HostFailure.message(message.isEmpty ? "Host command failed" : message)
             }
             return result.stdout
         }.value
