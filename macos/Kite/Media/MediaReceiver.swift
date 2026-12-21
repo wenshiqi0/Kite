@@ -52,32 +52,46 @@ final class MediaReceiver: @unchecked Sendable {
     @MainActor func attach() {
         guard !attached else { return }
         var callbacks = KiteAppleMediaCallbacks(
-            release: { context in if let context { Unmanaged<MediaReceiver>.fromOpaque(context).release() } },
+            release: { context in
+                autoreleasepool {
+                    if let context { Unmanaged<MediaReceiver>.fromOpaque(context).release() }
+                }
+            },
             supports: { _, width, height, fps in (width > 0 && height > 0 && width <= 8192 && height <= 8192 && fps <= 120) ? 1 : 0 },
             configure: { context, _, _, _, generation in
-                guard let context else { return 0 }
-                let receiver = Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue()
-                receiver.recordStreamGeneration(generation)
-                receiver.decoder.configure(generation: generation)
-                return 1
+                autoreleasepool {
+                    guard let context else { return 0 }
+                    let receiver = Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue()
+                    receiver.recordStreamGeneration(generation)
+                    receiver.decoder.configure(generation: generation)
+                    return 1
+                }
             },
             frame: { context, bytes, length, pts, flags, generation in
-                guard let context, let bytes else { return 0 }
-                return Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue().decoder.submit(bytes, count: Int(length), pts: pts, flags: flags, generation: generation) ? 1 : 0
+                autoreleasepool {
+                    guard let context, let bytes else { return 0 }
+                    return Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue().decoder.submit(bytes, count: Int(length), pts: pts, flags: flags, generation: generation) ? 1 : 0
+                }
             },
             audio_configure: { context, rate, channels, samples, generation in
-                guard let context else { return }
-                Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue().audio.configure(rate: rate, channels: channels, samples: samples, generation: generation)
+                autoreleasepool {
+                    guard let context else { return }
+                    Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue().audio.configure(rate: rate, channels: channels, samples: samples, generation: generation)
+                }
             },
             audio_frame: { context, bytes, length, generation in
-                guard let context, let bytes else { return }
-                Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue().audio.submit(bytes, count: Int(length), generation: generation)
+                autoreleasepool {
+                    guard let context, let bytes else { return }
+                    Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue().audio.submit(bytes, count: Int(length), generation: generation)
+                }
             },
             stopped: { context, generation in
-                guard let context else { return }
-                let receiver = Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue()
-                receiver.recordStreamGeneration(generation)
-                receiver.decoder.stop(generation: generation); receiver.audio.stop(generation: generation); receiver.presenter.clear()
+                autoreleasepool {
+                    guard let context else { return }
+                    let receiver = Unmanaged<MediaReceiver>.fromOpaque(context).takeUnretainedValue()
+                    receiver.recordStreamGeneration(generation)
+                    receiver.decoder.stop(generation: generation); receiver.audio.stop(generation: generation); receiver.presenter.clear()
+                }
             })
         let owner = Unmanaged.passRetained(self)
         handle = kite_apple_media_register(owner.toOpaque(), &callbacks)

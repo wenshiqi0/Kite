@@ -42,28 +42,42 @@ final class LocalHostModel {
     var statusLabel: String { report?.chatAvailable == true ? tr("host_chat_online") : tr("host_not_running") }
     var online: Bool { report?.chatAvailable == true }
 
-    private static func invoke(_ args: [String]) async throws -> Data {
-        guard let resources = Bundle.main.resourceURL else { throw HostFailure.message("Host components are missing") }
-        let executable = resources.appendingPathComponent("host/Kite Host.app/Contents/MacOS/kite-node")
+    nonisolated static func invoke(
+        _ args: [String],
+        executable: URL? = nil,
+        timeout: TimeInterval = 45
+    ) async throws -> Data {
+        let resolvedExecutable: URL
+        if let executable {
+            resolvedExecutable = executable
+        } else {
+            guard let resources = Bundle.main.resourceURL else { throw HostFailure.message("Host components are missing") }
+            resolvedExecutable = resources.appendingPathComponent("host/Kite Host.app/Contents/MacOS/kite-node")
+        }
         return try await Task.detached(priority: .utility) {
-            let process = Process(), output = Pipe(), errors = Pipe()
-            process.executableURL = executable
-            process.arguments = ["host"] + args
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = output
-            process.standardError = errors
-            try process.run()
-            let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 45, execute: timeout)
-            defer { timeout.cancel() }
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            let problem = errors.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard data.count <= 1024 * 1024, problem.count <= 16 * 1024 else { throw HostFailure.message("Host response exceeded its size limit") }
-            guard process.terminationStatus == 0 else {
-                throw HostFailure.message(String(data: problem, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1000).description ?? "Host command failed")
+            let result = try SubprocessRunner.run(
+                executable: resolvedExecutable,
+                arguments: ["host"] + args,
+                input: nil,
+                timeout: timeout,
+                stdoutLimit: 1024 * 1024,
+                stderrLimit: 16 * 1024,
+                terminateOnStderrOverflow: true
+            )
+            if result.timedOut {
+                throw HostFailure.message("Host command timed out")
             }
-            return data
+            guard !result.stdoutExceeded, !result.stderrExceeded else {
+                throw HostFailure.message("Host response exceeded its size limit")
+            }
+            guard result.terminationReason == .exit, result.terminationStatus == 0 else {
+                let message = String(data: result.stderr, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .prefix(1000)
+                    .description
+                throw HostFailure.message((message?.isEmpty == false ? message : nil) ?? "Host command failed")
+            }
+            return result.stdout
         }.value
     }
     func refresh() async {

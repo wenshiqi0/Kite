@@ -14,19 +14,21 @@ final class StateObserver: CoreObserver, @unchecked Sendable {
     }
 
     func stateChanged(snapshot: CoreSnapshot) {
-        let schedule = lock.withLock {
-            if let pending, pending.revision >= snapshot.revision { return false }
-            let first = pending == nil
-            pending = snapshot
-            return first
-        }
-        if schedule {
-            Task { @MainActor in
-                let latest = lock.withLock {
-                    defer { pending = nil }
-                    return pending
+        autoreleasepool {
+            let schedule = lock.withLock {
+                if let pending, pending.revision >= snapshot.revision { return false }
+                let first = pending == nil
+                pending = snapshot
+                return first
+            }
+            if schedule {
+                Task { @MainActor in
+                    let latest = lock.withLock {
+                        defer { pending = nil }
+                        return pending
+                    }
+                    if let latest { receive(latest) }
                 }
-                if let latest { receive(latest) }
             }
         }
     }
