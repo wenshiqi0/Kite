@@ -20,7 +20,8 @@ import {
 } from "@kite/protocol";
 import { readHostAccountUsage } from "@kite/providers/account-usage";
 import { swarmMemberTranscriptJson, swarmSnapshotJson } from "@kite/providers/antigravity-swarm";
-import { catalogRead, catalogWrite } from "@kite/providers/catalog";
+import { catalogRead, catalogWrite, noteSession } from "@kite/providers/catalog";
+import { watchCatalog } from "@kite/providers/catalog-watch";
 import {
   api,
   bind,
@@ -138,6 +139,7 @@ export async function main(argv: string[]): Promise<void> {
       "terminal-path": { type: "string" },
       thread: { type: "string" },
       file: { type: "string" },
+      "history-window": { type: "string" },
       before: { type: "string" },
       after: { type: "string" },
       id: { type: "string" },
@@ -216,8 +218,14 @@ export async function main(argv: string[]): Promise<void> {
         break;
       }
       break;
+    case "catalog-watch":
+      await watchCatalog(arg("name"));
+      break;
     case "catalog-read":
       output(json(await catalogRead()));
+      break;
+    case "catalog-note":
+      output(json(await noteSession(arg("id"), parse((await input(4096)).toString()))));
       break;
     case "catalog-write":
       output(json(await catalogWrite(parse((await input(1024 * 1024)).toString()))));
@@ -267,6 +275,8 @@ export async function main(argv: string[]): Promise<void> {
               file,
               typeof values.before === "string" ? values.before : undefined,
               typeof values.after === "string" ? values.after : undefined,
+              "codex",
+              values["history-window"],
             ),
             { level: 1 },
           ),
@@ -292,6 +302,8 @@ export async function main(argv: string[]): Promise<void> {
             file,
             typeof values.before === "string" ? values.before : undefined,
             typeof values.after === "string" ? values.after : undefined,
+            "codex",
+            values["history-window"],
           );
           process.stdout.write(values.compressed ? gzipSync(body, { level: 1 }) : body);
         }
@@ -302,6 +314,7 @@ export async function main(argv: string[]): Promise<void> {
         typeof values.before === "string" ? values.before : undefined,
         typeof values.after === "string" ? values.after : undefined,
         values.provider === "claude" ? "claude" : "codex",
+        values["history-window"],
       );
       process.stdout.write(values.compressed ? gzipSync(body, { level: 1 }) : body);
       break;

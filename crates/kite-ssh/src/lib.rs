@@ -37,8 +37,8 @@ const MAX_EXEC_OUTPUT: usize = 4 * 1024 * 1024;
 /// `CHANNEL_OPEN_FAILURE`, the stuck SSH transport is poisoned and disconnected
 /// rather than releasing permits on a live link.
 const CHANNEL_OPEN_HARD_TIMEOUT: Duration = Duration::from_secs(60);
-/// Stay below OpenSSH's default `MaxSessions 10` so concurrent bursts queue
-/// cleanly client-side with 2 slots of headroom for server-side teardown.
+/// Eight ordinary sessions plus at most one subscription leave a slot
+/// below OpenSSH's default limit of ten for server-side teardown.
 const MAX_SESSION_CHANNELS: usize = 8;
 /// Cap concurrent `open_command` (and session-fallback `open_tunnel`) streams
 /// so long-lived streams cannot starve short `exec` calls (at least
@@ -434,15 +434,20 @@ impl Session {
                     }
                 }
             }
-            ChannelQuota::Exec | ChannelQuota::CommandStream => None,
+            ChannelQuota::Exec | ChannelQuota::CommandStream | ChannelQuota::Subscription => None,
         };
         let stream = match quota {
             ChannelQuota::PersistentStream | ChannelQuota::CommandStream => {
                 Some(acquire_semaphore_permit(&self.stream_slots, &self.channels).await?)
             }
-            ChannelQuota::Exec => None,
+            ChannelQuota::Exec | ChannelQuota::Subscription => None,
         };
-        let session = acquire_semaphore_permit(&self.session_slots, &self.channels).await?;
+        let slots = if matches!(quota, ChannelQuota::Subscription) {
+            &self.channels.subscription_slot
+        } else {
+            &self.session_slots
+        };
+        let session = acquire_semaphore_permit(slots, &self.channels).await?;
         if self.is_closed() {
             return Err(russh::Error::Disconnect.into());
         }
@@ -665,6 +670,16 @@ impl Session {
         .map_err(|_| SshError::Timeout("opening command channel"))?
     }
 
+    /// A single node subscription cannot occupy any of the four chat streams.
+    pub async fn open_subscription(&self, command: &str) -> Result<ByteStream, SshError> {
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.open_command_inner(command, ChannelQuota::Subscription),
+        )
+        .await
+        .map_err(|_| SshError::Timeout("opening node subscription"))?
+    }
+
     async fn open_command_inner(
         &self,
         command: &str,
@@ -734,6 +749,7 @@ enum ChannelQuota {
     Exec,
     CommandStream,
     PersistentStream,
+    Subscription,
 }
 
 /// Concurrency permits bounding active SSH session channels below OpenSSH's
@@ -848,6 +864,7 @@ struct ChannelRegistryState {
 struct ChannelRegistry {
     state: Mutex<ChannelRegistryState>,
     disconnected: AtomicBool,
+    subscription_slot: Arc<Semaphore>,
     persistent_stream_slots: Arc<Semaphore>,
     session_slots: Arc<Semaphore>,
     stream_slots: Arc<Semaphore>,
@@ -863,6 +880,7 @@ impl ChannelRegistry {
         Self {
             state: Mutex::new(ChannelRegistryState::default()),
             disconnected: AtomicBool::new(false),
+            subscription_slot: Arc::new(Semaphore::new(1)),
             persistent_stream_slots: Arc::new(Semaphore::new(MAX_PERSISTENT_STREAM_CHANNELS)),
             session_slots: Arc::new(Semaphore::new(max_sessions)),
             stream_slots: Arc::new(Semaphore::new(max_streams)),
@@ -1011,6 +1029,7 @@ impl ChannelRegistry {
             state.early_closed.clear();
             std::mem::take(&mut state.leases)
         };
+        self.subscription_slot.close();
         self.persistent_stream_slots.close();
         self.session_slots.close();
         self.stream_slots.close();
@@ -2876,6 +2895,47 @@ mod tests {
             assert_eq!(server.active_session_count(), 0);
             wait_for_full_permits(&session).await;
         }
+    }
+
+    #[tokio::test]
+    async fn subscription_has_one_slot_without_taking_a_chat_or_command_permit() {
+        let (target, server) = spawn_strict_host(10).await;
+        let session = Session::connect_keyless(&target, &AuthRegistry::loopback_for_test())
+            .await
+            .unwrap();
+        let stream = session.open_subscription("echo-stream").await.unwrap();
+        assert_eq!(session.channels.subscription_slot.available_permits(), 0);
+        assert_eq!(
+            session.available_persistent_stream_permits(),
+            MAX_PERSISTENT_STREAM_CHANNELS
+        );
+        assert_eq!(
+            session.stream_slots.available_permits(),
+            MAX_COMMAND_STREAMS
+        );
+        assert_eq!(
+            session.session_slots.available_permits(),
+            MAX_SESSION_CHANNELS
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                session.open_subscription("echo-stream")
+            )
+            .await
+            .is_err()
+        );
+        drop(stream);
+        let again = tokio::time::timeout(
+            Duration::from_secs(4),
+            session.open_subscription("echo-stream"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(again);
+        session.close().await.unwrap();
+        assert_eq!(server.rejected_count(), 0);
     }
 
     #[tokio::test]

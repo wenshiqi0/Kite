@@ -291,7 +291,7 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
             "version" | "--version" => {
                 println!(
                     "{}",
-                    json!({"version":version(),"api":API,"backendProtocol":HANDOVER_BACKEND_PROTOCOL,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"resourceApi":if cfg!(target_os = "linux") {1} else {0},"execHarnessApi":if cfg!(target_os = "linux") {1} else {0},"nativeProxyApi":1,"sessionCreateOpenApi":1})
+                    json!({"version":version(),"api":API,"backendProtocol":HANDOVER_BACKEND_PROTOCOL,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"historyWindowApi":1,"catalogWatchApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"resourceApi":if cfg!(target_os = "linux") {1} else {0},"execHarnessApi":if cfg!(target_os = "linux") {1} else {0},"nativeProxyApi":1,"sessionCreateOpenApi":1})
                 );
                 Ok(0)
             }
@@ -1032,7 +1032,7 @@ impl Node {
                     .clone()
                     .or_else(|| host_push.problem.clone());
                 let terminal_backend = detect_terminal_backend(&config);
-                let mut status = json!({"api":API,"backendProtocol":kite_agent::composer::BACKEND_PROTOCOL,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"terminalBackend":terminal_backend,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"execHarnessApi":if cfg!(target_os = "linux") {1} else {0},"nativeProxyApi":1,"sessionCreateOpenApi":1,"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
+                let mut status = json!({"api":API,"backendProtocol":kite_agent::composer::BACKEND_PROTOCOL,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"historyWindowApi":1,"catalogWatchApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"terminalBackend":terminal_backend,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"execHarnessApi":if cfg!(target_os = "linux") {1} else {0},"nativeProxyApi":1,"sessionCreateOpenApi":1,"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
                 status["terminalBridgeApi"] = 2.into();
                 if terminal_backend == "herdr_core" {
                     status["coreEventsConnected"] = json!(
@@ -1411,6 +1411,8 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     | "identity"
                     | "history"
                     | "catalog-read"
+                    | "catalog-watch"
+                    | "catalog-note"
                     | "catalog-write"
                     | "session-open"
                     | "session-create-open"
@@ -1441,6 +1443,7 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     | "--terminal-path"
                     | "--thread"
                     | "--file"
+                    | "--history-window"
                     | "--before"
                     | "--after"
                     | "--id"

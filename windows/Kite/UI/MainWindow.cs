@@ -145,7 +145,7 @@ internal sealed class MainWindow : Window
         composer.Children.Add(Ui.Row(models, efforts, Ui.Button("设置", ComposerSettings), Ui.Button("附件", Upload), Ui.Button("Skills", Skills)));
         composer.Children.Add(draft);
         send = Ui.Button("发送  Ctrl+Enter", Send);
-        composer.Children.Add(Ui.Row(send, Ui.Button("中断", async () => await Core.Call(new { op = "interrupt_agent", host_id = HostId, agent_id = AgentId })), Ui.Button("暂停 / 继续 Agent", async () => await Core.Call(new { op = "set_agent_paused", host_id = HostId, agent_id = AgentId, paused = state.Text("agent_pause") != "Paused" })), Ui.Button("重试历史", async () => await Core.Call(new { op = "retry_history" }))));
+        composer.Children.Add(Ui.Row(send, Ui.Button("中断", async () => await Core.Call(new { op = "interrupt_agent", host_id = HostId, agent_id = AgentId })), Ui.Button("暂停 / 继续 Agent", async () => await Core.Call(new { op = "set_agent_paused", host_id = HostId, agent_id = AgentId, paused = state.Text("agent_pause") != "Paused" })), Ui.Button("更早消息", LoadOlderHistory), Ui.Button("重试历史", async () => await Core.Call(new { op = "retry_history" }))));
         composer.Children.Add(history); DockPanel.SetDock(composer, Dock.Bottom); workspace.Children.Add(composer);
         draft.TextChanged += (_, _) => { if (!rendering) drafts[context] = draft.Text; };
         draft.PreviewKeyDown += async (_, e) => { if (e.Key == Key.Enter && Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) { e.Handled = true; await SendGuarded(); } };
@@ -153,6 +153,15 @@ internal sealed class MainWindow : Window
         efforts.SelectionChanged += async (_, _) => { if (!rendering) await SetModel(); };
         var body = new Grid(); body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         chat.ItemsSource = messages;
+        chat.PreviewMouseWheel += async (_, e) =>
+        {
+            if (e.Delta > 0 && FindScroll(chat) is { VerticalOffset: <= 2 }) await LoadOlderHistory();
+        };
+        chat.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(async (_, e) =>
+        {
+            if (e.OriginalSource == FindScroll(chat) && e.VerticalChange < 0 && e.VerticalOffset <= 2 &&
+                e.ExtentHeightChange == 0 && e.ViewportHeightChange == 0) await LoadOlderHistory();
+        }));
         VirtualizingPanel.SetIsVirtualizing(chat, true); VirtualizingPanel.SetVirtualizationMode(chat, VirtualizationMode.Recycling); ScrollViewer.SetCanContentScroll(chat, true);
         var factory = new FrameworkElementFactory(typeof(ChatItemControl));
         chat.ItemTemplate = new DataTemplate { VisualTree = factory };
@@ -560,18 +569,42 @@ internal sealed class MainWindow : Window
         efforts.ItemsSource = model.Array("efforts").Select(e => e.Text()).ToList(); efforts.SelectedItem = model.Text("default_effort"); rendering = before;
     }
     private async Task SetModel() { if (models.SelectedValue is string model && AgentId.Length > 0) await Safe(new { op = "set_chat_model", host_id = HostId, agent_id = AgentId, model, effort = efforts.SelectedItem as string ?? "" }); }
+    private bool requestingOlder;
+    private async Task LoadOlderHistory()
+    {
+        var h = state.Field("history");
+        if (requestingOlder || !h.Flag("has_older") || h.Flag("loading") ||
+            state.Text("conversation_context") != conversation.Context) return;
+        requestingOlder = true;
+        try { await Core.Call(new { op = "load_older_history", context = conversation.Context }); }
+        finally { requestingOlder = false; }
+    }
     private void RenderMessages()
     {
         // Preserve unchanged rows and the reader's scroll position. The ListBox virtualizes controls.
         int prefix = 0;
         while (prefix < messages.Count && prefix < conversation.Items.Count && messages[prefix].Context == conversation.Context && messages[prefix].Item.GetRawText() == conversation.Items[prefix].GetRawText()) ++prefix;
         int oldCount = messages.Count;
-        bool follow = oldCount == 0 || FindScroll(chat) is { } scroll && scroll.VerticalOffset >= scroll.ScrollableHeight - 2;
+        var viewport = FindScroll(chat);
+        double oldOffset = viewport?.VerticalOffset ?? 0;
+        int anchor = Math.Clamp((int)oldOffset, 0, Math.Max(0, oldCount - 1));
+        string? anchorId = oldCount > 0 && prefix == 0 && messages[anchor].Context == conversation.Context
+            ? messages[anchor].Item.Text("id") : null;
+        bool follow = oldCount == 0 || viewport != null && oldOffset >= viewport.ScrollableHeight - 2;
         while (messages.Count > prefix) messages.RemoveAt(messages.Count - 1);
         foreach (var item in conversation.Items.Skip(prefix))
         {
             string origin = conversation.Context;
             messages.Add(new ChatRow(item, file => OpenAttachment(origin, file), origin));
+        }
+        if (viewport != null && !string.IsNullOrEmpty(anchorId))
+        {
+            int index = messages.ToList().FindIndex(m => m.Item.Text("id") == anchorId);
+            if (index > anchor)
+            {
+                viewport.ScrollToVerticalOffset(oldOffset + index - anchor);
+                return;
+            }
         }
         if (follow && messages.Count > 0) chat.ScrollIntoView(messages[^1]);
     }

@@ -34,17 +34,13 @@ impl AppCore {
 
     pub(super) async fn refresh_resources(&self, connection: &Connected, generation: u64) {
         let result = async {
-            let output = connection
-                .ssh
-                .exec("\"$HOME/.local/bin/kite-node\" resources", &[])
-                .await?;
-            if output.exit_status != Some(0) {
-                return Err(AppError::State("host resource profile unavailable".into()));
-            }
-            if output.stdout.len() > 256 * 1024 {
-                return Err(AppError::State("host resource profile too large".into()));
-            }
-            serde_json::from_slice::<HostResources>(&output.stdout)
+            let output = composer::read_compressed_json(
+                &connection.ssh,
+                "\"$HOME/.local/bin/kite-node\" resources",
+                256 * 1024,
+            )
+            .await?;
+            serde_json::from_slice::<HostResources>(&output)
                 .map_err(|e| AppError::State(e.to_string()))
         }
         .await;

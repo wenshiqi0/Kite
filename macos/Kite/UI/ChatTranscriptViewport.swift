@@ -93,6 +93,7 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
     var contentInset: CGFloat = 16
     var rowSpacing: CGFloat = 12
     var keyboardActive = true
+    var loadOlder: (() -> Void)? = nil
     var scrollToID: Row.ID? = nil
     var didScrollToID: (Row.ID) -> Void = { _ in }
     @ViewBuilder let rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
@@ -106,6 +107,7 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
             contentInset: contentInset,
             rowSpacing: rowSpacing,
             keyboardActive: keyboardActive,
+            loadOlder: loadOlder,
             scrollToID: scrollToID,
             didScrollToID: didScrollToID,
             controls: controls,
@@ -282,6 +284,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
     let contentInset: CGFloat
     let rowSpacing: CGFloat
     let keyboardActive: Bool
+    let loadOlder: (() -> Void)?
     let scrollToID: Row.ID?
     let didScrollToID: (Row.ID) -> Void
     let controls: ChatTranscriptControls
@@ -323,6 +326,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         tableView.delegate = coordinator
         scrollView.documentView = tableView
 
+        coordinator.loadOlder = loadOlder
         coordinator.attach(scrollView: scrollView, tableView: tableView)
         coordinator.apply(
             scope: scope,
@@ -341,6 +345,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
     }
 
     func updateNSView(_ scrollView: TranscriptScrollView, context: Context) {
+        context.coordinator.loadOlder = loadOlder
         context.coordinator.apply(
             scope: scope,
             rows: rows,
@@ -362,6 +367,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         private let controls: ChatTranscriptControls
         private var rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
+        var loadOlder: (() -> Void)?
+        private var requestedOlder = false
         private var didScrollToID: (Row.ID) -> Void
         private var colorScheme: ColorScheme = .dark
         private var openURL: OpenURLAction = OpenURLAction { _ in .systemAction }
@@ -1046,7 +1053,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             let lower = max(0, visible.location)
             let upper = min(oldRows.count - 1, visible.location + visible.length - 1)
             guard lower <= upper else { return nil }
-            let row = lower
+            // The load button stays at index zero while messages move down.
+            let row = lower == 0 && loadOlder != nil && upper > 0 ? 1 : lower
             return (id: oldRows[row].id, viewportY: tableView.rect(ofRow: row).minY - visibleRect.minY)
         }
 
@@ -1181,6 +1189,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         @objc private func willStartLiveScroll(_ notification: Notification) {
             guard let scrollView else { return }
+            requestedOlder = false
             tracker.beginLiveScroll(
                 offset: scrollView.contentView.bounds.minY,
                 contentHeight: contentTotalHeight,
@@ -1191,6 +1200,12 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         @objc private func didLiveScroll(_ notification: Notification) {
             guard let scrollView else { return }
+            let offset = scrollView.contentView.bounds.minY
+            if let loadOlder, !requestedOlder, offset < tracker.lastOffset, offset <= 120 {
+                requestedOlder = true
+                tracker.hold()
+                loadOlder()
+            }
             tracker.didLiveScroll(
                 offset: scrollView.contentView.bounds.minY,
                 contentHeight: contentTotalHeight,

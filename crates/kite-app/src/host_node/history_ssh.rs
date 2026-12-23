@@ -19,6 +19,7 @@ struct Remote {
     root: PathBuf,
     legacy: bool,
     commands: HashMap<ChannelId, (String, Vec<u8>)>,
+    streams: tokio::task::JoinSet<()>,
     catalog_size: Arc<AtomicUsize>,
 }
 impl server::Handler for Remote {
@@ -41,6 +42,31 @@ impl server::Handler for Remote {
         command: &[u8],
         session: &mut ServerSession,
     ) -> std::result::Result<(), Self::Error> {
+        if String::from_utf8_lossy(command).contains("backend catalog-watch ") {
+            use tokio::io::AsyncReadExt;
+            let handle = session.handle();
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", &format!("exec {}", String::from_utf8_lossy(command))])
+                .env("HOME", &self.root)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            self.streams.spawn(async move {
+                let mut out = child.stdout.take().unwrap();
+                let mut buf = [0; 4096];
+                while let Ok(n) = out.read(&mut buf).await {
+                    if n == 0 || handle.data(channel, buf[..n].to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = child.kill().await;
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+            });
+            return session.channel_success(channel);
+        }
         self.commands.insert(
             channel,
             (String::from_utf8(command.to_vec()).unwrap(), vec![]),
@@ -65,7 +91,9 @@ impl server::Handler for Remote {
         channel: ChannelId,
         session: &mut ServerSession,
     ) -> std::result::Result<(), Self::Error> {
-        let (command, input) = self.commands.remove(&channel).unwrap();
+        let Some((command, input)) = self.commands.remove(&channel) else {
+            return Ok(());
+        };
         let mut child = Command::new("/bin/sh")
             .args(if command == "/bin/sh -s" {
                 vec!["-s"]
@@ -104,7 +132,7 @@ impl server::Handler for Remote {
 }
 struct Fixture {
     root: tempfile::TempDir,
-    ssh: Ssh,
+    ssh: Arc<Ssh>,
     node: tokio::task::JoinHandle<Result<()>>,
     remote: tokio::task::JoinHandle<()>,
     catalog_size: Arc<AtomicUsize>,
@@ -184,10 +212,13 @@ if method=='status':
     if legacy:
         result.pop('historyProjectionApi',None)
         result.pop('historyNativeApi',None)
+        result.pop('historyWindowApi',None)
+        result.pop('catalogWatchApi',None)
     print(json.dumps(result));sys.exit(0)
-while block:=sys.stdin.buffer.read(65536):
-    s.sendall(struct.pack('>BI',0,len(block))+block)
-s.sendall(b'\x04\0\0\0\0')
+if args[1]!='catalog-watch':
+    while block:=sys.stdin.buffer.read(65536):
+        s.sendall(struct.pack('>BI',0,len(block))+block)
+    s.sendall(b'\x04\0\0\0\0')
 def read(n):
     data=b''
     while len(data)<n:
@@ -232,6 +263,7 @@ while True:
                 root: home,
                 legacy,
                 commands: HashMap::new(),
+                streams: tokio::task::JoinSet::new(),
                 catalog_size: server_size,
             };
             let session = server::run_stream(server_config, socket, handler)
@@ -244,7 +276,7 @@ while True:
             .unwrap();
         Self {
             root,
-            ssh,
+            ssh: Arc::new(ssh),
             node,
             remote,
             catalog_size,
@@ -429,4 +461,96 @@ async fn claude_uses_advertised_projection_and_retains_raw_history_on_older_host
         assert_eq!(history.page.is_some(), !legacy);
         fixture.ssh.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn subscription_sends_no_idle_rows_and_delivers_changes_over_ssh() {
+    use kite_agent::sessions::CatalogWatch;
+    let fixture = Fixture::new(false).await;
+    let repository = Repository::new(&fixture.ssh);
+    let mut cache = CatalogCache::default();
+    let original = repository.observe_cached(&[], &mut cache).await.unwrap();
+    let mut stream = CatalogWatch::start(fixture.ssh.clone(), &cache);
+    let wait = Duration::from_secs(8);
+    tokio::time::timeout(wait, stream.notified()).await.unwrap();
+    assert_eq!(stream.latest().unwrap().sessions, original.sessions);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), stream.notified())
+            .await
+            .is_err()
+    );
+    let id = "c".repeat(32);
+    repository
+        .create(id.clone(), "codex".into(), "First".into(), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(wait, stream.notified()).await.unwrap();
+    let created = stream.latest().unwrap();
+    assert_eq!(created.sessions[0].title, "First");
+    repository.archive(&id, true).await.unwrap();
+    tokio::time::timeout(wait, stream.notified()).await.unwrap();
+    let archived = stream.latest().unwrap();
+    assert!(archived.sessions[0].archived);
+    assert_eq!(archived.revision, created.revision + 1);
+    let receipt = repository
+        .note_record(&id, " latest message ", false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.0.preview, "latest message");
+    tokio::time::timeout(wait, stream.notified()).await.unwrap();
+    let updated = stream.latest().unwrap();
+    assert_eq!(updated.revision, receipt.1);
+    assert_eq!(updated.sessions[0].preview, "latest message");
+    let skipped = repository
+        .note_record(&id, "latest message", false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(skipped.1, updated.revision);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), stream.notified())
+            .await
+            .is_err()
+    );
+    drop(stream);
+    fixture.ssh.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn first_view_is_bounded_scroll_is_separate_and_append_crosses_ssh_once() {
+    let fixture = Fixture::new(false).await;
+    let records: Vec<_> = (0..800)
+        .map(|i| codex_message(&format!("id-{i}"), &format!("line {i}")))
+        .collect();
+    let (reference, path) = fixture.history("codex", &records);
+    let recent = history::follow(&fixture.ssh, &reference, None, true).await;
+    assert!(recent.available, "{}", recent.problem);
+    assert_eq!(recent.items.len(), 64);
+    assert_eq!(recent.items.last().unwrap().text(), "line 799");
+    let older = history::older_page(
+        &fixture.ssh,
+        &reference,
+        &recent.page.as_ref().unwrap().start,
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(older.items.len(), 256);
+    assert_eq!(older.items.last().unwrap().text(), "line 735");
+    let stable = history::follow(&fixture.ssh, &reference, Some(recent.clone()), true).await;
+    assert!(Arc::ptr_eq(&stable, &recent));
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .await
+        .unwrap();
+    file.write_all(format!("{}\n", codex_message("last", "new tail")).as_bytes())
+        .await
+        .unwrap();
+    file.flush().await.unwrap();
+    let next = history::follow(&fixture.ssh, &reference, Some(recent), true).await;
+    assert_eq!(next.items.len(), 1);
+    assert_eq!(next.items[0].text(), "new tail");
+    fixture.ssh.close().await.unwrap();
 }

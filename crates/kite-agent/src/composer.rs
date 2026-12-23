@@ -68,6 +68,35 @@ pub fn helper_command(args: &str) -> String {
     format!("\"$HOME/.local/bin/kite-node\" backend {args}")
 }
 
+/// Compress the larger read-only JSON responses on the remote side. The
+/// command itself must succeed before any bytes are returned by the wrapper.
+pub async fn read_compressed_json(
+    ssh: &Session,
+    command: &str,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
+    use std::io::Read;
+    let wrapper = r#"if ! command -v gzip >/dev/null 2>&1; then exec "$@"; fi
+json=$("$@") || exit $?
+printf '%s' "$json" | gzip -1 -c"#;
+    let cmd = format!("/bin/sh -c {} kite-read {}", quote(wrapper), command);
+    let output = ssh.exec(&cmd, &[]).await?;
+    if output.exit_status != Some(0) || output.stdout.len() > limit {
+        return Err(Error::Invalid("host JSON response"));
+    }
+    if !output.stdout.starts_with(&[0x1f, 0x8b]) {
+        return Ok(output.stdout);
+    }
+    let mut data = Vec::new();
+    flate2::read::GzDecoder::new(output.stdout.as_slice())
+        .take(limit as u64 + 1)
+        .read_to_end(&mut data)?;
+    if data.len() > limit {
+        return Err(Error::Invalid("host JSON response too large"));
+    }
+    Ok(data)
+}
+
 /// Require the matching live host node; the desktop installation owns the adapter.
 pub async fn require_node(ssh: &Session) -> Result<Value, Error> {
     let output = ssh

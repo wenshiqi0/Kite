@@ -9,6 +9,7 @@ pub type SharedItems = Arc<Vec<ItemRef>>;
 pub struct HistoryStatus {
     pub loading: bool,
     pub complete: bool,
+    pub has_older: bool,
     pub failed: bool,
     pub waiting: bool,
     pub details: String,
@@ -97,14 +98,14 @@ impl LiveSession {
             && self.transcript.next().is_some()
             && (!self.transcript.failed || self.transcript.retry.ready(Instant::now()))
     }
-    /// Apply one backfill page. `None` once this task no longer owns the transcript.
+    /// Apply one requested page. `None` once this task no longer owns the transcript.
     fn ingest_page(
         &mut self,
         scope: &str,
         token: u64,
         request: &Request,
         page: &history::History,
-    ) -> Option<(bool, bool)> {
+    ) -> Option<bool> {
         if self.transcript.scope != scope || self.transcript.generation != token {
             return None;
         }
@@ -141,14 +142,13 @@ impl LiveSession {
             transcript.retry.reset();
         }
         let failed = transcript.failed;
-        let done = failed || transcript.next().is_none();
-        transcript.syncing = !done;
-        let messages = (done && !failed).then(|| transcript.presentation(Some(&pending)));
+        transcript.syncing = false;
+        let messages = (!failed).then(|| transcript.presentation(Some(&pending)));
         self.history_status = self.transcript.status();
         if let Some(messages) = messages {
             self.publish_conversation(messages, true);
         }
-        Some((done, failed))
+        Some(!failed)
     }
 }
 
@@ -256,6 +256,7 @@ impl Transcript {
         HistoryStatus {
             loading: self.syncing,
             complete: !self.ranges.is_empty() && self.next().is_none(),
+            has_older: self.next().is_some(),
             failed: self.failed,
             waiting: false,
             details: if self.failed {
@@ -351,7 +352,7 @@ impl Transcript {
         }
     }
     fn presentation(&mut self, latest: Option<&[Item]>) -> Vec<ItemRef> {
-        if self.status().complete {
+        if !self.ranges.is_empty() {
             let mut ordered: Vec<_> = self.records.values().collect();
             ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
             // Retain earlier cached facts if a provider rewrites/compacts its log.
@@ -386,8 +387,7 @@ impl Transcript {
                 self.visible = latest.iter().cloned().map(Arc::new).collect();
                 return self.visible.clone();
             }
-            // Initial synchronization never publishes partially ordered backfill.
-            // Existing complete cache remains readable while missing data arrives.
+            // Legacy unpaged histories merge by stable message identity.
             let pending: BTreeSet<_> = latest
                 .iter()
                 .filter(|m| m.id.starts_with("local-"))
@@ -508,8 +508,7 @@ impl AppCore {
             (unchanged, status != live.history_status, status)
         });
         match current {
-            None => return,
-            Some((true, false, _)) => {}
+            None | Some((true, false, _)) => {}
             Some((true, true, status)) => {
                 self.update_live(key, |live| live.history_status = status);
             }
@@ -528,9 +527,24 @@ impl AppCore {
                 });
             }
         }
-        self.ensure_history_sync(key);
     }
-    fn ensure_history_sync(&self, key: &ConversationKey) {
+
+    /// A viewport requests exactly one earlier page. The opaque context also
+    /// rejects gestures dispatched just as a host or conversation changed.
+    pub async fn load_older_history(self: &Arc<Self>, context: String) -> Result<(), AppError> {
+        let core = self.clone();
+        dispatch(async move {
+            if let Some(key) = core.selected().filter(|k| k.context() == context) {
+                core.request_history_page(&key);
+            }
+            Ok(())
+        })
+        .await
+    }
+    fn request_history_page(&self, key: &ConversationKey) {
+        if !self.observer.history_visible() || self.connection().is_err() {
+            return;
+        }
         let Some(reference) = self.conversation_reference(key) else {
             return;
         };
@@ -565,21 +579,26 @@ impl AppCore {
             let Some(key) = core.selected() else {
                 return Ok(());
             };
-            core.update_live(&key, |live| {
-                live.transcript.failed = false;
-                live.transcript.retry.reset();
-                live.history = None;
+            let page_failed = core.update_live(&key, |live| {
+                let page_failed = live.transcript.failed;
+                live.transcript.reset_retry();
                 live.history_status.failed = false;
+                if !page_failed {
+                    live.history = None;
+                    live.history_wake.notify_one();
+                }
+                page_failed
             });
-            core.ensure_history_sync(&key);
+            if page_failed == Some(true) {
+                core.request_history_page(&key);
+            }
             Ok(())
         })
         .await
     }
 }
 
-/// One conversation's backfill; it runs on while another is on screen and is
-/// aborted when its `LiveSession` is dropped.
+/// Never chain page requests. A new gesture is needed after each page.
 async fn sync_history(
     weak: std::sync::Weak<AppCore>,
     key: ConversationKey,
@@ -587,48 +606,40 @@ async fn sync_history(
     token: u64,
     reference: AgentSession,
 ) {
-    loop {
-        let Some(core) = weak.upgrade() else { return };
-        let Ok(connection) = core.connection() else {
-            return;
-        };
-        let generation = core.generation.load(Ordering::SeqCst);
-        let request = core
-            .read_live(&key, |live| {
-                let transcript = &live.transcript;
-                if transcript.scope != scope || transcript.generation != token {
-                    return None;
-                }
-                transcript.next()
-            })
-            .flatten();
-        let Some(request) = request else { return };
-        let page = history::page(
-            &connection.ssh,
-            &reference,
-            request.cursor(),
-            request.newer(),
-        )
-        .await;
-        if core.generation.load(Ordering::SeqCst) != generation {
-            return;
-        }
-        let progress = core
-            .update_live(&key, |live| {
-                live.ingest_page(&scope, token, &request, &page)
-            })
-            .flatten();
-        let Some((done, failed)) = progress else {
-            return;
-        };
-        if done {
-            if !failed {
-                let _ = core.record_history(&connection, &key).await;
-                let _ = core.flush_history_caches(true);
+    let Some(core) = weak.upgrade() else { return };
+    let generation = core.generation.load(Ordering::SeqCst);
+    let request = core
+        .read_live(&key, |live| {
+            let transcript = &live.transcript;
+            if transcript.scope != scope || transcript.generation != token {
+                return None;
             }
-            return;
-        }
-        tokio::task::yield_now().await;
+            transcript.next()
+        })
+        .flatten();
+    let Some(request) = request else { return };
+    let Ok(connection) = core.connection() else {
+        return;
+    };
+    let page = history::older_page(
+        &connection.ssh,
+        &reference,
+        request.cursor(),
+        request.newer(),
+        connection.supports_history_window,
+    )
+    .await;
+    if core.generation.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    let progress = core
+        .update_live(&key, |live| {
+            live.ingest_page(&scope, token, &request, &page)
+        })
+        .flatten();
+    if progress == Some(true) {
+        let _ = core.record_history(&connection, &key).await;
+        let _ = core.flush_history_caches(true);
     }
 }
 
@@ -736,6 +747,42 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+    #[test]
+    fn older_pages_publish_immediately_without_starting_another_request() {
+        let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let key = ConversationKey::new("host", "chat");
+        select(&core, &key);
+        let latest = Arc::new(page(150, 200, 200));
+        core.present_history(&key, &latest);
+        assert_eq!(core.snapshot().conversation.len(), 50);
+        assert!(core.snapshot().history_status.has_older);
+        assert!(!core.snapshot().history_status.loading);
+        core.update_live(&key, |live| {
+            assert!(live.sync_job.is_none());
+            let req = live.transcript.next().unwrap();
+            let token = live.transcript.generation;
+            live.transcript.syncing = true;
+            let anchor = live.conversation[0].clone();
+            assert_eq!(
+                live.ingest_page(&key.context(), token, &req, &page(100, 150, 200)),
+                Some(true)
+            );
+            assert!(!live.history_status.loading);
+            assert!(live.history_status.has_older);
+            assert_eq!(live.conversation.len(), 100);
+            assert!(Arc::ptr_eq(&anchor, &live.conversation[50]));
+            assert_eq!(live.conversation[0].id, "message-100");
+            assert!(live.sync_job.is_none());
+            live.transcript.cancel_sync();
+            assert!(
+                live.ingest_page(&key.context(), token, &req, &page(0, 100, 200))
+                    .is_none()
+            );
+        });
+        core.present_history(&key, &Arc::new(page(200, 201, 201)));
+        assert_eq!(core.snapshot().conversation.len(), 101);
+        assert_eq!(core.snapshot().conversation[100].id, "message-200");
     }
     #[test]
     fn ten_thousand_records_survive_full_sync_following_and_tail_updates() {

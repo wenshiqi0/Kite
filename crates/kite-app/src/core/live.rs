@@ -119,6 +119,13 @@ impl LiveSession {
     pub(super) fn active_agent(&self) -> Option<&AgentBinding> {
         self.agent.as_ref().filter(|agent| agent.confirmed)
     }
+    fn cancel_page(&mut self) {
+        if let Some(job) = self.sync_job.take() {
+            job.abort();
+            self.transcript.cancel_sync();
+            self.history_status = self.transcript.status();
+        }
+    }
     fn cancel_sync(&mut self) {
         if let Some(job) = self.sync_job.take() {
             job.abort();
@@ -866,6 +873,12 @@ impl AppCore {
     ) {
         let seed = next.as_ref().and_then(|key| self.live_seed(key));
         let (evicted, selected_agent_key) = self.update_state(|state| {
+            if state.selected != next
+                && let Some(old) = state.selected.as_ref()
+                && let Some(live) = state.live.get_mut(old)
+            {
+                live.cancel_page();
+            }
             if let Some(key) = &next {
                 state.live.view(key, seed);
             }

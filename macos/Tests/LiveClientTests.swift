@@ -85,7 +85,7 @@ final class LiveClientTests: XCTestCase {
                 state.composer.ready && state.agents.contains { $0.id == state.selectedAgent && !$0.launchPending }
             }
             print("live_stage=chat_ready")
-            if saved != nil { state = try await wait(core) { $0.history.complete } }
+            if saved != nil { state = try await wait(core) { $0.history.complete || $0.history.hasOlder } }
             let agent = try XCTUnwrap(state.selectedAgent), session = try XCTUnwrap(state.selectedSession)
             if !hasQAReply(core.conversationSince(context: state.conversationContext, revision: 0).edits.flatMap(\.items)) {
                 try await core.promptAgent(hostId: id, agentId: agent, text: "仅回复 MAC_CLIENT_QA_OK，不调用工具。")
@@ -139,7 +139,7 @@ final class LiveClientTests: XCTestCase {
             try await core.connect(hostId: id)
             _ = try await wait(core) { $0.connection == .connected }
             try await core.openSession(hostId: id, sessionId: session)
-            state = try await wait(core) { $0.conversationCount >= 2 && $0.history.complete }
+            state = try await wait(core) { $0.conversationCount >= 2 && ($0.history.complete || $0.history.hasOlder) }
             XCTAssertTrue(hasQAReply(core.conversationSince(context: state.conversationContext, revision: 0).edits.flatMap(\.items)))
             let result: [String: Any] = ["ssh": true, "codex_turn": true, "history_reconnect": true,
                 "source_width": 1920, "source_height": 1080, "display_fps": displayFPS,

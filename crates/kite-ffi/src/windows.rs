@@ -363,6 +363,9 @@ enum Command {
         force: bool,
     },
     ReloadComposer {},
+    LoadOlderHistory {
+        context: String,
+    },
     RetryHistory {},
     StartDesktop {
         host_id: String,
@@ -586,6 +589,7 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
             force,
         } => core.remove_worktree(host_id, path, force).await?,
         ReloadComposer {} => core.reload_composer().await?,
+        LoadOlderHistory { context } => core.load_older_history(context).await?,
         RetryHistory {} => core.retry_history().await?,
         StartDesktop {
             host_id,

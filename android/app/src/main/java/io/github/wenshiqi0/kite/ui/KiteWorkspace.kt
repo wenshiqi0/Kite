@@ -191,9 +191,47 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val tailMargin=remember(conversationContext){ChatTailMargin()}
     val followGate=remember(conversationContext){ChatTailFollowGate()}
     var latestVisible by remember(conversationContext){mutableStateOf(false)}
+    var requestedOlder by remember(conversationContext) { mutableStateOf(false) }
+    var olderAnchor by remember(conversationContext) { mutableStateOf<Pair<String, Int>?>(null) }
+    val firstChatKey = entries.firstOrNull()?.key
+    LaunchedEffect(conversationContext, firstChatKey, state?.history?.failed) {
+        val anchor = olderAnchor ?: return@LaunchedEffect
+        if (state?.history?.failed == true || firstChatKey != anchor.first) {
+            olderAnchor = null
+            // The button may be the first visible item. Keep the actual message
+            // in place, including when a large prepend exceeds Compose's key map.
+            if (!followTail && chatScroll.firstVisibleItemIndex <= 1) {
+                val row = entries.indexOfFirst { it.key == anchor.first }
+                if (row > 0) {
+                    val header = if (state?.history?.hasOlder == true) 1 else 0
+                    val error = if (state?.failure?.kind == FailureKind.AGENT_START) 1 else 0
+                    chatScroll.scrollToItem(header + error + row, -anchor.second)
+                }
+            }
+        }
+    }
+    val loadOlder by rememberUpdatedState(newValue = {
+        if (state?.history?.hasOlder == true && !state.history.loading &&
+            state.connection == ConnectionStatus.CONNECTED && state.conversationContext == conversationContext
+        ) {
+            olderAnchor = firstChatKey?.let { key ->
+                chatScroll.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }?.let { key to it.offset }
+            }
+            requestedOlder = true
+            followTail = false
+            vm.engine.command { vm.engine.core.loadOlderHistory(conversationContext) }
+        }
+    })
     val historyScroll=remember(conversationContext,inputDensity.density){object:NestedScrollConnection{
         override fun onPostScroll(consumed:Offset,available:Offset,source:NestedScrollSource):Offset{
             if(consumed.y>0)followTail=false
+            // A prepend keeps the stable row key at the same viewport offset. Layout,
+            // programmatic tail-follow and one long fling must not drain the history.
+            if (!requestedOlder && (consumed.y > 0 || available.y > 0) &&
+                (source == NestedScrollSource.UserInput || !followTail) &&
+                chatScroll.firstVisibleItemIndex <= 1 &&
+                chatScroll.firstVisibleItemScrollOffset < inputDensity.density * 120
+            ) loadOlder()
             if(!followTail){tailMargin.scrolled(consumed.y/inputDensity.density);if(tailMargin.visible)latestVisible=true}
             return Offset.Zero
         }
@@ -496,6 +534,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 LazyColumn(Modifier.fillMaxSize().nestedScroll(historyScroll).semantics { contentDescription=chatHistoryLabel }.pointerInput(conversationContext) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed=false,pass=PointerEventPass.Initial)
+                        requestedOlder=false
                         touchingHistory=true
                         try {
                             do {val event=awaitPointerEvent(PointerEventPass.Initial)}while(event.changes.any{it.pressed})
@@ -524,6 +563,14 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                                 Button(onClick = { showNewSession() }, enabled = !preparing && !vm.creatingAgent && !vm.sessionBusy, colors = newSessionButtonColors()) { Text(stringResource(if (preparing) R.string.connection_agent else R.string.new_session)) }
                                 TextButton(onClick = vm::openDesktop) { Text(stringResource(R.string.open_desktop)) }
                             } else Button(onClick = { vm.openMachineSettings() }) { Text(stringResource(R.string.open_host_settings)) }
+                        }
+                    }
+                    if (state?.history?.hasOlder == true) item(key = "history:older") {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            TextButton(onClick = loadOlder, enabled = !state.history.loading &&
+                                state.connection == ConnectionStatus.CONNECTED) {
+                                Text(stringResource(if (state.history.loading) R.string.history_syncing else R.string.load_older_history))
+                            }
                         }
                     }
                     val hasRecentComputerTool = timeline.messages.takeLast(12).any { it.tool?.computer == true }

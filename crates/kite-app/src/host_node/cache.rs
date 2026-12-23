@@ -96,6 +96,7 @@ pub(super) fn mutates_backend_state(request: &NodeRequest) -> bool {
             matches!(
                 action.as_str(),
                 "catalog-write"
+                    | "catalog-note"
                     | "session-open"
                     | "session-create-open"
                     | "session-delete"

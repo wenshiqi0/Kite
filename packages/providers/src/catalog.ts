@@ -181,6 +181,31 @@ export async function catalogWrite(value: unknown): Promise<Catalog | { conflict
     return saveCatalogUnlocked(incoming);
   });
 }
+export async function noteSession(id: string, input: unknown) {
+  const fields = object(input);
+  const preview = string(fields.preview);
+  const title = fields.title == null ? undefined : string(fields.title);
+  check(
+    SESSION_ID.test(id) && [...preview].length <= 120 && (!title || [...title].length <= 48),
+    "invalid session preview",
+  );
+  return locked(join(catalogRoot(), "sessions.lock"), () => {
+    const catalog = catalogUnlocked();
+    const record = catalog.sessions.find((r) => r.id === id);
+    if (!record) return null;
+    const rename = title && record.automatic_title;
+    if (record.preview === preview && !rename) return { record, revision: catalog.revision };
+    if (record.preview !== preview) {
+      record.preview = preview;
+      record.updated_ms = Date.now();
+    }
+    if (title && rename) {
+      record.title = title;
+      record.automatic_title = false;
+    }
+    return { record, revision: saveCatalogUnlocked(catalog).revision };
+  });
+}
 export async function patchSessionWithRevision(
   id: string,
   fields: Partial<SessionRecord>,

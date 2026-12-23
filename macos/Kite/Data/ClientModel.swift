@@ -109,6 +109,7 @@ struct ChatPaneState: Equatable {
     var canOpenDesktop = false
     var historyWaiting = false
     var historyLoading = false
+    var hasOlderHistory = false
     var historyFailed = false
     var approval: ApprovalInfo?
     var question: QuestionInfo?
@@ -641,6 +642,7 @@ final class ClientModel {
             canOpenDesktop: connected && !busy,
             historyWaiting: state?.history.waiting == true,
             historyLoading: state?.history.loading == true,
+            hasOlderHistory: state?.history.hasOlder == true && state?.connection == .connected,
             historyFailed: state?.history.failed == true,
             approval: target.agent != nil ? state?.approval : nil,
             question: target.agent != nil ? state?.question : nil,

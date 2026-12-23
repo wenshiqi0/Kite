@@ -43,7 +43,19 @@ class LongTranscriptPresentationTest {
         val host=state.hosts.single{it.id==state.selectedHost}
         assertEquals("10.0.2.2",host.host);assertEquals(22223,host.port.toInt());assertEquals(48200,host.sunshinePort.toInt())
         test.runOnMainSync{vm.openSession(session)}
-        waitFor{vm.engine.state.value?.selectedSession==session&&vm.engine.timeline.messages.size==expectedRecords&&vm.engine.state.value?.history?.complete==true}
+        waitFor{vm.engine.state.value?.selectedSession==session&&vm.engine.timeline.messages.isNotEmpty()&&vm.engine.state.value?.history?.hasOlder==true}
+        val recent = vm.engine.timeline.messages.size
+        assertTrue(recent < expectedRecords)
+        SystemClock.sleep(2600)
+        assertEquals(recent, vm.engine.timeline.messages.size)
+        // Explicitly page the fixture before testing rendering with all 10,000 rows.
+        while (vm.engine.state.value?.history?.hasOlder == true) {
+            val previousSize = vm.engine.timeline.messages.size
+            val context = vm.engine.timeline.context
+            test.runOnMainSync { vm.engine.command { vm.engine.core.loadOlderHistory(context) } }
+            waitFor { vm.engine.timeline.messages.size > previousSize || vm.engine.state.value?.history?.complete == true }
+        }
+        waitFor { vm.engine.timeline.messages.size == expectedRecords && vm.engine.state.value?.history?.complete == true }
         assertEquals(expectedRecords,vm.engine.timeline.rows.size)
         test.runOnMainSync{vm.openDesktop();vm.changeLayout(DesktopLayout.Split)}
         waitFor{vm.engine.state.value?.desktop?.status==DesktopStatus.STREAMING&&vm.engine.state.value!!.desktop.renderedFrames>0uL}

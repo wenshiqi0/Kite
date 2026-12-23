@@ -70,6 +70,7 @@
 "session_stopped" = "已停止";
 "session_released" = "已释放";
 "session_unknown" = "状态未知";
+"load_older_history" = "加载更早的消息";
 "retry_history" = "重试历史同步";
 "latest" = "回到最新";
 "session_options" = "会话选项";

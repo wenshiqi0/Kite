@@ -318,15 +318,15 @@ impl AppCore {
             "session-facts --terminal-path {}",
             composer::quote(c.terminal_path_arg())
         ));
-        let facts =
-            match tokio::time::timeout(Duration::from_secs(15), c.ssh.exec(&command, &[])).await {
-                Ok(Ok(output))
-                    if output.exit_status == Some(0) && output.stdout.len() <= 4 * 1024 * 1024 =>
-                {
-                    serde_json::from_slice::<Facts>(&output.stdout).ok()
-                }
-                _ => None,
-            };
+        let facts = match tokio::time::timeout(
+            Duration::from_secs(15),
+            composer::read_compressed_json(&c.ssh, &command, 4 * 1024 * 1024),
+        )
+        .await
+        {
+            Ok(Ok(output)) => serde_json::from_slice::<Facts>(&output).ok(),
+            _ => None,
+        };
         let snapshot = self.snapshot();
         let mut clients = self.chat_clients.lock().await;
         let mut retired = self.prune_closed_chat_clients(&mut clients);
@@ -989,6 +989,25 @@ impl AppCore {
         self.trim_memory_history(&key)?;
         Ok(true)
     }
+    async fn save_preview(
+        &self,
+        c: &Connected,
+        id: &str,
+        text: &str,
+        first_user: bool,
+    ) -> Result<(), AppError> {
+        let repository = Repository::new(&c.ssh);
+        if c.supports_catalog_watch {
+            if let Some((record, rev)) = repository.note_record(id, text, first_user).await? {
+                self.install_opened_record(&c.host.id, &record, Some(rev), false)?;
+            }
+        } else {
+            let catalog = repository.note(id, text, first_user).await?;
+            self.install_catalog(&c.host.id, &catalog)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn record_history(
         &self,
         c: &Connected,
@@ -1009,10 +1028,15 @@ impl AppCore {
                 .rev()
                 .find(|m| m.tool().is_none() && !m.intermediate && !m.blocks.is_empty())
         {
-            let catalog = Repository::new(&c.ssh)
-                .note(&key.conversation, &message.preview_text(), false)
+            let preview = message.preview_text();
+            if self
+                .session_record(&key.host, &key.conversation)
+                .is_some_and(|record| record.preview.chars().eq(preview.trim().chars().take(120)))
+            {
+                return Ok(());
+            }
+            self.save_preview(c, &key.conversation, &preview, false)
                 .await?;
-            self.install_catalog(&c.host.id, &catalog)?;
         }
         Ok(())
     }
@@ -1026,7 +1050,7 @@ impl AppCore {
             return Ok(());
         };
         let cached = self.read_live(key, |live| live.history.clone()).flatten();
-        let history = history::read(&c.ssh, &reference, cached).await;
+        let history = history::follow(&c.ssh, &reference, cached, c.supports_history_window).await;
         if self.generation.load(Ordering::SeqCst) == generation
             && self.selected().as_ref() == Some(key)
         {
@@ -1037,6 +1061,9 @@ impl AppCore {
     }
     /// History must not wait behind model discovery, terminal reads or quota RPCs.
     pub(super) fn ensure_history_source(&self, generation: u64) {
+        if !self.observer.history_visible() {
+            return;
+        }
         let Some(key) = self.selected() else {
             return;
         };
@@ -1061,6 +1088,7 @@ impl AppCore {
                         break;
                     };
                     if core.generation.load(Ordering::SeqCst) != generation
+                        || !core.observer.history_visible()
                         || core.selected().as_ref() != Some(&key)
                     {
                         break;
@@ -1796,8 +1824,7 @@ impl AppCore {
             } else {
                 body
             };
-            let catalog = Repository::new(&c.ssh).note(&id, &display, true).await?;
-            self.install_catalog(&c.host.id, &catalog)?;
+            self.save_preview(c, &id, &display, true).await?;
             self.record_history(c, &ConversationKey::new(&c.host.id, &id))
                 .await?;
         }

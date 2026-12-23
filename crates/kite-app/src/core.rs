@@ -11,7 +11,7 @@ use kite_agent::{
     composer::skills::SkillDraft,
     composer::{self, Client as ChatClient, Composer, Selection, Upload},
     fingerprint, history, process, providers,
-    sessions::CatalogCache,
+    sessions::{CatalogCache, CatalogWatch},
 };
 use kite_ssh::{AuthRegistry, Session, SshError, Target};
 use kite_store::{Host, PairedServer, Store};
@@ -132,6 +132,10 @@ pub trait SecretStorage: Send + Sync {
     fn write(&self, name: &str, value: &[u8]) -> Result<(), String>;
 }
 pub trait Observer: Send + Sync {
+    /// Other workspaces still receive approvals and status, never chat pages.
+    fn history_visible(&self) -> bool {
+        true
+    }
     fn changed(&self, snapshot: Snapshot);
 }
 
@@ -473,6 +477,8 @@ struct Connected {
     path: Option<String>,
     capability: Option<String>,
     supports_session_create_open: bool,
+    supports_history_window: bool,
+    supports_catalog_watch: bool,
     provider_scan: Mutex<ProviderScanState>,
 }
 impl Connected {
@@ -1212,6 +1218,8 @@ impl AppCore {
             version,
             path,
             capability,
+            supports_history_window: node["historyWindowApi"] == 1,
+            supports_catalog_watch: node["catalogWatchApi"] == 1,
             supports_session_create_open: node["sessionCreateOpenApi"]
                 .as_u64()
                 .is_some_and(|version| version >= 1),
@@ -1352,6 +1360,12 @@ impl AppCore {
         mut catalog_cache: CatalogCache,
     ) {
         let mut network_revision = self.network_revision.load(Ordering::SeqCst).wrapping_sub(1);
+        let mut subscription = connection
+            .supports_catalog_watch
+            .then(|| CatalogWatch::start(connection.ssh.clone(), &catalog_cache));
+        let mut restart_at = Instant::now();
+        let mut synced_agents = None;
+        let mut last_read = None::<Instant>;
         loop {
             if self.generation.load(Ordering::SeqCst) != generation {
                 return;
@@ -1498,17 +1512,59 @@ impl AppCore {
                 }
             }
             let agents = self.snapshot().agents;
-            if let Err(error) = self
-                .sync_sessions(&connection, &agents, generation, &mut catalog_cache)
-                .await
+            if subscription.as_ref().is_some_and(CatalogWatch::stopped) {
+                subscription = None;
+                last_read = None;
+                restart_at = Instant::now() + Duration::from_secs(20);
+            }
+            let agents_changed = synced_agents.as_ref() != Some(&agents);
+            let refresh = if let Some(stream) = &mut subscription {
+                if (stream.changed() || agents_changed)
+                    && let Some(catalog) = stream.latest()
+                {
+                    catalog_cache.use_pushed(catalog);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                // Older nodes have no change stream. Keep discovery working with
+                // infrequent conditional reads, including when agents change.
+                agents_changed || last_read.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+            };
+            if refresh {
+                match self
+                    .sync_sessions(&connection, &agents, generation, &mut catalog_cache)
+                    .await
+                {
+                    Ok(()) => {
+                        synced_agents = Some(agents.clone());
+                        last_read = Some(Instant::now());
+                    }
+                    Err(error) => {
+                        synced_agents = None;
+                        self.report(&error);
+                    }
+                }
+            }
+            if subscription.is_none()
+                && connection.supports_catalog_watch
+                && Instant::now() >= restart_at
             {
-                self.report(&error);
+                subscription = Some(CatalogWatch::start(connection.ssh.clone(), &catalog_cache));
             }
             if let Err(error) = self.refresh_selected(&connection, generation, true).await {
                 self.report(&error);
             }
             self.refresh_session_activity(&connection, generation).await;
             tokio::select! {
+                _ = async {
+                    if let Some(stream) = &mut subscription {
+                        stream.notified().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {},
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {},
                 _ = self.network_wake.notified() => {},
             }

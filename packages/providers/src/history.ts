@@ -502,15 +502,26 @@ export async function historyProjection(
   before?: string,
   after?: string,
   provider = "codex",
+  window?: string,
 ): Promise<Buffer> {
   check(!(before && after), "choose one history direction");
   const controls = provider === "claude" ? Buffer.alloc(0) : await questionRecords(file),
     transport = 4 * 1024 * 1024 - controls.length - 4096,
-    pageBudget = Math.min(1024 * 1024, transport);
+    pageBudget = Math.min(window ? (before ? 256 : 64) * 1024 : 1024 * 1024, transport),
+    maxRows = window ? (before ? 256 : 64) : 2048;
   const fd = openSync(file, "r");
   try {
     const info = fstatSync(fd),
       boundary = before || after ? cursorPosition(before || after || "", info) : info.size;
+    // A foreground refresh walks backwards from the tip. On append it stops
+    // at the previous complete record, without replaying the preceding page.
+    // A replaced, truncated or rewritten source starts a fresh recent window.
+    let since: number | undefined;
+    if (window && !before && !after && window !== "latest") {
+      const [dev, ino, , size] = window.split(":").map(Number);
+      if (dev === info.dev && ino === info.ino && size !== undefined && size < info.size)
+        since = cursorPosition(window, info);
+    }
     const reader = new HistoryReader(fd, info.size);
     const header = reader.chunk(0);
     let cwd = "";
@@ -524,6 +535,8 @@ export async function historyProjection(
     }
     const rows: { start: number; end: number; text: string }[] = [];
     let total = 0;
+    let joined = false;
+    let limited = false;
     function* records(): Generator<SourceLine> {
       if (after) {
         let pos = boundary;
@@ -535,6 +548,10 @@ export async function historyProjection(
         }
       } else {
         for (const [start, end] of reverseRanges(reader, boundary)) {
+          if (since !== undefined && end <= since) {
+            joined = true;
+            break;
+          }
           const row = displayLine(reader, start, transport, cwd);
           if (row.complete && row.end === end) yield row;
         }
@@ -559,14 +576,25 @@ export async function historyProjection(
       }
       const text = `${JSON.stringify({ ...r, _kite_offset: start })}\n`;
       const bytes = Buffer.byteLength(text);
-      if (rows.length && (rows.length >= 2048 || total + bytes > pageBudget)) break;
+      if (rows.length && (rows.length >= maxRows || total + bytes > pageBudget)) {
+        limited = true;
+        break;
+      }
       rows.push({ start, end, text });
       total += bytes;
-      if (total >= pageBudget) break;
+      if (total >= pageBudget) {
+        limited = true;
+        break;
+      }
     }
     if (!after) rows.reverse();
-    const start = rows[0]?.start ?? (after ? boundary : 0),
-      end = rows.at(-1)?.end ?? (after ? info.size : boundary);
+    const covered = joined && since !== undefined ? since : undefined;
+    // Leading metadata does not warrant an empty "load older" gesture.
+    const start =
+        window && !after && !joined && !limited
+          ? 0
+          : (covered ?? rows[0]?.start ?? (after ? boundary : 0)),
+      end = rows.at(-1)?.end ?? covered ?? (after ? info.size : boundary);
     const cursor = (n: number) => `${info.dev}:${info.ino}:${n}:${info.size}`;
     const page = {
       type: "kite_history_page",

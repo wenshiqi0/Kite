@@ -255,6 +255,9 @@ pub struct Catalog {
     pub sessions: Vec<Record>,
 }
 
+mod watch;
+pub use watch::CatalogWatch;
+
 const CATALOG_READ_HEADER: &[u8] = b"kite-catalog-v1\n";
 const MAX_CATALOG_RESPONSE: usize = 4 * 1024 * 1024;
 
@@ -298,10 +301,15 @@ fi
 /// and partial write receipts cannot become the basis for a conditional read.
 #[derive(Default)]
 pub struct CatalogCache {
+    pushed: Option<Catalog>,
     snapshot: Option<(String, Catalog)>,
 }
 
 impl CatalogCache {
+    /// One attempt may use the pushed snapshot. A CAS conflict always re-reads.
+    pub fn use_pushed(&mut self, catalog: Catalog) {
+        self.pushed = Some(catalog);
+    }
     fn stamp(&self) -> &str {
         self.snapshot.as_ref().map_or("", |(stamp, _)| stamp)
     }
@@ -392,7 +400,10 @@ impl<'a> Repository<'a> {
         mut change: impl FnMut(&mut Vec<Record>, i64) -> Result<T, Error>,
     ) -> Result<(Catalog, T), Error> {
         for _ in 0..4 {
-            let mut catalog = self.read_cached(cache).await?;
+            let mut catalog = match cache.pushed.take() {
+                Some(catalog) => catalog,
+                None => self.read_cached(cache).await?,
+            };
             let original = catalog.sessions.clone();
             let value = change(&mut catalog.sessions, catalog.now_ms)?;
             if original == catalog.sessions {
@@ -580,6 +591,41 @@ impl<'a> Repository<'a> {
         })
         .await
         .map(|(c, ())| c)
+    }
+    /// The host merges just the preview into the latest record under its catalog lock.
+    pub async fn note_record(
+        &self,
+        id: &str,
+        text: &str,
+        first_user: bool,
+    ) -> Result<Option<(Record, u64)>, Error> {
+        #[derive(Deserialize)]
+        struct Receipt {
+            record: Record,
+            revision: u64,
+        }
+        let preview: String = text.trim().chars().take(120).collect();
+        let title = if first_user && !preview.is_empty() {
+            text.trim()
+                .lines()
+                .next()
+                .map(|line| line.chars().take(48).collect::<String>())
+        } else {
+            None
+        };
+        let body = serde_json::to_vec(&serde_json::json!({"preview":preview,"title":title}))?;
+        let cmd = composer::helper_command(&format!("catalog-note --id {}", composer::quote(id)));
+        let out = self.ssh.exec(&cmd, &body).await?;
+        if out.exit_status != Some(0) || out.stdout.len() > MAX_CATALOG_RESPONSE {
+            return Err(Error::Remote("session preview update failed".into()));
+        }
+        let Some(receipt) = serde_json::from_slice::<Option<Receipt>>(&out.stdout)? else {
+            return Ok(None);
+        };
+        if receipt.record.id != id {
+            return Err(Error::Invalid("session preview identity"));
+        }
+        Ok(Some((receipt.record, receipt.revision)))
     }
     pub async fn note(&self, id: &str, text: &str, first_user: bool) -> Result<Catalog, Error> {
         self.change(|records, now| {

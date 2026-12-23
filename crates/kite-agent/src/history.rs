@@ -54,7 +54,17 @@ pub async fn read(
     reference: &AgentSession,
     previous: Option<Arc<History>>,
 ) -> Arc<History> {
-    request(ssh, reference, previous, None).await
+    request(ssh, reference, previous, None, false).await
+}
+
+/// Foreground viewport only. Other history consumers need a standalone page.
+pub async fn follow(
+    ssh: &Session,
+    reference: &AgentSession,
+    previous: Option<Arc<History>>,
+    window: bool,
+) -> Arc<History> {
+    request(ssh, reference, previous, None, window).await
 }
 
 pub async fn page(
@@ -63,13 +73,23 @@ pub async fn page(
     cursor: &str,
     newer: bool,
 ) -> Arc<History> {
+    older_page(ssh, reference, cursor, newer, false).await
+}
+
+pub async fn older_page(
+    ssh: &Session,
+    reference: &AgentSession,
+    cursor: &str,
+    newer: bool,
+    window: bool,
+) -> Arc<History> {
     if !crate::providers::registered(&reference.agent)
         || cursor.len() > 128
         || !cursor.bytes().all(|c| c.is_ascii_digit() || c == b':')
     {
         return Arc::new(History::default());
     }
-    request(ssh, reference, None, Some((cursor, newer))).await
+    request(ssh, reference, None, Some((cursor, newer)), window).await
 }
 
 async fn request(
@@ -77,9 +97,25 @@ async fn request(
     reference: &AgentSession,
     previous: Option<Arc<History>>,
     page: Option<(&str, bool)>,
+    window: bool,
 ) -> Arc<History> {
     let cache_key = key(reference);
     let previous = previous.filter(|p| p.key == cache_key);
+    let window_args = if window {
+        let cursor = previous
+            .as_ref()
+            .and_then(|h| h.page.as_ref())
+            .map(|p| p.end.as_str())
+            .filter(|v| {
+                v.len() <= 128
+                    && v.split(':').count() == 4
+                    && v.split(':').all(|p| p.parse::<u64>().is_ok())
+            })
+            .unwrap_or("latest");
+        format!(" --history-window {}", crate::composer::quote(cursor))
+    } else {
+        String::new()
+    };
     if crate::providers::harness_owner(&reference.agent) {
         if reference.source != "kite:harness"
             || reference.kind != "id"
@@ -95,6 +131,7 @@ async fn request(
             "harness-history --thread {}",
             crate::composer::quote(&reference.value)
         );
+        command.push_str(&window_args);
         if let Some(old) = &previous {
             command.push_str(&format!(" --name {}", crate::composer::quote(&old.stamp)));
         }
@@ -213,7 +250,7 @@ fi
         kind = quote(&reference.kind),
         value = quote(value),
         cached = quote(previous.as_ref().map(|p| p.stamp.as_str()).unwrap_or("")),
-        page_args = page_args,
+        page_args = format!("{page_args}{window_args}"),
         claude_projection = claude_projection,
         native_codex = capabilities.native_codex,
     );

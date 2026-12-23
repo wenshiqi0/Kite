@@ -517,6 +517,8 @@ impl Fixture {
             version: Some("fixture".into()),
             path: Some("/fixture/herdr-core".into()),
             capability: None,
+            supports_history_window: false,
+            supports_catalog_watch: false,
             supports_session_create_open: false,
             provider_scan: Mutex::new(ProviderScanState::default()),
         });
@@ -2236,6 +2238,8 @@ impl MultiProxyFixture {
             version: None,
             path: None,
             capability: None,
+            supports_history_window: false,
+            supports_catalog_watch: false,
             supports_session_create_open: false,
             provider_scan: Mutex::new(ProviderScanState::default()),
         });
@@ -4134,6 +4138,8 @@ async fn create_session_uses_session_create_open_fast_path_and_preserves_failure
         version: fixture.connection.version.clone(),
         path: fixture.connection.path.clone(),
         capability: fixture.connection.capability.clone(),
+        supports_history_window: false,
+        supports_catalog_watch: false,
         supports_session_create_open: true,
         provider_scan: Mutex::new(ProviderScanState::default()),
     });

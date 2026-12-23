@@ -282,3 +282,37 @@ test("records crossing a block boundary retain UTF-8 text and work in both direc
     expect(forward.rows[2]).toContain("tail");
   }
 });
+
+test("a chat reads one recent window, then only appended records, with separate older pages", async () => {
+  const file = join(home, "window.jsonl");
+  const read = async (known = "latest", before?: string) => {
+    const body = projection(await historyProjection(file, before, undefined, "codex", known));
+    return { page: object(parse(string(body.rows[0]))), rows: body.rows.slice(1) };
+  };
+  writeFileSync(file, Array.from({ length: 900 }, (_, i) => message(`row-${i}`)).join(""));
+  const latest = await read();
+  expect(latest.page.has_older).toBe(true);
+  expect(latest.rows.length).toBe(64);
+  expect(latest.rows.at(-1)).toContain("row-899");
+  const older = await read("latest", string(latest.page.start));
+  expect(older.rows.length).toBe(256);
+  expect(older.rows.at(-1)).toContain("row-835");
+  appendFileSync(file, `${JSON.stringify({ type: "event_msg", payload: {} })}\n`);
+  const empty = await read(string(latest.page.end));
+  expect(empty.rows.length).toBe(0);
+  appendFileSync(file, message("new reply"));
+  const appended = await read(string(empty.page.end));
+  expect(appended.rows.length).toBe(1);
+  expect(appended.rows[0]).toContain("new reply");
+  expect(appended.page.start?.toString().split(":")[2]).toBe(
+    latest.page.end?.toString().split(":")[2],
+  );
+  writeFileSync(file, `${JSON.stringify({ type: "session_meta" })}\n${message("rewritten")}`);
+  const replacement = await read(string(appended.page.end));
+  expect(replacement.rows[0]).toContain("rewritten");
+  expect(replacement.page.has_older).toBe(false);
+  appendFileSync(file, message(`long${"x".repeat(80_000)}`));
+  const big = await read();
+  expect(big.rows.length).toBe(1);
+  expect(big.rows[0]?.length).toBeGreaterThan(80_000);
+});

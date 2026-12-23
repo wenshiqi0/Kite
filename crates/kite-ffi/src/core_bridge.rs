@@ -1864,6 +1864,7 @@ impl From<kite_app::ConversationSession> for SessionInfo {
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct HistoryInfo {
+    pub has_older: bool,
     pub loading: bool,
     pub complete: bool,
     pub failed: bool,
@@ -2107,6 +2108,7 @@ impl From<kite_app::AgentNotice> for AgentNoticeInfo {
 impl From<kite_app::HistoryStatus> for HistoryInfo {
     fn from(v: kite_app::HistoryStatus) -> Self {
         Self {
+            has_older: v.has_older,
             loading: v.loading,
             complete: v.complete,
             failed: v.failed,
@@ -3322,6 +3324,12 @@ impl KiteCore {
                 })
                 .collect(),
         }
+    }
+    pub async fn load_older_history(&self, context: String) -> Result<(), KiteError> {
+        self.inner
+            .load_older_history(context)
+            .await
+            .map_err(Into::into)
     }
     pub async fn retry_history(&self) -> Result<(), KiteError> {
         self.inner.retry_history().await.map_err(Into::into)

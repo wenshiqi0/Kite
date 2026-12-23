@@ -8,6 +8,11 @@ struct WorkspaceObserver {
     host: Option<String>,
 }
 impl Observer for WorkspaceObserver {
+    fn history_visible(&self) -> bool {
+        self.client
+            .upgrade()
+            .is_some_and(|client| lock(&client.state).selected == self.host)
+    }
     fn changed(&self, snapshot: Snapshot) {
         if let Some(client) = self.client.upgrade() {
             client.accept(self.host.clone(), snapshot);
@@ -550,9 +555,16 @@ impl ClientCore {
             next.selected_host = Some(host.to_owned());
             store.commit(next)?;
         }
-        self.runtime(host)?;
+        let runtime = self.runtime(host)?;
         lock(&self.state).selected = Some(host.to_owned());
         self.publish();
+        if runtime.connection().is_ok() {
+            dispatch(async move {
+                runtime.ensure_history_source(runtime.generation.load(Ordering::SeqCst));
+                Ok(())
+            })
+            .await?;
+        }
         Ok(())
     }
 
@@ -1430,6 +1442,9 @@ impl ClientCore {
         self.runtime(&host)?
             .set_chat_setting(id, setting, value)
             .await
+    }
+    pub async fn load_older_history(&self, context: String) -> Result<(), AppError> {
+        self.selected()?.load_older_history(context).await
     }
     pub async fn retry_history(&self) -> Result<(), AppError> {
         self.selected()?.retry_history().await

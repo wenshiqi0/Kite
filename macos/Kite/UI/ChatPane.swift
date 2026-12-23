@@ -27,6 +27,7 @@ private struct ChatTranscriptSection: View {
     private enum Row: Identifiable, Equatable {
         case empty(waiting: Bool, loading: Bool)
         case entry(ChatEntry, context: String?, working: Bool, streaming: Bool, canOpenDesktop: Bool)
+        case olderHistory(loading: Bool)
         case retryHistory
         case approval(ApprovalInfo, target: Destination)
         case question(QuestionInfo, target: Destination)
@@ -36,6 +37,7 @@ private struct ChatTranscriptSection: View {
         enum ID: Hashable {
             case empty
             case entry(ChatEntry.ID)
+            case olderHistory
             case retryHistory
             case request(ChatRequestTarget)
             case failure
@@ -46,6 +48,7 @@ private struct ChatTranscriptSection: View {
             switch self {
             case .empty: .empty
             case .entry(let entry, _, _, _, _): .entry(entry.id)
+            case .olderHistory: .olderHistory
             case .retryHistory: .retryHistory
             case .approval(let approval, let target): .request(ChatRequestTarget(destination: target, request: approval.id))
             case .question(let question, let target): .request(ChatRequestTarget(destination: target, request: question.id))
@@ -60,6 +63,10 @@ private struct ChatTranscriptSection: View {
         let destination = pane.destination
         let context = destination.conversation.isEmpty ? nil : destination.conversation
         let entries = model.chatEntries
+        let loadOlder: () -> Void = {
+            guard pane.hasOlderHistory, !pane.historyLoading else { return }
+            model.command { try await $0.loadOlderHistory(context: destination.conversation) }
+        }
         let rows = buildRows(pane: pane, destination: destination, context: context, entries: entries)
         ChatTranscriptViewport(
             scope: ChatTranscriptScope(host: destination.host, conversation: destination.conversation),
@@ -67,6 +74,7 @@ private struct ChatTranscriptSection: View {
             contentInset: 12,
             rowSpacing: 8,
             keyboardActive: keyboardActive,
+            loadOlder: pane.hasOlderHistory ? loadOlder : nil,
             scrollToID: model.questionReopenTarget.map { Row.ID.request($0) },
             didScrollToID: { id in
                 if case .request(let target) = id {
@@ -93,6 +101,10 @@ private struct ChatTranscriptSection: View {
                     inspect: hold,
                     openDesktop: canOpenDesktop ? openDesktop : nil
                 )
+            case .olderHistory(let loading):
+                Button(tr("load_older_history")) { hold(); loadOlder() }
+                    .buttonStyle(KiteSecondaryButtonStyle())
+                    .disabled(loading)
             case .retryHistory:
                 Button(tr("retry_history")) { model.command { try await $0.retryHistory() } }
                     .buttonStyle(KiteSecondaryButtonStyle())
@@ -128,7 +140,8 @@ private struct ChatTranscriptSection: View {
         entries: [ChatEntry]
     ) -> [Row] {
         var rows: [Row] = []
-        rows.reserveCapacity(entries.count + 4)
+        rows.reserveCapacity(entries.count + 5)
+        if pane.hasOlderHistory { rows.append(.olderHistory(loading: pane.historyLoading)) }
         if entries.isEmpty, pane.approval == nil, pane.question == nil {
             rows.append(.empty(waiting: pane.historyWaiting, loading: pane.historyLoading))
         }
