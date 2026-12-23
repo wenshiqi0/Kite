@@ -434,10 +434,24 @@ impl Client {
     pub async fn launch_desktop(&self, config: StreamConfig) -> Result<Launch, StreamError> {
         config.validate()?;
         let info = self.info().await?;
+        self.launch_discovered_desktop(config, info).await
+    }
+
+    /// Launch immediately after this client's discovery, reusing its server
+    /// state instead of opening a second SSH tunnel and TLS session for it.
+    pub async fn launch_discovered_desktop(
+        &self,
+        config: StreamConfig,
+        info: ServerInfo,
+    ) -> Result<Launch, StreamError> {
+        config.validate()?;
         if !info.paired {
             return Err(StreamError::PairingRejected);
         }
-        let list = self.get(true, "applist", "", DEADLINE).await?;
+        let (list, address) = tokio::try_join!(
+            self.get(true, "applist", "", DEADLINE),
+            private_address(&self.host, self.port),
+        )?;
         let doc = checked_xml(&list)?;
         let desktop = doc
             .descendants()
@@ -457,7 +471,6 @@ impl Client {
         if info.current_game != 0 && info.current_game != desktop {
             return Err(protocol("a different application is running on the host"));
         }
-        let address = private_address(&self.host, self.port).await?;
         let key = random::<16>()?;
         let id = u32::from_be_bytes(random::<4>()?);
         let mut iv = [0; 16];

@@ -3493,8 +3493,7 @@ impl AppCore {
         let work = async {
             let (mut client, info, source) = tokio::time::timeout(Duration::from_secs(30), async {
                 let client = self.client(&c).await?;
-                let info = client.info().await?;
-                let source = client.desktop_size().await?;
+                let (info, source) = tokio::try_join!(client.info(), client.desktop_size())?;
                 Ok::<_, AppError>((client, info, source))
             })
             .await
@@ -3544,14 +3543,21 @@ impl AppCore {
                 s.desktop.phase = DesktopPhase::Starting;
                 s.desktop.pin = None;
             });
-            let launch =
-                tokio::time::timeout(Duration::from_secs(20), client.launch_desktop(config))
-                    .await
-                    .map_err(|_| {
-                        AppError::Stream(kite_stream::StreamError::Protocol(
-                            "desktop launch timed out".into(),
-                        ))
-                    })??;
+            let launch = tokio::time::timeout(Duration::from_secs(20), async {
+                // Pairing can take minutes and replaces the pinned certificate.
+                // Only reuse discovery from this attempt if no pairing intervened.
+                if info.paired {
+                    client.launch_discovered_desktop(config, info).await
+                } else {
+                    client.launch_desktop(config).await
+                }
+            })
+            .await
+            .map_err(|_| {
+                AppError::Stream(kite_stream::StreamError::Protocol(
+                    "desktop launch timed out".into(),
+                ))
+            })??;
             Ok::<_, AppError>((launch, config))
         };
         let launch = tokio::select! {result=work=>result,_=cancel.changed()=>return};
