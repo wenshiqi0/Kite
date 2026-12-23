@@ -53,10 +53,14 @@ describe("append-safe complete history projection", () => {
     test(`defers ${provider} tool details above the history transport limit before paging`, async () => {
       const file = join(home, `${provider}-long-tools.jsonl`);
       const claude = provider === "claude";
-      const encode = (block: Record<string, unknown>, role = "assistant") =>
+      const encode = (
+        block: Record<string, unknown>,
+        role = "assistant",
+        toolUseResult?: Record<string, unknown>,
+      ) =>
         `${JSON.stringify(
           claude
-            ? { type: role, message: { role, content: [block] } }
+            ? { type: role, message: { role, content: [block] }, toolUseResult }
             : { type: "response_item", payload: block },
         )}\n`;
       writeFileSync(
@@ -79,9 +83,10 @@ describe("append-safe complete history projection", () => {
         ) +
           encode(
             claude
-              ? { type: "tool_result", tool_use_id: "call", content: output }
+              ? { type: "tool_result", tool_use_id: "call", content: output, is_error: true }
               : { type: "function_call_output", call_id: "call", output },
             "user",
+            claude ? { stdout: output, stderr: "", interrupted: false, isImage: false } : undefined,
           ),
       );
 
@@ -110,6 +115,11 @@ describe("append-safe complete history projection", () => {
             const content = object(record.message).content;
             return object(Array.isArray(content) && content[0]);
           });
+        if (claude) {
+          expect(tools[1]?.type).toBe("tool_result");
+          expect(tools[1]?.is_error).toBe(true);
+          expect(page.includes("toolUseResult")).toBe(false);
+        }
         const inputFile = object(tools[0]?._kite_arguments_file);
         const outputFile = object(tools[1]?._kite_output_file);
         expect(

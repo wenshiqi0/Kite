@@ -613,7 +613,10 @@ function deferToolDetails(record: ObjectValue, provider: string): ObjectValue {
       else return entry;
       return block;
     });
-    return { ...record, message: { ...message, content } };
+    const compact: ObjectValue = { ...record, message: { ...message, content } };
+    // Claude's native result mirrors the canonical tool_result content.
+    delete compact.toolUseResult;
+    return compact;
   }
   if (record.type !== "response_item") return record;
   const tool = { ...optionalObject(record.payload) };
