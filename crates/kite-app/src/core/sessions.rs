@@ -833,8 +833,11 @@ impl AppCore {
         c: &Connected,
         agents: &[Agent],
         generation: u64,
+        catalog_cache: &mut CatalogCache,
     ) -> Result<(), AppError> {
-        let catalog = Repository::new(&c.ssh).observe(agents).await?;
+        let catalog = Repository::new(&c.ssh)
+            .observe_cached(agents, catalog_cache)
+            .await?;
         if self.generation.load(Ordering::SeqCst) != generation {
             return Ok(());
         }
@@ -907,8 +910,11 @@ impl AppCore {
         &self,
         c: &Connected,
         agents: &[Agent],
+        catalog_cache: &mut CatalogCache,
     ) -> Result<Option<Agent>, AppError> {
-        let catalog = Repository::new(&c.ssh).observe(agents).await?;
+        let catalog = Repository::new(&c.ssh)
+            .observe_cached(agents, catalog_cache)
+            .await?;
         let catalog = self.install_catalog(&c.host.id, &catalog)?;
         if agents.is_empty() && !catalog.sessions.is_empty() {
             let selected = lock(&self.session_book)
@@ -1347,8 +1353,13 @@ impl AppCore {
             core.apply_session_archive(&c.host.id, &id, archived, &catalog, &before)?;
             let agents = core.snapshot().agents;
             drop(_guard);
-            core.sync_sessions(&c, &agents, core.generation.load(Ordering::SeqCst))
-                .await?;
+            core.sync_sessions(
+                &c,
+                &agents,
+                core.generation.load(Ordering::SeqCst),
+                &mut CatalogCache::default(),
+            )
+            .await?;
             Ok(())
         })
         .await
@@ -1418,7 +1429,8 @@ impl AppCore {
             )?;
             let generation = core.generation.load(Ordering::SeqCst);
             drop(_guard);
-            core.sync_sessions(&c, &agents, generation).await?;
+            core.sync_sessions(&c, &agents, generation, &mut CatalogCache::default())
+                .await?;
             core.refresh_resources(&c, generation).await;
             Ok(())
         })

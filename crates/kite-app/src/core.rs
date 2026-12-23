@@ -11,6 +11,7 @@ use kite_agent::{
     composer::skills::SkillDraft,
     composer::{self, Client as ChatClient, Composer, Selection, Upload},
     fingerprint, history, process, providers,
+    sessions::CatalogCache,
 };
 use kite_ssh::{AuthRegistry, Session, SshError, Target};
 use kite_store::{Host, PairedServer, Store};
@@ -1048,10 +1049,11 @@ impl AppCore {
                     s.machine = connection.machine.clone().or_else(|| s.machine.clone());
                 });
                 // Transport recovery only observes the existing owners. It never starts or resumes work.
+                let mut catalog_cache = CatalogCache::default();
                 let prepared = if automatic {
                     self.fetch_agents(&connection).await
                 } else {
-                    self.prepare_agent(&connection).await
+                    self.prepare_agent(&connection, &mut catalog_cache).await
                 };
                 let preferred = prepared
                     .as_ref()
@@ -1105,7 +1107,7 @@ impl AppCore {
                 }));
                 let core = self.clone();
                 let task = tokio::spawn(async move {
-                    core.poll_connection(connection, generation, initial_agents)
+                    core.poll_connection(connection, generation, initial_agents, catalog_cache)
                         .await;
                 });
                 *lock(&self.poll_job) = Some(task);
@@ -1216,10 +1218,14 @@ impl AppCore {
             provider_scan: Mutex::new(ProviderScanState::default()),
         })
     }
-    async fn prepare_agent(&self, c: &Connected) -> Result<Vec<Agent>, AppError> {
+    async fn prepare_agent(
+        &self,
+        c: &Connected,
+        catalog_cache: &mut CatalogCache,
+    ) -> Result<Vec<Agent>, AppError> {
         let mut agents = self.fetch_agents(c).await?;
         let repository = kite_agent::sessions::Repository::new(&c.ssh);
-        let catalog = repository.observe(&agents).await?;
+        let catalog = repository.observe_cached(&agents, catalog_cache).await?;
         self.install_catalog(&c.host.id, &catalog)?;
         if agents.is_empty() {
             let agent = if catalog.sessions.is_empty() {
@@ -1269,7 +1275,8 @@ impl AppCore {
                     Some(repository.resume(&id, c.terminal_path_arg()).await?)
                 }
             } else {
-                self.prepare_session_agent(c, &agents).await?
+                self.prepare_session_agent(c, &agents, catalog_cache)
+                    .await?
             };
             if let Some(agent) = agent {
                 if agent.launch_pending {
@@ -1307,7 +1314,7 @@ impl AppCore {
                 s.connection_step = ConnectionStep::Agent;
                 s.failure = None;
             });
-            match core.prepare_agent(&c).await {
+            match core.prepare_agent(&c, &mut CatalogCache::default()).await {
                 Ok(agents) => {
                     let preferred = core.preferred_conversation(&c.host.id, &agents);
                     core.select(preferred, |s| {
@@ -1342,6 +1349,7 @@ impl AppCore {
         connection: Arc<Connected>,
         generation: u64,
         mut initial_agents: Option<Vec<Agent>>,
+        mut catalog_cache: CatalogCache,
     ) {
         let mut network_revision = self.network_revision.load(Ordering::SeqCst).wrapping_sub(1);
         loop {
@@ -1490,7 +1498,10 @@ impl AppCore {
                 }
             }
             let agents = self.snapshot().agents;
-            if let Err(error) = self.sync_sessions(&connection, &agents, generation).await {
+            if let Err(error) = self
+                .sync_sessions(&connection, &agents, generation, &mut catalog_cache)
+                .await
+            {
                 self.report(&error);
             }
             if let Err(error) = self.refresh_selected(&connection, generation, true).await {

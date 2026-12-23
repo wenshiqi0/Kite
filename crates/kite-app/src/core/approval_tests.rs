@@ -1483,7 +1483,7 @@ async fn catalog_sync_publishes_remote_removals_during_a_selection_operation() {
     let sync = || async {
         tokio::time::timeout(
             Duration::from_secs(2),
-            core.sync_sessions(&fixture.connection, &[], 0),
+            core.sync_sessions(&fixture.connection, &[], 0, &mut CatalogCache::default()),
         )
         .await
         .expect("catalog sync waited for the operation lock")
@@ -1589,9 +1589,14 @@ async fn a_slow_resume_binds_the_returned_pane_until_it_reports_the_same_thread(
 
     // The catalog sync that follows does not undo it, and its history is not a failure.
     let mut pane: Agent = serde_json::from_value(launching).unwrap();
-    core.sync_sessions(&fixture.connection, std::slice::from_ref(&pane), 0)
-        .await
-        .unwrap();
+    core.sync_sessions(
+        &fixture.connection,
+        std::slice::from_ref(&pane),
+        0,
+        &mut CatalogCache::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(core.snapshot().selected_agent.as_deref(), Some("slow"));
     core.refresh_selected(&fixture.connection, 0, false)
         .await
@@ -3122,9 +3127,14 @@ async fn same_key_waiter_exits_without_reconnecting_on_archive_and_delete() {
         s.selected_host = Some("pool-host".into());
         s.agents = agents.clone();
     });
-    core.sync_sessions(&fixture.connection, &agents, 0)
-        .await
-        .unwrap();
+    core.sync_sessions(
+        &fixture.connection,
+        &agents,
+        0,
+        &mut CatalogCache::default(),
+    )
+    .await
+    .unwrap();
     let sessions = core.snapshot().sessions;
     let archive_session_id = sessions
         .iter()

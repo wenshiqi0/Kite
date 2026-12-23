@@ -1,7 +1,8 @@
-//! The actual client reader crosses authenticated SSH, the Node allowlist,
-//! binary bridge frames and the bundled TypeScript projection. No model turn.
+//! Client reads cross authenticated SSH, the Node allowlist, binary bridge
+//! frames and the bundled TypeScript adapter. No model turn.
 #![cfg(target_os = "linux")]
 use super::*;
+use kite_agent::sessions::{CatalogCache, Repository};
 use kite_agent::{Role, composer, history};
 use kite_ssh::{AuthRegistry, Session as Ssh, Target};
 use kite_terminal::api::AgentSession;
@@ -11,12 +12,14 @@ use russh::{
     server::{self, Auth, Msg, Session as ServerSession},
 };
 use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
 use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
 
 struct Remote {
     root: PathBuf,
     legacy: bool,
     commands: HashMap<ChannelId, (String, Vec<u8>)>,
+    catalog_size: Arc<AtomicUsize>,
 }
 impl server::Handler for Remote {
     type Error = russh::Error;
@@ -84,6 +87,10 @@ impl server::Handler for Remote {
         stdin.shutdown().await.unwrap();
         drop(stdin);
         let output = child.wait_with_output().await.unwrap();
+        if command.ends_with("catalog-read") {
+            self.catalog_size
+                .store(output.stdout.len(), Ordering::Relaxed);
+        }
         if !output.stdout.is_empty() {
             session.data(channel, output.stdout)?;
         }
@@ -100,6 +107,7 @@ struct Fixture {
     ssh: Ssh,
     node: tokio::task::JoinHandle<Result<()>>,
     remote: tokio::task::JoinHandle<()>,
+    catalog_size: Arc<AtomicUsize>,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -177,6 +185,8 @@ if method=='status':
         result.pop('historyProjectionApi',None)
         result.pop('historyNativeApi',None)
     print(json.dumps(result));sys.exit(0)
+while block:=sys.stdin.buffer.read(65536):
+    s.sendall(struct.pack('>BI',0,len(block))+block)
 s.sendall(b'\x04\0\0\0\0')
 def read(n):
     data=b''
@@ -214,12 +224,15 @@ while True:
             username: "owned".into(),
         };
         let home = root.path().to_path_buf();
+        let catalog_size = Arc::new(AtomicUsize::new(0));
+        let server_size = catalog_size.clone();
         let remote = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let handler = Remote {
                 root: home,
                 legacy,
                 commands: HashMap::new(),
+                catalog_size: server_size,
             };
             let session = server::run_stream(server_config, socket, handler)
                 .await
@@ -234,6 +247,7 @@ while True:
             ssh,
             node,
             remote,
+            catalog_size,
         }
     }
     fn history(&self, provider: &str, records: &[Value]) -> (AgentSession, PathBuf) {
@@ -265,6 +279,46 @@ while True:
             path,
         )
     }
+}
+
+#[tokio::test]
+async fn catalog_poll_crosses_ssh_and_observes_concurrent_session_changes() {
+    let fixture = Fixture::new(false).await;
+    let repository = Repository::new(&fixture.ssh);
+    let first_id = "a".repeat(32);
+    let second_id = "b".repeat(32);
+    repository
+        .create(first_id.clone(), "claude".into(), "First".into(), None)
+        .await
+        .unwrap();
+    let mut cache = CatalogCache::default();
+    let first = repository.observe_cached(&[], &mut cache).await.unwrap();
+    let unchanged = repository.observe_cached(&[], &mut cache).await.unwrap();
+    assert_eq!(unchanged.sessions, first.sessions);
+    assert!((1..100).contains(&fixture.catalog_size.load(Ordering::Relaxed)));
+
+    let (created, archived) = tokio::join!(
+        repository.create(second_id.clone(), "codex".into(), "Second".into(), None),
+        repository.archive(&first_id, true),
+    );
+    created.unwrap();
+    archived.unwrap();
+    let current = repository.observe_cached(&[], &mut cache).await.unwrap();
+    assert!(fixture.catalog_size.load(Ordering::Relaxed) > 100);
+    assert_eq!(current.revision, first.revision + 2);
+    assert_eq!(current.sessions.len(), 2);
+    assert!(
+        current
+            .sessions
+            .iter()
+            .any(|r| r.id == first_id && r.archived)
+    );
+    assert!(
+        current
+            .sessions
+            .iter()
+            .any(|r| r.id == second_id && !r.archived)
+    );
 }
 
 #[tokio::test]

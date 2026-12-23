@@ -6,7 +6,7 @@ use crate::{
 use kite_ssh::Session;
 use kite_terminal::api::{Agent, AgentSession};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{io::Read, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -255,6 +255,103 @@ pub struct Catalog {
     pub sessions: Vec<Record>,
 }
 
+const CATALOG_READ_HEADER: &[u8] = b"kite-catalog-v1\n";
+const MAX_CATALOG_RESPONSE: usize = 4 * 1024 * 1024;
+
+// Keep protocol 6 hosts usable without adding a Node flag. Only strip the
+// final numeric timestamp from the known JSON form. Other forms, or hosts
+// without the required utilities, return the original JSON.
+const CATALOG_READ_SCRIPT: &str = r#"known=$1
+shift
+catalog=$("$@") || exit $?
+plain() {
+    printf '%s\n' "$catalog"
+    exit 0
+}
+ending=$(printf '%s' "$catalog" | tail -c 40) || plain
+suffix=${ending##*,\"now_ms\":}
+now_ms=${suffix%\}}
+case "$now_ms" in ''|*[!0-9]*) plain ;; esac
+[ "$suffix" = "$now_ms}" ] || plain
+stable=${catalog%,\"now_ms\":*}
+[ "$stable" != "$catalog" ] || plain
+
+if command -v sha256sum >/dev/null 2>&1; then
+    digest=$(printf '%s' "$stable" | sha256sum) || plain
+elif command -v shasum >/dev/null 2>&1; then
+    digest=$(printf '%s' "$stable" | shasum -a 256) || plain
+else
+    plain
+fi
+stamp=${digest%% *}
+[ "${#stamp}" -eq 64 ] || plain
+if [ "$stamp" = "$known" ]; then
+    printf 'kite-catalog-v1\n%s\n%s\n' "$stamp" "$now_ms"
+else
+    command -v gzip >/dev/null 2>&1 || plain
+    printf 'kite-catalog-v1\n%s\n%s\n' "$stamp" "$now_ms"
+    printf '%s\n' "$catalog" | gzip -1 -c
+fi
+"#;
+
+/// The last complete read on one connection. Local updates to the session book
+/// and partial write receipts cannot become the basis for a conditional read.
+#[derive(Default)]
+pub struct CatalogCache {
+    snapshot: Option<(String, Catalog)>,
+}
+
+impl CatalogCache {
+    fn stamp(&self) -> &str {
+        self.snapshot.as_ref().map_or("", |(stamp, _)| stamp)
+    }
+
+    fn decode(&mut self, output: &[u8]) -> Result<Catalog, Error> {
+        let Some(response) = output.strip_prefix(CATALOG_READ_HEADER) else {
+            self.snapshot = None;
+            return Ok(serde_json::from_slice(output)?);
+        };
+        let mut parts = response.splitn(3, |byte| *byte == b'\n');
+        let stamp = parts
+            .next()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .filter(|stamp| stamp.len() == 64 && stamp.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(Error::Invalid("session catalog stamp"))?;
+        let now_ms = parts
+            .next()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|timestamp| timestamp.parse::<i64>().ok())
+            .ok_or(Error::Invalid("session catalog timestamp"))?;
+        let body = parts.next().ok_or(Error::Invalid("session catalog body"))?;
+        if body.is_empty() {
+            let (_, snapshot) = self
+                .snapshot
+                .as_ref()
+                .filter(|(known, _)| known == stamp)
+                .ok_or(Error::Invalid(
+                    "session catalog response without a matching snapshot",
+                ))?;
+            return Ok(Catalog {
+                now_ms,
+                ..snapshot.clone()
+            });
+        }
+        let mut json = Vec::new();
+        flate2::read::GzDecoder::new(body)
+            .take(MAX_CATALOG_RESPONSE as u64 + 1)
+            .read_to_end(&mut json)?;
+        if json.len() > MAX_CATALOG_RESPONSE {
+            return Err(Error::Invalid("session catalog response too large"));
+        }
+        let catalog: Catalog = serde_json::from_slice(&json)?;
+        if catalog.now_ms != now_ms {
+            return Err(Error::Invalid("session catalog timestamp mismatch"));
+        }
+        self.snapshot = Some((stamp.to_owned(), catalog.clone()));
+        Ok(catalog)
+    }
+}
+
 pub struct Repository<'a> {
     ssh: &'a Session,
 }
@@ -263,21 +360,39 @@ impl<'a> Repository<'a> {
         Self { ssh }
     }
     pub async fn read(&self) -> Result<Catalog, Error> {
-        let output = self
-            .ssh
-            .exec(&composer::helper_command("catalog-read"), &[])
-            .await?;
+        self.read_cached(&mut CatalogCache::default()).await
+    }
+    async fn read_cached(&self, cache: &mut CatalogCache) -> Result<Catalog, Error> {
+        let command = format!(
+            "/bin/sh -c {} kite-catalog {} {}",
+            composer::quote(CATALOG_READ_SCRIPT),
+            composer::quote(cache.stamp()),
+            composer::helper_command("catalog-read")
+        );
+        let output = self.ssh.exec(&command, &[]).await?;
         if output.exit_status != Some(0) {
             return Err(Error::Remote("session catalog unavailable".into()));
         }
-        Ok(serde_json::from_slice(&output.stdout)?)
+        let result = cache.decode(&output.stdout);
+        if result.is_err() {
+            cache.snapshot = None;
+        }
+        result
     }
     pub async fn change<T>(
         &self,
+        change: impl FnMut(&mut Vec<Record>, i64) -> Result<T, Error>,
+    ) -> Result<(Catalog, T), Error> {
+        self.change_cached(&mut CatalogCache::default(), change)
+            .await
+    }
+    async fn change_cached<T>(
+        &self,
+        cache: &mut CatalogCache,
         mut change: impl FnMut(&mut Vec<Record>, i64) -> Result<T, Error>,
     ) -> Result<(Catalog, T), Error> {
         for _ in 0..4 {
-            let mut catalog = self.read().await?;
+            let mut catalog = self.read_cached(cache).await?;
             let original = catalog.sessions.clone();
             let value = change(&mut catalog.sessions, catalog.now_ms)?;
             if original == catalog.sessions {
@@ -306,7 +421,15 @@ impl<'a> Repository<'a> {
         Err(Error::Conflict)
     }
     pub async fn observe(&self, agents: &[Agent]) -> Result<Catalog, Error> {
-        self.change(|records, now| {
+        self.observe_cached(agents, &mut CatalogCache::default())
+            .await
+    }
+    pub async fn observe_cached(
+        &self,
+        agents: &[Agent],
+        cache: &mut CatalogCache,
+    ) -> Result<Catalog, Error> {
+        self.change_cached(cache, |records, now| {
             for agent in agents {
                 let Some(reference) = agent.agent_session.as_ref().filter(|r| {
                     crate::providers::registered(&r.agent)
@@ -568,6 +691,98 @@ pub struct OpenedSession {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    fn run_catalog_read(catalog: &str, stamp: &str) -> Vec<u8> {
+        let output = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                CATALOG_READ_SCRIPT,
+                "kite-catalog",
+                stamp,
+                "printf",
+                "%s\\n",
+                catalog,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        output.stdout
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_read_sends_small_unchanged_response_and_detects_same_revision_edits() {
+        let mut cache = CatalogCache::default();
+        let record = Record::draft(
+            "saved".into(),
+            "codex".into(),
+            "\"now_ms\": 0".into(),
+            None,
+            1,
+        );
+        let records = serde_json::to_string(std::slice::from_ref(&record)).unwrap();
+        let read = |revision, timestamp, sessions: &str, stamp: &str| {
+            run_catalog_read(
+                &format!(
+                    r#"{{"version":1,"revision":{revision},"sessions":{sessions},"now_ms":{timestamp}}}"#
+                ),
+                stamp,
+            )
+        };
+        let initial = read(7, 100, &records, "");
+        assert!(initial.starts_with(CATALOG_READ_HEADER));
+        assert_eq!(
+            cache.decode(&initial).unwrap().sessions,
+            vec![record.clone()]
+        );
+
+        let stable = read(7, 200, &records, cache.stamp());
+        assert!(stable.len() < 100);
+        let current = cache.decode(&stable).unwrap();
+        assert_eq!(current.sessions, vec![record.clone()]);
+        assert_eq!(current.now_ms, 200);
+        assert!(CatalogCache::default().decode(&stable).is_err());
+
+        let archived = Record {
+            archived: true,
+            ..record
+        };
+        let records = serde_json::to_string(std::slice::from_ref(&archived)).unwrap();
+        let next = read(8, 300, &records, cache.stamp());
+        assert_eq!(cache.decode(&next).unwrap().sessions, vec![archived]);
+
+        // A deletion marker can hide a record before the disk revision advances.
+        let deleted = read(8, 400, "[]", cache.stamp());
+        let current = cache.decode(&deleted).unwrap();
+        assert!(current.sessions.is_empty());
+        assert_eq!(current.revision, 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_read_preserves_a_host_response_with_a_different_json_layout() {
+        let catalog = r#"{"revision":7,"sessions":[],"now_ms":100,"extension":true}"#;
+        let output = run_catalog_read(catalog, "");
+        assert_eq!(output, format!("{catalog}\n").as_bytes());
+        let decoded = CatalogCache::default().decode(&output).unwrap();
+        assert_eq!(decoded.now_ms, 100);
+    }
+
+    #[test]
+    fn compressed_catalog_read_preserves_the_original_response_limit() {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(&vec![b' '; MAX_CATALOG_RESPONSE + 1])
+            .unwrap();
+        let mut response = format!("kite-catalog-v1\n{}\n100\n", "0".repeat(64)).into_bytes();
+        response.extend(encoder.finish().unwrap());
+        assert!(matches!(
+            CatalogCache::default().decode(&response),
+            Err(Error::Invalid("session catalog response too large"))
+        ));
+    }
+
     #[test]
     fn delegation_round_trips_and_older_records_remain_top_level() {
         use super::*;
