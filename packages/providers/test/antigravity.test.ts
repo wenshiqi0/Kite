@@ -209,7 +209,12 @@ test("Antigravity waits for the native prompt result without a turn deadline", a
   try {
     await agy.initialize();
     await agy.run([{ type: "text", text: "continue" }], agy.currentModel, agy.currentEffort);
-    expect(call.mock.calls.find(([method]) => method === "session/new")?.[2]).toBe(20_000);
+    // The handshake has already used part of the initialization budget.
+    const sessionTimeout = Number(
+      call.mock.calls.find(([method]) => method === "session/new")?.[2],
+    );
+    expect(sessionTimeout).toBeGreaterThan(50_000);
+    expect(sessionTimeout).toBeLessThanOrEqual(60_000);
     expect(call.mock.calls.find(([method]) => method === "session/prompt")?.[2]).toBeNull();
   } finally {
     call.mockRestore();

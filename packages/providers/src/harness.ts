@@ -56,6 +56,7 @@ import {
 } from "./harness-recovery";
 import { historyRows } from "./managed-history";
 import { connectNative, waitForAdapterExit } from "./native";
+import { ANTIGRAVITY_INITIALIZATION_TIMEOUT_MS } from "./native/antigravity";
 export const HARNESS_STARTUP_TIMEOUT_EXIT = 124;
 const resolveExecutable = (name: string) => Bun.which(name, { PATH: process.env.PATH ?? "" });
 export const harnessRoot = () => {
@@ -595,7 +596,10 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
   });
   closeSync(log);
   child.unref();
-  const deadline = performance.now() + 30_000;
+  // Leave time for the owner to start and relay the provider's timeout after cleanup.
+  const startupTimeoutMs =
+    record.provider === "antigravity" ? ANTIGRAVITY_INITIALIZATION_TIMEOUT_MS + 10_000 : 30_000;
+  const deadline = performance.now() + startupTimeoutMs;
   while (performance.now() < deadline) {
     if (child.exitCode === HARNESS_STARTUP_TIMEOUT_EXIT) break;
     check(

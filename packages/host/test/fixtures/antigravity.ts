@@ -244,6 +244,9 @@ for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
     case "session/resume":
     case "session/new":
       if (value.method === "session/new" && !(await ensureBooted(value.id, p.cwd))) break;
+      if (value.method === "session/new" && process.env.KITE_FIXTURE_AGY_SESSION_NEW_DELAY_MS) {
+        await Bun.sleep(Number(process.env.KITE_FIXTURE_AGY_SESSION_NEW_DELAY_MS));
+      }
       appendFileSync(sessionTrace, `${JSON.stringify({ method: value.method, params: p })}\n`);
       sid = value.method === "session/resume" ? string(p.sessionId) : crypto.randomUUID();
       reply(value.id, {

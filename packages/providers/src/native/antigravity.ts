@@ -18,6 +18,7 @@ import {
   UUID,
 } from "@kite/protocol";
 import { sleep } from "@kite/runtime";
+import { RpcTimeoutError } from "@kite/runtime/rpc";
 import { optionalObject } from "@kite/runtime/socket";
 import {
   type AntigravityCatalogSnapshot,
@@ -41,6 +42,7 @@ import {
 import { permissionValues } from "../permissions";
 import { AcpAdapter, sanitizedProxyEnv } from "./acp";
 
+export const ANTIGRAVITY_INITIALIZATION_TIMEOUT_MS = 60_000;
 const SESSION_LIST_TIMEOUT_MS = 20_000;
 const USAGE_TIMEOUT_MS = 20_000;
 const SKIP_PERMISSIONS = "--dangerously-skip-permissions";
@@ -660,6 +662,12 @@ export class Antigravity extends AcpAdapter {
   }
 
   async initialize(): Promise<this> {
+    const deadline = performance.now() + ANTIGRAVITY_INITIALIZATION_TIMEOUT_MS;
+    const remainingTime = () => {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new RpcTimeoutError();
+      return remaining;
+    };
     try {
       this.checkCancellation();
       this.session = "";
@@ -709,7 +717,7 @@ export class Antigravity extends AcpAdapter {
             ...(sessionId ? { sessionId } : {}),
             ...(meta ? { _meta: meta } : {}),
           }),
-          20_000,
+          remainingTime(),
         ),
       );
       this.checkCancellation();
@@ -721,7 +729,7 @@ export class Antigravity extends AcpAdapter {
       const preferred = RUNTIME_DEFAULTS.providers.antigravity;
       if (method === "session/new" && preferred) {
         if (this.setting("model")?.options.some((option) => option.value === preferred.model)) {
-          await this.select("model", preferred.model);
+          await this.select("model", preferred.model, remainingTime());
           this.checkCancellation();
           if (
             preferred.effort &&
@@ -729,7 +737,7 @@ export class Antigravity extends AcpAdapter {
               (option) => option.value === preferred.effort,
             )
           ) {
-            await this.select("thought_level", preferred.effort);
+            await this.select("thought_level", preferred.effort, remainingTime());
             this.checkCancellation();
           }
         }

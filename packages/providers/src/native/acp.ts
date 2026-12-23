@@ -495,14 +495,18 @@ export abstract class AcpAdapter implements NativeAdapter {
     this.config = array(value).map(object);
   }
   protected onUpdate(_update: ObjectValue, _sessionId: string): void {}
-  protected async select(configId: string, value: string): Promise<void> {
+  protected async select(configId: string, value: string, timeoutMs?: number): Promise<void> {
     if (this.config.find((row) => row.id === configId)?.currentValue === value) return;
     const reply = object(
-      await this.rpc.call("session/set_config_option", {
-        sessionId: this.session,
-        configId,
-        value,
-      }),
+      await this.rpc.call(
+        "session/set_config_option",
+        {
+          sessionId: this.session,
+          configId,
+          value,
+        },
+        timeoutMs,
+      ),
     );
     this.readConfig(reply.configOptions);
   }

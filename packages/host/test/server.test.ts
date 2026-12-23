@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { array, check, type Json, json, object, parse, string } from "@kite/protocol";
+import { newHarnessThread } from "@kite/providers/harness";
 import {
   bounded,
   lines,
@@ -1160,6 +1161,37 @@ test("a native startup timeout reaches the session-open caller", async () => {
   expect(deleted.code, deleted.stderr.toString()).toBe(0);
   expect(object(parse(deleted.stdout.toString())).sessions).toEqual([]);
 }, 25_000);
+test("Antigravity can open a session when the provider takes longer than 30 seconds", async () => {
+  const home = fresh(),
+    id = "a".repeat(32),
+    thread = newHarnessThread(id),
+    stateFile = join(home, "harnesses", thread, "state.json");
+  try {
+    const opened = await command(
+      home,
+      ["session-create-open", "--terminal-path", "none"],
+      JSON.stringify({ id, provider: "antigravity", cwd: home }),
+      {
+        KITE_ENABLE_ANTIGRAVITY: "1",
+        KITE_FIXTURE_AGY_SIGNED_IN: "1",
+        KITE_FIXTURE_AGY_SESSION_NEW_DELAY_MS: "31000",
+        KITE_ANTIGRAVITY_COMMAND: JSON.stringify([
+          process.execPath,
+          resolve("packages/host/test/fixtures/antigravity.ts"),
+        ]),
+      },
+    );
+    expect(opened.code, opened.stderr.toString()).toBe(0);
+    const agent = object(object(parse(opened.stdout.toString())).agent);
+    expect(agent.agent_session).toMatchObject({ agent: "antigravity", value: thread });
+  } finally {
+    if (existsSync(stateFile)) {
+      const state = object(parse(readFileSync(stateFile, "utf8")));
+      const pid = Number(state.pid);
+      if (pid > 1 && startTicks(pid) === state.start_ticks) process.kill(pid, "SIGTERM");
+    }
+  }
+}, 45_000);
 test("Antigravity discovery stays passive and authenticated opens restore the same conversation", async () => {
   const home = fresh(),
     id = "a".repeat(32);
