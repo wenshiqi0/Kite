@@ -163,6 +163,7 @@ export function displayLine(
   start: number,
   limit: number,
   cwd = "",
+  toolDetailsProvider?: string,
 ): SourceLine {
   const reader = typeof source === "number" ? new HistoryReader(source) : source;
   const prefix = reader.prefix(start).toString();
@@ -171,7 +172,7 @@ export function displayLine(
       prefix,
     )
   )
-    return contentLine(reader, start, limit, cwd);
+    return contentLine(reader, start, limit, cwd, toolDetailsProvider);
   const row = sourceLine(reader, start, Math.ceil(MAX_FILE / 3) * 4 + limit, true);
   if (!row.complete) return { ...row, text: null };
   if (row.text === null) {
@@ -219,7 +220,7 @@ export function displayLine(
     payload.type = "image_generation_call";
     payload.id = payload.call_id;
   } else if (record.type !== "response_item" || payload.type !== "image_generation_call")
-    return contentLine(reader, start, limit, cwd);
+    return contentLine(reader, start, limit, cwd, toolDetailsProvider);
   const encoded = payload.result;
   delete payload.result;
   delete payload.encrypted_content;
@@ -281,7 +282,13 @@ function liveMessage(
   return undefined;
 }
 
-function contentLine(reader: HistoryReader, start: number, limit: number, cwd: string): SourceLine {
+function contentLine(
+  reader: HistoryReader,
+  start: number,
+  limit: number,
+  cwd: string,
+  toolDetailsProvider?: string,
+): SourceLine {
   const row = sourceLine(reader, start, 40 * 1024 * 1024, true);
   if (!row.complete) return { ...row, text: null };
   // Keep controls/oversized input scanning bounded even when media is too large.
@@ -301,6 +308,13 @@ function contentLine(reader: HistoryReader, start: number, limit: number, cwd: s
     if (Array.isArray(payload.content) || typeof payload.content === "string")
       payload.content = projectContent(payload.content, cwd);
     if (Array.isArray(payload.output)) payload.output = projectContent(payload.output, cwd);
+    if (toolDetailsProvider) {
+      try {
+        record = deferToolDetails(record, toolDetailsProvider);
+      } catch {
+        // Keep the original tool data if storing an attachment fails.
+      }
+    }
     const text = JSON.stringify(record);
     return { ...row, text: Buffer.byteLength(text) <= limit ? text : null };
   } catch {
@@ -588,26 +602,31 @@ function deferToolOutput(tool: ObjectValue, field: "output" | "content"): void {
   tool[field] = blocks ? blocks.filter((block) => typeof block.text !== "string") : "";
 }
 
-function deferToolDetails(record: ObjectValue, provider: string): void {
+function deferToolDetails(record: ObjectValue, provider: string): ObjectValue {
   if (provider === "claude") {
-    const content = optionalObject(record.message).content;
-    if (!Array.isArray(content)) return;
-    for (const entry of content) {
-      const block = optionalObject(entry);
+    const message = optionalObject(record.message);
+    if (!Array.isArray(message.content)) return record;
+    const content = message.content.map((entry) => {
+      const block = { ...optionalObject(entry) };
       if (block.type === "tool_use") deferToolInput(block, provider);
-      if (block.type === "tool_result") deferToolOutput(block, "content");
-    }
-    return;
+      else if (block.type === "tool_result") deferToolOutput(block, "content");
+      else return entry;
+      return block;
+    });
+    return { ...record, message: { ...message, content } };
   }
-  const tool = optionalObject(record.payload);
+  if (record.type !== "response_item") return record;
+  const tool = { ...optionalObject(record.payload) };
   if (["function_call", "custom_tool_call", "computer_call"].includes(optionalString(tool.type)))
     deferToolInput(tool, provider);
-  if (
+  else if (
     ["function_call_output", "custom_tool_call_output", "computer_call_output"].includes(
       optionalString(tool.type),
     )
   )
     deferToolOutput(tool, "output");
+  else return record;
+  return { ...record, payload: tool };
 }
 
 export async function historyProjection(
@@ -659,11 +678,12 @@ export async function historyProjection(
     let total = 0;
     let joined = false;
     let limited = false;
+    const toolDetailsProvider = lazyToolDetails ? provider : undefined;
     function* records(): Generator<SourceLine> {
       if (after) {
         let pos = boundary;
         while (pos < info.size) {
-          const row = displayLine(reader, pos, transport, cwd);
+          const row = displayLine(reader, pos, transport, cwd, toolDetailsProvider);
           if (!row.complete) break;
           yield row;
           pos = row.end;
@@ -674,7 +694,7 @@ export async function historyProjection(
             joined = true;
             break;
           }
-          const row = displayLine(reader, start, transport, cwd);
+          const row = displayLine(reader, start, transport, cwd, toolDetailsProvider);
           if (row.complete && row.end === end) yield row;
         }
       }
@@ -695,14 +715,6 @@ export async function historyProjection(
         if (!displayRecord(r, provider)) continue;
       } catch {
         continue;
-      }
-      if (lazyToolDetails) {
-        try {
-          deferToolDetails(r, provider);
-        } catch {
-          // If the attachment cannot be retained, deliver the original tool data.
-          r = object(parse(row.text));
-        }
       }
       const text = `${JSON.stringify({ ...r, _kite_offset: start })}\n`;
       const bytes = Buffer.byteLength(text);

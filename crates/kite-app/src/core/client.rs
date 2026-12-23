@@ -543,7 +543,8 @@ impl ClientCore {
             return Ok(());
         }
         self.base.host(host)?;
-        if let Some(old) = current.and_then(|id| lock(&self.runtimes).get(&id).cloned()) {
+        let old = current.and_then(|id| lock(&self.runtimes).get(&id).cloned());
+        if let Some(old) = &old {
             old.stop_desktop().await?;
         }
         {
@@ -557,10 +558,13 @@ impl ClientCore {
         }
         let runtime = self.runtime(host)?;
         lock(&self.state).selected = Some(host.to_owned());
+        if let Some(old) = old {
+            old.cancel_selected_history_source();
+        }
         self.publish();
         if runtime.connection().is_ok() {
             dispatch(async move {
-                runtime.ensure_history_source(runtime.generation.load(Ordering::SeqCst));
+                runtime.restart_history_source(runtime.generation.load(Ordering::SeqCst));
                 Ok(())
             })
             .await?;

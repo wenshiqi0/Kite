@@ -46,7 +46,7 @@ public sealed class ChatItemControl : ContentControl
                         var inputId = tool.Text("arguments_file_id");
                         var outputId = tool.Text("output_file_id");
                         if (inputId.Length > 0 || outputId.Length > 0)
-                            expander.Content = Ui.Label("正在读取工具详情…", 12, Ui.Muted);
+                            expander.Content = Ui.Label(Strings.ToolDetailsLoading, 12, Ui.Muted);
                         var input = inputId.Length == 0 ? tool.Text("arguments") : await Load(inputId);
                         var output = outputId.Length == 0 ? tool.Text("output") : await Load(outputId);
                         expander.Content = new TextBox { Text = input + "\n" + output, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, MaxHeight = 380, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, FontFamily = new FontFamily("Cascadia Mono, Consolas") };
@@ -54,7 +54,7 @@ public sealed class ChatItemControl : ContentControl
                     }
                     catch
                     {
-                        expander.Content = Ui.Label("工具详情读取失败。收起后可重试。", 12, Ui.Muted);
+                        expander.Content = Ui.Label(Strings.ToolDetailsLoadFailed, 12, Ui.Muted);
                     }
                     finally { loading = false; }
                 };

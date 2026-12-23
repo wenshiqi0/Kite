@@ -1768,7 +1768,7 @@ impl AppCore {
                 if let Some(runtime) = &runtime {
                     live.apply_response(runtime);
                 } else {
-                    live.response_activity = activity;
+                    live.set_response_activity(activity);
                 }
                 live.apply_streamed(streamed);
                 if lock(&self.paused_processes).get(&base) == observed_token.as_ref() {
@@ -2928,7 +2928,7 @@ impl AppCore {
             let attachments: Vec<_> = files.iter().map(|u| u.attachment.clone()).collect();
             let blocks = composer::prompt_blocks(&text, &attachments, &skills);
             core.update_live(&conversation, |live| {
-                live.response_activity = ResponseActivity::Sending;
+                live.set_response_activity(ResponseActivity::Sending);
                 live.composer.failure_item_id = None;
             });
             if !core
@@ -2977,11 +2977,11 @@ impl AppCore {
                 if let Some(runtime) = &runtime {
                     live.apply_response(runtime);
                 } else {
-                    live.response_activity = if result.is_ok() {
+                    live.set_response_activity(if result.is_ok() {
                         ResponseActivity::Thinking
                     } else {
                         ResponseActivity::Failed
-                    };
+                    });
                 }
             });
             if core.generation.load(Ordering::SeqCst) != generation {

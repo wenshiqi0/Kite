@@ -1059,12 +1059,17 @@ impl AppCore {
         )
         .await;
         if self.generation.load(Ordering::SeqCst) == generation
+            && self.observer.history_visible()
             && self.selected().as_ref() == Some(key)
         {
             self.present_history(key, &history);
             self.record_history(c, key).await?;
         }
         Ok(())
+    }
+    pub(super) fn restart_history_source(&self, generation: u64) {
+        self.cancel_selected_history_source();
+        self.ensure_history_source(generation);
     }
     /// History must not wait behind model discovery, terminal reads or quota RPCs.
     pub(super) fn ensure_history_source(&self, generation: u64) {
@@ -1112,17 +1117,7 @@ impl AppCore {
                         core.report(&error);
                     }
                     let needs_quick_refresh = core
-                        .read_live(&key, |live| {
-                            !live.available
-                                || live.launching.is_some()
-                                || matches!(
-                                    live.response_activity,
-                                    ResponseActivity::Sending
-                                        | ResponseActivity::Thinking
-                                        | ResponseActivity::Tool
-                                        | ResponseActivity::Responding
-                                )
-                        })
+                        .read_live(&key, LiveSession::needs_quick_history)
                         .unwrap_or(false);
                     drop(core);
                     let minimum = started + Duration::from_secs(2);
@@ -1158,7 +1153,7 @@ impl AppCore {
             core.select(Some(ConversationKey::new(&host, &id)), |_| {});
             drop(_guard);
             if core.connection().is_ok() {
-                core.ensure_history_source(core.generation.load(Ordering::SeqCst));
+                core.restart_history_source(core.generation.load(Ordering::SeqCst));
             }
             Ok(())
         })
