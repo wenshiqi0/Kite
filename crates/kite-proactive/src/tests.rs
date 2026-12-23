@@ -1,0 +1,186 @@
+use super::*;
+use serde_json::json;
+
+const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const NOW: i64 = 1_790_000_000;
+
+fn config() -> Config {
+    serde_json::from_value(json!({
+        "local_peer":"here", "idle_minutes":30,
+        "projects":{"app":{"repo_root":"/repo","base_ref":"main","scope":"Fix regressions",
+            "check":"cargo test", "finish":"Open a PR"}}
+    }))
+    .unwrap()
+}
+
+fn batch(rev: &str) -> Batch {
+    let mut b = Batch::default();
+    for key in ["outline:goal", "session:here:codex:id"] {
+        b.insert(Source {
+            key: key.into(),
+            project: "app".into(),
+            revision: rev.into(),
+            outline_id: key.starts_with("outline:").then(|| "doc".into()),
+        });
+    }
+    b
+}
+
+fn output() -> String {
+    format!(
+        "summary\n{PLAN_MARKER}{}",
+        json!([
+            {"source":"outline:goal","task":"Implement","verify":"Add tests","delay_minutes":10},
+            {"source":"session:here:codex:id","task":"Fix","verify":"Run tests","delay_minutes":0},
+        ])
+    )
+}
+
+fn seeded(c: &Config) -> Schedule {
+    let mut s = Schedule::default();
+    let b = batch("1");
+    assert!(b.new_goals(&s));
+    assert_eq!(b.accept(&b, &mut s, c, b.parse(&output()).unwrap(), NOW), 2);
+    assert!(!b.new_goals(&s));
+    s
+}
+
+#[test]
+fn config_defaults_to_review_and_rejects_missing_bounds() {
+    let mut cfg = config();
+    cfg.validate().unwrap();
+    assert_eq!(cfg.projects["app"].mode, Mode::Review);
+    cfg.projects.get_mut("app").unwrap().repo_root = "relative".into();
+    assert!(cfg.validate().is_err());
+    cfg = config();
+    cfg.idle_minutes = 0;
+    assert!(cfg.validate().is_err());
+    cfg = config();
+    cfg.projects.clear();
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn never_infer_permission_or_target_from_model_text() {
+    let b = batch("1");
+    assert!(b.parse(&format!("{PLAN_MARKER}[]")).unwrap().is_empty());
+    for bad in [
+        "unstructured report".into(),
+        format!("{}\nmore", output()),
+        output().replace("outline:goal", "outline:injected"),
+        output().replace("outline:goal", "session:here:codex:id"),
+        output().replace("\"task\":", "\"mode\":\"auto\",\"task\":"),
+        output().replace("\"task\":", "\"cwd\":\"/tmp\",\"task\":"),
+        output().replace("\"delay_minutes\":10", "\"delay_minutes\":1441"),
+        output().replace("Implement", "a\\nb"),
+    ] {
+        assert!(b.parse(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn deduplicates_across_restarts_and_rechecks_sources_after_sync() {
+    let cfg = config();
+    let b = batch("1");
+    let mut s: Schedule =
+        serde_json::from_slice(&serde_json::to_vec(&seeded(&cfg)).unwrap()).unwrap();
+    assert_eq!(
+        b.accept(&b, &mut s, &cfg, b.parse(&output()).unwrap(), NOW),
+        0
+    );
+    let different = batch("2");
+    assert!(different.new_goals(&s));
+    assert_eq!(
+        b.accept(&different, &mut s, &cfg, b.parse(&output()).unwrap(), NOW),
+        0
+    );
+    assert!(s.tasks.iter().all(|t| t.stage == Stage::Superseded));
+    assert!(different.new_goals(&s));
+    assert_eq!(
+        different.accept(
+            &different,
+            &mut s,
+            &cfg,
+            different.parse(&output()).unwrap(),
+            NOW
+        ),
+        2
+    );
+    // Incremental batches do not include every older session.
+    let empty = Batch::default();
+    empty.accept(&empty, &mut s, &cfg, vec![], NOW);
+    assert_eq!(s.tasks[2].stage, Stage::Superseded);
+    assert_eq!(s.tasks[3].stage, Stage::Scheduled);
+}
+
+#[test]
+fn defers_until_both_due_and_quiet_observes_despite_user_return() {
+    let cfg = config();
+    let mut s = seeded(&cfg);
+    assert_eq!(s.next(NOW, &cfg, Activity::Busy), Action::Busy);
+    assert_eq!(s.next(NOW, &cfg, Activity::Unknown), Action::Unknown);
+    assert_eq!(
+        s.next(NOW, &cfg, Activity::QuietSince(NOW - 10)),
+        Action::WaitUntil(NOW + 1790)
+    );
+    let quiet = Activity::QuietSince(NOW - 1800);
+    s.last_request_batch_update = NOW - 20;
+    assert_eq!(s.next(NOW, &cfg, quiet), Action::WaitUntil(NOW + 1780));
+    s.last_request_batch_update = NOW - 1800;
+    assert_eq!(s.next(NOW, &cfg, quiet), Action::Prepare(1));
+    s.tasks[1].stage = Stage::Preparing;
+    assert_eq!(s.next(NOW + 600, &cfg, Activity::Busy), Action::Observe(1));
+    s.tasks[1].stage = Stage::Starting;
+    assert_eq!(s.next(NOW + 600, &cfg, quiet), Action::Attention);
+    s.tasks[1].stage = Stage::SendingFinish;
+    assert_eq!(s.next(NOW + 600, &cfg, quiet), Action::Attention);
+    let id = s.tasks[1].id.clone();
+    s.decide(&id, None).unwrap();
+    assert_eq!(s.next(NOW, &cfg, quiet), Action::WaitUntil(NOW + 600));
+    assert_eq!(s.next(NOW + 600, &cfg, quiet), Action::Prepare(0));
+}
+
+#[test]
+fn approval_is_single_use_bound_to_revision_and_original_authorization() {
+    let mut cfg = config();
+    let mut s = seeded(&cfg);
+    let id = s.tasks[0].id.clone();
+    s.tasks[0].stage = Stage::Preparing;
+    s.tasks[0].base_sha = Some(BASE.into());
+    assert!(s.decide(&id, Some(HEAD)).is_err());
+    s.tasks[0].prepared(HEAD);
+    assert_eq!(s.tasks[0].stage, Stage::AwaitingApproval);
+    assert!(s.decide(&id, Some(BASE)).is_err());
+    s.decide(&id, Some(HEAD)).unwrap();
+    assert!(s.decide(&id, Some(HEAD)).is_err());
+    assert_eq!(
+        s.next(NOW, &cfg, Activity::QuietSince(0)),
+        Action::Finish(0)
+    );
+    cfg.projects.get_mut("app").unwrap().mode = Mode::Auto;
+    assert_eq!(
+        s.next(NOW, &cfg, Activity::QuietSince(0)),
+        Action::Attention
+    );
+}
+
+#[test]
+fn auto_requires_a_new_commit_and_rechecks_idle_before_finishing() {
+    let mut cfg = config();
+    cfg.projects.get_mut("app").unwrap().mode = Mode::Auto;
+    let mut s = seeded(&cfg);
+    for t in &mut s.tasks {
+        t.stage = Stage::Preparing;
+        t.base_sha = Some(BASE.into());
+    }
+    s.tasks[0].prepared(BASE);
+    assert_eq!(s.tasks[0].stage, Stage::Blocked);
+    s.tasks[1].prepared(HEAD);
+    assert_eq!(s.tasks[1].stage, Stage::Ready);
+    assert_eq!(s.next(NOW, &cfg, Activity::Busy), Action::Busy);
+    assert_eq!(
+        s.next(NOW, &cfg, Activity::QuietSince(0)),
+        Action::Finish(1)
+    );
+}

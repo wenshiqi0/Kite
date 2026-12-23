@@ -23,7 +23,10 @@ use super::{
     load_outline_mcp_config,
     schema::{format_unix_secs_utc, unix_now_secs},
 };
-use crate::{Result, SetupError, atomic_write, current_username, find_in_path, run_cmd, user_home};
+use crate::{
+    Result, SetupError, atomic_write, current_username, find_in_path, proactive::Planner, run_cmd,
+    user_home,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -201,6 +204,7 @@ def load_kite_metadata():
                         "cwd": s.get("cwd") or "",
                         "title": s.get("title") or "",
                         "kite_session_id": sid or "",
+                        "automated_or_archived": bool(s.get("delegation") or s.get("archived")),
                     }
         except Exception:
             pass
@@ -229,6 +233,7 @@ def load_kite_metadata():
                     "cwd": sd.get("cwd") or ks.get("cwd") or "",
                     "title": sd.get("title") or ks.get("title") or "",
                     "kite_session_id": kid,
+                    "automated_or_archived": bool(ks.get("delegation") or ks.get("archived")),
                 }
             except Exception:
                 pass
@@ -378,6 +383,7 @@ def parse_antigravity(kite_meta, stats):
             "updated_at": updated_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime)),
             "updated_unix": mtime,
             "turn_count": len(turns),
+            "has_user_request": not km.get("automated_or_archived") and any(t[0] == "user" for t in turns),
             "evidence_hints": extract_evidence_hints(raw_blob),
             "digest": digest,
         })
@@ -499,6 +505,7 @@ def parse_codex(kite_meta, stats):
             "updated_at": updated_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime)),
             "updated_unix": mtime,
             "turn_count": len(turns),
+            "has_user_request": "/archived_sessions/" not in path and not km.get("automated_or_archived") and any(t[0] == "user" for t in turns),
             "evidence_hints": extract_evidence_hints(raw_blob),
             "digest": digest,
         })
@@ -593,6 +600,7 @@ def parse_claude(stats):
                 "updated_at": updated_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime)),
                 "updated_unix": mtime,
                 "turn_count": len(turns),
+                "has_user_request": any(t[0] == "user" for t in turns),
                 "evidence_hints": extract_evidence_hints(raw_blob),
                 "digest": digest,
             })
@@ -771,6 +779,8 @@ pub struct HarvestedSession {
     pub updated_unix: i64,
     pub turn_count: usize,
     #[serde(default)]
+    pub has_user_request: bool,
+    #[serde(default)]
     pub evidence_hints: Vec<String>,
     pub digest: String,
 }
@@ -906,6 +916,8 @@ pub struct AutoDreamRunReport {
     pub watermarks_advanced: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_log_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Value>,
 }
 
 pub fn default_auto_dream_config_path() -> Result<PathBuf> {
@@ -1700,13 +1712,23 @@ fn model_includes_effort_suffix(model: &str) -> bool {
         || lower.ends_with("-max")
 }
 
-fn invoke_consolidation_runner(cfg: &AutoDreamConfig, prompt_path: &Path) -> Result<String> {
+fn invoke_consolidation_runner(
+    cfg: &AutoDreamConfig,
+    prompt_path: &Path,
+    planning: bool,
+) -> Result<String> {
     let home = user_home()?;
     let extra_dirs = [home.join(".local/bin"), home.join(".cargo/bin")];
-    let pointer_prompt = format!(
+    let mut pointer_prompt = format!(
         "{AUTO_DREAM_SENTINEL}\nRead and execute the complete Kite Auto-Dream consolidation brief at `{}`. Use only `read_file` (to read the brief) and the `knowledge` MCP tools (`list_index`, `search`, `read`, `submit`, `deprecate`). Do not edit repository files or run destructive commands. Finish with a concise Markdown summary of actions taken.",
         prompt_path.display()
     );
+
+    if planning {
+        pointer_prompt.push_str(
+            " Follow the brief's final KITE_SCHEDULE_V1 output format after the summary.",
+        );
+    }
 
     match cfg.runner {
         AutoDreamRunner::Antigravity => {
@@ -1905,6 +1927,7 @@ pub fn run_auto_dream(opts: &AutoDreamRunOptions) -> Result<AutoDreamRunReport> 
             synced_index_docs: Vec::new(),
             watermarks_advanced: 0,
             run_log_path: None,
+            schedule: None,
         });
     }
 
@@ -1984,6 +2007,7 @@ pub fn run_auto_dream(opts: &AutoDreamRunOptions) -> Result<AutoDreamRunReport> 
             synced_index_docs: Vec::new(),
             watermarks_advanced: 0,
             run_log_path: None,
+            schedule: None,
         });
     }
 
@@ -2010,11 +2034,17 @@ pub fn run_auto_dream(opts: &AutoDreamRunOptions) -> Result<AutoDreamRunReport> 
     let pre_audit = analyze_dream(&cache, &dream_opts, now_unix);
     let pre_audit_actionable = count_actionable_dream_findings(&pre_audit);
 
-    // Gate 2: Activity gate (zero model tokens if no new substantive sessions & no Outline debt).
+    // A new verified goal can warrant a pass even with no recent sessions.
+    // Keep schedule errors independent from the existing memory workflow.
+    let planner = Planner::load(&state_dir, &selected, &cache);
+    let plan = planner.as_ref().ok().and_then(Option::as_ref);
+
+    // Gate 2: Activity gate (zero model tokens without new inputs or debt).
     if !opts.force
         && !opts.dry_run
         && selected.len() < cfg.min_sessions
         && pre_audit_actionable == 0
+        && !plan.is_some_and(|p| p.new_goals)
     {
         state.last_checked_at = Some(now_iso.clone());
         state.last_checked_unix = Some(now_unix);
@@ -2041,12 +2071,17 @@ pub fn run_auto_dream(opts: &AutoDreamRunOptions) -> Result<AutoDreamRunReport> 
             synced_index_docs: Vec::new(),
             watermarks_advanced: 0,
             run_log_path: None,
+            schedule: None,
         });
     }
 
     // Build bounded prompt brief (`0600`).
-    let prompt_markdown =
+    let mut prompt_markdown =
         build_auto_dream_prompt(now_unix, cfg.write_policy, &cache, &pre_audit, &selected);
+    let planning = plan.is_some_and(|p| !p.instructions.is_empty());
+    if let Some(p) = plan {
+        prompt_markdown.push_str(&p.instructions);
+    }
     let prompt_path = opts
         .prompt_out
         .clone()
@@ -2075,11 +2110,12 @@ pub fn run_auto_dream(opts: &AutoDreamRunOptions) -> Result<AutoDreamRunReport> 
             synced_index_docs: Vec::new(),
             watermarks_advanced: 0,
             run_log_path: None,
+            schedule: None,
         });
     }
 
     // Stage 2: Invoke headless consolidation runner.
-    let runner_output = match invoke_consolidation_runner(&cfg, &prompt_path) {
+    let mut runner_output = match invoke_consolidation_runner(&cfg, &prompt_path, planning) {
         Ok(text) => text,
         Err(err) => {
             state.last_checked_at = Some(now_iso.clone());
@@ -2108,6 +2144,7 @@ pub fn run_auto_dream(opts: &AutoDreamRunOptions) -> Result<AutoDreamRunReport> 
                 synced_index_docs: Vec::new(),
                 watermarks_advanced: 0,
                 run_log_path: None,
+                schedule: None,
             };
             let _ = write_run_log(&state_dir, now_unix, &fail_report);
             return Err(err);
@@ -2117,7 +2154,7 @@ pub fn run_auto_dream(opts: &AutoDreamRunOptions) -> Result<AutoDreamRunReport> 
     // Stage 3: Deterministic post-consolidation index sync (`[INDEX]` docs + local CJK cache).
     let post_dream = run_dream(&DreamOptions {
         config_override: opts.outline_config.clone(),
-        cache_path: Some(cache_path),
+        cache_path: Some(cache_path.clone()),
         project: None,
         repos: cfg.repos.iter().map(PathBuf::from).collect(),
         stale_state_days: DEFAULT_STALE_STATE_DAYS,
@@ -2159,6 +2196,29 @@ pub fn run_auto_dream(opts: &AutoDreamRunOptions) -> Result<AutoDreamRunReport> 
     state.total_sessions_processed += selected.len() as u64;
     save_auto_dream_state(&state_path, &state)?;
 
+    let schedule = match planner {
+        Ok(Some(plan)) => {
+            let result = plan.publish(
+                &state_dir,
+                &cache_path,
+                &selected,
+                &runner_output,
+                unix_now_secs(),
+            );
+            // Keep task descriptions out of the service journal.
+            if planning && let Some(offset) = runner_output.find(kite_proactive::PLAN_MARKER) {
+                runner_output.truncate(runner_output[..offset].trim_end().len());
+            }
+            Some(match result {
+                Ok(report) => report,
+                Err(SetupError::Schedule(_)) => json!({"outcome":"invalid_plan"}),
+                Err(_) => json!({"outcome":"schedule_write_failed"}),
+            })
+        }
+        Ok(None) => None,
+        Err(_) => Some(json!({"outcome":"schedule_config_error"})),
+    };
+
     let synced_index_docs: Vec<String> = post_dream
         .get("synced_index_docs")
         .and_then(Value::as_array)
@@ -2191,6 +2251,7 @@ pub fn run_auto_dream(opts: &AutoDreamRunOptions) -> Result<AutoDreamRunReport> 
         synced_index_docs,
         watermarks_advanced,
         run_log_path: None,
+        schedule,
     };
     let log_path = write_run_log(&state_dir, now_unix, &report)?;
     report.run_log_path = Some(log_path.display().to_string());
@@ -2262,6 +2323,7 @@ mod tests {
             updated_at: "2026-12-11T01:00:00Z".into(),
             updated_unix: ts,
             turn_count: 4,
+            has_user_request: true,
             evidence_hints: vec![],
             digest: "x".repeat(chars),
         };
@@ -2415,6 +2477,7 @@ mod tests {
             .iter()
             .find(|s| s.provider == "antigravity")
             .unwrap();
+        assert!(agy.has_user_request);
         assert_eq!(agy.project_hint, "mcap");
         assert!(agy.digest.contains("[REDACTED_GH_TOKEN]"));
         assert!(agy.digest.contains("[REDACTED_OUTLINE_KEY]"));
@@ -2427,6 +2490,7 @@ mod tests {
         );
 
         let codex = res.sessions.iter().find(|s| s.provider == "codex").unwrap();
+        assert!(!codex.has_user_request, "archived rollout is memory only");
         assert_eq!(codex.project_hint, "kite");
         assert!(codex.digest.contains("Bearer [REDACTED_TOKEN]"));
         assert!(!codex.digest.contains("supersecrettokenvalue"));
@@ -2520,6 +2584,7 @@ mod tests {
             updated_at: "2026-12-11T09:00:00Z".into(),
             updated_unix: 1_796_980_000,
             turn_count: 6,
+            has_user_request: true,
             evidence_hints: vec!["https://github.com/one2x-ai/mcap/pull/800".into()],
             digest: "[USER]\nDebug OOM\n\n[ASSISTANT]\nFixed leak.".into(),
         }];

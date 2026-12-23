@@ -1,6 +1,6 @@
 # RFC 0043：Auto-Dream 后的主动任务调度
 
-> 编号 0043 · 状态 已采纳 · 创建 2026-12-23
+> 编号 0043 · 状态 已实现 · 创建 2026-12-23
 > 相关 [RFC 0039](0039-shared-memory-v2.md)、[RFC 0033](0033-cross-provider-async-session-control.md)、[RFC 0040](0040-project-workspaces-and-display-slots.md)
 
 ## 背景
@@ -33,3 +33,7 @@ Outline Auto-Dream 归并跨机会话并同步共享知识。会话采集会跳�
 ## 待定问题
 
 后续可接入原生 Inbox 展示计划和审批。首版由部署器 CLI 提供查询与决策，实际工作会话可在现有 Kite 客户端检查。
+
+## 实施与验收
+
+操作入口见[配置和审批指南](../docs/proactive.md)。领域测试覆盖时间、来源、排期、配置与审批。CLI 测试以临时 HOME、真实 Git 仓库和本地命令替身验证两种来源、两档执行、撤回、复查、重启与回执丢失。运行 `cargo test --locked -p kite-proactive -p kite-setup` 可复现。此层验收不包含真实模型派发和线上部署。

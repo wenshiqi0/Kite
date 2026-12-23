@@ -65,6 +65,11 @@ USAGE:
         add <DIR> [--config <PATH>] [--acp-unit <PATH>]
         remove <DIR> [--config <PATH>] [--acp-unit <PATH>]
 
+  kite-setup proactive [status | tick [--dry-run] | install | uninstall] [--state-dir <PATH>]
+  kite-setup proactive approve <TASK> <COMMIT> | reject <TASK> [--state-dir <PATH>]
+      Inspect and advance the opt-in Auto-Dream schedule. Configure ~/.config/kite/proactive.json
+      (0600). Install enables the independent user timer. Approval pins the prepared revision.
+
   kite-setup outline deploy [OPTIONS]
       Install Docker + Tailscale HTTPS reverse proxy (if needed), generate .env &
       compose.yaml, pull & start PostgreSQL + Redis + Outline, and verify health:
@@ -463,6 +468,11 @@ fn run_cli(args: Vec<String>) -> Result<()> {
                     "unknown `kite-setup workspaces` subcommand: `{other}`"
                 ))),
             }
+        }
+        "proactive" => {
+            let report = kite_setup::proactive::cli(&args[1..])?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
         }
         "outline" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("--help");

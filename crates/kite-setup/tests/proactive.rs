@@ -1,0 +1,338 @@
+//! Exercise the installed CLI contract in a private HOME with no network,
+//! live model, host service or user catalog. Worktree and revisions are real.
+use kite_setup::{
+    atomic_write,
+    outline::{KnowledgeMetadata, format_knowledge_markdown_v2, utc_now_iso8601},
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    process::{Command, Output},
+};
+use tempfile::{TempDir, tempdir};
+
+struct Fixture(TempDir);
+impl Fixture {
+    fn new(mode: &str) -> Self {
+        let f = Self(tempdir().unwrap());
+        let home = f.0.path();
+        for bin in ["curl", "agy", "kite", "systemctl"] {
+            atomic_write(
+                &home.join(".local/bin").join(bin),
+                include_bytes!("fixtures/proactive.py"),
+                0o700,
+            )
+            .unwrap();
+        }
+        let cfg = json!({"local_peer":"local","activity_peers":["other"],"idle_minutes":15,
+            "projects":{"app":{"repo_root":home.join("app"),"base_ref":"main","scope":"Greeting",
+                "mode":mode,"finish":"FINAL_STEP","check":"test -f hello","finish_check":"test -s hello"}}});
+        atomic_write(
+            &home.join(".config/kite/proactive.json"),
+            cfg.to_string().as_bytes(),
+            0o600,
+        )
+        .unwrap();
+        let doc = format_knowledge_markdown_v2(
+            &KnowledgeMetadata {
+                id: "app-goal".into(),
+                kind: Some("project_state".into()),
+                status: "verified".into(),
+                project: "app".into(),
+                author: "test".into(),
+                tags: vec![],
+                updated_at: utc_now_iso8601(),
+                trigger: "Greeting milestone".into(),
+                summary: "Add hello".into(),
+                sources: vec!["README.md".into()],
+                code_refs: vec![],
+                supersedes: vec![],
+                superseded_by: None,
+                legacy: false,
+            },
+            "Add a greeting.",
+        );
+        fs::write(home.join("goal"), doc).unwrap();
+        f.scenario("quiet");
+        f
+    }
+
+    fn scenario(&self, value: &str) {
+        fs::write(self.0.path().join("scenario"), value).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let home = self.0.path();
+        Command::new(std::env::var_os("CARGO_BIN_EXE_kite-setup").unwrap())
+            .env_clear()
+            .env("HOME", home)
+            .env(
+                "PATH",
+                format!("{}/.local/bin:/usr/bin:/bin", home.display()),
+            )
+            .env("OUTLINE_URL", "https://outline.invalid")
+            .env("OUTLINE_API_KEY", "test")
+            .current_dir(home)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn plan(&self) {
+        let result = self.ok(&["outline", "auto-dream", "run"]);
+        assert_eq!(result["selected_sessions"], 0);
+        assert_eq!(result["pre_audit_actionable"], 0);
+        assert_eq!(result["schedule"]["added"], 1, "{result}");
+        assert_eq!(result["runner_output"], "Consolidated.");
+        assert_eq!(self.task()["stage"], "scheduled");
+    }
+
+    fn tick(&self) -> Value {
+        self.ok(&["proactive", "tick"])
+    }
+    fn task(&self) -> Value {
+        self.ok(&["proactive", "status"])["tasks"][0].clone()
+    }
+}
+
+#[test]
+fn review_waits_for_exact_commit_across_restarts_and_human_activity() {
+    let f = Fixture::new("review");
+    f.plan();
+    assert_eq!(
+        f.ok(&["outline", "auto-dream", "run"])["outcome"],
+        "skipped_cooldown"
+    );
+    for (scenario, action) in [
+        ("busy", "busy"),
+        ("recent", "wait_until"),
+        ("offline", "unknown"),
+    ] {
+        f.scenario(scenario);
+        assert_eq!(f.tick()["action"], action);
+    }
+    f.scenario("quiet");
+    assert_eq!(
+        f.ok(&["proactive", "tick", "--dry-run"])["action"],
+        "prepare"
+    );
+    assert!(!f.0.path().join("wt").exists());
+    f.scenario("return");
+    assert_eq!(f.tick()["stage"], "scheduled");
+    assert!(!f.0.path().join("sent-0").exists());
+    f.scenario("quiet");
+    assert_eq!(f.tick()["stage"], "preparing");
+    f.scenario("question");
+    assert_eq!(f.tick()["detail"], "waiting_question");
+    f.scenario("busy");
+    assert_eq!(f.tick()["stage"], "awaiting_approval");
+    f.scenario("quiet");
+    assert_eq!(f.tick()["action"], "attention");
+    assert!(!f.0.path().join("sent-1").exists());
+    let t = f.task();
+    let id = t["id"].as_str().unwrap();
+    let sha = t["revision"].as_str().unwrap();
+    assert!(
+        !f.run(&["proactive", "approve", id, t["base_sha"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    f.ok(&["proactive", "approve", id, sha]);
+    assert_eq!(f.tick()["stage"], "finishing");
+    assert_eq!(f.tick()["stage"], "completed");
+    assert_eq!(f.tick()["action"], "idle");
+    assert!(!f.0.path().join("app/hello").exists());
+    let schedule =
+        f.0.path()
+            .join(".local/state/kite/auto-dream/schedule.json");
+    assert_eq!(
+        fs::metadata(schedule).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn automatic_finish_is_still_gated_by_presence_and_proof() {
+    let f = Fixture::new("auto");
+    f.plan();
+    assert_eq!(f.tick()["stage"], "preparing");
+    assert_eq!(f.tick()["stage"], "ready");
+    f.scenario("busy");
+    assert_eq!(f.tick()["action"], "busy");
+    f.scenario("quiet");
+    assert_eq!(f.tick()["stage"], "finishing");
+    assert_eq!(f.tick()["stage"], "completed");
+    for failure in ["bad_check", "failed", "dirty"] {
+        let f = Fixture::new("auto");
+        f.plan();
+        f.tick();
+        f.scenario(failure);
+        if failure == "dirty" {
+            fs::write(f.0.path().join("wt/hello"), "manual edit").unwrap();
+        }
+        assert_eq!(f.tick()["stage"], "blocked");
+        assert_eq!(f.tick()["action"], "attention");
+        assert!(!f.0.path().join("sent-1").exists());
+    }
+}
+
+#[test]
+fn ambiguous_submit_never_replays_and_rejection_preserves_work() {
+    let f = Fixture::new("auto");
+    f.plan();
+    f.scenario("lost");
+    assert!(!f.run(&["proactive", "tick"]).status.success());
+    f.scenario("quiet");
+    assert_eq!(f.tick()["detail"], "delivery_unconfirmed");
+    assert_eq!(f.tick()["action"], "attention");
+    assert!(!f.0.path().join("sent-1").exists());
+    f.ok(&["proactive", "reject", f.task()["id"].as_str().unwrap()]);
+    assert_eq!(f.tick()["action"], "idle");
+    assert!(f.0.path().join("wt/hello").is_file());
+}
+
+#[test]
+fn no_enqueue_on_preview_error_bad_proposal_or_disabled_config() {
+    let f = Fixture::new("review");
+    assert_eq!(
+        f.ok(&["outline", "auto-dream", "run", "--dry-run"])["outcome"],
+        "dry_run"
+    );
+    assert_eq!(
+        f.ok(&["outline", "auto-dream", "run", "--harvest-only"])["outcome"],
+        "harvest_only"
+    );
+    f.scenario("sync_error");
+    assert!(!f.run(&["outline", "auto-dream", "run"]).status.success());
+    assert!(f.task().is_null());
+    f.scenario("invalid");
+    let report = f.ok(&["outline", "auto-dream", "run"]);
+    assert_eq!(report["outcome"], "completed");
+    assert_eq!(report["schedule"]["outcome"], "invalid_plan");
+    assert!(f.task().is_null());
+    let path = f.0.path().join(".config/kite/proactive.json");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!f.run(&["proactive", "tick"]).status.success());
+    fs::remove_file(path).unwrap();
+    assert_eq!(f.tick()["action"], "disabled");
+}
+
+#[test]
+fn recovers_confirmed_delivery_without_replaying_either_turn() {
+    let f = Fixture::new("auto");
+    f.plan();
+    for (running, done) in [("preparing", "ready"), ("finishing", "completed")] {
+        f.scenario("lost");
+        assert!(!f.run(&["proactive", "tick"]).status.success());
+        f.scenario("recover");
+        assert_eq!(f.tick()["stage"], running);
+        assert_eq!(f.tick()["stage"], done);
+    }
+    assert_eq!(f.tick()["action"], "idle");
+    assert!(!f.0.path().join("sent-2").exists());
+}
+
+#[test]
+fn changed_goal_or_commit_stops_dispatch_even_after_approval() {
+    for change in ["goal", "commit"] {
+        let f = Fixture::new("review");
+        f.plan();
+        f.tick();
+        f.tick();
+        let task = f.task();
+        f.ok(&[
+            "proactive",
+            "approve",
+            task["id"].as_str().unwrap(),
+            task["revision"].as_str().unwrap(),
+        ]);
+        if change == "goal" {
+            fs::write(f.0.path().join("goal"), "Goal withdrawn").unwrap();
+            assert_eq!(f.tick()["stage"], "superseded");
+        } else {
+            assert!(
+                Command::new("git")
+                    .env_clear()
+                    .env("HOME", f.0.path())
+                    .env("PATH", "/usr/bin:/bin")
+                    .current_dir(f.0.path().join("wt"))
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.org",
+                        "commit",
+                        "-qm",
+                        "new",
+                        "--allow-empty"
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(f.tick()["detail"], "workspace_changed_or_dirty");
+        }
+        assert!(!f.0.path().join("sent-1").exists());
+    }
+}
+
+#[test]
+fn incremental_human_request_is_an_independent_source() {
+    use std::time::{Duration, SystemTime};
+    let f = Fixture::new("review");
+    f.scenario("session");
+    let path =
+        f.0.path()
+            .join(".gemini/antigravity-cli/brain/request/.system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = fs::File::create(&path).unwrap();
+    use std::io::Write;
+    for row in [
+        json!({"source":"USER_EXPLICIT", "type":"USER_INPUT","content":"Finish https://github.com/wenshiqi0/app/pull/5"}),
+        json!({"type":"PLANNER_RESPONSE","content":"Still missing the greeting. ".repeat(10)}),
+    ] {
+        writeln!(file, "{row}").unwrap();
+    }
+    file.set_modified(SystemTime::now() - Duration::from_secs(1200))
+        .unwrap();
+    let result = f.ok(&["outline", "auto-dream", "run"]);
+    assert_eq!(result["selected_sessions"], 1);
+    assert_eq!(result["schedule"]["added"], 1);
+    assert!(
+        f.task()["source"]["key"]
+            .as_str()
+            .unwrap()
+            .ends_with(":antigravity:request")
+    );
+    assert_eq!(f.tick()["stage"], "preparing");
+    assert_eq!(f.tick()["stage"], "awaiting_approval");
+}
+
+#[test]
+fn installing_and_removing_the_tick_timer_leaves_dream_and_queue_intact() {
+    let f = Fixture::new("review");
+    f.plan();
+    let units = f.0.path().join(".config/systemd/user");
+    f.ok(&["proactive", "install"]);
+    let service = units.join("kite-proactive.service");
+    assert!(
+        fs::read_to_string(&service)
+            .unwrap()
+            .contains("proactive tick")
+    );
+    assert!(units.join("kite-proactive.timer").exists());
+    f.ok(&["proactive", "uninstall"]);
+    assert!(!service.exists());
+    assert_eq!(f.task()["stage"], "scheduled");
+}
