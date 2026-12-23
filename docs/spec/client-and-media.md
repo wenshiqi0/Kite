@@ -1,6 +1,6 @@
 # 客户端分界、通道与多端原生规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-14
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-24
 > 相关提案：[RFC 0001](../../rfcs/0001-architecture.md)、[RFC 0002](../../rfcs/0002-ios.md)、[RFC 0003](../../rfcs/0003-persistent-desktop.md)、[RFC 0004](../../rfcs/0004-chat-desktop-workspace.md)、[RFC 0005](../../rfcs/0005-mobile-operation-and-session-entry.md)、[RFC 0010](../../rfcs/0010-hybrid-input-and-clipboard.md)、[RFC 0011](../../rfcs/0011-compact-desktop-controls.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0016](../../rfcs/0016-desktop-audio.md)、[RFC 0027-mac](../../rfcs/0027-macos-client.md)、[RFC 0028-keychain](../../rfcs/0028-macos-keychain-access.md)、[RFC 0031](../../rfcs/0031-windows-client.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. Rust 与原生界面的职责边界
@@ -86,6 +86,7 @@
 
 - 包结构：`io.github.wenshiqi0.kite.{core, ui, data, media}`。
 - 文案在 `strings.xml`，敏感数据用 Android Keystore 加密存储。
+- Kotlin 绑定使用本次构建配置中首个 ABI 的 `libkite_ffi.so`。绑定生成任务须随构建 ABI 的配置变化重新选库。
 - 使用 `MediaCodec` + `SurfaceView` + 预分配 direct `ByteBuffer`；SSH 瞬断重连期间保留 `VideoSurface` 挂载以便 Rust 自动以只看模式恢复串流；后台在系统 PiP 中保留视频否则暂停；前台服务管理 SSH 生命周期，并妥善处理快速失败时先升前台再停止服务的顺序；提供默认网络状态事实，服务重建按 Rust 持久化意图恢复；支持通过 `register_push_channel` 注册 FCM 及无 GMS 的自建推送通道（`ntfy` / `unifiedpush`），内置零三方依赖的原生 `UnifiedPushReceiver` / `UnifiedPushConnector` 支持本机已安装 UnifiedPush distributor 发现、一键连接与进程冷唤醒收件（仅导航，零自动审批/发送）。
 
 ### 4.3 iOS（iPhone & iPad，RFC 0002）

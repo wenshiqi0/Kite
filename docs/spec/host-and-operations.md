@@ -1,6 +1,6 @@
 # 主机节点、资源预算与运维能力规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-20
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-24
 > 相关提案：[RFC 0014](../../rfcs/0014-linux-host-node.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0017](../../rfcs/0017-agent-notifications.md)、[RFC 0018](../../rfcs/0018-live-node-upgrade.md)、[RFC 0019](../../rfcs/0019-agent-docs-and-linux-desktop.md)、[RFC 0022](../../rfcs/0022-host-resources-and-agent-budget.md)、[RFC 0028-docker](../../rfcs/0028-docker-linux-host.md)、[RFC 0029](../../rfcs/0029-macos-host.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. 主机节点架构（Linux & macOS）
@@ -41,7 +41,9 @@
 
 - 独立轻量工具 crate（`crates/kite-telemetry`）在 Linux 上以零子进程方式直接读取内核 `/proc`、`/sys` 与 cgroup v2，统一采集电源工况（`power_profile`）、CPU 物理核数/逻辑线程数/频率/占用/负载、GPU 利用率/显存/温度/频率、温度与功耗传感器及内存/Agent 预算事实；Rust 管理 CPU 差分（cgroup 占比按逻辑线程数归一化）、热态调度惩罚、内存预警、共享预算与启动预留。
 - **Linux cgroup v2 写入与范围收编双端同一契约**：Rust `kite-node exec-harness`（单线程预 Tokio 路径，由 Node 默认与 ACP 探测按能力启用）负责受管/Codex 新建 owner 的启动准入、热 slice 快速校验 / D-Bus `SetUnitProperties`、transient scope 收编与原地 `execve`；`@kite/platform` 负责 `configure` / `set_limit`、`exec-agent`、`attachCoreTerminal`、账本核对与孤儿回收、OOM 诊断及非原生 `exec-harness` 回退。两端**必须**共享同一 v1 `budget.lock` / `budget.json` 账本与 `kite-agents.slice` 契约；所有非显式 `set_limit` 的启动准入与迁移路径在持 `budget.lock` 后**必须**以账本内现行权威预算（`limit_bytes` / `high_bytes`）为准，严禁以锁外过期准入快照反向抬高已被调低的内核硬上限。
-- `TelemetryRecorder` 以有界环形缓冲定点记录最近工况历史（默认 60s 采样、温度/CPU 突变 15s 补记、每 5 分钟惰性原子落盘至 `telemetry-history.json`，常驻内存 < 30 KiB），经 `resources` / `resources --history` 与 `status.telemetry` 暴露给前端与 CLI，资源同步独立于聊天通道。
+- `TelemetryRecorder` 以有界环形缓冲定点记录最近工况历史（默认 60s 采样、温度/CPU 突变 15s 补记、每 5 分钟惰性原子落盘至 `telemetry-history.json`，常驻内存 < 30 KiB），经 `resources`、`resources --summary`、`resources --history` 与 `status.telemetry` 暴露给前端与 CLI。资源同步独立于聊天通道。
+- **常驻资源摘要**。每台已连接主机默认每 10 秒读取一次资源状态。主机通告 `resourceSummaryApi=1` 时，定时读取使用 `resources --summary`，保留 CPU、内存、压力告警和选机所需的当前指标，省略历史采样点与进程明细。客户端合并摘要时保留已缓存的详情，迟到的完整响应不得用较旧的读数覆盖当前指标。旧节点沿用 `resources` 并继续按 10 秒间隔定时读取。
+- **资源详情**。打开主机资源详情时读取完整视图。Android 与 macOS 在该页打开期间默认每 5 秒刷新，离开页面后结束详情轮询。手动刷新、总控台主动刷新和预算操作仍可按需读取完整视图。主机侧启动准入继续以实时预算与内核限额为准。
 - **预算口径**：
   - 所有受管 provider 及本地工具子进程的实际常驻内存计入共享 agent 预算；
   - 可回收的未映射文件缓存和内核缓存独立展示，**不计入**面板用量、预警、启动准入或调低校验；
