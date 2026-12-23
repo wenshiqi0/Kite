@@ -25,11 +25,15 @@ pub enum Role {
     Error,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tool {
     pub name: String,
     pub arguments: String,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments_file: Option<composer::Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_file: Option<composer::Attachment>,
     pub complete: bool,
     pub failed: bool,
     pub computer: bool,
@@ -561,24 +565,35 @@ fn add_text(items: &mut Vec<Item>, id: String, role: Role, text: String) {
     add_blocks(items, id, role, composer::envelope::decode(&text));
 }
 
-fn add_tool(items: &mut Vec<Item>, id: String, name: &str, arguments: String) {
+fn add_tool(
+    items: &mut Vec<Item>,
+    id: String,
+    name: &str,
+    arguments: String,
+    arguments_file: Option<composer::Attachment>,
+) {
     if items.iter().any(|m| m.id == id) {
         return;
     }
     let tool = Tool {
         name: name.into(),
         arguments,
-        output: String::new(),
-        complete: false,
-        failed: false,
+        arguments_file,
         computer: computer(name),
+        ..Default::default()
     };
     items.push(Item::new(id, Role::Tool, vec![Block::Tool(tool)]));
 }
 
-fn finish_tool(items: &mut Vec<Item>, id: &str, output: String, failed: bool) {
+fn finish_tool(
+    items: &mut Vec<Item>,
+    id: &str,
+    output: String,
+    failed: bool,
+    output_file: Option<composer::Attachment>,
+) {
     if !items.iter().any(|m| m.id == id) {
-        add_tool(items, id.into(), "tool", String::new());
+        add_tool(items, id.into(), "tool", String::new(), None);
     }
     if let Some(tool) = items
         .iter_mut()
@@ -586,6 +601,7 @@ fn finish_tool(items: &mut Vec<Item>, id: &str, output: String, failed: bool) {
         .and_then(Item::tool_mut)
     {
         tool.output = output;
+        tool.output_file = output_file;
         tool.complete = true;
         tool.failed = failed;
     }
@@ -730,6 +746,10 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                                         name,
                                         serde_json::to_string_pretty(&block["input"])
                                             .unwrap_or_default(),
+                                        serde_json::from_value(
+                                            block["_kite_arguments_file"].clone(),
+                                        )
+                                        .ok(),
                                     );
                                 }
                             }
@@ -740,6 +760,8 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                                         call,
                                         text_content(&block["content"]),
                                         block["is_error"].as_bool().unwrap_or(false),
+                                        serde_json::from_value(block["_kite_output_file"].clone())
+                                            .ok(),
                                     );
                                     finish_tool_media(&mut items, call, &block["content"]);
                                 }
@@ -870,7 +892,13 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                                 .or_else(|| p["input"].as_str())
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| p["action"].to_string());
-                            add_tool(&mut items, call.into(), name, args);
+                            add_tool(
+                                &mut items,
+                                call.into(),
+                                name,
+                                args,
+                                serde_json::from_value(p["_kite_arguments_file"].clone()).ok(),
+                            );
                         }
                     }
                     Some(
@@ -884,6 +912,7 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                                 call,
                                 output,
                                 p["failed"].as_bool().unwrap_or(false),
+                                serde_json::from_value(p["_kite_output_file"].clone()).ok(),
                             );
                             finish_tool_media(&mut items, call, &p["output"]);
                             if let Some(answer) = answer {
@@ -1053,8 +1082,8 @@ mod tests {
             ),
         ] {
             let mut messages = Vec::new();
-            add_tool(&mut messages, "call".into(), name, arguments.into());
-            finish_tool(&mut messages, "call", "receipt".into(), failed);
+            add_tool(&mut messages, "call".into(), name, arguments.into(), None);
+            finish_tool(&mut messages, "call", "receipt".into(), failed, None);
             assert!(matches!(
                 messages[0].presentation(),
                 std::borrow::Cow::Borrowed(_)
@@ -1216,6 +1245,7 @@ mod tests {
             complete: true,
             failed: true,
             computer: false,
+            ..Default::default()
         };
         assert_eq!(tool.label(), "desktop_type");
         assert_eq!(tool.summary(), "");
@@ -1305,6 +1335,7 @@ mod tests {
             complete: true,
             failed: false,
             computer: false,
+            ..Default::default()
         };
         let old: Item = serde_json::from_value(serde_json::json!({
             "id":"call","role":"Tool","text":"","intermediate":false,"tool":tool

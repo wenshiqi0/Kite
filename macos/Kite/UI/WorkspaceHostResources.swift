@@ -166,6 +166,12 @@ struct WorkspaceHostResourcesPage: View {
         } footer: {
             resourceFooter
         }
+        .task(id: connected) {
+            while !Task.isCancelled && host.isConnected(in: model.snapshot) {
+                if !working { try? await model.refreshHostResources(hostId: host.id) }
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
+        }
         .accessibilityIdentifier("workspace-host-resource-page")
     }
 

@@ -669,6 +669,14 @@ final class ClientModel {
         draftContext = destination
     }
 
+    func refreshHostResources(hostId: String) async throws {
+        try await core?.refreshHostResources(hostId: hostId)
+    }
+
+    func refreshTerminalOutput(hostId: String, agentId: String) async throws {
+        try await core?.refreshTerminalOutput(hostId: hostId, agentId: agentId)
+    }
+
     /// Capture before the asynchronous hop; stale UI actions never reach a new target.
     func command(scoped: Bool = true, _ action: @escaping @MainActor (KiteCore) async throws -> Void) {
         guard let core else { return }
@@ -796,6 +804,10 @@ final class ClientModel {
     }
 
     func loadChatAttachment(context: String, file: AttachmentInfo) async throws -> Data {
+        try await loadChatAttachment(context: context, id: file.id, generatedImage: file.generatedImage)
+    }
+
+    func loadChatAttachment(context: String, id: String, generatedImage: Bool = false) async throws -> Data {
         let target = destination
         try Task.checkCancellation()
         guard !context.isEmpty, target.conversation == context else { throw CancellationError() }
@@ -804,10 +816,10 @@ final class ClientModel {
         }
         do {
             let data: Data
-            if file.generatedImage {
-                data = try await core.chatImage(context: context, id: file.id)
+            if generatedImage {
+                data = try await core.chatImage(context: context, id: id)
             } else {
-                data = try await core.chatAttachment(context: context, id: file.id)
+                data = try await core.chatAttachment(context: context, id: id)
             }
             try Task.checkCancellation()
             guard destination == target else { throw CancellationError() }

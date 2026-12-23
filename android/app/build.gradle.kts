@@ -159,11 +159,13 @@ abstract class UniffiBindgen : DefaultTask() {
     @get:Input abstract val cargo: Property<String>
     @get:Internal abstract val workspaceDir: DirectoryProperty
     @get:InputDirectory abstract val libraryDir: DirectoryProperty
+    @get:Input abstract val abi: Property<String>
     @get:OutputDirectory abstract val outputDir: DirectoryProperty
 
     @TaskAction
     fun generate() {
-        val library = libraryDir.get().asFile.walk().first { it.name == "libkite_ffi.so" }
+        val library = libraryDir.file(abi.get() + "/libkite_ffi.so").get().asFile
+        check(library.isFile) { "Missing Rust library for " + abi.get() }
         val out = outputDir.get().asFile
         out.deleteRecursively()
         execOperations.exec {
@@ -194,6 +196,7 @@ val uniffiBindgen = tasks.register<UniffiBindgen>("uniffiBindgen") {
     cargo.set(cargoPath)
     workspaceDir.set(rustWorkspaceDir)
     libraryDir.set(cargoNdkBuild.flatMap { it.outputDir })
+    abi.set(rustAbis.map { it.first() })
     outputDir.set(layout.buildDirectory.dir("generated/uniffi/kotlin"))
 }
 

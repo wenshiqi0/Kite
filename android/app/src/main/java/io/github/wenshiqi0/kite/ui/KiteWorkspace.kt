@@ -60,6 +60,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.*
 import io.github.wenshiqi0.kite.media.VideoSurface
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -592,6 +595,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             inspect = ::pauseHistory, desktop = vm::takeOverDesktop,
                             desktopEnabled = desktopReadyForAction,
                             showTakeoverChip = showTakeoverChip,
+                            loadToolText = { id -> vm.engine.toolText(conversationContext, id) },
                         ) { files, markdown ->
                             MessageAttachments(vm, files, updatePip, ::pauseHistory, inlineMarkdown = markdown, streaming = rowStreaming)
                         }
@@ -993,6 +997,27 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             },
             onClose = { controlRoomOpen = false },
         )
+    }
+    val terminalHost = state?.selectedHost
+    val terminalAgent = state?.selectedAgent
+    if (terminal && !hideChrome && state?.connection == ConnectionStatus.CONNECTED &&
+        terminalHost != null && terminalAgent != null
+    ) {
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(lifecycle, terminalHost, terminalAgent) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    try {
+                        vm.engine.core.refreshTerminalOutput(terminalHost, terminalAgent)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Keep the last output while the next refresh retries the read.
+                    }
+                    delay(2_000)
+                }
+            }
+        }
     }
     if ((terminal || diagnostics) && !hideChrome) AlertDialog(onDismissRequest = { terminal = false; diagnostics = false }, title = { Text(stringResource(if (terminal) R.string.terminal_output else R.string.connection_diagnostics)) }, text = {
         Column {

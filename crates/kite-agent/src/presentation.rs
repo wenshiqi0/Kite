@@ -126,6 +126,7 @@ mod tests {
             complete: true,
             failed: false,
             computer: false,
+            ..Default::default()
         };
         for blocks in [
             vec![

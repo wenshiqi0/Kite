@@ -1,6 +1,9 @@
 use super::*;
 use crate::resources::HostResources;
 
+// Keep placement samples fresh without redownloading historical charts in chat.
+const RESOURCE_SUMMARY_INTERVAL: Duration = Duration::from_secs(10);
+
 impl AppCore {
     pub(super) async fn poll_resources(
         self: Arc<Self>,
@@ -8,11 +11,22 @@ impl AppCore {
         generation: u64,
     ) {
         while self.generation.load(Ordering::SeqCst) == generation && !connection.ssh.is_closed() {
-            self.refresh_resources(&connection, generation).await;
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            self.fetch_resources(
+                &connection,
+                generation,
+                connection.supports_resource_summary,
+            )
+            .await;
+            tokio::time::sleep(RESOURCE_SUMMARY_INTERVAL).await;
         }
     }
-    fn install_resources(&self, host: &str, generation: u64, profile: HostResources) {
+    fn install_resources(
+        &self,
+        host: &str,
+        generation: u64,
+        mut profile: HostResources,
+        summary: bool,
+    ) {
         if self.generation.load(Ordering::SeqCst) != generation {
             return;
         }
@@ -20,6 +34,21 @@ impl AppCore {
             if state.selected_host.as_deref() == Some(host)
                 && state.connection == ConnectionPhase::Connected
             {
+                if profile.available
+                    && let Some(current) = state.host_resources.as_mut().filter(|p| p.available)
+                {
+                    if profile.sampled_at_ms < current.sampled_at_ms {
+                        if !summary {
+                            current.history = profile.history;
+                            current.processes = profile.processes;
+                        }
+                        return;
+                    }
+                    if summary {
+                        profile.history = std::mem::take(&mut current.history);
+                        profile.processes = std::mem::take(&mut current.processes);
+                    }
+                }
                 if !profile.available {
                     state.resources_observed_at = None;
                 } else if state.host_resources.as_ref().map(|old| old.sampled_at_ms)
@@ -33,13 +62,18 @@ impl AppCore {
     }
 
     pub(super) async fn refresh_resources(&self, connection: &Connected, generation: u64) {
+        self.fetch_resources(connection, generation, false).await;
+    }
+
+    async fn fetch_resources(&self, connection: &Connected, generation: u64, summary: bool) {
+        let command = if summary {
+            "\"$HOME/.local/bin/kite-node\" resources --summary"
+        } else {
+            "\"$HOME/.local/bin/kite-node\" resources"
+        };
         let result = async {
-            let output = composer::read_compressed_json(
-                &connection.ssh,
-                "\"$HOME/.local/bin/kite-node\" resources",
-                256 * 1024,
-            )
-            .await?;
+            let output =
+                composer::read_compressed_json(&connection.ssh, command, 256 * 1024).await?;
             serde_json::from_slice::<HostResources>(&output)
                 .map_err(|e| AppError::State(e.to_string()))
         }
@@ -51,7 +85,7 @@ impl AppCore {
                 ..HostResources::default()
             },
         };
-        self.install_resources(&connection.host.id, generation, profile);
+        self.install_resources(&connection.host.id, generation, profile, summary);
     }
 
     pub async fn refresh_host_resources(self: &Arc<Self>) -> Result<(), AppError> {
@@ -90,7 +124,7 @@ impl AppCore {
             }
             let profile: HostResources = serde_json::from_slice(&result.stdout)
                 .map_err(|e| AppError::State(e.to_string()))?;
-            core.install_resources(&host_id, generation, profile);
+            core.install_resources(&host_id, generation, profile, false);
             Ok(())
         })
         .await

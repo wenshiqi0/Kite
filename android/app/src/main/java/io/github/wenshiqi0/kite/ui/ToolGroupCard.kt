@@ -31,9 +31,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.ToolInfo
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
-fun ToolGroupCard(group: ChatEntry.Work, working: Boolean, inspect: () -> Unit, desktop: () -> Unit, desktopEnabled: Boolean = true) {
+fun ToolGroupCard(
+    group: ChatEntry.Work,
+    working: Boolean,
+    inspect: () -> Unit,
+    desktop: () -> Unit,
+    desktopEnabled: Boolean = true,
+    loadToolText: (suspend (String) -> String)? = null,
+) {
     var expanded by rememberSaveable(group.key) { mutableStateOf(false) }
     var selectedCall by rememberSaveable(group.key) { mutableStateOf<String?>(null) }
     val calls = group.calls
@@ -95,15 +105,50 @@ fun ToolGroupCard(group: ChatEntry.Work, working: Boolean, inspect: () -> Unit, 
     }
     group.messages.find { it.id == selectedCall }?.tool?.let { tool ->
         AlertDialog(onDismissRequest = { selectedCall = null }, title = { Text(toolActionLabel(tool)) }, text = {
-            val arguments=remember(tool.arguments){literalChunks(tool.arguments)}
-            val output=remember(tool.output){literalChunks(tool.output)}
+            val inputFile = tool.argumentsFileId
+            val outputFile = tool.outputFileId
+            var loadedInput by remember(inputFile) { mutableStateOf<String?>(null) }
+            var loadedOutput by remember(outputFile) { mutableStateOf<String?>(null) }
+            var failed by remember(inputFile, outputFile) { mutableStateOf(false) }
+            var retry by remember { mutableStateOf(0) }
+            val deferred = inputFile != null || outputFile != null
+            LaunchedEffect(inputFile, outputFile, retry) {
+                if (!deferred) return@LaunchedEffect
+                failed = false
+                try {
+                    val read = requireNotNull(loadToolText)
+                    if (inputFile != null && loadedInput == null) {
+                        loadedInput = withContext(Dispatchers.IO) { read(inputFile) }
+                    }
+                    if (outputFile != null && loadedOutput == null) {
+                        loadedOutput = withContext(Dispatchers.IO) { read(outputFile) }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    failed = true
+                }
+            }
+            val input = if (inputFile == null) tool.arguments else loadedInput.orEmpty()
+            val result = if (outputFile == null) tool.output else loadedOutput.orEmpty()
+            val arguments = remember(input) { literalChunks(input) }
+            val output = remember(result) { literalChunks(result) }
+            val loading = !failed && ((inputFile != null && loadedInput == null) ||
+                (outputFile != null && loadedOutput == null))
             SelectionContainer { LazyColumn(Modifier.heightIn(max=440.dp)) {
+                if (failed) item(key = "load-error") {
+                    Text(stringResource(R.string.attachment_preview_failed), color = KiteColors.Error)
+                    TextButton(onClick = { retry++ }) { Text(stringResource(R.string.retry)) }
+                }
+                if (loading) item(key = "loading") {
+                    CircularProgressIndicator(Modifier.padding(8.dp).size(18.dp))
+                }
                 if (tool.name != tool.label) item(key = "name") {
                     Text(tool.name, color = KiteColors.Muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
                 }
                 item(key="arguments-heading"){Text(stringResource(R.string.tool_arguments),color=KiteColors.Muted,fontSize=12.sp)}
                 itemsIndexed(arguments,key={i,_->"arguments-"+i},contentType={_,_->"literal"}){_,chunk->Text(chunk.removeSuffix("\n"),fontFamily=FontFamily.Monospace,fontSize=12.sp)}
-                if(tool.output.isNotBlank()){
+                if (result.isNotBlank()) {
                     item(key="output-heading"){Text(stringResource(R.string.tool_output),color=KiteColors.Muted,fontSize=12.sp,modifier=Modifier.padding(top=16.dp))}
                     itemsIndexed(output,key={i,_->"output-"+i},contentType={_,_->"literal"}){_,chunk->Text(chunk.removeSuffix("\n"),fontFamily=FontFamily.Monospace,fontSize=12.sp)}
                 }

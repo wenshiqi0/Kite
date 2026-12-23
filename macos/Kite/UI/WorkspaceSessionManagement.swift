@@ -308,6 +308,19 @@ struct WorkspaceTerminalPage: View {
             }
             .padding(16)
         }
+        .task(id: target.canSend(in: state)) {
+            guard let agent = target.agent else { return }
+            while !Task.isCancelled && target.canSend(in: model.snapshot) {
+                do {
+                    try await model.refreshTerminalOutput(hostId: target.session.hostId, agentId: agent)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    failure = String(describing: error)
+                }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
+        }
     }
 
     private func send(_ key: WorkspaceTerminalKey) {

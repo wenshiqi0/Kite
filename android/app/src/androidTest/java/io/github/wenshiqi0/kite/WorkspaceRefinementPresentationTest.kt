@@ -1708,6 +1708,34 @@ class WorkspaceRefinementPresentationTest {
         }
     }
 
+    @Test fun toolDetailsLoadOnlyWhenTheIndividualCallIsOpened() {
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val fileId = "a".repeat(32)
+        val tool = ToolInfo("Bash", "读取配置", "exec_command", "{}", "", true, false, false,
+            outputFileId = fileId)
+        val item = ItemInfo("lazy-tool", ItemRole.TOOL, listOf(BlockInfo.Tool(tool)), false, null)
+        fun click(node: AccessibilityNodeInfo?) {
+            assertTrue(actionNode(requireNotNull(node), AccessibilityNodeInfo.ACTION_CLICK)
+                .performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        }
+        overlay({
+            ToolGroupCard(ChatEntry.Work(listOf(item)), false, {}, {}, loadToolText = { requested ->
+                assertEquals(fileId, requested)
+                reads.incrementAndGet()
+                "owned-output"
+            })
+        }) {
+            waitFor("Tool group is visible") { find(description = "展开 1 次工具调用") != null }
+            assertEquals(0, reads.get())
+            click(find(description = "展开 1 次工具调用"))
+            waitFor("Tool row is visible") { find(text = "Bash · 读取配置") != null }
+            assertEquals(0, reads.get())
+            click(find(text = "Bash · 读取配置"))
+            waitFor("Only the opened call loads output") { find(text = "owned-output") != null }
+            assertEquals(1, reads.get())
+        }
+    }
+
     @Test fun commentaryIsVisibleWhileToolDetailsStayCollapsed() {
         fun text(id:String,body:String,progress:Boolean)=ItemInfo(id,ItemRole.ASSISTANT,listOf(BlockInfo.Text(body)),progress,null)
         val tool=ItemInfo("owned-call",ItemRole.TOOL,listOf(BlockInfo.Tool(ToolInfo("Bash","读取配置","exec_command","owned-argument","owned-output",true,false,false))),false,null)

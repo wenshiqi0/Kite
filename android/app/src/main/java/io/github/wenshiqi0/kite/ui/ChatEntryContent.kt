@@ -22,11 +22,12 @@ internal fun ChatEntryContent(
     desktop: () -> Unit = {},
     desktopEnabled: Boolean = true,
     showTakeoverChip: Boolean = false,
+    loadToolText: (suspend (String) -> String)? = null,
     attachment: @Composable (List<AttachmentInfo>, String?) -> Unit,
 ) {
     when (entry) {
-        is ChatEntry.Work -> ToolGroupCard(entry, working, inspect, desktop, desktopEnabled)
-        is ChatEntry.Message -> ChatMessageCard(entry.message, streaming, inspect, desktop, desktopEnabled, showTakeoverChip, attachment)
+        is ChatEntry.Work -> ToolGroupCard(entry, working, inspect, desktop, desktopEnabled, loadToolText)
+        is ChatEntry.Message -> ChatMessageCard(entry.message, streaming, inspect, desktop, desktopEnabled, showTakeoverChip, loadToolText, attachment)
     }
 }
 
@@ -38,6 +39,7 @@ private fun ChatMessageCard(
     desktop: () -> Unit,
     desktopEnabled: Boolean,
     showTakeoverChip: Boolean,
+    loadToolText: (suspend (String) -> String)?,
     attachment: @Composable (List<AttachmentInfo>, String?) -> Unit,
 ) {
     if (message.isSkillContextOnly) {
@@ -55,7 +57,7 @@ private fun ChatMessageCard(
     // A tool result with media keeps the same work-card width as its neighbors.
     if (message.role == ItemRole.TOOL) {
         Column(Modifier.fillMaxWidth()) {
-            ItemContent(message, streaming, inspect, desktop, desktopEnabled, attachment)
+            ItemContent(message, streaming, inspect, desktop, desktopEnabled, loadToolText, attachment)
         }
         return
     }
@@ -68,7 +70,7 @@ private fun ChatMessageCard(
             modifier = Modifier.widthIn(max = 340.dp),
         ) {
             Column(Modifier.padding(horizontal = if (user) 12.dp else 15.dp, vertical = if (user) 10.dp else 11.dp)) {
-                ItemContent(message, streaming, inspect, desktop, desktopEnabled, attachment)
+                ItemContent(message, streaming, inspect, desktop, desktopEnabled, loadToolText, attachment)
                 if (!user && desktopEnabled && showTakeoverChip) {
                     Spacer(Modifier.height(8.dp))
                     DesktopTakeoverChip(onClick = desktop)

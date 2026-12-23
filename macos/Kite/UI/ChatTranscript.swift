@@ -407,7 +407,10 @@ private struct ChatToolGroupCard: View {
             guard model.destination == target else { return }
             inspect()
             openPage(ChatReadingPage(title: tool.chatActionLabel) {
-                ChatToolDetails {
+                ChatToolDetails(loadText: { id in
+                    let data = try await model.loadChatAttachment(context: target.conversation, id: id)
+                    return String(decoding: data, as: UTF8.self)
+                }) {
                     guard model.destination == target else { return tool }
                     return location.resolve(call.id, in: model.chatEntries) ?? tool
                 }
@@ -515,7 +518,11 @@ extension ToolInfo {
 
 struct ChatToolDetails: View {
     let currentTool: @MainActor () -> ToolInfo
+    let loadText: (@MainActor (String) async throws -> String)?
     @State private var section: Section
+    @State private var cached: (key: String, input: String?, output: String?)?
+    @State private var failureKey: String?
+    @State private var retry = 0
 
     private enum Section: String {
         case input, output
@@ -523,10 +530,15 @@ struct ChatToolDetails: View {
         var title: String { tr(self == .input ? "tool_arguments" : "tool_output") }
     }
 
-    init(tool: @escaping @MainActor () -> ToolInfo) {
+    init(
+        loadText: (@MainActor (String) async throws -> String)? = nil,
+        tool: @escaping @MainActor () -> ToolInfo
+    ) {
         currentTool = tool
+        self.loadText = loadText
         let tool = tool()
-        let showInput = tool.complete && !tool.failed && tool.output.isEmpty && !tool.arguments.isEmpty
+        let showInput = tool.complete && !tool.failed && tool.output.isEmpty && tool.outputFileId == nil &&
+            (!tool.arguments.isEmpty || tool.argumentsFileId != nil)
         _section = State(initialValue: showInput ? .input : .output)
     }
 
@@ -534,7 +546,14 @@ struct ChatToolDetails: View {
         let tool = currentTool()
         let name = tool.name == tool.chatActionLabel ? "" : tool.name
         let summary = tool.chatActionSummary
-        let source = section == .input ? tool.arguments : tool.output
+        let inputFile = tool.argumentsFileId
+        let outputFile = tool.outputFileId
+        let key = (inputFile ?? "") + ":" + (outputFile ?? "")
+        let detail = cached?.key == key ? cached : nil
+        let input = inputFile == nil ? tool.arguments : detail?.input ?? ""
+        let output = outputFile == nil ? tool.output : detail?.output ?? ""
+        let source = section == .input ? input : output
+        let awaitingDetail = detail == nil && (section == .input ? inputFile != nil : outputFile != nil)
         let hasContent = !source.isEmpty
         let copyLabel = "\(tr("copy")) \(section.title)"
         let detailShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -576,7 +595,16 @@ struct ChatToolDetails: View {
                 .help(copyLabel).accessibilityLabel(copyLabel)
             }
             ScrollView {
-                if !hasContent {
+                if awaitingDetail {
+                    if failureKey == key {
+                        HStack {
+                            Text(tr("chat_attachment_failed")).font(.caption).foregroundStyle(KitePalette.error)
+                            Button(tr("retry")) { retry += 1 }
+                        }
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                } else if !hasContent {
                     Text(tr(section == .output && !tool.complete ? "tool_group_pending" : "tool_details_empty"))
                         .font(.caption).foregroundStyle(KitePalette.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -589,7 +617,24 @@ struct ChatToolDetails: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(KitePalette.toolSurface, in: detailShape)
             .overlay { detailShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
-        }.padding(16)
+        }
+        .padding(16)
+        .task(id: key + ":" + String(retry)) {
+            guard inputFile != nil || outputFile != nil, detail == nil else { return }
+            failureKey = nil
+            guard let loadText else { failureKey = key; return }
+            do {
+                let input: String?
+                if let id = inputFile { input = try await loadText(id) } else { input = nil }
+                let output: String?
+                if let id = outputFile { output = try await loadText(id) } else { output = nil }
+                try Task.checkCancellation()
+                cached = (key, input, output)
+            } catch is CancellationError {
+            } catch {
+                failureKey = key
+            }
+        }
     }
 }
 

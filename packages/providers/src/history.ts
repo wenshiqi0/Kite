@@ -14,7 +14,7 @@ import { atomic, locked, privateDir, readJson, sha256 } from "@kite/runtime";
 import { optionalObject } from "@kite/runtime/socket";
 import { stateDir } from "./catalog";
 import { checkpointMessage } from "./managed-history";
-import { contentFingerprint, projectContent } from "./media";
+import { contentFingerprint, projectContent, storeToolText } from "./media";
 import { storeGeneratedBytes, storeGeneratedImage } from "./uploads";
 
 const LIMIT = 2 * 1024 * 1024;
@@ -497,16 +497,138 @@ const displayRecord = (r: ObjectValue, provider: string) => {
     ].includes(String(payload.type))
   );
 };
+const INLINE_TOOL_BYTES = 768;
+
+function firstLinePreview(value: string): string {
+  const line =
+    value
+      .trimStart()
+      .slice(0, 240)
+      .split(/[\r\n]/)[0] ?? "";
+  return Array.from(line).slice(0, 120).join("");
+}
+
+function previewArguments(original: string): ObjectValue {
+  let args: ObjectValue = {};
+  try {
+    args = optionalObject(parse(original));
+  } catch {
+    // Custom tool calls can carry literal text instead of JSON arguments.
+  }
+  const preview: ObjectValue = {};
+  for (const field of [
+    "ToolName",
+    "toolSummary",
+    "toolAction",
+    "command",
+    "cmd",
+    "description",
+    "action",
+    "text",
+  ]) {
+    const value = optionalString(args[field]);
+    if (value) preview[field] = firstLinePreview(value);
+  }
+  if (!Object.keys(preview).length) {
+    preview.text = firstLinePreview(original);
+  }
+  return preview;
+}
+
+function deferToolInput(tool: ObjectValue, provider: string): void {
+  // Some tools supply a visible user message or question. Their arguments
+  // participate in the conversation itself and are kept for its projection.
+  if (
+    [
+      "send_message_to_user_async",
+      "request_user_input",
+      "request_user_input_async",
+      "ask_question",
+      "Run ask_question",
+    ].includes(optionalString(tool.name))
+  )
+    return;
+  const claude = provider === "claude";
+  const input = claude
+    ? JSON.stringify(tool.input ?? null, null, 2)
+    : optionalString(tool.arguments) ||
+      optionalString(tool.input) ||
+      JSON.stringify(tool.action ?? null);
+  if (Buffer.byteLength(input) <= INLINE_TOOL_BYTES) return;
+  tool._kite_arguments_file = storeToolText(input, "arguments.txt");
+  const preview = previewArguments(input);
+  if (claude) {
+    tool.input = preview;
+  } else {
+    tool.arguments = JSON.stringify(preview);
+    delete tool.input;
+    delete tool.action;
+  }
+}
+
+function deferToolOutput(tool: ObjectValue, field: "output" | "content"): void {
+  const payload = tool[field];
+  const blocks = Array.isArray(payload) ? payload.map(optionalObject) : undefined;
+  const text = blocks
+    ? blocks.flatMap((block) => (typeof block.text === "string" ? [block.text] : [])).join("\n")
+    : optionalString(payload);
+  if (Buffer.byteLength(text) <= INLINE_TOOL_BYTES) return;
+  // Question answer conversion still needs the provider's structured result.
+  if (field === "output" && text.trimStart().startsWith("{")) {
+    let result: ObjectValue = {};
+    try {
+      result = optionalObject(parse(text));
+    } catch {
+      /* Ordinary tool text. */
+    }
+    if (result.answers !== undefined) return;
+  }
+  tool._kite_output_file = storeToolText(text, "output.txt");
+  // Keep projected attachment descriptors in the timeline.
+  tool[field] = blocks ? blocks.filter((block) => typeof block.text !== "string") : "";
+}
+
+function deferToolDetails(record: ObjectValue, provider: string): void {
+  if (provider === "claude") {
+    const content = optionalObject(record.message).content;
+    if (!Array.isArray(content)) return;
+    for (const entry of content) {
+      const block = optionalObject(entry);
+      if (block.type === "tool_use") deferToolInput(block, provider);
+      if (block.type === "tool_result") deferToolOutput(block, "content");
+    }
+    return;
+  }
+  const tool = optionalObject(record.payload);
+  if (["function_call", "custom_tool_call", "computer_call"].includes(optionalString(tool.type)))
+    deferToolInput(tool, provider);
+  if (
+    ["function_call_output", "custom_tool_call_output", "computer_call_output"].includes(
+      optionalString(tool.type),
+    )
+  )
+    deferToolOutput(tool, "output");
+}
+
 export async function historyProjection(
   file: string,
   before?: string,
   after?: string,
   provider = "codex",
   window?: string,
+  knownControls?: string,
+  lazyToolDetails = false,
 ): Promise<Buffer> {
   check(!(before && after), "choose one history direction");
-  const controls = provider === "claude" ? Buffer.alloc(0) : await questionRecords(file),
-    transport = 4 * 1024 * 1024 - controls.length - 4096,
+  check(
+    knownControls === undefined || knownControls === "" || /^[0-9a-f]{64}$/.test(knownControls),
+    "invalid history controls stamp",
+  );
+  const controls = provider === "claude" ? Buffer.alloc(0) : await questionRecords(file);
+  const controlsStamp = knownControls === undefined ? undefined : sha256(controls);
+  const controlsUnchanged = controlsStamp !== undefined && controlsStamp === knownControls;
+  const transmittedControls = controlsUnchanged ? Buffer.alloc(0) : controls;
+  const transport = 4 * 1024 * 1024 - transmittedControls.length - 4096,
     pageBudget = Math.min(window ? (before ? 256 : 64) * 1024 : 1024 * 1024, transport),
     maxRows = window ? (before ? 256 : 64) : 2048;
   const fd = openSync(file, "r");
@@ -574,6 +696,14 @@ export async function historyProjection(
       } catch {
         continue;
       }
+      if (lazyToolDetails) {
+        try {
+          deferToolDetails(r, provider);
+        } catch {
+          // If the attachment cannot be retained, deliver the original tool data.
+          r = object(parse(row.text));
+        }
+      }
       const text = `${JSON.stringify({ ...r, _kite_offset: start })}\n`;
       const bytes = Buffer.byteLength(text);
       if (rows.length && (rows.length >= maxRows || total + bytes > pageBudget)) {
@@ -602,10 +732,16 @@ export async function historyProjection(
       end: cursor(end),
       has_older: rows.length > 0 && start > 0,
       has_newer: rows.length > 0 && end < info.size && Boolean(before || after),
+      ...(controlsStamp === undefined
+        ? {}
+        : {
+            controls_stamp: controlsStamp,
+            controls_unchanged: controlsUnchanged,
+          }),
     };
     return Buffer.concat([
-      Buffer.from(`kite-codex-history-v2\n${controls.length}\n`),
-      controls,
+      Buffer.from(`kite-codex-history-v2\n${transmittedControls.length}\n`),
+      transmittedControls,
       Buffer.from(`${JSON.stringify(page)}\n${rows.map((r) => r.text).join("")}`),
     ]);
   } finally {

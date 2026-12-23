@@ -20,6 +20,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -28,6 +33,25 @@ internal fun HostEditorScreen(viewModel: HostCheckViewModel, onBack: () -> Unit)
     val snapshot by viewModel.engine.state.collectAsState()
     val platformError by viewModel.engine.platformError.collectAsState()
     val state = snapshot
+    val hostId = viewModel.form.id
+    val hostConnection = state?.hostConnections?.find { it.hostId == hostId }
+    val connected = hostConnection?.connection == ConnectionStatus.CONNECTED
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(hostId, connected, lifecycle) {
+        if (!connected) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                try {
+                    viewModel.engine.core.refreshHostResources(hostId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A reconnect restores the view; the refresh button is also available.
+                }
+                delay(5_000)
+            }
+        }
+    }
     Scaffold(topBar = { TopAppBar(title = { Text(stringResource(if(viewModel.form.id.isEmpty())R.string.add_host else R.string.host_details)) }, navigationIcon = {
         IconButton(onClick = onBack) { ProductIcon(Mark.Back) }
     }, actions = { state?.let { CopyDiagnosticsButton(it) } }) }) { padding ->
@@ -37,8 +61,6 @@ internal fun HostEditorScreen(viewModel: HostCheckViewModel, onBack: () -> Unit)
                 Text(stringResource(R.string.core_initializing))
                 if (state?.failure != null) FailureCard(state.failure!!, onForget = null)
             } else {
-                val hostConnection = state.hostConnections.find { it.hostId == viewModel.form.id }
-                val connected = hostConnection?.connection == ConnectionStatus.CONNECTED
                 val running = hostConnection?.connection in listOf(ConnectionStatus.CONNECTING, ConnectionStatus.RECONNECTING)
                 val hostBackend = hostConnection?.terminalBackend ?: state.terminalBackend
                 if(state.selectedHost==viewModel.form.id)Text(connectionStepLabel(state), color = if (state.connection == ConnectionStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)

@@ -478,6 +478,8 @@ struct Connected {
     capability: Option<String>,
     supports_session_create_open: bool,
     supports_history_window: bool,
+    supports_compact_history: bool,
+    supports_resource_summary: bool,
     supports_catalog_watch: bool,
     provider_scan: Mutex<ProviderScanState>,
 }
@@ -1219,6 +1221,8 @@ impl AppCore {
             path,
             capability,
             supports_history_window: node["historyWindowApi"] == 1,
+            supports_compact_history: node["compactHistoryApi"] == 1,
+            supports_resource_summary: node["resourceSummaryApi"] == 1,
             supports_catalog_watch: node["catalogWatchApi"] == 1,
             supports_session_create_open: node["sessionCreateOpenApi"]
                 .as_u64()
@@ -1366,6 +1370,8 @@ impl AppCore {
         let mut restart_at = Instant::now();
         let mut synced_agents = None;
         let mut last_read = None::<Instant>;
+        let mut last_inventory_poll = None::<Instant>;
+        let mut last_activity_poll = None::<Instant>;
         loop {
             if self.generation.load(Ordering::SeqCst) != generation {
                 return;
@@ -1409,56 +1415,75 @@ impl AppCore {
                 self.schedule_recovery(&connection.host.id, generation);
                 return;
             }
-            let agents = if let Some(initial) = initial_agents.take() {
-                Ok(Ok(initial))
+            let starting = !lock(&self.agent_starts).is_empty()
+                || lock(&self.state)
+                    .snapshot
+                    .agents
+                    .iter()
+                    .any(|agent| agent.launch_pending);
+            let interval = if starting {
+                Duration::from_secs(2)
+            } else if self.observer.history_visible() {
+                Duration::from_secs(4)
             } else {
-                tokio::select! {
+                Duration::from_secs(8)
+            };
+            let agents = if let Some(initial) = initial_agents.take() {
+                Some(Ok(Ok(initial)))
+            } else if network_changed
+                || last_inventory_poll.is_none_or(|last| last.elapsed() >= interval)
+            {
+                Some(tokio::select! {
                     result = tokio::time::timeout(Duration::from_secs(55), self.fetch_agents_for_poll(&connection)) => result,
                     _ = self.network_wake.notified() => continue,
-                }
+                })
+            } else {
+                None
             };
-            if agents.is_err() && !recovery::probe(&connection.ssh).await {
-                self.schedule_recovery(&connection.host.id, generation);
-                return;
-            }
-            match agents
-                .unwrap_or_else(|_| Err(AppError::Ssh(SshError::Timeout("reading host agents"))))
-            {
-                Ok(mut agents) => {
-                    let mut failed_starts = Vec::new();
-                    {
-                        let mut starts = lock(&self.agent_starts);
-                        starts.retain(|id, pending| {
-                            if let Some(agent) = agents.iter().find(|a| &a.terminal_id == id) {
-                                if agent.interactive_ready {
-                                    return false;
+            if let Some(agents) = agents {
+                last_inventory_poll = Some(Instant::now());
+                if agents.is_err() && !recovery::probe(&connection.ssh).await {
+                    self.schedule_recovery(&connection.host.id, generation);
+                    return;
+                }
+                match agents.unwrap_or_else(|_| {
+                    Err(AppError::Ssh(SshError::Timeout("reading host agents")))
+                }) {
+                    Ok(mut agents) => {
+                        let mut failed_starts = Vec::new();
+                        {
+                            let mut starts = lock(&self.agent_starts);
+                            starts.retain(|id, pending| {
+                                if let Some(agent) = agents.iter().find(|a| &a.terminal_id == id) {
+                                    if agent.interactive_ready {
+                                        return false;
+                                    }
+                                    if agent.launch_pending
+                                        || pending.since.elapsed() < Duration::from_secs(35)
+                                    {
+                                        return true;
+                                    }
                                 }
-                                if agent.launch_pending
-                                    || pending.since.elapsed() < Duration::from_secs(35)
-                                {
+                                if pending.since.elapsed() < Duration::from_secs(5) {
                                     return true;
                                 }
-                            }
-                            if pending.since.elapsed() < Duration::from_secs(5) {
-                                return true;
-                            }
-                            failed_starts.push((
-                                id.clone(),
-                                pending.conversation.clone(),
-                                pending.workspace.clone(),
-                                pending.pane.clone(),
-                            ));
-                            false
-                        });
-                    }
-                    for (terminal, conversation, workspace, pane) in failed_starts {
-                        let output = connection
-                            .terminal
-                            .read_agent(&pane)
-                            .await
-                            .unwrap_or_default();
-                        if self.generation.load(Ordering::SeqCst) == generation {
-                            self.update_state(|state| {
+                                failed_starts.push((
+                                    id.clone(),
+                                    pending.conversation.clone(),
+                                    pending.workspace.clone(),
+                                    pending.pane.clone(),
+                                ));
+                                false
+                            });
+                        }
+                        for (terminal, conversation, workspace, pane) in failed_starts {
+                            let output = connection
+                                .terminal
+                                .read_agent(&pane)
+                                .await
+                                .unwrap_or_default();
+                            if self.generation.load(Ordering::SeqCst) == generation {
+                                self.update_state(|state| {
                                 let selected = match conversation.as_ref() {
                                     Some(target) => state.selected.as_ref() == Some(target),
                                     None => state.selected.is_none()
@@ -1472,42 +1497,43 @@ impl AppCore {
                                     });
                                 }
                             });
+                            }
                         }
-                    }
-                    agents.sort_by_key(|a| {
-                        (
-                            a.name.as_deref() != Some("kite"),
-                            a.agent_status != "blocked",
-                        )
-                    });
-                    if self.generation.load(Ordering::SeqCst) != generation {
-                        return;
-                    }
-                    if self.snapshot().connection_step == ConnectionStep::Agent
-                        && agents.iter().any(|a| !a.launch_pending)
-                    {
-                        self.update(|s| s.connection_step = ConnectionStep::Ready);
-                    }
-                    let current = self.snapshot();
-                    if current.agents != agents {
-                        // A command in flight owns the selection until it finishes.
-                        let selection_guard = self.operations.try_lock().ok();
-                        if selection_guard.is_some()
-                            && !agents
-                                .iter()
-                                .any(|a| Some(&a.terminal_id) == current.selected_agent.as_ref())
+                        agents.sort_by_key(|a| {
+                            (
+                                a.name.as_deref() != Some("kite"),
+                                a.agent_status != "blocked",
+                            )
+                        });
+                        if self.generation.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        if self.snapshot().connection_step == ConnectionStep::Agent
+                            && agents.iter().any(|a| !a.launch_pending)
                         {
-                            let preferred =
-                                self.preferred_conversation(&connection.host.id, &agents);
-                            self.select(preferred, |s| s.agents = agents);
-                        } else {
-                            self.update(|s| s.agents = agents);
+                            self.update(|s| s.connection_step = ConnectionStep::Ready);
+                        }
+                        let current = self.snapshot();
+                        if current.agents != agents {
+                            // A command in flight owns the selection until it finishes.
+                            let selection_guard = self.operations.try_lock().ok();
+                            if selection_guard.is_some()
+                                && !agents.iter().any(|a| {
+                                    Some(&a.terminal_id) == current.selected_agent.as_ref()
+                                })
+                            {
+                                let preferred =
+                                    self.preferred_conversation(&connection.host.id, &agents);
+                                self.select(preferred, |s| s.agents = agents);
+                            } else {
+                                self.update(|s| s.agents = agents);
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    if self.generation.load(Ordering::SeqCst) == generation {
-                        self.report(&e);
+                    Err(e) => {
+                        if self.generation.load(Ordering::SeqCst) == generation {
+                            self.report(&e);
+                        }
                     }
                 }
             }
@@ -1556,7 +1582,11 @@ impl AppCore {
             if let Err(error) = self.refresh_selected(&connection, generation, true).await {
                 self.report(&error);
             }
-            self.refresh_session_activity(&connection, generation).await;
+            // Catalog events need not rerun discovery and activity reads.
+            if network_changed || last_activity_poll.is_none_or(|last| last.elapsed() >= interval) {
+                self.refresh_session_activity(&connection, generation).await;
+                last_activity_poll = Some(Instant::now());
+            }
             tokio::select! {
                 _ = async {
                     if let Some(stream) = &mut subscription {
@@ -1635,14 +1665,20 @@ impl AppCore {
             .await
             .get(&AgentKey::new(&c.host.id, &agent))
             .cloned();
-        let text = if agent.agent.as_deref().is_some_and(providers::harness_owner)
-            || c.terminal.kind() == TerminalBackendKind::None
+        let provider = agent
+            .agent_session
+            .as_ref()
+            .map(|s| s.agent.as_str())
+            .or(agent.agent.as_deref())
+            .unwrap_or_default();
+        let text = if agent.agent_status == "blocked"
+            && matches!(provider, "codex" | "claude")
+            && c.terminal.kind() != TerminalBackendKind::None
         {
-            Some(String::new())
-        } else {
-            // A failed screen read must not mask turn/completed or an RPC
-            // question. Only fresh screen text may offer terminal choices.
+            // Only a fresh screen can provide fallback choices for an approval.
             c.terminal.read_agent(&agent.pane_id).await.ok()
+        } else {
+            None
         };
         let history = self
             .read_live(key, |live| live.history.clone())
@@ -1701,12 +1737,6 @@ impl AppCore {
                 ResponseActivity::Idle
             }
         });
-        let provider = agent
-            .agent_session
-            .as_ref()
-            .map(|s| s.agent.as_str())
-            .or(agent.agent.as_deref())
-            .unwrap_or_default();
         let mut approval = text.as_deref().and_then(|screen| {
             kite_agent::terminal_choices(agent.agent_status == "blocked", provider, screen)
         });
@@ -3081,6 +3111,46 @@ impl AppCore {
                 }
             } else {
                 return Err(AppError::State("harness interruption unavailable".into()));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn refresh_terminal_output(self: &Arc<Self>, id: String) -> Result<(), AppError> {
+        let core = self.clone();
+        dispatch(async move {
+            let c = core.connection()?;
+            let key = core
+                .selected()
+                .ok_or_else(|| AppError::State("no selected conversation".into()))?;
+            let binding = core
+                .read_live(&key, |live| live.active_agent().cloned())
+                .flatten()
+                .filter(|binding| binding.terminal == id)
+                .ok_or_else(|| AppError::State("selected agent changed".into()))?;
+            let agent = c
+                .terminal
+                .agents()
+                .await?
+                .into_iter()
+                .find(|agent| {
+                    agent.terminal_id == id && AgentKey::new(&c.host.id, agent) == binding.key
+                })
+                .ok_or_else(|| AppError::State("agent session changed".into()))?;
+            let text = c.terminal.read_agent(&agent.pane_id).await?;
+            if core.generation.load(Ordering::SeqCst) == c.generation
+                && core.observer.history_visible()
+                && core.selected().as_ref() == Some(&key)
+            {
+                core.update_live(&key, |live| {
+                    if live
+                        .active_agent()
+                        .is_some_and(|active| active.key == binding.key)
+                    {
+                        live.agent_output = text;
+                    }
+                });
             }
             Ok(())
         })

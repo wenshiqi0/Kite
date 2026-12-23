@@ -1337,6 +1337,11 @@ impl ClientCore {
     pub async fn interrupt_agent(&self, host: String, id: String) -> Result<(), AppError> {
         self.runtime(&host)?.interrupt_agent(id).await
     }
+    pub async fn refresh_terminal_output(&self, host: String, id: String) -> Result<(), AppError> {
+        self.require_selected(&host)?;
+        self.runtime(&host)?.refresh_terminal_output(id).await
+    }
+
     pub async fn send_agent_key(
         &self,
         host: String,

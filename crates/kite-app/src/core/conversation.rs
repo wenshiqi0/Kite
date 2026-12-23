@@ -627,6 +627,7 @@ async fn sync_history(
         request.cursor(),
         request.newer(),
         connection.supports_history_window,
+        connection.supports_compact_history,
     )
     .await;
     if core.generation.load(Ordering::SeqCst) != generation {
@@ -744,6 +745,7 @@ mod tests {
                 end: cursor(end),
                 has_older: start > 0,
                 has_newer: end < total,
+                ..Default::default()
             }),
             ..Default::default()
         }

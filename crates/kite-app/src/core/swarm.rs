@@ -673,6 +673,7 @@ pub(crate) fn parse_member_transcript(bytes: &[u8]) -> Result<SubagentInspection
                 complete: tool.complete,
                 failed: tool.failed,
                 computer: false,
+                ..Default::default()
             }));
         } else if !entry.text.is_empty() {
             blocks.push(Block::Text(entry.text));

@@ -518,6 +518,8 @@ impl Fixture {
             path: Some("/fixture/herdr-core".into()),
             capability: None,
             supports_history_window: false,
+            supports_compact_history: false,
+            supports_resource_summary: false,
             supports_catalog_watch: false,
             supports_session_create_open: false,
             provider_scan: Mutex::new(ProviderScanState::default()),
@@ -644,10 +646,14 @@ async fn failed_terminal_reads_still_publish_rpc_approvals_and_completed_turns()
         live.response_activity = ResponseActivity::Thinking;
         live.approval = None;
     });
+    f.core
+        .update(|state| state.agents[0].agent_status = "blocked".into());
     f.core.refresh_agent(&f.connection, &key, id, 0).await;
     let waiting = f.core.snapshot();
     assert_eq!(waiting.response_activity, ResponseActivity::Waiting);
     assert!(waiting.approval.is_some());
+    f.core
+        .update(|state| state.agents[0].agent_status = "working".into());
     f.client
         .request("fixture/resolved", json!({}))
         .await
@@ -668,7 +674,28 @@ async fn failed_terminal_reads_still_publish_rpc_approvals_and_completed_turns()
     assert_eq!(done.response_activity, ResponseActivity::Idle);
     assert!(done.approval.is_none());
     assert_eq!(done.agent_output, "last screen");
-    assert!(lock(&f.seen).iter().any(|r| r["method"] == "agent.read"));
+    // The fallback read failed while blocked. During the active chat and
+    // afterwards the terminal is hidden, so no further screen read is sent.
+    assert_eq!(
+        lock(&f.seen)
+            .iter()
+            .filter(|r| r["method"] == "agent.read")
+            .count(),
+        1
+    );
+    let error = f
+        .core
+        .refresh_terminal_output(id.clone())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("screen read failed"));
+    assert_eq!(
+        lock(&f.seen)
+            .iter()
+            .filter(|r| r["method"] == "agent.read")
+            .count(),
+        2
+    );
     assert!(lock(&f.seen).iter().all(|r| r["method"] != "turn/start"));
     f.stop().await;
 }
@@ -2239,6 +2266,8 @@ impl MultiProxyFixture {
             path: None,
             capability: None,
             supports_history_window: false,
+            supports_compact_history: false,
+            supports_resource_summary: false,
             supports_catalog_watch: false,
             supports_session_create_open: false,
             provider_scan: Mutex::new(ProviderScanState::default()),
@@ -4139,6 +4168,8 @@ async fn create_session_uses_session_create_open_fast_path_and_preserves_failure
         path: fixture.connection.path.clone(),
         capability: fixture.connection.capability.clone(),
         supports_history_window: false,
+        supports_compact_history: false,
+        supports_resource_summary: false,
         supports_catalog_watch: false,
         supports_session_create_open: true,
         provider_scan: Mutex::new(ProviderScanState::default()),

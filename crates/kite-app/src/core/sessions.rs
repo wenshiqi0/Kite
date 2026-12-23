@@ -1050,7 +1050,14 @@ impl AppCore {
             return Ok(());
         };
         let cached = self.read_live(key, |live| live.history.clone()).flatten();
-        let history = history::follow(&c.ssh, &reference, cached, c.supports_history_window).await;
+        let history = history::follow(
+            &c.ssh,
+            &reference,
+            cached,
+            c.supports_history_window,
+            c.supports_compact_history,
+        )
+        .await;
         if self.generation.load(Ordering::SeqCst) == generation
             && self.selected().as_ref() == Some(key)
         {
@@ -1096,6 +1103,7 @@ impl AppCore {
                     let Ok(connection) = core.connection() else {
                         break;
                     };
+                    let started = tokio::time::Instant::now();
                     if let Err(error) = core
                         .refresh_conversation_history(&connection, &key, generation)
                         .await
@@ -1103,10 +1111,31 @@ impl AppCore {
                     {
                         core.report(&error);
                     }
+                    let needs_quick_refresh = core
+                        .read_live(&key, |live| {
+                            !live.available
+                                || live.launching.is_some()
+                                || matches!(
+                                    live.response_activity,
+                                    ResponseActivity::Sending
+                                        | ResponseActivity::Thinking
+                                        | ResponseActivity::Tool
+                                        | ResponseActivity::Responding
+                                )
+                        })
+                        .unwrap_or(false);
                     drop(core);
+                    let minimum = started + Duration::from_secs(2);
+                    let next_check = if needs_quick_refresh {
+                        minimum
+                    } else {
+                        started + Duration::from_secs(10)
+                    };
+                    // Live events should bring the next read forward. Group
+                    // bursts of tool completions into the same history request.
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {},
-                        _ = wake.notified() => {},
+                        _ = tokio::time::sleep_until(next_check) => {},
+                        _ = wake.notified() => tokio::time::sleep_until(minimum).await,
                     }
                 }
             }));
