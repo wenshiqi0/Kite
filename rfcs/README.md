@@ -57,6 +57,7 @@
 | [0040](0040-project-workspaces-and-display-slots.md) | 项目级 Git Worktree 工作区与命名多 Display Slot 架构 | 已采纳，实施中 | Layer A（`~/.config/kite/workspaces.json`、`kite-setup workspaces`、`kite-node worktrees`、`git_workspace` 与多端项目分组/选择器）已实现；Layer B（命名多 Display Slot）为规划草案 |
 | [0041](0041-runtime-identity-and-herdr-core.md) | 会话身份与终端解耦及 Herdr Core 迁移 | 已实施 | Core 终端桥接、无终端模式、原生线程身份与恢复 |
 | [0042](0042-pi-rpc.md) | Pi RPC 接入 | 已实现 | 官方 `pi --mode rpc`（严格 LF JSONL）、运行期扩展 MCP/审批与 `tool_permission`、`steer`/`abort` 与会话恢复 |
+| [0043](0043-proactive-schedule.md) | Auto-Dream 后的主动任务调度 | 已采纳 | 空闲判断、独立工作树与按提交审批 |
 | [0044](0044-attachment-thumbnails.md) | 聊天图片与视频封面按需传输 | 已实现 | 移动端先取小图，桌面端直接读取原图 |
 
 ---
