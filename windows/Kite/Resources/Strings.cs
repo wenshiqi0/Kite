@@ -10,6 +10,9 @@ internal static class Strings
     public const string AttachmentPlay = "播放";
     public const string AttachmentPause = "暂停";
 
+    public const string ToolDetailsLoading = "正在读取工具详情…";
+    public const string ToolDetailsLoadFailed = "工具详情读取失败。收起后可重试。";
+
     public const string InboxTitle = "收件箱";
     public const string InboxButton = "收件箱";
     public const string InboxTooltip = "跨主机统一收件箱（待审批、待回答与通知事件）";

@@ -7,7 +7,8 @@ using System.Windows.Media;
 
 namespace Kite;
 
-internal sealed record ChatRow(JsonElement Item, Func<ChatAttachmentFile, Task>? OpenAttachment, string Context);
+internal sealed record ChatRow(JsonElement Item, Func<ChatAttachmentFile, Task>? OpenAttachment, string Context,
+    Func<string, Task<string>>? LoadToolText = null);
 
 public sealed class ChatItemControl : ContentControl
 {
@@ -35,11 +36,30 @@ public sealed class ChatItemControl : ContentControl
             if (tool.ValueKind == JsonValueKind.Object)
             {
                 var expander = new Expander { Header = (tool.Flag("failed") ? "失败 · " : tool.Flag("complete") ? "✓ " : "进行中 · ") + tool.Text("label") + "  " + tool.Text("summary"), Foreground = Ui.Muted, Margin = new Thickness(0, 3, 0, 3) };
-                expander.Expanded += (_, _) =>
+                bool loading = false, loaded = false;
+                expander.Expanded += async (_, _) =>
                 {
-                    if (expander.Content is not null) return;
-                    expander.Content = new TextBox { Text = tool.Text("arguments") + "\n" + tool.Text("output"), IsReadOnly = true, TextWrapping = TextWrapping.Wrap, MaxHeight = 380, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, FontFamily = new FontFamily("Cascadia Mono, Consolas") };
+                    if (loading || loaded) return;
+                    loading = true;
+                    try
+                    {
+                        var inputId = tool.Text("arguments_file_id");
+                        var outputId = tool.Text("output_file_id");
+                        if (inputId.Length > 0 || outputId.Length > 0)
+                            expander.Content = Ui.Label(Strings.ToolDetailsLoading, 12, Ui.Muted);
+                        var input = inputId.Length == 0 ? tool.Text("arguments") : await Load(inputId);
+                        var output = outputId.Length == 0 ? tool.Text("output") : await Load(outputId);
+                        expander.Content = new TextBox { Text = input + "\n" + output, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, MaxHeight = 380, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, FontFamily = new FontFamily("Cascadia Mono, Consolas") };
+                        loaded = true;
+                    }
+                    catch
+                    {
+                        expander.Content = Ui.Label(Strings.ToolDetailsLoadFailed, 12, Ui.Muted);
+                    }
+                    finally { loading = false; }
                 };
+                Task<string> Load(string id) => row.LoadToolText?.Invoke(id) ??
+                    Task.FromException<string>(new InvalidOperationException("Tool details unavailable"));
                 panel.Children.Add(expander);
             }
             var file = block.Field("Attachment").Field("file");

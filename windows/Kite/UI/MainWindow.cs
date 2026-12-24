@@ -595,7 +595,8 @@ internal sealed class MainWindow : Window
         foreach (var item in conversation.Items.Skip(prefix))
         {
             string origin = conversation.Context;
-            messages.Add(new ChatRow(item, file => OpenAttachment(origin, file), origin));
+            messages.Add(new ChatRow(item, file => OpenAttachment(origin, file), origin,
+                id => LoadToolText(origin, id)));
         }
         if (viewport != null && !string.IsNullOrEmpty(anchorId))
         {
@@ -1116,6 +1117,13 @@ internal sealed class MainWindow : Window
         string host = HostId, agent = AgentId; var dialog = new OpenFileDialog { Multiselect = true, Title = "添加附件" }; if (dialog.ShowDialog(this) != true) return;
         foreach (string path in dialog.FileNames) { string mime = Path.GetExtension(path).ToLowerInvariant() switch { ".png" => "image/png", ".jpg" or ".jpeg" => "image/jpeg", ".webp" => "image/webp", ".wav" => "audio/wav", ".mp3" => "audio/mpeg", ".txt" or ".md" => "text/plain", _ => "application/octet-stream" }; await Core.Call(new { op = "upload_attachment", host_id = host, agent_id = agent, local_path = path, name = Path.GetFileName(path), mime, retry_id = (string?)null }); }
     }
+    private async Task<string> LoadToolText(string origin, string id)
+    {
+        if (origin != conversation.Context) throw new InvalidOperationException("Conversation changed");
+        var value = await Core.Call(new { op = "attachment", context = origin, id });
+        return System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(value.Text()));
+    }
+
     private async Task OpenAttachment(string origin, ChatAttachmentFile file)
     {
         if (origin != conversation.Context) return;

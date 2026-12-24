@@ -524,7 +524,7 @@ async fn first_view_is_bounded_scroll_is_separate_and_append_crosses_ssh_once() 
         .map(|i| codex_message(&format!("id-{i}"), &format!("line {i}")))
         .collect();
     let (reference, path) = fixture.history("codex", &records);
-    let recent = history::follow(&fixture.ssh, &reference, None, true).await;
+    let recent = history::follow(&fixture.ssh, &reference, None, true, false).await;
     assert!(recent.available, "{}", recent.problem);
     assert_eq!(recent.items.len(), 64);
     assert_eq!(recent.items.last().unwrap().text(), "line 799");
@@ -534,11 +534,12 @@ async fn first_view_is_bounded_scroll_is_separate_and_append_crosses_ssh_once() 
         &recent.page.as_ref().unwrap().start,
         false,
         true,
+        false,
     )
     .await;
     assert_eq!(older.items.len(), 256);
     assert_eq!(older.items.last().unwrap().text(), "line 735");
-    let stable = history::follow(&fixture.ssh, &reference, Some(recent.clone()), true).await;
+    let stable = history::follow(&fixture.ssh, &reference, Some(recent.clone()), true, false).await;
     assert!(Arc::ptr_eq(&stable, &recent));
     let mut file = tokio::fs::OpenOptions::new()
         .append(true)
@@ -549,8 +550,112 @@ async fn first_view_is_bounded_scroll_is_separate_and_append_crosses_ssh_once() 
         .await
         .unwrap();
     file.flush().await.unwrap();
-    let next = history::follow(&fixture.ssh, &reference, Some(recent), true).await;
+    let next = history::follow(&fixture.ssh, &reference, Some(recent), true, false).await;
     assert_eq!(next.items.len(), 1);
     assert_eq!(next.items[0].text(), "new tail");
+    fixture.ssh.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn incremental_history_reuses_unchanged_question_controls() {
+    let fixture = Fixture::new(false).await;
+    let question = |id: &str| {
+        json!({"type":"response_item","payload":{"type":"function_call",
+            "name":"ask_question","call_id":id,
+            "arguments":json!({"questions":[{"title":"Choose a colour","options":["Blue","Green"]}]}).to_string()}})
+    };
+    let (reference, path) = fixture.history(
+        "codex",
+        &[question("first"), codex_message("existing", "hello")],
+    );
+    let first = history::follow(&fixture.ssh, &reference, None, true, true).await;
+    let stamp = first
+        .page
+        .as_ref()
+        .unwrap_or_else(|| panic!("{}", first.problem))
+        .controls_stamp
+        .clone()
+        .unwrap();
+    assert_eq!(first.async_input.pending.len(), 1);
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .await
+        .unwrap();
+    file.write_all(format!("{}\n", codex_message("next", "a new reply")).as_bytes())
+        .await
+        .unwrap();
+    let next = history::follow(&fixture.ssh, &reference, Some(first), true, true).await;
+    assert!(next.available, "{}", next.problem);
+    let page = next.page.as_ref().unwrap();
+    assert!(page.controls_unchanged);
+    assert_eq!(page.controls_stamp.as_deref(), Some(stamp.as_str()));
+    assert_eq!(next.async_input.pending.len(), 1);
+    assert_eq!(next.items.len(), 1);
+    assert_eq!(next.items[0].text(), "a new reply");
+
+    file.write_all(format!("{}\n", question("second")).as_bytes())
+        .await
+        .unwrap();
+    let updated = history::follow(&fixture.ssh, &reference, Some(next), true, true).await;
+    assert!(updated.available, "{}", updated.problem);
+    assert!(!updated.page.as_ref().unwrap().controls_unchanged);
+    assert_ne!(
+        updated.page.as_ref().unwrap().controls_stamp.as_deref(),
+        Some(stamp.as_str())
+    );
+    assert_eq!(updated.async_input.pending.len(), 2);
+    fixture.ssh.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
+    let fixture = Fixture::new(false).await;
+    let command = format!("echo {}", "input ".repeat(250));
+    let output = "tool output line\n".repeat(200);
+    let call = json!({"type":"response_item","payload":{
+        "type":"function_call","call_id":"tool-1","name":"exec_command",
+        "arguments":json!({"cmd":command}).to_string()
+    }});
+    let (reference, path) = fixture.history("codex", std::slice::from_ref(&call));
+    let legacy = history::follow(&fixture.ssh, &reference, None, true, false).await;
+    assert!(legacy.items[0].tool().unwrap().arguments.contains(&command));
+
+    let initial = history::follow(&fixture.ssh, &reference, None, true, true).await;
+    assert!(initial.available, "{}", initial.problem);
+    let tool = initial.items[0].tool().unwrap();
+    assert!(!tool.complete);
+    assert!(tool.arguments.len() < 200);
+    assert!(tool.summary().starts_with("echo "));
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .await
+        .unwrap();
+    let result = json!({"type":"response_item","payload":{
+        "type":"function_call_output","call_id":"tool-1","output":output,"failed":true
+    }});
+    file.write_all(format!("{result}\n").as_bytes())
+        .await
+        .unwrap();
+    let delta = history::follow(&fixture.ssh, &reference, Some(initial.clone()), true, true).await;
+    assert!(delta.available, "{}", delta.problem);
+    let combined = history::merge(&initial.items, &delta.items);
+    let tool = combined[0].tool().unwrap();
+    assert!(tool.complete && tool.failed);
+    assert_eq!(tool.name, "exec_command");
+    assert!(tool.output.is_empty());
+
+    let arguments = tool.arguments_file.as_ref().unwrap();
+    let bytes = composer::download_attachment(&fixture.ssh, arguments)
+        .await
+        .unwrap();
+    assert_eq!(bytes, serde_json::to_vec(&json!({"cmd":command})).unwrap());
+    let bytes = composer::download_attachment(&fixture.ssh, tool.output_file.as_ref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(bytes, output.as_bytes());
     fixture.ssh.close().await.unwrap();
 }

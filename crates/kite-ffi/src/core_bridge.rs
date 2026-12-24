@@ -621,6 +621,10 @@ pub struct ToolInfo {
     pub complete: bool,
     pub failed: bool,
     pub computer: bool,
+    #[uniffi(default = None)]
+    pub arguments_file_id: Option<String>,
+    #[uniffi(default = None)]
+    pub output_file_id: Option<String>,
 }
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(
@@ -1237,6 +1241,8 @@ impl From<&kite_app::ChatBlock> for BlockInfo {
                     complete: t.complete,
                     failed: t.failed,
                     computer: t.computer,
+                    arguments_file_id: t.arguments_file.as_ref().map(|file| file.id.clone()),
+                    output_file_id: t.output_file.as_ref().map(|file| file.id.clone()),
                 },
             },
             B::QuestionReply(reply) => Self::QuestionReply {
@@ -3239,6 +3245,17 @@ impl KiteCore {
             .await
             .map_err(Into::into)
     }
+    pub async fn refresh_terminal_output(
+        &self,
+        host_id: String,
+        agent_id: String,
+    ) -> Result<(), KiteError> {
+        self.inner
+            .refresh_terminal_output(host_id, agent_id)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn send_agent_key(
         &self,
         host_id: String,
@@ -3471,6 +3488,7 @@ mod tests {
                 complete: true,
                 failed: false,
                 computer: false,
+                ..Default::default()
             })],
         );
         let displayed = ItemInfo::from(&message);

@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { object, parse, string } from "@kite/protocol";
 import { cursorPosition, historyProjection, questionRecords, sourceLine } from "../src/history";
-import { readGeneratedImage } from "../src/uploads";
+import { readGeneratedImage, uploadedFile } from "../src/uploads";
 
 let home = "",
   previous: string | undefined;
@@ -49,6 +49,89 @@ function projection(body: Buffer): { control: string; rows: string[] } {
   };
 }
 describe("append-safe complete history projection", () => {
+  for (const provider of ["codex", "claude"]) {
+    test(`defers ${provider} tool details above the history transport limit before paging`, async () => {
+      const file = join(home, `${provider}-long-tools.jsonl`);
+      const claude = provider === "claude";
+      const encode = (
+        block: Record<string, unknown>,
+        role = "assistant",
+        toolUseResult?: Record<string, unknown>,
+      ) =>
+        `${JSON.stringify(
+          claude
+            ? { type: role, message: { role, content: [block] }, toolUseResult }
+            : { type: "response_item", payload: block },
+        )}\n`;
+      writeFileSync(
+        file,
+        claude ? encode({ type: "text", text: "before tools" }) : message("before tools"),
+      );
+      const initial = projection(
+        await historyProjection(file, undefined, undefined, provider, "latest", "", true),
+      );
+      const cursor = string(object(parse(string(initial.rows[0]))).end);
+      const output = `result\n${"x".repeat(5 * 1024 * 1024)}`;
+      const input = { command: `run\n${"y".repeat(5 * 1024 * 1024)}` };
+      const args = JSON.stringify(input, null, claude ? 2 : undefined);
+      appendFileSync(
+        file,
+        encode(
+          claude
+            ? { type: "tool_use", id: "call", name: "Bash", input }
+            : { type: "function_call", call_id: "call", name: "exec", arguments: args },
+        ) +
+          encode(
+            claude
+              ? { type: "tool_result", tool_use_id: "call", content: output, is_error: true }
+              : { type: "function_call_output", call_id: "call", output },
+            "user",
+            claude ? { stdout: output, stderr: "", interrupted: false, isImage: false } : undefined,
+          ),
+      );
+
+      const latest = await historyProjection(
+        file,
+        undefined,
+        undefined,
+        provider,
+        "latest",
+        "",
+        true,
+      );
+      const latestEnd = string(object(parse(string(projection(latest).rows[0]))).end);
+      for (const page of [
+        latest,
+        await historyProjection(file, undefined, cursor, provider, "latest", "", true),
+        await historyProjection(file, latestEnd, undefined, provider, "latest", "", true),
+        await historyProjection(file, undefined, undefined, provider, cursor, "", true),
+      ]) {
+        expect(page.length).toBeLessThan(4096);
+        const tools = projection(page)
+          .rows.slice(-2)
+          .map((line) => {
+            const record = object(parse(line));
+            if (!claude) return object(record.payload);
+            const content = object(record.message).content;
+            return object(Array.isArray(content) && content[0]);
+          });
+        if (claude) {
+          expect(tools[1]?.type).toBe("tool_result");
+          expect(tools[1]?.is_error).toBe(true);
+          expect(page.includes("toolUseResult")).toBe(false);
+        }
+        const inputFile = object(tools[0]?._kite_arguments_file);
+        const outputFile = object(tools[1]?._kite_output_file);
+        expect(
+          uploadedFile(string(inputFile.id), string(inputFile.name)).equals(Buffer.from(args)),
+        ).toBe(true);
+        expect(
+          uploadedFile(string(outputFile.id), string(outputFile.name)).equals(Buffer.from(output)),
+        ).toBe(true);
+      }
+    });
+  }
+
   test("retains failed terminal records in display pages and only their outcome in controls", async () => {
     const file = join(home, "failed-turn.jsonl");
     const error = {

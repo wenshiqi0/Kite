@@ -130,9 +130,7 @@ impl LiveSession {
         if let Some(job) = self.sync_job.take() {
             job.abort();
         }
-        if let Some(job) = self.source_job.take() {
-            job.abort();
-        }
+        self.cancel_history_source();
         if let Some(job) = self.runtime_job.take() {
             job.abort();
         }
@@ -140,6 +138,11 @@ impl LiveSession {
         self.transcript.cancel_sync();
         // A renamed backfill has a new owner key, even when its last page is unchanged.
         self.history_status = self.transcript.status();
+    }
+    fn cancel_history_source(&mut self) {
+        if let Some(job) = self.source_job.take() {
+            job.abort();
+        }
     }
     /// Catalog discovery and notification routing can both open the saved key.
     /// Keep its cache and pending receipts when adopting the pane's whole runtime.
@@ -234,21 +237,42 @@ impl LiveSession {
         self.apply_streamed(runtime.streamed_messages());
     }
     pub(super) fn apply_response(&mut self, runtime: &RuntimeState) {
-        self.response_activity = runtime.phase();
+        self.set_response_activity(runtime.phase());
         self.composer.failure_item_id = runtime.failure_item_id().map(str::to_owned);
         if self.response_activity == ResponseActivity::Failed {
             self.composer.details = runtime.error.clone().unwrap_or_default();
         }
     }
+    pub(super) fn set_response_activity(&mut self, phase: ResponseActivity) {
+        if self.source_job.is_some()
+            && !history_turn_active(self.response_activity)
+            && history_turn_active(phase)
+        {
+            self.history_wake.notify_one();
+        }
+        self.response_activity = phase;
+    }
+    pub(super) fn needs_quick_history(&self) -> bool {
+        !self.available || self.launching.is_some() || history_turn_active(self.response_activity)
+    }
 }
+
+fn history_turn_active(phase: ResponseActivity) -> bool {
+    matches!(
+        phase,
+        ResponseActivity::Sending
+            | ResponseActivity::Thinking
+            | ResponseActivity::Tool
+            | ResponseActivity::Responding
+    )
+}
+
 impl Drop for LiveSession {
     fn drop(&mut self) {
         if let Some(job) = self.sync_job.take() {
             job.abort();
         }
-        if let Some(job) = self.source_job.take() {
-            job.abort();
-        }
+        self.cancel_history_source();
         if let Some(job) = self.runtime_job.take() {
             job.abort();
         }
@@ -866,6 +890,14 @@ impl AppCore {
     pub(super) fn select(&self, next: Option<ConversationKey>, f: impl FnOnce(&mut Snapshot)) {
         self.select_state(next, |state| f(&mut state.snapshot));
     }
+    pub(super) fn cancel_selected_history_source(&self) {
+        let mut state = lock(&self.state);
+        if let Some(key) = state.selected.clone()
+            && let Some(live) = state.live.get_mut(&key)
+        {
+            live.cancel_history_source();
+        }
+    }
     pub(super) fn select_state(
         &self,
         next: Option<ConversationKey>,
@@ -878,6 +910,7 @@ impl AppCore {
                 && let Some(live) = state.live.get_mut(old)
             {
                 live.cancel_page();
+                live.cancel_history_source();
             }
             if let Some(key) = &next {
                 state.live.view(key, seed);
@@ -1064,6 +1097,52 @@ mod tests {
     }
     fn show(core: &AppCore, id: &str) {
         core.select(Some(key(id)), |_| {});
+    }
+
+    #[tokio::test]
+    async fn switching_conversations_cancels_the_waiting_history_source() {
+        let (core, _directory) = core(&["a", "b"]);
+        show(&core, "a");
+        let (sender, aborted) = tokio::sync::oneshot::channel::<()>();
+        let job = tokio::spawn(async move {
+            let _sender = sender;
+            std::future::pending().await
+        });
+        core.update_live(&key("a"), |live| live.source_job = Some(job));
+        show(&core, "b");
+        show(&core, "a");
+        assert_eq!(
+            core.read_live(&key("a"), |live| live.source_job.is_none()),
+            Some(true)
+        );
+        tokio::time::timeout(Duration::from_secs(1), aborted)
+            .await
+            .expect("the old history source must stop")
+            .expect_err("the old task must drop the sender when aborted");
+    }
+
+    #[tokio::test]
+    async fn starting_a_turn_wakes_the_waiting_history_source_once() {
+        let mut live = LiveSession::new(0, None);
+        live.source_job = Some(tokio::spawn(std::future::pending()));
+        let mut runtime = RuntimeState::default();
+        let revision = runtime.history_revision();
+        runtime.ingest(
+            &serde_json::json!({"method":"turn/started","params":{"threadId":"t","turn":{"id":"new"}}}),
+            "t",
+        );
+        assert_eq!(runtime.history_revision(), revision);
+        live.route(&runtime);
+        assert_eq!(live.response_activity, ResponseActivity::Thinking);
+        tokio::time::timeout(Duration::ZERO, live.history_wake.notified())
+            .await
+            .expect("new turn must wake history before a provider record completes");
+        live.route(&runtime);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, live.history_wake.notified())
+                .await
+                .is_err()
+        );
     }
 
     #[test]

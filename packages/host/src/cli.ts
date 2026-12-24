@@ -140,6 +140,8 @@ export async function main(argv: string[]): Promise<void> {
       thread: { type: "string" },
       file: { type: "string" },
       "history-window": { type: "string" },
+      "known-controls": { type: "string" },
+      "lazy-tool-details": { type: "boolean" },
       before: { type: "string" },
       after: { type: "string" },
       id: { type: "string" },
@@ -277,6 +279,8 @@ export async function main(argv: string[]): Promise<void> {
               typeof values.after === "string" ? values.after : undefined,
               "codex",
               values["history-window"],
+              values["known-controls"],
+              values["lazy-tool-details"],
             ),
             { level: 1 },
           ),
@@ -304,6 +308,8 @@ export async function main(argv: string[]): Promise<void> {
             typeof values.after === "string" ? values.after : undefined,
             "codex",
             values["history-window"],
+            values["known-controls"],
+            values["lazy-tool-details"],
           );
           process.stdout.write(values.compressed ? gzipSync(body, { level: 1 }) : body);
         }
@@ -315,6 +321,8 @@ export async function main(argv: string[]): Promise<void> {
         typeof values.after === "string" ? values.after : undefined,
         values.provider === "claude" ? "claude" : "codex",
         values["history-window"],
+        values["known-controls"],
+        values["lazy-tool-details"],
       );
       process.stdout.write(values.compressed ? gzipSync(body, { level: 1 }) : body);
       break;

@@ -117,6 +117,7 @@ mod tests {
             complete: false,
             failed: false,
             computer: false,
+            ..Default::default()
         };
         let reply = crate::QuestionReply {
             id: "q".into(),

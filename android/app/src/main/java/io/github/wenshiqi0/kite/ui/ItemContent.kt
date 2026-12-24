@@ -22,6 +22,7 @@ internal fun ItemContent(
     inspect: () -> Unit = {},
     desktop: () -> Unit = {},
     desktopEnabled: Boolean = true,
+    loadToolText: (suspend (String) -> String)? = null,
     attachment: @Composable (List<AttachmentInfo>, String?) -> Unit,
 ) {
     Column {
@@ -47,7 +48,7 @@ internal fun ItemContent(
                     is BlockInfo.QuestionReply -> AnsweredQuestions(listOf(block.reply))
                     is BlockInfo.Tool -> ToolGroupCard(
                         ChatEntry.Work(listOf(message.copy(id = "${message.id}:block:$index", blocks = listOf(block)))),
-                        streaming, inspect, desktop, desktopEnabled,
+                        streaming, inspect, desktop, desktopEnabled, loadToolText,
                     )
                     // Reserved until the snapshot protocol lands in phase 3.
                     is BlockInfo.Embed -> Text(stringResource(R.string.chat_reference_pending), color = KiteColors.Muted)

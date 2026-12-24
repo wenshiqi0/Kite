@@ -191,6 +191,18 @@ final class ClientModel {
     @ObservationIgnored private var refreshingNotifications = false
     @ObservationIgnored private var refreshNotificationsAgain = false
     @ObservationIgnored private var handoffTempDirectories: [URL] = []
+    @MainActor
+    private final class InFlightAttachmentLoad {
+        var task: Task<Data, Error>!
+        var waiters: Set<UUID> = []
+    }
+    @ObservationIgnored private let chatAttachmentCache: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.totalCostLimit = 64 * 1024 * 1024
+        cache.countLimit = 256
+        return cache
+    }()
+    @ObservationIgnored private var activeAttachmentLoads: [String: InFlightAttachmentLoad] = [:]
     @ObservationIgnored private var initialization: Task<Void, Never>?
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var windowFocused = false
@@ -669,6 +681,14 @@ final class ClientModel {
         draftContext = destination
     }
 
+    func refreshHostResources(hostId: String) async throws {
+        try await core?.refreshHostResources(hostId: hostId)
+    }
+
+    func refreshTerminalOutput(hostId: String, agentId: String) async throws {
+        try await core?.refreshTerminalOutput(hostId: hostId, agentId: agentId)
+    }
+
     /// Capture before the asynchronous hop; stale UI actions never reach a new target.
     func command(scoped: Bool = true, _ action: @escaping @MainActor (KiteCore) async throws -> Void) {
         guard let core else { return }
@@ -796,18 +816,69 @@ final class ClientModel {
     }
 
     func loadChatAttachment(context: String, file: AttachmentInfo) async throws -> Data {
+        try await loadChatAttachment(context: context, id: file.id, generatedImage: file.generatedImage)
+    }
+
+    func loadChatAttachment(context: String, id: String, generatedImage: Bool = false) async throws -> Data {
         let target = destination
         try Task.checkCancellation()
         guard !context.isEmpty, target.conversation == context else { throw CancellationError() }
+        let cacheKey = "\(context)\u{0}\(generatedImage ? "i" : "a")\u{0}\(id)"
+        if let cached = chatAttachmentCache.object(forKey: cacheKey as NSString) {
+            return Data(referencing: cached)
+        }
         guard let core else {
             throw NSError(domain: "Kite", code: 1, userInfo: [NSLocalizedDescriptionKey: tr("chat_backend_unavailable")])
         }
+        let waiter = UUID()
+        let load: InFlightAttachmentLoad
+        if let existing = activeAttachmentLoads[cacheKey] {
+            load = existing
+        } else {
+            let created = InFlightAttachmentLoad()
+            created.task = Task<Data, Error> { @MainActor [weak self] in
+                defer {
+                    if self?.activeAttachmentLoads[cacheKey] === created {
+                        self?.activeAttachmentLoads.removeValue(forKey: cacheKey)
+                    }
+                }
+                let data: Data
+                if generatedImage {
+                    data = try await core.chatImage(context: context, id: id)
+                } else {
+                    data = try await core.chatAttachment(context: context, id: id)
+                }
+                if !data.isEmpty, data.count <= 25 * 1024 * 1024 {
+                    self?.chatAttachmentCache.setObject(data as NSData, forKey: cacheKey as NSString, cost: data.count)
+                }
+                return data
+            }
+            activeAttachmentLoads[cacheKey] = created
+            load = created
+        }
+        load.waiters.insert(waiter)
+        defer {
+            load.waiters.remove(waiter)
+            if load.waiters.isEmpty {
+                if activeAttachmentLoads[cacheKey] === load {
+                    activeAttachmentLoads.removeValue(forKey: cacheKey)
+                }
+                load.task.cancel()
+            }
+        }
         do {
-            let data: Data
-            if file.generatedImage {
-                data = try await core.chatImage(context: context, id: file.id)
-            } else {
-                data = try await core.chatAttachment(context: context, id: file.id)
+            let data = try await withTaskCancellationHandler {
+                try await load.task.value
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    load.waiters.remove(waiter)
+                    if load.waiters.isEmpty {
+                        if self?.activeAttachmentLoads[cacheKey] === load {
+                            self?.activeAttachmentLoads.removeValue(forKey: cacheKey)
+                        }
+                        load.task.cancel()
+                    }
+                }
             }
             try Task.checkCancellation()
             guard destination == target else { throw CancellationError() }

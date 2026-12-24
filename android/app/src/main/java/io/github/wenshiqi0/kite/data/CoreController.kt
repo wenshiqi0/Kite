@@ -146,19 +146,27 @@ class CoreController(private val context: Context) {
         } finally { imageDownloads.unlock() }
     }
 
-    suspend fun messageAttachment(conversation: String, attachment: io.github.wenshiqi0.kite.core.AttachmentInfo): File = withContext(Dispatchers.IO) {
-        if (attachment.generatedImage) return@withContext generatedImage(conversation, attachment.id)
-        require(attachment.id.matches(Regex("[a-f0-9]{32}")))
+    suspend fun messageAttachment(conversation: String, attachment: io.github.wenshiqi0.kite.core.AttachmentInfo): File =
+        if (attachment.generatedImage) generatedImage(conversation, attachment.id)
+        else cachedAttachment(conversation, attachment.id, attachment.size)
+
+    suspend fun toolText(conversation: String, id: String): String = withContext(Dispatchers.IO) {
+        cachedAttachment(conversation, id, 0uL).readText()
+    }
+
+    private suspend fun cachedAttachment(conversation: String, id: String, expectedSize: ULong): File = withContext(Dispatchers.IO) {
+        require(id.matches(Regex("[a-f0-9]{32}")))
         imageDownloads.lock()
         try {
             val digest = java.security.MessageDigest.getInstance("SHA-256")
             fun hash(bytes: ByteArray) = digest.digest(bytes).joinToString("") { "%02x".format(it) }
             val root = File(context.filesDir, "message-attachments/" + hash(conversation.toByteArray())).apply { mkdirs() }
-            val file = File(root, attachment.id)
-            val checksum = File(root, attachment.id + ".sha256")
-            val valid = file.isFile && (attachment.size == 0uL || file.length() == attachment.size.toLong()) && file.length() in 1..(25L*1024*1024) && checksum.isFile && hash(file.readBytes()) == checksum.readText()
+            val file = File(root, id)
+            val checksum = File(root, "$id.sha256")
+            val valid = file.isFile && (expectedSize == 0uL || file.length() == expectedSize.toLong()) &&
+                file.length() in 1..(25L * 1024 * 1024) && checksum.isFile && hash(file.readBytes()) == checksum.readText()
             if (!valid) {
-                val bytes = core.chatAttachment(conversation, attachment.id)
+                val bytes = core.chatAttachment(conversation, id)
                 val temporary = File.createTempFile("attachment-", ".tmp", root)
                 try {
                     temporary.writeBytes(bytes)

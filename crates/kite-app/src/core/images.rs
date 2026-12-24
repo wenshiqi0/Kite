@@ -16,7 +16,18 @@ impl AppCore {
             let file = snapshot
                 .conversation
                 .iter()
-                .flat_map(|m| m.attachments())
+                .flat_map(|item| {
+                    item.blocks
+                        .iter()
+                        .flat_map(|block| match block {
+                            Block::Attachment(file) => [Some(file), None],
+                            Block::Tool(tool) => {
+                                [tool.arguments_file.as_ref(), tool.output_file.as_ref()]
+                            }
+                            _ => [None, None],
+                        })
+                        .flatten()
+                })
                 .chain(
                     snapshot
                         .composer

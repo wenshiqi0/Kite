@@ -10,6 +10,9 @@ pub struct Page {
     pub end: String,
     pub has_older: bool,
     pub has_newer: bool,
+    pub controls_stamp: Option<String>,
+    #[serde(default)]
+    pub controls_unchanged: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,7 +57,7 @@ pub async fn read(
     reference: &AgentSession,
     previous: Option<Arc<History>>,
 ) -> Arc<History> {
-    request(ssh, reference, previous, None, false).await
+    request(ssh, reference, previous, None, false, false).await
 }
 
 /// Foreground viewport only. Other history consumers need a standalone page.
@@ -63,8 +66,9 @@ pub async fn follow(
     reference: &AgentSession,
     previous: Option<Arc<History>>,
     window: bool,
+    compact: bool,
 ) -> Arc<History> {
-    request(ssh, reference, previous, None, window).await
+    request(ssh, reference, previous, None, window, compact).await
 }
 
 pub async fn page(
@@ -73,7 +77,7 @@ pub async fn page(
     cursor: &str,
     newer: bool,
 ) -> Arc<History> {
-    older_page(ssh, reference, cursor, newer, false).await
+    older_page(ssh, reference, cursor, newer, false, false).await
 }
 
 pub async fn older_page(
@@ -82,6 +86,7 @@ pub async fn older_page(
     cursor: &str,
     newer: bool,
     window: bool,
+    compact: bool,
 ) -> Arc<History> {
     if !crate::providers::registered(&reference.agent)
         || cursor.len() > 128
@@ -89,7 +94,7 @@ pub async fn older_page(
     {
         return Arc::new(History::default());
     }
-    request(ssh, reference, None, Some((cursor, newer)), window).await
+    request(ssh, reference, None, Some((cursor, newer)), window, compact).await
 }
 
 async fn request(
@@ -98,10 +103,11 @@ async fn request(
     previous: Option<Arc<History>>,
     page: Option<(&str, bool)>,
     window: bool,
+    compact: bool,
 ) -> Arc<History> {
     let cache_key = key(reference);
     let previous = previous.filter(|p| p.key == cache_key);
-    let window_args = if window {
+    let mut window_args = if window {
         let cursor = previous
             .as_ref()
             .and_then(|h| h.page.as_ref())
@@ -116,6 +122,20 @@ async fn request(
     } else {
         String::new()
     };
+    if compact {
+        window_args.push_str(" --lazy-tool-details");
+    }
+    if compact && page.is_none() {
+        let stamp = previous
+            .as_ref()
+            .and_then(|history| history.page.as_ref())
+            .and_then(|page| page.controls_stamp.as_deref())
+            .unwrap_or_default();
+        window_args.push_str(&format!(
+            " --known-controls {}",
+            crate::composer::quote(stamp)
+        ));
+    }
     if crate::providers::harness_owner(&reference.agent) {
         if reference.source != "kite:harness"
             || reference.kind != "id"
@@ -314,10 +334,10 @@ fn response(
     let Some(stamp) = lines.next().and_then(|b| std::str::from_utf8(b).ok()) else {
         return unavailable(&cache_key, "invalid history source stamp".into());
     };
-    if let Some(previous) = previous
+    if let Some(previous) = &previous
         && previous.stamp == stamp
     {
-        return previous;
+        return previous.clone();
     }
     let bytes = lines.next().unwrap_or_default();
     let projected = crate::providers::managed(&reference.agent)
@@ -343,6 +363,30 @@ fn response(
     } else {
         (&b""[..], bytes, None)
     };
+    let async_input = if page.as_ref().is_some_and(|page| page.controls_unchanged) {
+        let controls_stamp = page
+            .as_ref()
+            .and_then(|page| page.controls_stamp.as_deref());
+        let Some(previous) = previous.as_ref().filter(|history| {
+            controls.is_empty()
+                && controls_stamp.is_some()
+                && history
+                    .page
+                    .as_ref()
+                    .and_then(|page| page.controls_stamp.as_deref())
+                    == controls_stamp
+        }) else {
+            return unavailable(
+                &cache_key,
+                "history controls did not match cached data".into(),
+            );
+        };
+        previous.async_input.clone()
+    } else if reference.agent != "claude" {
+        crate::async_input::history(&reference.value, controls)
+    } else {
+        Default::default()
+    };
     Arc::new(History {
         key: cache_key,
         stamp: stamp.into(),
@@ -350,11 +394,7 @@ fn response(
         source_pending: false,
         problem: String::new(),
         items: parse_history(&reference.agent, bytes),
-        async_input: if reference.agent != "claude" {
-            crate::async_input::history(&reference.value, controls)
-        } else {
-            Default::default()
-        },
+        async_input,
         positions: record_positions(bytes),
         page,
         capabilities: None,
@@ -413,11 +453,13 @@ pub fn merge_item(older: &Item, newer: &Item) -> Item {
         if new.name == "tool" {
             new.name = old.name.clone();
         }
-        if new.arguments.is_empty() {
+        if new.arguments.is_empty() && new.arguments_file.is_none() {
             new.arguments = old.arguments.clone();
+            new.arguments_file = old.arguments_file.clone();
         }
         if !new.complete && old.complete {
             new.output = old.output.clone();
+            new.output_file = old.output_file.clone();
         }
         new.complete |= old.complete;
         new.failed |= old.failed;

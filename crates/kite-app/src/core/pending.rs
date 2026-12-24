@@ -491,6 +491,7 @@ mod tests {
                 complete: true,
                 failed: false,
                 computer: false,
+                ..Default::default()
             })],
         );
         let persisted_final = Item::new(

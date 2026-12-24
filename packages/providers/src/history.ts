@@ -14,7 +14,7 @@ import { atomic, locked, privateDir, readJson, sha256 } from "@kite/runtime";
 import { optionalObject } from "@kite/runtime/socket";
 import { stateDir } from "./catalog";
 import { checkpointMessage } from "./managed-history";
-import { contentFingerprint, projectContent } from "./media";
+import { contentFingerprint, projectContent, storeToolText } from "./media";
 import { storeGeneratedBytes, storeGeneratedImage } from "./uploads";
 
 const LIMIT = 2 * 1024 * 1024;
@@ -163,6 +163,7 @@ export function displayLine(
   start: number,
   limit: number,
   cwd = "",
+  toolDetailsProvider?: string,
 ): SourceLine {
   const reader = typeof source === "number" ? new HistoryReader(source) : source;
   const prefix = reader.prefix(start).toString();
@@ -171,7 +172,7 @@ export function displayLine(
       prefix,
     )
   )
-    return contentLine(reader, start, limit, cwd);
+    return contentLine(reader, start, limit, cwd, toolDetailsProvider);
   const row = sourceLine(reader, start, Math.ceil(MAX_FILE / 3) * 4 + limit, true);
   if (!row.complete) return { ...row, text: null };
   if (row.text === null) {
@@ -219,7 +220,7 @@ export function displayLine(
     payload.type = "image_generation_call";
     payload.id = payload.call_id;
   } else if (record.type !== "response_item" || payload.type !== "image_generation_call")
-    return contentLine(reader, start, limit, cwd);
+    return contentLine(reader, start, limit, cwd, toolDetailsProvider);
   const encoded = payload.result;
   delete payload.result;
   delete payload.encrypted_content;
@@ -281,7 +282,13 @@ function liveMessage(
   return undefined;
 }
 
-function contentLine(reader: HistoryReader, start: number, limit: number, cwd: string): SourceLine {
+function contentLine(
+  reader: HistoryReader,
+  start: number,
+  limit: number,
+  cwd: string,
+  toolDetailsProvider?: string,
+): SourceLine {
   const row = sourceLine(reader, start, 40 * 1024 * 1024, true);
   if (!row.complete) return { ...row, text: null };
   // Keep controls/oversized input scanning bounded even when media is too large.
@@ -301,6 +308,13 @@ function contentLine(reader: HistoryReader, start: number, limit: number, cwd: s
     if (Array.isArray(payload.content) || typeof payload.content === "string")
       payload.content = projectContent(payload.content, cwd);
     if (Array.isArray(payload.output)) payload.output = projectContent(payload.output, cwd);
+    if (toolDetailsProvider) {
+      try {
+        record = deferToolDetails(record, toolDetailsProvider);
+      } catch {
+        // Keep the original tool data if storing an attachment fails.
+      }
+    }
     const text = JSON.stringify(record);
     return { ...row, text: Buffer.byteLength(text) <= limit ? text : null };
   } catch {
@@ -497,16 +511,146 @@ const displayRecord = (r: ObjectValue, provider: string) => {
     ].includes(String(payload.type))
   );
 };
+const INLINE_TOOL_BYTES = 768;
+
+function firstLinePreview(value: string): string {
+  const line =
+    value
+      .trimStart()
+      .slice(0, 240)
+      .split(/[\r\n]/)[0] ?? "";
+  return Array.from(line).slice(0, 120).join("");
+}
+
+function previewArguments(original: string): ObjectValue {
+  let args: ObjectValue = {};
+  try {
+    args = optionalObject(parse(original));
+  } catch {
+    // Custom tool calls can carry literal text instead of JSON arguments.
+  }
+  const preview: ObjectValue = {};
+  for (const field of [
+    "ToolName",
+    "toolSummary",
+    "toolAction",
+    "command",
+    "cmd",
+    "description",
+    "action",
+    "text",
+  ]) {
+    const value = optionalString(args[field]);
+    if (value) preview[field] = firstLinePreview(value);
+  }
+  if (!Object.keys(preview).length) {
+    preview.text = firstLinePreview(original);
+  }
+  return preview;
+}
+
+function deferToolInput(tool: ObjectValue, provider: string): void {
+  // Some tools supply a visible user message or question. Their arguments
+  // participate in the conversation itself and are kept for its projection.
+  if (
+    [
+      "send_message_to_user_async",
+      "request_user_input",
+      "request_user_input_async",
+      "ask_question",
+      "Run ask_question",
+    ].includes(optionalString(tool.name))
+  )
+    return;
+  const claude = provider === "claude";
+  const input = claude
+    ? JSON.stringify(tool.input ?? null, null, 2)
+    : optionalString(tool.arguments) ||
+      optionalString(tool.input) ||
+      JSON.stringify(tool.action ?? null);
+  if (Buffer.byteLength(input) <= INLINE_TOOL_BYTES) return;
+  tool._kite_arguments_file = storeToolText(input, "arguments.txt");
+  const preview = previewArguments(input);
+  if (claude) {
+    tool.input = preview;
+  } else {
+    tool.arguments = JSON.stringify(preview);
+    delete tool.input;
+    delete tool.action;
+  }
+}
+
+function deferToolOutput(tool: ObjectValue, field: "output" | "content"): void {
+  const payload = tool[field];
+  const blocks = Array.isArray(payload) ? payload.map(optionalObject) : undefined;
+  const text = blocks
+    ? blocks.flatMap((block) => (typeof block.text === "string" ? [block.text] : [])).join("\n")
+    : optionalString(payload);
+  if (Buffer.byteLength(text) <= INLINE_TOOL_BYTES) return;
+  // Question answer conversion still needs the provider's structured result.
+  if (field === "output" && text.trimStart().startsWith("{")) {
+    let result: ObjectValue = {};
+    try {
+      result = optionalObject(parse(text));
+    } catch {
+      /* Ordinary tool text. */
+    }
+    if (result.answers !== undefined) return;
+  }
+  tool._kite_output_file = storeToolText(text, "output.txt");
+  // Keep projected attachment descriptors in the timeline.
+  tool[field] = blocks ? blocks.filter((block) => typeof block.text !== "string") : "";
+}
+
+function deferToolDetails(record: ObjectValue, provider: string): ObjectValue {
+  if (provider === "claude") {
+    const message = optionalObject(record.message);
+    if (!Array.isArray(message.content)) return record;
+    const content = message.content.map((entry) => {
+      const block = { ...optionalObject(entry) };
+      if (block.type === "tool_use") deferToolInput(block, provider);
+      else if (block.type === "tool_result") deferToolOutput(block, "content");
+      else return entry;
+      return block;
+    });
+    const compact: ObjectValue = { ...record, message: { ...message, content } };
+    // Claude's native result mirrors the canonical tool_result content.
+    delete compact.toolUseResult;
+    return compact;
+  }
+  if (record.type !== "response_item") return record;
+  const tool = { ...optionalObject(record.payload) };
+  if (["function_call", "custom_tool_call", "computer_call"].includes(optionalString(tool.type)))
+    deferToolInput(tool, provider);
+  else if (
+    ["function_call_output", "custom_tool_call_output", "computer_call_output"].includes(
+      optionalString(tool.type),
+    )
+  )
+    deferToolOutput(tool, "output");
+  else return record;
+  return { ...record, payload: tool };
+}
+
 export async function historyProjection(
   file: string,
   before?: string,
   after?: string,
   provider = "codex",
   window?: string,
+  knownControls?: string,
+  lazyToolDetails = false,
 ): Promise<Buffer> {
   check(!(before && after), "choose one history direction");
-  const controls = provider === "claude" ? Buffer.alloc(0) : await questionRecords(file),
-    transport = 4 * 1024 * 1024 - controls.length - 4096,
+  check(
+    knownControls === undefined || knownControls === "" || /^[0-9a-f]{64}$/.test(knownControls),
+    "invalid history controls stamp",
+  );
+  const controls = provider === "claude" ? Buffer.alloc(0) : await questionRecords(file);
+  const controlsStamp = knownControls === undefined ? undefined : sha256(controls);
+  const controlsUnchanged = controlsStamp !== undefined && controlsStamp === knownControls;
+  const transmittedControls = controlsUnchanged ? Buffer.alloc(0) : controls;
+  const transport = 4 * 1024 * 1024 - transmittedControls.length - 4096,
     pageBudget = Math.min(window ? (before ? 256 : 64) * 1024 : 1024 * 1024, transport),
     maxRows = window ? (before ? 256 : 64) : 2048;
   const fd = openSync(file, "r");
@@ -537,11 +681,12 @@ export async function historyProjection(
     let total = 0;
     let joined = false;
     let limited = false;
+    const toolDetailsProvider = lazyToolDetails ? provider : undefined;
     function* records(): Generator<SourceLine> {
       if (after) {
         let pos = boundary;
         while (pos < info.size) {
-          const row = displayLine(reader, pos, transport, cwd);
+          const row = displayLine(reader, pos, transport, cwd, toolDetailsProvider);
           if (!row.complete) break;
           yield row;
           pos = row.end;
@@ -552,7 +697,7 @@ export async function historyProjection(
             joined = true;
             break;
           }
-          const row = displayLine(reader, start, transport, cwd);
+          const row = displayLine(reader, start, transport, cwd, toolDetailsProvider);
           if (row.complete && row.end === end) yield row;
         }
       }
@@ -602,10 +747,16 @@ export async function historyProjection(
       end: cursor(end),
       has_older: rows.length > 0 && start > 0,
       has_newer: rows.length > 0 && end < info.size && Boolean(before || after),
+      ...(controlsStamp === undefined
+        ? {}
+        : {
+            controls_stamp: controlsStamp,
+            controls_unchanged: controlsUnchanged,
+          }),
     };
     return Buffer.concat([
-      Buffer.from(`kite-codex-history-v2\n${controls.length}\n`),
-      controls,
+      Buffer.from(`kite-codex-history-v2\n${transmittedControls.length}\n`),
+      transmittedControls,
       Buffer.from(`${JSON.stringify(page)}\n${rows.map((r) => r.text).join("")}`),
     ]);
   } finally {

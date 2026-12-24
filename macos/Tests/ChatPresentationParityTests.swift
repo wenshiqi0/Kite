@@ -194,6 +194,40 @@ final class ChatPresentationParityTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testLoadChatAttachmentCachesCoalescesAndRetriesAfterFailure() async throws {
+        let core = ChatAttachmentCoreFixture(delayNanoseconds: 40_000_000, failAttachmentOnce: true)
+        let base = try KiteCore(secretStore: ChatParitySecrets(), observer: ChatParityObserver())
+        var snapshot = try base.snapshot()
+        snapshot.selectedHost = "fixture-host"
+        snapshot.conversationContext = "fixture-conversation"
+        let model = ClientModel(core: core)
+        model.accept(snapshot)
+        let id = String(repeating: "b", count: 32)
+
+        // First attempt fails and must not poison the cache.
+        do {
+            _ = try await model.loadChatAttachment(context: snapshot.conversationContext, id: id)
+            XCTFail("Expected transient attachment failure")
+        } catch {
+            XCTAssertFalse(error is CancellationError)
+        }
+        XCTAssertEqual(core.attachmentCalls, 1)
+
+        // Concurrent retries coalesce into a single core request.
+        async let first = model.loadChatAttachment(context: snapshot.conversationContext, id: id)
+        async let second = model.loadChatAttachment(context: snapshot.conversationContext, id: id)
+        let (a, b) = try await (first, second)
+        XCTAssertEqual(a, Data([2]))
+        XCTAssertEqual(b, Data([2]))
+        XCTAssertEqual(core.attachmentCalls, 2)
+
+        // Subsequent reads hit the in-memory cache without another core request.
+        let cached = try await model.loadChatAttachment(context: snapshot.conversationContext, id: id)
+        XCTAssertEqual(cached, Data([2]))
+        XCTAssertEqual(core.attachmentCalls, 2)
+    }
+
     private func parsedTable(_ source: String) throws -> ChatMarkdownTableData {
         let document = ChatMarkdownDocument(source: source, allowsAttachmentLinks: true)
         let block = try XCTUnwrap(document.blocks.first { if case .table = $0.kind { true } else { false } })
@@ -233,13 +267,21 @@ final class ChatPresentationParityTests: XCTestCase {
 }
 
 private final class ChatAttachmentCoreFixture: KiteCore, @unchecked Sendable {
+    private let lock = NSLock()
     private let generated: Data
+    private let delayNanoseconds: UInt64
+    private var failAttachmentOnce: Bool
+    private var attachmentCallCount = 0
 
-    init(generated: Data = Data([1])) {
+    init(generated: Data = Data([1]), delayNanoseconds: UInt64 = 0, failAttachmentOnce: Bool = false) {
         self.generated = generated
+        self.delayNanoseconds = delayNanoseconds
+        self.failAttachmentOnce = failAttachmentOnce
         super.init(noHandle: .init())
     }
     required init(unsafeFromHandle handle: UInt64) { fatalError("The attachment fixture uses a handle-less Core") }
+
+    var attachmentCalls: Int { lock.withLock { attachmentCallCount } }
 
     override func conversationSince(context: String, revision: UInt64) -> ConversationDeltaInfo {
         ConversationDeltaInfo(context: context, revision: revision, reset: false, edits: [])
@@ -254,6 +296,18 @@ private final class ChatAttachmentCoreFixture: KiteCore, @unchecked Sendable {
     override func chatAttachment(context: String, id: String) async throws -> Data {
         XCTAssertEqual(context, "fixture-conversation")
         XCTAssertEqual(id, String(repeating: "b", count: 32))
+        let shouldFail = lock.withLock { () -> Bool in
+            attachmentCallCount += 1
+            if failAttachmentOnce {
+                failAttachmentOnce = false
+                return true
+            }
+            return false
+        }
+        if delayNanoseconds > 0 { try await Task.sleep(nanoseconds: delayNanoseconds) }
+        if shouldFail {
+            throw NSError(domain: "KiteTest", code: 1)
+        }
         return Data([2])
     }
 }

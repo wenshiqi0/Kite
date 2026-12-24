@@ -76,6 +76,10 @@ function store(data: Buffer, type: string, name: string): ObjectValue {
   if (!existsSync(String(file.path))) atomicBytes(String(file.path), data);
   return file;
 }
+export function storeToolText(text: string, name: "arguments.txt" | "output.txt"): ObjectValue {
+  return store(Buffer.from(text), "text/plain", name);
+}
+
 function attachment(uri: string, type: string, name: string, cwd: string): ObjectValue {
   if (uri.startsWith("data:")) {
     const match = /^data:([^;,]+);base64,([\s\S]*)$/.exec(uri);

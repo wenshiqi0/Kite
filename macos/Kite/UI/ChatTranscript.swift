@@ -407,7 +407,10 @@ private struct ChatToolGroupCard: View {
             guard model.destination == target else { return }
             inspect()
             openPage(ChatReadingPage(title: tool.chatActionLabel) {
-                ChatToolDetails {
+                ChatToolDetails(loadText: { id in
+                    let data = try await model.loadChatAttachment(context: target.conversation, id: id)
+                    return String(decoding: data, as: UTF8.self)
+                }) {
                     guard model.destination == target else { return tool }
                     return location.resolve(call.id, in: model.chatEntries) ?? tool
                 }
@@ -515,7 +518,11 @@ extension ToolInfo {
 
 struct ChatToolDetails: View {
     let currentTool: @MainActor () -> ToolInfo
+    let loadText: (@MainActor (String) async throws -> String)?
     @State private var section: Section
+    @State private var loadedTexts: [String: String] = [:]
+    @State private var failedFileId: String?
+    @State private var retry = 0
 
     private enum Section: String {
         case input, output
@@ -523,10 +530,15 @@ struct ChatToolDetails: View {
         var title: String { tr(self == .input ? "tool_arguments" : "tool_output") }
     }
 
-    init(tool: @escaping @MainActor () -> ToolInfo) {
+    init(
+        loadText: (@MainActor (String) async throws -> String)? = nil,
+        tool: @escaping @MainActor () -> ToolInfo
+    ) {
         currentTool = tool
+        self.loadText = loadText
         let tool = tool()
-        let showInput = tool.complete && !tool.failed && tool.output.isEmpty && !tool.arguments.isEmpty
+        let showInput = tool.complete && !tool.failed && tool.output.isEmpty && tool.outputFileId == nil &&
+            (!tool.arguments.isEmpty || tool.argumentsFileId != nil)
         _section = State(initialValue: showInput ? .input : .output)
     }
 
@@ -534,7 +546,12 @@ struct ChatToolDetails: View {
         let tool = currentTool()
         let name = tool.name == tool.chatActionLabel ? "" : tool.name
         let summary = tool.chatActionSummary
-        let source = section == .input ? tool.arguments : tool.output
+        let activeFileId = section == .input ? tool.argumentsFileId : tool.outputFileId
+        let inlineSource = section == .input ? tool.arguments : tool.output
+        let loadedSource = activeFileId.flatMap { loadedTexts[$0] }
+        let source = activeFileId == nil ? inlineSource : (loadedSource ?? "")
+        let awaitingDetail = activeFileId != nil && loadedSource == nil
+        let failed = activeFileId != nil && failedFileId == activeFileId
         let hasContent = !source.isEmpty
         let copyLabel = "\(tr("copy")) \(section.title)"
         let detailShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -576,7 +593,18 @@ struct ChatToolDetails: View {
                 .help(copyLabel).accessibilityLabel(copyLabel)
             }
             ScrollView {
-                if !hasContent {
+                if awaitingDetail {
+                    if failed {
+                        HStack(spacing: 8) {
+                            Text(tr("chat_attachment_failed")).font(.caption).foregroundStyle(KitePalette.error)
+                            ChatToolRetryButton { retry += 1 }
+                                .fixedSize()
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        ProgressView().controlSize(.small).tint(KitePalette.running)
+                    }
+                } else if !hasContent {
                     Text(tr(section == .output && !tool.complete ? "tool_group_pending" : "tool_details_empty"))
                         .font(.caption).foregroundStyle(KitePalette.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -589,7 +617,57 @@ struct ChatToolDetails: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(KitePalette.toolSurface, in: detailShape)
             .overlay { detailShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
-        }.padding(16)
+        }
+        .padding(16)
+        .task(id: "\(activeFileId ?? ""):\(retry)") {
+            guard let id = activeFileId, loadedTexts[id] == nil else { return }
+            if failedFileId == id { failedFileId = nil }
+            guard let loadText else { failedFileId = id; return }
+            do {
+                let text = try await loadText(id)
+                try Task.checkCancellation()
+                loadedTexts[id] = text
+                if failedFileId == id { failedFileId = nil }
+            } catch is CancellationError {
+            } catch {
+                failedFileId = id
+            }
+        }
+    }
+}
+
+private struct ChatToolRetryButton: NSViewRepresentable {
+    let retry: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(retry: retry)
+    }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(title: tr("retry"), target: context.coordinator, action: #selector(Coordinator.runRetry))
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.setAccessibilityIdentifier("tool-detail-retry")
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.retry = retry
+        button.title = tr("retry")
+        button.isEnabled = context.environment.isEnabled
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var retry: () -> Void
+
+        init(retry: @escaping () -> Void) {
+            self.retry = retry
+        }
+
+        @objc func runRetry() {
+            retry()
+        }
     }
 }
 

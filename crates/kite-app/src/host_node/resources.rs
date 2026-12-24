@@ -672,6 +672,17 @@ mod tests {
         assert_eq!(profile.history.len(), 1);
         assert_eq!(profile.history[0].cpu_temp_c, Some(57.5));
 
+        let summary: HostResources = serde_json::from_value(
+            node.control(&NodeRequest::new("resource-summary"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let mut expected = profile;
+        expected.history.clear();
+        expected.processes.clear();
+        assert_eq!(summary, expected);
+
         let history = node
             .control(&NodeRequest::new("resource-history"))
             .await

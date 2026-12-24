@@ -308,6 +308,55 @@ final class WorkspaceManagementTests: XCTestCase {
         XCTAssertEqual(navigation.top?.id, .newSession)
     }
 
+    @MainActor
+    func testHostResourcesAndTerminalPollingRespectPageActiveState() async throws {
+        let state = try fixture()
+        let core = WorkspaceManagementFixtureCore(state)
+        let model = ClientModel(core: core)
+        model.accept(state)
+
+        let activeHost = PageActiveState(active: false)
+        let hostTarget = WorkspaceHostTarget(id: "fixture-one", name: "fixture-one.local")
+        let resourceHost = PageActiveHost(state: activeHost) {
+            WorkspaceHostResourcesPage(model: model, host: hostTarget, onBack: {})
+        }
+        let (resourceWindow, resourceView) = mount(resourceHost, size: NSSize(width: 420, height: 520))
+        defer { resourceWindow.contentView = nil }
+
+        // Inactive (e.g. collapsed island) must not poll host resources.
+        try await Task.sleep(for: .milliseconds(120))
+        resourceView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(core.resourceRefreshes, [])
+
+        // Becoming active triggers immediate refresh.
+        activeHost.active = true
+        try await wait(for: "initial host resource refresh") {
+            core.resourceRefreshes.contains("fixture-one")
+        }
+        activeHost.active = false
+        resourceWindow.contentView = nil
+
+        let activeTerminal = PageActiveState(active: false)
+        let session = WorkspaceSessionKey(hostId: "fixture-one", sessionId: "shared")
+        let terminalTarget = try XCTUnwrap(WorkspaceTerminalTarget(session: session, state: state))
+        let terminalHost = PageActiveHost(state: activeTerminal) {
+            WorkspaceTerminalPage(model: model, target: terminalTarget, onBack: {})
+        }
+        let (terminalWindow, terminalView) = mount(terminalHost, size: NSSize(width: 420, height: 520))
+        defer { terminalWindow.contentView = nil }
+
+        // Inactive must not poll terminal output.
+        try await Task.sleep(for: .milliseconds(120))
+        terminalView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(core.terminalRefreshes, [])
+
+        // Becoming active triggers immediate refresh.
+        activeTerminal.active = true
+        try await wait(for: "initial terminal output refresh") {
+            core.terminalRefreshes.contains("fixture-one:fixture-agent")
+        }
+    }
+
     private func fixture() throws -> CoreSnapshot {
         let core = try KiteCore(secretStore: WorkspaceManagementFixtureSecrets(), observer: WorkspaceManagementFixtureObserver())
         var state = try core.snapshot()
@@ -483,6 +532,8 @@ private final class WorkspaceManagementFixtureCore: KiteCore, @unchecked Sendabl
     private let items: [ItemInfo]
     private var state: CoreSnapshot
     private var recorded: [Call] = []
+    private var recordedResourceRefreshes: [String] = []
+    private var recordedTerminalRefreshes: [String] = []
 
     init(_ state: CoreSnapshot, items: [ItemInfo] = []) {
         self.state = state
@@ -492,6 +543,8 @@ private final class WorkspaceManagementFixtureCore: KiteCore, @unchecked Sendabl
 
     required init(unsafeFromHandle handle: UInt64) { fatalError("The workspace fixture has no Rust handle") }
     var calls: [Call] { lock.withLock { recorded } }
+    var resourceRefreshes: [String] { lock.withLock { recordedResourceRefreshes } }
+    var terminalRefreshes: [String] { lock.withLock { recordedTerminalRefreshes } }
     func update(_ edit: (inout CoreSnapshot) -> Void) { lock.withLock { edit(&state) } }
     override func snapshot() throws -> CoreSnapshot { lock.withLock { state } }
     override func notifications() -> [AgentNoticeInfo] { [] }
@@ -540,6 +593,28 @@ private final class WorkspaceManagementFixtureCore: KiteCore, @unchecked Sendabl
             state.desktop.takeover = enabled
             state.revision += 1
         }
+    }
+
+    override func refreshHostResources(hostId: String) async throws {
+        lock.withLock { recordedResourceRefreshes.append(hostId) }
+    }
+
+    override func refreshTerminalOutput(hostId: String, agentId: String) async throws {
+        lock.withLock { recordedTerminalRefreshes.append("\(hostId):\(agentId)") }
+    }
+}
+
+@MainActor @Observable
+private final class PageActiveState {
+    var active: Bool
+    init(active: Bool) { self.active = active }
+}
+
+private struct PageActiveHost<Content: View>: View {
+    let state: PageActiveState
+    let content: () -> Content
+    var body: some View {
+        content().environment(\.workspacePageActive, state.active)
     }
 }
 
