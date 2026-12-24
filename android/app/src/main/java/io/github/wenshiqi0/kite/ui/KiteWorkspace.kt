@@ -1011,7 +1011,13 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         LaunchedEffect(lifecycle, terminalHost, terminalAgent) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 try {
-                    vm.engine.core.watchTerminalOutput(terminalHost, terminalAgent)
+                    val subscription = vm.engine.core.subscribeTerminalOutput(terminalHost, terminalAgent)
+                    try {
+                        kotlinx.coroutines.awaitCancellation()
+                    } finally {
+                        subscription.cancelSubscription()
+                        subscription.close()
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {

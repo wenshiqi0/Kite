@@ -1,6 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
+  array,
   type Catalog,
   type Json,
   json,
@@ -32,9 +33,8 @@ export interface WorkspaceUpdate {
 }
 
 function notificationsSequence(): string {
-  const socket = process.env.KITE_NODE_SOCKET;
-  if (!socket) return "0";
-  const path = join(dirname(socket), "notifications.json");
+  const path = process.env.KITE_NOTIFICATION_JOURNAL;
+  if (!path) return "0";
   try {
     if (statSync(path).size > 4 * 1024 * 1024) return "0";
     const sequence = object(parse(readFileSync(path, "utf8"))).sequence;
@@ -83,6 +83,27 @@ function sameSession(left: Json | undefined, right: Json | undefined): boolean {
   const a = object(left);
   const b = object(right);
   return ["source", "agent", "kind", "value"].every((key) => a[key] === b[key]);
+}
+
+export async function terminalSnapshot(
+  terminalPath: string,
+  target: NonNullable<WorkspaceInterest["terminal"]>,
+): Promise<{ token: number; text: string } | undefined> {
+  const pane = target.pane.replace(/^hc:/, "");
+  if (terminalPath === "none" || !/^[A-Za-z0-9_-]{1,128}$/.test(pane)) return;
+  const inventory = await api(terminalPath, "agent.list", {});
+  const agent = array(inventory.agents)
+    .map(object)
+    .find(
+      (candidate) =>
+        candidate.pane_id === target.pane &&
+        candidate.terminal_id === target.agent &&
+        sameSession(candidate.agent_session, target.session),
+    );
+  if (!agent) return;
+  const result = await api(terminalPath, "agent.read", { target: `hc:${pane}` });
+  const text = object(result.read).text;
+  return typeof text === "string" ? { token: target.token, text } : undefined;
 }
 
 export function workspaceSampler(terminalPath: string) {
@@ -140,22 +161,6 @@ export function workspaceSampler(terminalPath: string) {
       }
       previousFacts = currentFacts;
       changed("history", history);
-      const target = interest.terminal;
-      if (!target) {
-        previous.delete("terminal");
-        return;
-      }
-      const agent = agents.terminal.find(
-        (candidate) =>
-          candidate.pane_id === target.pane &&
-          candidate.terminal_id === target.agent &&
-          sameSession(candidate.agent_session, target.session),
-      );
-      const pane = target.pane.replace(/^hc:/, "");
-      if (!agent || !/^[A-Za-z0-9_-]{1,128}$/.test(pane)) return;
-      const result = await api(terminalPath, "agent.read", { target: `hc:${pane}` });
-      const text = object(result.read).text;
-      if (typeof text === "string") changed("terminal", { token: target.token, text });
     });
     const telemetry = resources(interest.resources === true).then((profile) => {
       if (interest.resources) {

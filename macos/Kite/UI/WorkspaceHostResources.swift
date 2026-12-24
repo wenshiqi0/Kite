@@ -149,6 +149,7 @@ struct WorkspaceHostResourcesPage: View {
     @State private var editingLimit = false
     @State private var limit = ""
     @State private var showAllProcesses = false
+    @State private var subscription: WorkspaceFeed?
 
     private var connection: HostConnectionInfo? { host.connection(in: model.snapshot) }
     private var connected: Bool { connection?.connection == .connected }
@@ -168,9 +169,14 @@ struct WorkspaceHostResourcesPage: View {
         } footer: {
             resourceFooter
         }
-        .task(id: observing) {
-            guard observing else { return }
-            try? await model.watchHostResources(hostId: host.id)
+        .onChange(of: observing, initial: true) { _, enabled in
+            subscription?.cancelSubscription()
+            subscription = nil
+            if enabled { subscription = try? model.subscribeHostResources(hostId: host.id) }
+        }
+        .onDisappear {
+            subscription?.cancelSubscription()
+            subscription = nil
         }
         .accessibilityIdentifier("workspace-host-resource-page")
     }

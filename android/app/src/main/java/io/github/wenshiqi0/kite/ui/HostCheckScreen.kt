@@ -40,7 +40,13 @@ internal fun HostEditorScreen(viewModel: HostCheckViewModel, onBack: () -> Unit)
         if (!connected) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             try {
-                viewModel.engine.core.watchHostResources(hostId)
+                val subscription = viewModel.engine.core.subscribeHostResources(hostId)
+                try {
+                    kotlinx.coroutines.awaitCancellation()
+                } finally {
+                    subscription.cancelSubscription()
+                    subscription.close()
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

@@ -273,6 +273,7 @@ struct WorkspaceTerminalPage: View {
     @Environment(\.workspacePageActive) private var active
     @State private var sending = false
     @State private var failure: String?
+    @State private var subscription: WorkspaceFeed?
 
     var body: some View {
         let state = model.snapshot
@@ -310,15 +311,19 @@ struct WorkspaceTerminalPage: View {
             }
             .padding(16)
         }
-        .task(id: observing ? target.agent : nil) {
-            guard observing, let agent = target.agent else { return }
+        .onChange(of: observing ? target.agent : nil, initial: true) { _, agent in
+            subscription?.cancelSubscription()
+            subscription = nil
+            guard let agent else { return }
             do {
-                try await model.watchTerminalOutput(hostId: target.session.hostId, agentId: agent)
+                subscription = try model.subscribeTerminalOutput(hostId: target.session.hostId, agentId: agent)
             } catch {
-                if !Task.isCancelled {
-                    failure = String(describing: error)
-                }
+                failure = String(describing: error)
             }
+        }
+        .onDisappear {
+            subscription?.cancelSubscription()
+            subscription = nil
         }
     }
 

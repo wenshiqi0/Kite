@@ -4,7 +4,7 @@ import { gzipSync } from "node:zlib";
 import type { Catalog } from "@kite/protocol";
 import { lines, sha256 } from "@kite/runtime";
 import { catalogRead, catalogRoot } from "./catalog";
-import { type WorkspaceInterest, workspaceSampler } from "./workspace-watch";
+import { terminalSnapshot, type WorkspaceInterest, workspaceSampler } from "./workspace-watch";
 
 async function sendUpdate(update: unknown): Promise<void> {
   const payload = Buffer.from(JSON.stringify(update));
@@ -53,6 +53,37 @@ export async function watchCatalog(known: string, terminalPath?: string): Promis
   };
   const sample = terminalPath ? workspaceSampler(terminalPath) : undefined;
   let interest: WorkspaceInterest = {};
+  let terminalTimer: ReturnType<typeof setTimeout> | undefined;
+  let readingTerminal = false;
+  let lastScreen: string | undefined;
+  const readTerminal = async () => {
+    const target = interest.terminal;
+    if (closed || !target || !terminalPath) return;
+    const start = performance.now();
+    readingTerminal = true;
+    try {
+      const value = await terminalSnapshot(terminalPath, target).catch(() => undefined);
+      if (closed || !value || interest.terminal?.token !== target.token) return;
+      const stamp = JSON.stringify(value);
+      if (lastScreen !== stamp) {
+        await sendUpdate({ workspace: { topic: "terminal", value } });
+        lastScreen = stamp;
+      }
+    } finally {
+      readingTerminal = false;
+      scheduleTerminal(
+        interest.terminal?.token === target.token
+          ? Math.max(500, 2_000 - (performance.now() - start))
+          : 0,
+      );
+    }
+  };
+  const scheduleTerminal = (ms: number) => {
+    clearTimeout(terminalTimer);
+    if (!closed && interest.terminal && !readingTerminal) {
+      terminalTimer = setTimeout(() => void readTerminal().catch(close), ms);
+    }
+  };
   let pending: { catalog: Catalog; interest: WorkspaceInterest } | undefined;
   let sampling = false;
   const refreshWorkspace = async () => {
@@ -88,6 +119,7 @@ export async function watchCatalog(known: string, terminalPath?: string): Promis
       try {
         for await (const line of lines(Bun.stdin.stream(), 4096)) {
           const request = JSON.parse(line.toString());
+          const previousTerminal = interest.terminal?.token;
           const terminal = request?.terminal;
           const swarm = request?.swarm;
           interest = {
@@ -112,6 +144,7 @@ export async function watchCatalog(known: string, terminalPath?: string): Promis
                 }
               : {}),
           };
+          if (interest.terminal?.token !== previousTerminal) scheduleTerminal(0);
           notify();
         }
       } finally {
@@ -145,6 +178,7 @@ export async function watchCatalog(known: string, terminalPath?: string): Promis
     }
   } finally {
     clearInterval(check);
+    clearTimeout(terminalTimer);
     watcher.close();
     process.stdin.off("end", close).pause();
   }

@@ -736,8 +736,13 @@ impl CoreState {
 impl AppCore {
     pub(super) fn update_state<T>(&self, f: impl FnOnce(&mut CoreState) -> T) -> T {
         let mut state = lock(&self.state);
+        let previous = state.selected.clone();
         let value = f(&mut state);
+        let selection_changed = state.selected != previous;
         self.publish(state);
+        if selection_changed {
+            self.workspace_wake.notify_one();
+        }
         value
     }
     /// Apply a change to one conversation; only the selected one is published.
@@ -814,6 +819,7 @@ impl AppCore {
     /// publication re-derives that and projects the selected session from it. Returns
     /// whether that changed what the selected session shows.
     fn reconcile(&self, state: &mut CoreState) -> bool {
+        let previous = state.selected.clone();
         let mut changed = false;
         if state.selected.as_ref().map(|key| &key.host) != state.snapshot.selected_host.as_ref()
             && state.selected.take().is_some()
@@ -875,6 +881,9 @@ impl AppCore {
         changed |= state.snapshot.selected_session != session;
         state.snapshot.selected_session = session;
         state.project();
+        if state.selected != previous {
+            self.workspace_wake.notify_one();
+        }
         changed
     }
     /// A conversation's saved cache, read outside the state lock because it can be

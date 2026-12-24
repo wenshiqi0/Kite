@@ -2601,13 +2601,25 @@ pub struct SwarmFeed {
     inner: kite_app::SwarmSubscription,
 }
 
+#[derive(uniffi::Object)]
+pub struct WorkspaceFeed {
+    inner: kite_app::WorkspaceSubscription,
+}
+
+#[uniffi::export]
+impl WorkspaceFeed {
+    pub fn cancel_subscription(&self) {
+        self.inner.cancel_subscription();
+    }
+}
+
 #[uniffi::export]
 impl SwarmFeed {
     pub async fn next(&self) -> Option<SwarmSnapshotInfo> {
         self.inner.next().await.map(Into::into)
     }
 
-    pub fn close(&self) {
+    pub fn cancel_subscription(&self) {
         self.inner.close();
     }
 }
@@ -2960,11 +2972,13 @@ impl KiteCore {
             .await
             .map_err(Into::into)
     }
-    pub async fn watch_host_resources(&self, host_id: String) -> Result<(), KiteError> {
-        self.inner
-            .watch_host_resources(host_id)
-            .await
-            .map_err(Into::into)
+    pub fn subscribe_host_resources(
+        &self,
+        host_id: String,
+    ) -> Result<Arc<WorkspaceFeed>, KiteError> {
+        Ok(Arc::new(WorkspaceFeed {
+            inner: self.inner.subscribe_host_resources(host_id)?,
+        }))
     }
     pub async fn set_agent_memory_limit(
         &self,
@@ -3282,15 +3296,14 @@ impl KiteCore {
             .map_err(Into::into)
     }
 
-    pub async fn watch_terminal_output(
+    pub fn subscribe_terminal_output(
         &self,
         host_id: String,
         agent_id: String,
-    ) -> Result<(), KiteError> {
-        self.inner
-            .watch_terminal_output(host_id, agent_id)
-            .await
-            .map_err(Into::into)
+    ) -> Result<Arc<WorkspaceFeed>, KiteError> {
+        Ok(Arc::new(WorkspaceFeed {
+            inner: self.inner.subscribe_terminal_output(host_id, agent_id)?,
+        }))
     }
 
     pub async fn send_agent_key(

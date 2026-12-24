@@ -104,7 +104,7 @@ pub use swarm::{
     SwarmAlert, SwarmChannel, SwarmCounts, SwarmEdge, SwarmGoal, SwarmMember, SwarmMessage,
     SwarmPhase, SwarmSnapshot, SwarmStatus, SwarmTask, SwarmThread,
 };
-pub use workspace_view::SwarmSubscription;
+pub use workspace_view::{SwarmSubscription, WorkspaceSubscription};
 
 #[derive(Clone, Debug)]
 pub struct ConversationSession {
@@ -1765,7 +1765,7 @@ impl AppCore {
                 _ = tokio::time::sleep(poll_sleep), if !pushes_workspace => false,
                 _ = tokio::time::sleep_until(restart_at.into()), if pushes_workspace && subscription.is_none() => false,
                 _ = self.network_wake.notified() => false,
-                _ = self.workspace_wake.notified(), if pushes_workspace => true,
+                _ = self.workspace_wake.notified() => true,
             };
         }
     }

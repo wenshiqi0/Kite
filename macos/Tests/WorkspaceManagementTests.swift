@@ -602,17 +602,42 @@ private final class WorkspaceManagementFixtureCore: KiteCore, @unchecked Sendabl
         }
     }
 
-    override func watchHostResources(hostId: String) async throws {
+    override func subscribeHostResources(hostId: String) throws -> WorkspaceFeed {
         lock.withLock { recordedResourceWatches.append(hostId) }
-        defer { lock.withLock { recordedClosedResourceWatches.append(hostId) } }
-        try await Task.sleep(for: .seconds(60))
+        return WorkspaceManagementFixtureFeed { [weak self] in
+            guard let self else { return }
+            self.lock.withLock { self.recordedClosedResourceWatches.append(hostId) }
+        }
     }
 
-    override func watchTerminalOutput(hostId: String, agentId: String) async throws {
+    override func subscribeTerminalOutput(hostId: String, agentId: String) throws -> WorkspaceFeed {
         let target = "\(hostId):\(agentId)"
         lock.withLock { recordedTerminalWatches.append(target) }
-        defer { lock.withLock { recordedClosedTerminalWatches.append(target) } }
-        try await Task.sleep(for: .seconds(60))
+        return WorkspaceManagementFixtureFeed { [weak self] in
+            guard let self else { return }
+            self.lock.withLock { self.recordedClosedTerminalWatches.append(target) }
+        }
+    }
+}
+
+private final class WorkspaceManagementFixtureFeed: WorkspaceFeed, @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancellation: (() -> Void)?
+
+    init(_ cancellation: @escaping () -> Void) {
+        self.cancellation = cancellation
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) { fatalError("The workspace fixture has no Rust handle") }
+
+    override func cancelSubscription() {
+        let callback = lock.withLock {
+            let callback = cancellation
+            cancellation = nil
+            return callback
+        }
+        callback?()
     }
 }
 

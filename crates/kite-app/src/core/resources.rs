@@ -24,12 +24,17 @@ impl AppCore {
         connection: Arc<Connected>,
         generation: u64,
     ) {
+        let mut interest = self.workspace_interest.subscribe();
         while self.generation.load(Ordering::SeqCst) == generation && !connection.ssh.is_closed() {
             let started = tokio::time::Instant::now();
-            let summary = connection.supports_resource_summary && *lock(&self.resource_views) == 0;
+            let observed = interest.borrow_and_update().resources;
+            let summary = connection.supports_resource_summary && !observed;
             let succeeded = self.fetch_resources(&connection, generation, summary).await;
             let next = next_resource_poll(started, tokio::time::Instant::now(), succeeded);
-            tokio::time::sleep_until(next).await;
+            tokio::select! {
+                _ = tokio::time::sleep_until(next) => {},
+                _ = interest.wait_for(|interest| interest.resources != observed) => {},
+            }
         }
     }
     pub(super) fn install_resources(

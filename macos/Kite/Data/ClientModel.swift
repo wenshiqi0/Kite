@@ -688,12 +688,12 @@ final class ClientModel {
         draftContext = destination
     }
 
-    func watchHostResources(hostId: String) async throws {
-        try await core?.watchHostResources(hostId: hostId)
+    func subscribeHostResources(hostId: String) throws -> WorkspaceFeed? {
+        try core?.subscribeHostResources(hostId: hostId)
     }
 
-    func watchTerminalOutput(hostId: String, agentId: String) async throws {
-        try await core?.watchTerminalOutput(hostId: hostId, agentId: agentId)
+    func subscribeTerminalOutput(hostId: String, agentId: String) throws -> WorkspaceFeed? {
+        try core?.subscribeTerminalOutput(hostId: hostId, agentId: agentId)
     }
 
     /// Capture before the asynchronous hop; stale UI actions never reach a new target.

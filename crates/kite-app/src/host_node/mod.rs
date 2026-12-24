@@ -867,18 +867,24 @@ impl Node {
             )
             .env("KITE_HOST_BACKEND_PATH", &self.config.backend);
         #[cfg(target_os = "linux")]
+        if !config.environment.contains_key("KITE_NODE_EXEC_HARNESS") {
+            command.env("KITE_NODE_EXEC_HARNESS", "1");
+        }
+        if !config.environment.contains_key("KITE_NODE_BIN")
+            && let Ok(exe) = std::env::current_exe()
         {
-            if !config.environment.contains_key("KITE_NODE_EXEC_HARNESS") {
-                command.env("KITE_NODE_EXEC_HARNESS", "1");
-            }
-            if !config.environment.contains_key("KITE_NODE_BIN")
-                && let Ok(exe) = std::env::current_exe()
-            {
-                command.env("KITE_NODE_BIN", exe);
-            }
-            if !config.environment.contains_key("KITE_NODE_SOCKET") {
-                command.env("KITE_NODE_SOCKET", &self.config.socket);
-            }
+            command.env("KITE_NODE_BIN", exe);
+        }
+        if !config.environment.contains_key("KITE_NODE_SOCKET") {
+            command.env("KITE_NODE_SOCKET", &self.config.socket);
+        }
+        if request
+            .args
+            .first()
+            .is_some_and(|arg| arg == "catalog-watch")
+            && let Some(journal) = &self.notifications
+        {
+            command.env("KITE_NOTIFICATION_JOURNAL", journal.path());
         }
         command
     }

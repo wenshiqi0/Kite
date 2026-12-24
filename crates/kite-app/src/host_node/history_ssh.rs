@@ -611,6 +611,28 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
     })
     .await
     .unwrap();
+    fs::write(
+        fixture.root.path().join("node/notifications.json"),
+        b"{\"sequence\":1}",
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            stream.notified().await;
+            stream.latest();
+            if stream
+                .workspace()
+                .notifications
+                .as_deref()
+                .and_then(Value::as_str)
+                == Some("1")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
     drop(stream);
     fixture.ssh.close().await.unwrap();
 }

@@ -12,6 +12,22 @@ pub(super) struct WorkspaceView {
     kind: ViewKind,
 }
 
+pub struct WorkspaceSubscription {
+    view: Mutex<Option<WorkspaceView>>,
+}
+
+impl WorkspaceSubscription {
+    pub(super) fn new(view: WorkspaceView) -> Self {
+        Self {
+            view: Mutex::new(Some(view)),
+        }
+    }
+
+    pub fn cancel_subscription(&self) {
+        lock(&self.view).take();
+    }
+}
+
 impl Drop for WorkspaceView {
     fn drop(&mut self) {
         match self.kind {
@@ -127,6 +143,7 @@ impl AppCore {
                 session: agent.agent_session,
             });
         });
+        self.workspace_wake.notify_one();
         Ok(WorkspaceView {
             core: self.clone(),
             kind: ViewKind::Terminal(token),

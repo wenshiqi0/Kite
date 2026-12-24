@@ -1396,14 +1396,13 @@ impl ClientCore {
         self.runtime(&host)?.refresh_terminal_output(id).await
     }
 
-    pub async fn watch_terminal_output(&self, host: String, id: String) -> Result<(), AppError> {
+    pub fn subscribe_terminal_output(
+        &self,
+        host: String,
+        id: String,
+    ) -> Result<WorkspaceSubscription, AppError> {
         let runtime = self.runtime(&host)?;
-        let connection = runtime.connection()?;
-        let _view = runtime.watch_terminal(&id)?;
-        if !connection.supports_workspace_watch {
-            runtime.refresh_terminal_output(id).await?;
-        }
-        std::future::pending().await
+        Ok(WorkspaceSubscription::new(runtime.watch_terminal(&id)?))
     }
 
     pub async fn send_agent_key(
@@ -1578,14 +1577,13 @@ impl ClientCore {
         self.runtime(&host)?.refresh_host_resources().await
     }
 
-    pub async fn watch_host_resources(&self, host: String) -> Result<(), AppError> {
+    pub fn subscribe_host_resources(
+        &self,
+        host: String,
+    ) -> Result<WorkspaceSubscription, AppError> {
         let runtime = self.runtime(&host)?;
-        let connection = runtime.connection()?;
-        let _view = runtime.watch_resources();
-        if !connection.supports_workspace_watch {
-            runtime.refresh_host_resources().await?;
-        }
-        std::future::pending().await
+        runtime.connection()?;
+        Ok(WorkspaceSubscription::new(runtime.watch_resources()))
     }
 
     pub fn subscribe_swarm(

@@ -227,6 +227,7 @@ final class AntigravitySwarmLoader {
     @ObservationIgnored private var request: Task<Void, Never>?
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var subscription: Task<Void, Never>?
+    @ObservationIgnored private var feed: SwarmFeed?
     private let interval: Duration
     private let collapsedInterval: Duration
     private var expanded = true
@@ -254,8 +255,9 @@ final class AntigravitySwarmLoader {
         self.expanded = expanded
         access = Access(session: session, canRead: canRead, fetch: fetch)
         if let subscribe, let feed = try? subscribe(session, expanded), let access {
+            self.feed = feed
             subscription = Task { [weak self] in
-                defer { feed.close() }
+                defer { feed.cancelSubscription() }
                 while !Task.isCancelled, let snapshot = await feed.next() {
                     guard !Task.isCancelled, self?.access?.id == access.id else { return }
                     self?.board.applyLatest(snapshot)
@@ -272,6 +274,8 @@ final class AntigravitySwarmLoader {
 
     func stop() {
         access = nil
+        feed?.cancelSubscription()
+        feed = nil
         request?.cancel()
         timer?.cancel()
         subscription?.cancel()

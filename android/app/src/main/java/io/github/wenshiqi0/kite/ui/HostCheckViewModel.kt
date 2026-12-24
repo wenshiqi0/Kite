@@ -980,6 +980,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                     applyLatestSwarmSnapshot(update)
                 }
             } finally {
+                stream.cancelSubscription()
                 stream.close()
             }
         } catch (error: CancellationException) {
