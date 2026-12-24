@@ -256,7 +256,9 @@ pub struct Catalog {
 }
 
 mod watch;
-pub use watch::CatalogWatch;
+pub use watch::{
+    CatalogWatch, SwarmInterest, TerminalInterest, WorkspaceInterest, WorkspaceSnapshot,
+};
 
 const CATALOG_READ_HEADER: &[u8] = b"kite-catalog-v1\n";
 const MAX_CATALOG_RESPONSE: usize = 4 * 1024 * 1024;

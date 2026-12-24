@@ -860,6 +860,9 @@ impl AppCore {
         }
         let core = self.clone();
         *lock(&self.notification_job) = Some(tokio::spawn(async move {
+            if connection.supports_workspace_watch {
+                core.notification_sync_wake.notified().await;
+            }
             loop {
                 if core.generation.load(Ordering::SeqCst) != generation
                     || connection.ssh.is_closed()
@@ -877,6 +880,7 @@ impl AppCore {
                         .map(|after| format!(" --after {}", composer::quote(after)))
                         .unwrap_or_default()
                 );
+                let mut more = false;
                 let result = async {
                     let output = connection.ssh.exec(&command, &[]).await?;
                     if output.exit_status != Some(0) {
@@ -892,6 +896,7 @@ impl AppCore {
                             "invalid notification page identity, ordering or limits".into(),
                         ));
                     }
+                    more = page.more && after.as_deref() != Some(&page.cursor);
                     if core.generation.load(Ordering::SeqCst) != generation {
                         return Ok(Vec::new());
                     }
@@ -942,7 +947,13 @@ impl AppCore {
                 {
                     core.update(|s| s.notification_problem = problem);
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                if connection.supports_workspace_watch {
+                    if !more {
+                        core.notification_sync_wake.notified().await;
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
             }
         }));
     }

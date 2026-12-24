@@ -57,6 +57,7 @@ enum PeerMode {
     NoHerdr,
     SessionHandoff,
     FutureProvider,
+    WorkspacePush,
 }
 struct Peer {
     mode: PeerMode,
@@ -113,7 +114,10 @@ impl server::Handler for Peer {
                 "workspace.create",
                 "turn/start",
             ],
-            PeerMode::HerdrCore | PeerMode::NoHerdr | PeerMode::FutureProvider => &[
+            PeerMode::HerdrCore
+            | PeerMode::NoHerdr
+            | PeerMode::FutureProvider
+            | PeerMode::WorkspacePush => &[
                 "session-open",
                 "agent.start",
                 "workspace.create",
@@ -126,6 +130,36 @@ impl server::Handler for Peer {
             "recovery replayed work: {command}"
         );
         session.channel_success(channel)?;
+        if self.mode == PeerMode::WorkspacePush && command.contains("catalog-watch") {
+            use std::io::Write;
+            assert!(command.contains("--terminal-path"));
+            let frames = [
+                json!({
+                    "stamp": "a".repeat(64), "revision": 1, "now_ms": 2,
+                    "changed": self.catalog["sessions"],
+                }),
+                json!({"workspace":{"topic":"inventory","value":{"terminal":[],"agents":[],"providers":[]}}}),
+                json!({"workspace":{"topic":"facts","value":{"changed":[{
+                    "session_id": "a".repeat(32), "thread": "", "controls": "", "controls_known": false,
+                    "interaction": null, "git_workspace": {
+                        "repo_name": "Kite", "repo_root": "/home/fixture/workspace/Kite",
+                        "branch": "pushed", "linked": true, "write_locked": false
+                    }
+                }],"removed":[]}}}),
+                json!({"workspace":{"topic":"notifications","value":"1"}}),
+                json!({"workspace":{"topic":"admission","value":crate::resources::HostResources::default()}}),
+            ];
+            for frame in frames {
+                let mut gzip =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gzip.write_all(frame.to_string().as_bytes()).unwrap();
+                let bytes = gzip.finish().unwrap();
+                let mut wire = (bytes.len() as u32).to_be_bytes().to_vec();
+                wire.extend_from_slice(&bytes);
+                session.data(channel, wire)?;
+            }
+            return Ok(());
+        }
         if command.contains("catalog-read") && self.blocked_catalog.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -176,12 +210,14 @@ impl server::Handler for Peer {
                     "terminalBackend": "herdr_core", "terminalBridgeApi": 2
                 })
                 .to_string(),
-                PeerMode::NoHerdr | PeerMode::FutureProvider => json!({
+                PeerMode::NoHerdr | PeerMode::FutureProvider | PeerMode::WorkspacePush => json!({
                     "api": 1,
                     "backendProtocol": 6,
                     "harnessApi": 2,
                     "worktreeApi": 1,
                     "terminalBackend": "none", "terminalBridgeApi": 2,
+                    "catalogWatchApi": u8::from(self.mode == PeerMode::WorkspacePush),
+                    "workspaceWatchApi": u8::from(self.mode == PeerMode::WorkspacePush),
                     "configurationApi": 2,
                     "configuration": {
                         "terminal": { "executable": null },
@@ -474,7 +510,11 @@ impl server::Handler for Peer {
             })
             .to_string()
         } else if command.contains("notifications") {
-            json!({"version":1,"node_id":"fixture","cursor":"","events":[]}).to_string()
+            if self.mode == PeerMode::WorkspacePush {
+                json!({"node_id":"fixture","cursor":"fixture:0","reset":false,"more":false,"events":[]}).to_string()
+            } else {
+                json!({"version":1,"node_id":"fixture","cursor":"","events":[]}).to_string()
+            }
         } else {
             "{}".into()
         };
@@ -742,7 +782,8 @@ impl Fixture {
                         PeerMode::HerdrCore
                         | PeerMode::NoHerdr
                         | PeerMode::SessionHandoff
-                        | PeerMode::FutureProvider => None,
+                        | PeerMode::FutureProvider
+                        | PeerMode::WorkspacePush => None,
                     },
                     stream_host: None,
                     sunshine_port: 47989,
@@ -774,6 +815,44 @@ impl Fixture {
         self.core.disconnect().await.unwrap();
         self.listener.abort();
     }
+}
+
+#[tokio::test]
+async fn connected_workspace_uses_push_updates_without_periodic_ssh_reads() {
+    let f = Fixture::with_mode(false, PeerMode::WorkspacePush).await;
+    f.core.restore_connection().await.unwrap();
+    until(|| {
+        f.core.snapshot().sessions.iter().any(|session| {
+            session
+                .git_workspace
+                .as_ref()
+                .is_some_and(|git| git.branch == "pushed")
+        }) && f.core.snapshot().host_resources.is_some()
+    })
+    .await;
+    // Allow the initial inbox cursor to be read before counting the steady state.
+    until(|| {
+        lock(&f.seen)
+            .iter()
+            .any(|command| command.contains("notifications"))
+    })
+    .await;
+    let connected = lock(&f.seen).clone();
+    assert!(
+        connected
+            .iter()
+            .any(|command| command.contains("catalog-watch"))
+    );
+    assert!(
+        !connected
+            .iter()
+            .any(|command| command.contains("session-facts"))
+    );
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let after = lock(&f.seen).clone();
+    assert_eq!(&after[connected.len()..], &[] as &[String]);
+    assert_eq!(f.core.snapshot().connection, ConnectionPhase::Connected);
+    f.stop().await;
 }
 
 #[tokio::test]

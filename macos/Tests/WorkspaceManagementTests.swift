@@ -309,7 +309,7 @@ final class WorkspaceManagementTests: XCTestCase {
     }
 
     @MainActor
-    func testHostResourcesAndTerminalPollingRespectPageActiveState() async throws {
+    func testHostResourcesAndTerminalSubscriptionsFollowPageActiveState() async throws {
         let state = try fixture()
         let core = WorkspaceManagementFixtureCore(state)
         let model = ClientModel(core: core)
@@ -323,17 +323,18 @@ final class WorkspaceManagementTests: XCTestCase {
         let (resourceWindow, resourceView) = mount(resourceHost, size: NSSize(width: 420, height: 520))
         defer { resourceWindow.contentView = nil }
 
-        // Inactive (e.g. collapsed island) must not poll host resources.
         try await Task.sleep(for: .milliseconds(120))
         resourceView.layoutSubtreeIfNeeded()
-        XCTAssertEqual(core.resourceRefreshes, [])
+        XCTAssertEqual(core.resourceWatches, [])
 
-        // Becoming active triggers immediate refresh.
         activeHost.active = true
-        try await wait(for: "initial host resource refresh") {
-            core.resourceRefreshes.contains("fixture-one")
+        try await wait(for: "host resource subscription") {
+            core.resourceWatches == ["fixture-one"]
         }
         activeHost.active = false
+        try await wait(for: "host resource subscription cancellation") {
+            core.closedResourceWatches == ["fixture-one"]
+        }
         resourceWindow.contentView = nil
 
         let activeTerminal = PageActiveState(active: false)
@@ -345,15 +346,17 @@ final class WorkspaceManagementTests: XCTestCase {
         let (terminalWindow, terminalView) = mount(terminalHost, size: NSSize(width: 420, height: 520))
         defer { terminalWindow.contentView = nil }
 
-        // Inactive must not poll terminal output.
         try await Task.sleep(for: .milliseconds(120))
         terminalView.layoutSubtreeIfNeeded()
-        XCTAssertEqual(core.terminalRefreshes, [])
+        XCTAssertEqual(core.terminalWatches, [])
 
-        // Becoming active triggers immediate refresh.
         activeTerminal.active = true
-        try await wait(for: "initial terminal output refresh") {
-            core.terminalRefreshes.contains("fixture-one:fixture-agent")
+        try await wait(for: "terminal output subscription") {
+            core.terminalWatches == ["fixture-one:fixture-agent"]
+        }
+        activeTerminal.active = false
+        try await wait(for: "terminal output subscription cancellation") {
+            core.closedTerminalWatches == ["fixture-one:fixture-agent"]
         }
     }
 
@@ -532,8 +535,10 @@ private final class WorkspaceManagementFixtureCore: KiteCore, @unchecked Sendabl
     private let items: [ItemInfo]
     private var state: CoreSnapshot
     private var recorded: [Call] = []
-    private var recordedResourceRefreshes: [String] = []
-    private var recordedTerminalRefreshes: [String] = []
+    private var recordedResourceWatches: [String] = []
+    private var recordedTerminalWatches: [String] = []
+    private var recordedClosedResourceWatches: [String] = []
+    private var recordedClosedTerminalWatches: [String] = []
 
     init(_ state: CoreSnapshot, items: [ItemInfo] = []) {
         self.state = state
@@ -543,8 +548,10 @@ private final class WorkspaceManagementFixtureCore: KiteCore, @unchecked Sendabl
 
     required init(unsafeFromHandle handle: UInt64) { fatalError("The workspace fixture has no Rust handle") }
     var calls: [Call] { lock.withLock { recorded } }
-    var resourceRefreshes: [String] { lock.withLock { recordedResourceRefreshes } }
-    var terminalRefreshes: [String] { lock.withLock { recordedTerminalRefreshes } }
+    var resourceWatches: [String] { lock.withLock { recordedResourceWatches } }
+    var terminalWatches: [String] { lock.withLock { recordedTerminalWatches } }
+    var closedResourceWatches: [String] { lock.withLock { recordedClosedResourceWatches } }
+    var closedTerminalWatches: [String] { lock.withLock { recordedClosedTerminalWatches } }
     func update(_ edit: (inout CoreSnapshot) -> Void) { lock.withLock { edit(&state) } }
     override func snapshot() throws -> CoreSnapshot { lock.withLock { state } }
     override func notifications() -> [AgentNoticeInfo] { [] }
@@ -595,12 +602,17 @@ private final class WorkspaceManagementFixtureCore: KiteCore, @unchecked Sendabl
         }
     }
 
-    override func refreshHostResources(hostId: String) async throws {
-        lock.withLock { recordedResourceRefreshes.append(hostId) }
+    override func watchHostResources(hostId: String) async throws {
+        lock.withLock { recordedResourceWatches.append(hostId) }
+        defer { lock.withLock { recordedClosedResourceWatches.append(hostId) } }
+        try await Task.sleep(for: .seconds(60))
     }
 
-    override func refreshTerminalOutput(hostId: String, agentId: String) async throws {
-        lock.withLock { recordedTerminalRefreshes.append("\(hostId):\(agentId)") }
+    override func watchTerminalOutput(hostId: String, agentId: String) async throws {
+        let target = "\(hostId):\(agentId)"
+        lock.withLock { recordedTerminalWatches.append(target) }
+        defer { lock.withLock { recordedClosedTerminalWatches.append(target) } }
+        try await Task.sleep(for: .seconds(60))
     }
 }
 

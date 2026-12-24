@@ -221,7 +221,7 @@ export async function main(argv: string[]): Promise<void> {
       }
       break;
     case "catalog-watch":
-      await watchCatalog(arg("name"));
+      await watchCatalog(arg("name"), values["terminal-path"]);
       break;
     case "catalog-read":
       output(json(await catalogRead()));

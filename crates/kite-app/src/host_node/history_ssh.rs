@@ -19,6 +19,7 @@ struct Remote {
     root: PathBuf,
     legacy: bool,
     commands: HashMap<ChannelId, (String, Vec<u8>)>,
+    stream_inputs: HashMap<ChannelId, tokio::process::ChildStdin>,
     streams: tokio::task::JoinSet<()>,
     catalog_size: Arc<AtomicUsize>,
 }
@@ -53,6 +54,8 @@ impl server::Handler for Remote {
                 .kill_on_drop(true)
                 .spawn()
                 .unwrap();
+            self.stream_inputs
+                .insert(channel, child.stdin.take().unwrap());
             self.streams.spawn(async move {
                 let mut out = child.stdout.take().unwrap();
                 let mut buf = [0; 4096];
@@ -79,11 +82,20 @@ impl server::Handler for Remote {
         data: &[u8],
         _: &mut ServerSession,
     ) -> std::result::Result<(), Self::Error> {
-        self.commands
-            .get_mut(&channel)
-            .unwrap()
-            .1
-            .extend_from_slice(data);
+        if let Some(input) = self.stream_inputs.get_mut(&channel) {
+            let _ = input.write_all(data).await;
+        } else if let Some((_, input)) = self.commands.get_mut(&channel) {
+            input.extend_from_slice(data);
+        }
+        Ok(())
+    }
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _: &mut ServerSession,
+    ) -> std::result::Result<(), Self::Error> {
+        self.stream_inputs.remove(&channel);
+        self.commands.remove(&channel);
         Ok(())
     }
     async fn channel_eof(
@@ -92,6 +104,7 @@ impl server::Handler for Remote {
         session: &mut ServerSession,
     ) -> std::result::Result<(), Self::Error> {
         let Some((command, input)) = self.commands.remove(&channel) else {
+            self.stream_inputs.remove(&channel);
             return Ok(());
         };
         let mut child = Command::new("/bin/sh")
@@ -214,11 +227,22 @@ if method=='status':
         result.pop('historyNativeApi',None)
         result.pop('historyWindowApi',None)
         result.pop('catalogWatchApi',None)
+        result.pop('workspaceWatchApi',None)
     print(json.dumps(result));sys.exit(0)
 if args[1]!='catalog-watch':
     while block:=sys.stdin.buffer.read(65536):
         s.sendall(struct.pack('>BI',0,len(block))+block)
     s.sendall(b'\x04\0\0\0\0')
+elif '--terminal-path' in args:
+    import threading
+    def forward_interest():
+        try:
+            while block:=os.read(0,4096):
+                s.sendall(struct.pack('>BI',0,len(block))+block)
+            s.sendall(b'\x04\0\0\0\0')
+        except OSError:
+            pass
+    threading.Thread(target=forward_interest,daemon=True).start()
 def read(n):
     data=b''
     while len(data)<n:
@@ -263,6 +287,7 @@ while True:
                 root: home,
                 legacy,
                 commands: HashMap::new(),
+                stream_inputs: HashMap::new(),
                 streams: tokio::task::JoinSet::new(),
                 catalog_size: server_size,
             };
@@ -513,6 +538,79 @@ async fn subscription_sends_no_idle_rows_and_delivers_changes_over_ssh() {
             .await
             .is_err()
     );
+    drop(stream);
+    fixture.ssh.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() {
+    use kite_agent::sessions::{CatalogWatch, Record, WorkspaceInterest};
+    let fixture = Fixture::new(false).await;
+    let repository = Repository::new(&fixture.ssh);
+    let (mut reference, file) = fixture.history(
+        "codex",
+        &[json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fixture"}]}})],
+    );
+    reference.kind = "path".into();
+    reference.value = file.to_str().unwrap().into();
+    let id = "e".repeat(32);
+    let mut record = Record::draft(id.clone(), "codex".into(), "Saved".into(), None, 0);
+    record.reference = Some(reference);
+    let write = fixture
+        .ssh
+        .exec(
+            &composer::helper_command("catalog-write"),
+            json!({"revision":0,"sessions":[record]})
+                .to_string()
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write.exit_status, Some(0));
+
+    let mut cache = CatalogCache::default();
+    repository.observe_cached(&[], &mut cache).await.unwrap();
+    let (_interest, view) = tokio::sync::watch::channel(WorkspaceInterest {
+        history: Some(id.clone()),
+        ..WorkspaceInterest::default()
+    });
+    let mut stream = CatalogWatch::start_workspace(fixture.ssh.clone(), &cache, "none", view);
+    let baseline = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            stream.notified().await;
+            stream.latest();
+            let state = stream.workspace();
+            if let Some(stamp) = state.history.as_ref().and_then(|h| h.get(&id)) {
+                assert!(state.inventory.is_some() && state.facts.is_some());
+                if state.admission.is_some() && state.notifications.is_some() {
+                    break stamp.clone();
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(4600), stream.notified())
+            .await
+            .is_err()
+    );
+    let mut contents = fs::read(&file).unwrap();
+    contents.extend_from_slice(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"later\"}]}}\n");
+    fs::write(&file, contents).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            stream.notified().await;
+            stream.latest();
+            if let Some(value) = stream.workspace().history.as_ref().and_then(|h| h.get(&id))
+                && value != &baseline
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
     drop(stream);
     fixture.ssh.close().await.unwrap();
 }

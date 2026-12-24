@@ -2,8 +2,18 @@ import { once } from "node:events";
 import { watch } from "node:fs";
 import { gzipSync } from "node:zlib";
 import type { Catalog } from "@kite/protocol";
-import { sha256 } from "@kite/runtime";
+import { lines, sha256 } from "@kite/runtime";
 import { catalogRead, catalogRoot } from "./catalog";
+import { type WorkspaceInterest, workspaceSampler } from "./workspace-watch";
+
+async function sendUpdate(update: unknown): Promise<void> {
+  const payload = Buffer.from(JSON.stringify(update));
+  if (payload.length > 4 * 1024 * 1024) throw new Error("subscription frame too large");
+  const bytes = gzipSync(payload, { level: 1 });
+  const size = Buffer.alloc(4);
+  size.writeUInt32BE(bytes.length);
+  if (!process.stdout.write(Buffer.concat([size, bytes]))) await once(process.stdout, "drain");
+}
 
 // Same byte sequence as the conditional read, excluding the volatile clock.
 function stampOf(catalog: Catalog): string {
@@ -27,7 +37,7 @@ export function catalogUpdate(now: Catalog, base: string, previous?: Catalog) {
 
 /** One subscriber on the authenticated command stream. Observe the directory
  * before the handshake so atomic renames and updates during connect are seen. */
-export async function watchCatalog(known: string): Promise<void> {
+export async function watchCatalog(known: string, terminalPath?: string): Promise<void> {
   let base = known,
     previous: Catalog | undefined;
   let dirty = true,
@@ -41,6 +51,26 @@ export async function watchCatalog(known: string): Promise<void> {
     closed = true;
     wake?.();
   };
+  const sample = terminalPath ? workspaceSampler(terminalPath) : undefined;
+  let interest: WorkspaceInterest = {};
+  let pending: { catalog: Catalog; interest: WorkspaceInterest } | undefined;
+  let sampling = false;
+  const refreshWorkspace = async () => {
+    if (!sample || sampling) return;
+    sampling = true;
+    try {
+      while (pending && !closed) {
+        const request = pending;
+        pending = undefined;
+        for (const workspace of await sample(request.catalog, request.interest)) {
+          if (closed) break;
+          await sendUpdate(workspace);
+        }
+      }
+    } finally {
+      sampling = false;
+    }
+  };
   const watcher = watch(catalogRoot(), (_, file) => {
     // Bun may coalesce the two sides of an atomic rename into the temporary name.
     if (
@@ -53,9 +83,46 @@ export async function watchCatalog(known: string): Promise<void> {
   });
   watcher.on("error", close);
   watcher.on("close", close);
-  process.stdin.once("end", close).resume();
+  if (sample) {
+    void (async () => {
+      try {
+        for await (const line of lines(Bun.stdin.stream(), 4096)) {
+          const request = JSON.parse(line.toString());
+          const terminal = request?.terminal;
+          const swarm = request?.swarm;
+          interest = {
+            resources: request?.resources === true,
+            ...(typeof request?.history === "string" && request.history.length <= 128
+              ? { history: request.history }
+              : {}),
+            ...(Number.isSafeInteger(terminal?.token) &&
+            typeof terminal.pane === "string" &&
+            typeof terminal.agent === "string"
+              ? { terminal }
+              : {}),
+            ...(Number.isSafeInteger(swarm?.token) &&
+            typeof swarm.session === "string" &&
+            swarm.session.length <= 128
+              ? {
+                  swarm: {
+                    token: swarm.token,
+                    session: swarm.session,
+                    expanded: swarm.expanded === true,
+                  },
+                }
+              : {}),
+          };
+          notify();
+        }
+      } finally {
+        close();
+      }
+    })().catch(close);
+  } else {
+    process.stdin.once("end", close).resume();
+  }
   // Filesystems can drop notifications. This check never sends unchanged rows.
-  const check = setInterval(notify, 30_000);
+  const check = setInterval(notify, sample ? 4_000 : 30_000);
   try {
     while (!closed) {
       if (!dirty)
@@ -66,13 +133,15 @@ export async function watchCatalog(known: string): Promise<void> {
       dirty = false;
       const current = await catalogRead();
       const update = catalogUpdate(current, base, previous);
-      if (!update) continue;
-      const bytes = gzipSync(JSON.stringify(update), { level: 1 });
-      const size = Buffer.alloc(4);
-      size.writeUInt32BE(bytes.length);
-      if (!process.stdout.write(Buffer.concat([size, bytes]))) await once(process.stdout, "drain");
-      previous = current;
-      base = update.stamp;
+      if (update) {
+        await sendUpdate(update);
+        previous = current;
+        base = update.stamp;
+      }
+      if (sample) {
+        pending = { catalog: current, interest };
+        void refreshWorkspace().catch(close);
+      }
     }
   } finally {
     clearInterval(check);

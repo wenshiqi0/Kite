@@ -521,6 +521,7 @@ impl Fixture {
             supports_compact_history: false,
             supports_resource_summary: false,
             supports_catalog_watch: false,
+            supports_workspace_watch: false,
             supports_session_create_open: false,
             provider_scan: Mutex::new(ProviderScanState::default()),
         });
@@ -2269,6 +2270,7 @@ impl MultiProxyFixture {
             supports_compact_history: false,
             supports_resource_summary: false,
             supports_catalog_watch: false,
+            supports_workspace_watch: false,
             supports_session_create_open: false,
             provider_scan: Mutex::new(ProviderScanState::default()),
         });
@@ -4171,6 +4173,7 @@ async fn create_session_uses_session_create_open_fast_path_and_preserves_failure
         supports_compact_history: false,
         supports_resource_summary: false,
         supports_catalog_watch: false,
+        supports_workspace_watch: false,
         supports_session_create_open: true,
         provider_scan: Mutex::new(ProviderScanState::default()),
     });

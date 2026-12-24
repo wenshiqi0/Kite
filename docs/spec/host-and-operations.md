@@ -42,8 +42,8 @@
 - 独立轻量工具 crate（`crates/kite-telemetry`）在 Linux 上以零子进程方式直接读取内核 `/proc`、`/sys` 与 cgroup v2，统一采集电源工况（`power_profile`）、CPU 物理核数/逻辑线程数/频率/占用/负载、GPU 利用率/显存/温度/频率、温度与功耗传感器及内存/Agent 预算事实；Rust 管理 CPU 差分（cgroup 占比按逻辑线程数归一化）、热态调度惩罚、内存预警、共享预算与启动预留。
 - **Linux cgroup v2 写入与范围收编双端同一契约**：Rust `kite-node exec-harness`（单线程预 Tokio 路径，由 Node 默认与 ACP 探测按能力启用）负责受管/Codex 新建 owner 的启动准入、热 slice 快速校验 / D-Bus `SetUnitProperties`、transient scope 收编与原地 `execve`；`@kite/platform` 负责 `configure` / `set_limit`、`exec-agent`、`attachCoreTerminal`、账本核对与孤儿回收、OOM 诊断及非原生 `exec-harness` 回退。两端**必须**共享同一 v1 `budget.lock` / `budget.json` 账本与 `kite-agents.slice` 契约；所有非显式 `set_limit` 的启动准入与迁移路径在持 `budget.lock` 后**必须**以账本内现行权威预算（`limit_bytes` / `high_bytes`）为准，严禁以锁外过期准入快照反向抬高已被调低的内核硬上限。
 - `TelemetryRecorder` 以有界环形缓冲定点记录最近工况历史（默认 60s 采样、温度/CPU 突变 15s 补记、每 5 分钟惰性原子落盘至 `telemetry-history.json`，常驻内存 < 30 KiB），经 `resources`、`resources --summary`、`resources --history` 与 `status.telemetry` 暴露给前端与 CLI。资源同步独立于聊天通道。
-- **常驻资源摘要**。每台已连接主机默认每 10 秒读取一次资源状态。主机通告 `resourceSummaryApi=1` 时，定时读取使用 `resources --summary`，保留 CPU、内存、压力告警和选机所需的当前指标，省略历史采样点与进程明细。客户端合并摘要时保留已缓存的详情，迟到的完整响应不得用较旧的读数覆盖当前指标。旧节点沿用 `resources` 并继续按 10 秒间隔定时读取。
-- **资源详情**。打开主机资源详情时读取完整视图。Android 与 macOS 在该页打开期间默认每 5 秒刷新，离开页面后结束详情轮询。手动刷新、总控台主动刷新和预算操作仍可按需读取完整视图。主机侧启动准入继续以实时预算与内核限额为准。
+- **资源准入摘要**。支持工作区推送的主机在订阅建立或准入状态、内存压力、预算发生变化时推送摘要，省略历史采样点与进程明细。客户端合并摘要时保留已缓存的详情，迟到的完整响应不得用较旧的读数覆盖当前指标。旧节点沿用 10 秒间隔的资源读取。
+- **资源详情**。Android 与 macOS 在主机资源页可见时订阅完整视图，关闭页面后结束观察。手动刷新、总控台主动刷新和预算操作按需读取完整视图。主机侧启动准入以实时预算与内核限额为准。
 - **预算口径**：
   - 所有受管 provider 及本地工具子进程的实际常驻内存计入共享 agent 预算；
   - 可回收的未映射文件缓存和内核缓存独立展示，**不计入**面板用量、预警、启动准入或调低校验；
@@ -71,6 +71,7 @@
 ## 5. Agent 通知与多端回访（RFC 0017）
 
 - Rust 持有通知事件身份、主机持久日志、移动端接收游标、去重逻辑、跨主机实时待处理动作聚合与目标主机/会话验证；原生层负责系统通知渠道、权限与点击导航。
+- 工作区订阅建立时主机推送通知游标，有新通知时推送变更。客户端从持久游标补取通知页，应用后原子推进游标。
 - 宿主机 `notificationFacts` 覆盖 `codex`、`antigravity`、`ply`、`dsh`、`pi` 与 `claude`，准确识别完成、审批、提问与失败终态而不丢失挂起交互。
 - 主机推送同时支持 FCM HTTP v1（`channel: "fcm"`，保持向后兼容）与无 GMS 自建 HTTP 通道（`channel: "ntfy"` / `"unifiedpush"`，严格校验 `https://` 或环回/Tailscale `http://`，`ntfy` 必须包含非空 topic 路径，有界重试与 404/410 自动清理）；Android 端内置零三方依赖的原生 `UnifiedPushReceiver` / `UnifiedPushConnector`（支持 distributor 发现、常量时间 token 校验、64 KiB UTF-8 截断保护与冷启动等待 `KiteCore` 初始化后调用 `receive_push_payload` 原子落盘），冷唤醒全流程无需预先建立 SSH 连接即可持久化并弹出仅导航通知。主机侧隐私策略与可选 Bearer 凭据存放于私有 `0600` 非符号链接 `~/.config/kite/push.json`（经 `kite-setup push` 配置与诊断），默认 `generic` 锁屏安全模式，严禁在任何推送载荷或状态日志中携带提示词、消息正文、终端输出、命令参数或密钥。
 - 点击通知**仅导航打开对应主机与会话**，绝不自动执行审批、跳过问题或发送消息。

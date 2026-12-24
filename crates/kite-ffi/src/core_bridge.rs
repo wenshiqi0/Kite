@@ -2596,6 +2596,22 @@ pub struct SwarmSnapshotInfo {
     pub edges: Vec<SwarmEdgeInfo>,
 }
 
+#[derive(uniffi::Object)]
+pub struct SwarmFeed {
+    inner: kite_app::SwarmSubscription,
+}
+
+#[uniffi::export]
+impl SwarmFeed {
+    pub async fn next(&self) -> Option<SwarmSnapshotInfo> {
+        self.inner.next().await.map(Into::into)
+    }
+
+    pub fn close(&self) {
+        self.inner.close();
+    }
+}
+
 impl From<kite_app::SwarmSnapshot> for SwarmSnapshotInfo {
     fn from(s: kite_app::SwarmSnapshot) -> Self {
         Self {
@@ -2788,6 +2804,10 @@ impl KiteCore {
     pub fn recommend_session_host(&self) -> Option<String> {
         self.inner.recommend_session_host()
     }
+
+    pub async fn refresh_session_host_recommendation(&self) -> Option<String> {
+        self.inner.refresh_session_host_recommendation().await
+    }
     pub async fn register_push(
         &self,
         device_id: String,
@@ -2937,6 +2957,12 @@ impl KiteCore {
     pub async fn refresh_host_resources(&self, host_id: String) -> Result<(), KiteError> {
         self.inner
             .refresh_host_resources(host_id)
+            .await
+            .map_err(Into::into)
+    }
+    pub async fn watch_host_resources(&self, host_id: String) -> Result<(), KiteError> {
+        self.inner
+            .watch_host_resources(host_id)
             .await
             .map_err(Into::into)
     }
@@ -3256,6 +3282,17 @@ impl KiteCore {
             .map_err(Into::into)
     }
 
+    pub async fn watch_terminal_output(
+        &self,
+        host_id: String,
+        agent_id: String,
+    ) -> Result<(), KiteError> {
+        self.inner
+            .watch_terminal_output(host_id, agent_id)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn send_agent_key(
         &self,
         host_id: String,
@@ -3378,6 +3415,17 @@ impl KiteCore {
             .await
             .map(Into::into)
             .map_err(Into::into)
+    }
+    pub fn subscribe_swarm(
+        &self,
+        host_id: String,
+        session_id: String,
+        expanded: bool,
+    ) -> Result<Option<Arc<SwarmFeed>>, KiteError> {
+        Ok(self
+            .inner
+            .subscribe_swarm(host_id, session_id, expanded)?
+            .map(|inner| Arc::new(SwarmFeed { inner })))
     }
     pub async fn inspect_swarm_member(
         &self,

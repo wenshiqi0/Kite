@@ -451,6 +451,7 @@ mod tests {
                 supports_compact_history: false,
                 supports_resource_summary: false,
                 supports_catalog_watch: false,
+                supports_workspace_watch: false,
                 supports_session_create_open: false,
                 provider_scan: Mutex::new(ProviderScanState::default()),
             });

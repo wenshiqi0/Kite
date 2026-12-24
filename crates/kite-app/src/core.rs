@@ -11,7 +11,7 @@ use kite_agent::{
     composer::skills::SkillDraft,
     composer::{self, Client as ChatClient, Composer, Selection, Upload},
     fingerprint, history, process, providers,
-    sessions::{CatalogCache, CatalogWatch},
+    sessions::{CatalogCache, CatalogWatch, WorkspaceInterest, WorkspaceSnapshot},
 };
 use kite_ssh::{AuthRegistry, Session, SshError, Target};
 use kite_store::{Host, PairedServer, Store};
@@ -87,6 +87,7 @@ mod recovery_tests;
 mod skills;
 mod subagent_history;
 mod swarm;
+mod workspace_view;
 use crate::{QuestionAnswer, QuestionPrompt, ResponseActivity};
 pub use key::ConversationKey;
 use key::{AgentKey, agent_source, approval_token, pane_key};
@@ -103,6 +104,7 @@ pub use swarm::{
     SwarmAlert, SwarmChannel, SwarmCounts, SwarmEdge, SwarmGoal, SwarmMember, SwarmMessage,
     SwarmPhase, SwarmSnapshot, SwarmStatus, SwarmTask, SwarmThread,
 };
+pub use workspace_view::SwarmSubscription;
 
 #[derive(Clone, Debug)]
 pub struct ConversationSession {
@@ -481,6 +483,7 @@ struct Connected {
     supports_compact_history: bool,
     supports_resource_summary: bool,
     supports_catalog_watch: bool,
+    supports_workspace_watch: bool,
     provider_scan: Mutex<ProviderScanState>,
 }
 impl Connected {
@@ -540,6 +543,11 @@ pub struct AppCore {
     network_available: AtomicBool,
     network_revision: AtomicU64,
     network_wake: Notify,
+    workspace_wake: Notify,
+    workspace_interest: tokio::sync::watch::Sender<WorkspaceInterest>,
+    workspace_view_token: AtomicU64,
+    swarm_updates: tokio::sync::watch::Sender<Option<(u64, Arc<SwarmSnapshot>)>>,
+    resource_views: Mutex<usize>,
     poll_job: Mutex<Option<JoinHandle<()>>>,
     resource_job: Mutex<Option<JoinHandle<()>>>,
     desktop_job: AsyncMutex<Option<DesktopJob>>,
@@ -578,6 +586,7 @@ pub struct AppCore {
     notifications: Arc<Mutex<notifications::NotificationInbox>>,
     unread_notifications: Arc<AtomicU32>,
     notification_job: Mutex<Option<JoinHandle<()>>>,
+    notification_sync_wake: Notify,
     notification_ready: Arc<AtomicBool>,
     clipboard_mirrors: Mutex<BTreeMap<String, clipboard::Mirror>>,
     clipboard_operations: AsyncMutex<()>,
@@ -613,6 +622,28 @@ impl AppCore {
 
     async fn fetch_agents_for_poll(&self, c: &Connected) -> Result<Vec<Agent>, AppError> {
         self.fetch_agents_inner(c, false).await
+    }
+
+    fn workspace_agents(
+        &self,
+        connection: &Connected,
+        inventory: &serde_json::Value,
+    ) -> Result<Vec<Agent>, AppError> {
+        let scan = providers::parse_pushed_scan(inventory)?;
+        let mut agents: Vec<Agent> = serde_json::from_value(inventory["terminal"].clone())
+            .map_err(|error| AppError::State(error.to_string()))?;
+        agents.retain(|agent| !agent.agent.as_deref().is_some_and(providers::harness_owner));
+        {
+            let mut cache = lock(&connection.provider_scan);
+            cache.invalidate();
+            let revision = cache.generation;
+            cache.finish_scan(revision, Instant::now(), scan.agents.clone());
+        }
+        if self.snapshot().providers != scan.providers {
+            self.update(|s| s.providers = scan.providers);
+        }
+        agents.extend(scan.agents);
+        Ok(agents)
     }
 
     async fn fetch_agents_inner(
@@ -736,6 +767,11 @@ impl AppCore {
             network_available: AtomicBool::new(true),
             network_revision: AtomicU64::new(0),
             network_wake: Notify::new(),
+            workspace_wake: Notify::new(),
+            workspace_interest: tokio::sync::watch::Sender::new(WorkspaceInterest::default()),
+            workspace_view_token: AtomicU64::new(1),
+            swarm_updates: tokio::sync::watch::Sender::new(None),
+            resource_views: Mutex::new(0),
             poll_job: Mutex::new(None),
             resource_job: Mutex::new(None),
             desktop_job: AsyncMutex::new(None),
@@ -777,6 +813,7 @@ impl AppCore {
                 .map(|b| b.unread_notifications.clone())
                 .unwrap_or_default(),
             notification_job: Mutex::new(None),
+            notification_sync_wake: Notify::new(),
             notification_ready: base
                 .map(|b| b.notification_ready.clone())
                 .unwrap_or_default(),
@@ -1106,13 +1143,15 @@ impl AppCore {
                         None
                     }
                 };
-                let resource_core = self.clone();
-                let resource_connection = connection.clone();
-                *lock(&self.resource_job) = Some(tokio::spawn(async move {
-                    resource_core
-                        .poll_resources(resource_connection, generation)
-                        .await;
-                }));
+                if !connection.supports_workspace_watch {
+                    let resource_core = self.clone();
+                    let resource_connection = connection.clone();
+                    *lock(&self.resource_job) = Some(tokio::spawn(async move {
+                        resource_core
+                            .poll_resources(resource_connection, generation)
+                            .await;
+                    }));
+                }
                 let core = self.clone();
                 let task = tokio::spawn(async move {
                     core.poll_connection(connection, generation, initial_agents, catalog_cache)
@@ -1224,6 +1263,8 @@ impl AppCore {
             supports_compact_history: node["compactHistoryApi"] == 1,
             supports_resource_summary: node["resourceSummaryApi"] == 1,
             supports_catalog_watch: node["catalogWatchApi"] == 1,
+            supports_workspace_watch: node["workspaceWatchApi"] == 1
+                && node["catalogWatchApi"] == 1,
             supports_session_create_open: node["sessionCreateOpenApi"]
                 .as_u64()
                 .is_some_and(|version| version >= 1),
@@ -1356,6 +1397,25 @@ impl AppCore {
         .await
     }
 
+    fn catalog_subscription(
+        &self,
+        connection: &Connected,
+        cache: &CatalogCache,
+    ) -> Option<CatalogWatch> {
+        if connection.supports_workspace_watch {
+            Some(CatalogWatch::start_workspace(
+                connection.ssh.clone(),
+                cache,
+                connection.terminal_path_arg(),
+                self.workspace_interest.subscribe(),
+            ))
+        } else {
+            connection
+                .supports_catalog_watch
+                .then(|| CatalogWatch::start(connection.ssh.clone(), cache))
+        }
+    }
+
     async fn poll_connection(
         self: Arc<Self>,
         connection: Arc<Connected>,
@@ -1364,9 +1424,16 @@ impl AppCore {
         mut catalog_cache: CatalogCache,
     ) {
         let mut network_revision = self.network_revision.load(Ordering::SeqCst).wrapping_sub(1);
-        let mut subscription = connection
-            .supports_catalog_watch
-            .then(|| CatalogWatch::start(connection.ssh.clone(), &catalog_cache));
+        let pushes_workspace = connection.supports_workspace_watch;
+        let mut subscription = self.catalog_subscription(&connection, &catalog_cache);
+        let mut workspace = WorkspaceSnapshot::default();
+        let mut selection_changed = false;
+        let new_value = |next: &Option<Arc<serde_json::Value>>,
+                         current: &Option<Arc<serde_json::Value>>| {
+            next.as_ref()
+                .filter(|next| current.as_ref().is_none_or(|old| !Arc::ptr_eq(next, old)))
+                .cloned()
+        };
         let mut restart_at = Instant::now();
         let mut synced_agents = None;
         let mut last_read = None::<Instant>;
@@ -1415,6 +1482,17 @@ impl AppCore {
                 self.schedule_recovery(&connection.host.id, generation);
                 return;
             }
+            if subscription.as_ref().is_some_and(CatalogWatch::stopped) {
+                subscription = None;
+                last_read = None;
+                restart_at =
+                    Instant::now() + Duration::from_secs(if pushes_workspace { 2 } else { 20 });
+            }
+            let observed = subscription
+                .as_mut()
+                .map(CatalogWatch::workspace)
+                .unwrap_or_default();
+            let inventory = new_value(&observed.inventory, &workspace.inventory);
             let starting = !lock(&self.agent_starts).is_empty()
                 || lock(&self.state)
                     .snapshot
@@ -1428,10 +1506,14 @@ impl AppCore {
             } else {
                 Duration::from_secs(8)
             };
-            let agents = if let Some(initial) = initial_agents.take() {
+            let agents = if let Some(inventory) = &inventory {
+                initial_agents = None;
+                Some(Ok(self.workspace_agents(&connection, inventory)))
+            } else if let Some(initial) = initial_agents.take() {
                 Some(Ok(Ok(initial)))
-            } else if network_changed
-                || last_inventory_poll.is_none_or(|last| last.elapsed() >= interval)
+            } else if !pushes_workspace
+                && (network_changed
+                    || last_inventory_poll.is_none_or(|last| last.elapsed() >= interval))
             {
                 Some(tokio::select! {
                     result = tokio::time::timeout(Duration::from_secs(55), self.fetch_agents_for_poll(&connection)) => result,
@@ -1538,11 +1620,6 @@ impl AppCore {
                 }
             }
             let agents = self.snapshot().agents;
-            if subscription.as_ref().is_some_and(CatalogWatch::stopped) {
-                subscription = None;
-                last_read = None;
-                restart_at = Instant::now() + Duration::from_secs(20);
-            }
             let agents_changed = synced_agents.as_ref() != Some(&agents);
             let refresh = if let Some(stream) = &mut subscription {
                 if (stream.changed() || agents_changed)
@@ -1556,7 +1633,9 @@ impl AppCore {
             } else {
                 // Older nodes have no change stream. Keep discovery working with
                 // infrequent conditional reads, including when agents change.
-                agents_changed || last_read.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+                !pushes_workspace
+                    && (agents_changed
+                        || last_read.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)))
             };
             if refresh {
                 match self
@@ -1577,15 +1656,96 @@ impl AppCore {
                 && connection.supports_catalog_watch
                 && Instant::now() >= restart_at
             {
-                subscription = Some(CatalogWatch::start(connection.ssh.clone(), &catalog_cache));
+                subscription = self.catalog_subscription(&connection, &catalog_cache);
             }
-            if let Err(error) = self.refresh_selected(&connection, generation, true).await {
-                self.report(&error);
+            if !pushes_workspace
+                || (self.observer.history_visible()
+                    && (selection_changed || refresh || inventory.is_some() || network_changed))
+            {
+                if let Err(error) = self.refresh_selected(&connection, generation, true).await {
+                    self.report(&error);
+                }
             }
-            // Catalog events need not rerun discovery and activity reads.
-            if network_changed || last_activity_poll.is_none_or(|last| last.elapsed() >= interval) {
-                self.refresh_session_activity(&connection, generation).await;
-                last_activity_poll = Some(Instant::now());
+            if pushes_workspace {
+                let history = self
+                    .observer
+                    .history_visible()
+                    .then(|| self.selected())
+                    .flatten()
+                    .map(|key| key.conversation);
+                self.workspace_interest.send_if_modified(|interest| {
+                    if interest.history == history {
+                        return false;
+                    }
+                    interest.history = history;
+                    true
+                });
+                if let Some(facts) = &observed.facts
+                    && (new_value(&observed.facts, &workspace.facts).is_some()
+                        || refresh
+                        || inventory.is_some())
+                {
+                    self.apply_session_activity(&connection, generation, Some(facts))
+                        .await;
+                }
+                if new_value(&observed.history, &workspace.history).is_some()
+                    && self.observer.history_visible()
+                    && let Some(key) = self.selected()
+                    && observed
+                        .history
+                        .as_ref()
+                        .and_then(|value| value.get(&key.conversation))
+                        != workspace
+                            .history
+                            .as_ref()
+                            .and_then(|value| value.get(&key.conversation))
+                {
+                    self.read_live(&key, |live| live.history_wake.notify_one());
+                }
+                if new_value(&observed.notifications, &workspace.notifications).is_some() {
+                    self.notification_sync_wake.notify_one();
+                }
+                for (next, current, summary) in [
+                    (&observed.admission, &workspace.admission, true),
+                    (&observed.resources, &workspace.resources, false),
+                ] {
+                    if let Some(profile) = new_value(next, current) {
+                        let profile = if profile.is_null() {
+                            Ok(crate::resources::HostResources {
+                                problem: Some("host resource sample unavailable".into()),
+                                ..Default::default()
+                            })
+                        } else {
+                            serde_json::from_value(profile.as_ref().clone())
+                        };
+                        if let Ok(profile) = profile {
+                            self.install_resources(
+                                &connection.host.id,
+                                generation,
+                                profile,
+                                summary,
+                            );
+                        }
+                    }
+                }
+                if let Some(terminal) = new_value(&observed.terminal, &workspace.terminal) {
+                    self.apply_terminal_push(&connection, &terminal);
+                }
+                if let Some(swarm) = new_value(&observed.swarm, &workspace.swarm) {
+                    self.apply_swarm_push(&connection, &swarm);
+                }
+                workspace = observed;
+            } else {
+                if network_changed
+                    || last_activity_poll.is_none_or(|last| last.elapsed() >= interval)
+                {
+                    self.refresh_session_activity(&connection, generation).await;
+                    last_activity_poll = Some(Instant::now());
+                }
+                let terminal = self.workspace_interest.borrow().terminal.clone();
+                if let Some(terminal) = terminal.filter(|_| self.observer.history_visible()) {
+                    let _ = self.refresh_terminal_output(terminal.agent).await;
+                }
             }
             let poll_sleep = if starting || self.observer.history_visible() {
                 Duration::from_secs(2)
@@ -1594,17 +1754,19 @@ impl AppCore {
             } else {
                 interval
             };
-            tokio::select! {
+            selection_changed = tokio::select! {
                 _ = async {
                     if let Some(stream) = &mut subscription {
                         stream.notified().await;
                     } else {
                         std::future::pending::<()>().await;
                     }
-                } => {},
-                _ = tokio::time::sleep(poll_sleep) => {},
-                _ = self.network_wake.notified() => {},
-            }
+                } => false,
+                _ = tokio::time::sleep(poll_sleep), if !pushes_workspace => false,
+                _ = tokio::time::sleep_until(restart_at.into()), if pushes_workspace && subscription.is_none() => false,
+                _ = self.network_wake.notified() => false,
+                _ = self.workspace_wake.notified(), if pushes_workspace => true,
+            };
         }
     }
 

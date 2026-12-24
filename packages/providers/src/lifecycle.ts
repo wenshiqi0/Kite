@@ -84,7 +84,8 @@ import {
   sanitizeErrorObject,
   socketListening,
 } from "./harness-recovery";
-import { historyFiles, questionRecords } from "./history";
+import { historyFiles, historyStamp, questionRecords } from "./history";
+import { nativeHistoryFile } from "./native-history";
 import { pruneRetiredOwner, sessionForUpdate } from "./retired-owner";
 import { codexSubagents } from "./subagents";
 import {
@@ -1001,18 +1002,41 @@ function normalizeNotificationStatus(
   return raw;
 }
 
+export async function sessionAgents(
+  binary: string,
+  records: SessionRecord[],
+  tolerateTerminalFailure = false,
+) {
+  const terminalAgents =
+    binary === "none"
+      ? Promise.resolve([])
+      : api(binary, "agent.list", {}).then((result) => array(result.agents).map(object));
+  const [terminal, harness] = await Promise.all([
+    tolerateTerminalFailure ? terminalAgents.catch(() => []) : terminalAgents,
+    harnessAgents(records),
+  ]);
+  return { terminal, harness };
+}
+
 // session-facts also covers archived owners and supplies workspace details
 // to the client. The node's notification-facts scan needs only user events.
-export async function notificationFacts(binary: string, forSessions = false): Promise<Json> {
-  const records = (await catalogRead()).sessions,
-    agents = [
-      ...(await api(binary, "agent.list", {}).then(
-        (result) => array(result.agents).map(object),
-        () => [],
-      )),
-      ...(await harnessAgents(records)),
-    ],
-    facts: ObjectValue[] = [],
+export async function notificationFacts(
+  binary: string,
+  forSessions = false,
+  observation?: {
+    records: SessionRecord[];
+    agents: ObjectValue[];
+    history: Record<string, string>;
+    historyTarget: string | undefined;
+  },
+) {
+  const records = observation?.records ?? (await catalogRead()).sessions;
+  const inventory = observation ? undefined : await sessionAgents(binary, records, true);
+  const agents = observation?.agents ?? [
+    ...(inventory?.terminal ?? []),
+    ...(inventory?.harness ?? []),
+  ];
+  const facts: ObjectValue[] = [],
     gitMemo = new Map<string, Promise<GitWorkspaceSummary | undefined>>();
   const resolveGitWorkspace = async (
     cwd: string | null | undefined,
@@ -1142,7 +1166,8 @@ export async function notificationFacts(binary: string, forSessions = false): Pr
       }
       continue;
     }
-    if (!agent || agent.launch_pending) continue;
+    const trackHistory = observation?.historyTarget === record.id;
+    if ((!agent || agent.launch_pending) && !trackHistory) continue;
     let pending = delegatedInteraction(record);
     const reference = record.reference;
     let controls = "",
@@ -1151,7 +1176,11 @@ export async function notificationFacts(binary: string, forSessions = false): Pr
       try {
         const dir = harnessDirectory(reference.value);
         const historyPath = join(dir, "history.jsonl");
-        if (existsSync(historyPath)) controls = (await questionRecords(historyPath)).toString();
+        if (existsSync(historyPath)) {
+          if (trackHistory && observation)
+            observation.history[record.id] = historyStamp(historyPath);
+          if (agent) controls = (await questionRecords(historyPath)).toString();
+        }
         const state = object(readJson(join(dir, "state.json")));
         const stateStatus = String(state.status);
         const terminalStatus: "done" | "failed" | "cancelled" | undefined =
@@ -1206,7 +1235,17 @@ export async function notificationFacts(binary: string, forSessions = false): Pr
             (underActive || underArchived) && file.endsWith(".jsonl"),
             "invalid history source",
           );
-          controls = (await questionRecords(file)).toString();
+          if (trackHistory && observation)
+            observation.history[record.id] = historyStamp(resolvedFile);
+          if (agent) controls = (await questionRecords(file)).toString();
+        } else if (
+          trackHistory &&
+          observation &&
+          reference.kind === "id" &&
+          UUID.test(reference.value)
+        ) {
+          const native = await nativeHistoryFile(reference.value).catch(() => null);
+          if (native) observation.history[record.id] = historyStamp(native);
         }
       } catch {
         known = false;
@@ -1238,14 +1277,18 @@ export async function notificationFacts(binary: string, forSessions = false): Pr
               file.endsWith(".jsonl"),
             "invalid history source",
           );
-          const claudeState = claudeAskQuestionState(file);
-          controls = claudeState.controls;
-          if (!pending && claudeState.interaction) pending = claudeState.interaction;
+          if (trackHistory && observation) observation.history[record.id] = historyStamp(file);
+          if (agent) {
+            const claudeState = claudeAskQuestionState(file);
+            controls = claudeState.controls;
+            if (!pending && claudeState.interaction) pending = claudeState.interaction;
+          }
         }
       } catch {
         known = false;
       }
     }
+    if (!agent || agent.launch_pending) continue;
     const hasControlQuestion =
       controls.includes('"ask_question"') ||
       controls.includes('"Run ask_question"') ||

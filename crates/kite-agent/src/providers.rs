@@ -59,7 +59,14 @@ pub fn managed(id: &str) -> bool {
 }
 
 fn parse_scan(bytes: &[u8]) -> Result<Scan, Error> {
-    let wire: WireScan = serde_json::from_slice(bytes)?;
+    validate_scan(serde_json::from_slice(bytes)?)
+}
+
+pub fn parse_pushed_scan(value: &Value) -> Result<Scan, Error> {
+    validate_scan(WireScan::deserialize(value)?)
+}
+
+fn validate_scan(wire: WireScan) -> Result<Scan, Error> {
     if wire.providers.len() > MAX_PROVIDERS || wire.agents.len() > MAX_AGENTS {
         return Err(Error::Invalid("invalid provider inventory"));
     }

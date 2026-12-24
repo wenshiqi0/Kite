@@ -43,6 +43,8 @@ private struct SwarmSessionMonitoring: ViewModifier {
                 loader.start(watch.session, expanded: watch.expanded, canRead: {
                     let context = SwarmSessionContext(watch.session, in: model.snapshot)
                     return context?.provider == .antigravity && context?.connected == true
+                }, subscribe: { key, expanded in
+                    try model.subscribeSwarm(hostId: key.hostId, sessionId: key.sessionId, expanded: expanded)
                 }, fetch: { key, etag, before in
                     try await model.antigravitySwarm(hostId: key.hostId, sessionId: key.sessionId, etag: etag, before: before)
                 })

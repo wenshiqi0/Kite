@@ -1,0 +1,195 @@
+import { readFileSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import {
+  type Catalog,
+  type Json,
+  json,
+  type ObjectValue,
+  object,
+  parse,
+  UUID,
+} from "@kite/protocol";
+import { home, run } from "@kite/runtime";
+import { swarmSnapshotJson } from "./antigravity-swarm";
+import { api } from "./codex";
+import { providers } from "./harness";
+import { notificationFacts, sessionAgents } from "./lifecycle";
+
+export interface WorkspaceInterest {
+  resources?: boolean;
+  history?: string;
+  terminal?: {
+    token: number;
+    pane: string;
+    agent: string;
+    session?: Json;
+  };
+  swarm?: { token: number; session: string; expanded: boolean };
+}
+
+export interface WorkspaceUpdate {
+  workspace: { topic: string; value: Json };
+}
+
+function notificationsSequence(): string {
+  const socket = process.env.KITE_NODE_SOCKET;
+  if (!socket) return "0";
+  const path = join(dirname(socket), "notifications.json");
+  try {
+    if (statSync(path).size > 4 * 1024 * 1024) return "0";
+    const sequence = object(parse(readFileSync(path, "utf8"))).sequence;
+    return typeof sequence === "number" && Number.isSafeInteger(sequence) ? String(sequence) : "0";
+  } catch {
+    return "0";
+  }
+}
+
+async function resources(full: boolean): Promise<ObjectValue | null> {
+  const command = [process.env.KITE_NODE_BIN || join(home(), ".local/bin/kite-node"), "resources"];
+  if (!full) command.push("--summary");
+  try {
+    const sampled = await run(command, { timeout: 2500, limit: 256 * 1024 });
+    return object(parse(sampled.stdout.toString()));
+  } catch {
+    return null;
+  }
+}
+
+function admission(profile: ObjectValue | null): Json {
+  if (profile === null) return null;
+  const {
+    available,
+    problem,
+    memory_pressure,
+    reason,
+    can_start_agents,
+    limit_enforced,
+    agent_memory_limit_bytes,
+  } = profile;
+  return json({
+    available,
+    problem,
+    memory_pressure,
+    reason,
+    can_start_agents,
+    limit_enforced,
+    agent_memory_limit_bytes,
+  });
+}
+
+function sameSession(left: Json | undefined, right: Json | undefined): boolean {
+  if (!left || !right) return !left && !right;
+  if (typeof left !== "object" || typeof right !== "object") return false;
+  const a = object(left);
+  const b = object(right);
+  return ["source", "agent", "kind", "value"].every((key) => a[key] === b[key]);
+}
+
+export function workspaceSampler(terminalPath: string) {
+  const previous = new Map<string, string>();
+  let previousFacts: Map<string, string> | undefined;
+  let knownProviders: Awaited<ReturnType<typeof providers>> | undefined;
+  let providerScanAt = 0;
+
+  return async (catalog: Catalog, interest: WorkspaceInterest): Promise<WorkspaceUpdate[]> => {
+    const updates: WorkspaceUpdate[] = [];
+    const changed = (topic: string, value: Json, stamp = JSON.stringify(value)) => {
+      if (previous.get(topic) === stamp) return;
+      previous.set(topic, stamp);
+      updates.push({ workspace: { topic, value } });
+    };
+    const inventory = sessionAgents(terminalPath, catalog.sessions).then(async (agents) => {
+      if (!knownProviders || Date.now() - providerScanAt >= 120_000) {
+        knownProviders = await providers({ checkAntigravityAuth: false });
+        providerScanAt = Date.now();
+      }
+      changed(
+        "inventory",
+        json({ terminal: agents.terminal, agents: agents.harness, providers: knownProviders }),
+      );
+      const history: Record<string, string> = {};
+      const facts = await notificationFacts(terminalPath, true, {
+        records: catalog.sessions,
+        agents: [...agents.terminal, ...agents.harness],
+        history,
+        historyTarget: interest.history,
+      });
+      const projected = facts.facts.map(
+        ({ session_id, thread, controls, controls_known, interaction, git_workspace }) =>
+          json({
+            session_id,
+            thread,
+            controls,
+            controls_known,
+            interaction,
+            git_workspace,
+          }) as ObjectValue,
+      );
+      const currentFacts = new Map(
+        projected.map((fact) => [String(fact.session_id), JSON.stringify(fact)]),
+      );
+      const changedFacts = projected.filter(
+        (fact) =>
+          previousFacts?.get(String(fact.session_id)) !== currentFacts.get(String(fact.session_id)),
+      );
+      const removedFacts = [...(previousFacts?.keys() ?? [])].filter((id) => !currentFacts.has(id));
+      if (!previousFacts || changedFacts.length || removedFacts.length) {
+        updates.push({
+          workspace: { topic: "facts", value: { changed: changedFacts, removed: removedFacts } },
+        });
+      }
+      previousFacts = currentFacts;
+      changed("history", history);
+      const target = interest.terminal;
+      if (!target) {
+        previous.delete("terminal");
+        return;
+      }
+      const agent = agents.terminal.find(
+        (candidate) =>
+          candidate.pane_id === target.pane &&
+          candidate.terminal_id === target.agent &&
+          sameSession(candidate.agent_session, target.session),
+      );
+      const pane = target.pane.replace(/^hc:/, "");
+      if (!agent || !/^[A-Za-z0-9_-]{1,128}$/.test(pane)) return;
+      const result = await api(terminalPath, "agent.read", { target: `hc:${pane}` });
+      const text = object(result.read).text;
+      if (typeof text === "string") changed("terminal", { token: target.token, text });
+    });
+    const telemetry = resources(interest.resources === true).then((profile) => {
+      if (interest.resources) {
+        changed("resources", profile);
+        previous.set("admission", JSON.stringify(admission(profile)));
+      } else {
+        previous.delete("resources");
+        changed("admission", profile, JSON.stringify(admission(profile)));
+      }
+    });
+    const swarm = interest.swarm;
+    if (swarm) {
+      const ref = catalog.sessions.find((record) => record.id === swarm.session)?.reference;
+      let snapshot: Json = { status: "empty" };
+      if (
+        ref?.source === "kite:harness" &&
+        ref.agent === "antigravity" &&
+        ref.kind === "id" &&
+        UUID.test(ref.value)
+      ) {
+        try {
+          snapshot = swarmSnapshotJson(ref.value, swarm.expanded ? {} : { tail: 1 });
+        } catch {
+          snapshot = { status: "unavailable" };
+        }
+      }
+      changed("swarm", { token: swarm.token, snapshot });
+    } else {
+      previous.delete("swarm");
+    }
+    changed("notifications", notificationsSequence());
+    // A transient terminal read failure preserves the last inventory. The
+    // other topics can still advance and the next host observation retries.
+    await Promise.allSettled([inventory, telemetry]);
+    return updates;
+  };
+}

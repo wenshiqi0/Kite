@@ -924,30 +924,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             val next = engine.core.antigravitySwarm(hostId, sessionId, tag, null)
             if (swarmContextKey != key || gen < swarmAppliedGen) return
             swarmAppliedGen = gen
-            swarmError = null
-            when (next.status) {
-                SwarmStatusInfo.UNCHANGED -> {
-                    swarmEtag = next.etag.ifBlank { swarmEtag }
-                }
-                SwarmStatusInfo.READY -> {
-                    swarmEtag = next.etag.ifBlank { null }
-                    val prev = swarmSnapshot
-                    swarmSnapshot = if (
-                        prev != null &&
-                        prev.status == SwarmStatusInfo.READY &&
-                        prev.swarmId == next.swarmId &&
-                        prev.messagesOffset < next.messagesOffset
-                    ) {
-                        mergeEarlierSwarmMessages(next, prev)
-                    } else {
-                        next
-                    }
-                }
-                SwarmStatusInfo.EMPTY, SwarmStatusInfo.UNAVAILABLE -> {
-                    swarmEtag = next.etag.ifBlank { null }
-                    swarmSnapshot = next
-                }
-            }
+            applyLatestSwarmSnapshot(next)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -959,6 +936,56 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                 swarmPollInFlightCount = (swarmPollInFlightCount - 1).coerceAtLeast(0)
                 if (swarmPollInFlightCount == 0) swarmLoading = false
             }
+        }
+    }
+
+    private fun applyLatestSwarmSnapshot(next: SwarmSnapshotInfo) {
+        swarmError = null
+        if (next.status == SwarmStatusInfo.UNCHANGED) {
+            swarmEtag = next.etag.ifBlank { swarmEtag }
+            return
+        }
+        swarmEtag = next.etag.ifBlank { null }
+        val previous = swarmSnapshot
+        swarmSnapshot = if (
+            next.status == SwarmStatusInfo.READY &&
+            previous != null &&
+            previous.status == SwarmStatusInfo.READY &&
+            previous.swarmId == next.swarmId &&
+            previous.messagesOffset < next.messagesOffset
+        ) {
+            mergeEarlierSwarmMessages(next, previous)
+        } else {
+            next
+        }
+    }
+
+    suspend fun observeSwarm(hostId: String, sessionId: String, expanded: Boolean) {
+        val key = "$hostId/$sessionId"
+        if (swarmContextKey != key) resetSwarmContext(key, closePanel = false)
+        try {
+            val stream = engine.core.subscribeSwarm(hostId, sessionId, expanded)
+            if (stream == null) {
+                while (swarmContextKey == key) {
+                    pollSwarm(hostId, sessionId)
+                    kotlinx.coroutines.delay(if (expanded) 2_500L else 10_000L)
+                }
+                return
+            }
+            try {
+                while (swarmContextKey == key) {
+                    val update = stream.next() ?: break
+                    if (swarmContextKey != key) break
+                    swarmAppliedGen = ++swarmPollGen
+                    applyLatestSwarmSnapshot(update)
+                }
+            } finally {
+                stream.close()
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (swarmContextKey == key) swarmError = error.message ?: error.javaClass.simpleName
         }
     }
 
