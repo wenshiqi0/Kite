@@ -108,7 +108,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     }
     val isAntigravitySession = swarmProvider == "antigravity"
     val connected = state?.connection == ConnectionStatus.CONNECTED
-    val tasks = currentSession?.takeIf { !vm.creatingAgent && state?.selectedHost != null }?.let { session ->
+    val tasks = currentSession?.takeIf { !vm.creatingAgent && state.selectedHost != null }?.let { session ->
         remember(session.subagents, session.subagentsError, connected) {
             AssociatedTaskList(session.subagents, session.subagentsError, connected).takeIf { it.hasContent }
         }
@@ -730,8 +730,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 }
                 },
                 secondaryContent = { paneModifier ->
-                    if (destination == ChatPanel.Tasks && tasks != null && currentSession != null) {
-                        key(state?.selectedHost, currentSession.id) {
+                    if (destination == ChatPanel.Tasks && tasks != null) {
+                        key(state.selectedHost, currentSession.id) {
                             AssociatedTaskPanel(
                                 tasks, currentSession.provider, orchestrationSplitMode,
                                 onClose = { setPanelOpen(false) },

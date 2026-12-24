@@ -320,9 +320,9 @@ class AssociatedTaskPresentationTest {
         val density = test.targetContext.resources.displayMetrics.density
         val titleBounds = bounds(text = title)
         assertTrue("Title keeps usable width: $titleBounds", titleBounds.width() / density >= 130f)
-        val button = requireNotNull(find(description = "打开关联任务"))
+        val button = actionNode(requireNotNull(find(description = "打开关联任务")), AccessibilityNodeInfo.ACTION_CLICK)
         if (Build.VERSION.SDK_INT >= 30) assertEquals("2 个运行中", button.stateDescription?.toString())
-        assertTrue(bounds(description = "打开关联任务").height() / density >= 47f)
+        assertTrue(Rect().also(button::getBoundsInScreen).height() / density >= 47f)
         assertTrue(titleBounds.right <= bounds(description = "打开关联任务").left)
         assertNull(find(text = "关联任务 · 4"))
         screenshot("chat-title.png")

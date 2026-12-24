@@ -33,7 +33,8 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -411,8 +412,9 @@ internal fun OrchestrationEntryButton(
         modifier = modifier
             .size(48.dp)
             .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .semantics {
+            .clickable(role = Role.Button, onClick = onClick)
+            // Expose one button with a live count, not separate nodes for its label and badge.
+            .clearAndSetSemantics {
                 contentDescription = contentDesc
                 if (description != null) stateDescription = description
             },
