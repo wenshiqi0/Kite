@@ -67,38 +67,56 @@ struct SessionSwarmButton: View {
             let title = swarmText(open ? "collapse" : "open")
             let value = [entry.activeCount > 0 ? swarmFormat("active_members_count", entry.activeCount) : nil,
                          entry.hasAlert ? swarmText("alerts") : nil].compactMap { $0 }.joined(separator: " · ")
-            let fill = if open {
-                SwarmPalette.accentSurface
-            } else if entry.hasAlert {
-                SwarmPalette.warningSurface
-            } else {
-                entry.ready ? SwarmPalette.raised : Color.clear
-            }
-            Button(action: action) {
+            ChatPanelButton(title: title, value: value, badge: entry.badge, open: open,
+                            ready: entry.ready, hasAlert: entry.hasAlert, action: action) {
                 SwarmBeeSprite(name: SwarmBeeArtwork.coordinator, state: entry.activeCount > 0 ? .working : .waiting, width: 22)
-                    .frame(width: 34, height: 28)
-                    .background(fill, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(alignment: .topTrailing) {
-                        if let badge = entry.badge {
-                            Text(badge)
-                                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 3)
-                                .frame(height: 12)
-                                .foregroundStyle(SwarmPalette.background)
-                                .background(entry.hasAlert ? SwarmPalette.warning : SwarmPalette.success, in: Capsule())
-                                .offset(x: 3, y: -2)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(SwarmControlStyle())
-            .help(value.isEmpty ? title : "\(title) · \(value)")
-            .accessibilityLabel(title)
-            .accessibilityValue(value)
-            .accessibilityAddTraits(open ? .isSelected : [])
             .accessibilityIdentifier("chat-swarm")
         }
+    }
+}
+
+struct ChatPanelButton<Icon: View>: View {
+    let title: String
+    let value: String
+    let badge: String?
+    let open: Bool
+    var ready = true
+    var hasAlert = false
+    let action: () -> Void
+    @ViewBuilder var icon: Icon
+
+    var body: some View {
+        let fill = if open {
+            SwarmPalette.accentSurface
+        } else if hasAlert {
+            SwarmPalette.warningSurface
+        } else {
+            ready ? SwarmPalette.raised : Color.clear
+        }
+        Button(action: action) {
+            icon
+                .frame(width: 34, height: 28)
+                .background(fill, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(alignment: .topTrailing) {
+                    if let badge {
+                        Text(badge)
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 3)
+                            .frame(height: 12)
+                            .foregroundStyle(SwarmPalette.background)
+                            .background(hasAlert ? SwarmPalette.warning : SwarmPalette.success, in: Capsule())
+                            .offset(x: 3, y: -2)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(SwarmControlStyle())
+        .help(value.isEmpty ? title : "\(title) · \(value)")
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
+        .accessibilityAddTraits(open ? .isSelected : [])
     }
 }
 

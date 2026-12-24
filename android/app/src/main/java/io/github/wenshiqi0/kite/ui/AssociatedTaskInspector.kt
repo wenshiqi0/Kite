@@ -35,6 +35,7 @@ internal fun AssociatedTaskInspector(
     load: suspend () -> SubagentInspectionInfo,
     dismiss: () -> Unit,
     takeOver: (() -> Unit)? = null,
+    provider: String? = task.provider,
 ) {
     var history by remember { mutableStateOf<SubagentInspectionInfo?>(null) }
     var loading by remember { mutableStateOf(false) }
@@ -96,15 +97,15 @@ internal fun AssociatedTaskInspector(
                 val roleLabel = subagentRoleLabel(task.role, task.label)
                 val metaParts = listOfNotNull(
                     task.machine,
-                    task.provider?.let { providerLabel(it) },
                     roleLabel,
                 ).joinToString(" · ")
-                if (metaParts.isNotEmpty() || task.delegationPolicy != null) {
+                if (provider != null || metaParts.isNotEmpty() || task.delegationPolicy != null) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        if (provider != null) HarnessIcon(provider, Modifier.size(16.dp))
                         if (metaParts.isNotEmpty()) {
                             Text(
                                 metaParts,

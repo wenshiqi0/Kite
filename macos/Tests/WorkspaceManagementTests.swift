@@ -259,13 +259,51 @@ final class WorkspaceManagementTests: XCTestCase {
         XCTAssertEqual(model.draft, "分栏时也保留这条草稿。")
         try attachSnapshot(view, name: "workspace-chat-swarm-split")
 
-        try toggleSwarm(in: view, window: window)
+        try toggleTasks(in: view, window: window)
+        try await wait(for: "task list alongside the original chat") {
+            view.layoutSubtreeIfNeeded()
+            return self.pageBack(in: view) != nil && model.isViewingConversation && editor.keyboardActive
+        }
+        XCTAssertEqual(controls.preferredContentSize.width, 960)
+        XCTAssertTrue(composer(in: view) === editor)
+        XCTAssertEqual(model.draft, "分栏时也保留这条草稿。")
+        try attachSnapshot(view, name: "workspace-chat-tasks-split")
+
+        state.revision += 1
+        state.sessions[0].subagents = [
+            SubagentInfo(id: "delegated/fixture-two/review", parentId: "shared", name: "远端审核", task: "检查交互",
+                         status: "blocked", updatedMs: 3, hostId: "fixture-two", sessionId: "review",
+                         provider: "claude", connected: true)
+        ]
+        state.sessions[0].subagentsError = true
+        state.hostConnections[0].sessions = state.sessions
+        model.accept(state)
+        try await Task.sleep(for: .milliseconds(130))
+        let withoutSummary = try snapshot(view)
+        let warningPixelsBefore = taskPanelWarningPixels(withoutSummary)
+        XCTAssertGreaterThan(warningPixelsBefore, 0, "The task panel shows the unavailable notice and the blocked task")
+
+        state.revision += 1
+        state.sessions[0].workflowSummary = WorkflowStageSummaryInfo(
+            total: 1, running: 0, waitingApproval: 1, waitingQuestion: 0, completed: 0, failed: 0
+        )
+        state.hostConnections[0].sessions = state.sessions
+        model.accept(state)
+        try await Task.sleep(for: .milliseconds(130))
+        let withSummary = try snapshot(view)
+        try attachSnapshot(withSummary, name: "workspace-chat-tasks-partial")
+        // Only the stage summary changes between these frames. Its approval pill
+        // must paint more warning text alongside the existing notice and row.
+        XCTAssertGreaterThan(taskPanelWarningPixels(withSummary), warningPixelsBefore,
+                             "The delegated approval stage should remain visible during a native read failure")
+
+        try toggleTasks(in: view, window: window)
         try await wait(for: "ordinary width restored") { controls.preferredContentSize.width == nil }
         XCTAssertTrue(model.isViewingConversation)
         XCTAssertTrue(composer(in: view) === editor)
         XCTAssertEqual(model.draft, "分栏时也保留这条草稿。")
-        XCTAssertNil(WorkspaceNavigation.swarmChatWidth(in: 839))
-        XCTAssertEqual(WorkspaceNavigation.swarmChatWidth(in: 840), 420)
+        XCTAssertNil(WorkspaceNavigation.panelChatWidth(in: 839))
+        XCTAssertEqual(WorkspaceNavigation.panelChatWidth(in: 840), 420)
     }
 
     @MainActor
@@ -464,9 +502,19 @@ final class WorkspaceManagementTests: XCTestCase {
 
     @MainActor
     private func toggleSwarm(in view: NSView, window: NSWindow) throws {
-        if accessibilityElement("chat-swarm", in: view)?.accessibilityPerformPress() == true { return }
+        try togglePanel("chat-swarm", slots: 3, in: view, window: window)
+    }
+
+    @MainActor
+    private func toggleTasks(in view: NSView, window: NSWindow) throws {
+        try togglePanel("chat-associated-tasks", slots: 4, in: view, window: window)
+    }
+
+    @MainActor
+    private func togglePanel(_ id: String, slots: CGFloat, in view: NSView, window: NSWindow) throws {
+        if accessibilityElement(id, in: view)?.accessibilityPerformPress() == true { return }
         let actions = try XCTUnwrap(popup("chat-session-actions", in: view))
-        let offset = 3 * (IconControl.hitSize + 4)
+        let offset = slots * (IconControl.hitSize + 4)
         let position = actions.convert(NSPoint(x: actions.bounds.midX - offset, y: actions.bounds.midY), to: nil)
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             let event = try XCTUnwrap(NSEvent.mouseEvent(
@@ -502,9 +550,35 @@ final class WorkspaceManagementTests: XCTestCase {
     }
 
     @MainActor
-    private func attachSnapshot(_ view: NSView, name: String) throws {
+    private func snapshot(_ view: NSView) throws -> NSBitmapImageRep {
+        view.layoutSubtreeIfNeeded()
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
         view.cacheDisplay(in: view.bounds, to: bitmap)
+        return bitmap
+    }
+
+    @MainActor
+    private func taskPanelWarningPixels(_ bitmap: NSBitmapImageRep) -> Int {
+        // The right panel's stage summary, notice and first task fit in its upper third.
+        var count = 0
+        for y in 0..<(bitmap.pixelsHigh / 3) {
+            for x in (bitmap.pixelsWide / 2)..<bitmap.pixelsWide {
+                if let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                   color.redComponent >= 0.85, color.greenComponent >= 0.70, color.blueComponent <= 0.56 {
+                    count += 1
+                }
+            }
+        }
+        return count
+    }
+
+    @MainActor
+    private func attachSnapshot(_ view: NSView, name: String) throws {
+        try attachSnapshot(snapshot(view), name: name)
+    }
+
+    @MainActor
+    private func attachSnapshot(_ bitmap: NSBitmapImageRep, name: String) throws {
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         let output = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("build/presentation")

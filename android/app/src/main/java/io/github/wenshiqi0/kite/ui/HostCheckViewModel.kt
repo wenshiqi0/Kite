@@ -160,8 +160,6 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     private var foreground = true
     var localError by mutableStateOf<String?>(null)
         private set
-    var swarmPanelOpen by mutableStateOf(false)
-        private set
     var swarmSnapshot by mutableStateOf<SwarmSnapshotInfo?>(null)
         private set
     var swarmLoading by mutableStateOf(false)
@@ -891,11 +889,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         releaseModifiers()
     }
 
-    fun updateSwarmPanelOpen(open: Boolean) {
-        swarmPanelOpen = open
-    }
-
-    fun resetSwarmContext(contextKey: String?, closePanel: Boolean = false) {
+    fun resetSwarmContext(contextKey: String?) {
         if (swarmContextKey != contextKey) {
             swarmContextKey = contextKey
             swarmSnapshot = null
@@ -906,13 +900,12 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             swarmPollInFlightCount = 0
             swarmAppliedGen = ++swarmPollGen
         }
-        if (closePanel) swarmPanelOpen = false
     }
 
     suspend fun pollSwarm(hostId: String, sessionId: String, forceFull: Boolean = false) {
         val key = "$hostId/$sessionId"
         if (swarmContextKey != key) {
-            resetSwarmContext(key, closePanel = false)
+            resetSwarmContext(key)
         }
         if (swarmPollInFlightCount > 0 && !forceFull) return
         val gen = ++swarmPollGen

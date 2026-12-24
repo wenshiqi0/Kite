@@ -21,7 +21,53 @@ final class AssociatedTaskTests: XCTestCase {
         child.provider = "antigravity"
         XCTAssertEqual(child.associatedTaskTitle, "Delegated code review")
         XCTAssertNil(child.associatedTaskExecutor)
-        XCTAssertEqual(child.associatedTaskSource(machine: "Mac mini"), "Mac mini · Antigravity · reviewer")
+        XCTAssertEqual(child.associatedTaskSource(machine: "Mac mini"), "Mac mini · reviewer")
+    }
+
+    func testBadgeOnlyCountsDistinctLiveWorkersOnTheirExecutionHost() throws {
+        let core = try AssociatedTaskCoreFixture()
+        let parent = AssociatedTaskCoreFixture.parent
+        let snapshot = core.change { state in
+            let native = state.hostConnections[0].sessions[0].subagents[0]
+            var remote = state.hostConnections[0].sessions[0].subagents[1]
+            remote.connected = true
+            remote.status = "starting"
+            var paused = native
+            paused.id = "paused"
+            paused.status = "blocked"
+            state.hostConnections[0].sessions[0].subagents = [native, native, remote, paused]
+        }
+        let live = try XCTUnwrap(AssociatedTasks(parent: parent, in: snapshot))
+        XCTAssertEqual(live.tasks.count, 3)
+        XCTAssertEqual(live.activeCount, 2)
+        let stale = core.change { $0.hostConnections[0].sessions[0].subagentsError = true }
+        XCTAssertEqual(AssociatedTasks(parent: parent, in: stale)?.activeCount, 1)
+        let offline = core.change { state in
+            state.hostConnections[0].sessions[0].subagentsError = false
+            state.hostConnections[0].connection = .disconnected
+        }
+        XCTAssertEqual(AssociatedTasks(parent: parent, in: offline)?.activeCount, 1)
+        let idle = core.change { $0.hostConnections[0].sessions[0].subagents[2].status = "done" }
+        let finished = try XCTUnwrap(AssociatedTasks(parent: parent, in: idle))
+        XCTAssertEqual(finished.activeCount, 0)
+        XCTAssertTrue(finished.hasContent)
+    }
+
+    func testTaskPanelReplacesSwarmAndClosesOnHostChange() {
+        let key = AssociatedTaskCoreFixture.parent
+        var navigation = WorkspaceNavigation()
+        navigation.open(.swarm(key))
+        navigation.open(.associatedTasks(key))
+        XCTAssertEqual(navigation.pages.map(\.id), [.associatedTasks(key)])
+        XCTAssertEqual(navigation.top?.size, WorkspacePanelSize(width: 960, height: 640))
+        navigation.discardPanels(for: key)
+        XCTAssertEqual(navigation.top?.id, .associatedTasks(key))
+        navigation.discardPanels(for: AssociatedTaskCoreFixture.target)
+        XCTAssertTrue(navigation.pages.isEmpty)
+        navigation.open(.associatedTasks(key))
+        navigation.open(.swarm(key))
+        navigation.back(from: .swarm(key))
+        XCTAssertTrue(navigation.pages.isEmpty)
     }
 
     func testRefreshKeepsLastPageOnFailureAndUpdatesRevisionForNewEntries() {

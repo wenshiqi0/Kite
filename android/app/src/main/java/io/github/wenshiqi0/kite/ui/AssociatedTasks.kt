@@ -1,7 +1,12 @@
 package io.github.wenshiqi0.kite.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -12,10 +17,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -89,108 +94,124 @@ internal fun HandoffOriginBadge(
     }
 }
 
+internal data class AssociatedTaskRow(val task: SubagentInfo, val status: SessionStatus) {
+    val running = status == SessionStatus.Running || status == SessionStatus.Starting
+}
+
+internal class AssociatedTaskList(tasks: List<SubagentInfo>, val failed: Boolean, connected: Boolean) {
+    // Keep Core's flat ordering and original read targets, even for nested and cross-host tasks.
+    val rows = tasks.distinctBy { it.id }.map { task ->
+        val stale = failed && task.sessionId == null && task.status in listOf("working", "starting", "blocked", "question")
+        AssociatedTaskRow(task, sessionStatus(if (stale) "unknown" else task.status, task.connected ?: connected))
+    }
+    val activeCount = rows.count { it.running }
+    val completedCount = rows.count { it.status == SessionStatus.Completed || it.status == SessionStatus.Released }
+    val hasContent = rows.isNotEmpty() || failed
+}
+
+// Animate only the mark, so the count and touch target stay fixed.
 @Composable
-internal fun AssociatedTasks(
-    context: String,
-    tasks: List<SubagentInfo>,
-    failed: Boolean,
-    connected: Boolean,
+private fun Modifier.taskMotion(running: Boolean): Modifier {
+    if (!running) return this
+    val lift = rememberInfiniteTransition(label = "task").animateFloat(
+        initialValue = -1.5f, targetValue = 1.5f,
+        animationSpec = infiniteRepeatable(tween(420), RepeatMode.Reverse),
+        label = "task-lift",
+    )
+    return graphicsLayer { translationY = lift.value.dp.toPx() }
+}
+
+@Composable
+internal fun TaskPanelIcon(running: Boolean) {
+    ProductIcon(
+        Mark.Branch, if (running) KiteColors.Running else KiteColors.Link,
+        Modifier.size(24.dp).taskMotion(running),
+    )
+}
+
+@Composable
+internal fun AssociatedTaskPanel(
+    tasks: AssociatedTaskList,
+    provider: String,
+    splitMode: Boolean,
+    onClose: () -> Unit,
+    inspect: (SubagentInfo) -> Unit,
     modifier: Modifier = Modifier,
-    initiallyExpanded: Boolean = false,
-    inspect: ((SubagentInfo) -> Unit)? = null,
     workflowSummary: WorkflowStageSummaryInfo? = null,
 ) {
-    if (tasks.isEmpty() && !failed) return
-    var expanded by rememberSaveable(context) { mutableStateOf(initiallyExpanded) }
-    // Provider ancestry remains in each record for read authorization, never UI indentation.
-    val rows = remember(tasks) { tasks.distinctBy { it.id } }
-    val stagePills = remember(workflowSummary) { workflowStagePills(workflowSummary) }
-    val active = rows.count { (it.connected ?: connected) && it.status in listOf("working", "starting") }
-    val completed = rows.count { sessionStatus(it.status, it.connected ?: connected) in listOf(SessionStatus.Completed, SessionStatus.Released) }
-    Column(modifier.fillMaxWidth()) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { expanded = !expanded }.padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            ProductIcon(Mark.Chevron, modifier = Modifier.size(15.dp).rotate(if (expanded) 0f else -90f))
-            Text(stringResource(R.string.associated_tasks_count, rows.size), color = KiteColors.Muted, fontSize = 12.sp)
-            if (stagePills.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    stagePills.forEach { pill ->
-                        val color = when (pill.tone) {
-                            WorkflowStageTone.ACCENT -> KiteColors.Running
-                            WorkflowStageTone.WARNING -> KiteColors.Warning
-                            WorkflowStageTone.SUCCESS -> KiteColors.Success
-                            WorkflowStageTone.ERROR -> MaterialTheme.colorScheme.error
-                        }
-                        Surface(
-                            color = color.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(6.dp),
-                        ) {
-                            Text(
-                                text = stringResource(pill.labelRes, pill.count),
-                                fontSize = 10.sp,
-                                color = color,
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                            )
-                        }
+    val running = tasks.activeCount > 0
+    // Core projects delegated stages even when the native worker list is unavailable.
+    val stages = workflowStagePills(workflowSummary)
+    Column(
+        modifier.fillMaxSize().background(KiteColors.Surface)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),
+    ) {
+        SwarmHeader(
+            title = stringResource(R.string.associated_tasks_count, tasks.rows.size),
+            meta = if (stages.isNotEmpty() || tasks.rows.isEmpty()) null else listOf(
+                stringResource(R.string.associated_tasks_active, tasks.activeCount),
+                stringResource(R.string.associated_tasks_completed, tasks.completedCount),
+            ).joinToString(" · "),
+            working = running, splitMode = splitMode, onClose = onClose,
+            collapseLabel = R.string.associated_tasks_collapse,
+            icon = { TaskPanelIcon(running) },
+        )
+        if (tasks.failed) {
+            Text(stringResource(R.string.associated_tasks_unavailable), color = KiteColors.Warning,
+                fontSize = 12.sp, modifier = Modifier.fillMaxWidth().background(KiteColors.WarningSurface).padding(12.dp))
+        }
+        if (stages.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                stages.forEach { pill ->
+                    val color = when (pill.tone) {
+                        WorkflowStageTone.ACCENT -> KiteColors.Running
+                        WorkflowStageTone.WARNING -> KiteColors.Warning
+                        WorkflowStageTone.SUCCESS -> KiteColors.Success
+                        WorkflowStageTone.ERROR -> MaterialTheme.colorScheme.error
+                    }
+                    Surface(color = color.copy(alpha = 0.14f), shape = RoundedCornerShape(6.dp)) {
+                        Text(stringResource(pill.labelRes, pill.count), fontSize = 12.sp, color = color,
+                            maxLines = 1, modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp))
                     }
                 }
-            } else {
-                if (active > 0) Text(stringResource(R.string.associated_tasks_active, active), color = KiteColors.Running, fontSize = 11.sp)
-                if (completed > 0) Text(stringResource(R.string.associated_tasks_completed, completed), color = KiteColors.Success, fontSize = 11.sp)
             }
         }
-        if (expanded) {
-            if (failed) Text(stringResource(R.string.associated_tasks_unavailable), color = KiteColors.Warning, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
-            // Keep the header reachable and leave the main conversation room to read.
-            val label = stringResource(R.string.associated_tasks_title)
-            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 96.dp).semantics { contentDescription = label }) {
-                items(rows, key = { it.id }) { task ->
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = inspect != null) { inspect?.invoke(task) }.padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Text(
-                                    associatedTaskTitle(task),
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    color = KiteColors.Text,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                PermissionPolicyBadge(task.delegationPolicy, task.inheritedFromParent)
-                            }
-                            val roleLabel = subagentRoleLabel(task.role, task.label)
-                            val source = listOfNotNull(
-                                task.machine,
-                                roleLabel,
-                                task.task.takeIf { task.sessionId != null && it.isNotBlank() },
-                            ).joinToString(" · ")
-                            if (task.provider != null || source.isNotEmpty()) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    task.provider?.let { HarnessIcon(it, Modifier.size(14.dp)) }
-                                    if (source.isNotEmpty()) Text(source, fontSize = 10.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                            if (task.name.isNotBlank() && task.name != associatedTaskTitle(task)) Text(task.name, fontSize = 10.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        SessionStatusBadge(sessionStatus(if (failed && task.sessionId == null && task.status in listOf("working", "blocked", "question", "starting")) "unknown" else task.status, task.connected ?: connected))
-                    }
-                }
+        val label = stringResource(R.string.associated_tasks_title)
+        LazyColumn(
+            Modifier.fillMaxSize().semantics { contentDescription = label },
+            contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(tasks.rows, key = { it.task.id }) { row ->
+                TaskCard(row, provider) { inspect(row.task) }
             }
+        }
+    }
+}
+
+@Composable
+private fun TaskCard(row: AssociatedTaskRow, parentProvider: String, inspect: () -> Unit) {
+    val task = row.task
+    val title = associatedTaskTitle(task).ifBlank { task.id.take(8) }
+    val details = listOfNotNull(task.machine, task.role, task.label, if (task.sessionId == null) task.name else task.task)
+        .map { it.trim() }.filter { it.isNotEmpty() && it != title }.distinct().joinToString(" · ")
+    Surface(onClick = inspect, color = KiteColors.Raised, shape = RoundedCornerShape(12.dp)) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            HarnessIcon(task.provider ?: parentProvider, Modifier.size(26.dp).taskMotion(row.running))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis, color = KiteColors.Text)
+                if (details.isNotEmpty()) Text(details, fontSize = 12.sp, color = KiteColors.Muted,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                PermissionPolicyBadge(task.delegationPolicy, task.inheritedFromParent)
+            }
+            SessionStatusBadge(row.status)
+            ProductIcon(Mark.Chevron, KiteColors.Muted, Modifier.size(14.dp).rotate(-90f))
         }
     }
 }

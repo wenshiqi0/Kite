@@ -18,7 +18,7 @@ enum WorkspacePageSizing: Equatable {
 enum WorkspacePage: Identifiable {
     case newSession
     case controlRoom
-    case associatedTasks(AssociatedTaskSelection)
+    case associatedTasks(WorkspaceSessionKey)
     case handoff(WorkspaceSessionKey)
     case resources(WorkspaceHostTarget)
     case releaseArchived(WorkspaceHostTarget)
@@ -31,19 +31,26 @@ enum WorkspacePage: Identifiable {
 
     enum ID: Hashable {
         case newSession, controlRoom
-        case associatedTasks(WorkspaceSessionKey, String?)
+        case associatedTasks(WorkspaceSessionKey)
         case handoff(WorkspaceSessionKey)
         case resources(String), releaseArchived(String), forgetHost(String)
         case delete(WorkspaceSessionKey), terminal(WorkspaceSessionKey), swarm(WorkspaceSessionKey)
         case diagnostic(ClientDiagnostic)
         case reading(UUID)
+
+        var panelSession: WorkspaceSessionKey? {
+            switch self {
+            case .associatedTasks(let key), .swarm(let key): key
+            default: nil
+            }
+        }
     }
 
     var id: ID {
         switch self {
         case .newSession: .newSession
         case .controlRoom: .controlRoom
-        case .associatedTasks(let selection): .associatedTasks(selection.parent, selection.childID)
+        case .associatedTasks(let key): .associatedTasks(key)
         case .handoff(let key): .handoff(key)
         case .resources(let host): .resources(host.id)
         case .releaseArchived(let host): .releaseArchived(host.id)
@@ -60,12 +67,11 @@ enum WorkspacePage: Identifiable {
         switch self {
         case .newSession: .fixed(.init(height: 336))
         case .controlRoom: .fixed(.init(width: 780, height: 640))
-        case .associatedTasks: .fit(min: 240, max: 540)
         case .handoff: .fit(min: 320, max: 620)
         case .resources: .fit(min: 280, max: 550)
         case .releaseArchived, .delete, .forgetHost: .fit(min: 200, max: 360)
         case .terminal: .fixed(.init(height: 500))
-        case .swarm: .fixed(.init(width: 960, height: 640))
+        case .associatedTasks, .swarm: .fixed(.init(width: 960, height: 640))
         case .diagnostic: .fit(min: 220, max: 480)
         case .reading(let page): page.sizing
         }
@@ -92,6 +98,10 @@ struct WorkspaceNavigation {
     var top: WorkspacePage? { pages.last }
 
     mutating func open(_ page: WorkspacePage) {
+        // Both header controls target one right pane. Back always returns to chat.
+        if page.id.panelSession != nil {
+            pages.removeAll { $0.id.panelSession != nil && $0.id != page.id }
+        }
         if let index = pages.firstIndex(where: { $0.id == page.id }) {
             pages.removeSubrange(pages.index(after: index)..<pages.endIndex)
         } else {
@@ -110,15 +120,14 @@ struct WorkspaceNavigation {
         pages.removeAll { $0.id == id }
     }
 
-    mutating func discardSwarm(for selection: WorkspaceSessionKey?) {
-        guard let index = pages.firstIndex(where: {
-            if case .swarm(let key) = $0 { return key != selection }
-            return false
-        }) else { return }
-        pages.remove(at: index)
+    mutating func discardPanels(for selection: WorkspaceSessionKey?) {
+        pages.removeAll { page in
+            guard let key = page.id.panelSession else { return false }
+            return key != selection
+        }
     }
 
-    static func swarmChatWidth(in width: CGFloat) -> CGFloat? {
+    static func panelChatWidth(in width: CGFloat) -> CGFloat? {
         width >= 840 ? min(444, floor(width / 2)) : nil
     }
 }

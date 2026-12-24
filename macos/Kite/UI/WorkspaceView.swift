@@ -15,7 +15,7 @@ struct WorkspaceView: View {
     @State private var navigation = WorkspaceNavigation()
     @State private var newSessionWorktreesExpanded = false
     @State private var swarmLoader = AntigravitySwarmLoader()
-    @State private var expandedSwarm: WorkspaceSessionKey?
+    @State private var expandedPanel: WorkspacePage.ID?
     @State private var showingInbox = false
     @State private var sessionSearch = ""
     @State private var showingSearch = false
@@ -119,8 +119,8 @@ struct WorkspaceView: View {
         }
         .onChange(of: selectedSessionKey) { _, selection in
             withAnimation(motion.page) {
-                navigation.discardSwarm(for: selection)
-                if expandedSwarm != selection { expandedSwarm = nil }
+                navigation.discardPanels(for: selection)
+                if expandedPanel?.panelSession != selection { expandedPanel = nil }
             }
         }
         .onChange(of: navigation.pages.map(\.id)) { _, ids in
@@ -177,13 +177,14 @@ struct WorkspaceView: View {
         let width = size.width
         let height = size.height
         let constrainedHeight: CGFloat? = height > 0 ? height : nil
-        let activeSwarm = visibleSwarm
+        let panel = visiblePanel
+        let swarmOpen = if case .swarm = panel { true } else { false }
         let preferredLayoutWidth: CGFloat? = island != nil
             ? (preferredContentSize.width ?? island?.preferredContentSize.width).map { max(0, $0 - 24) }
             : nil
         let layoutWidth = max(width, preferredLayoutWidth ?? width)
-        let splitWidth = activeSwarm != nil && expandedSwarm != activeSwarm && !showingInbox
-            ? WorkspaceNavigation.swarmChatWidth(in: layoutWidth) : nil
+        let splitWidth = panel != nil && expandedPanel != panel && !showingInbox
+            ? WorkspaceNavigation.panelChatWidth(in: layoutWidth) : nil
         let baseVisible = navigation.top == nil || splitWidth != nil
         let conversationVisible = baseVisible && showingConversation && !showingInbox
             && opening == nil && selectedSessionKey != nil
@@ -195,7 +196,7 @@ struct WorkspaceView: View {
                 ZStack(alignment: .topLeading) {
                     workspaceContent(list, listActive: listActive,
                                      chatActive: conversationVisible && allowsPageKeyboard,
-                                     swarmOpen: activeSwarm != nil)
+                                     panel: panel)
                         .offset(x: showingInbox ? (motion.offsets ? KiteMotion.coverOffset : 0) : 0)
                         .opacity(showingInbox ? 0 : 1)
                         .allowsHitTesting(!showingInbox)
@@ -223,7 +224,7 @@ struct WorkspaceView: View {
             .disabled(!baseVisible)
             .environment(\.workspacePageActive, baseVisible && allowsPageKeyboard)
             .environment(\.openChatReadingPage, { page in
-                if !showingInbox && (navigation.top == nil || (visibleSwarm != nil && expandedSwarm != visibleSwarm && splitWidth != nil)) {
+                if !showingInbox && baseVisible {
                     openPage(.reading(page))
                 }
             })
@@ -237,7 +238,7 @@ struct WorkspaceView: View {
             ForEach(Array(navigation.pages.enumerated()), id: \.element.id) { index, page in
                 let visible = page.id == navigation.top?.id
                 let active = visible && allowsPageKeyboard
-                let pageSplit = visible && activeSwarm != nil ? splitWidth : nil
+                let pageSplit = visible ? splitWidth : nil
                 let pageWidth = pageSplit != nil ? max(0, layoutWidth - pageSplit!) : width
                 pageContent(page, keyboardActive: active)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -272,18 +273,30 @@ struct WorkspaceView: View {
             model.setViewingConversation(visible)
         }
         .swarmSessionMonitoring(model: model, session: selectedSessionKey, loader: swarmLoader,
-                                active: allowsPageKeyboard && (conversationVisible || (activeSwarm != nil && expandedSwarm != activeSwarm)),
-                                expanded: activeSwarm != nil)
+                                active: allowsPageKeyboard && (conversationVisible || (swarmOpen && expandedPanel != panel)),
+                                expanded: swarmOpen)
     }
 
-    private var visibleSwarm: WorkspaceSessionKey? {
-        guard case .swarm(let key) = navigation.top, key.isSelected(in: model.snapshot) else { return nil }
-        return key
+    private var visiblePanel: WorkspacePage.ID? {
+        guard let id = navigation.top?.id, id.panelSession?.isSelected(in: model.snapshot) == true else { return nil }
+        return id
+    }
+
+    private func togglePanel(_ page: WorkspacePage) {
+        guard page.id.panelSession?.isSelected(in: model.snapshot) == true else { return }
+        if page.id == visiblePanel { closePage(page.id) }
+        else { openPage(page) }
     }
 
     @ViewBuilder
     private func pageContent(_ page: WorkspacePage, keyboardActive: Bool) -> some View {
         let back = { closePage(page.id) }
+        let detailChanged: (Bool) -> Void = { detail in
+            withAnimation(motion.page) {
+                if detail && navigation.pages.contains(where: { $0.id == page.id }) { expandedPanel = page.id }
+                else if expandedPanel == page.id { expandedPanel = nil }
+            }
+        }
         switch page {
         case .newSession:
             SessionEditor(model: model, onBack: back, onWorktreeExpansion: { newSessionWorktreesExpanded = $0 }) {
@@ -293,10 +306,11 @@ struct WorkspaceView: View {
             ControlRoomView(model: model, onBack: back, openHostResources: { host in
                 if navigation.top?.id == page.id { openPage(.resources(host)) }
             })
-        case .associatedTasks(let selection):
-            AssociatedTaskPage(model: model, selection: selection, onBack: back) { key in
+        case .associatedTasks(let parent):
+            AssociatedTaskPage(model: model, parent: parent, onBack: back, onDetailVisibilityChanged: detailChanged) { key in
                 if navigation.top?.id == page.id { openSession(key) }
             }
+            .environment(\.swarmAnimationEnabled, keyboardActive)
         case .handoff(let key):
             SessionHandoffPage(model: model, source: key, onBack: back) { completeSessionPage(page.id) }
         case .resources(let host):
@@ -309,12 +323,7 @@ struct WorkspaceView: View {
             WorkspaceTerminalPage(model: model, target: target, onBack: back)
         case .swarm(let key):
             SessionSwarmView(model: model, session: key, loader: swarmLoader, keyboardActive: keyboardActive,
-                             onDetailVisibilityChanged: { detail in
-                                 withAnimation(motion.page) {
-                                     if detail && navigation.pages.contains(where: { $0.id == .swarm(key) }) { expandedSwarm = key }
-                                     else if expandedSwarm == key { expandedSwarm = nil }
-                                 }
-                             }, onBack: back)
+                             onDetailVisibilityChanged: detailChanged, onBack: back)
         case .diagnostic(let diagnostic):
             ClientDiagnosticsPage(model: model, diagnostic: diagnostic, onBack: back, onForgetHost: { id in
                 if navigation.top?.id == page.id, let host = hostTarget(id) { openPage(.forgetHost(host)) }
@@ -360,7 +369,7 @@ struct WorkspaceView: View {
         PanelInboxBackButton.deactivateActiveBackButton()
         pageFitHeights.removeValue(forKey: id)
         withAnimation(motion.page) {
-            if case .swarm(let key) = id, expandedSwarm == key { expandedSwarm = nil }
+            if expandedPanel == id { expandedPanel = nil }
             navigation.back(from: id)
         }
     }
@@ -370,7 +379,7 @@ struct WorkspaceView: View {
         pageFitHeights.removeAll()
         withAnimation(motion.page) {
             navigation.reset()
-            expandedSwarm = nil
+            expandedPanel = nil
             showingInbox = false
             opening = nil
             showingConversation = true
@@ -391,7 +400,7 @@ struct WorkspaceView: View {
         }
     }
 
-    private func workspaceContent(_ list: SessionIslandList, listActive: Bool, chatActive: Bool, swarmOpen: Bool) -> some View {
+    private func workspaceContent(_ list: SessionIslandList, listActive: Bool, chatActive: Bool, panel: WorkspacePage.ID?) -> some View {
         let motion = self.motion
         return ZStack {
             VStack(spacing: 0) {
@@ -408,7 +417,7 @@ struct WorkspaceView: View {
 
             if showingConversation {
                 VStack(spacing: 0) {
-                    conversationHeader(list, swarmOpen: swarmOpen)
+                    conversationHeader(list, panel: panel)
                         .environment(\.swarmAnimationEnabled, chatActive)
                         .layoutPriority(1)
                     if opening != nil && !showingInbox {
@@ -431,7 +440,7 @@ struct WorkspaceView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
-        .onExitCommand(perform: chatActive && !swarmOpen ? backToSessions : nil)
+        .onExitCommand(perform: chatActive && panel == nil ? backToSessions : nil)
     }
 
     private var hostEditor: Binding<HostDraft?> {
@@ -588,7 +597,7 @@ struct WorkspaceView: View {
         let counts = String(format: tr("session_island_inbox_counts"), pending, unread)
         return Button {
             island?.activate()
-            if let active = visibleSwarm { closePage(.swarm(active)) }
+            if let panel = visiblePanel { closePage(panel) }
             model.setViewingConversation(false)
             if resultsFocused { restoreResultsFocus = true }
             requestsSearchFocus = false
@@ -693,18 +702,14 @@ struct WorkspaceView: View {
     }
 
     private func backToSessions() {
-        if let active = visibleSwarm { pageFitHeights.removeValue(forKey: .swarm(active)) }
+        if let panel = visiblePanel { closePage(panel) }
         withAnimation(motion.page) {
-            if let active = visibleSwarm {
-                if expandedSwarm == active { expandedSwarm = nil }
-                navigation.back(from: .swarm(active))
-            }
             showingConversation = false
             opening = nil
         }
     }
 
-    private func conversationHeader(_ list: SessionIslandList, swarmOpen: Bool) -> some View {
+    private func conversationHeader(_ list: SessionIslandList, panel: WorkspacePage.ID?) -> some View {
         let desktopStreaming = model.snapshot?.desktop.status == .streaming
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
@@ -723,12 +728,9 @@ struct WorkspaceView: View {
             }
             HStack(spacing: 4) {
                 if opening == nil, let host = model.selectedHost, let session = model.selectedSession {
-                    HarnessIcon(provider: session.provider, size: 15)
-                    Text(HarnessIcon.name(for: session.provider))
-                        .foregroundStyle(KitePalette.muted)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                    Text("· \(model.displayName(for: host))")
+                    HarnessIcon(provider: session.provider, size: 16, decorative: false)
+                        .help(HarnessIcon.name(for: session.provider))
+                    Text(model.displayName(for: host))
                         .font(.caption)
                         .foregroundStyle(KitePalette.muted)
                         .lineLimit(1)
@@ -738,9 +740,13 @@ struct WorkspaceView: View {
                     .background { if island != nil { SessionIslandDragHandle() } }
                 if list.runningCount > 0 { jumpButton(list) }
                 if opening == nil, let key = selectedSessionKey {
-                    SessionSwarmButton(model: model, session: key, loader: swarmLoader, open: swarmOpen) {
-                        if visibleSwarm == key { closePage(.swarm(key)) }
-                        else if key.isSelected(in: model.snapshot) { openPage(.swarm(key)) }
+                    if let group = AssociatedTasks(parent: key, in: model.snapshot), group.hasContent {
+                        AssociatedTaskButton(activeCount: group.activeCount, open: panel == .associatedTasks(key)) {
+                            togglePanel(.associatedTasks(key))
+                        }
+                    }
+                    SessionSwarmButton(model: model, session: key, loader: swarmLoader, open: panel == .swarm(key)) {
+                        togglePanel(.swarm(key))
                     }
                 }
                 inboxButton
@@ -759,9 +765,6 @@ struct WorkspaceView: View {
                     DelegationPolicyBadge(policy: session.delegationPolicy, inheritedFromParent: session.inheritedFromParent)
                     if let origin = session.handoffOrigin {
                         SessionIslandHandoffOriginChip(model: model, origin: origin)
-                    }
-                    if let summary = session.workflowSummary, summary.total > 0 {
-                        WorkflowStageSummaryView(summary: summary)
                     }
                 }
                 .padding(.horizontal, 5)
@@ -818,12 +821,6 @@ struct WorkspaceView: View {
                 if canCreateSession { openPage(.newSession) }
             }
         ]
-        if AssociatedTasks(parent: key, in: state)?.hasContent == true {
-            items.append(.button(tr("associated_tasks_title"), symbol: "arrow.triangle.branch", id: "chat-associated-tasks") {
-                guard key.isSelected(in: model.snapshot) else { return }
-                openPage(.associatedTasks(AssociatedTaskSelection(parent: key)))
-            })
-        }
         items.append(.button(tr("session_handoff_action"), symbol: "arrow.right.arrow.left.circle",
                              id: "chat-handoff-session", enabled: connected && hasConnectedHost && !session.archived) {
             guard key.isSelected(in: model.snapshot), model.connected, !model.busy,
@@ -1092,13 +1089,11 @@ struct WorkspaceView: View {
             model: model,
             row: row,
             selected: list.selected == row.id,
-            searching: !list.query.isEmpty,
             canHandoff: !model.busy && hasConnectedHost,
             open: { openSession(row.id) },
             handoff: { openPage(.handoff(row.id)) },
             archive: { setArchived(!row.session.archived, for: row.id) },
             delete: { requestDeletion(row.id) },
-            inspect: { openPage(.associatedTasks(AssociatedTaskSelection(parent: row.id, childID: $0))) },
             keyboardFocused: focused,
             managesRowFocus: true
         )

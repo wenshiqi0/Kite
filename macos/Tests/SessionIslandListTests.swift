@@ -92,8 +92,8 @@ final class SessionIslandListTests: XCTestCase {
         var opened: [WorkspaceSessionKey] = []
         let size = NSSize(width: 320, height: 59)
         let view = NSHostingView(rootView: SessionIslandRow(
-            model: ClientModel(), row: row, selected: false, searching: false, canHandoff: false,
-            open: { opened.append(row.id) }, handoff: {}, archive: {}, delete: {}, inspect: { _ in }
+            model: ClientModel(), row: row, selected: false, canHandoff: false,
+            open: { opened.append(row.id) }, handoff: {}, archive: {}, delete: {}
         ).frame(width: size.width, height: size.height).preferredColorScheme(.dark))
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -147,16 +147,6 @@ final class SessionIslandListTests: XCTestCase {
             provider: "pi", connected: true, delegationPolicy: nil, inheritedFromParent: false,
             role: nil, label: nil
         )
-        let tree = NSHostingView(
-            rootView: SubagentTree(
-                model: ClientModel(), agents: [child, secondChild], failed: false, connected: true,
-                workflowSummary: completed, inspect: { _ in }
-            ).frame(width: 360, alignment: .leading)
-        )
-        tree.frame = NSRect(x: 0, y: 0, width: 360, height: 100)
-        tree.layoutSubtreeIfNeeded()
-        XCTAssertLessThanOrEqual(tree.fittingSize.height, IconControl.hitSize + 2)
-
         var snapshot = try fixture()
         var piSession = try XCTUnwrap(snapshot.hostConnections[0].sessions.first)
         piSession.id = "pi-subagents"
@@ -173,8 +163,8 @@ final class SessionIslandListTests: XCTestCase {
         let row = try XCTUnwrap(listing(snapshot).rows(for: .allSessions).first { $0.id == key("studio", "pi-subagents") })
         let rowView = NSHostingView(
             rootView: SessionIslandRow(
-                model: model, row: row, selected: false, searching: false, canHandoff: false,
-                open: {}, handoff: {}, archive: {}, delete: {}, inspect: { _ in }
+                model: model, row: row, selected: false, canHandoff: false,
+                open: {}, handoff: {}, archive: {}, delete: {}
             )
             .padding(12)
             .frame(width: 440, alignment: .leading)
@@ -187,7 +177,18 @@ final class SessionIslandListTests: XCTestCase {
         let fitted = rowView.fittingSize
         rowView.frame = NSRect(x: 0, y: 0, width: 440, height: fitted.height)
         rowView.layoutSubtreeIfNeeded()
-        XCTAssertLessThan(fitted.height, 128, "Session row with single-line subagent strip should stay compact")
+        var plain = row.session
+        plain.subagents = []
+        plain.workflowSummary = nil
+        let plainRow = SessionIslandSession(host: row.host, session: plain, connection: row.connection, activity: row.activity)
+        let plainView = NSHostingView(rootView: SessionIslandRow(
+            model: model, row: plainRow, selected: false, canHandoff: false,
+            open: {}, handoff: {}, archive: {}, delete: {}
+        ).padding(12).frame(width: 440, alignment: .leading))
+        plainView.frame = rowView.frame
+        plainView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(fitted.height, plainView.fittingSize.height, accuracy: 1,
+                       "Tasks must not add a disclosure or stage strip below a session")
         try attachSnapshot(rowView, name: "session-island-subagent-row")
     }
 
