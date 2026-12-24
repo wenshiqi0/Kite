@@ -497,3 +497,80 @@ test("a rewritten prefix invalidates cached question controls even when the file
   expect(next).toContain("new");
   expect(next).not.toContain("old");
 });
+
+test("receipt and ordinary follow reject a rewritten prefix behind an identical long message", async () => {
+  const file = join(home, "shared-tail.jsonl");
+  const row = (id: string, text = id) =>
+    `${JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", id, content: [{ type: "text", text }] } })}\n`;
+  const tail = row("T", "x".repeat(5000));
+  writeFileSync(file, row("A") + tail);
+  const initial = projection(
+    await historyProjection(file, undefined, undefined, "codex", "latest", "", true),
+  );
+  const page = object(parse(string(initial.rows[0])));
+  const cursor = {
+    end: string(page.end),
+    anchor: string(page.anchor),
+    controls_stamp: string(page.controls_stamp),
+  };
+  writeFileSync(file, row("B") + tail + row("C"));
+  expect(await historyReceipt(file, "codex", historyStamp(file), cursor)).toBeUndefined();
+  const next = projection(
+    await historyProjection(
+      file,
+      undefined,
+      undefined,
+      "codex",
+      cursor.end,
+      cursor.controls_stamp,
+      true,
+      cursor.anchor,
+    ),
+  );
+  const header = object(parse(string(next.rows[0])));
+  expect(header.reset).toBe(true);
+  expect(string(header.start).split(":")[2]).toBe("0");
+  expect(next.rows.slice(1).map((line) => object(object(parse(line)).payload).id)).toEqual([
+    "B",
+    "T",
+    "C",
+  ]);
+});
+
+test("a reset rebuilds controls behind a long unchanged metadata suffix", async () => {
+  const file = join(home, "shared-context.jsonl");
+  const input = (call_id: string) =>
+    `${JSON.stringify({ type: "response_item", payload: { type: "function_call", name: "ask_question", call_id } })}\n`;
+  const tail = `${JSON.stringify({ type: "turn_context", data: "x".repeat(5000) })}\n`;
+  writeFileSync(file, input("old") + tail);
+  const initial = projection(
+    await historyProjection(file, undefined, undefined, "codex", "latest", "", true),
+  );
+  const page = object(parse(string(initial.rows[0])));
+  const cursor = {
+    end: string(page.end),
+    anchor: string(page.anchor),
+    controls_stamp: string(page.controls_stamp),
+  };
+  writeFileSync(file, input("new") + tail + message("C"));
+  const indexed = await questionRecords(file);
+  expect(object(object(parse(indexed.toString().trim())).payload).call_id).toBe("new");
+  expect(await historyReceipt(file, "codex", historyStamp(file), cursor)).toBeUndefined();
+  const next = projection(
+    await historyProjection(
+      file,
+      undefined,
+      undefined,
+      "codex",
+      cursor.end,
+      cursor.controls_stamp,
+      true,
+      cursor.anchor,
+    ),
+  );
+  const header = object(parse(string(next.rows[0])));
+  expect(header.reset).toBe(true);
+  expect(header.controls_unchanged).toBe(false);
+  expect(header.controls_stamp).not.toBe(cursor.controls_stamp);
+  expect(object(object(parse(next.control.trim())).payload).call_id).toBe("new");
+});

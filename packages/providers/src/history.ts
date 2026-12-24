@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -24,10 +25,27 @@ const BLOCK = 64 * 1024;
 // of a boundary for reverse scans. Returned slices must not be overwritten.
 class HistoryReader {
   private blocks = new Map<number, Buffer>();
+  private digestState?: { end: number; hash: ReturnType<typeof createHash> };
   constructor(
     readonly fd: number,
     readonly size = fstatSync(fd).size,
   ) {}
+
+  /** Check the entire prefix, even if a long final record survived a rewrite.
+   * Extend the same digest for a later boundary in this file snapshot. */
+  anchor(end: number): string {
+    check(Number.isSafeInteger(end) && end >= 0 && end <= this.size, "invalid history boundary");
+    if (!this.digestState || this.digestState.end > end) {
+      this.digestState = { end: 0, hash: createHash("sha256") };
+    }
+    const state = this.digestState;
+    while (state.end < end) {
+      const bytes = this.chunk(state.end).subarray(0, end - state.end);
+      state.hash.update(bytes);
+      state.end += bytes.length;
+    }
+    return state.hash.copy().digest("hex");
+  }
 
   chunk(position: number): Buffer {
     if (position >= this.size) return Buffer.alloc(0);
@@ -335,7 +353,7 @@ export async function invalidateQuestionCache(file: string): Promise<void> {
   });
 }
 
-export async function questionRecords(file: string): Promise<Buffer> {
+export async function questionRecords(file: string, rebuild = false): Promise<Buffer> {
   const cache = join(privateDir(join(stateDir(), "history")), `${sha256(realpathSync(file))}.json`);
   return locked(`${cache}.lock`, () => {
     const fd = openSync(file, "r");
@@ -344,10 +362,10 @@ export async function questionRecords(file: string): Promise<Buffer> {
       const size = Number(stat.size);
       const reader = new HistoryReader(fd, size);
       const stamp = `${stat.mtimeNs}:${stat.ctimeNs}`;
-      const identity = { version: 7, device: String(stat.dev), inode: String(stat.ino) };
+      const identity = { version: 8, device: String(stat.dev), inode: String(stat.ino) };
       let offset = 0,
         rows: ObjectValue[] = [];
-      if (existsSync(cache)) {
+      if (!rebuild && existsSync(cache)) {
         try {
           // The wire payload can use a full MiB before the cache envelope.
           const saved = object(readJson(cache, LIMIT));
@@ -361,7 +379,7 @@ export async function questionRecords(file: string): Promise<Buffer> {
             Number.isSafeInteger(saved.size) &&
             saved.offset >= 0 &&
             saved.offset <= saved.size &&
-            ((saved.size < size && saved.anchor === historyAnchor(fd, saved.offset)) ||
+            ((saved.size < size && saved.anchor === reader.anchor(saved.offset)) ||
               (saved.size === size && saved.stamp === stamp)) &&
             Array.isArray(saved.rows)
           ) {
@@ -452,7 +470,7 @@ export async function questionRecords(file: string): Promise<Buffer> {
         stamp,
         size,
         offset,
-        anchor: historyAnchor(fd, offset),
+        anchor: reader.anchor(offset),
         rows: compact,
       });
       return result;
@@ -497,18 +515,6 @@ export function cursorPosition(
     "history source changed; reopen the latest page",
   );
   return p;
-}
-
-/** Bind the cursor to the bytes immediately before it, as well as to its inode. */
-function historyAnchor(fd: number, end: number): string {
-  const bytes = Buffer.alloc(Math.min(end, 4096));
-  let filled = 0;
-  while (filled < bytes.length) {
-    const n = readSync(fd, bytes, filled, bytes.length - filled, end - bytes.length + filled);
-    check(n > 0, "history source changed at the cursor");
-    filled += n;
-  }
-  return sha256(bytes);
 }
 
 export interface HistoryCursor {
@@ -686,17 +692,11 @@ export async function historyProjection(
     knownControls === undefined || knownControls === "" || /^[0-9a-f]{64}$/.test(knownControls),
     "invalid history controls stamp",
   );
-  const controls = provider === "claude" ? Buffer.alloc(0) : await questionRecords(file);
-  const controlsStamp = knownControls === undefined ? undefined : sha256(controls);
-  const controlsUnchanged = controlsStamp !== undefined && controlsStamp === knownControls;
-  const transmittedControls = controlsUnchanged ? Buffer.alloc(0) : controls;
-  const transport = 4 * 1024 * 1024 - transmittedControls.length - 4096,
-    pageBudget = Math.min(window ? (before ? 256 : 64) * 1024 : 1024 * 1024, transport),
-    maxRows = window ? (before ? 256 : 64) : 2048;
   const fd = openSync(file, "r");
   try {
     const info = fstatSync(fd),
       boundary = before || after ? cursorPosition(before || after || "", info) : info.size;
+    const reader = new HistoryReader(fd, info.size);
     // A foreground refresh walks backwards from the tip. On append it stops
     // at the previous complete record, without replaying the preceding page.
     // A replaced, truncated or rewritten source starts a fresh recent window.
@@ -706,13 +706,21 @@ export async function historyProjection(
       const [dev, ino, , size] = window.split(":").map(Number);
       if (dev === info.dev && ino === info.ino && size !== undefined && size <= info.size) {
         const offset = cursorPosition(window, info);
-        reset = anchor !== undefined && historyAnchor(fd, offset) !== anchor;
+        reset = anchor !== undefined && reader.anchor(offset) !== anchor;
         if (!reset && size < info.size) since = offset;
       } else {
         reset = true;
       }
     }
-    const reader = new HistoryReader(fd, info.size);
+    // A reset invalidates both the display cursor and the question index.
+    const controls = provider === "claude" ? Buffer.alloc(0) : await questionRecords(file, reset);
+    const controlsStamp = knownControls === undefined ? undefined : sha256(controls);
+    const controlsUnchanged =
+      !reset && controlsStamp !== undefined && controlsStamp === knownControls;
+    const transmittedControls = controlsUnchanged ? Buffer.alloc(0) : controls;
+    const transport = 4 * 1024 * 1024 - transmittedControls.length - 4096,
+      pageBudget = Math.min(window ? (before ? 256 : 64) * 1024 : 1024 * 1024, transport),
+      maxRows = window ? (before ? 256 : 64) : 2048;
     const header = reader.chunk(0);
     let cwd = "";
     for (const line of header.toString().split("\n").slice(0, 16)) {
@@ -799,7 +807,7 @@ export async function historyProjection(
         : {
             controls_stamp: controlsStamp,
             controls_unchanged: controlsUnchanged,
-            anchor: historyAnchor(fd, end),
+            anchor: reader.anchor(end),
           }),
     };
     return Buffer.concat([
