@@ -211,36 +211,178 @@ struct AssociatedTaskButton: View {
     let open: Bool
     let action: () -> Void
 
+    static func iconColor(running: Bool, open: Bool) -> Color {
+        if running { return KitePalette.running }
+        return open ? KitePalette.link : KitePalette.muted
+    }
+
+    static func runningRailColor(open: Bool) -> Color {
+        _ = open
+        return KitePalette.muted
+    }
+
+    static func surfaceFill(open: Bool) -> Color {
+        ChatPanelButtonSurface.fill(open: open, ready: false, hasAlert: false)
+    }
+
     var body: some View {
         let title = tr(open ? "associated_tasks_collapse" : "associated_tasks_open")
         let value = String(format: tr("workflow_stage_running"), activeCount)
         let badge = activeCount > 0 ? SessionIslandController.badgeText(count: activeCount) : nil
-        ChatPanelButton(title: title, value: value, badge: badge, open: open, action: action) {
-            TaskActivityIcon(running: activeCount > 0)
+        ChatPanelButton(title: title, value: value, badge: badge, open: open, ready: false, action: action) {
+            TaskActivityIcon(running: activeCount > 0, open: open)
         }
         .accessibilityIdentifier("chat-associated-tasks")
     }
 }
 
+struct AssociatedTaskRoutePulse: Equatable {
+    let start: CGFloat
+    let end: CGFloat
+    let opacity: Double
+    let tipGlow: Double
+}
+
+struct AssociatedTaskFlowState: Equatable {
+    static let cycleDuration: TimeInterval = 1.6
+    private static let streakLength: CGFloat = 0.42
+
+    let left: AssociatedTaskRoutePulse
+    let right: AssociatedTaskRoutePulse
+
+    static func sample(at time: TimeInterval) -> AssociatedTaskFlowState {
+        let phase = (time / cycleDuration).truncatingRemainder(dividingBy: 1)
+        let normalized = phase < 0 ? phase + 1 : phase
+        let rightPhase = (normalized + 0.5).truncatingRemainder(dividingBy: 1)
+        return AssociatedTaskFlowState(left: pulse(for: normalized), right: pulse(for: rightPhase))
+    }
+
+    private static func pulse(for phase: Double) -> AssociatedTaskRoutePulse {
+        let travel = CGFloat(phase) * (1 + streakLength)
+        let end = min(1, travel)
+        let start = max(0, travel - streakLength)
+        let fadeIn = smoothstep(phase / 0.12)
+        let fadeOut = 1 - smoothstep((phase - 0.85) / 0.15)
+        let tipGlow: Double = if phase > 0.56 && phase < 0.96 {
+            sin(.pi * (phase - 0.56) / 0.40)
+        } else {
+            0
+        }
+        return AssociatedTaskRoutePulse(
+            start: start,
+            end: end,
+            opacity: max(0, min(1, fadeIn * fadeOut)),
+            tipGlow: max(0, min(1, tipGlow))
+        )
+    }
+
+    private static func smoothstep(_ value: Double) -> Double {
+        let t = max(0, min(1, value))
+        return t * t * (3 - 2 * t)
+    }
+}
+
 private struct TaskActivityIcon: View {
     let running: Bool
+    var open = false
     var provider: String? = nil
 
     var body: some View {
-        SwarmMotionTimeline(active: running) { time in
-            let y = time.map { 1.5 * sin($0 * 2 * .pi / 0.84) } ?? 0
-            Group {
-                if let provider {
-                    HarnessIcon(provider: provider, size: 26, decorative: false)
-                        .help(HarnessIcon.name(for: provider))
-                } else {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(running ? KitePalette.running : KitePalette.link)
-                        .accessibilityHidden(true)
+        if let provider {
+            HarnessIcon(provider: provider, size: 26, decorative: false)
+                .help(HarnessIcon.name(for: provider))
+        } else {
+            SwarmMotionTimeline(active: running) { time in
+                let flow = time.map(AssociatedTaskFlowState.sample)
+                AssociatedTaskRouteMark(
+                    railColor: flow == nil
+                        ? AssociatedTaskButton.iconColor(running: running, open: open)
+                        : AssociatedTaskButton.runningRailColor(open: open),
+                    streamColor: KitePalette.running,
+                    flow: flow
+                )
+                .frame(width: 21, height: 21)
+                .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+private struct AssociatedTaskRouteMark: View {
+    let railColor: Color
+    let streamColor: Color
+    let flow: AssociatedTaskFlowState?
+
+    private static func roundedTriangle(_ tip: CGPoint, _ wing1: CGPoint, _ wing2: CGPoint, radius: CGFloat) -> Path {
+        let points = [tip, wing1, wing2]
+        var path = Path()
+        for index in 0..<3 {
+            let prev = points[(index + 2) % 3]
+            let curr = points[index]
+            let next = points[(index + 1) % 3]
+            let v1 = CGVector(dx: prev.x - curr.x, dy: prev.y - curr.y)
+            let v2 = CGVector(dx: next.x - curr.x, dy: next.y - curr.y)
+            let l1 = hypot(v1.dx, v1.dy)
+            let l2 = hypot(v2.dx, v2.dy)
+            let r = min(radius, l1 * 0.3, l2 * 0.3)
+            let start = CGPoint(x: curr.x + v1.dx / l1 * r, y: curr.y + v1.dy / l1 * r)
+            let end = CGPoint(x: curr.x + v2.dx / l2 * r, y: curr.y + v2.dy / l2 * r)
+            if index == 0 { path.move(to: start) } else { path.addLine(to: start) }
+            path.addQuadCurve(to: end, control: curr)
+        }
+        path.closeSubpath()
+        return path
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            let unit = min(size.width, size.height) / 24
+            let ox = (size.width - 24 * unit) / 2
+            let oy = (size.height - 24 * unit) / 2
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * unit, y: oy + y * unit) }
+
+            var leftRoute = Path()
+            leftRoute.move(to: pt(12, 20.6))
+            leftRoute.addLine(to: pt(12, 15.8))
+            leftRoute.addCurve(to: pt(6.4, 6.7), control1: pt(12, 11.4), control2: pt(9.5, 9.2))
+
+            var rightRoute = Path()
+            rightRoute.move(to: pt(12, 20.6))
+            rightRoute.addLine(to: pt(12, 15.8))
+            rightRoute.addCurve(to: pt(17.6, 6.7), control1: pt(12, 11.4), control2: pt(14.5, 9.2))
+
+            var rails = Path()
+            rails.move(to: pt(12, 20.6))
+            rails.addLine(to: pt(12, 15.8))
+            rails.addCurve(to: pt(6.4, 6.7), control1: pt(12, 11.4), control2: pt(9.5, 9.2))
+            rails.move(to: pt(12, 15.8))
+            rails.addCurve(to: pt(17.6, 6.7), control1: pt(12, 11.4), control2: pt(14.5, 9.2))
+
+            let leftHead = Self.roundedTriangle(pt(4.4, 5.1), pt(9.8, 5.4), pt(5.9, 10.2), radius: 0.9 * unit)
+            let rightHead = Self.roundedTriangle(pt(19.6, 5.1), pt(18.1, 10.2), pt(14.2, 5.4), radius: 0.9 * unit)
+
+            let stroke = StrokeStyle(lineWidth: 1.85 * unit, lineCap: .round, lineJoin: .round)
+
+            context.stroke(rails, with: .color(railColor), style: stroke)
+            context.fill(leftHead, with: .color(railColor))
+            context.fill(rightHead, with: .color(railColor))
+
+            guard let flow else { return }
+
+            for (route, head, pulse) in [(leftRoute, leftHead, flow.left), (rightRoute, rightHead, flow.right)] {
+                if pulse.end > pulse.start && pulse.opacity > 0.01 {
+                    let segment = route.trimmedPath(from: pulse.start, to: pulse.end)
+                    context.stroke(segment, with: .color(streamColor.opacity(pulse.opacity)), style: stroke)
+                    let tipStart = max(pulse.start, pulse.end - 0.13)
+                    if pulse.end > tipStart && pulse.end < 0.995 {
+                        let lead = route.trimmedPath(from: tipStart, to: pulse.end)
+                        context.stroke(lead, with: .color(KitePalette.text.opacity(0.65 * pulse.opacity)), style: stroke)
+                    }
+                }
+                if pulse.tipGlow > 0.01 {
+                    context.fill(head, with: .color(streamColor.opacity(pulse.tipGlow)))
                 }
             }
-            .offset(y: y)
         }
     }
 }

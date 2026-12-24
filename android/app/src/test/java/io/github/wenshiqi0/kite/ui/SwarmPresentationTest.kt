@@ -1,10 +1,12 @@
 package io.github.wenshiqi0.kite.ui
 
+import androidx.compose.ui.graphics.Color
 import io.github.wenshiqi0.kite.core.SubagentInfo
 import io.github.wenshiqi0.kite.core.SwarmCountsInfo
 import io.github.wenshiqi0.kite.core.SwarmMessageInfo
 import io.github.wenshiqi0.kite.core.SwarmSnapshotInfo
 import io.github.wenshiqi0.kite.core.SwarmStatusInfo
+import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -74,6 +76,48 @@ class SwarmPresentationTest {
         assertEquals("2", orchestrationBadgeText(2, false))
         assertEquals("2!", orchestrationBadgeText(2, true))
         assertEquals("99+!", orchestrationBadgeText(102, true))
+    }
+
+    @Test
+    fun associatedTaskEntryStaysQuietWhenIdleAndHighlightsOnlyRunningOrOpen() {
+        assertEquals(
+            OrchestrationEntryStyle(Color.Transparent, Color.Transparent),
+            orchestrationEntryStyle(active = false, open = false, hasAlert = false),
+        )
+        assertEquals(
+            OrchestrationEntryStyle(KiteColors.AccentSurface, KiteColors.Accent.copy(alpha = 0.7f)),
+            orchestrationEntryStyle(active = false, open = true, hasAlert = false),
+        )
+        assertEquals(
+            OrchestrationEntryStyle(KiteColors.Raised, KiteColors.Line),
+            orchestrationEntryStyle(active = true, open = false, hasAlert = false),
+        )
+
+        assertEquals(KiteColors.Muted, taskPanelIconColor(running = false, active = false))
+        assertEquals(KiteColors.Link, taskPanelIconColor(running = false, active = true))
+        assertEquals(KiteColors.Running, taskPanelIconColor(running = true, active = false))
+        assertEquals(KiteColors.Running, taskPanelIconColor(running = true, active = true))
+        assertEquals(KiteColors.Muted, taskPanelRunningRailColor())
+        assertTrue(shouldAnimateTaskRouteFlow(running = true, animatorsEnabled = true))
+        assertFalse(shouldAnimateTaskRouteFlow(running = true, animatorsEnabled = false))
+        assertFalse(shouldAnimateTaskRouteFlow(running = false, animatorsEnabled = true))
+        assertEquals(KiteColors.Muted, taskPanelRailColor(running = true, active = false, animatorsEnabled = true))
+        assertEquals(KiteColors.Running, taskPanelRailColor(running = true, active = false, animatorsEnabled = false))
+        assertEquals(KiteColors.Running, taskPanelRailColor(running = true, active = true, animatorsEnabled = false))
+        assertEquals(KiteColors.Link, taskPanelRailColor(running = false, active = true, animatorsEnabled = false))
+
+        val start = TaskRouteFlowState.sample(0f)
+        assertEquals(0f, start.left.end, 0.001f)
+        assertTrue(start.right.end > start.right.start)
+        assertTrue(start.right.opacity > 0.9f)
+
+        val half = TaskRouteFlowState.sample(0.5f)
+        assertEquals(start.right, half.left)
+        assertEquals(start.left, half.right)
+
+        val tipArrival = TaskRouteFlowState.sample(0.77f)
+        assertTrue(tipArrival.left.tipGlow > 0.9f)
+        assertEquals(0f, tipArrival.right.tipGlow, 0.001f)
     }
 
     private fun msg(

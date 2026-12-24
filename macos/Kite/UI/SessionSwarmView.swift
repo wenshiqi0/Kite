@@ -76,6 +76,18 @@ struct SessionSwarmButton: View {
     }
 }
 
+enum ChatPanelButtonSurface {
+    static func fill(open: Bool, ready: Bool, hasAlert: Bool) -> Color {
+        if open {
+            SwarmPalette.accentSurface
+        } else if hasAlert {
+            SwarmPalette.warningSurface
+        } else {
+            ready ? SwarmPalette.raised : Color.clear
+        }
+    }
+}
+
 struct ChatPanelButton<Icon: View>: View {
     let title: String
     let value: String
@@ -87,13 +99,7 @@ struct ChatPanelButton<Icon: View>: View {
     @ViewBuilder var icon: Icon
 
     var body: some View {
-        let fill = if open {
-            SwarmPalette.accentSurface
-        } else if hasAlert {
-            SwarmPalette.warningSurface
-        } else {
-            ready ? SwarmPalette.raised : Color.clear
-        }
+        let fill = ChatPanelButtonSurface.fill(open: open, ready: ready, hasAlert: hasAlert)
         Button(action: action) {
             icon
                 .frame(width: 34, height: 28)

@@ -386,6 +386,24 @@ internal fun orchestrationBadgeText(activeCount: Int, hasAlert: Boolean): String
     return (count + if (hasAlert) "!" else "").ifEmpty { null }
 }
 
+internal data class OrchestrationEntryStyle(val container: Color, val border: Color)
+
+internal fun orchestrationEntryStyle(active: Boolean, open: Boolean, hasAlert: Boolean): OrchestrationEntryStyle =
+    OrchestrationEntryStyle(
+        container = when {
+            open -> KiteColors.AccentSurface
+            hasAlert -> KiteColors.WarningSurface
+            active -> KiteColors.Raised
+            else -> Color.Transparent
+        },
+        border = when {
+            open -> KiteColors.Accent.copy(alpha = 0.7f)
+            hasAlert -> KiteColors.Warning.copy(alpha = 0.7f)
+            active -> KiteColors.Line
+            else -> Color.Transparent
+        },
+    )
+
 /**
  * Keep the touch target and the title width stable as the number of workers changes.
  */
@@ -400,18 +418,7 @@ internal fun OrchestrationEntryButton(
     modifier: Modifier = Modifier,
     icon: @Composable () -> Unit,
 ) {
-    val container = when {
-        open -> KiteColors.AccentSurface
-        hasAlert -> KiteColors.WarningSurface
-        active -> KiteColors.Raised
-        else -> Color.Transparent
-    }
-    val borderColor = when {
-        open -> KiteColors.Accent.copy(alpha = 0.7f)
-        hasAlert -> KiteColors.Warning.copy(alpha = 0.7f)
-        active -> KiteColors.Line
-        else -> Color.Transparent
-    }
+    val style = orchestrationEntryStyle(active = active, open = open, hasAlert = hasAlert)
     val badge = orchestrationBadgeText(activeCount, hasAlert)
     val description = listOfNotNull(
         if (activeCount > 0) stringResource(R.string.associated_tasks_active, activeCount) else null,
@@ -431,8 +438,8 @@ internal fun OrchestrationEntryButton(
     ) {
         Box(
             Modifier.size(36.dp)
-                .background(container, RoundedCornerShape(12.dp))
-                .border(1.dp, borderColor, RoundedCornerShape(12.dp)),
+                .background(style.container, RoundedCornerShape(12.dp))
+                .border(1.dp, style.border, RoundedCornerShape(12.dp)),
             contentAlignment = Alignment.Center,
         ) {
             icon()

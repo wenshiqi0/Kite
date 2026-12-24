@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Kite
 
@@ -51,6 +52,31 @@ final class AssociatedTaskTests: XCTestCase {
         let finished = try XCTUnwrap(AssociatedTasks(parent: parent, in: idle))
         XCTAssertEqual(finished.activeCount, 0)
         XCTAssertTrue(finished.hasContent)
+    }
+
+    func testAssociatedTaskButtonAppearanceStaysQuietUntilRunningOrOpen() {
+        XCTAssertEqual(AssociatedTaskButton.surfaceFill(open: false), Color.clear)
+        XCTAssertEqual(AssociatedTaskButton.surfaceFill(open: true), SwarmPalette.accentSurface)
+
+        XCTAssertEqual(AssociatedTaskButton.iconColor(running: false, open: false), KitePalette.muted)
+        XCTAssertEqual(AssociatedTaskButton.iconColor(running: false, open: true), KitePalette.link)
+        XCTAssertEqual(AssociatedTaskButton.iconColor(running: true, open: false), KitePalette.running)
+        XCTAssertEqual(AssociatedTaskButton.iconColor(running: true, open: true), KitePalette.running)
+        XCTAssertEqual(AssociatedTaskButton.runningRailColor(open: false), KitePalette.muted)
+        XCTAssertEqual(AssociatedTaskButton.runningRailColor(open: true), KitePalette.muted)
+
+        let start = AssociatedTaskFlowState.sample(at: 0)
+        XCTAssertEqual(start.left.end, 0, accuracy: 0.001)
+        XCTAssertGreaterThan(start.right.end, start.right.start)
+        XCTAssertGreaterThan(start.right.opacity, 0.9)
+
+        let half = AssociatedTaskFlowState.sample(at: AssociatedTaskFlowState.cycleDuration / 2)
+        XCTAssertEqual(half.left, start.right)
+        XCTAssertEqual(half.right, start.left)
+
+        let tipArrival = AssociatedTaskFlowState.sample(at: AssociatedTaskFlowState.cycleDuration * 0.77)
+        XCTAssertGreaterThan(tipArrival.left.tipGlow, 0.9)
+        XCTAssertEqual(tipArrival.right.tipGlow, 0, accuracy: 0.001)
     }
 
     func testTaskPanelReplacesSwarmAndClosesOnHostChange() {
@@ -168,6 +194,15 @@ final class AssociatedTaskTests: XCTestCase {
         model.accept(core.change { $0.hostConnections[0].sessions[0].subagents.removeLast() })
         XCTAssertNil(AssociatedTasks(parent: parent, in: model.snapshot)?.takeoverTarget(for: childID))
     }
+
+    @MainActor
+    func testClientModelShutdownPreservesConnectionIntentsInsteadOfDisconnectingAll() async throws {
+        let core = try AssociatedTaskCoreFixture()
+        let model = ClientModel(core: core)
+        model.accept(try core.snapshot())
+        await model.shutdown()
+        XCTAssertEqual(core.calls, [.shutdown])
+    }
 }
 
 private final class TaskFixtureSecrets: SecretStore, @unchecked Sendable {
@@ -190,6 +225,8 @@ private final class AssociatedTaskCoreFixture: KiteCore, @unchecked Sendable {
     enum Call: Equatable {
         case inspect(WorkspaceSessionKey, String)
         case open(WorkspaceSessionKey)
+        case shutdown
+        case disconnectAll
     }
 
     private let lock = NSLock()
@@ -260,5 +297,13 @@ private final class AssociatedTaskCoreFixture: KiteCore, @unchecked Sendable {
             state.conversationContext = "\(hostId)/\(session.id)"
             state.revision += 1
         }
+    }
+
+    override func shutdown() async throws {
+        lock.withLock { recorded.append(.shutdown) }
+    }
+
+    override func disconnectAll() async throws {
+        lock.withLock { recorded.append(.disconnectAll) }
     }
 }

@@ -1210,7 +1210,7 @@ final class ClientModel {
     func shutdown() async {
         lostFocus()
         cleanupHandoffFiles()
-        try? await core?.disconnectAll()
+        try? await core?.shutdown()
         media.detach()
     }
     func dismissDiagnostic(_ diagnostic: ClientDiagnostic) {

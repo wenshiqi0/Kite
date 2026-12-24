@@ -2949,6 +2949,9 @@ impl KiteCore {
     pub async fn disconnect_all(&self) -> Result<(), KiteError> {
         self.inner.disconnect_all().await.map_err(Into::into)
     }
+    pub async fn shutdown(&self) -> Result<(), KiteError> {
+        self.inner.shutdown().await.map_err(Into::into)
+    }
     pub async fn set_session_sort(
         &self,
         host_id: String,

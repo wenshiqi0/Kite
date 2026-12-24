@@ -98,10 +98,10 @@ internal fun ChatTopBar(
             if (taskCount != null) {
                 val open = openPanel == ChatPanel.Tasks
                 OrchestrationEntryButton(
-                    active = true, open = open, activeCount = taskCount, hasAlert = false,
+                    active = false, open = open, activeCount = taskCount, hasAlert = false,
                     contentDesc = stringResource(if (open) R.string.associated_tasks_collapse else R.string.associated_tasks_open),
                     onClick = { togglePanel(ChatPanel.Tasks) },
-                ) { TaskPanelIcon(taskCount > 0) }
+                ) { TaskPanelIcon(running = taskCount > 0, active = open) }
             }
             if (swarm != null) {
                 val open = openPanel == ChatPanel.Swarm
