@@ -1020,15 +1020,18 @@ export async function sessionAgents(
 
 // session-facts also covers archived owners and supplies workspace details
 // to the client. The node's notification-facts scan needs only user events.
+export interface WorkspaceObservation {
+  records: SessionRecord[];
+  agents: ObjectValue[];
+  history: Record<string, string>;
+  historyTarget: string | undefined;
+  historySource?: { file: string; reference: NonNullable<SessionRecord["reference"]> };
+}
+
 export async function notificationFacts(
   binary: string,
   forSessions = false,
-  observation?: {
-    records: SessionRecord[];
-    agents: ObjectValue[];
-    history: Record<string, string>;
-    historyTarget: string | undefined;
-  },
+  observation?: WorkspaceObservation,
 ) {
   const records = observation?.records ?? (await catalogRead()).sessions;
   const inventory = observation ? undefined : await sessionAgents(binary, records, true);
@@ -1170,6 +1173,11 @@ export async function notificationFacts(
     if ((!agent || agent.launch_pending) && !trackHistory) continue;
     let pending = delegatedInteraction(record);
     const reference = record.reference;
+    const observeHistory = (file: string) => {
+      if (!trackHistory || !observation || !reference) return;
+      observation.history[record.id] = historyStamp(file);
+      observation.historySource = { file, reference };
+    };
     let controls = "",
       known = true;
     if (reference?.source === "kite:harness" && isManagedProvider(reference.agent)) {
@@ -1177,8 +1185,7 @@ export async function notificationFacts(
         const dir = harnessDirectory(reference.value);
         const historyPath = join(dir, "history.jsonl");
         if (existsSync(historyPath)) {
-          if (trackHistory && observation)
-            observation.history[record.id] = historyStamp(historyPath);
+          observeHistory(historyPath);
           if (agent) controls = (await questionRecords(historyPath)).toString();
         }
         const state = object(readJson(join(dir, "state.json")));
@@ -1235,8 +1242,7 @@ export async function notificationFacts(
             (underActive || underArchived) && file.endsWith(".jsonl"),
             "invalid history source",
           );
-          if (trackHistory && observation)
-            observation.history[record.id] = historyStamp(resolvedFile);
+          observeHistory(resolvedFile);
           if (agent) controls = (await questionRecords(file)).toString();
         } else if (
           trackHistory &&
@@ -1245,7 +1251,7 @@ export async function notificationFacts(
           UUID.test(reference.value)
         ) {
           const native = await nativeHistoryFile(reference.value).catch(() => null);
-          if (native) observation.history[record.id] = historyStamp(native);
+          if (native) observeHistory(native);
         }
       } catch {
         known = false;
@@ -1277,7 +1283,7 @@ export async function notificationFacts(
               file.endsWith(".jsonl"),
             "invalid history source",
           );
-          if (trackHistory && observation) observation.history[record.id] = historyStamp(file);
+          observeHistory(file);
           if (agent) {
             const claudeState = claudeAskQuestionState(file);
             controls = claudeState.controls;

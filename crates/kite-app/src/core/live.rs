@@ -58,6 +58,9 @@ pub(super) struct LiveSession {
     /// The pane `session-open` returned for this conversation, until it reports a thread.
     pub(super) launching: Option<String>,
     pub(super) history: Option<Arc<history::History>>,
+    /// A disconnected source can revalidate this page before using its controls.
+    pub(super) history_resume: Option<Arc<history::History>>,
+    pub(super) history_notice: Option<Arc<history::HistoryNotice>>,
     pub(super) transcript: conversation::Transcript,
     pub(super) sync_job: Option<JoinHandle<()>>,
     pub(super) source_job: Option<JoinHandle<()>>,
@@ -89,6 +92,8 @@ impl LiveSession {
             agent: None,
             launching: None,
             history: None,
+            history_resume: None,
+            history_notice: None,
             transcript: conversation::Transcript::default(),
             sync_job: None,
             source_job: None,
@@ -140,6 +145,7 @@ impl LiveSession {
         self.history_status = self.transcript.status();
     }
     fn cancel_history_source(&mut self) {
+        self.history_notice = None;
         if let Some(job) = self.source_job.take() {
             job.abort();
         }
@@ -181,6 +187,8 @@ impl LiveSession {
         self.viewed = self.viewed.max(saved.viewed);
         self.revision = self.revision.max(saved.revision);
         self.history = None;
+        self.history_resume = None;
+        self.history_notice = None;
         self.transcript = conversation::Transcript::default();
         self.history_status = HistoryStatus::default();
         self.publish_conversation(merged, self.available || saved.available);
@@ -211,6 +219,7 @@ impl LiveSession {
             job.abort();
         }
         self.runtime_client_id = None;
+        self.history_notice = None;
         self.agent = agent;
         self.composer = Composer::default();
         self.approval = None;
@@ -247,6 +256,7 @@ impl LiveSession {
         if self.source_job.is_some()
             && !history_turn_active(self.response_activity)
             && history_turn_active(phase)
+            && !self.observes_persisted_history()
         {
             self.history_wake.notify_one();
         }
@@ -254,6 +264,27 @@ impl LiveSession {
     }
     pub(super) fn needs_quick_history(&self) -> bool {
         !self.available || self.launching.is_some() || history_turn_active(self.response_activity)
+    }
+
+    pub(super) fn observes_persisted_history(&self) -> bool {
+        !self.history_status.failed
+            && !self.history_status.waiting
+            && self
+                .history
+                .as_ref()
+                .is_some_and(|history| history.available)
+            && self.history_notice.as_ref().is_some_and(|notice| {
+                self.active_agent()
+                    .and_then(|agent| agent.thread.as_ref())
+                    .is_some_and(|key| key == &history::key(&notice.reference))
+            })
+    }
+
+    fn suspend_history(&mut self) {
+        self.history_notice = None;
+        if let Some(history) = self.history.take() {
+            self.history_resume = Some(history);
+        }
     }
 }
 
@@ -303,7 +334,7 @@ impl LiveSessions {
     pub(super) fn reset_sync_for_reconnect(&mut self) {
         for live in self.sessions.values_mut() {
             live.transcript.reset_retry();
-            live.history = None;
+            live.suspend_history();
             live.history_status.failed = false;
             live.history_status.details.clear();
         }
@@ -432,7 +463,7 @@ impl LiveSessions {
         for live in self.sessions.values_mut() {
             live.cancel_sync();
             live.transcript.reset_retry();
-            live.history = None;
+            live.suspend_history();
             live.history_status.failed = false;
             live.history_status.details.clear();
             live.launching = None;

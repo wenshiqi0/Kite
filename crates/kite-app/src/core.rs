@@ -479,6 +479,7 @@ struct Connected {
     path: Option<String>,
     capability: Option<String>,
     supports_session_create_open: bool,
+    history_capabilities: history::HistoryCapabilities,
     supports_history_window: bool,
     supports_compact_history: bool,
     supports_resource_summary: bool,
@@ -1259,6 +1260,7 @@ impl AppCore {
             version,
             path,
             capability,
+            history_capabilities: history::HistoryCapabilities::from_node(&node),
             supports_history_window: node["historyWindowApi"] == 1,
             supports_compact_history: node["compactHistoryApi"] == 1,
             supports_resource_summary: node["resourceSummaryApi"] == 1,
@@ -1667,19 +1669,7 @@ impl AppCore {
                 self.report(&error);
             }
             if pushes_workspace {
-                let history = self
-                    .observer
-                    .history_visible()
-                    .then(|| self.selected())
-                    .flatten()
-                    .map(|key| key.conversation);
-                self.workspace_interest.send_if_modified(|interest| {
-                    if interest.history == history {
-                        return false;
-                    }
-                    interest.history = history;
-                    true
-                });
+                self.publish_history_interest();
                 if let Some(facts) = &observed.facts
                     && (new_value(&observed.facts, &workspace.facts).is_some()
                         || refresh
@@ -1688,19 +1678,28 @@ impl AppCore {
                     self.apply_session_activity(&connection, generation, Some(facts))
                         .await;
                 }
-                if new_value(&observed.history, &workspace.history).is_some()
+                if (new_value(&observed.history, &workspace.history).is_some()
+                    || observed.history.is_none() && workspace.history.is_some())
                     && self.observer.history_visible()
                     && let Some(key) = self.selected()
-                    && observed
+                {
+                    let next = observed
                         .history
                         .as_ref()
-                        .and_then(|value| value.get(&key.conversation))
-                        != workspace
-                            .history
-                            .as_ref()
-                            .and_then(|value| value.get(&key.conversation))
-                {
-                    self.read_live(&key, |live| live.history_wake.notify_one());
+                        .and_then(|value| value.get(&key.conversation));
+                    let previous = workspace
+                        .history
+                        .as_ref()
+                        .and_then(|value| value.get(&key.conversation));
+                    if next != previous {
+                        let notice = next
+                            .and_then(|value| serde_json::from_value(value.clone()).ok())
+                            .map(Arc::new);
+                        self.update_live(&key, |live| {
+                            live.history_notice = notice;
+                            live.history_wake.notify_one();
+                        });
+                    }
                 }
                 if new_value(&observed.notifications, &workspace.notifications).is_some() {
                     self.notification_sync_wake.notify_one();
@@ -4227,7 +4226,7 @@ async fn watch_client_runtime(
             } else if live.composer.ready {
                 live.composer.details.clear();
             }
-            if history_advanced {
+            if history_advanced && (closed || !live.observes_persisted_history()) {
                 live.history_wake.notify_one();
             }
             true

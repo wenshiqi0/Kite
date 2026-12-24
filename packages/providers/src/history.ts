@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -24,10 +25,27 @@ const BLOCK = 64 * 1024;
 // of a boundary for reverse scans. Returned slices must not be overwritten.
 class HistoryReader {
   private blocks = new Map<number, Buffer>();
+  private digestState?: { end: number; hash: ReturnType<typeof createHash> };
   constructor(
     readonly fd: number,
     readonly size = fstatSync(fd).size,
   ) {}
+
+  /** Check the entire prefix, even if a long final record survived a rewrite.
+   * Extend the same digest for a later boundary in this file snapshot. */
+  anchor(end: number): string {
+    check(Number.isSafeInteger(end) && end >= 0 && end <= this.size, "invalid history boundary");
+    if (!this.digestState || this.digestState.end > end) {
+      this.digestState = { end: 0, hash: createHash("sha256") };
+    }
+    const state = this.digestState;
+    while (state.end < end) {
+      const bytes = this.chunk(state.end).subarray(0, end - state.end);
+      state.hash.update(bytes);
+      state.end += bytes.length;
+    }
+    return state.hash.copy().digest("hex");
+  }
 
   chunk(position: number): Buffer {
     if (position >= this.size) return Buffer.alloc(0);
@@ -335,7 +353,7 @@ export async function invalidateQuestionCache(file: string): Promise<void> {
   });
 }
 
-export async function questionRecords(file: string): Promise<Buffer> {
+export async function questionRecords(file: string, rebuild = false): Promise<Buffer> {
   const cache = join(privateDir(join(stateDir(), "history")), `${sha256(realpathSync(file))}.json`);
   return locked(`${cache}.lock`, () => {
     const fd = openSync(file, "r");
@@ -344,10 +362,10 @@ export async function questionRecords(file: string): Promise<Buffer> {
       const size = Number(stat.size);
       const reader = new HistoryReader(fd, size);
       const stamp = `${stat.mtimeNs}:${stat.ctimeNs}`;
-      const identity = { version: 7, device: String(stat.dev), inode: String(stat.ino) };
+      const identity = { version: 8, device: String(stat.dev), inode: String(stat.ino) };
       let offset = 0,
         rows: ObjectValue[] = [];
-      if (existsSync(cache)) {
+      if (!rebuild && existsSync(cache)) {
         try {
           // The wire payload can use a full MiB before the cache envelope.
           const saved = object(readJson(cache, LIMIT));
@@ -361,7 +379,8 @@ export async function questionRecords(file: string): Promise<Buffer> {
             Number.isSafeInteger(saved.size) &&
             saved.offset >= 0 &&
             saved.offset <= saved.size &&
-            (saved.size < size || (saved.size === size && saved.stamp === stamp)) &&
+            ((saved.size < size && saved.anchor === reader.anchor(saved.offset)) ||
+              (saved.size === size && saved.stamp === stamp)) &&
             Array.isArray(saved.rows)
           ) {
             rows = saved.rows.map(object);
@@ -446,7 +465,14 @@ export async function questionRecords(file: string): Promise<Buffer> {
         compact.push(r);
       }
       const result = encodeControls(compact);
-      atomic(cache, { ...identity, stamp, size, offset, rows: compact });
+      atomic(cache, {
+        ...identity,
+        stamp,
+        size,
+        offset,
+        anchor: reader.anchor(offset),
+        rows: compact,
+      });
       return result;
     } finally {
       closeSync(fd);
@@ -490,6 +516,25 @@ export function cursorPosition(
   );
   return p;
 }
+
+export interface HistoryCursor {
+  end: string;
+  anchor: string;
+  controls_stamp: string;
+}
+
+export function parseHistoryCursor(value: unknown): HistoryCursor | undefined {
+  const { end, anchor, controls_stamp } = optionalObject(value);
+  if (
+    typeof end !== "string" ||
+    end.length > 128 ||
+    !/^\d+:\d+:\d+:\d+$/.test(end) ||
+    ![anchor, controls_stamp].every((v) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v))
+  )
+    return;
+  return { end, anchor: String(anchor), controls_stamp: String(controls_stamp) };
+}
+
 const displayRecord = (r: ObjectValue, provider: string) => {
   if (provider === "claude") return r.type === "user" || r.type === "assistant";
   const payload = object(r.payload);
@@ -640,33 +685,42 @@ export async function historyProjection(
   window?: string,
   knownControls?: string,
   lazyToolDetails = false,
+  anchor?: string,
 ): Promise<Buffer> {
   check(!(before && after), "choose one history direction");
   check(
     knownControls === undefined || knownControls === "" || /^[0-9a-f]{64}$/.test(knownControls),
     "invalid history controls stamp",
   );
-  const controls = provider === "claude" ? Buffer.alloc(0) : await questionRecords(file);
-  const controlsStamp = knownControls === undefined ? undefined : sha256(controls);
-  const controlsUnchanged = controlsStamp !== undefined && controlsStamp === knownControls;
-  const transmittedControls = controlsUnchanged ? Buffer.alloc(0) : controls;
-  const transport = 4 * 1024 * 1024 - transmittedControls.length - 4096,
-    pageBudget = Math.min(window ? (before ? 256 : 64) * 1024 : 1024 * 1024, transport),
-    maxRows = window ? (before ? 256 : 64) : 2048;
   const fd = openSync(file, "r");
   try {
     const info = fstatSync(fd),
       boundary = before || after ? cursorPosition(before || after || "", info) : info.size;
+    const reader = new HistoryReader(fd, info.size);
     // A foreground refresh walks backwards from the tip. On append it stops
     // at the previous complete record, without replaying the preceding page.
     // A replaced, truncated or rewritten source starts a fresh recent window.
     let since: number | undefined;
+    let reset = false;
     if (window && !before && !after && window !== "latest") {
       const [dev, ino, , size] = window.split(":").map(Number);
-      if (dev === info.dev && ino === info.ino && size !== undefined && size < info.size)
-        since = cursorPosition(window, info);
+      if (dev === info.dev && ino === info.ino && size !== undefined && size <= info.size) {
+        const offset = cursorPosition(window, info);
+        reset = anchor !== undefined && reader.anchor(offset) !== anchor;
+        if (!reset && size < info.size) since = offset;
+      } else {
+        reset = true;
+      }
     }
-    const reader = new HistoryReader(fd, info.size);
+    // A reset invalidates both the display cursor and the question index.
+    const controls = provider === "claude" ? Buffer.alloc(0) : await questionRecords(file, reset);
+    const controlsStamp = knownControls === undefined ? undefined : sha256(controls);
+    const controlsUnchanged =
+      !reset && controlsStamp !== undefined && controlsStamp === knownControls;
+    const transmittedControls = controlsUnchanged ? Buffer.alloc(0) : controls;
+    const transport = 4 * 1024 * 1024 - transmittedControls.length - 4096,
+      pageBudget = Math.min(window ? (before ? 256 : 64) * 1024 : 1024 * 1024, transport),
+      maxRows = window ? (before ? 256 : 64) : 2048;
     const header = reader.chunk(0);
     let cwd = "";
     for (const line of header.toString().split("\n").slice(0, 16)) {
@@ -747,11 +801,13 @@ export async function historyProjection(
       end: cursor(end),
       has_older: rows.length > 0 && start > 0,
       has_newer: rows.length > 0 && end < info.size && Boolean(before || after),
+      ...(reset ? { reset: true } : {}),
       ...(controlsStamp === undefined
         ? {}
         : {
             controls_stamp: controlsStamp,
             controls_unchanged: controlsUnchanged,
+            anchor: reader.anchor(end),
           }),
     };
     return Buffer.concat([
@@ -761,6 +817,91 @@ export async function historyProjection(
     ]);
   } finally {
     closeSync(fd);
+  }
+}
+
+/**
+ * Confirm a contiguous append using only identities and digests of assistant
+ * text. The subscriber can promote its streamed text after checking the
+ * digests. Mixed pages, source changes and gaps use the normal history read.
+ */
+export async function historyReceipt(
+  file: string,
+  provider: string,
+  stamp: string,
+  base: HistoryCursor,
+) {
+  if (provider === "claude") return;
+  try {
+    const info = statSync(file);
+    const offset = cursorPosition(base.end, info);
+    const previousSize = Number(base.end.split(":")[3]);
+    if (previousSize >= info.size || info.size - offset > 1024 * 1024) return;
+
+    const body = await historyProjection(
+      file,
+      undefined,
+      undefined,
+      provider,
+      base.end,
+      base.controls_stamp,
+      true,
+      base.anchor,
+    );
+    const lengthStart = body.indexOf(10) + 1;
+    const controlsStart = body.indexOf(10, lengthStart) + 1;
+    const controlsSize = Number(body.subarray(lengthStart, controlsStart - 1).toString());
+    const displayStart = controlsStart + controlsSize;
+    const rows = body.subarray(displayStart).toString().trimEnd().split("\n");
+    const page = object(parse(rows.shift() || ""));
+    const boundary = (cursor: string) => cursor.split(":").slice(0, 3).join(":");
+    if (
+      page.reset ||
+      boundary(String(page.start)) !== boundary(base.end) ||
+      historyStamp(file) !== stamp
+    )
+      return;
+
+    const items = [];
+    for (const row of rows) {
+      const record = object(parse(row));
+      const payload = optionalObject(record.payload);
+      // Same explicit identity order as the Rust history reader. Owners
+      // and their checkpoints put the message ID on the response record.
+      const id = [payload.id, record.uuid, record.id].find((v) => typeof v === "string");
+      const content = Array.isArray(payload.content) && payload.content;
+      const part = content && content.length === 1 && optionalObject(content[0]);
+      if (
+        record.type !== "response_item" ||
+        payload.type !== "message" ||
+        payload.role !== "assistant" ||
+        payload.phase === "analysis" ||
+        payload.channel === "analysis" ||
+        !id ||
+        id.length > 256 ||
+        !part ||
+        part.type !== "text" ||
+        typeof part.text !== "string" ||
+        !part.text.trim()
+      )
+        return;
+      items.push({
+        id,
+        offset: record._kite_offset,
+        text_hash: sha256(part.text),
+        intermediate: payload.phase === "commentary" || payload.channel === "commentary",
+        source_fingerprint: payload._kite_content_fingerprint,
+      });
+    }
+    return {
+      base,
+      page,
+      items,
+      controls: body.subarray(controlsStart, displayStart).toString(),
+    };
+  } catch {
+    // The source may have changed while the catalogue observer was reading it.
+    return;
   }
 }
 export function historyStamp(file: string): string {

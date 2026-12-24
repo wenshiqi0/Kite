@@ -447,6 +447,7 @@ mod tests {
                 version: Some("fixture".into()),
                 path: Some("/fixture/herdr-core".into()),
                 capability: None,
+                history_capabilities: Default::default(),
                 supports_history_window: false,
                 supports_compact_history: false,
                 supports_resource_summary: false,

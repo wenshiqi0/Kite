@@ -257,7 +257,8 @@ pub struct Catalog {
 
 mod watch;
 pub use watch::{
-    CatalogWatch, SwarmInterest, TerminalInterest, WorkspaceInterest, WorkspaceSnapshot,
+    CatalogWatch, HistoryInterest, SwarmInterest, TerminalInterest, WorkspaceInterest,
+    WorkspaceSnapshot,
 };
 
 const CATALOG_READ_HEADER: &[u8] = b"kite-catalog-v1\n";

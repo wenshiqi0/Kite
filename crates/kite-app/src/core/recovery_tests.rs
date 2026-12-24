@@ -945,6 +945,118 @@ async fn connected_workspace_uses_push_updates_without_periodic_ssh_reads() {
 }
 
 #[tokio::test]
+async fn confirmed_streamed_history_updates_the_cache_without_a_history_command() {
+    let f = Fixture::with_mode(false, PeerMode::WorkspacePush).await;
+    f.core.restore_connection().await.unwrap();
+    until(|| f.core.snapshot().host_resources.is_some()).await;
+    let key = f.core.selected().unwrap();
+    let reference = kite_terminal::api::AgentSession {
+        source: "kite:codex".into(),
+        agent: "codex".into(),
+        kind: "id".into(),
+        value: "owned-thread".into(),
+    };
+    let text = "Already streamed";
+    let mut record = f.core.session_record(&key.host, &key.conversation).unwrap();
+    record.reference = Some(reference.clone());
+    record.preview = text.into();
+    f.core
+        .install_catalog(
+            &key.host,
+            &kite_agent::sessions::Catalog {
+                revision: 2,
+                now_ms: 3,
+                sessions: vec![record],
+            },
+        )
+        .unwrap();
+    f.core.cancel_selected_history_source();
+    let controls_stamp = kite_agent::fingerprint("");
+    let history = Arc::new(history::History {
+        key: history::key(&reference),
+        available: true,
+        page: Some(history::Page {
+            start: "1:2:0:128".into(),
+            end: "1:2:128:128".into(),
+            anchor: Some("a".repeat(64)),
+            controls_stamp: Some(controls_stamp.clone()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let notice = serde_json::from_value(json!({
+        "reference": reference,
+        "stamp": "1:2:256:1337:media-v3",
+        "receipt": {
+            "base": history.receipt_cursor().unwrap(),
+            "page": {
+                "start": "1:2:128:256",
+                "end": "1:2:256:256",
+                "has_older": true,
+                "has_newer": false,
+                "anchor": "b".repeat(64),
+                "controls_stamp": controls_stamp,
+                "controls_unchanged": true
+            },
+            "items": [{
+                "id": "streamed",
+                "offset": 128,
+                "text_hash": kite_agent::fingerprint(text),
+                "intermediate": false
+            }],
+            "controls": ""
+        }
+    }))
+    .unwrap();
+    f.core.update_live(&key, |live| {
+        live.history = Some(history);
+        live.history_notice = Some(Arc::new(notice));
+        live.apply_streamed(vec![kite_agent::interaction::StreamedMessage {
+            id: "streamed".into(),
+            text: text.into(),
+            turn: 1,
+            active: false,
+            intermediate: false,
+        }]);
+    });
+    let seen = lock(&f.seen).len();
+    let connection = f.core.connection().unwrap();
+    f.core
+        .refresh_conversation_history(&connection, &key, connection.generation)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.core.read_live(&key, |live| {
+            (
+                live.history
+                    .as_ref()
+                    .unwrap()
+                    .page
+                    .as_ref()
+                    .unwrap()
+                    .end
+                    .clone(),
+                live.base_conversation
+                    .iter()
+                    .filter(|item| item.id == "streamed")
+                    .count(),
+                live.conversation
+                    .iter()
+                    .filter(|item| item.id == "streamed")
+                    .count(),
+            )
+        }),
+        Some(("1:2:256:256".into(), 1, 1))
+    );
+    assert!(
+        !lock(&f.seen)[seen..]
+            .iter()
+            .any(|cmd| cmd.contains("history") || cmd == "/bin/sh -s")
+    );
+    f.stop().await;
+}
+
+#[tokio::test]
 async fn notification_push_retries_reads_and_uncommitted_pages_without_another_signal() {
     let f = Fixture::with_mode(false, PeerMode::WorkspacePush).await;
     let inbox_file = f.directory.path().join("notifications.json");

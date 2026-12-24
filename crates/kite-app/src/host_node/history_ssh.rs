@@ -211,7 +211,7 @@ db.query('INSERT INTO thread_items VALUES(?,?,?,?,?,?,?)').run('12345678-1234-12
 import json,os,socket,struct,sys
 args=sys.argv[1:]
 legacy=os.environ.get('KITE_TEST_LEGACY_HOST')=='1'
-if legacy and '--provider' in args:
+if legacy and ('--provider' in args or '--history-anchor' in args):
     sys.stderr.write('node protocol: backend option denied\n');sys.exit(1)
 method='status' if args==['api-version'] else 'backend'
 s=socket.socket(socket.AF_UNIX);s.connect({socket})
@@ -226,6 +226,7 @@ if method=='status':
         result.pop('historyProjectionApi',None)
         result.pop('historyNativeApi',None)
         result.pop('historyWindowApi',None)
+        result.pop('historyAnchorApi',None)
         result.pop('catalogWatchApi',None)
         result.pop('workspaceWatchApi',None)
     print(json.dumps(result));sys.exit(0)
@@ -489,6 +490,92 @@ async fn claude_uses_advertised_projection_and_retains_raw_history_on_older_host
 }
 
 #[tokio::test]
+async fn reconnect_refreshes_capabilities_for_native_and_legacy_history() {
+    let modern = Fixture::new(false).await;
+    let old = Fixture::new(true).await;
+    let current = history::HistoryCapabilities::from_node(
+        &composer::require_node(&modern.ssh).await.unwrap(),
+    );
+    let legacy =
+        history::HistoryCapabilities::from_node(&composer::require_node(&old.ssh).await.unwrap());
+    assert!(current.native_codex && current.claude_projection && current.anchor);
+    assert!(!legacy.native_codex && !legacy.claude_projection && !legacy.anchor);
+
+    let (mut reference, path) = old.history("codex", &[codex_message("before", "old source")]);
+    reference.value = "12345678-1234-1234-1234-123456789abc".into();
+    fs::rename(
+        &path,
+        path.with_file_name(format!("rollout-owned-{}.jsonl", reference.value)),
+    )
+    .unwrap();
+    let previous = history::read(&old.ssh, &reference, None).await;
+    assert!(previous.available, "{}", previous.problem);
+    modern
+        .seed_native("native after upgrade", "native", 1)
+        .await;
+    let next = history::resume(&modern.ssh, &reference, previous, true, true, current).await;
+    assert!(next.available, "{}", next.problem);
+    assert_eq!(next.items.last().unwrap().text(), "native after upgrade");
+    assert_eq!(next.capabilities, Some(current));
+
+    let row = |text: &str| json!({"uuid":"msg","type":"assistant","message":{"content":[{"type":"text","text":text}]}});
+    let (reference, _) = modern.history("claude", &[row("projected")]);
+    let projected = history::follow(&modern.ssh, &reference, None, true, true).await;
+    assert!(projected.page.is_some());
+    old.history("claude", &[row("raw after downgrade")]);
+    let plain = history::resume(&old.ssh, &reference, projected, false, false, legacy).await;
+    assert!(plain.available, "{}", plain.problem);
+    assert!(plain.page.is_none());
+    assert_eq!(plain.items.last().unwrap().text(), "raw after downgrade");
+    assert_eq!(plain.capabilities, Some(legacy));
+    old.ssh.close().await.unwrap();
+    modern.ssh.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn same_inode_rewrite_invalidates_the_cursor_on_follow_and_reconnect() {
+    let fixture = Fixture::new(false).await;
+    let (reference, path) = fixture.history("codex", &[codex_message("A", "A")]);
+    let old = history::follow(&fixture.ssh, &reference, None, true, true).await;
+    let capabilities = old.capabilities.unwrap();
+    assert!(capabilities.anchor && old.receipt_cursor().is_some());
+    let appended = codex_message("D", "D");
+    fs::write(&path, format!("{}\n{appended}\n", codex_message("A", "A"))).unwrap();
+    let grown = history::resume(
+        &fixture.ssh,
+        &reference,
+        old.clone(),
+        true,
+        true,
+        capabilities,
+    )
+    .await;
+    assert!(grown.available, "{}", grown.problem);
+    assert!(!grown.page.as_ref().unwrap().reset);
+    assert_eq!(grown.items.len(), 1);
+    assert_eq!(grown.items[0].id, "D");
+    fs::write(
+        &path,
+        format!("{}\n{}\n", codex_message("B", "B"), codex_message("C", "C")),
+    )
+    .unwrap();
+    let live = history::follow(&fixture.ssh, &reference, Some(old.clone()), true, true).await;
+    let resumed = history::resume(&fixture.ssh, &reference, old, true, true, capabilities).await;
+    for read in [live, resumed] {
+        assert!(read.available, "{}", read.problem);
+        assert!(read.page.as_ref().unwrap().reset);
+        assert_eq!(
+            read.items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["B", "C"]
+        );
+    }
+    fixture.ssh.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn subscription_sends_no_idle_rows_and_delivers_changes_over_ssh() {
     use kite_agent::sessions::CatalogWatch;
     let fixture = Fixture::new(false).await;
@@ -544,7 +631,10 @@ async fn subscription_sends_no_idle_rows_and_delivers_changes_over_ssh() {
 
 #[tokio::test]
 async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() {
-    use kite_agent::sessions::{CatalogWatch, Record, WorkspaceInterest};
+    use kite_agent::{
+        interaction::StreamedMessage,
+        sessions::{CatalogWatch, HistoryInterest, Record, WorkspaceInterest},
+    };
     let fixture = Fixture::new(false).await;
     let repository = Repository::new(&fixture.ssh);
     let (mut reference, file) = fixture.history(
@@ -555,7 +645,7 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
     reference.value = file.to_str().unwrap().into();
     let id = "e".repeat(32);
     let mut record = Record::draft(id.clone(), "codex".into(), "Saved".into(), None, 0);
-    record.reference = Some(reference);
+    record.reference = Some(reference.clone());
     let write = fixture
         .ssh
         .exec(
@@ -570,8 +660,15 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
 
     let mut cache = CatalogCache::default();
     repository.observe_cached(&[], &mut cache).await.unwrap();
+    let previous = history::follow(&fixture.ssh, &reference, None, true, true).await;
+    let cursor = previous
+        .receipt_cursor()
+        .unwrap_or_else(|| panic!("{}", previous.problem));
     let (_interest, view) = tokio::sync::watch::channel(WorkspaceInterest {
         history: Some(id.clone()),
+        history_receipts: Some(HistoryInterest {
+            cursor: Some(cursor),
+        }),
         ..WorkspaceInterest::default()
     });
     let mut stream = CatalogWatch::start_workspace(fixture.ssh.clone(), &cache, "none", view);
@@ -595,22 +692,74 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
             .await
             .is_err()
     );
+    let streamed = StreamedMessage {
+        id: "persisted-id".into(),
+        text: "Streamed before the history write. ".repeat(512),
+        intermediate: false,
+        turn: 1,
+        active: false,
+    };
     let mut contents = fs::read(&file).unwrap();
-    contents.extend_from_slice(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"later\"}]}}\n");
+    contents
+        .extend_from_slice(format!("{}\n", codex_message(&streamed.id, &streamed.text)).as_bytes());
+    let completed =
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"persisted-turn"}});
+    contents.extend_from_slice(format!("{completed}\n").as_bytes());
     fs::write(&file, contents).unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    let notice = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             stream.notified().await;
             stream.latest();
             if let Some(value) = stream.workspace().history.as_ref().and_then(|h| h.get(&id))
                 && value != &baseline
             {
-                break;
+                break value.clone();
             }
         }
     })
     .await
     .unwrap();
+    // The provider's text has already crossed the realtime channel.
+    assert!(notice.to_string().len() < 2048);
+    assert!(!notice.to_string().contains("Streamed before"));
+    let notice: history::HistoryNotice = serde_json::from_value(notice).unwrap();
+    assert!(notice.confirm(&reference, &previous, &[]).is_none());
+    let mut mismatched = streamed.clone();
+    mismatched.text.push('!');
+    assert!(
+        notice
+            .confirm(&reference, &previous, &[mismatched])
+            .is_none()
+    );
+    let confirmed = notice.confirm(&reference, &previous, &[streamed]).unwrap();
+    let fallback = history::follow(&fixture.ssh, &reference, Some(previous), true, true).await;
+    assert_eq!(confirmed.items, fallback.items);
+    assert_eq!(confirmed.positions, fallback.positions);
+    assert_eq!(
+        confirmed.page.as_ref().unwrap().controls_stamp,
+        fallback.page.as_ref().unwrap().controls_stamp
+    );
+    assert!(!confirmed.page.as_ref().unwrap().controls_unchanged);
+    assert_eq!(
+        confirmed.page.as_ref().unwrap().end,
+        fallback.page.as_ref().unwrap().end
+    );
+    let capabilities = history::HistoryCapabilities::from_node(
+        &composer::require_node(&fixture.ssh).await.unwrap(),
+    );
+    let revalidated = history::resume(
+        &fixture.ssh,
+        &reference,
+        confirmed.clone(),
+        true,
+        true,
+        capabilities,
+    )
+    .await;
+    assert!(
+        Arc::ptr_eq(&revalidated, &confirmed),
+        "unchanged reconnect resent a page"
+    );
     fs::write(
         fixture.root.path().join("node/notifications.json"),
         b"{\"sequence\":1}",

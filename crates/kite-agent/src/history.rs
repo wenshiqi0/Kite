@@ -1,7 +1,8 @@
 //! Bounded reads of the selected provider session, through the existing SSH connection.
-use crate::{Block, Item, parse_history};
+use crate::{Block, Item, fingerprint, interaction::StreamedMessage, parse_history};
 use kite_ssh::Session;
 use kite_terminal::api::AgentSession;
+use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -13,12 +14,57 @@ pub struct Page {
     pub controls_stamp: Option<String>,
     #[serde(default)]
     pub controls_unchanged: bool,
+    pub anchor: Option<String>,
+    #[serde(default)]
+    pub reset: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HistoryCursor {
+    end: String,
+    anchor: String,
+    controls_stamp: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct HistoryNotice {
+    pub stamp: String,
+    pub reference: AgentSession,
+    receipt: Option<HistoryReceipt>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct HistoryReceipt {
+    base: HistoryCursor,
+    page: Page,
+    items: Vec<ReceiptItem>,
+    controls: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ReceiptItem {
+    id: String,
+    offset: u64,
+    text_hash: String,
+    intermediate: bool,
+    source_fingerprint: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HistoryCapabilities {
     pub claude_projection: bool,
     pub native_codex: bool,
+    pub anchor: bool,
+}
+
+impl HistoryCapabilities {
+    pub fn from_node(node: &serde_json::Value) -> Self {
+        Self {
+            claude_projection: node["historyProjectionApi"] == 1,
+            native_codex: node["historyNativeApi"] == 1,
+            anchor: node["historyAnchorApi"] == 1,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -33,6 +79,139 @@ pub struct History {
     pub page: Option<Page>,
     pub positions: std::collections::BTreeMap<String, (u64, u32)>,
     pub capabilities: Option<HistoryCapabilities>,
+}
+
+impl History {
+    pub fn receipt_cursor(&self) -> Option<HistoryCursor> {
+        let page = self.page.as_ref()?;
+        let cursor = HistoryCursor {
+            end: page.end.clone(),
+            anchor: page.anchor.clone()?,
+            controls_stamp: page.controls_stamp.clone()?,
+        };
+        (self.available
+            && position(&cursor.end).is_some()
+            && is_digest(&cursor.anchor)
+            && is_digest(&cursor.controls_stamp))
+        .then_some(cursor)
+    }
+}
+
+fn is_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn position(cursor: &str) -> Option<[u64; 4]> {
+    if cursor.len() > 128 || !cursor.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+        return None;
+    }
+    let mut parts = cursor.split(':').map(str::parse);
+    let result = [
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    ];
+    (parts.next().is_none() && result[2] <= result[3]).then_some(result)
+}
+
+impl HistoryNotice {
+    pub fn has_receipt(&self) -> bool {
+        self.receipt.is_some()
+    }
+
+    /// Confirm complete persisted records only when every body agrees with the
+    /// local stream. Keep the existing paginated fetch for any discrepancy.
+    pub fn confirm(
+        &self,
+        reference: &AgentSession,
+        previous: &History,
+        streamed: &[StreamedMessage],
+    ) -> Option<Arc<History>> {
+        let receipt = self.receipt.as_ref()?;
+        let base = previous.receipt_cursor()?;
+        let page = &receipt.page;
+        if &self.reference != reference
+            || previous.key != key(reference)
+            || base != receipt.base
+            || self.stamp.is_empty()
+            || self.stamp.len() > 256
+            || receipt.items.len() > 64
+            || receipt.controls.len() > 1024 * 1024
+            || page.has_newer
+            || page.reset
+            || !page.anchor.as_deref().is_some_and(is_digest)
+        {
+            return None;
+        }
+        let [dev, inode, start, size] = position(&base.end)?;
+        let [page_dev, page_inode, page_start, page_size] = position(&page.start)?;
+        let [end_dev, end_inode, end, end_size] = position(&page.end)?;
+        if (page_dev, page_inode, page_start) != (dev, inode, start)
+            || (end_dev, end_inode, end_size) != (dev, inode, page_size)
+            || page_size <= size
+            || end < start
+        {
+            return None;
+        }
+        if !page.controls_unchanged
+            && page.controls_stamp.as_deref() != Some(fingerprint(&receipt.controls).as_str())
+        {
+            return None;
+        }
+        let input = decode_controls(
+            reference,
+            Some(previous),
+            Some(page),
+            receipt.controls.as_bytes(),
+        )?;
+        let mut records = Vec::new();
+        let mut next_offset = start;
+        for row in &receipt.items {
+            if row.offset < next_offset || row.offset >= end {
+                return None;
+            }
+            next_offset = row.offset + 1;
+            let message = streamed.iter().find(|message| {
+                message.id == row.id
+                    && message.intermediate == row.intermediate
+                    && fingerprint(&message.text) == row.text_hash
+            })?;
+            let record = serde_json::json!({
+                "type": "response_item",
+                "_kite_offset": row.offset,
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": row.id,
+                    "phase": if row.intermediate { "commentary" } else { "final_answer" },
+                    "_kite_content_fingerprint": row.source_fingerprint,
+                    "content": [{"type": "text", "text": message.text}],
+                }
+            });
+            serde_json::to_writer(&mut records, &record).ok()?;
+            records.push(b'\n');
+        }
+        let items = parse_history(&reference.agent, &records);
+        if !receipt
+            .items
+            .iter()
+            .all(|row| items.iter().any(|item| item.id == row.id))
+        {
+            return None;
+        }
+        Some(Arc::new(History {
+            key: previous.key.clone(),
+            stamp: self.stamp.clone(),
+            available: true,
+            items,
+            async_input: input,
+            page: Some(page.clone()),
+            positions: record_positions(&records),
+            capabilities: previous.capabilities,
+            ..History::default()
+        }))
+    }
 }
 
 pub fn key(reference: &AgentSession) -> String {
@@ -57,7 +236,7 @@ pub async fn read(
     reference: &AgentSession,
     previous: Option<Arc<History>>,
 ) -> Arc<History> {
-    request(ssh, reference, previous, None, false, false).await
+    request(ssh, reference, previous, None, Window::Legacy, false, None).await
 }
 
 /// Foreground viewport only. Other history consumers need a standalone page.
@@ -68,7 +247,41 @@ pub async fn follow(
     window: bool,
     compact: bool,
 ) -> Arc<History> {
-    request(ssh, reference, previous, None, window, compact).await
+    let window = if window {
+        Window::Follow
+    } else {
+        Window::Legacy
+    };
+    request(ssh, reference, previous, None, window, compact, None).await
+}
+
+/// Only follow a cursor across a disconnect when this connection can check
+/// the old anchor. Otherwise a changed source must supply a recent page.
+pub async fn resume(
+    ssh: &Session,
+    reference: &AgentSession,
+    previous: Arc<History>,
+    window: bool,
+    compact: bool,
+    current: HistoryCapabilities,
+) -> Arc<History> {
+    let window = if window && compact && current.anchor && previous.receipt_cursor().is_some() {
+        Window::Follow
+    } else if window {
+        Window::Recent
+    } else {
+        Window::Legacy
+    };
+    request(
+        ssh,
+        reference,
+        Some(previous),
+        None,
+        window,
+        compact,
+        Some(current),
+    )
+    .await
 }
 
 pub async fn page(
@@ -94,7 +307,27 @@ pub async fn older_page(
     {
         return Arc::new(History::default());
     }
-    request(ssh, reference, None, Some((cursor, newer)), window, compact).await
+    let window = if window {
+        Window::Recent
+    } else {
+        Window::Legacy
+    };
+    request(
+        ssh,
+        reference,
+        None,
+        Some((cursor, newer)),
+        window,
+        compact,
+        None,
+    )
+    .await
+}
+
+enum Window {
+    Legacy,
+    Recent,
+    Follow,
 }
 
 async fn request(
@@ -102,28 +335,48 @@ async fn request(
     reference: &AgentSession,
     previous: Option<Arc<History>>,
     page: Option<(&str, bool)>,
-    window: bool,
+    window: Window,
     compact: bool,
+    current: Option<HistoryCapabilities>,
 ) -> Arc<History> {
     let cache_key = key(reference);
     let previous = previous.filter(|p| p.key == cache_key);
-    let mut window_args = if window {
-        let cursor = previous
-            .as_ref()
-            .and_then(|h| h.page.as_ref())
-            .map(|p| p.end.as_str())
-            .filter(|v| {
-                v.len() <= 128
-                    && v.split(':').count() == 4
-                    && v.split(':').all(|p| p.parse::<u64>().is_ok())
-            })
-            .unwrap_or("latest");
-        format!(" --history-window {}", crate::composer::quote(cursor))
-    } else {
-        String::new()
+    let capabilities =
+        current.or_else(|| previous.as_ref().and_then(|history| history.capabilities));
+    let cursor = match window {
+        Window::Legacy => None,
+        Window::Recent => Some("latest"),
+        Window::Follow => Some(
+            previous
+                .as_ref()
+                .and_then(|h| h.page.as_ref())
+                .map(|p| p.end.as_str())
+                .filter(|v| {
+                    v.len() <= 128
+                        && v.split(':').count() == 4
+                        && v.split(':').all(|p| p.parse::<u64>().is_ok())
+                })
+                .unwrap_or("latest"),
+        ),
     };
+    let mut window_args = cursor
+        .map(|cursor| format!(" --history-window {}", crate::composer::quote(cursor)))
+        .unwrap_or_default();
     if compact {
         window_args.push_str(" --lazy-tool-details");
+    }
+    if cursor.is_some_and(|end| end != "latest")
+        && capabilities.is_none_or(|caps| caps.anchor)
+        && let Some(anchor) = previous
+            .as_ref()
+            .and_then(|h| h.page.as_ref())
+            .and_then(|p| p.anchor.as_deref())
+            .filter(|s| is_digest(s))
+    {
+        window_args.push_str(&format!(
+            " --history-anchor {}",
+            crate::composer::quote(anchor)
+        ));
     }
     if compact && page.is_none() {
         let stamp = previous
@@ -171,7 +424,11 @@ async fn request(
             Ok(Ok(output)) => output,
             _ => return unavailable(&cache_key, "harness history request failed".into()),
         };
-        return response(reference, previous, output);
+        let mut result = response(reference, previous, output);
+        if result.capabilities != capabilities {
+            Arc::make_mut(&mut result).capabilities = capabilities;
+        }
+        return result;
     }
     if !matches!(reference.agent.as_str(), "claude" | "codex")
         || !matches!(reference.kind.as_str(), "id" | "path")
@@ -201,17 +458,12 @@ async fn request(
         .unwrap_or_default();
     // Codex uses the existing history command. Claude projection is optional:
     // an older host still supplies its original JSONL history without new flags.
-    let capabilities = if let Some(value) =
-        previous.as_ref().and_then(|history| history.capabilities)
-    {
+    let capabilities = if let Some(value) = capabilities {
         value
     } else {
         match tokio::time::timeout(Duration::from_secs(5), crate::composer::require_node(ssh)).await
         {
-            Ok(Ok(info)) => HistoryCapabilities {
-                claude_projection: info["historyProjectionApi"] == 1,
-                native_codex: info["historyNativeApi"] == 1,
-            },
+            Ok(Ok(info)) => HistoryCapabilities::from_node(&info),
             _ => HistoryCapabilities::default(),
         }
     };
@@ -255,7 +507,19 @@ else
   file=$files
 fi
 if ! test -f "$file"; then printf 'kite-history-pending-v1\n'; exit 0; fi
-stamp="$(stat -c '%d:%i:%s:%y' "$file"):media-v4:{claude_projection}"
+file_stat=$(stat -c '%d:%i:%s:%y' "$file")
+stamp="$file_stat:media-v4:{claude_projection}"
+case "$provider:$cached" in
+  codex:*:media-v3)
+    # A receipt uses the Node's nanosecond stamp. Compare the same snapshot
+    # when reconnecting through the rollout-file reader.
+    modified=${{file_stat#*:*:*:}}
+    nanos=$(date -d "$modified" '+%s%N' 2>/dev/null) || nanos=
+    if test -n "$nanos" && test "${{file_stat%"$modified"}}$nanos:media-v3" = "$cached"; then
+      stamp=$cached
+    fi
+    ;;
+esac
 printf 'kite-history-v1\n%s\n' "$stamp"
 if test "$stamp" = "$cached"; then exit 0; fi
 if test "$provider" = codex; then
@@ -363,29 +627,13 @@ fn response(
     } else {
         (&b""[..], bytes, None)
     };
-    let async_input = if page.as_ref().is_some_and(|page| page.controls_unchanged) {
-        let controls_stamp = page
-            .as_ref()
-            .and_then(|page| page.controls_stamp.as_deref());
-        let Some(previous) = previous.as_ref().filter(|history| {
-            controls.is_empty()
-                && controls_stamp.is_some()
-                && history
-                    .page
-                    .as_ref()
-                    .and_then(|page| page.controls_stamp.as_deref())
-                    == controls_stamp
-        }) else {
-            return unavailable(
-                &cache_key,
-                "history controls did not match cached data".into(),
-            );
-        };
-        previous.async_input.clone()
-    } else if reference.agent != "claude" {
-        crate::async_input::history(&reference.value, controls)
-    } else {
-        Default::default()
+    let Some(async_input) =
+        decode_controls(reference, previous.as_deref(), page.as_ref(), controls)
+    else {
+        return unavailable(
+            &cache_key,
+            "history controls did not match cached data".into(),
+        );
     };
     Arc::new(History {
         key: cache_key,
@@ -398,6 +646,27 @@ fn response(
         positions: record_positions(bytes),
         page,
         capabilities: None,
+    })
+}
+
+fn decode_controls(
+    reference: &AgentSession,
+    previous: Option<&History>,
+    page: Option<&Page>,
+    controls: &[u8],
+) -> Option<crate::async_input::History> {
+    if let Some(page) = page.filter(|p| p.controls_unchanged) {
+        let stamp = page.controls_stamp.as_ref()?;
+        let previous = previous.filter(|h| {
+            controls.is_empty()
+                && h.page.as_ref().and_then(|old| old.controls_stamp.as_ref()) == Some(stamp)
+        })?;
+        return Some(previous.async_input.clone());
+    }
+    Some(if reference.agent == "claude" {
+        Default::default()
+    } else {
+        crate::async_input::history(&reference.value, controls)
     })
 }
 

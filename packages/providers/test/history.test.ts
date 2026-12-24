@@ -14,7 +14,14 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { object, parse, string } from "@kite/protocol";
-import { cursorPosition, historyProjection, questionRecords, sourceLine } from "../src/history";
+import {
+  cursorPosition,
+  historyProjection,
+  historyReceipt,
+  historyStamp,
+  questionRecords,
+  sourceLine,
+} from "../src/history";
 import { readGeneratedImage, uploadedFile } from "../src/uploads";
 
 let home = "",
@@ -398,4 +405,172 @@ test("a chat reads one recent window, then only appended records, with separate 
   const big = await read();
   expect(big.rows.length).toBe(1);
   expect(big.rows[0]?.length).toBeGreaterThan(80_000);
+});
+
+test("an append receipt omits streamed text and rejects a changed cursor anchor", async () => {
+  const file = join(home, "append.jsonl");
+  const latest = "Streamed final text. ".repeat(128);
+  const record = `${JSON.stringify({
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "assistant",
+      id: "streamed",
+      content: [{ type: "output_text", text: latest }],
+    },
+  })}\n`;
+  writeFileSync(file, message("first message"));
+  const initial = projection(
+    await historyProjection(file, undefined, undefined, "codex", "latest", ""),
+  );
+  const page = object(parse(string(initial.rows[0])));
+  const cursor = {
+    end: string(page.end),
+    anchor: string(page.anchor),
+    controls_stamp: string(page.controls_stamp),
+  };
+
+  appendFileSync(file, record);
+  const receipt = await historyReceipt(file, "codex", historyStamp(file), cursor);
+  expect(receipt?.items.map((item) => item.id)).toEqual(["streamed"]);
+  expect(receipt?.page.controls_unchanged).toBe(true);
+  expect(JSON.stringify(receipt)).not.toContain(latest);
+
+  writeFileSync(file, message("other message") + record);
+  expect(await historyReceipt(file, "codex", historyStamp(file), cursor)).toBeUndefined();
+  const rewritten = projection(
+    await historyProjection(
+      file,
+      undefined,
+      undefined,
+      "codex",
+      cursor.end,
+      cursor.controls_stamp,
+      true,
+      cursor.anchor,
+    ),
+  );
+  expect(object(parse(string(rewritten.rows[0]))).reset).toBe(true);
+  expect(rewritten.rows.slice(1)).toHaveLength(2);
+  expect(rewritten.rows[1]).toContain("other message");
+  expect(rewritten.rows[2]).toContain("streamed");
+});
+
+test("owner checkpoint and final reply use their top-level ID in history receipts", async () => {
+  const file = join(home, "owner.jsonl");
+  const id = "owner-reply";
+  const checkpoint = { type: "kite_stream", id, payload: { prefix: [], text: "streamed" } };
+  const final = {
+    type: "response_item",
+    id,
+    payload: {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "streamed in full" }],
+    },
+  };
+  writeFileSync(file, message("history"));
+  for (const row of [checkpoint, final]) {
+    const previous = projection(
+      await historyProjection(file, undefined, undefined, "codex", "latest", "", true),
+    );
+    const page = object(parse(string(previous.rows[0])));
+    const cursor = {
+      end: string(page.end),
+      anchor: string(page.anchor),
+      controls_stamp: string(page.controls_stamp),
+    };
+    appendFileSync(file, `${JSON.stringify(row)}\n`);
+    const result = await historyReceipt(file, "antigravity", historyStamp(file), cursor);
+    expect(result?.items.map((item) => item.id)).toEqual([id]);
+  }
+});
+
+test("a rewritten prefix invalidates cached question controls even when the file grew", async () => {
+  const file = join(home, "questions.jsonl");
+  const question = (call_id: string) =>
+    `${JSON.stringify({ type: "response_item", payload: { type: "function_call", name: "ask_question", call_id } })}\n`;
+  writeFileSync(file, question("old"));
+  expect((await questionRecords(file)).toString()).toContain("old");
+  writeFileSync(file, question("new") + message("another"));
+  const next = (await questionRecords(file)).toString();
+  expect(next).toContain("new");
+  expect(next).not.toContain("old");
+});
+
+test("receipt and ordinary follow reject a rewritten prefix behind an identical long message", async () => {
+  const file = join(home, "shared-tail.jsonl");
+  const row = (id: string, text = id) =>
+    `${JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", id, content: [{ type: "text", text }] } })}\n`;
+  const tail = row("T", "x".repeat(5000));
+  writeFileSync(file, row("A") + tail);
+  const initial = projection(
+    await historyProjection(file, undefined, undefined, "codex", "latest", "", true),
+  );
+  const page = object(parse(string(initial.rows[0])));
+  const cursor = {
+    end: string(page.end),
+    anchor: string(page.anchor),
+    controls_stamp: string(page.controls_stamp),
+  };
+  writeFileSync(file, row("B") + tail + row("C"));
+  expect(await historyReceipt(file, "codex", historyStamp(file), cursor)).toBeUndefined();
+  const next = projection(
+    await historyProjection(
+      file,
+      undefined,
+      undefined,
+      "codex",
+      cursor.end,
+      cursor.controls_stamp,
+      true,
+      cursor.anchor,
+    ),
+  );
+  const header = object(parse(string(next.rows[0])));
+  expect(header.reset).toBe(true);
+  expect(string(header.start).split(":")[2]).toBe("0");
+  expect(next.rows.slice(1).map((line) => object(object(parse(line)).payload).id)).toEqual([
+    "B",
+    "T",
+    "C",
+  ]);
+});
+
+test("a reset rebuilds controls behind a long unchanged metadata suffix", async () => {
+  const file = join(home, "shared-context.jsonl");
+  const input = (call_id: string) =>
+    `${JSON.stringify({ type: "response_item", payload: { type: "function_call", name: "ask_question", call_id } })}\n`;
+  const tail = `${JSON.stringify({ type: "turn_context", data: "x".repeat(5000) })}\n`;
+  writeFileSync(file, input("old") + tail);
+  const initial = projection(
+    await historyProjection(file, undefined, undefined, "codex", "latest", "", true),
+  );
+  const page = object(parse(string(initial.rows[0])));
+  const cursor = {
+    end: string(page.end),
+    anchor: string(page.anchor),
+    controls_stamp: string(page.controls_stamp),
+  };
+  writeFileSync(file, input("new") + tail + message("C"));
+  const indexed = await questionRecords(file);
+  expect(object(object(parse(indexed.toString().trim())).payload).call_id).toBe("new");
+  expect(await historyReceipt(file, "codex", historyStamp(file), cursor)).toBeUndefined();
+  const next = projection(
+    await historyProjection(
+      file,
+      undefined,
+      undefined,
+      "codex",
+      cursor.end,
+      cursor.controls_stamp,
+      true,
+      cursor.anchor,
+    ),
+  );
+  const header = object(parse(string(next.rows[0])));
+  expect(header.reset).toBe(true);
+  expect(header.controls_unchanged).toBe(false);
+  expect(header.controls_stamp).not.toBe(cursor.controls_stamp);
+  expect(object(object(parse(next.control.trim())).payload).call_id).toBe("new");
 });
