@@ -725,26 +725,10 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertEqual(requests, [inputId])
         XCTAssertTrue(showsLiteral("FULL INPUT BODY"))
 
-        func findAccessibility(_ id: String, in source: Any) -> AnyObject? {
-            if let element = source as? NSAccessibilityElementProtocol {
-                if element.accessibilityIdentifier?() == id {
-                    return element
-                }
+        func retryButton() -> NSButton? {
+            nativeView(NSButton.self, in: hosting) {
+                $0.accessibilityIdentifier() == "tool-detail-retry" && $0.isEnabled
             }
-            if let element = source as? NSAccessibilityProtocol {
-                if element.accessibilityIdentifier() == id {
-                    return element
-                }
-                for child in element.accessibilityChildren() ?? [] {
-                    if let hit = findAccessibility(id, in: child) { return hit }
-                }
-            }
-            if let view = source as? NSView {
-                for subview in view.subviews {
-                    if let hit = findAccessibility(id, in: subview) { return hit }
-                }
-            }
-            return nil
         }
 
         // Switching to Output fetches outputFileId; first failure offers Retry without losing cached Input.
@@ -754,20 +738,11 @@ final class ChatTranscriptTests: XCTestCase {
             requests == [inputId, outputId]
         }
         try await waitForLayout(hosting, describing: "retry button (requests=\(requests))") {
-            findAccessibility("tool-detail-retry", in: hosting) != nil
+            retryButton() != nil
         }
 
         // Clicking Retry fetches outputFileId again and displays the result; switching back to Input uses cached text.
-        let retryButton = try XCTUnwrap(findAccessibility("tool-detail-retry", in: hosting))
-        if let nsButton = retryButton as? NSButton {
-            nsButton.performClick(nil)
-        } else if let object = retryButton as? NSObject {
-            let press = NSSelectorFromString("accessibilityPerformPress")
-            XCTAssertTrue(object.responds(to: press))
-            _ = object.perform(press)
-        } else {
-            XCTFail("Unexpected retry button type: \(type(of: retryButton))")
-        }
+        try XCTUnwrap(retryButton()).performClick(nil)
         try await waitForLayout(hosting) { showsLiteral("FULL OUTPUT BODY") }
         XCTAssertEqual(requests, [inputId, outputId, outputId])
 

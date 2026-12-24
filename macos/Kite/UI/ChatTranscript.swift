@@ -597,9 +597,8 @@ struct ChatToolDetails: View {
                     if failed {
                         HStack(spacing: 8) {
                             Text(tr("chat_attachment_failed")).font(.caption).foregroundStyle(KitePalette.error)
-                            Button(tr("retry")) { retry += 1 }
-                                .buttonStyle(KiteSecondaryButtonStyle(minHeight: 24, horizontalPadding: 10, cornerRadius: 6))
-                                .accessibilityIdentifier("tool-detail-retry")
+                            ChatToolRetryButton { retry += 1 }
+                                .fixedSize()
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
@@ -633,6 +632,41 @@ struct ChatToolDetails: View {
             } catch {
                 failedFileId = id
             }
+        }
+    }
+}
+
+private struct ChatToolRetryButton: NSViewRepresentable {
+    let retry: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(retry: retry)
+    }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(title: tr("retry"), target: context.coordinator, action: #selector(Coordinator.runRetry))
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.setAccessibilityIdentifier("tool-detail-retry")
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.retry = retry
+        button.title = tr("retry")
+        button.isEnabled = context.environment.isEnabled
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var retry: () -> Void
+
+        init(retry: @escaping () -> Void) {
+            self.retry = retry
+        }
+
+        @objc func runRetry() {
+            retry()
         }
     }
 }
