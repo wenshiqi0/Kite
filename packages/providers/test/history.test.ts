@@ -438,4 +438,62 @@ test("an append receipt omits streamed text and rejects a changed cursor anchor"
 
   writeFileSync(file, message("other message") + record);
   expect(await historyReceipt(file, "codex", historyStamp(file), cursor)).toBeUndefined();
+  const rewritten = projection(
+    await historyProjection(
+      file,
+      undefined,
+      undefined,
+      "codex",
+      cursor.end,
+      cursor.controls_stamp,
+      true,
+      cursor.anchor,
+    ),
+  );
+  expect(object(parse(string(rewritten.rows[0]))).reset).toBe(true);
+  expect(rewritten.rows.slice(1)).toHaveLength(2);
+  expect(rewritten.rows[1]).toContain("other message");
+  expect(rewritten.rows[2]).toContain("streamed");
+});
+
+test("owner checkpoint and final reply use their top-level ID in history receipts", async () => {
+  const file = join(home, "owner.jsonl");
+  const id = "owner-reply";
+  const checkpoint = { type: "kite_stream", id, payload: { prefix: [], text: "streamed" } };
+  const final = {
+    type: "response_item",
+    id,
+    payload: {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "streamed in full" }],
+    },
+  };
+  writeFileSync(file, message("history"));
+  for (const row of [checkpoint, final]) {
+    const previous = projection(
+      await historyProjection(file, undefined, undefined, "codex", "latest", "", true),
+    );
+    const page = object(parse(string(previous.rows[0])));
+    const cursor = {
+      end: string(page.end),
+      anchor: string(page.anchor),
+      controls_stamp: string(page.controls_stamp),
+    };
+    appendFileSync(file, `${JSON.stringify(row)}\n`);
+    const result = await historyReceipt(file, "antigravity", historyStamp(file), cursor);
+    expect(result?.items.map((item) => item.id)).toEqual([id]);
+  }
+});
+
+test("a rewritten prefix invalidates cached question controls even when the file grew", async () => {
+  const file = join(home, "questions.jsonl");
+  const question = (call_id: string) =>
+    `${JSON.stringify({ type: "response_item", payload: { type: "function_call", name: "ask_question", call_id } })}\n`;
+  writeFileSync(file, question("old"));
+  expect((await questionRecords(file)).toString()).toContain("old");
+  writeFileSync(file, question("new") + message("another"));
+  const next = (await questionRecords(file)).toString();
+  expect(next).toContain("new");
+  expect(next).not.toContain("old");
 });

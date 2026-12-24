@@ -361,7 +361,8 @@ export async function questionRecords(file: string): Promise<Buffer> {
             Number.isSafeInteger(saved.size) &&
             saved.offset >= 0 &&
             saved.offset <= saved.size &&
-            (saved.size < size || (saved.size === size && saved.stamp === stamp)) &&
+            ((saved.size < size && saved.anchor === historyAnchor(fd, saved.offset)) ||
+              (saved.size === size && saved.stamp === stamp)) &&
             Array.isArray(saved.rows)
           ) {
             rows = saved.rows.map(object);
@@ -446,7 +447,14 @@ export async function questionRecords(file: string): Promise<Buffer> {
         compact.push(r);
       }
       const result = encodeControls(compact);
-      atomic(cache, { ...identity, stamp, size, offset, rows: compact });
+      atomic(cache, {
+        ...identity,
+        stamp,
+        size,
+        offset,
+        anchor: historyAnchor(fd, offset),
+        rows: compact,
+      });
       return result;
     } finally {
       closeSync(fd);
@@ -671,6 +679,7 @@ export async function historyProjection(
   window?: string,
   knownControls?: string,
   lazyToolDetails = false,
+  anchor?: string,
 ): Promise<Buffer> {
   check(!(before && after), "choose one history direction");
   check(
@@ -692,10 +701,16 @@ export async function historyProjection(
     // at the previous complete record, without replaying the preceding page.
     // A replaced, truncated or rewritten source starts a fresh recent window.
     let since: number | undefined;
+    let reset = false;
     if (window && !before && !after && window !== "latest") {
       const [dev, ino, , size] = window.split(":").map(Number);
-      if (dev === info.dev && ino === info.ino && size !== undefined && size < info.size)
-        since = cursorPosition(window, info);
+      if (dev === info.dev && ino === info.ino && size !== undefined && size <= info.size) {
+        const offset = cursorPosition(window, info);
+        reset = anchor !== undefined && historyAnchor(fd, offset) !== anchor;
+        if (!reset && size < info.size) since = offset;
+      } else {
+        reset = true;
+      }
     }
     const reader = new HistoryReader(fd, info.size);
     const header = reader.chunk(0);
@@ -778,6 +793,7 @@ export async function historyProjection(
       end: cursor(end),
       has_older: rows.length > 0 && start > 0,
       has_newer: rows.length > 0 && end < info.size && Boolean(before || after),
+      ...(reset ? { reset: true } : {}),
       ...(controlsStamp === undefined
         ? {}
         : {
@@ -809,21 +825,10 @@ export async function historyReceipt(
 ) {
   if (provider === "claude") return;
   try {
-    const fd = openSync(file, "r");
-    try {
-      const info = fstatSync(fd);
-      const offset = cursorPosition(base.end, info);
-      const [, , , previousSize] = base.end.split(":").map(Number);
-      if (
-        previousSize === undefined ||
-        previousSize >= info.size ||
-        info.size - offset > 1024 * 1024 ||
-        historyAnchor(fd, offset) !== base.anchor
-      )
-        return;
-    } finally {
-      closeSync(fd);
-    }
+    const info = statSync(file);
+    const offset = cursorPosition(base.end, info);
+    const previousSize = Number(base.end.split(":")[3]);
+    if (previousSize >= info.size || info.size - offset > 1024 * 1024) return;
 
     const body = await historyProjection(
       file,
@@ -833,6 +838,7 @@ export async function historyReceipt(
       base.end,
       base.controls_stamp,
       true,
+      base.anchor,
     );
     const lengthStart = body.indexOf(10) + 1;
     const controlsStart = body.indexOf(10, lengthStart) + 1;
@@ -841,12 +847,20 @@ export async function historyReceipt(
     const rows = body.subarray(displayStart).toString().trimEnd().split("\n");
     const page = object(parse(rows.shift() || ""));
     const boundary = (cursor: string) => cursor.split(":").slice(0, 3).join(":");
-    if (boundary(String(page.start)) !== boundary(base.end) || historyStamp(file) !== stamp) return;
+    if (
+      page.reset ||
+      boundary(String(page.start)) !== boundary(base.end) ||
+      historyStamp(file) !== stamp
+    )
+      return;
 
     const items = [];
     for (const row of rows) {
       const record = object(parse(row));
       const payload = optionalObject(record.payload);
+      // Same explicit identity order as the Rust history reader. Owners
+      // and their checkpoints put the message ID on the response record.
+      const id = [payload.id, record.uuid, record.id].find((v) => typeof v === "string");
       const content = Array.isArray(payload.content) && payload.content;
       const part = content && content.length === 1 && optionalObject(content[0]);
       if (
@@ -855,9 +869,8 @@ export async function historyReceipt(
         payload.role !== "assistant" ||
         payload.phase === "analysis" ||
         payload.channel === "analysis" ||
-        typeof payload.id !== "string" ||
-        !payload.id ||
-        payload.id.length > 256 ||
+        !id ||
+        id.length > 256 ||
         !part ||
         part.type !== "text" ||
         typeof part.text !== "string" ||
@@ -865,7 +878,7 @@ export async function historyReceipt(
       )
         return;
       items.push({
-        id: payload.id,
+        id,
         offset: record._kite_offset,
         text_hash: sha256(part.text),
         intermediate: payload.phase === "commentary" || payload.channel === "commentary",

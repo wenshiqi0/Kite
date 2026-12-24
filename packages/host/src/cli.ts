@@ -140,6 +140,7 @@ export async function main(argv: string[]): Promise<void> {
       thread: { type: "string" },
       file: { type: "string" },
       "history-window": { type: "string" },
+      "history-anchor": { type: "string" },
       "known-controls": { type: "string" },
       "lazy-tool-details": { type: "boolean" },
       before: { type: "string" },
@@ -281,6 +282,7 @@ export async function main(argv: string[]): Promise<void> {
               values["history-window"],
               values["known-controls"],
               values["lazy-tool-details"],
+              values["history-anchor"],
             ),
             { level: 1 },
           ),
@@ -310,6 +312,7 @@ export async function main(argv: string[]): Promise<void> {
             values["history-window"],
             values["known-controls"],
             values["lazy-tool-details"],
+            values["history-anchor"],
           );
           process.stdout.write(values.compressed ? gzipSync(body, { level: 1 }) : body);
         }
@@ -323,6 +326,7 @@ export async function main(argv: string[]): Promise<void> {
         values["history-window"],
         values["known-controls"],
         values["lazy-tool-details"],
+        values["history-anchor"],
       );
       process.stdout.write(values.compressed ? gzipSync(body, { level: 1 }) : body);
       break;

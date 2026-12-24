@@ -1086,6 +1086,7 @@ impl AppCore {
                 resume,
                 c.supports_history_window,
                 c.supports_compact_history,
+                c.history_capabilities,
             )
             .await
         } else {

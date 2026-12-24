@@ -196,6 +196,7 @@ pub(super) struct Transcript {
     records: HashMap<String, ((u64, u32), ItemRef)>,
     ranges: Vec<Range>,
     visible: Vec<ItemRef>,
+    replacement_pending: bool,
     failed: bool,
     syncing: bool,
     generation: u64,
@@ -293,7 +294,8 @@ impl Transcript {
         if let Some(info) = &history.page {
             let file = identity(&info.start);
             let size = observed_size(&info.end);
-            if self.file != file || request.is_none() && size < self.size {
+            if info.reset || self.file != file || request.is_none() && size < self.size {
+                self.replacement_pending |= info.reset;
                 self.records.clear();
                 self.ranges.clear();
                 self.file = file;
@@ -301,6 +303,9 @@ impl Transcript {
                 self.generation = self.generation.wrapping_add(1);
                 self.syncing = false;
                 self.size = 0;
+            }
+            if self.replacement_pending && history.items.is_empty() {
+                return;
             }
             if size > self.size {
                 self.failed = false;
@@ -325,6 +330,12 @@ impl Transcript {
                 None => {}
             }
             self.cover(range);
+        }
+        if self.replacement_pending && !history.items.is_empty() {
+            // A truncate/write can expose an empty intermediate file. Keep
+            // displaying the last good rows until the replacement is readable.
+            self.visible.clear();
+            self.replacement_pending = false;
         }
         for (ordinal, item) in history.items.iter().enumerate() {
             let order = history
@@ -517,12 +528,21 @@ impl AppCore {
                     let shown = live.base_conversation.clone();
                     live.transcript.select(&scope, &shown);
                     // An empty transient read never erases the established conversation.
-                    if !value.items.is_empty() || shown.is_empty() {
+                    if !value.items.is_empty()
+                        || shown.is_empty()
+                        || value.page.as_ref().is_some_and(|p| p.reset)
+                    {
                         live.transcript.ingest(value, None);
                     }
                     let present = live.transcript.presentation(Some(&value.items));
                     live.history_status = live.transcript.status();
-                    live.history = Some(value.clone());
+                    // A reset invalidates the old ranges once. A later successful
+                    // revalidation of this same page must keep any user backfill.
+                    let mut saved = value.clone();
+                    if value.page.as_ref().is_some_and(|page| page.reset) {
+                        Arc::make_mut(&mut saved).page.as_mut().unwrap().reset = false;
+                    }
+                    live.history = Some(saved);
                     live.history_resume = None;
                     live.publish_conversation(present, true);
                 });
@@ -752,6 +772,52 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn reset_replaces_old_rows_and_discards_coverage_before_paging() {
+        let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let key = ConversationKey::new("host", "chat");
+        select(&core, &key);
+        core.present_history(&key, &Arc::new(page(0, 100, 100)));
+        let mut empty = page(0, 0, 0);
+        empty.page.as_mut().unwrap().reset = true;
+        core.present_history(&key, &Arc::new(empty));
+        assert_eq!(core.snapshot().conversation.len(), 100);
+        core.present_history(&key, &Arc::new(page(100, 164, 164)));
+        let snapshot = core.snapshot();
+        assert!(snapshot.history_status.has_older);
+        assert_eq!(snapshot.conversation.len(), 64);
+        assert_eq!(snapshot.conversation[0].id, "message-100");
+        core.update_live(&key, |live| {
+            let request = live.transcript.next().unwrap();
+            assert_eq!(position(request.cursor()), Some(100));
+            let generation = live.transcript.generation;
+            assert_eq!(
+                live.ingest_page(&key.context(), generation, &request, &page(0, 100, 164)),
+                Some(true)
+            );
+            assert!(live.transcript.status().complete);
+            assert!(!live.history.as_ref().unwrap().page.as_ref().unwrap().reset);
+        });
+        assert_eq!(core.snapshot().conversation.len(), 164);
+        let mut replaced = page(200, 202, 202);
+        replaced.page.as_mut().unwrap().reset = true;
+        core.present_history(&key, &Arc::new(replaced));
+        assert_eq!(core.snapshot().conversation.len(), 2);
+        assert_eq!(core.snapshot().conversation[0].id, "message-200");
+        assert!(core.snapshot().history_status.has_older);
+        assert_eq!(
+            core.read_live(&key, |live| live
+                .history
+                .as_ref()
+                .unwrap()
+                .page
+                .as_ref()
+                .unwrap()
+                .reset),
+            Some(false)
+        );
+    }
+
     #[test]
     fn older_pages_publish_immediately_without_starting_another_request() {
         let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));

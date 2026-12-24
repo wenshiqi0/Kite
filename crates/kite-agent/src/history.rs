@@ -15,6 +15,8 @@ pub struct Page {
     #[serde(default)]
     pub controls_unchanged: bool,
     pub anchor: Option<String>,
+    #[serde(default)]
+    pub reset: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -52,6 +54,17 @@ struct ReceiptItem {
 pub struct HistoryCapabilities {
     pub claude_projection: bool,
     pub native_codex: bool,
+    pub anchor: bool,
+}
+
+impl HistoryCapabilities {
+    pub fn from_node(node: &serde_json::Value) -> Self {
+        Self {
+            claude_projection: node["historyProjectionApi"] == 1,
+            native_codex: node["historyNativeApi"] == 1,
+            anchor: node["historyAnchorApi"] == 1,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -126,6 +139,7 @@ impl HistoryNotice {
             || receipt.items.len() > 64
             || receipt.controls.len() > 1024 * 1024
             || page.has_newer
+            || page.reset
             || !page.anchor.as_deref().is_some_and(is_digest)
         {
             return None;
@@ -222,7 +236,7 @@ pub async fn read(
     reference: &AgentSession,
     previous: Option<Arc<History>>,
 ) -> Arc<History> {
-    request(ssh, reference, previous, None, Window::Legacy, false).await
+    request(ssh, reference, previous, None, Window::Legacy, false, None).await
 }
 
 /// Foreground viewport only. Other history consumers need a standalone page.
@@ -238,24 +252,36 @@ pub async fn follow(
     } else {
         Window::Legacy
     };
-    request(ssh, reference, previous, None, window, compact).await
+    request(ssh, reference, previous, None, window, compact, None).await
 }
 
-/// After a disconnect, use the old stamp for a conditional read. A changed
-/// source must supply a recent page before its cursor can be used again.
+/// Only follow a cursor across a disconnect when this connection can check
+/// the old anchor. Otherwise a changed source must supply a recent page.
 pub async fn resume(
     ssh: &Session,
     reference: &AgentSession,
     previous: Arc<History>,
     window: bool,
     compact: bool,
+    current: HistoryCapabilities,
 ) -> Arc<History> {
-    let window = if window {
+    let window = if window && compact && current.anchor && previous.receipt_cursor().is_some() {
+        Window::Follow
+    } else if window {
         Window::Recent
     } else {
         Window::Legacy
     };
-    request(ssh, reference, Some(previous), None, window, compact).await
+    request(
+        ssh,
+        reference,
+        Some(previous),
+        None,
+        window,
+        compact,
+        Some(current),
+    )
+    .await
 }
 
 pub async fn page(
@@ -286,7 +312,16 @@ pub async fn older_page(
     } else {
         Window::Legacy
     };
-    request(ssh, reference, None, Some((cursor, newer)), window, compact).await
+    request(
+        ssh,
+        reference,
+        None,
+        Some((cursor, newer)),
+        window,
+        compact,
+        None,
+    )
+    .await
 }
 
 enum Window {
@@ -302,9 +337,12 @@ async fn request(
     page: Option<(&str, bool)>,
     window: Window,
     compact: bool,
+    current: Option<HistoryCapabilities>,
 ) -> Arc<History> {
     let cache_key = key(reference);
     let previous = previous.filter(|p| p.key == cache_key);
+    let capabilities =
+        current.or_else(|| previous.as_ref().and_then(|history| history.capabilities));
     let cursor = match window {
         Window::Legacy => None,
         Window::Recent => Some("latest"),
@@ -326,6 +364,19 @@ async fn request(
         .unwrap_or_default();
     if compact {
         window_args.push_str(" --lazy-tool-details");
+    }
+    if cursor.is_some_and(|end| end != "latest")
+        && capabilities.is_none_or(|caps| caps.anchor)
+        && let Some(anchor) = previous
+            .as_ref()
+            .and_then(|h| h.page.as_ref())
+            .and_then(|p| p.anchor.as_deref())
+            .filter(|s| is_digest(s))
+    {
+        window_args.push_str(&format!(
+            " --history-anchor {}",
+            crate::composer::quote(anchor)
+        ));
     }
     if compact && page.is_none() {
         let stamp = previous
@@ -373,7 +424,11 @@ async fn request(
             Ok(Ok(output)) => output,
             _ => return unavailable(&cache_key, "harness history request failed".into()),
         };
-        return response(reference, previous, output);
+        let mut result = response(reference, previous, output);
+        if result.capabilities != capabilities {
+            Arc::make_mut(&mut result).capabilities = capabilities;
+        }
+        return result;
     }
     if !matches!(reference.agent.as_str(), "claude" | "codex")
         || !matches!(reference.kind.as_str(), "id" | "path")
@@ -403,17 +458,12 @@ async fn request(
         .unwrap_or_default();
     // Codex uses the existing history command. Claude projection is optional:
     // an older host still supplies its original JSONL history without new flags.
-    let capabilities = if let Some(value) =
-        previous.as_ref().and_then(|history| history.capabilities)
-    {
+    let capabilities = if let Some(value) = capabilities {
         value
     } else {
         match tokio::time::timeout(Duration::from_secs(5), crate::composer::require_node(ssh)).await
         {
-            Ok(Ok(info)) => HistoryCapabilities {
-                claude_projection: info["historyProjectionApi"] == 1,
-                native_codex: info["historyNativeApi"] == 1,
-            },
+            Ok(Ok(info)) => HistoryCapabilities::from_node(&info),
             _ => HistoryCapabilities::default(),
         }
     };
