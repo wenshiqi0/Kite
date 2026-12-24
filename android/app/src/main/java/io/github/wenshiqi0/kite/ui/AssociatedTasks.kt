@@ -1,5 +1,6 @@
 package io.github.wenshiqi0.kite.ui
 
+import android.animation.ValueAnimator
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -201,9 +202,25 @@ private fun buildRoundedTriangle(
     target.close()
 }
 
+internal fun shouldAnimateTaskRouteFlow(
+    running: Boolean,
+    animatorsEnabled: Boolean = ValueAnimator.areAnimatorsEnabled(),
+): Boolean = running && animatorsEnabled
+
+internal fun taskPanelRailColor(
+    running: Boolean,
+    active: Boolean,
+    animatorsEnabled: Boolean,
+): Color = if (shouldAnimateTaskRouteFlow(running = running, animatorsEnabled = animatorsEnabled)) {
+    taskPanelRunningRailColor()
+} else {
+    taskPanelIconColor(running = running, active = active)
+}
+
 @Composable
 internal fun TaskPanelIcon(running: Boolean, active: Boolean = false) {
-    val flow = if (running) {
+    val animatorsEnabled = ValueAnimator.areAnimatorsEnabled()
+    val flow = if (shouldAnimateTaskRouteFlow(running = running, animatorsEnabled = animatorsEnabled)) {
         val phase by rememberInfiniteTransition(label = "task-flow").animateFloat(
             initialValue = 0f,
             targetValue = 1f,
@@ -217,11 +234,7 @@ internal fun TaskPanelIcon(running: Boolean, active: Boolean = false) {
     } else {
         null
     }
-    val railColor = if (flow == null) {
-        taskPanelIconColor(running = running, active = active)
-    } else {
-        taskPanelRunningRailColor()
-    }
+    val railColor = taskPanelRailColor(running = running, active = active, animatorsEnabled = animatorsEnabled)
     val rails = remember { Path() }
     val leftRoute = remember { Path() }
     val rightRoute = remember { Path() }

@@ -98,6 +98,13 @@ class SwarmPresentationTest {
         assertEquals(KiteColors.Running, taskPanelIconColor(running = true, active = false))
         assertEquals(KiteColors.Running, taskPanelIconColor(running = true, active = true))
         assertEquals(KiteColors.Muted, taskPanelRunningRailColor())
+        assertTrue(shouldAnimateTaskRouteFlow(running = true, animatorsEnabled = true))
+        assertFalse(shouldAnimateTaskRouteFlow(running = true, animatorsEnabled = false))
+        assertFalse(shouldAnimateTaskRouteFlow(running = false, animatorsEnabled = true))
+        assertEquals(KiteColors.Muted, taskPanelRailColor(running = true, active = false, animatorsEnabled = true))
+        assertEquals(KiteColors.Running, taskPanelRailColor(running = true, active = false, animatorsEnabled = false))
+        assertEquals(KiteColors.Running, taskPanelRailColor(running = true, active = true, animatorsEnabled = false))
+        assertEquals(KiteColors.Link, taskPanelRailColor(running = false, active = true, animatorsEnabled = false))
 
         val start = TaskRouteFlowState.sample(0f)
         assertEquals(0f, start.left.end, 0.001f)

@@ -390,6 +390,133 @@ final class ChatTranscriptViewportTests: XCTestCase {
                        "Removing .older and prepending unmeasured rows must keep message 40 anchored. \(transcriptGeometry(in: scrollView))")
         XCTAssertFalse(transcriptAtLatest(scrollView))
     }
+
+    @MainActor
+    func testStreamingTallReplyWithTrailingPhaseRowPreservesDetachedReadingPosition() async throws {
+        let model = StreamingPhaseTranscriptModel()
+        let (hosting, window) = presentTranscriptFixture(StreamingPhaseTranscript(model: model))
+        defer { window.close() }
+
+        try await waitForLayout(hosting, describing: "Expected streaming transcript with trailing phase row", every: .milliseconds(10)) {
+            guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
+            return scroll.documentView != nil && scroll.contentView.bounds.height > 0 && transcriptAtLatest(scroll)
+        }
+        let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
+        let replyRowIndex = 4 // rows 0..3 are earlier messages, row 4 is tall reply, row 5 is trailing .phase
+
+        // Scroll into the middle of the tall reply so the trailing .phase row is offscreen below.
+        let replyRect = tableView.rect(ofRow: replyRowIndex)
+        let middleOffset = replyRect.minY + 300
+        XCTAssertGreaterThan(replyRect.maxY, middleOffset + scrollView.documentVisibleRect.height + 100)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: middleOffset))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try await Task.sleep(for: .milliseconds(60))
+        hosting.layoutSubtreeIfNeeded()
+        let readingOffset = scrollView.documentVisibleRect.minY
+        XCTAssertEqual(readingOffset, middleOffset, accuracy: 1)
+
+        // Direct streaming row growth must not anchor to the offscreen trailing .phase row.
+        model.replyHeight += 120
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertEqual(scrollView.documentVisibleRect.minY, readingOffset, accuracy: 1,
+                       "Direct growth of a tall streaming reply must keep the reading offset fixed when .phase is offscreen below")
+
+        // Async hosted layout growth inside the same row must also keep the reading offset fixed.
+        model.asyncInnerExtraHeight += 140
+        try await Task.sleep(for: .milliseconds(100))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertEqual(scrollView.documentVisibleRect.minY, readingOffset, accuracy: 1,
+                       "Async layout growth inside a tall streaming reply must not shift the reading offset")
+
+        // Growth of a row strictly above the viewport combined with tall-reply growth must compensate only for the row above.
+        let beforeCombinedReplyY = tableView.rect(ofRow: replyRowIndex).minY - scrollView.documentVisibleRect.minY
+        model.aboveRowHeight += 60
+        model.replyHeight += 120
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+        let afterCombinedReplyY = tableView.rect(ofRow: replyRowIndex).minY - scrollView.documentVisibleRect.minY
+        XCTAssertEqual(afterCombinedReplyY, beforeCombinedReplyY, accuracy: 2,
+                       "Simultaneous growth above and inside the tall reply must compensate only for the row strictly above")
+
+        // Scroll to the lower part of the tall reply where both the tall reply and trailing .phase row are visible,
+        // while staying detached from the bottom.
+        let updatedReplyRect = tableView.rect(ofRow: replyRowIndex)
+        let lowerOffset = max(updatedReplyRect.minY + 120, updatedReplyRect.maxY - scrollView.documentVisibleRect.height + 10)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: lowerOffset))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try await Task.sleep(for: .milliseconds(60))
+        hosting.layoutSubtreeIfNeeded()
+        let lowerReadingOffset = scrollView.documentVisibleRect.minY
+        XCTAssertFalse(transcriptAtLatest(scrollView))
+
+        model.replyHeight += 120
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertEqual(scrollView.documentVisibleRect.minY, lowerReadingOffset, accuracy: 1,
+                       "Streaming growth of a tall reply straddling the top edge must not follow a visible trailing .phase row")
+    }
+}
+
+@MainActor @Observable
+private final class StreamingPhaseTranscriptModel {
+    var aboveRowHeight: CGFloat = 180
+    var replyHeight: CGFloat = 1_600
+    var asyncInnerExtraHeight: CGFloat = 0
+}
+
+private struct AsyncGrowingReplyView: View {
+    let baseHeight: CGFloat
+    let model: StreamingPhaseTranscriptModel
+
+    var body: some View {
+        Text("Streaming long reply")
+            .frame(maxWidth: .infinity, minHeight: baseHeight + model.asyncInnerExtraHeight,
+                   maxHeight: baseHeight + model.asyncInnerExtraHeight, alignment: .topLeading)
+    }
+}
+
+private struct StreamingPhaseTranscript: View {
+    let model: StreamingPhaseTranscriptModel
+
+    private enum Row: Identifiable, Equatable {
+        case earlier(Int, CGFloat)
+        case reply(CGFloat)
+        case phase
+
+        var id: Int {
+            switch self {
+            case .earlier(let index, _): index
+            case .reply: 100
+            case .phase: 101
+            }
+        }
+    }
+
+    var body: some View {
+        let rows: [Row] = [
+            .earlier(0, 180),
+            .earlier(1, 180),
+            .earlier(2, model.aboveRowHeight),
+            .earlier(3, 180),
+            .reply(model.replyHeight),
+            .phase,
+        ]
+        ChatTranscriptViewport(
+            scope: ChatTranscriptScope(host: "fixture", conversation: "streaming-phase"),
+            rows: rows
+        ) { row, _ in
+            switch row {
+            case .earlier(let index, let height):
+                Text("Earlier \(index)").frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
+            case .reply(let height):
+                AsyncGrowingReplyView(baseHeight: height, model: model)
+            case .phase:
+                Text("Responding...").frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
+            }
+        }
+    }
 }
 
 @MainActor @Observable

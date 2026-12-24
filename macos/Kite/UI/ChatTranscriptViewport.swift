@@ -660,8 +660,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
                 let inserted = IndexSet(oldCount..<newRows.count)
                 let shouldFollow = tracker.following && !tracker.isLiveScrolling
-                let anchor = shouldFollow ? nil : captureAnchorIfNeeded(excluding: changedHeights)
-                let restoreAboveViewport = !shouldFollow && anchor != nil && hasRowAboveViewport(in: changedHeights)
+                let restoreAboveViewport = !shouldFollow && hasRowStrictlyAboveViewport(in: changedHeights)
+                let anchor = restoreAboveViewport ? captureReadingAnchor() : nil
                 withImmediateLayout {
                     tableView.beginUpdates()
                     tableView.insertRows(at: inserted, withAnimation: [])
@@ -669,7 +669,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                     if !changedHeights.isEmpty {
                         tableView.noteHeightOfRows(withIndexesChanged: changedHeights)
                     }
-                    if restoreAboveViewport, let anchor {
+                    if let anchor {
                         restoreAnchor(anchor)
                     }
                 }
@@ -835,7 +835,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 return
             }
             let shouldFollow = tracker.following && !tracker.isLiveScrolling
-            let anchor = shouldFollow ? nil : captureAnchorIfNeeded(excluding: IndexSet())
+            let anchor = shouldFollow ? nil : captureRealizationAnchor(excluding: IndexSet())
             heightCache.removeAll(keepingCapacity: true)
             clearPendingHeightRows()
             let visible = tableView.rows(in: tableView.visibleRect)
@@ -973,7 +973,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         private func applyHeightChanges(
             _ changedRows: IndexSet,
             preserveVisualAnchor: Bool,
-            anchorToBottomVisible: Bool = false
+            isFirstRealization: Bool = false
         ) {
             guard let tableView, !changedRows.isEmpty else { return }
             if tracker.following && !tracker.isLiveScrolling {
@@ -984,9 +984,16 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 return
             }
 
-            let anchor = (preserveVisualAnchor && (anchorToBottomVisible || hasRowAboveViewport(in: changedRows)))
-                ? captureAnchorIfNeeded(excluding: changedRows)
-                : nil
+            let anchor: (row: Int, viewportY: CGFloat)?
+            if !preserveVisualAnchor {
+                anchor = nil
+            } else if isFirstRealization {
+                anchor = captureRealizationAnchor(excluding: changedRows)
+            } else if hasRowStrictlyAboveViewport(in: changedRows) {
+                anchor = captureReadingAnchor()
+            } else {
+                anchor = nil
+            }
             withImmediateLayout {
                 tableView.noteHeightOfRows(withIndexesChanged: changedRows)
                 if let anchor {
@@ -1012,30 +1019,52 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             defer { isFlushingHeights = false }
 
             let realized = pendingRealizedHeightRows.filteredIndexSet { $0 < rows.count }
-            let layoutChanged = pendingLayoutHeightRows.filteredIndexSet { $0 < rows.count }
+            let layoutChanged = pendingLayoutHeightRows
+                .filteredIndexSet { $0 < rows.count }
+                .subtracting(realized)
             clearPendingHeightRows()
-            let batch = realized.union(layoutChanged)
-            guard !batch.isEmpty else { return }
 
-            applyHeightChanges(
-                batch,
-                preserveVisualAnchor: true,
-                anchorToBottomVisible: !realized.isEmpty
-            )
+            if !realized.isEmpty {
+                applyHeightChanges(
+                    realized,
+                    preserveVisualAnchor: true,
+                    isFirstRealization: true
+                )
+            }
+            if !layoutChanged.isEmpty {
+                applyHeightChanges(
+                    layoutChanged,
+                    preserveVisualAnchor: true,
+                    isFirstRealization: false
+                )
+            }
         }
 
-        private func hasRowAboveViewport(in indices: IndexSet) -> Bool {
+        private func hasRowStrictlyAboveViewport(in indices: IndexSet) -> Bool {
             guard let scrollView, let tableView else { return false }
             let topY = scrollView.contentView.bounds.minY
             for index in indices where index < rows.count {
-                if tableView.rect(ofRow: index).minY < topY - 0.5 {
+                if tableView.rect(ofRow: index).maxY <= topY + 0.5 {
                     return true
                 }
             }
             return false
         }
 
-        private func captureAnchorIfNeeded(excluding changed: IndexSet) -> (row: Int, viewportY: CGFloat)? {
+        /// Anchors to the top-most visible row's top edge so rows strictly above compensate cleanly
+        /// without letting a tall visible row's own downward growth drag the reading position down.
+        private func captureReadingAnchor() -> (row: Int, viewportY: CGFloat)? {
+            guard let scrollView, let tableView, !rows.isEmpty else { return nil }
+            let visibleRect = scrollView.contentView.bounds
+            let visible = tableView.rows(in: visibleRect)
+            guard visible.length > 0 else { return nil }
+            let lower = max(0, min(rows.count - 1, visible.location))
+            return (row: lower, viewportY: tableView.rect(ofRow: lower).minY - visibleRect.minY)
+        }
+
+        /// Anchors to a stable row at or below newly realized rows so upward scrolling expands
+        /// unmeasured rows above the user's current reading edge.
+        private func captureRealizationAnchor(excluding changed: IndexSet) -> (row: Int, viewportY: CGFloat)? {
             guard let scrollView, let tableView, !rows.isEmpty else { return nil }
             let visibleRect = scrollView.contentView.bounds
             let visible = tableView.rows(in: visibleRect)
@@ -1056,7 +1085,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 let rect = tableView.rect(ofRow: row)
                 return (row: row, viewportY: rect.minY - visibleRect.minY)
             }
-            // If every visible row is changing, anchor to the row immediately below so growth stays above the reading edge.
+            // If every visible row is newly realized for the first time, anchor to the row immediately below.
             if upper + 1 < rows.count && !changed.contains(upper + 1) {
                 let rect = tableView.rect(ofRow: upper + 1)
                 return (row: upper + 1, viewportY: rect.minY - visibleRect.minY)
