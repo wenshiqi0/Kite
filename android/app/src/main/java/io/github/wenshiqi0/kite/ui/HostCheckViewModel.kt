@@ -955,7 +955,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
 
     suspend fun observeSwarm(hostId: String, sessionId: String, expanded: Boolean) {
         val key = "$hostId/$sessionId"
-        if (swarmContextKey != key) resetSwarmContext(key, closePanel = false)
+        resetSwarmContext(key)
         try {
             val stream = engine.core.subscribeSwarm(hostId, sessionId, expanded)
             if (stream == null) {

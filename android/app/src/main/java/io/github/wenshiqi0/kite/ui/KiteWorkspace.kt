@@ -191,7 +191,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         modelSettings = false; usageDialog = false; terminal = false
     }
     LaunchedEffect(state?.selectedHost, currentSession?.id, swarmProvider) {
-        // Only Antigravity owns a polled board. Codex follows the existing session snapshot.
+        // Antigravity has a separate board. Codex follows the session snapshot.
         val boardKey = if (isAntigravitySession) "${state?.selectedHost}/${currentSession?.id}" else null
         vm.resetSwarmContext(boardKey)
     }
