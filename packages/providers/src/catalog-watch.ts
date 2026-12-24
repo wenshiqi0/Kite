@@ -4,6 +4,7 @@ import { gzipSync } from "node:zlib";
 import type { Catalog } from "@kite/protocol";
 import { lines, sha256 } from "@kite/runtime";
 import { catalogRead, catalogRoot } from "./catalog";
+import { parseHistoryCursor } from "./history";
 import { terminalSnapshot, type WorkspaceInterest, workspaceSampler } from "./workspace-watch";
 
 async function sendUpdate(update: unknown): Promise<void> {
@@ -126,6 +127,11 @@ export async function watchCatalog(known: string, terminalPath?: string): Promis
             resources: request?.resources === true,
             ...(typeof request?.history === "string" && request.history.length <= 128
               ? { history: request.history }
+              : {}),
+            ...(request?.history_receipts && typeof request.history_receipts === "object"
+              ? {
+                  history_receipts: { cursor: parseHistoryCursor(request.history_receipts.cursor) },
+                }
               : {}),
             ...(Number.isSafeInteger(terminal?.token) &&
             typeof terminal.pane === "string" &&

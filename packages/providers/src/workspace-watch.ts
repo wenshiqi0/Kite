@@ -14,11 +14,13 @@ import { home, run } from "@kite/runtime";
 import { swarmSnapshotJson } from "./antigravity-swarm";
 import { api } from "./codex";
 import { providers } from "./harness";
-import { notificationFacts, sessionAgents } from "./lifecycle";
+import { type HistoryCursor, historyReceipt } from "./history";
+import { notificationFacts, sessionAgents, type WorkspaceObservation } from "./lifecycle";
 
 export interface WorkspaceInterest {
   resources?: boolean;
   history?: string;
+  history_receipts?: { cursor: HistoryCursor | undefined };
   terminal?: {
     token: number;
     pane: string;
@@ -128,13 +130,13 @@ export function workspaceSampler(terminalPath: string) {
         "inventory",
         json({ terminal: agents.terminal, agents: agents.harness, providers: knownProviders }),
       );
-      const history: Record<string, string> = {};
-      const facts = await notificationFacts(terminalPath, true, {
+      const observation: WorkspaceObservation = {
         records: catalog.sessions,
         agents: [...agents.terminal, ...agents.harness],
-        history,
+        history: {},
         historyTarget: interest.history,
-      });
+      };
+      const facts = await notificationFacts(terminalPath, true, observation);
       const projected = facts.facts.map(
         ({ session_id, thread, controls, controls_known, interaction, git_workspace }) =>
           json({
@@ -160,7 +162,30 @@ export function workspaceSampler(terminalPath: string) {
         });
       }
       previousFacts = currentFacts;
-      changed("history", history);
+      const { history, historySource } = observation;
+      const target = interest.history;
+      const version = target ? history[target] : undefined;
+      if (target && version && historySource && interest.history_receipts) {
+        const stamp = JSON.stringify([target, version, historySource.reference]);
+        if (previous.get("history") !== stamp) {
+          const cursor = interest.history_receipts.cursor;
+          const receipt = cursor
+            ? await historyReceipt(
+                historySource.file,
+                historySource.reference.agent,
+                version,
+                cursor,
+              )
+            : undefined;
+          changed(
+            "history",
+            json({ [target]: { stamp: version, reference: historySource.reference, receipt } }),
+            stamp,
+          );
+        }
+      } else {
+        changed("history", history);
+      }
     });
     const telemetry = resources(interest.resources === true).then((profile) => {
       if (interest.resources) {

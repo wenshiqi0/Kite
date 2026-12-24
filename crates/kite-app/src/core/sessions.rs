@@ -1063,23 +1063,76 @@ impl AppCore {
         let Some(reference) = self.conversation_reference(key) else {
             return Ok(());
         };
-        let cached = self.read_live(key, |live| live.history.clone()).flatten();
-        let history = history::follow(
-            &c.ssh,
-            &reference,
-            cached,
-            c.supports_history_window,
-            c.supports_compact_history,
-        )
-        .await;
+        let Some((cached, resume, receipt)) = self.read_live(key, |live| {
+            let receipt = live
+                .history_notice
+                .as_ref()
+                .filter(|notice| live.history.is_some() && notice.has_receipt())
+                .map(|notice| (notice.clone(), live.streamed.clone()));
+            (live.history.clone(), live.history_resume.clone(), receipt)
+        }) else {
+            return Ok(());
+        };
+        // Hash and parse the streamed text outside the conversation state lock.
+        let confirmed = receipt.and_then(|(notice, streamed)| {
+            notice.confirm(&reference, cached.as_deref()?, &streamed)
+        });
+        let history = if let Some(confirmed) = confirmed {
+            confirmed
+        } else if let Some(resume) = resume.filter(|_| cached.is_none()) {
+            history::resume(
+                &c.ssh,
+                &reference,
+                resume,
+                c.supports_history_window,
+                c.supports_compact_history,
+            )
+            .await
+        } else {
+            history::follow(
+                &c.ssh,
+                &reference,
+                cached,
+                c.supports_history_window,
+                c.supports_compact_history,
+            )
+            .await
+        };
         if self.generation.load(Ordering::SeqCst) == generation
             && self.observer.history_visible()
             && self.selected().as_ref() == Some(key)
         {
             self.present_history(key, &history);
+            if c.supports_workspace_watch {
+                self.publish_history_interest();
+            }
             self.record_history(c, key).await?;
         }
         Ok(())
+    }
+
+    pub(super) fn publish_history_interest(&self) {
+        let selected = self
+            .observer
+            .history_visible()
+            .then(|| self.selected())
+            .flatten();
+        let receipts = selected
+            .as_ref()
+            .map(|key| kite_agent::sessions::HistoryInterest {
+                cursor: self
+                    .read_live(key, |live| live.history.as_ref()?.receipt_cursor())
+                    .flatten(),
+            });
+        let history = selected.map(|key| key.conversation);
+        self.workspace_interest.send_if_modified(|interest| {
+            if interest.history == history && interest.history_receipts == receipts {
+                return false;
+            }
+            interest.history = history;
+            interest.history_receipts = receipts;
+            true
+        });
     }
     pub(super) fn restart_history_source(&self, generation: u64) {
         self.cancel_selected_history_source();

@@ -544,7 +544,10 @@ async fn subscription_sends_no_idle_rows_and_delivers_changes_over_ssh() {
 
 #[tokio::test]
 async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() {
-    use kite_agent::sessions::{CatalogWatch, Record, WorkspaceInterest};
+    use kite_agent::{
+        interaction::StreamedMessage,
+        sessions::{CatalogWatch, HistoryInterest, Record, WorkspaceInterest},
+    };
     let fixture = Fixture::new(false).await;
     let repository = Repository::new(&fixture.ssh);
     let (mut reference, file) = fixture.history(
@@ -555,7 +558,7 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
     reference.value = file.to_str().unwrap().into();
     let id = "e".repeat(32);
     let mut record = Record::draft(id.clone(), "codex".into(), "Saved".into(), None, 0);
-    record.reference = Some(reference);
+    record.reference = Some(reference.clone());
     let write = fixture
         .ssh
         .exec(
@@ -570,8 +573,15 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
 
     let mut cache = CatalogCache::default();
     repository.observe_cached(&[], &mut cache).await.unwrap();
+    let previous = history::follow(&fixture.ssh, &reference, None, true, true).await;
+    let cursor = previous
+        .receipt_cursor()
+        .unwrap_or_else(|| panic!("{}", previous.problem));
     let (_interest, view) = tokio::sync::watch::channel(WorkspaceInterest {
         history: Some(id.clone()),
+        history_receipts: Some(HistoryInterest {
+            cursor: Some(cursor),
+        }),
         ..WorkspaceInterest::default()
     });
     let mut stream = CatalogWatch::start_workspace(fixture.ssh.clone(), &cache, "none", view);
@@ -595,22 +605,64 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
             .await
             .is_err()
     );
+    let streamed = StreamedMessage {
+        id: "persisted-id".into(),
+        text: "Streamed before the history write. ".repeat(512),
+        intermediate: false,
+        turn: 1,
+        active: false,
+    };
     let mut contents = fs::read(&file).unwrap();
-    contents.extend_from_slice(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"later\"}]}}\n");
+    contents
+        .extend_from_slice(format!("{}\n", codex_message(&streamed.id, &streamed.text)).as_bytes());
+    let completed =
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"persisted-turn"}});
+    contents.extend_from_slice(format!("{completed}\n").as_bytes());
     fs::write(&file, contents).unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    let notice = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             stream.notified().await;
             stream.latest();
             if let Some(value) = stream.workspace().history.as_ref().and_then(|h| h.get(&id))
                 && value != &baseline
             {
-                break;
+                break value.clone();
             }
         }
     })
     .await
     .unwrap();
+    // The provider's text has already crossed the realtime channel.
+    assert!(notice.to_string().len() < 2048);
+    assert!(!notice.to_string().contains("Streamed before"));
+    let notice: history::HistoryNotice = serde_json::from_value(notice).unwrap();
+    assert!(notice.confirm(&reference, &previous, &[]).is_none());
+    let mut mismatched = streamed.clone();
+    mismatched.text.push('!');
+    assert!(
+        notice
+            .confirm(&reference, &previous, &[mismatched])
+            .is_none()
+    );
+    let confirmed = notice.confirm(&reference, &previous, &[streamed]).unwrap();
+    let fallback = history::follow(&fixture.ssh, &reference, Some(previous), true, true).await;
+    assert_eq!(confirmed.items, fallback.items);
+    assert_eq!(confirmed.positions, fallback.positions);
+    assert_eq!(
+        confirmed.page.as_ref().unwrap().controls_stamp,
+        fallback.page.as_ref().unwrap().controls_stamp
+    );
+    assert!(!confirmed.page.as_ref().unwrap().controls_unchanged);
+    assert_eq!(
+        confirmed.page.as_ref().unwrap().end,
+        fallback.page.as_ref().unwrap().end
+    );
+    let revalidated =
+        history::resume(&fixture.ssh, &reference, confirmed.clone(), true, true).await;
+    assert!(
+        Arc::ptr_eq(&revalidated, &confirmed),
+        "unchanged reconnect resent a page"
+    );
     fs::write(
         fixture.root.path().join("node/notifications.json"),
         b"{\"sequence\":1}",

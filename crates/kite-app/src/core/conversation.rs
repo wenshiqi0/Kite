@@ -523,6 +523,7 @@ impl AppCore {
                     let present = live.transcript.presentation(Some(&value.items));
                     live.history_status = live.transcript.status();
                     live.history = Some(value.clone());
+                    live.history_resume = None;
                     live.publish_conversation(present, true);
                 });
             }
@@ -585,6 +586,7 @@ impl AppCore {
                 live.history_status.failed = false;
                 if !page_failed {
                     live.history = None;
+                    live.history_resume = None;
                     live.history_wake.notify_one();
                 }
                 page_failed

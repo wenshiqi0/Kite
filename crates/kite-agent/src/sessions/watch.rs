@@ -96,8 +96,15 @@ pub struct WorkspaceSnapshot {
 pub struct WorkspaceInterest {
     pub resources: bool,
     pub history: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_receipts: Option<HistoryInterest>,
     pub terminal: Option<TerminalInterest>,
     pub swarm: Option<SwarmInterest>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct HistoryInterest {
+    pub cursor: Option<crate::history::HistoryCursor>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

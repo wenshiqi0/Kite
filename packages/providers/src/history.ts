@@ -490,6 +490,37 @@ export function cursorPosition(
   );
   return p;
 }
+
+/** Bind the cursor to the bytes immediately before it, as well as to its inode. */
+function historyAnchor(fd: number, end: number): string {
+  const bytes = Buffer.alloc(Math.min(end, 4096));
+  let filled = 0;
+  while (filled < bytes.length) {
+    const n = readSync(fd, bytes, filled, bytes.length - filled, end - bytes.length + filled);
+    check(n > 0, "history source changed at the cursor");
+    filled += n;
+  }
+  return sha256(bytes);
+}
+
+export interface HistoryCursor {
+  end: string;
+  anchor: string;
+  controls_stamp: string;
+}
+
+export function parseHistoryCursor(value: unknown): HistoryCursor | undefined {
+  const { end, anchor, controls_stamp } = optionalObject(value);
+  if (
+    typeof end !== "string" ||
+    end.length > 128 ||
+    !/^\d+:\d+:\d+:\d+$/.test(end) ||
+    ![anchor, controls_stamp].every((v) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v))
+  )
+    return;
+  return { end, anchor: String(anchor), controls_stamp: String(controls_stamp) };
+}
+
 const displayRecord = (r: ObjectValue, provider: string) => {
   if (provider === "claude") return r.type === "user" || r.type === "assistant";
   const payload = object(r.payload);
@@ -752,6 +783,7 @@ export async function historyProjection(
         : {
             controls_stamp: controlsStamp,
             controls_unchanged: controlsUnchanged,
+            anchor: historyAnchor(fd, end),
           }),
     };
     return Buffer.concat([
@@ -761,6 +793,94 @@ export async function historyProjection(
     ]);
   } finally {
     closeSync(fd);
+  }
+}
+
+/**
+ * Confirm a contiguous append using only identities and digests of assistant
+ * text. The subscriber can promote its streamed text after checking the
+ * digests. Mixed pages, source changes and gaps use the normal history read.
+ */
+export async function historyReceipt(
+  file: string,
+  provider: string,
+  stamp: string,
+  base: HistoryCursor,
+) {
+  if (provider === "claude") return;
+  try {
+    const fd = openSync(file, "r");
+    try {
+      const info = fstatSync(fd);
+      const offset = cursorPosition(base.end, info);
+      const [, , , previousSize] = base.end.split(":").map(Number);
+      if (
+        previousSize === undefined ||
+        previousSize >= info.size ||
+        info.size - offset > 1024 * 1024 ||
+        historyAnchor(fd, offset) !== base.anchor
+      )
+        return;
+    } finally {
+      closeSync(fd);
+    }
+
+    const body = await historyProjection(
+      file,
+      undefined,
+      undefined,
+      provider,
+      base.end,
+      base.controls_stamp,
+      true,
+    );
+    const lengthStart = body.indexOf(10) + 1;
+    const controlsStart = body.indexOf(10, lengthStart) + 1;
+    const controlsSize = Number(body.subarray(lengthStart, controlsStart - 1).toString());
+    const displayStart = controlsStart + controlsSize;
+    const rows = body.subarray(displayStart).toString().trimEnd().split("\n");
+    const page = object(parse(rows.shift() || ""));
+    const boundary = (cursor: string) => cursor.split(":").slice(0, 3).join(":");
+    if (boundary(String(page.start)) !== boundary(base.end) || historyStamp(file) !== stamp) return;
+
+    const items = [];
+    for (const row of rows) {
+      const record = object(parse(row));
+      const payload = optionalObject(record.payload);
+      const content = Array.isArray(payload.content) && payload.content;
+      const part = content && content.length === 1 && optionalObject(content[0]);
+      if (
+        record.type !== "response_item" ||
+        payload.type !== "message" ||
+        payload.role !== "assistant" ||
+        payload.phase === "analysis" ||
+        payload.channel === "analysis" ||
+        typeof payload.id !== "string" ||
+        !payload.id ||
+        payload.id.length > 256 ||
+        !part ||
+        part.type !== "text" ||
+        typeof part.text !== "string" ||
+        !part.text.trim()
+      )
+        return;
+      items.push({
+        id: payload.id,
+        offset: record._kite_offset,
+        text_hash: sha256(part.text),
+        intermediate: payload.phase === "commentary" || payload.channel === "commentary",
+        source_fingerprint: payload._kite_content_fingerprint,
+      });
+    }
+    return {
+      base,
+      page,
+      items,
+      controls: body.subarray(controlsStart, displayStart).toString(),
+    };
+  } catch {
+    // The source may have changed while the catalogue observer was reading it.
+    return;
   }
 }
 export function historyStamp(file: string): string {

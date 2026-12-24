@@ -14,7 +14,14 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { object, parse, string } from "@kite/protocol";
-import { cursorPosition, historyProjection, questionRecords, sourceLine } from "../src/history";
+import {
+  cursorPosition,
+  historyProjection,
+  historyReceipt,
+  historyStamp,
+  questionRecords,
+  sourceLine,
+} from "../src/history";
 import { readGeneratedImage, uploadedFile } from "../src/uploads";
 
 let home = "",
@@ -398,4 +405,37 @@ test("a chat reads one recent window, then only appended records, with separate 
   const big = await read();
   expect(big.rows.length).toBe(1);
   expect(big.rows[0]?.length).toBeGreaterThan(80_000);
+});
+
+test("an append receipt omits streamed text and rejects a changed cursor anchor", async () => {
+  const file = join(home, "append.jsonl");
+  const latest = "Streamed final text. ".repeat(128);
+  const record = `${JSON.stringify({
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "assistant",
+      id: "streamed",
+      content: [{ type: "output_text", text: latest }],
+    },
+  })}\n`;
+  writeFileSync(file, message("first message"));
+  const initial = projection(
+    await historyProjection(file, undefined, undefined, "codex", "latest", ""),
+  );
+  const page = object(parse(string(initial.rows[0])));
+  const cursor = {
+    end: string(page.end),
+    anchor: string(page.anchor),
+    controls_stamp: string(page.controls_stamp),
+  };
+
+  appendFileSync(file, record);
+  const receipt = await historyReceipt(file, "codex", historyStamp(file), cursor);
+  expect(receipt?.items.map((item) => item.id)).toEqual(["streamed"]);
+  expect(receipt?.page.controls_unchanged).toBe(true);
+  expect(JSON.stringify(receipt)).not.toContain(latest);
+
+  writeFileSync(file, message("other message") + record);
+  expect(await historyReceipt(file, "codex", historyStamp(file), cursor)).toBeUndefined();
 });
