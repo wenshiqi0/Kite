@@ -546,7 +546,7 @@ pub struct AppCore {
     workspace_wake: Notify,
     workspace_interest: tokio::sync::watch::Sender<WorkspaceInterest>,
     workspace_view_token: AtomicU64,
-    swarm_updates: tokio::sync::watch::Sender<Option<(u64, Arc<SwarmSnapshot>)>>,
+    swarm_updates: tokio::sync::watch::Sender<workspace_view::SwarmUpdate>,
     resource_views: Mutex<usize>,
     poll_job: Mutex<Option<JoinHandle<()>>>,
     resource_job: Mutex<Option<JoinHandle<()>>>,
@@ -1658,13 +1658,13 @@ impl AppCore {
             {
                 subscription = self.catalog_subscription(&connection, &catalog_cache);
             }
-            if !pushes_workspace
+            let refresh_selection = !pushes_workspace
                 || (self.observer.history_visible()
-                    && (selection_changed || refresh || inventory.is_some() || network_changed))
+                    && (selection_changed || refresh || inventory.is_some() || network_changed));
+            if refresh_selection
+                && let Err(error) = self.refresh_selected(&connection, generation, true).await
             {
-                if let Err(error) = self.refresh_selected(&connection, generation, true).await {
-                    self.report(&error);
-                }
+                self.report(&error);
             }
             if pushes_workspace {
                 let history = self

@@ -52,10 +52,12 @@ impl Drop for WorkspaceView {
     }
 }
 
+pub(super) type SwarmUpdate = Option<(u64, Arc<SwarmSnapshot>)>;
+
 pub struct SwarmSubscription {
     token: u64,
     view: Mutex<Option<WorkspaceView>>,
-    updates: AsyncMutex<tokio::sync::watch::Receiver<Option<(u64, Arc<SwarmSnapshot>)>>>,
+    updates: AsyncMutex<tokio::sync::watch::Receiver<SwarmUpdate>>,
     closed: Notify,
 }
 
