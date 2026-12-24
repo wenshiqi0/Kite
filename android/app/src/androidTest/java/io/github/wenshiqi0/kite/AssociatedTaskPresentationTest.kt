@@ -42,7 +42,7 @@ class AssociatedTaskPresentationTest {
             listOf(BlockInfo.Text("Owned record $index\n\n" + (1..4).joinToString("\n") { "Public task detail line $it." })), false, null)
     }, true)
 
-    @Test fun relatedTasksStayFlatCompactAndKeepTheirOriginalReadTargets() {
+    @Test fun taskPanelStaysFlatAndKeepsOriginalReadTargets() {
         val tasks = listOf(
             SubagentInfo("owned-linked", "owned-worker", "Verifier", "research/verify", "done", 1),
             SubagentInfo("owned-worker", "owned-origin", "Worker", "research", "working", 2),
@@ -50,35 +50,19 @@ class AssociatedTaskPresentationTest {
         )
         val selected = mutableStateOf<SubagentInfo?>(null)
         overlay({
-            Column(Modifier.fillMaxWidth().padding(20.dp)) {
-                Text("Original conversation remains selected")
-                AssociatedTasks("owned-flat-list", tasks, false, true, inspect = { selected.value = it })
-            }
+            AssociatedTaskPanel(AssociatedTaskList(tasks, false, true), "codex", false,
+                onClose = {}, inspect = { selected.value = it })
         }) {
-            waitFor("Compact folded related task entry") { find(text = "关联任务 · 3") != null }
-            assertNull(find(text = "verify"))
-            val density = test.targetContext.resources.displayMetrics.density
-            val header = actionNode(requireNotNull(find(text = "关联任务 · 3")), AccessibilityNodeInfo.ACTION_CLICK)
-            val touch = Rect().also(header::getBoundsInScreen)
-            assertTrue("Entry retains a 48dp touch height", touch.height() / density >= 48f)
+            waitFor("Task list opens directly") { find(text = "关联任务 · 3") != null && find(text = "audit") != null }
             assertNotNull(find(text = "1 个已完成"))
-            assertTrue(header.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            waitFor("Tasks at both provider depths are peers") { find(text = "verify") != null && find(text = "research") != null }
+            assertNotNull(find(text = "1 个运行中"))
             assertEquals(bounds(text = "verify").left, bounds(text = "research").left)
-            assertTrue("Expanded rows stay within 96dp", bounds(description = "关联任务").height() / density <= 96f + 1f)
-            assertNull(find(description = "展开 Worker 的子 agent"))
+            assertNotNull(find(text = "运行失败"))
             click(text = "verify")
             assertEquals("Inspection retains the actual provider thread and source edge", tasks[0], selected.value)
-            val list = requireNotNull(find(description = "关联任务"))
-            assertTrue(list.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD))
-            waitFor("Every task remains reachable in the bounded list") { find(text = "audit") != null }
-            assertNotNull(find(text = "运行失败"))
             click(text = "audit")
             assertEquals(tasks[2], selected.value)
-            click(text = "关联任务 · 3")
-            waitFor("One fold hides the flat task list") { find(text = "audit") == null }
-            assertNotNull(find(text = "Original conversation remains selected"))
-            screenshot("associated-tasks-compact.png")
+            screenshot("associated-tasks-list.png")
         }
     }
 
@@ -222,7 +206,7 @@ class AssociatedTaskPresentationTest {
         }
     }
 
-    @Test fun expandingRelatedTasksKeepsTheChatTailInPlaceOnEveryDraw() = withRelatedTaskWorkspace { activity, _ ->
+    @Test fun taskPanelKeepsTheChatTailInPlaceOnEveryDraw() = withRelatedTaskWorkspace { activity, _ ->
         val root = activity.findViewById<View>(android.R.id.content)
         fun reply(): MarkdownTextView? {
             fun visit(view: View): MarkdownTextView? {
@@ -242,22 +226,20 @@ class AssociatedTaskPresentationTest {
         val missing = AtomicInteger()
         val observer = ViewTreeObserver.OnDrawListener {
             positions += IntArray(2).also(original::getLocationOnScreen)[1]
-            val visible = Rect()
-            if (reply() !== original || !original.isShown || !original.getGlobalVisibleRect(visible) || visible.height() != original.height) missing.incrementAndGet()
+            if (reply() !== original || !original.isShown) missing.incrementAndGet()
         }
         main { root.viewTreeObserver.addOnDrawListener(observer) }
         try {
-            repeat(8) { step ->
-                click(text = "关联任务 · 3")
-                waitFor("The task list changes expansion") { (find(text = "expand-check") != null) == (step % 2 == 0) }
-                SystemClock.sleep(180)
+            repeat(2) {
+                visitTaskPanel()
+                waitFor("Tail is visible again") { find(text = "Owned expansion tail") != null }
                 main { root.invalidate() }
                 test.waitForIdleSync()
             }
             main {
                 File(test.targetContext.getExternalFilesDir(null), "associated-task-expansion-draws.json")
                     .writeText("""{"initialTop":$initialTop,"drawnTops":$positions,"missingDraws":${missing.get()}}""")
-                assertTrue("Each expansion/collapse reaches an Android draw", positions.size >= 8)
+                assertTrue("Each panel transition reaches an Android draw", positions.size >= 4)
                 assertEquals("Every draw retains the complete native reply", 0, missing.get())
                 assertTrue("Expanding tasks must not displace the chat before correcting its scroll: $positions", positions.all { kotlin.math.abs(it - initialTop) <= 1 })
             }
@@ -267,7 +249,7 @@ class AssociatedTaskPresentationTest {
         }
     }
 
-    @Test fun expandingRelatedTasksKeepsTheReaderInHistory() = withRelatedTaskWorkspace { activity, vm ->
+    @Test fun taskPanelKeepsTheReaderInHistory() = withRelatedTaskWorkspace { activity, vm ->
         fastSwipe(bounds(description = "聊天记录"), upward = false)
         waitFor("The reader is viewing earlier messages") { find(text = "Owned expansion record ") != null && find(text = "Owned expansion tail") == null }
         var previous: Pair<String, Int>? = null
@@ -296,10 +278,9 @@ class AssociatedTaskPresentationTest {
         val before = position()
         val positions = mutableListOf(before)
         screenshot("associated-task-expansion-history-before.png")
-        repeat(4) {
-            click(text = "关联任务 · 3")
-            SystemClock.sleep(250)
-            assertNotNull("Expansion retains the same historical message", find(text = reading))
+        repeat(2) {
+            visitTaskPanel()
+            waitFor("Returning retains the same historical message") { find(text = reading) != null }
             assertNull("Expansion must not resume tail following", find(text = "Owned expansion tail"))
             main { assertSame("Expansion retains the native historical reply", original, reply(root)) }
             positions += position()
@@ -308,6 +289,15 @@ class AssociatedTaskPresentationTest {
         }
         assertEquals(81, vm.engine.timeline.messages.size)
         screenshot("associated-task-expansion-history.png")
+    }
+
+    private fun visitTaskPanel() {
+        click(description = "打开关联任务")
+        waitFor("Task panel opens directly to the list") { find(text = "expand-check") != null }
+        SystemClock.sleep(550)
+        click(description = if (find(description = "收起关联任务") != null) "收起关联任务" else "返回聊天")
+        waitFor("Task panel closed") { find(text = "expand-check") == null && find(description = "打开关联任务") != null }
+        SystemClock.sleep(500)
     }
 
     @Test fun chatHeaderLeavesRoomForTheTitleAndOpensNativeCodexSwarm() = withRelatedTaskWorkspace { _, vm ->
@@ -319,7 +309,8 @@ class AssociatedTaskPresentationTest {
             task.copy(id = "a", name = "Scout", task = "review", status = "working"),
             task.copy(id = "b", parentId = "a", name = "Scout", task = "review/layout", status = "blocked"),
             task.copy(id = "c", name = "Checks", task = "tests", status = "done"),
-            task.copy(id = "acp", name = "External worker", hostId = "other", sessionId = "remote"),
+            task.copy(id = "acp", name = "External worker", hostId = "other", sessionId = "remote",
+                provider = "claude", connected = true, status = "starting"),
         )
         val session = saved.sessions.single().copy(title = title, subagents = native)
         main { display.value = saved.copy(sessions = listOf(session), unreadCount = 12u) }
@@ -329,7 +320,11 @@ class AssociatedTaskPresentationTest {
         val density = test.targetContext.resources.displayMetrics.density
         val titleBounds = bounds(text = title)
         assertTrue("Title keeps usable width: $titleBounds", titleBounds.width() / density >= 130f)
-        assertTrue(titleBounds.right <= bounds(description = "打开 Swarm 编排面板").left)
+        val button = requireNotNull(find(description = "打开关联任务"))
+        if (Build.VERSION.SDK_INT >= 30) assertEquals("2 个运行中", button.stateDescription?.toString())
+        assertTrue(bounds(description = "打开关联任务").height() / density >= 47f)
+        assertTrue(titleBounds.right <= bounds(description = "打开关联任务").left)
+        assertNull(find(text = "关联任务 · 4"))
         screenshot("chat-title.png")
         click(text = title)
         waitFor("Full title can be read in its own window") { find(text = title) != null && find(text = "关闭") != null }
@@ -341,6 +336,19 @@ class AssociatedTaskPresentationTest {
             assertNotNull(find(text = "接管桌面"))
         }
         test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+        click(description = "打开关联任务")
+        waitFor("Full task panel includes native and delegated tasks") {
+            find(text = "关联任务 · 4") != null && find(text = "External worker") != null && find(description = "Claude") != null
+        }
+        SystemClock.sleep(550)
+        assertNull(find(text = "Claude"))
+        screenshot("chat-associated-tasks.png")
+        click(text = "External worker")
+        waitFor("Delegated task keeps its takeover route") { find(text = "打开并接管子会话") != null }
+        click(description = "关闭")
+        waitFor("Inspector returns to the list") { find(text = "打开并接管子会话") == null && find(text = "External worker") != null }
+        test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+        waitFor("System back returns to chat") { find(description = "打开关联任务") != null && find(text = "External worker") == null }
         click(description = "打开 Swarm 编排面板")
         waitFor("Only native Codex threads are counted") {
             find(text = "3 个子代理 · 1 运行中 · 1 已完成") != null && find(text = "蜂巢视图") != null
@@ -367,7 +375,7 @@ class AssociatedTaskPresentationTest {
         waitFor("Live empty state explains native workers") { find(text = "当前会话还没有子代理") != null }
         main { display.value = saved.copy(sessions = listOf(session.copy(provider = "claude"))) }
         waitFor("Switching harness hides the panel and entry") {
-            !vm.swarmPanelOpen && find(text = title) != null && find(description = "打开 Swarm 编排面板") == null
+            find(text = title) != null && find(description = "打开 Swarm 编排面板") == null && find(description = "打开关联任务") != null
         }
     }
 
@@ -395,7 +403,7 @@ class AssociatedTaskPresentationTest {
                 vm.engine.timeline.prepareContext(saved.conversationContext)
                 vm.engine.timeline.apply(ConversationDeltaInfo(saved.conversationContext, 100000uL, true, listOf(ConversationEditInfo(0uL, 0uL, records))))
             }
-            waitFor("The actual workspace shows its related tasks and latest reply") { find(text = "关联任务 · 3") != null && find(text = "Owned expansion tail") != null }
+            waitFor("The actual workspace shows its related tasks and latest reply") { find(description = "打开关联任务") != null && find(text = "Owned expansion tail") != null }
             SystemClock.sleep(500)
             check(activity, vm)
         } catch (error: Throwable) {

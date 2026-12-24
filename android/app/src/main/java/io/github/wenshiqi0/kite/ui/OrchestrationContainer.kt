@@ -28,6 +28,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -61,7 +62,7 @@ internal fun resolveOrchestrationSnap(
 }
 
 /**
- * Spatial container for harness-native orchestration secondary panels.
+ * Shared slide and split navigation for associated tasks and native Swarm panels.
  *
  * - Narrow screens (< 840dp): dragging the main chat panel left (or tapping the entry toggle)
  *   slides the main panel left and brings the right-side orchestration panel into view.
@@ -78,7 +79,8 @@ internal fun HarnessOrchestrationContainer(
     mainContent: @Composable (Modifier) -> Unit,
     secondaryContent: @Composable (Modifier) -> Unit,
 ) {
-    val latestOpen by rememberUpdatedState(open)
+    val showing = enabled && open
+    val latestOpen by rememberUpdatedState(showing)
     val latestOnOpenChange by rememberUpdatedState(onOpenChange)
     val scope = rememberCoroutineScope()
 
@@ -88,14 +90,9 @@ internal fun HarnessOrchestrationContainer(
         val widthPx = with(density) { widthDp.toPx() }.coerceAtLeast(1f)
         val splitMode = shouldSplitOrchestrationPane(widthDp.value)
 
-        if (!enabled) {
-            mainContent(Modifier.fillMaxSize())
-            return@BoxWithConstraints
-        }
-
         if (splitMode) {
             val fraction by animateFloatAsState(
-                targetValue = if (open) 1f else 0f,
+                targetValue = if (showing) 1f else 0f,
                 animationSpec = spring(
                     dampingRatio = Spring.DampingRatioNoBouncy,
                     stiffness = Spring.StiffnessMediumLow,
@@ -103,7 +100,7 @@ internal fun HarnessOrchestrationContainer(
                 label = "orchestration-split-fraction",
             )
             val (mainW, secondaryW) = computeSplitWidths(widthDp.value, fraction)
-            val swipeModifier = if (gestureAllowed) {
+            val swipeModifier = if (enabled && gestureAllowed) {
                 Modifier.pointerInput(widthPx) {
                     val slop = viewConfiguration.touchSlop
                     awaitEachGesture {
@@ -154,9 +151,9 @@ internal fun HarnessOrchestrationContainer(
         }
 
         // Narrow screen: interactive left-slide pager between Main Chat (0f) and Right Secondary Panel (1f).
-        val progress = remember { Animatable(if (open) 1f else 0f) }
-        LaunchedEffect(open) {
-            val target = if (open) 1f else 0f
+        val progress = remember { Animatable(if (showing) 1f else 0f) }
+        LaunchedEffect(showing) {
+            val target = if (showing) 1f else 0f
             if (abs(progress.value - target) > 0.001f) {
                 progress.animateTo(
                     targetValue = target,
@@ -168,7 +165,7 @@ internal fun HarnessOrchestrationContainer(
             }
         }
 
-        val dragModifier = if (gestureAllowed) {
+        val dragModifier = if (enabled && gestureAllowed) {
             Modifier.pointerInput(widthPx) {
                 val slop = viewConfiguration.touchSlop
                 awaitEachGesture {
@@ -232,14 +229,12 @@ internal fun HarnessOrchestrationContainer(
         val secondaryOffsetPx = (widthPx * (1f - current)).roundToInt()
 
         Box(Modifier.fillMaxSize().then(dragModifier)) {
-            if (current < 0.999f) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .offset { IntOffset(mainOffsetPx, 0) },
-                ) {
-                    mainContent(Modifier.fillMaxSize())
-                }
+            // Keep the native chat views and history anchor alive throughout a round trip.
+            Box(
+                Modifier.fillMaxSize().offset { IntOffset(mainOffsetPx, 0) }
+                    .then(if (current >= 0.999f) Modifier.clearAndSetSemantics {} else Modifier),
+            ) {
+                mainContent(Modifier.fillMaxSize())
             }
             if (current > 0.001f) {
                 Box(

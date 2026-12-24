@@ -325,6 +325,8 @@
 "choose_execution_host" = "选择执行主机";
 "active_sessions" = "活动";
 "associated_tasks_title" = "关联任务";
+"associated_tasks_open" = "打开关联任务";
+"associated_tasks_collapse" = "收起关联任务";
 "associated_task_close" = "关闭";
 "associated_take_over" = "打开并接管";
 "associated_task_executor" = "执行者 · %@";

@@ -380,7 +380,7 @@ internal fun SwarmBeeSprite(
  * Keep the touch target and the title width stable as the number of workers changes.
  */
 @Composable
-internal fun SwarmBeeEntryButton(
+internal fun OrchestrationEntryButton(
     active: Boolean,
     open: Boolean,
     activeCount: Int,
@@ -388,6 +388,7 @@ internal fun SwarmBeeEntryButton(
     contentDesc: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    icon: @Composable () -> Unit,
 ) {
     val container = when {
         open -> KiteColors.AccentSurface
@@ -402,8 +403,8 @@ internal fun SwarmBeeEntryButton(
         else -> Color.Transparent
     }
     val description = when {
-        hasAlert -> stringResource(R.string.swarm_alerts_title)
         activeCount > 0 -> stringResource(R.string.associated_tasks_active, activeCount)
+        hasAlert -> stringResource(R.string.swarm_alerts_title)
         else -> null
     }
     Box(
@@ -423,11 +424,7 @@ internal fun SwarmBeeEntryButton(
                 .border(1.dp, borderColor, RoundedCornerShape(12.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            SwarmBeeSprite(
-                name = "coordinator",
-                state = if (active && activeCount > 0) BeeVisualState.Working else BeeVisualState.Waiting,
-                width = 24.dp,
-            )
+            icon()
         }
         if (activeCount > 0 || hasAlert) {
             Box(

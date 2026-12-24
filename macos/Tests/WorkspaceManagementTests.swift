@@ -259,13 +259,23 @@ final class WorkspaceManagementTests: XCTestCase {
         XCTAssertEqual(model.draft, "分栏时也保留这条草稿。")
         try attachSnapshot(view, name: "workspace-chat-swarm-split")
 
-        try toggleSwarm(in: view, window: window)
+        try toggleTasks(in: view, window: window)
+        try await wait(for: "task list alongside the original chat") {
+            view.layoutSubtreeIfNeeded()
+            return self.pageBack(in: view) != nil && model.isViewingConversation && editor.keyboardActive
+        }
+        XCTAssertEqual(controls.preferredContentSize.width, 960)
+        XCTAssertTrue(composer(in: view) === editor)
+        XCTAssertEqual(model.draft, "分栏时也保留这条草稿。")
+        try attachSnapshot(view, name: "workspace-chat-tasks-split")
+
+        try toggleTasks(in: view, window: window)
         try await wait(for: "ordinary width restored") { controls.preferredContentSize.width == nil }
         XCTAssertTrue(model.isViewingConversation)
         XCTAssertTrue(composer(in: view) === editor)
         XCTAssertEqual(model.draft, "分栏时也保留这条草稿。")
-        XCTAssertNil(WorkspaceNavigation.swarmChatWidth(in: 839))
-        XCTAssertEqual(WorkspaceNavigation.swarmChatWidth(in: 840), 420)
+        XCTAssertNil(WorkspaceNavigation.panelChatWidth(in: 839))
+        XCTAssertEqual(WorkspaceNavigation.panelChatWidth(in: 840), 420)
     }
 
     @MainActor
@@ -461,9 +471,19 @@ final class WorkspaceManagementTests: XCTestCase {
 
     @MainActor
     private func toggleSwarm(in view: NSView, window: NSWindow) throws {
-        if accessibilityElement("chat-swarm", in: view)?.accessibilityPerformPress() == true { return }
+        try togglePanel("chat-swarm", slots: 3, in: view, window: window)
+    }
+
+    @MainActor
+    private func toggleTasks(in view: NSView, window: NSWindow) throws {
+        try togglePanel("chat-associated-tasks", slots: 4, in: view, window: window)
+    }
+
+    @MainActor
+    private func togglePanel(_ id: String, slots: CGFloat, in view: NSView, window: NSWindow) throws {
+        if accessibilityElement(id, in: view)?.accessibilityPerformPress() == true { return }
         let actions = try XCTUnwrap(popup("chat-session-actions", in: view))
-        let offset = 3 * (IconControl.hitSize + 4)
+        let offset = slots * (IconControl.hitSize + 4)
         let position = actions.convert(NSPoint(x: actions.bounds.midX - offset, y: actions.bounds.midY), to: nil)
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             let event = try XCTUnwrap(NSEvent.mouseEvent(

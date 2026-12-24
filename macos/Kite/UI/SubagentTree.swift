@@ -1,11 +1,5 @@
 import SwiftUI
 
-struct AssociatedTaskSelection: Identifiable {
-    let parent: WorkspaceSessionKey
-    var childID: String? = nil
-    var id: WorkspaceSessionKey { parent }
-}
-
 struct WorkflowStagePill: Identifiable, Equatable {
     enum Kind: String {
         case running
@@ -103,6 +97,7 @@ struct DelegationPolicyBadge: View {
 
 struct AssociatedTasks {
     let tasks: [SubagentInfo]
+    let parentProvider: String
     let failed: Bool
     let connected: Bool
     let workflowSummary: WorkflowStageSummaryInfo?
@@ -110,13 +105,22 @@ struct AssociatedTasks {
     init?(parent: WorkspaceSessionKey, in snapshot: CoreSnapshot?) {
         guard let host = snapshot?.hostConnections.first(where: { $0.hostId == parent.hostId }),
               let session = host.sessions.first(where: { $0.id == parent.sessionId }) else { return nil }
-        tasks = session.subagents
+        var ids = Set<String>()
+        tasks = session.subagents.filter { ids.insert($0.id).inserted }
+        parentProvider = session.provider
         failed = session.subagentsError
         connected = host.connection == .connected
         workflowSummary = session.workflowSummary
     }
 
     var hasContent: Bool { !tasks.isEmpty || failed }
+
+    func isActive(_ task: SubagentInfo) -> Bool {
+        task.isAvailable(parentConnected: connected) && !(failed && task.sessionId == nil)
+            && (task.status == "working" || task.status == "starting")
+    }
+
+    var activeCount: Int { tasks.filter(isActive).count }
 
     func task(id: String) -> SubagentInfo? { tasks.first { $0.id == id } }
 
@@ -143,7 +147,7 @@ extension SubagentInfo {
 
     func associatedTaskSource(machine: String?) -> String {
         let role = task.trimmingCharacters(in: .whitespacesAndNewlines)
-        return [machine, provider.map(providerLabel), sessionId != nil && !role.isEmpty ? role : nil]
+        return [machine, sessionId != nil && !role.isEmpty ? role : nil]
             .compactMap { $0 }.joined(separator: " · ")
     }
 
@@ -202,158 +206,94 @@ struct SubagentTreeHeaderLabel: View {
     }
 }
 
-struct SubagentTree: View {
-    let model: ClientModel
-    let agents: [SubagentInfo]
-    let failed: Bool
-    let connected: Bool
-    var workflowSummary: WorkflowStageSummaryInfo? = nil
-    var searching = false
-    let inspect: (String) -> Void
-    @State private var expanded = false
+struct AssociatedTaskButton: View {
+    let activeCount: Int
+    let open: Bool
+    let action: () -> Void
 
     var body: some View {
-        if !agents.isEmpty || failed {
-            DisclosureGroup(isExpanded: $expanded) {
-                AssociatedTaskRows(
-                    model: model,
-                    tasks: agents,
-                    failed: failed,
-                    connected: connected,
-                    indented: true,
-                    inspect: inspect
-                )
-                .padding(.bottom, 4)
-            } label: {
-                SubagentTreeHeaderLabel(count: agents.count, workflowSummary: workflowSummary)
-            }
-            .disclosureGroupStyle(FullWidthDisclosureStyle(minHeight: 26))
-            .onChange(of: searching, initial: true) { _, value in expanded = value }
+        let title = tr(open ? "associated_tasks_collapse" : "associated_tasks_open")
+        let value = String(format: tr("workflow_stage_running"), activeCount)
+        let badge = activeCount > 0 ? SessionIslandController.badgeText(count: activeCount) : nil
+        ChatPanelButton(title: title, value: value, badge: badge, open: open, action: action) {
+            TaskActivityIcon(running: activeCount > 0)
         }
+        .accessibilityIdentifier("chat-associated-tasks")
     }
 }
 
-private struct AssociatedTaskRows: View {
-    let model: ClientModel
-    let tasks: [SubagentInfo]
-    let failed: Bool
-    let connected: Bool
-    var indented = false
-    let inspect: (String) -> Void
+private struct TaskActivityIcon: View {
+    let running: Bool
+    var provider: String? = nil
 
     var body: some View {
-        if indented {
-            VStack(alignment: .leading, spacing: 2) {
-                rows
+        SwarmMotionTimeline(active: running) { time in
+            let y = time.map { 1.5 * sin($0 * 2 * .pi / 0.84) } ?? 0
+            Group {
+                if let provider {
+                    HarnessIcon(provider: provider, size: 26, decorative: false)
+                        .help(HarnessIcon.name(for: provider))
+                } else {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(running ? KitePalette.running : KitePalette.link)
+                        .accessibilityHidden(true)
+                }
             }
-            .padding(.leading, 14)
-            .overlay(alignment: .leading) {
-                Rectangle()
-                    .fill(KitePalette.line)
-                    .frame(width: 1)
-                    .padding(.leading, 4.5)
-                    .padding(.vertical, 3)
-                    .allowsHitTesting(false)
-            }
-        } else {
-            rows
-        }
-    }
-
-    @ViewBuilder
-    private var rows: some View {
-        if failed {
-            Text(tr("subagents_unavailable"))
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(KitePalette.warning)
-                .padding(.horizontal, indented ? 6 : 0)
-                .padding(.vertical, 2)
-        }
-        ForEach(tasks, id: \.id) { task in
-            AssociatedTaskRowButton(
-                model: model,
-                task: task,
-                failed: failed,
-                connected: connected,
-                indented: indented,
-                action: { inspect(task.id) }
-            )
+            .offset(y: y)
         }
     }
 }
 
 private struct AssociatedTaskRowButton: View {
     let model: ClientModel
+    let group: AssociatedTasks
     let task: SubagentInfo
-    let failed: Bool
-    let connected: Bool
-    let indented: Bool
     let action: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var hovering = false
 
     private var metadataLine: String {
         let source = task.associatedTaskSource(machine: model.displayMachine(for: task))
-        return [source, task.associatedTaskRoleTag]
+        return [source, task.associatedTaskRoleTag, task.associatedTaskExecutor]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: indented ? 6 : 9, style: .continuous)
-        let fill: Color = if indented {
-            hovering ? KitePalette.filterHover : .clear
-        } else {
-            hovering ? KitePalette.surfaceHover : KitePalette.surface
-        }
-
         Button(action: action) {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(task.associatedTaskTitle)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(KitePalette.text)
-                            .lineLimit(1)
-                        DelegationPolicyBadge(policy: task.delegationPolicy, inheritedFromParent: task.inheritedFromParent)
-                    }
+            HStack(spacing: 10) {
+                TaskActivityIcon(running: group.isActive(task), provider: task.provider ?? group.parentProvider)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(task.associatedTaskTitle)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(KitePalette.text)
+                        .lineLimit(2)
                     if !metadataLine.isEmpty {
                         Text(metadataLine)
-                            .font(.system(size: 11))
+                            .font(.system(size: 12))
                             .foregroundStyle(KitePalette.muted)
-                            .lineLimit(1)
+                            .lineLimit(2)
                     }
-                    if let executor = task.associatedTaskExecutor {
-                        Text(executor)
-                            .font(.system(size: 11))
-                            .foregroundStyle(KitePalette.mutedPreview)
-                            .lineLimit(1)
-                    }
+                    DelegationPolicyBadge(policy: task.delegationPolicy, inheritedFromParent: task.inheritedFromParent)
                 }
                 Spacer(minLength: 4)
                 AssociatedTaskStatus(
                     status: task.status,
-                    available: task.isAvailable(parentConnected: connected),
-                    unreliable: failed && task.sessionId == nil
+                    available: task.isAvailable(parentConnected: group.connected),
+                    unreliable: group.failed && task.sessionId == nil
                 )
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(KitePalette.muted)
+                    .accessibilityHidden(true)
             }
-            .padding(.horizontal, indented ? 6 : 10)
-            .padding(.vertical, indented ? 4 : 8)
-            .frame(maxWidth: .infinity, minHeight: indented ? 28 : 40, alignment: .leading)
-            .background(fill, in: shape)
-            .overlay {
-                if !indented {
-                    shape.strokeBorder(hovering ? KitePalette.outline : KitePalette.line, lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-            }
-            .contentShape(shape)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
-        .onHover { hovering = $0 }
+        .modifier(PanelCardSurface(keyboardFocused: false))
         .accessibilityIdentifier("associated-task-row-\(task.id)")
     }
 }
@@ -412,83 +352,70 @@ private struct AssociatedTaskStatus: View {
 
 struct AssociatedTaskPage: View {
     let model: ClientModel
-    let selection: AssociatedTaskSelection
+    let parent: WorkspaceSessionKey
     let onBack: () -> Void
+    let onDetailVisibilityChanged: (Bool) -> Void
     let takeOver: (WorkspaceSessionKey) -> Void
     @Environment(\.kiteMotion) private var motion
+    @Environment(\.workspacePageActive) private var active
     @State private var childID: String?
 
-    init(model: ClientModel, selection: AssociatedTaskSelection, onBack: @escaping () -> Void,
-         takeOver: @escaping (WorkspaceSessionKey) -> Void) {
-        self.model = model
-        self.selection = selection
-        self.onBack = onBack
-        self.takeOver = takeOver
-        _childID = State(initialValue: selection.childID)
-    }
-
     var body: some View {
-        let group = AssociatedTasks(parent: selection.parent, in: model.snapshot)
+        let group = AssociatedTasks(parent: parent, in: model.snapshot)
         let task = childID.flatMap { group?.task(id: $0) }
-        let hasParentList = selection.childID == nil
-        let title = task?.associatedTaskTitle ?? tr("associated_tasks_title")
-        let backLabel = tr(hasParentList && childID != nil ? "associated_tasks_title" : "workspace_back")
-
-        Group {
-            if let task, let group, task.takeoverTarget != nil {
-                let canOpen = group.takeoverTarget(for: task.id) != nil && !model.busy
-                WorkspaceDetailPage(
-                    title: title,
-                    backLabel: backLabel,
-                    fitsContent: true,
-                    onBack: back,
-                    content: {
+        WorkspaceDetailPage(
+            title: task?.associatedTaskTitle ?? tr("associated_tasks_title"),
+            backLabel: tr(childID == nil ? "workspace_back" : "associated_tasks_title"),
+            onBack: back
+        ) {
+            if let group, group.hasContent {
+                ZStack(alignment: .topLeading) {
+                    taskList(group)
+                        .opacity(childID == nil ? 1 : 0)
+                        .disabled(childID != nil)
+                        .accessibilityHidden(childID != nil)
+                        .allowsHitTesting(childID == nil)
+                    if let task {
                         taskDetailContent(group, task: task)
-                    },
-                    footer: {
-                        HStack {
-                            Spacer()
-                            Button(tr("associated_take_over")) { openTask(task.id) }
-                                .buttonStyle(KitePrimaryButtonStyle())
-                                .disabled(!canOpen)
-                                .accessibilityIdentifier("associated-task-open-session")
-                        }
-                    }
-                )
-            } else {
-                WorkspaceDetailPage(
-                    title: title,
-                    backLabel: backLabel,
-                    fitsContent: true,
-                    onBack: back
-                ) {
-                    if let task, let group {
-                        taskDetailContent(group, task: task)
-                    } else if hasParentList, let group {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if let summary = group.workflowSummary, summary.total > 0 {
-                                WorkflowStageSummaryView(summary: summary)
-                            }
-                            VStack(alignment: .leading, spacing: 6) {
-                                AssociatedTaskRows(model: model, tasks: group.tasks, failed: group.failed, connected: group.connected) { id in
-                                    withAnimation(motion.page) { childID = id }
-                                }
-                            }
-                        }
-                        .padding(16)
-                    } else {
-                        Text(tr(childID == nil ? "subagents_unavailable" : "associated_task_history_unavailable"))
-                            .foregroundStyle(KitePalette.muted)
-                            .padding(16)
+                    } else if childID != nil {
+                        Text(tr("associated_task_history_unavailable")).foregroundStyle(KitePalette.muted).padding(16)
                     }
                 }
+            } else {
+                Text(tr("subagents_unavailable")).foregroundStyle(KitePalette.muted).padding(16)
             }
         }
+        .onChange(of: childID != nil) { _, visible in onDetailVisibilityChanged(visible) }
         .accessibilityIdentifier("workspace-associated-task-page")
     }
 
+    private func taskList(_ group: AssociatedTasks) -> some View {
+        let summary = group.workflowSummary.flatMap { summary in
+            !group.failed && Int(summary.total) == group.tasks.count && Int(summary.running) == group.activeCount
+                ? summary : nil
+        }
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                SubagentTreeHeaderLabel(count: group.tasks.count, workflowSummary: summary)
+                if group.failed {
+                    Text(tr("subagents_unavailable"))
+                        .font(.caption)
+                        .foregroundStyle(KitePalette.warning)
+                }
+                ForEach(group.tasks, id: \.id) { task in
+                    AssociatedTaskRowButton(model: model, group: group, task: task) {
+                        withAnimation(motion.page) { childID = task.id }
+                    }
+                }
+            }
+            .padding(12)
+        }
+        .environment(\.swarmAnimationEnabled, active && childID == nil)
+    }
+
     private func taskDetailContent(_ group: AssociatedTasks, task: SubagentInfo) -> some View {
-        let scope = AssociatedTaskPreview.Scope(parent: selection.parent, childID: task.id, target: task.takeoverTarget)
+        let scope = AssociatedTaskPreview.Scope(parent: parent, childID: task.id, target: task.takeoverTarget)
+        let open: (() -> Void)? = task.takeoverTarget == nil ? nil : { openTask(task.id) }
         return VStack(alignment: .leading, spacing: 12) {
             taskMetadata(group, task: task)
             Divider().overlay(KitePalette.line)
@@ -496,8 +423,9 @@ struct AssociatedTaskPage: View {
                 model: model,
                 scope: scope,
                 available: task.isAvailable(parentConnected: group.connected),
-                working: task.status == "working" && !(group.failed && task.sessionId == nil),
-                historyMaxHeight: 260
+                working: group.isActive(task),
+                canOpenChildSession: group.takeoverTarget(for: task.id) != nil && !model.busy,
+                openChildSession: open
             ) {
                 try await model.inspectTask(host: scope.parent.hostId,
                                             parent: scope.parent.sessionId, child: scope.childID)
@@ -508,7 +436,7 @@ struct AssociatedTaskPage: View {
     }
 
     private func back() {
-        if childID != nil && selection.childID == nil {
+        if childID != nil {
             withAnimation(motion.page) { childID = nil }
         } else {
             onBack()
@@ -516,7 +444,7 @@ struct AssociatedTaskPage: View {
     }
 
     private func openTask(_ id: String) {
-        guard let target = AssociatedTasks(parent: selection.parent, in: model.snapshot)?.takeoverTarget(for: id) else { return }
+        guard let target = AssociatedTasks(parent: parent, in: model.snapshot)?.takeoverTarget(for: id) else { return }
         takeOver(target)
     }
 
@@ -525,6 +453,7 @@ struct AssociatedTaskPage: View {
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
+                TaskActivityIcon(running: group.isActive(task), provider: task.provider ?? group.parentProvider)
                 if !source.isEmpty { Text(source).font(.caption).foregroundStyle(KitePalette.muted).lineLimit(1) }
                 DelegationPolicyBadge(policy: task.delegationPolicy, inheritedFromParent: task.inheritedFromParent)
                 AssociatedTaskStatus(status: task.status, available: task.isAvailable(parentConnected: group.connected),
@@ -573,7 +502,6 @@ struct AssociatedTaskPreview: View {
     let working: Bool
     var canOpenChildSession = false
     var openChildSession: (() -> Void)? = nil
-    var historyMaxHeight: CGFloat? = nil
     let load: () async throws -> SubagentInspectionInfo?
     @Environment(\.workspacePageActive) private var active
     @State private var history = AssociatedTaskHistory()
@@ -646,7 +574,7 @@ struct AssociatedTaskPreview: View {
                     }
                     return SubagentRow(entry: entry, working: rowWorking)
                 }
-                let viewport = ChatTranscriptViewport(
+                ChatTranscriptViewport(
                     scope: ChatTranscriptScope(host: scope.parent.hostId, conversation: scope.childID),
                     rows: rows,
                     contentInset: 0,
@@ -656,16 +584,11 @@ struct AssociatedTaskPreview: View {
                     ChatEntryRow(model: model, entry: row.entry, context: nil,
                                  working: row.working, inspect: hold, openDesktop: nil)
                 }
-                if let historyMaxHeight {
-                    viewport.frame(height: historyMaxHeight)
-                } else {
-                    viewport
-                }
             } else if available && !loading && !history.failed {
                 Text(tr("associated_task_history_empty")).foregroundStyle(KitePalette.muted)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: historyMaxHeight == nil ? .infinity : nil, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task(id: active ? request : nil) {
             guard active, completedRequest != request else { return }
             await loadHistory(request)

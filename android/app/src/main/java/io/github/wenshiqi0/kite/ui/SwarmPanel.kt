@@ -394,9 +394,17 @@ internal fun SwarmHeader(
     onClose: () -> Unit,
     loading: Boolean = false,
     onRefresh: (() -> Unit)? = null,
+    collapseLabel: Int = R.string.swarm_collapse_panel,
+    icon: @Composable () -> Unit = {
+        SwarmBeeSprite(
+            name = "coordinator",
+            state = if (working) BeeVisualState.Working else BeeVisualState.Waiting,
+            width = 28.dp,
+        )
+    },
     badge: @Composable () -> Unit = {},
 ) {
-    val closeDesc = stringResource(if (splitMode) R.string.swarm_collapse_panel else R.string.swarm_close_panel)
+    val closeDesc = stringResource(if (splitMode) collapseLabel else R.string.swarm_close_panel)
     val refreshDesc = stringResource(R.string.swarm_refresh)
     Column(Modifier.fillMaxWidth().background(KiteColors.Surface)) {
         Row(
@@ -412,11 +420,7 @@ internal fun SwarmHeader(
             ) {
                 ProductIcon(if (splitMode) Mark.Close else Mark.Back, KiteColors.Muted)
             }
-            SwarmBeeSprite(
-                name = "coordinator",
-                state = if (working) BeeVisualState.Working else BeeVisualState.Waiting,
-                width = 28.dp,
-            )
+            icon()
             Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
