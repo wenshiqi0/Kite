@@ -1587,6 +1587,13 @@ impl AppCore {
                 self.refresh_session_activity(&connection, generation).await;
                 last_activity_poll = Some(Instant::now());
             }
+            let poll_sleep = if starting || self.observer.history_visible() {
+                Duration::from_secs(2)
+            } else if subscription.is_none() {
+                Duration::from_secs(4)
+            } else {
+                interval
+            };
             tokio::select! {
                 _ = async {
                     if let Some(stream) = &mut subscription {
@@ -1595,7 +1602,7 @@ impl AppCore {
                         std::future::pending::<()>().await;
                     }
                 } => {},
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                _ = tokio::time::sleep(poll_sleep) => {},
                 _ = self.network_wake.notified() => {},
             }
         }

@@ -680,6 +680,103 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertFalse(showsLiteral(inputStart))
     }
 
+    @MainActor
+    func testToolDetailsLoadsOnlyActiveTabAndPreservesLoadedInputAcrossCompletion() async throws {
+        let inputId = String(repeating: "1", count: 32)
+        let outputId = String(repeating: "2", count: 32)
+        var requests: [String] = []
+        var failOutputOnce = true
+        let inspection = ToolDetailFixture(tool: ToolInfo(
+            label: "Command", summary: "Inspect fixtures", name: "command", arguments: "{\"cmd\":\"preview\"}",
+            output: "", complete: false, failed: false, computer: false,
+            argumentsFileId: inputId, outputFileId: nil
+        ))
+        let (hosting, window) = presentTranscriptFixture(ChatToolDetails(loadText: { id in
+            requests.append(id)
+            if id == outputId && failOutputOnce {
+                failOutputOnce = false
+                throw NSError(domain: "KiteTest", code: 1)
+            }
+            return id == inputId ? "FULL INPUT BODY" : "FULL OUTPUT BODY"
+        }) { inspection.tool })
+        defer { window.orderOut(nil); window.contentViewController = nil }
+
+        func showsLiteral(_ text: String) -> Bool {
+            nativeView(NSTextField.self, in: hosting) { $0.isSelectable && $0.stringValue.contains(text) } != nil
+        }
+
+        // Running tool starts on Output tab with no outputFileId yet: must not eagerly fetch argumentsFileId.
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertEqual(requests, [])
+
+        // Switching to Input fetches only argumentsFileId.
+        let picker = try XCTUnwrap(nativeView(NSSegmentedControl.self, in: hosting))
+        picker.selectedSegment = 0
+        XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+        try await waitForLayout(hosting) { showsLiteral("FULL INPUT BODY") }
+        XCTAssertEqual(requests, [inputId])
+
+        // Completing the tool adds outputFileId while user remains on Input: must NOT re-download argumentsFileId.
+        inspection.tool.complete = true
+        inspection.tool.outputFileId = outputId
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertEqual(requests, [inputId])
+        XCTAssertTrue(showsLiteral("FULL INPUT BODY"))
+
+        func findAccessibility(_ id: String, in source: Any) -> AnyObject? {
+            if let element = source as? NSAccessibilityElementProtocol {
+                if element.accessibilityIdentifier?() == id {
+                    return element
+                }
+            }
+            if let element = source as? NSAccessibilityProtocol {
+                if element.accessibilityIdentifier() == id {
+                    return element
+                }
+                for child in element.accessibilityChildren() ?? [] {
+                    if let hit = findAccessibility(id, in: child) { return hit }
+                }
+            }
+            if let view = source as? NSView {
+                for subview in view.subviews {
+                    if let hit = findAccessibility(id, in: subview) { return hit }
+                }
+            }
+            return nil
+        }
+
+        // Switching to Output fetches outputFileId; first failure offers Retry without losing cached Input.
+        picker.selectedSegment = 1
+        XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+        try await waitForLayout(hosting, describing: "output request (requests=\(requests))") {
+            requests == [inputId, outputId]
+        }
+        try await waitForLayout(hosting, describing: "retry button (requests=\(requests))") {
+            findAccessibility("tool-detail-retry", in: hosting) != nil
+        }
+
+        // Clicking Retry fetches outputFileId again and displays the result; switching back to Input uses cached text.
+        let retryButton = try XCTUnwrap(findAccessibility("tool-detail-retry", in: hosting))
+        if let nsButton = retryButton as? NSButton {
+            nsButton.performClick(nil)
+        } else if let object = retryButton as? NSObject {
+            let press = NSSelectorFromString("accessibilityPerformPress")
+            XCTAssertTrue(object.responds(to: press))
+            _ = object.perform(press)
+        } else {
+            XCTFail("Unexpected retry button type: \(type(of: retryButton))")
+        }
+        try await waitForLayout(hosting) { showsLiteral("FULL OUTPUT BODY") }
+        XCTAssertEqual(requests, [inputId, outputId, outputId])
+
+        picker.selectedSegment = 0
+        XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+        try await waitForLayout(hosting) { showsLiteral("FULL INPUT BODY") }
+        XCTAssertEqual(requests, [inputId, outputId, outputId])
+    }
+
     private func item(_ id: String, _ role: ItemRole, _ blocks: [BlockInfo]) -> ItemInfo {
         ItemInfo(id: id, role: role, blocks: blocks, intermediate: false, origin: nil)
     }

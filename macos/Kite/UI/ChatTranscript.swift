@@ -520,8 +520,8 @@ struct ChatToolDetails: View {
     let currentTool: @MainActor () -> ToolInfo
     let loadText: (@MainActor (String) async throws -> String)?
     @State private var section: Section
-    @State private var cached: (key: String, input: String?, output: String?)?
-    @State private var failureKey: String?
+    @State private var loadedTexts: [String: String] = [:]
+    @State private var failedFileId: String?
     @State private var retry = 0
 
     private enum Section: String {
@@ -546,14 +546,12 @@ struct ChatToolDetails: View {
         let tool = currentTool()
         let name = tool.name == tool.chatActionLabel ? "" : tool.name
         let summary = tool.chatActionSummary
-        let inputFile = tool.argumentsFileId
-        let outputFile = tool.outputFileId
-        let key = (inputFile ?? "") + ":" + (outputFile ?? "")
-        let detail = cached?.key == key ? cached : nil
-        let input = inputFile == nil ? tool.arguments : detail?.input ?? ""
-        let output = outputFile == nil ? tool.output : detail?.output ?? ""
-        let source = section == .input ? input : output
-        let awaitingDetail = detail == nil && (section == .input ? inputFile != nil : outputFile != nil)
+        let activeFileId = section == .input ? tool.argumentsFileId : tool.outputFileId
+        let inlineSource = section == .input ? tool.arguments : tool.output
+        let loadedSource = activeFileId.flatMap { loadedTexts[$0] }
+        let source = activeFileId == nil ? inlineSource : (loadedSource ?? "")
+        let awaitingDetail = activeFileId != nil && loadedSource == nil
+        let failed = activeFileId != nil && failedFileId == activeFileId
         let hasContent = !source.isEmpty
         let copyLabel = "\(tr("copy")) \(section.title)"
         let detailShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -596,13 +594,16 @@ struct ChatToolDetails: View {
             }
             ScrollView {
                 if awaitingDetail {
-                    if failureKey == key {
-                        HStack {
+                    if failed {
+                        HStack(spacing: 8) {
                             Text(tr("chat_attachment_failed")).font(.caption).foregroundStyle(KitePalette.error)
                             Button(tr("retry")) { retry += 1 }
+                                .buttonStyle(KiteSecondaryButtonStyle(minHeight: 24, horizontalPadding: 10, cornerRadius: 6))
+                                .accessibilityIdentifier("tool-detail-retry")
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
-                        ProgressView().controlSize(.small)
+                        ProgressView().controlSize(.small).tint(KitePalette.running)
                     }
                 } else if !hasContent {
                     Text(tr(section == .output && !tool.complete ? "tool_group_pending" : "tool_details_empty"))
@@ -619,20 +620,18 @@ struct ChatToolDetails: View {
             .overlay { detailShape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
         }
         .padding(16)
-        .task(id: key + ":" + String(retry)) {
-            guard inputFile != nil || outputFile != nil, detail == nil else { return }
-            failureKey = nil
-            guard let loadText else { failureKey = key; return }
+        .task(id: "\(activeFileId ?? ""):\(retry)") {
+            guard let id = activeFileId, loadedTexts[id] == nil else { return }
+            if failedFileId == id { failedFileId = nil }
+            guard let loadText else { failedFileId = id; return }
             do {
-                let input: String?
-                if let id = inputFile { input = try await loadText(id) } else { input = nil }
-                let output: String?
-                if let id = outputFile { output = try await loadText(id) } else { output = nil }
+                let text = try await loadText(id)
                 try Task.checkCancellation()
-                cached = (key, input, output)
+                loadedTexts[id] = text
+                if failedFileId == id { failedFileId = nil }
             } catch is CancellationError {
             } catch {
-                failureKey = key
+                failedFileId = id
             }
         }
     }
