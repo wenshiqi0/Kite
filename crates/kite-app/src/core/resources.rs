@@ -24,20 +24,20 @@ impl AppCore {
         connection: Arc<Connected>,
         generation: u64,
     ) {
+        let mut interest = self.workspace_interest.subscribe();
         while self.generation.load(Ordering::SeqCst) == generation && !connection.ssh.is_closed() {
             let started = tokio::time::Instant::now();
-            let succeeded = self
-                .fetch_resources(
-                    &connection,
-                    generation,
-                    connection.supports_resource_summary,
-                )
-                .await;
+            let observed = interest.borrow_and_update().resources;
+            let summary = connection.supports_resource_summary && !observed;
+            let succeeded = self.fetch_resources(&connection, generation, summary).await;
             let next = next_resource_poll(started, tokio::time::Instant::now(), succeeded);
-            tokio::time::sleep_until(next).await;
+            tokio::select! {
+                _ = tokio::time::sleep_until(next) => {},
+                _ = interest.wait_for(|interest| interest.resources != observed) => {},
+            }
         }
     }
-    fn install_resources(
+    pub(super) fn install_resources(
         &self,
         host: &str,
         generation: u64,
@@ -80,6 +80,18 @@ impl AppCore {
 
     pub(super) async fn refresh_resources(&self, connection: &Connected, generation: u64) {
         let _ = self.fetch_resources(connection, generation, false).await;
+    }
+
+    pub(super) async fn refresh_resource_summary(&self) {
+        if let Ok(connection) = self.connection() {
+            let _ = self
+                .fetch_resources(
+                    &connection,
+                    connection.generation,
+                    connection.supports_resource_summary,
+                )
+                .await;
+        }
     }
 
     async fn fetch_resources(

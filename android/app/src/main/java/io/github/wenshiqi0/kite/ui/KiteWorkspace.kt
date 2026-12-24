@@ -64,7 +64,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -156,6 +155,14 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         newSessionHost = recommended
         newSession = true
     }
+    LaunchedEffect(newSession) {
+        if (!newSession) return@LaunchedEffect
+        val originalHost = newSessionHost
+        val recommended = vm.engine.core.refreshSessionHostRecommendation().orEmpty()
+        if (newSession && newSessionHost == originalHost && originalHost.isEmpty()) {
+            newSessionHost = recommended
+        }
+    }
     LaunchedEffect(newSessionHost,newSessionProviders) {
         if(newSessionProviders.none { it.id==provider })provider=newSessionProviders.firstOrNull { it.id=="codex" }?.id?:newSessionProviders.firstOrNull()?.id.orEmpty()
     }
@@ -184,7 +191,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         modelSettings = false; usageDialog = false; terminal = false
     }
     LaunchedEffect(state?.selectedHost, currentSession?.id, swarmProvider) {
-        // Only Antigravity owns a polled board. Codex follows the existing session snapshot.
+        // Antigravity has a separate board. Codex follows the session snapshot.
         val boardKey = if (isAntigravitySession) "${state?.selectedHost}/${currentSession?.id}" else null
         vm.resetSwarmContext(boardKey)
     }
@@ -307,10 +314,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         val hostId = state?.selectedHost ?: return@LaunchedEffect
         val sessionId = currentSession?.id ?: return@LaunchedEffect
         if (!isAntigravitySession || state.connection != ConnectionStatus.CONNECTED || hideChrome) return@LaunchedEffect
-        while (true) {
-            vm.pollSwarm(hostId, sessionId)
-            delay(if (swarmOpen) 2_500L else 10_000L)
-        }
+        vm.observeSwarm(hostId, sessionId, swarmOpen)
     }
     val bridgeActive=desktopTakeoverActive(state?.connection,state?.desktop?.takeover==true,hideChrome,vm.settingsVisible)&&!drawerActive
     fun toggleRemoteKeyboard(){
@@ -1034,15 +1038,18 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         val lifecycle = LocalLifecycleOwner.current.lifecycle
         LaunchedEffect(lifecycle, terminalHost, terminalAgent) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                while (true) {
+                try {
+                    val subscription = vm.engine.core.subscribeTerminalOutput(terminalHost, terminalAgent)
                     try {
-                        vm.engine.core.refreshTerminalOutput(terminalHost, terminalAgent)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // Keep the last output while the next refresh retries the read.
+                        kotlinx.coroutines.awaitCancellation()
+                    } finally {
+                        subscription.cancelSubscription()
+                        subscription.close()
                     }
-                    delay(2_000)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Preserve the last screen until a new subscription is available.
                 }
             }
         }

@@ -69,6 +69,9 @@ impl Journal {
             .map_err(|_| Error::Protocol("notification journal locked"))?
             .page(after))
     }
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
     pub fn event(&self, id: &str) -> Result<Option<kite_agent::notifications::Event>> {
         if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Protocol("invalid notification identity"));

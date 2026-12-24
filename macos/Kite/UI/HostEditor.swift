@@ -274,6 +274,15 @@ struct SessionEditor: View {
             } ?? ""
             selectProvider()
         }
+        .task(id: active) {
+            guard active else { return }
+            let original = machine
+            let recommended = await model.refreshSessionHostRecommendation()
+            if !Task.isCancelled, original.isEmpty, machine.isEmpty, let recommended,
+               connectedHosts.contains(where: { $0.hostId == recommended && WorkspaceHostResources.canStart($0.resources) }) {
+                machine = recommended
+            }
+        }
         .onChange(of: machine) { _, _ in
             cwd = ""
             selectProvider()

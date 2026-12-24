@@ -149,10 +149,11 @@ struct WorkspaceHostResourcesPage: View {
     @State private var editingLimit = false
     @State private var limit = ""
     @State private var showAllProcesses = false
+    @State private var subscription: WorkspaceFeed?
 
     private var connection: HostConnectionInfo? { host.connection(in: model.snapshot) }
     private var connected: Bool { connection?.connection == .connected }
-    private var pollingActive: Bool { active && connected }
+    private var observing: Bool { active && connected }
     private var working: Bool { operation.working }
 
     var body: some View {
@@ -168,15 +169,14 @@ struct WorkspaceHostResourcesPage: View {
         } footer: {
             resourceFooter
         }
-        .task(id: pollingActive) {
-            guard pollingActive else { return }
-            while !Task.isCancelled && active && host.isConnected(in: model.snapshot) {
-                let started = ContinuousClock.now
-                if !working { try? await model.refreshHostResources(hostId: host.id) }
-                let remaining = Duration.seconds(5) - started.duration(to: .now)
-                let delay = remaining > .seconds(1) ? remaining : .seconds(1)
-                do { try await Task.sleep(for: delay) } catch { return }
-            }
+        .onChange(of: observing, initial: true) { _, enabled in
+            subscription?.cancelSubscription()
+            subscription = nil
+            if enabled { subscription = try? model.subscribeHostResources(hostId: host.id) }
+        }
+        .onDisappear {
+            subscription?.cancelSubscription()
+            subscription = nil
         }
         .accessibilityIdentifier("workspace-host-resource-page")
     }

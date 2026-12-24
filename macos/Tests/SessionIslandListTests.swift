@@ -625,6 +625,10 @@ private final class SessionIslandChatFixture: KiteCore, @unchecked Sendable {
     override func markSessionNotificationsRead(hostId: String, sessionId: String) async throws { lock.withLock { reads += 1 } }
     override func acknowledgeNotifications(readIds: [String], alertedIds: [String]) async throws { lock.withLock { reads += readIds.count } }
 
+    override func subscribeSwarm(hostId: String, sessionId: String, expanded: Bool) throws -> SwarmFeed? {
+        nil
+    }
+
     override func antigravitySwarm(hostId: String, sessionId: String, etag: String?, before: UInt32?) async throws -> SwarmSnapshotInfo {
         SwarmSnapshotInfo(status: .empty, etag: "", swarmId: "", title: "", conversationId: sessionId,
                           currentMember: "", headSeq: 0, finished: false, updatedMs: 0,

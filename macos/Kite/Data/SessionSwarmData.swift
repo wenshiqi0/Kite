@@ -209,6 +209,7 @@ struct SwarmBoardState {
 final class AntigravitySwarmLoader {
     enum Operation: Equatable { case poll, refresh, earlier }
     typealias Fetch = (WorkspaceSessionKey, String?, UInt32?) async throws -> SwarmSnapshotInfo
+    typealias Subscribe = (WorkspaceSessionKey, Bool) throws -> SwarmFeed?
 
     private(set) var board = SwarmBoardState()
     private(set) var loading: Operation?
@@ -225,6 +226,8 @@ final class AntigravitySwarmLoader {
     @ObservationIgnored private var access: Access?
     @ObservationIgnored private var request: Task<Void, Never>?
     @ObservationIgnored private var timer: Task<Void, Never>?
+    @ObservationIgnored private var subscription: Task<Void, Never>?
+    @ObservationIgnored private var feed: SwarmFeed?
     private let interval: Duration
     private let collapsedInterval: Duration
     private var expanded = true
@@ -235,21 +238,34 @@ final class AntigravitySwarmLoader {
     }
 
     func start(_ session: WorkspaceSessionKey, expanded: Bool = true,
-               canRead: @escaping () -> Bool, fetch: @escaping Fetch) {
+               canRead: @escaping () -> Bool, subscribe: Subscribe? = nil, fetch: @escaping Fetch) {
         if access?.session == session {
             guard self.expanded != expanded else { return }
-            self.expanded = expanded
-            if loading == nil {
-                if expanded { submit(.poll) } else { schedulePoll() }
+            if subscribe == nil {
+                self.expanded = expanded
+                if loading == nil {
+                    if expanded { submit(.poll) } else { schedulePoll() }
+                }
+                return
             }
-            return
         }
         stop()
         if lastSession != session { board = SwarmBoardState() }
         lastSession = session
         self.expanded = expanded
         access = Access(session: session, canRead: canRead, fetch: fetch)
-        submit(.poll)
+        if let subscribe, let feed = try? subscribe(session, expanded), let access {
+            self.feed = feed
+            subscription = Task { [weak self] in
+                defer { feed.cancelSubscription() }
+                while !Task.isCancelled, let snapshot = await feed.next() {
+                    guard !Task.isCancelled, self?.access?.id == access.id else { return }
+                    self?.board.applyLatest(snapshot)
+                }
+            }
+        } else {
+            submit(.poll)
+        }
     }
 
     func board(for session: WorkspaceSessionKey) -> SwarmBoardState {
@@ -258,10 +274,14 @@ final class AntigravitySwarmLoader {
 
     func stop() {
         access = nil
+        feed?.cancelSubscription()
+        feed = nil
         request?.cancel()
         timer?.cancel()
+        subscription?.cancel()
         request = nil
         timer = nil
+        subscription = nil
         loading = nil
         pending = nil
     }
@@ -319,7 +339,7 @@ final class AntigravitySwarmLoader {
     }
 
     private func schedulePoll() {
-        guard let access else { return }
+        guard subscription == nil, let access else { return }
         timer?.cancel()
         let cadence = expanded ? interval : collapsedInterval
         let delay = board.refreshFailed ? max(cadence, .seconds(8)) : cadence

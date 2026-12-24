@@ -560,6 +560,7 @@ impl ClientCore {
         lock(&self.state).selected = Some(host.to_owned());
         if let Some(old) = old {
             old.cancel_selected_history_source();
+            old.workspace_wake.notify_one();
         }
         self.publish();
         if runtime.connection().is_ok() {
@@ -870,6 +871,55 @@ impl ClientCore {
     pub fn recommend_session_host(&self) -> Option<String> {
         let state = lock(&self.state);
         recommended_session_host(&state.workspaces, Instant::now())
+    }
+
+    pub async fn refresh_session_host_recommendation(&self) -> Option<String> {
+        let now = Instant::now();
+        let stale = {
+            let state = lock(&self.state);
+            state
+                .workspaces
+                .iter()
+                .filter_map(|(host, state)| {
+                    if state.connection == ConnectionPhase::Connected
+                        && !state.providers.is_empty()
+                        && state.resources_observed_at.is_none_or(|at| {
+                            now.saturating_duration_since(at) > PLACEMENT_SAMPLE_MAX_AGE
+                        })
+                    {
+                        Some(host.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let stale = {
+            let runtimes = lock(&self.runtimes);
+            stale
+                .iter()
+                .filter_map(|host| runtimes.get(host).cloned())
+                .collect::<Vec<_>>()
+        };
+        let _ = dispatch(async move {
+            for batch in stale.chunks(4) {
+                let mut jobs = tokio::task::JoinSet::new();
+                for runtime in batch {
+                    let runtime = runtime.clone();
+                    jobs.spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            runtime.refresh_resource_summary(),
+                        )
+                        .await;
+                    });
+                }
+                while jobs.join_next().await.is_some() {}
+            }
+            Ok(())
+        })
+        .await;
+        self.recommend_session_host()
     }
     pub async fn resume_session(&self, host: String, id: String) -> Result<(), AppError> {
         self.runtime(&host)?.resume_session(id).await
@@ -1346,6 +1396,15 @@ impl ClientCore {
         self.runtime(&host)?.refresh_terminal_output(id).await
     }
 
+    pub fn subscribe_terminal_output(
+        &self,
+        host: String,
+        id: String,
+    ) -> Result<WorkspaceSubscription, AppError> {
+        let runtime = self.runtime(&host)?;
+        Ok(WorkspaceSubscription::new(runtime.watch_terminal(&id)?))
+    }
+
     pub async fn send_agent_key(
         &self,
         host: String,
@@ -1516,6 +1575,24 @@ impl ClientCore {
     }
     pub async fn refresh_host_resources(&self, host: String) -> Result<(), AppError> {
         self.runtime(&host)?.refresh_host_resources().await
+    }
+
+    pub fn subscribe_host_resources(
+        &self,
+        host: String,
+    ) -> Result<WorkspaceSubscription, AppError> {
+        let runtime = self.runtime(&host)?;
+        runtime.connection()?;
+        Ok(WorkspaceSubscription::new(runtime.watch_resources()))
+    }
+
+    pub fn subscribe_swarm(
+        &self,
+        host: String,
+        session: String,
+        expanded: bool,
+    ) -> Result<Option<SwarmSubscription>, AppError> {
+        self.runtime(&host)?.watch_swarm(session, expanded)
     }
     pub async fn refresh_skills(&self, id: String) -> Result<(), AppError> {
         self.selected()?.refresh_skills(id).await

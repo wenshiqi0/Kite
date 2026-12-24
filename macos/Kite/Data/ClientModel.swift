@@ -244,6 +244,13 @@ final class ClientModel {
     var pendingHostKey: HostKeyConfirmation? { snapshot?.pendingHostKey }
     var controlRoom: ControlRoomSummaryInfo? { snapshot?.controlRoom }
     func recommendSessionHost() -> String? { core?.recommendSessionHost() }
+
+    func refreshSessionHostRecommendation() async -> String? {
+        guard let core else { return nil }
+        let recommended = await core.refreshSessionHostRecommendation()
+        if let state = try? core.snapshot() { accept(state) }
+        return recommended
+    }
     func workspaceAccountUsage() async throws -> [HostAccountUsageInfo] {
         guard let core else { return [] }
         return try await core.workspaceAccountUsage()
@@ -681,12 +688,12 @@ final class ClientModel {
         draftContext = destination
     }
 
-    func refreshHostResources(hostId: String) async throws {
-        try await core?.refreshHostResources(hostId: hostId)
+    func subscribeHostResources(hostId: String) throws -> WorkspaceFeed? {
+        try core?.subscribeHostResources(hostId: hostId)
     }
 
-    func refreshTerminalOutput(hostId: String, agentId: String) async throws {
-        try await core?.refreshTerminalOutput(hostId: hostId, agentId: agentId)
+    func subscribeTerminalOutput(hostId: String, agentId: String) throws -> WorkspaceFeed? {
+        try core?.subscribeTerminalOutput(hostId: hostId, agentId: agentId)
     }
 
     /// Capture before the asynchronous hop; stale UI actions never reach a new target.
@@ -809,6 +816,10 @@ final class ClientModel {
             throw NSError(domain: "Kite", code: 1, userInfo: [NSLocalizedDescriptionKey: tr("chat_backend_unavailable")])
         }
         return try await core.antigravitySwarm(hostId: hostId, sessionId: sessionId, etag: etag, before: before)
+    }
+
+    func subscribeSwarm(hostId: String, sessionId: String, expanded: Bool) throws -> SwarmFeed? {
+        try core?.subscribeSwarm(hostId: hostId, sessionId: sessionId, expanded: expanded)
     }
 
     func inspectSwarmMember(hostId: String, sessionId: String, memberName: String) async throws -> SubagentInspectionInfo? {

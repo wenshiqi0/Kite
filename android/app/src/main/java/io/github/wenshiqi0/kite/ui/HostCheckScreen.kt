@@ -24,7 +24,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -40,15 +39,18 @@ internal fun HostEditorScreen(viewModel: HostCheckViewModel, onBack: () -> Unit)
     LaunchedEffect(hostId, connected, lifecycle) {
         if (!connected) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (true) {
+            try {
+                val subscription = viewModel.engine.core.subscribeHostResources(hostId)
                 try {
-                    viewModel.engine.core.refreshHostResources(hostId)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // A reconnect restores the view; the refresh button is also available.
+                    kotlinx.coroutines.awaitCancellation()
+                } finally {
+                    subscription.cancelSubscription()
+                    subscription.close()
                 }
-                delay(5_000)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A reconnect restores the subscription; the refresh button is also available.
             }
         }
     }

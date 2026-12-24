@@ -860,6 +860,11 @@ impl AppCore {
         }
         let core = self.clone();
         *lock(&self.notification_job) = Some(tokio::spawn(async move {
+            let retry_minimum = Duration::from_secs(1);
+            let mut retry = retry_minimum;
+            if connection.supports_workspace_watch {
+                core.notification_sync_wake.notified().await;
+            }
             loop {
                 if core.generation.load(Ordering::SeqCst) != generation
                     || connection.ssh.is_closed()
@@ -877,6 +882,7 @@ impl AppCore {
                         .map(|after| format!(" --after {}", composer::quote(after)))
                         .unwrap_or_default()
                 );
+                let mut more = false;
                 let result = async {
                     let output = connection.ssh.exec(&command, &[]).await?;
                     if output.exit_status != Some(0) {
@@ -892,6 +898,7 @@ impl AppCore {
                             "invalid notification page identity, ordering or limits".into(),
                         ));
                     }
+                    let has_next_page = page.more && after.as_deref() != Some(&page.cursor);
                     if core.generation.load(Ordering::SeqCst) != generation {
                         return Ok(Vec::new());
                     }
@@ -916,6 +923,7 @@ impl AppCore {
                             .map(AgentNotice::conversation)
                             .collect();
                         core.save_notifications(&next)?;
+                        more = has_next_page;
                         let unread = next.unread_count();
                         *inbox = next;
                         drop(inbox);
@@ -927,6 +935,7 @@ impl AppCore {
                     Ok::<_, AppError>(fresh)
                 }
                 .await;
+                let failed = result.is_err();
                 let (fresh, problem) = match result {
                     Ok(fresh) => (fresh, None),
                     Err(error) => (
@@ -942,7 +951,19 @@ impl AppCore {
                 {
                     core.update(|s| s.notification_problem = problem);
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                if connection.supports_workspace_watch {
+                    if failed {
+                        tokio::time::sleep(retry).await;
+                        retry = (retry * 2).min(Duration::from_secs(30));
+                    } else if !more {
+                        retry = retry_minimum;
+                        core.notification_sync_wake.notified().await;
+                    } else {
+                        retry = retry_minimum;
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
             }
         }));
     }

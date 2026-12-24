@@ -273,11 +273,12 @@ struct WorkspaceTerminalPage: View {
     @Environment(\.workspacePageActive) private var active
     @State private var sending = false
     @State private var failure: String?
+    @State private var subscription: WorkspaceFeed?
 
     var body: some View {
         let state = model.snapshot
         let matches = target.matches(state)
-        let pollingActive = active && target.canSend(in: state)
+        let observing = active && target.canSend(in: state)
         let output = matches && target.agent != nil ? state?.agentOutput ?? "" : ""
         let terminalShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         WorkspaceDetailPage(title: tr("terminal_output"), backEnabled: !sending, onBack: onBack) {
@@ -310,22 +311,19 @@ struct WorkspaceTerminalPage: View {
             }
             .padding(16)
         }
-        .task(id: pollingActive) {
-            guard pollingActive, let agent = target.agent else { return }
-            while !Task.isCancelled && active && target.canSend(in: model.snapshot) {
-                let started = ContinuousClock.now
-                do {
-                    try await model.refreshTerminalOutput(hostId: target.session.hostId, agentId: agent)
-                    failure = nil
-                } catch is CancellationError {
-                    return
-                } catch {
-                    failure = String(describing: error)
-                }
-                let remaining = Duration.seconds(2) - started.duration(to: .now)
-                let delay = remaining > .milliseconds(500) ? remaining : .milliseconds(500)
-                do { try await Task.sleep(for: delay) } catch { return }
+        .onChange(of: observing ? target.agent : nil, initial: true) { _, agent in
+            subscription?.cancelSubscription()
+            subscription = nil
+            guard let agent else { return }
+            do {
+                subscription = try model.subscribeTerminalOutput(hostId: target.session.hostId, agentId: agent)
+            } catch {
+                failure = String(describing: error)
             }
+        }
+        .onDisappear {
+            subscription?.cancelSubscription()
+            subscription = nil
         }
     }
 

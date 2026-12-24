@@ -298,6 +298,31 @@ impl AppCore {
     }
 
     pub(super) async fn refresh_session_activity(&self, c: &Connected, generation: u64) {
+        // One batch covers questions in every session, including archived running
+        // sessions and sessions which this phone has never opened.
+        let command = composer::helper_command(&format!(
+            "session-facts --terminal-path {}",
+            composer::quote(c.terminal_path_arg())
+        ));
+        let facts = match tokio::time::timeout(
+            Duration::from_secs(15),
+            composer::read_compressed_json(&c.ssh, &command, 4 * 1024 * 1024),
+        )
+        .await
+        {
+            Ok(Ok(output)) => serde_json::from_slice(&output).ok(),
+            _ => None,
+        };
+        self.apply_session_activity(c, generation, facts.as_ref())
+            .await;
+    }
+
+    pub(super) async fn apply_session_activity(
+        &self,
+        c: &Connected,
+        generation: u64,
+        observed: Option<&serde_json::Value>,
+    ) {
         #[derive(Deserialize)]
         struct Facts {
             facts: Vec<Fact>,
@@ -312,21 +337,10 @@ impl AppCore {
             #[serde(default)]
             git_workspace: Option<kite_agent::sessions::GitWorkspace>,
         }
-        // One batch covers questions in every session, including archived running
-        // sessions and sessions which this phone has never opened.
-        let command = composer::helper_command(&format!(
-            "session-facts --terminal-path {}",
-            composer::quote(c.terminal_path_arg())
-        ));
-        let facts = match tokio::time::timeout(
-            Duration::from_secs(15),
-            composer::read_compressed_json(&c.ssh, &command, 4 * 1024 * 1024),
-        )
-        .await
-        {
-            Ok(Ok(output)) => serde_json::from_slice::<Facts>(&output).ok(),
-            _ => None,
-        };
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let facts = observed.and_then(|value| Facts::deserialize(value).ok());
         let snapshot = self.snapshot();
         let mut clients = self.chat_clients.lock().await;
         let mut retired = self.prune_closed_chat_clients(&mut clients);
@@ -1070,6 +1084,7 @@ impl AppCore {
     pub(super) fn restart_history_source(&self, generation: u64) {
         self.cancel_selected_history_source();
         self.ensure_history_source(generation);
+        self.workspace_wake.notify_one();
     }
     /// History must not wait behind model discovery, terminal reads or quota RPCs.
     pub(super) fn ensure_history_source(&self, generation: u64) {
@@ -1115,6 +1130,12 @@ impl AppCore {
                         && core.selected().as_ref() == Some(&key)
                     {
                         core.report(&error);
+                    }
+                    if connection.supports_workspace_watch {
+                        drop(core);
+                        wake.notified().await;
+                        tokio::time::sleep_until(started + Duration::from_secs(2)).await;
+                        continue;
                     }
                     let needs_quick_refresh = core
                         .read_live(&key, LiveSession::needs_quick_history)

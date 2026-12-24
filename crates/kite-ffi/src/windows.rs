@@ -439,7 +439,7 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
                 value(snapshot)
             };
         }
-        RecommendSessionHost {} => return value(core.recommend_session_host()),
+        RecommendSessionHost {} => return value(core.refresh_session_host_recommendation().await),
         Conversation { context, revision } => {
             return value(core.conversation_since(context, revision));
         }

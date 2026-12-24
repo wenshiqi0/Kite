@@ -4,6 +4,7 @@ use russh::keys::PrivateKey;
 use russh::server::{self, Auth, Msg, Session as ServerSession};
 use russh::{Channel, ChannelId};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use tokio::net::TcpListener;
 
 struct Secrets {
@@ -57,6 +58,7 @@ enum PeerMode {
     NoHerdr,
     SessionHandoff,
     FutureProvider,
+    WorkspacePush,
 }
 struct Peer {
     mode: PeerMode,
@@ -73,6 +75,9 @@ struct Peer {
     worktree_remove_channels: BTreeSet<ChannelId>,
     catalog_write_channels: BTreeSet<ChannelId>,
     probe_channels: BTreeSet<ChannelId>,
+    workspace_channels: BTreeSet<ChannelId>,
+    workspace_interests: Arc<Mutex<Vec<Value>>>,
+    notification_responses: Arc<Mutex<VecDeque<(u32, Value)>>>,
     reject_auth: bool,
     blocked_catalog: Arc<AtomicBool>,
 }
@@ -113,7 +118,10 @@ impl server::Handler for Peer {
                 "workspace.create",
                 "turn/start",
             ],
-            PeerMode::HerdrCore | PeerMode::NoHerdr | PeerMode::FutureProvider => &[
+            PeerMode::HerdrCore
+            | PeerMode::NoHerdr
+            | PeerMode::FutureProvider
+            | PeerMode::WorkspacePush => &[
                 "session-open",
                 "agent.start",
                 "workspace.create",
@@ -126,6 +134,38 @@ impl server::Handler for Peer {
             "recovery replayed work: {command}"
         );
         session.channel_success(channel)?;
+        if self.mode == PeerMode::WorkspacePush && command.contains("catalog-watch") {
+            use std::io::Write;
+            assert!(command.contains("--terminal-path"));
+            self.workspace_channels.insert(channel);
+            self.pending.insert(channel, Vec::new());
+            let frames = [
+                json!({
+                    "stamp": "a".repeat(64), "revision": 1, "now_ms": 2,
+                    "changed": self.catalog["sessions"],
+                }),
+                json!({"workspace":{"topic":"inventory","value":{"terminal":[],"agents":[],"providers":[]}}}),
+                json!({"workspace":{"topic":"facts","value":{"changed":[{
+                    "session_id": "a".repeat(32), "thread": "", "controls": "", "controls_known": false,
+                    "interaction": null, "git_workspace": {
+                        "repo_name": "Kite", "repo_root": "/home/fixture/workspace/Kite",
+                        "branch": "pushed", "linked": true, "write_locked": false
+                    }
+                }],"removed":[]}}}),
+                json!({"workspace":{"topic":"notifications","value":"1"}}),
+                json!({"workspace":{"topic":"admission","value":crate::resources::HostResources::default()}}),
+            ];
+            for frame in frames {
+                let mut gzip =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gzip.write_all(frame.to_string().as_bytes()).unwrap();
+                let bytes = gzip.finish().unwrap();
+                let mut wire = (bytes.len() as u32).to_be_bytes().to_vec();
+                wire.extend_from_slice(&bytes);
+                session.data(channel, wire)?;
+            }
+            return Ok(());
+        }
         if command.contains("catalog-read") && self.blocked_catalog.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -176,12 +216,14 @@ impl server::Handler for Peer {
                     "terminalBackend": "herdr_core", "terminalBridgeApi": 2
                 })
                 .to_string(),
-                PeerMode::NoHerdr | PeerMode::FutureProvider => json!({
+                PeerMode::NoHerdr | PeerMode::FutureProvider | PeerMode::WorkspacePush => json!({
                     "api": 1,
                     "backendProtocol": 6,
                     "harnessApi": 2,
                     "worktreeApi": 1,
                     "terminalBackend": "none", "terminalBridgeApi": 2,
+                    "catalogWatchApi": u8::from(self.mode == PeerMode::WorkspacePush),
+                    "workspaceWatchApi": u8::from(self.mode == PeerMode::WorkspacePush),
                     "configurationApi": 2,
                     "configuration": {
                         "terminal": { "executable": null },
@@ -474,7 +516,14 @@ impl server::Handler for Peer {
             })
             .to_string()
         } else if command.contains("notifications") {
-            json!({"version":1,"node_id":"fixture","cursor":"","events":[]}).to_string()
+            if let Some((status, value)) = lock(&self.notification_responses).pop_front() {
+                return finish_status(session, channel, status, value.to_string().into_bytes());
+            }
+            if self.mode == PeerMode::WorkspacePush {
+                json!({"node_id":"fixture","cursor":"fixture:0","reset":false,"more":false,"events":[]}).to_string()
+            } else {
+                json!({"version":1,"node_id":"fixture","cursor":"","events":[]}).to_string()
+            }
         } else {
             "{}".into()
         };
@@ -490,6 +539,13 @@ impl server::Handler for Peer {
             return Ok(());
         };
         buffer.extend_from_slice(bytes);
+        if self.workspace_channels.contains(&channel) {
+            while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<_> = buffer.drain(..=end).collect();
+                lock(&self.workspace_interests).push(serde_json::from_slice(&line).unwrap());
+            }
+            return Ok(());
+        }
         if self.probe_channels.contains(&channel) {
             let script = String::from_utf8_lossy(buffer).to_string();
             if !script.contains("exit 127") {
@@ -640,6 +696,8 @@ pub(super) struct Fixture {
     worktree_requests: Arc<Mutex<Vec<Value>>>,
     connections: Arc<AtomicU64>,
     blocked_catalog: Arc<AtomicBool>,
+    workspace_interests: Arc<Mutex<Vec<Value>>>,
+    notification_responses: Arc<Mutex<VecDeque<(u32, Value)>>>,
 }
 impl Fixture {
     pub(super) async fn new(reject_auth: bool) -> Self {
@@ -666,6 +724,15 @@ impl Fixture {
             1,
         );
         let mut sessions = vec![record];
+        if mode == PeerMode::WorkspacePush {
+            sessions.push(kite_agent::sessions::Record::draft(
+                "b".repeat(32),
+                "antigravity".into(),
+                "Second conversation".into(),
+                None,
+                1,
+            ));
+        }
         if mode == PeerMode::FutureProvider {
             sessions.push(kite_agent::sessions::Record::draft(
                 "f".repeat(32),
@@ -691,6 +758,10 @@ impl Fixture {
         let server_catalog = catalog.clone();
         let blocked_catalog = Arc::new(AtomicBool::new(false));
         let server_block = blocked_catalog.clone();
+        let workspace_interests = Arc::new(Mutex::new(Vec::new()));
+        let notification_responses = Arc::new(Mutex::new(VecDeque::new()));
+        let server_interests = workspace_interests.clone();
+        let server_notices = notification_responses.clone();
         let listener = tokio::spawn(async move {
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
@@ -710,6 +781,9 @@ impl Fixture {
                     worktree_remove_channels: BTreeSet::new(),
                     catalog_write_channels: BTreeSet::new(),
                     probe_channels: BTreeSet::new(),
+                    workspace_channels: BTreeSet::new(),
+                    workspace_interests: server_interests.clone(),
+                    notification_responses: server_notices.clone(),
                     reject_auth,
                     blocked_catalog: server_block.clone(),
                 };
@@ -742,7 +816,8 @@ impl Fixture {
                         PeerMode::HerdrCore
                         | PeerMode::NoHerdr
                         | PeerMode::SessionHandoff
-                        | PeerMode::FutureProvider => None,
+                        | PeerMode::FutureProvider
+                        | PeerMode::WorkspacePush => None,
                     },
                     stream_host: None,
                     sunshine_port: 47989,
@@ -768,12 +843,158 @@ impl Fixture {
             worktree_requests,
             connections,
             blocked_catalog,
+            workspace_interests,
+            notification_responses,
         }
     }
     pub(super) async fn stop(&self) {
         self.core.disconnect().await.unwrap();
         self.listener.abort();
     }
+}
+
+#[tokio::test]
+async fn connected_workspace_uses_push_updates_without_periodic_ssh_reads() {
+    let f = Fixture::with_mode(false, PeerMode::WorkspacePush).await;
+    f.core.restore_connection().await.unwrap();
+    until(|| {
+        f.core.snapshot().sessions.iter().any(|session| {
+            session
+                .git_workspace
+                .as_ref()
+                .is_some_and(|git| git.branch == "pushed")
+        }) && f.core.snapshot().host_resources.is_some()
+    })
+    .await;
+    // Allow the initial inbox cursor to be read before counting the steady state.
+    until(|| {
+        lock(&f.seen)
+            .iter()
+            .any(|command| command.contains("notifications"))
+    })
+    .await;
+    let connected = lock(&f.seen).clone();
+    assert!(
+        connected
+            .iter()
+            .any(|command| command.contains("catalog-watch"))
+    );
+    assert!(
+        !connected
+            .iter()
+            .any(|command| command.contains("session-facts"))
+    );
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let after = lock(&f.seen).clone();
+    assert_eq!(&after[connected.len()..], &[] as &[String]);
+    assert_eq!(f.core.snapshot().connection, ConnectionPhase::Connected);
+    // Selection can change locally while every host topic is still silent.
+    let next = "b".repeat(32);
+    f.core
+        .select(Some(ConversationKey::new("host", &next)), |_| {});
+    until(|| {
+        lock(&f.workspace_interests)
+            .last()
+            .and_then(|interest| interest["history"].as_str())
+            == Some(next.as_str())
+    })
+    .await;
+
+    let resources = WorkspaceSubscription::new(f.core.watch_resources());
+    until(|| {
+        lock(&f.workspace_interests)
+            .last()
+            .is_some_and(|interest| interest["resources"] == true)
+    })
+    .await;
+    resources.cancel_subscription();
+    until(|| {
+        lock(&f.workspace_interests)
+            .last()
+            .is_some_and(|interest| interest["resources"] == false)
+    })
+    .await;
+
+    let feed = Arc::new(f.core.watch_swarm(next, true).unwrap().unwrap());
+    let reader = {
+        let feed = feed.clone();
+        tokio::spawn(async move { feed.next().await })
+    };
+    until(|| {
+        lock(&f.workspace_interests)
+            .last()
+            .is_some_and(|interest| interest["swarm"].is_object())
+    })
+    .await;
+    assert!(!reader.is_finished());
+    feed.close();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    until(|| {
+        lock(&f.workspace_interests)
+            .last()
+            .is_some_and(|interest| interest["swarm"].is_null())
+    })
+    .await;
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn notification_push_retries_reads_and_uncommitted_pages_without_another_signal() {
+    let f = Fixture::with_mode(false, PeerMode::WorkspacePush).await;
+    let inbox_file = f.directory.path().join("notifications.json");
+    let requests = || {
+        lock(&f.seen)
+            .iter()
+            .filter(|cmd| cmd.contains("notifications"))
+            .count()
+    };
+    let page = |sequence: u64, more: bool| {
+        json!({
+            "node_id": "fixture", "cursor": format!("fixture:{sequence}"), "reset": false, "more": more,
+            "events": [{
+                "id": format!("{sequence:064x}"), "sequence": sequence, "created_ms": 1,
+                "session_id": "a".repeat(32), "title": "Original conversation",
+                "kind": "completed", "source": "fixture"
+            }]
+        })
+    };
+    f.core.restore_connection().await.unwrap();
+    until(|| inbox_file.exists()).await;
+    let before = requests();
+    lock(&f.notification_responses).extend([(1, json!({})), (0, page(1, false))]);
+    f.core.notification_sync_wake.notify_one();
+    until(|| f.core.snapshot().notification_problem.is_some() && requests() > before).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(requests(), before + 1);
+    until(|| f.core.notifications().len() == 1 && f.core.snapshot().notification_problem.is_none())
+        .await;
+
+    let backup = f.directory.path().join("inbox-backup");
+    std::fs::rename(&inbox_file, &backup).unwrap();
+    std::fs::create_dir(&inbox_file).unwrap();
+    let before = requests();
+    lock(&f.notification_responses).extend([
+        (0, page(2, true)),
+        (0, page(2, true)),
+        (0, page(3, false)),
+    ]);
+    f.core.notification_sync_wake.notify_one();
+    until(|| f.core.snapshot().notification_problem.is_some() && requests() > before).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(requests(), before + 1);
+    assert_eq!(f.core.notifications().len(), 1);
+    std::fs::remove_dir(&inbox_file).unwrap();
+    std::fs::rename(backup, inbox_file).unwrap();
+    until(|| f.core.notifications().len() == 3 && f.core.snapshot().notification_problem.is_none())
+        .await;
+    assert_eq!(requests(), before + 3);
+    f.stop().await;
 }
 
 #[tokio::test]
@@ -1395,6 +1616,9 @@ async fn spawn_handoff_peer(
                 worktree_remove_channels: BTreeSet::new(),
                 catalog_write_channels: BTreeSet::new(),
                 probe_channels: BTreeSet::new(),
+                workspace_channels: BTreeSet::new(),
+                workspace_interests: Arc::new(Mutex::new(Vec::new())),
+                notification_responses: Arc::new(Mutex::new(VecDeque::new())),
                 reject_auth: false,
                 blocked_catalog: blocked_catalog.clone(),
             };
