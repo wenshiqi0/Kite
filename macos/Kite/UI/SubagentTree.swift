@@ -62,7 +62,6 @@ struct WorkflowStageSummaryView: View {
                         .padding(.vertical, 2)
                         .background(pill.tone.capsule, in: Capsule())
                         .lineLimit(1)
-                        .accessibilityIdentifier("workflow-stage-\(pill.id)")
                 }
             }
         }
