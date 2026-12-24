@@ -62,8 +62,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix cmake ninja-build
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          # Pin 1.100.1 until Rust 1.101.0+ *-windows-gnu native TLS works in MinGW-linked cdylibs under .NET P/Invoke.
+          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt --target x86_64-pc-windows-gnu
+          rustup default 1.100.1
           curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14"
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
@@ -73,7 +74,7 @@ jobs:
             ~/.cargo/git
             target
             windows/build/native
-          key: windows-client-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'windows/native/CMakeLists.txt') }}
+          key: windows-client-${{ runner.os }}-1.100.1-${{ hashFiles('Cargo.lock', 'windows/native/CMakeLists.txt') }}
       - name: Check shared client behavior
         run: |
           python3 -m unittest discover -s windows/Tests -p 'test_*.py'
