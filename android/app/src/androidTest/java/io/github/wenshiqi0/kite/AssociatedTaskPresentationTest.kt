@@ -321,7 +321,11 @@ class AssociatedTaskPresentationTest {
         val titleBounds = bounds(text = title)
         assertTrue("Title keeps usable width: $titleBounds", titleBounds.width() / density >= 130f)
         val button = actionNode(requireNotNull(find(description = "打开关联任务")), AccessibilityNodeInfo.ACTION_CLICK)
-        if (Build.VERSION.SDK_INT >= 30) assertEquals("2 个运行中", button.stateDescription?.toString())
+        if (Build.VERSION.SDK_INT >= 30) {
+            assertEquals("2 个运行中", button.stateDescription?.toString())
+            val swarmButton = actionNode(requireNotNull(find(description = "打开 Swarm 编排面板")), AccessibilityNodeInfo.ACTION_CLICK)
+            assertEquals("1 个运行中 · 需要关注", swarmButton.stateDescription?.toString())
+        }
         assertTrue(Rect().also(button::getBoundsInScreen).height() / density >= 47f)
         assertTrue(titleBounds.right <= bounds(description = "打开关联任务").left)
         assertNull(find(text = "关联任务 · 4"))
@@ -347,8 +351,21 @@ class AssociatedTaskPresentationTest {
         waitFor("Delegated task keeps its takeover route") { find(text = "打开并接管子会话") != null }
         click(description = "关闭")
         waitFor("Inspector returns to the list") { find(text = "打开并接管子会话") == null && find(text = "External worker") != null }
+        val partial = session.copy(
+            subagents = listOf(native.last().copy(status = "blocked")),
+            subagentsError = true,
+            workflowSummary = WorkflowStageSummaryInfo(
+                total = 1u, running = 0u, waitingApproval = 1u, waitingQuestion = 0u, completed = 0u, failed = 0u,
+            ),
+        )
+        main { display.value = saved.copy(sessions = listOf(partial)) }
+        waitFor("A native read failure leaves the delegated approval stage visible") {
+            find(text = "暂时无法更新关联任务状态") != null && find(text = "待审批 1") != null && find(text = "External worker") != null
+        }
+        screenshot("chat-associated-tasks-partial.png")
         test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
         waitFor("System back returns to chat") { find(description = "打开关联任务") != null && find(text = "External worker") == null }
+        main { display.value = saved.copy(sessions = listOf(session)) }
         click(description = "打开 Swarm 编排面板")
         waitFor("Only native Codex threads are counted") {
             find(text = "3 个子代理 · 1 运行中 · 1 已完成") != null && find(text = "蜂巢视图") != null

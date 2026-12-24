@@ -62,6 +62,7 @@ struct WorkflowStageSummaryView: View {
                         .padding(.vertical, 2)
                         .background(pill.tone.capsule, in: Capsule())
                         .lineLimit(1)
+                        .accessibilityIdentifier("workflow-stage-\(pill.id)")
                 }
             }
         }
@@ -390,13 +391,9 @@ struct AssociatedTaskPage: View {
     }
 
     private func taskList(_ group: AssociatedTasks) -> some View {
-        let summary = group.workflowSummary.flatMap { summary in
-            !group.failed && Int(summary.total) == group.tasks.count && Int(summary.running) == group.activeCount
-                ? summary : nil
-        }
-        return ScrollView {
+        ScrollView {
             LazyVStack(alignment: .leading, spacing: 8) {
-                SubagentTreeHeaderLabel(count: group.tasks.count, workflowSummary: summary)
+                SubagentTreeHeaderLabel(count: group.tasks.count, workflowSummary: group.workflowSummary)
                 if group.failed {
                     Text(tr("subagents_unavailable"))
                         .font(.caption)

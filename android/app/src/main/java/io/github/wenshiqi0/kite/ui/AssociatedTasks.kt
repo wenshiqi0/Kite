@@ -140,9 +140,8 @@ internal fun AssociatedTaskPanel(
     workflowSummary: WorkflowStageSummaryInfo? = null,
 ) {
     val running = tasks.activeCount > 0
-    val stages = workflowStagePills(workflowSummary?.takeIf {
-        !tasks.failed && it.total.toInt() == tasks.rows.size && it.running.toInt() == tasks.activeCount
-    })
+    // Core projects delegated stages even when the native worker list is unavailable.
+    val stages = workflowStagePills(workflowSummary)
     Column(
         modifier.fillMaxSize().background(KiteColors.Surface)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),

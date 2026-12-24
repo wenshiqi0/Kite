@@ -269,6 +269,24 @@ final class WorkspaceManagementTests: XCTestCase {
         XCTAssertEqual(model.draft, "分栏时也保留这条草稿。")
         try attachSnapshot(view, name: "workspace-chat-tasks-split")
 
+        state.revision += 1
+        state.sessions[0].subagents = [
+            SubagentInfo(id: "delegated/fixture-two/review", parentId: "shared", name: "远端审核", task: "检查交互",
+                         status: "blocked", updatedMs: 3, hostId: "fixture-two", sessionId: "review",
+                         provider: "claude", connected: true)
+        ]
+        state.sessions[0].subagentsError = true
+        state.sessions[0].workflowSummary = WorkflowStageSummaryInfo(
+            total: 1, running: 0, waitingApproval: 1, waitingQuestion: 0, completed: 0, failed: 0
+        )
+        state.hostConnections[0].sessions = state.sessions
+        model.accept(state)
+        try await wait(for: "delegated approval stage after a native task read failure") {
+            view.layoutSubtreeIfNeeded()
+            return self.accessibilityElement("workflow-stage-waitingApproval", in: view) != nil
+        }
+        try attachSnapshot(view, name: "workspace-chat-tasks-partial")
+
         try toggleTasks(in: view, window: window)
         try await wait(for: "ordinary width restored") { controls.preferredContentSize.width == nil }
         XCTAssertTrue(model.isViewingConversation)

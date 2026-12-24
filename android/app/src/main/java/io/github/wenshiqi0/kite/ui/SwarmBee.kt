@@ -377,6 +377,15 @@ internal fun SwarmBeeSprite(
     }
 }
 
+internal fun orchestrationBadgeText(activeCount: Int, hasAlert: Boolean): String? {
+    val count = when {
+        activeCount > 99 -> "99+"
+        activeCount > 0 -> activeCount.toString()
+        else -> ""
+    }
+    return (count + if (hasAlert) "!" else "").ifEmpty { null }
+}
+
 /**
  * Keep the touch target and the title width stable as the number of workers changes.
  */
@@ -403,11 +412,11 @@ internal fun OrchestrationEntryButton(
         active -> KiteColors.Line
         else -> Color.Transparent
     }
-    val description = when {
-        activeCount > 0 -> stringResource(R.string.associated_tasks_active, activeCount)
-        hasAlert -> stringResource(R.string.swarm_alerts_title)
-        else -> null
-    }
+    val badge = orchestrationBadgeText(activeCount, hasAlert)
+    val description = listOfNotNull(
+        if (activeCount > 0) stringResource(R.string.associated_tasks_active, activeCount) else null,
+        if (hasAlert) stringResource(R.string.swarm_alerts_title) else null,
+    ).joinToString(" · ")
     Box(
         modifier = modifier
             .size(48.dp)
@@ -416,7 +425,7 @@ internal fun OrchestrationEntryButton(
             // Expose one button with a live count, not separate nodes for its label and badge.
             .clearAndSetSemantics {
                 contentDescription = contentDesc
-                if (description != null) stateDescription = description
+                if (description.isNotEmpty()) stateDescription = description
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -428,7 +437,7 @@ internal fun OrchestrationEntryButton(
         ) {
             icon()
         }
-        if (activeCount > 0 || hasAlert) {
+        if (badge != null) {
             Box(
                 Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 1.dp)
                     .widthIn(min = 16.dp)
@@ -437,11 +446,7 @@ internal fun OrchestrationEntryButton(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = when {
-                        activeCount > 99 -> "99+"
-                        activeCount > 0 -> activeCount.toString()
-                        else -> "!"
-                    },
+                    text = badge,
                     color = if (hasAlert) KiteColors.OnWarning else KiteColors.OnAccent,
                     fontSize = 9.sp,
                     lineHeight = 12.sp,

@@ -7,6 +7,7 @@ import io.github.wenshiqi0.kite.core.SwarmSnapshotInfo
 import io.github.wenshiqi0.kite.core.SwarmStatusInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -64,6 +65,15 @@ class SwarmPresentationTest {
         assertTrue(finished.hasContent)
         assertFalse(AssociatedTaskList(emptyList(), false, true).hasContent)
         assertTrue(AssociatedTaskList(emptyList(), true, true).hasContent)
+    }
+
+    @Test
+    fun swarmBadgeShowsBothActivityAndAlerts() {
+        assertNull(orchestrationBadgeText(0, false))
+        assertEquals("!", orchestrationBadgeText(0, true))
+        assertEquals("2", orchestrationBadgeText(2, false))
+        assertEquals("2!", orchestrationBadgeText(2, true))
+        assertEquals("99+!", orchestrationBadgeText(102, true))
     }
 
     private fun msg(
