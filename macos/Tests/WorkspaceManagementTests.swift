@@ -569,6 +569,10 @@ private final class WorkspaceManagementFixtureCore: KiteCore, @unchecked Sendabl
         }
     }
 
+    override func refreshSessionHostRecommendation() async -> String? {
+        recommendSessionHost()
+    }
+
     override func listWorktrees(hostId: String) async throws -> WorktreeInventoryInfo {
         WorktreeInventoryInfo(hostId: hostId, roots: [], repos: [])
     }

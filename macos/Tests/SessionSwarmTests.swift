@@ -567,6 +567,10 @@ private final class SwarmFixtureCore: KiteCore, @unchecked Sendable {
         ConversationDeltaInfo(context: context, revision: revision, reset: false, edits: [])
     }
 
+    override func subscribeSwarm(hostId: String, sessionId: String, expanded: Bool) throws -> SwarmFeed? {
+        nil
+    }
+
     override func antigravitySwarm(hostId: String, sessionId: String, etag: String?, before: UInt32?) async throws -> SwarmSnapshotInfo {
         XCTAssertEqual(WorkspaceSessionKey(hostId: hostId, sessionId: sessionId), Self.key)
         XCTAssertNil(before)
