@@ -32,20 +32,11 @@ struct PanelCardSurface: ViewModifier {
 }
 
 struct PanelSessionMetadata: View {
-    let provider: String
     let host: String
     var preview: String? = nil
 
     var body: some View {
         HStack(spacing: 4) {
-            if !provider.isEmpty {
-                Text(HarnessIcon.name(for: provider))
-                    .fontWeight(.medium)
-                    .foregroundStyle(KitePalette.muted)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                if !host.isEmpty { separator }
-            }
             if !host.isEmpty {
                 Text(host)
                     .foregroundStyle(KitePalette.muted)
@@ -53,7 +44,7 @@ struct PanelSessionMetadata: View {
                     .layoutPriority(1)
             }
             if let preview, !preview.isEmpty {
-                if !provider.isEmpty || !host.isEmpty { separator }
+                if !host.isEmpty { separator }
                 Text(preview).foregroundStyle(KitePalette.mutedPreview)
             }
         }
@@ -95,13 +86,11 @@ struct SessionIslandRow: View {
     let model: ClientModel
     let row: SessionIslandSession
     let selected: Bool
-    let searching: Bool
     let canHandoff: Bool
     let open: () -> Void
     let handoff: () -> Void
     let archive: () -> Void
     let delete: () -> Void
-    let inspect: (String?) -> Void
     var keyboardFocused = false
     var managesRowFocus = false
     @FocusState private var rowFocused: Bool
@@ -110,46 +99,25 @@ struct SessionIslandRow: View {
     private var connected: Bool { row.connection == .connected }
     private var title: String { session.title.isEmpty ? tr("untitled_session") : session.title }
     private var hasDetails: Bool { session.gitWorkspace != nil || session.handoffOrigin != nil }
-    private var hasSubagents: Bool { !session.subagents.isEmpty || session.subagentsError }
-    private var hasSecondaryContent: Bool { hasDetails || hasSubagents }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            rowButton
-                .disabled(model.busy)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("workspace-session-\(row.id.hostId)-\(row.id.sessionId)")
-                .contextMenu {
-                    if !session.subagents.isEmpty || session.subagentsError {
-                        Button(tr("associated_tasks_title")) { inspect(nil) }
-                    }
-                    Button(tr("session_handoff_action"), action: handoff)
-                        .disabled(!connected || !canHandoff || session.archived)
-                    Divider()
-                    Button(tr(session.archived ? "restore_session" : "archive_session"), action: archive)
-                        .disabled(!connected || model.busy)
-                    Button(tr("delete_session"), role: .destructive, action: delete)
-                        .disabled(!connected || model.busy)
-                }
-            if hasSubagents {
-                SubagentTree(
-                    model: model,
-                    agents: session.subagents,
-                    failed: session.subagentsError,
-                    connected: connected,
-                    workflowSummary: session.workflowSummary,
-                    searching: searching,
-                    inspect: { inspect($0) }
-                )
-                .padding(.leading, 52)
-                .padding(.trailing, 12)
-                .padding(.bottom, 4)
+        rowButton
+            .disabled(model.busy)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier("workspace-session-\(row.id.hostId)-\(row.id.sessionId)")
+            .contextMenu {
+                Button(tr("session_handoff_action"), action: handoff)
+                    .disabled(!connected || !canHandoff || session.archived)
+                Divider()
+                Button(tr(session.archived ? "restore_session" : "archive_session"), action: archive)
+                    .disabled(!connected || model.busy)
+                Button(tr("delete_session"), role: .destructive, action: delete)
+                    .disabled(!connected || model.busy)
             }
-        }
-        .modifier(PanelCardSurface(
-            selected: selected,
-            keyboardFocused: keyboardFocused || (!managesRowFocus && rowFocused)
-        ))
+            .modifier(PanelCardSurface(
+                selected: selected,
+                keyboardFocused: keyboardFocused || (!managesRowFocus && rowFocused)
+            ))
     }
 
     @ViewBuilder
@@ -174,8 +142,8 @@ struct SessionIslandRow: View {
 
     private var face: some View {
         HStack(spacing: 10) {
-            HarnessIcon(provider: session.provider, size: 30)
-                .accessibilityHidden(true)
+            HarnessIcon(provider: session.provider, size: 30, decorative: false)
+                .help(HarnessIcon.name(for: session.provider))
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(title)
@@ -197,7 +165,7 @@ struct SessionIslandRow: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    PanelSessionMetadata(provider: session.provider, host: model.displayName(for: row.host), preview: session.preview)
+                    PanelSessionMetadata(host: model.displayName(for: row.host), preview: session.preview)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     PanelRelativeTime(timestamp: session.updatedMs)
                 }
@@ -205,9 +173,9 @@ struct SessionIslandRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 12)
-        .padding(.top, hasSecondaryContent ? 9 : 8)
-        .padding(.bottom, hasDetails ? 4 : (hasSubagents ? 2 : 8))
-        .frame(maxWidth: .infinity, minHeight: hasSecondaryContent ? 46 : 59, alignment: .leading)
+        .padding(.top, hasDetails ? 9 : 8)
+        .padding(.bottom, hasDetails ? 4 : 8)
+        .frame(maxWidth: .infinity, minHeight: hasDetails ? 46 : 59, alignment: .leading)
         .contentShape(Rectangle())
     }
 
@@ -230,7 +198,7 @@ struct SessionIslandRow: View {
             }
             .padding(.leading, 52)
             .padding(.trailing, 12)
-            .padding(.bottom, hasSubagents ? 2 : 8)
+            .padding(.bottom, 8)
         }
     }
 

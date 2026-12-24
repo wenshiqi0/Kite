@@ -108,6 +108,28 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     }
     val isAntigravitySession = swarmProvider == "antigravity"
     val connected = state?.connection == ConnectionStatus.CONNECTED
+    val tasks = currentSession?.takeIf { !vm.creatingAgent && state.selectedHost != null }?.let { session ->
+        remember(session.subagents, session.subagentsError, connected) {
+            AssociatedTaskList(session.subagents, session.subagentsError, connected).takeIf { it.hasContent }
+        }
+    }
+    // Keep the destination during the closing slide. A session change resets both the
+    // destination and the open state, without restarting the Antigravity board watcher.
+    var panel by remember(state?.selectedHost, currentSession?.id, currentSession?.provider, vm.creatingAgent) {
+        mutableStateOf<ChatPanel?>(null)
+    }
+    var panelOpen by remember(state?.selectedHost, currentSession?.id, currentSession?.provider, vm.creatingAgent) {
+        mutableStateOf(false)
+    }
+    val destination = panel ?: if (tasks != null) ChatPanel.Tasks else ChatPanel.Swarm
+    val openPanel = destination.takeIf { panelOpen }
+    val swarmOpen = openPanel == ChatPanel.Swarm
+    LaunchedEffect(tasks != null) {
+        if (tasks == null && panel == ChatPanel.Tasks) {
+            panelOpen = false
+            panel = null
+        }
+    }
     val codexSwarm = if (swarmProvider == "codex" && currentSession != null) {
         remember(currentSession.subagents, currentSession.subagentsError, connected) {
             codexSwarmPresentation(currentSession.subagents, currentSession.subagentsError, connected)
@@ -164,7 +186,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     LaunchedEffect(state?.selectedHost, currentSession?.id, swarmProvider) {
         // Only Antigravity owns a polled board. Codex follows the existing session snapshot.
         val boardKey = if (isAntigravitySession) "${state?.selectedHost}/${currentSession?.id}" else null
-        vm.resetSwarmContext(boardKey, closePanel = true)
+        vm.resetSwarmContext(boardKey)
     }
     var skillPicker by remember(state?.selectedHost, state?.selectedSession, state?.selectedAgent) { mutableStateOf(false) }
     if (skillPicker && agent != null && state != null) SkillPicker(
@@ -279,7 +301,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         currentSession?.id,
         isAntigravitySession,
         state?.connection,
-        vm.swarmPanelOpen,
+        swarmOpen,
         hideChrome,
     ) {
         val hostId = state?.selectedHost ?: return@LaunchedEffect
@@ -287,7 +309,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         if (!isAntigravitySession || state.connection != ConnectionStatus.CONNECTED || hideChrome) return@LaunchedEffect
         while (true) {
             vm.pollSwarm(hostId, sessionId)
-            delay(if (vm.swarmPanelOpen) 2_500L else 10_000L)
+            delay(if (swarmOpen) 2_500L else 10_000L)
         }
     }
     val bridgeActive=desktopTakeoverActive(state?.connection,state?.desktop?.takeover==true,hideChrome,vm.settingsVisible)&&!drawerActive
@@ -319,7 +341,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     }
     LaunchedEffect(vm.layout, vm.inPip, state?.desktop?.status, state?.desktop?.sourceWidth, state?.desktop?.sourceHeight) { updatePip() }
     LaunchedEffect(vm.settingsVisible) { if (vm.settingsVisible) vm.exitTakeover() }
-    BackHandler(enabled = vm.settingsVisible || terminal || diagnostics || vm.showDesktop || (vm.swarmPanelOpen && swarmProvider != null)) {
+    BackHandler(enabled = vm.settingsVisible || terminal || diagnostics || vm.showDesktop || panelOpen) {
         when {
             videoReference.value?.remoteKeyboardActive==true&&imeVisible -> videoReference.value?.closeRemoteKeyboard()
             terminal -> terminal = false
@@ -327,7 +349,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             vm.settingsVisible && vm.hostEditorVisible -> vm.hostEditorVisible = false
             vm.settingsVisible -> vm.settingsVisible = false
             vm.layout == DesktopLayout.Fullscreen -> vm.returnToChat(landscape)
-            vm.swarmPanelOpen -> vm.updateSwarmPanelOpen(false)
+            panelOpen -> panelOpen = false
             vm.showDesktop -> enterPip()
         }
     }
@@ -336,7 +358,6 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         ModalDrawerSheet(drawerState = drawer, modifier = Modifier.width(310.dp), drawerContainerColor = KiteColors.Surface) {
             SessionDrawer(vm, state, close = { scope.launch { drawer.close() } }, open = { host, id -> vm.openSession(id, host); scope.launch { drawer.close() } }, create = { showNewSession(); scope.launch { drawer.close() } }, manageHosts = { vm.openHostManager(); scope.launch { drawer.close() } },
                 openUsage = ::openControlRoom,
-                inspectSubagent = { host, parent, child -> inspectedTask = AssociatedTaskTarget(host, parent, child); scope.launch { drawer.close() } },
                 openInbox = { noticeCenter = true; vm.engine.refreshAgentNotifications(); scope.launch { drawer.close() } },
                 openControlRoom = ::openControlRoom,
                 handoffSession = { hostId, session -> handoffTarget = SessionHandoffTarget(hostId, session); scope.launch { drawer.close() } })
@@ -374,8 +395,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             val padVisible=split&&vm.touchpadVisible&&takeover&&!imeVisible
             val padHeight=WorkspaceGeometry.padHeight(usableHeight.value).dp
             val splitHeight=WorkspaceGeometry.splitVideoHeight(availableWidth.value,usableHeight.value,aspect,if(padVisible)padHeight.value else 0f,footerHeight.value,vm.splitAdjustment).dp
-            val orchestrationEnabled = swarmProvider != null && !fullscreen && !hideChrome && !vm.settingsVisible
-            val swarmCoversDesktop = orchestrationEnabled && vm.swarmPanelOpen
+            val orchestrationEnabled = (swarmProvider != null || tasks != null) && !fullscreen && !hideChrome && !vm.settingsVisible
+            val panelCoversDesktop = orchestrationEnabled && panelOpen
             val orchestrationSplitMode = shouldSplitOrchestrationPane(availableWidth.value)
             val swarmEntry = when {
                 isAntigravitySession -> {
@@ -384,18 +405,24 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 }
                 else -> codexSwarm?.entry
             }
-            fun setSwarmOpen(open: Boolean) {
+            fun setPanelOpen(open: Boolean, target: ChatPanel = destination) {
                 if (open && !orchestrationSplitMode) {
                     focusManager.clearFocus()
                     softwareKeyboard?.hide()
                 }
-                vm.updateSwarmPanelOpen(open)
+                if (open) panel = target
+                panelOpen = open
+            }
+            fun inspectTask(child: SubagentInfo) {
+                val host = state?.selectedHost ?: return
+                val parent = currentSession?.id ?: return
+                inspectedTask = AssociatedTaskTarget(host, parent, child)
             }
             if (!fullscreen && !hideChrome) HarnessOrchestrationContainer(
                 enabled = orchestrationEnabled,
-                open = vm.swarmPanelOpen,
+                open = panelOpen,
                 gestureAllowed = orchestrationEnabled && !drawerActive && !takeover && !vm.showDesktop,
-                onOpenChange = ::setSwarmOpen,
+                onOpenChange = { setPanelOpen(it) },
                 mainContent = { paneModifier ->
                     Column(paneModifier.windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
                 val showStatus = !initializingSession && !showInitialization
@@ -414,24 +441,25 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     syncing = showStatus && state?.history?.loading == true,
                     inbox = inboxBadge,
                     swarm = swarmEntry,
-                    swarmOpen = vm.swarmPanelOpen,
+                    taskCount = tasks?.activeCount,
+                    openPanel = openPanel,
                     desktopConnected = connected,
                     desktopVisible = takeover || vm.showDesktop,
                     stopTakeover = split && takeover,
                     onDrawer = { scope.launch { drawer.open() } },
-                    onSwarm = { setSwarmOpen(!vm.swarmPanelOpen) },
+                    togglePanel = { target -> setPanelOpen(openPanel != target, target) },
                     onInbox = { noticeCenter = true; vm.engine.refreshAgentNotifications() },
                     onControlRoom = ::openControlRoom,
                     onDesktop = {
-                        setSwarmOpen(false)
+                        setPanelOpen(false)
                         if (split && state?.desktop?.status == DesktopStatus.STREAMING) vm.takeOver(!takeover)
                         else vm.takeOverDesktop()
                     },
                 ) { dismiss ->
                     DropdownMenuItem(text = { Text(stringResource(R.string.new_session)) }, onClick = { dismiss(); showNewSession() },
                         enabled = state?.hostConnections?.any { it.connection == ConnectionStatus.CONNECTED } == true && !vm.creatingAgent && !vm.sessionBusy)
-                    DropdownMenuItem(text = { Text(stringResource(R.string.open_desktop)) }, leadingIcon = { ProductIcon(Mark.Monitor) }, onClick = { dismiss(); setSwarmOpen(false); vm.openDesktop() }, enabled = state?.connection == ConnectionStatus.CONNECTED)
-                    DropdownMenuItem(text = { Text(stringResource(R.string.mode_split)) }, leadingIcon = { ProductIcon(Mark.Split) }, onClick = { dismiss(); setSwarmOpen(false); vm.changeLayout(DesktopLayout.Split) }, enabled = state?.connection == ConnectionStatus.CONNECTED)
+                    DropdownMenuItem(text = { Text(stringResource(R.string.open_desktop)) }, leadingIcon = { ProductIcon(Mark.Monitor) }, onClick = { dismiss(); setPanelOpen(false); vm.openDesktop() }, enabled = state?.connection == ConnectionStatus.CONNECTED)
+                    DropdownMenuItem(text = { Text(stringResource(R.string.mode_split)) }, leadingIcon = { ProductIcon(Mark.Split) }, onClick = { dismiss(); setPanelOpen(false); vm.changeLayout(DesktopLayout.Split) }, enabled = state?.connection == ConnectionStatus.CONNECTED)
                     if(vm.showDesktop||state?.desktop?.status in listOf(DesktopStatus.STARTING,DesktopStatus.STREAMING,DesktopStatus.PAIRING))DropdownMenuItem(text={Text(stringResource(R.string.desktop_disconnect))},leadingIcon={ProductIcon(Mark.Close)},onClick={dismiss();videoReference.value?.closeRemoteKeyboard();softwareKeyboard?.hide();focusManager.clearFocus();vm.closeDesktop();updatePip()})
                     if(vm.showDesktop)DropdownMenuItem(text={Text(stringResource(if(vm.engine.desktopAudioEnabled)R.string.desktop_audio_mute else R.string.desktop_audio_enable))},onClick={vm.engine.setDesktopAudio(!vm.engine.desktopAudioEnabled);dismiss()})
                     currentSession?.let { session ->
@@ -463,7 +491,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     DropdownMenuItem(text = { Text(stringResource(R.string.connection_diagnostics)) }, onClick = { dismiss(); diagnostics = true })
                     DropdownMenuItem(text = { Text(stringResource(R.string.host_settings)) }, onClick = { dismiss(); vm.openMachineSettings() })
                 }
-                if (split && !swarmCoversDesktop) {
+                if (split && !panelCoversDesktop) {
                     Spacer(Modifier.height(splitHeight))
                     Row(Modifier.fillMaxWidth().height(48.dp).background(Paper),verticalAlignment=Alignment.CenterVertically){
                         Box(Modifier.size(48.dp).semantics{contentDescription=splitDescription}.pointerInput(availableHeight){
@@ -497,12 +525,6 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         }
                         PermissionPolicyBadge(session.delegationPolicy, session.inheritedFromParent)
                     }
-                }
-                currentSession?.takeIf { it.subagents.isNotEmpty() || it.subagentsError }?.let { session ->
-                    AssociatedTasks("${state?.selectedHost}/${session.id}", session.subagents, session.subagentsError,
-                            state?.connection == ConnectionStatus.CONNECTED, Modifier.padding(horizontal = 12.dp),
-                            inspect = { child -> state?.selectedHost?.let { host -> inspectedTask = AssociatedTaskTarget(host, session.id, child) } },
-                            workflowSummary = session.workflowSummary)
                 }
                 if (state?.connection == ConnectionStatus.CONNECTED) {
                     ResourceWarning(state.hostResources, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
@@ -708,18 +730,24 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 }
                 },
                 secondaryContent = { paneModifier ->
-                    if (codexSwarm != null && currentSession != null) {
+                    if (destination == ChatPanel.Tasks && tasks != null) {
+                        key(state.selectedHost, currentSession.id) {
+                            AssociatedTaskPanel(
+                                tasks, currentSession.provider, orchestrationSplitMode,
+                                onClose = { setPanelOpen(false) },
+                                inspect = ::inspectTask,
+                                modifier = paneModifier,
+                                workflowSummary = currentSession.workflowSummary,
+                            )
+                        }
+                    } else if (codexSwarm != null && currentSession != null) {
                         key(state?.selectedHost, currentSession.id) {
                             CodexSwarmPanel(
                                 swarm = codexSwarm,
                                 title = sessionTitle(currentSession),
                                 splitMode = orchestrationSplitMode,
-                                onClose = { setSwarmOpen(false) },
-                                onInspect = { child ->
-                                    state?.selectedHost?.let { host ->
-                                        inspectedTask = AssociatedTaskTarget(host, currentSession.id, child)
-                                    }
-                                },
+                                onClose = { setPanelOpen(false) },
+                                onInspect = ::inspectTask,
                                 modifier = paneModifier,
                             )
                         }
@@ -730,7 +758,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         loadingEarlier = vm.swarmLoadingEarlier,
                         error = vm.swarmError,
                         splitMode = orchestrationSplitMode,
-                        onClose = { vm.updateSwarmPanelOpen(false) },
+                        onClose = { setPanelOpen(false) },
                         onRefresh = {
                             val hostId = state?.selectedHost
                             val sessionId = currentSession?.id
@@ -756,7 +784,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 val fx = (availableWidth - floatingWidth - 12.dp).coerceAtLeast(0.dp) * vm.floatingX
                 val fy = safeTop + 64.dp + (availableHeight - floatingHeight - safeTop - 154.dp).coerceAtLeast(0.dp) * vm.floatingY
                 // Preserve the video surface while keeping it out of the orchestration panel.
-                val docked = vm.layout == DesktopLayout.Docked || vm.settingsVisible || swarmCoversDesktop
+                val docked = vm.layout == DesktopLayout.Docked || vm.settingsVisible || panelCoversDesktop
                 val frameX: Dp
                 val frameY: Dp
                 val frameW: Dp
@@ -836,7 +864,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         }
                     }
                 }
-                if (!hideChrome && !vm.settingsVisible && !swarmCoversDesktop) when (vm.layout) {
+                if (!hideChrome && !vm.settingsVisible && !panelCoversDesktop) when (vm.layout) {
                     DesktopLayout.Floating -> {
                         Row(Modifier.absoluteOffset(fx, fy).width(floatingWidth).height(24.dp).background(KiteColors.Raised, RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)).pointerInput(availableWidth, availableHeight) {
                             detectDragGestures(onDragEnd = updatePip) { change, amount ->
@@ -1045,6 +1073,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             AssociatedTaskInspector(child, child.connected ?: (workspace?.connection == ConnectionStatus.CONNECTED),
                 load = { vm.engine.core.inspectSubagent(target.host, target.parent, target.task.id) },
                 dismiss = { inspectedTask = null },
+                provider = child.provider ?: currentSession?.provider,
                 takeOver = child.hostId?.let { host -> child.sessionId?.let { id -> {
                     inspectedTask = null
                     vm.openSession(id, host)

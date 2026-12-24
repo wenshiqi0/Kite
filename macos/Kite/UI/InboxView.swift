@@ -365,8 +365,8 @@ private struct InboxCard<Details: View>: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            HarnessIcon(provider: provider, size: 30)
-                .accessibilityHidden(true)
+            HarnessIcon(provider: provider, size: 30, decorative: false)
+                .help(HarnessIcon.name(for: provider))
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .top, spacing: 6) {
                     if unread {
@@ -381,7 +381,7 @@ private struct InboxCard<Details: View>: View {
                         .foregroundStyle(KitePalette.text)
                         .lineLimit(2)
                 }
-                PanelSessionMetadata(provider: provider, host: host)
+                PanelSessionMetadata(host: host)
 
                 details
 

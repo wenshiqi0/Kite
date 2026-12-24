@@ -3,6 +3,7 @@ import SwiftUI
 struct HarnessIcon: View {
     let provider: String
     let size: CGFloat
+    var decorative = true
 
     var body: some View {
         let style = Self.styles[Self.normalizedID(provider)] ?? Self.fallback
@@ -28,7 +29,8 @@ struct HarnessIcon: View {
             }
         }
         .frame(width: size, height: size)
-        .accessibilityHidden(true)
+        .accessibilityLabel(Self.name(for: provider))
+        .accessibilityHidden(decorative)
     }
 
     static func name(for provider: String) -> String {

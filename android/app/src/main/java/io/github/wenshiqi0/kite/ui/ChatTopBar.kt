@@ -23,6 +23,8 @@ import androidx.compose.ui.unit.sp
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 
+internal enum class ChatPanel { Tasks, Swarm }
+
 internal data class SwarmEntry(val ready: Boolean, val activeCount: Int, val hasAlert: Boolean)
 
 @Composable
@@ -33,12 +35,13 @@ internal fun ChatTopBar(
     syncing: Boolean,
     inbox: InboxBadge,
     swarm: SwarmEntry?,
-    swarmOpen: Boolean,
+    taskCount: Int?,
+    openPanel: ChatPanel?,
     desktopConnected: Boolean,
     desktopVisible: Boolean,
     stopTakeover: Boolean,
     onDrawer: () -> Unit,
-    onSwarm: () -> Unit,
+    togglePanel: (ChatPanel) -> Unit,
     onInbox: () -> Unit,
     onControlRoom: () -> Unit,
     onDesktop: () -> Unit,
@@ -56,7 +59,8 @@ internal fun ChatTopBar(
 
     // Use the actual chat pane width, including during a tablet's Swarm split animation.
     BoxWithConstraints(Modifier.fillMaxWidth().height(48.dp)) {
-        val inlineInbox = swarm == null || maxWidth >= 384.dp
+        val panelCount = listOfNotNull(swarm, taskCount).size
+        val inlineInbox = panelCount == 0 || maxWidth >= (336 + 48 * panelCount).dp
         val wide = maxWidth >= 600.dp
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onDrawer, modifier = Modifier.semantics { contentDescription = menuLabel }) {
@@ -91,15 +95,27 @@ internal fun ChatTopBar(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (taskCount != null) {
+                val open = openPanel == ChatPanel.Tasks
+                OrchestrationEntryButton(
+                    active = true, open = open, activeCount = taskCount, hasAlert = false,
+                    contentDesc = stringResource(if (open) R.string.associated_tasks_collapse else R.string.associated_tasks_open),
+                    onClick = { togglePanel(ChatPanel.Tasks) },
+                ) { TaskPanelIcon(taskCount > 0) }
+            }
             if (swarm != null) {
-                SwarmBeeEntryButton(
-                    active = swarm.ready,
-                    open = swarmOpen,
-                    activeCount = swarm.activeCount,
-                    hasAlert = swarm.hasAlert,
-                    contentDesc = stringResource(if (swarmOpen) R.string.swarm_collapse_panel else R.string.swarm_open_panel),
-                    onClick = onSwarm,
-                )
+                val open = openPanel == ChatPanel.Swarm
+                OrchestrationEntryButton(
+                    active = swarm.ready, open = open, activeCount = swarm.activeCount, hasAlert = swarm.hasAlert,
+                    contentDesc = stringResource(if (open) R.string.swarm_collapse_panel else R.string.swarm_open_panel),
+                    onClick = { togglePanel(ChatPanel.Swarm) },
+                ) {
+                    SwarmBeeSprite(
+                        name = "coordinator",
+                        state = if (swarm.ready && swarm.activeCount > 0) BeeVisualState.Working else BeeVisualState.Waiting,
+                        width = 24.dp,
+                    )
+                }
             }
             if (wide) {
                 IconButton(onClick = onControlRoom, modifier = Modifier.semantics { contentDescription = roomLabel }) {

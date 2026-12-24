@@ -33,7 +33,8 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -376,11 +377,20 @@ internal fun SwarmBeeSprite(
     }
 }
 
+internal fun orchestrationBadgeText(activeCount: Int, hasAlert: Boolean): String? {
+    val count = when {
+        activeCount > 99 -> "99+"
+        activeCount > 0 -> activeCount.toString()
+        else -> ""
+    }
+    return (count + if (hasAlert) "!" else "").ifEmpty { null }
+}
+
 /**
  * Keep the touch target and the title width stable as the number of workers changes.
  */
 @Composable
-internal fun SwarmBeeEntryButton(
+internal fun OrchestrationEntryButton(
     active: Boolean,
     open: Boolean,
     activeCount: Int,
@@ -388,6 +398,7 @@ internal fun SwarmBeeEntryButton(
     contentDesc: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    icon: @Composable () -> Unit,
 ) {
     val container = when {
         open -> KiteColors.AccentSurface
@@ -401,19 +412,20 @@ internal fun SwarmBeeEntryButton(
         active -> KiteColors.Line
         else -> Color.Transparent
     }
-    val description = when {
-        hasAlert -> stringResource(R.string.swarm_alerts_title)
-        activeCount > 0 -> stringResource(R.string.associated_tasks_active, activeCount)
-        else -> null
-    }
+    val badge = orchestrationBadgeText(activeCount, hasAlert)
+    val description = listOfNotNull(
+        if (activeCount > 0) stringResource(R.string.associated_tasks_active, activeCount) else null,
+        if (hasAlert) stringResource(R.string.swarm_alerts_title) else null,
+    ).joinToString(" · ")
     Box(
         modifier = modifier
             .size(48.dp)
             .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .semantics {
+            .clickable(role = Role.Button, onClick = onClick)
+            // Expose one button with a live count, not separate nodes for its label and badge.
+            .clearAndSetSemantics {
                 contentDescription = contentDesc
-                if (description != null) stateDescription = description
+                if (description.isNotEmpty()) stateDescription = description
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -423,13 +435,9 @@ internal fun SwarmBeeEntryButton(
                 .border(1.dp, borderColor, RoundedCornerShape(12.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            SwarmBeeSprite(
-                name = "coordinator",
-                state = if (active && activeCount > 0) BeeVisualState.Working else BeeVisualState.Waiting,
-                width = 24.dp,
-            )
+            icon()
         }
-        if (activeCount > 0 || hasAlert) {
+        if (badge != null) {
             Box(
                 Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 1.dp)
                     .widthIn(min = 16.dp)
@@ -438,11 +446,7 @@ internal fun SwarmBeeEntryButton(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = when {
-                        activeCount > 99 -> "99+"
-                        activeCount > 0 -> activeCount.toString()
-                        else -> "!"
-                    },
+                    text = badge,
                     color = if (hasAlert) KiteColors.OnWarning else KiteColors.OnAccent,
                     fontSize = 9.sp,
                     lineHeight = 12.sp,

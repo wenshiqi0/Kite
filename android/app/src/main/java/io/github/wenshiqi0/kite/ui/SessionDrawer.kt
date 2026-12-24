@@ -46,7 +46,7 @@ internal fun providerLabelRes(provider: String): Int? = when (provider) {
 
 @Composable fun providerLabel(provider: String): String =
     providerLabelRes(provider)?.let { stringResource(it) } ?: provider
-@Composable fun sessionTitle(session: SessionInfo): String = session.title.ifBlank { providerLabel(session.provider) + " · " + stringResource(R.string.new_session_short) }
+@Composable fun sessionTitle(session: SessionInfo): String = session.title.ifBlank { stringResource(R.string.new_session_short) }
 
 private data class DrawerSession(val host: HostRecord, val session: SessionInfo, val connected: Boolean) {
     fun matches(query: String): Boolean =
@@ -74,7 +74,6 @@ fun SessionDrawer(
     create: () -> Unit,
     manageHosts: () -> Unit,
     openUsage: () -> Unit,
-    inspectSubagent: ((String, String, SubagentInfo) -> Unit)? = null,
     openInbox: (() -> Unit)? = null,
     openControlRoom: (() -> Unit)? = null,
     handoffSession: ((String, SessionInfo) -> Unit)? = null,
@@ -176,12 +175,12 @@ fun SessionDrawer(
                         }
                     }
                     items(group.items, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
-                        SessionDrawerRow(vm, state, row, search, open, inspectSubagent, handoffSession)
+                        SessionDrawerRow(vm, state, row, open, handoffSession)
                     }
                 }
             } else {
                 items(rows, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
-                    SessionDrawerRow(vm, state, row, search, open, inspectSubagent, handoffSession)
+                    SessionDrawerRow(vm, state, row, open, handoffSession)
                 }
             }
             if (rows.isEmpty()) item {
@@ -220,9 +219,7 @@ private fun SessionDrawerRow(
     vm: HostCheckViewModel,
     state: CoreSnapshot?,
     row: DrawerSession,
-    search: String,
     open: (String, String) -> Unit,
-    inspectSubagent: ((String, String, SubagentInfo) -> Unit)?,
     handoffSession: ((String, SessionInfo) -> Unit)?,
 ) {
     val (host, session, connected) = row
@@ -276,10 +273,6 @@ private fun SessionDrawerRow(
             }
         }
     }
-    AssociatedTasks("${host.id}/${session.id}/${search.isNotEmpty()}", session.subagents, session.subagentsError, connected,
-        Modifier.padding(start = 16.dp, bottom = 4.dp), initiallyExpanded = search.isNotEmpty(),
-        inspect = inspectSubagent?.let { inspect -> { child -> inspect(host.id, session.id, child) } },
-        workflowSummary = session.workflowSummary)
 }
 
 @Composable

@@ -469,7 +469,7 @@ class WorkspaceRefinementPresentationTest {
         overlay({
             Column(Modifier.fillMaxWidth().padding(20.dp)) {
                 androidx.compose.material3.Text("Parent remains selected")
-                AssociatedTasks("inspection-fixture", listOf(child), false, true, inspect = { selected.value = it })
+                AssociatedTaskPanel(AssociatedTaskList(listOf(child), false, true), "codex", false, onClose = {}, inspect = { selected.value = it })
                 selected.value?.let { target ->
                     AssociatedTaskInspector(target, true, load = {
                         reads.incrementAndGet()
@@ -479,9 +479,7 @@ class WorkspaceRefinementPresentationTest {
                 }
             }
         }) {
-            waitFor("folded tree states completion") { find(text = "1 个已完成") != null }
-            assertNull(find(text = "Worker"))
-            actionNode(requireNotNull(find(text = "关联任务 · 1")), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            waitFor("Task panel states completion") { find(text = "1 个已完成") != null }
             waitFor("worker row is visible") { find(text = "Worker") != null }
             actionNode(requireNotNull(find(text = "Worker")), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK)
             waitFor("the leaf opens its readonly history") { find(text = "Inspection result is ready") != null }
@@ -507,7 +505,6 @@ class WorkspaceRefinementPresentationTest {
         val worker = newest.copy(id = "worker", provider = "antigravity", title = "Worker session title", delegatedChild = true)
         val ordering = SessionSortOrder.NEWEST
         val opened = java.util.concurrent.atomic.AtomicReference<Pair<String, String>>()
-        val inspected = java.util.concurrent.atomic.AtomicReference<Triple<String, String, SubagentInfo>>()
         val managed = java.util.concurrent.atomic.AtomicBoolean()
         val usageOpened = java.util.concurrent.atomic.AtomicBoolean()
         fun clickText(label: String) {
@@ -534,8 +531,7 @@ class WorkspaceRefinementPresentationTest {
             )
             Box(Modifier.safeDrawingPadding()) {
                 SessionDrawer(vm, snapshot, close = {}, open = { host, session -> opened.set(host to session) },
-                    create = {}, manageHosts = { managed.set(true) }, openUsage = { usageOpened.set(true) },
-                    inspectSubagent = { host, session, child -> inspected.set(Triple(host, session, child)) })
+                    create = {}, manageHosts = { managed.set(true) }, openUsage = { usageOpened.set(true) })
             }
         }) {
             waitFor("Sessions from both hosts are visible") { find(text = oldest.title) != null }
@@ -548,17 +544,15 @@ class WorkspaceRefinementPresentationTest {
             assertNull(find(text = worker.title))
             clickText(parent.title)
             waitFor("The other host receives the exact session identity") { opened.get() == (second.id to parent.id) }
-            clickText("关联任务 · 1")
-            waitFor("The delegated task is visible inside its parent") { find(text = task.name) != null }
+            assertNull(find(text = "关联任务 · 1"))
+            assertNull(find(text = task.name))
             screenshot("cross-host-sidebar.png")
-            clickText(task.name)
-            waitFor("Inspection receives the remote child under its parent") { inspected.get() == Triple(second.id, parent.id, task) }
             val search = actionNode(requireNotNull(find(description = test.targetContext.getString(R.string.search_sessions))), AccessibilityNodeInfo.ACTION_SET_TEXT)
             assertTrue(search.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, task.name)
             }))
             waitFor("Search finds the parent through its child task") {
-                find(text = parent.title) != null && find(text = newest.title) == null && find(text = task.task) != null
+                find(text = parent.title) != null && find(text = newest.title) == null && find(text = task.task) == null
             }
             clickText(test.targetContext.getString(R.string.hosts_title))
             waitFor("The host entry opens resources") { managed.get() }

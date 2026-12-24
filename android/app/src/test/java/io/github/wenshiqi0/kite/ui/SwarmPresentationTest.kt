@@ -7,6 +7,7 @@ import io.github.wenshiqi0.kite.core.SwarmSnapshotInfo
 import io.github.wenshiqi0.kite.core.SwarmStatusInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -41,6 +42,38 @@ class SwarmPresentationTest {
         val offline = codexSwarmPresentation(tasks, failed = false, connected = false)
         assertTrue(offline.members.all { it.status == SessionStatus.Disconnected })
         assertEquals(SwarmEntry(false, 0, false), codexSwarmPresentation(listOf(tasks.last()), false, true).entry)
+    }
+
+    @Test
+    fun associatedTaskBadgeCountsDistinctLiveTasksAtAllDepthsAndOnTheirOwnHosts() {
+        val native = SubagentInfo("native", "root", "Scout", "review", "working", 1)
+        val remote = native.copy(id = "delegated/mini/check", parentId = "native", hostId = "mini",
+            sessionId = "check", provider = "claude", connected = true, status = "starting")
+        val tasks = listOf(native, native, remote, remote.copy(id = "offline", connected = false)) +
+            listOf("done", "question", "blocked", "failed", "stopped", "idle", "released").map {
+                native.copy(id = it, status = it)
+            }
+        val all = AssociatedTaskList(tasks, failed = false, connected = true)
+        assertEquals(10, all.rows.size)
+        assertEquals(2, all.activeCount)
+        assertEquals(listOf(native, remote), all.rows.filter { it.running }.map { it.task })
+        assertEquals(SessionStatus.Disconnected, all.rows[2].status)
+        assertEquals(1, AssociatedTaskList(tasks, failed = true, connected = true).activeCount)
+        assertEquals(1, AssociatedTaskList(tasks, failed = false, connected = false).activeCount)
+        val finished = AssociatedTaskList(listOf(native.copy(status = "done")), false, true)
+        assertEquals(0, finished.activeCount)
+        assertTrue(finished.hasContent)
+        assertFalse(AssociatedTaskList(emptyList(), false, true).hasContent)
+        assertTrue(AssociatedTaskList(emptyList(), true, true).hasContent)
+    }
+
+    @Test
+    fun swarmBadgeShowsBothActivityAndAlerts() {
+        assertNull(orchestrationBadgeText(0, false))
+        assertEquals("!", orchestrationBadgeText(0, true))
+        assertEquals("2", orchestrationBadgeText(2, false))
+        assertEquals("2!", orchestrationBadgeText(2, true))
+        assertEquals("99+!", orchestrationBadgeText(102, true))
     }
 
     private fun msg(
