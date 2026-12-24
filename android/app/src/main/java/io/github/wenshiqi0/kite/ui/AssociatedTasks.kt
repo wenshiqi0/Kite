@@ -1,11 +1,13 @@
 package io.github.wenshiqi0.kite.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -20,7 +22,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathMeasure
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -109,24 +116,190 @@ internal class AssociatedTaskList(tasks: List<SubagentInfo>, val failed: Boolean
     val hasContent = rows.isNotEmpty() || failed
 }
 
-// Animate only the mark, so the count and touch target stay fixed.
-@Composable
-private fun Modifier.taskMotion(running: Boolean): Modifier {
-    if (!running) return this
-    val lift = rememberInfiniteTransition(label = "task").animateFloat(
-        initialValue = -1.5f, targetValue = 1.5f,
-        animationSpec = infiniteRepeatable(tween(420), RepeatMode.Reverse),
-        label = "task-lift",
-    )
-    return graphicsLayer { translationY = lift.value.dp.toPx() }
+internal data class TaskRoutePulse(
+    val start: Float,
+    val end: Float,
+    val opacity: Float,
+    val tipGlow: Float,
+)
+
+internal data class TaskRouteFlowState(
+    val left: TaskRoutePulse,
+    val right: TaskRoutePulse,
+) {
+    companion object {
+        const val CYCLE_MS = 1600
+        private const val STREAK_LENGTH = 0.42f
+
+        fun sample(phase: Float): TaskRouteFlowState {
+            val normalized = ((phase % 1f) + 1f) % 1f
+            val rightPhase = (normalized + 0.5f) % 1f
+            return TaskRouteFlowState(left = pulse(normalized), right = pulse(rightPhase))
+        }
+
+        private fun pulse(phase: Float): TaskRoutePulse {
+            val travel = phase * (1f + STREAK_LENGTH)
+            val end = travel.coerceAtMost(1f)
+            val start = (travel - STREAK_LENGTH).coerceAtLeast(0f)
+            val fadeIn = smoothstep(phase / 0.12f)
+            val fadeOut = 1f - smoothstep((phase - 0.85f) / 0.15f)
+            val tipGlow = if (phase > 0.56f && phase < 0.96f) {
+                kotlin.math.sin(Math.PI * (phase - 0.56f) / 0.40f).toFloat()
+            } else {
+                0f
+            }
+            return TaskRoutePulse(
+                start = start,
+                end = end,
+                opacity = (fadeIn * fadeOut).coerceIn(0f, 1f),
+                tipGlow = tipGlow.coerceIn(0f, 1f),
+            )
+        }
+
+        private fun smoothstep(value: Float): Float {
+            val t = value.coerceIn(0f, 1f)
+            return t * t * (3f - 2f * t)
+        }
+    }
+}
+
+internal fun taskPanelIconColor(running: Boolean, active: Boolean = false): Color = when {
+    running -> KiteColors.Running
+    active -> KiteColors.Link
+    else -> KiteColors.Muted
+}
+
+internal fun taskPanelRunningRailColor(): Color = KiteColors.Muted
+
+private fun buildRoundedTriangle(
+    target: Path,
+    tipX: Float, tipY: Float,
+    w1X: Float, w1Y: Float,
+    w2X: Float, w2Y: Float,
+    radius: Float,
+) {
+    val xs = floatArrayOf(tipX, w1X, w2X)
+    val ys = floatArrayOf(tipY, w1Y, w2Y)
+    target.reset()
+    for (i in 0 until 3) {
+        val prev = (i + 2) % 3
+        val next = (i + 1) % 3
+        val v1x = xs[prev] - xs[i]
+        val v1y = ys[prev] - ys[i]
+        val v2x = xs[next] - xs[i]
+        val v2y = ys[next] - ys[i]
+        val l1 = kotlin.math.hypot(v1x.toDouble(), v1y.toDouble()).toFloat()
+        val l2 = kotlin.math.hypot(v2x.toDouble(), v2y.toDouble()).toFloat()
+        val r = minOf(radius, l1 * 0.3f, l2 * 0.3f)
+        val sx = xs[i] + v1x / l1 * r
+        val sy = ys[i] + v1y / l1 * r
+        val ex = xs[i] + v2x / l2 * r
+        val ey = ys[i] + v2y / l2 * r
+        if (i == 0) target.moveTo(sx, sy) else target.lineTo(sx, sy)
+        target.quadraticTo(xs[i], ys[i], ex, ey)
+    }
+    target.close()
 }
 
 @Composable
-internal fun TaskPanelIcon(running: Boolean) {
-    ProductIcon(
-        Mark.Branch, if (running) KiteColors.Running else KiteColors.Link,
-        Modifier.size(24.dp).taskMotion(running),
-    )
+internal fun TaskPanelIcon(running: Boolean, active: Boolean = false) {
+    val flow = if (running) {
+        val phase by rememberInfiniteTransition(label = "task-flow").animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(TaskRouteFlowState.CYCLE_MS, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "task-flow-phase",
+        )
+        TaskRouteFlowState.sample(phase)
+    } else {
+        null
+    }
+    val railColor = if (flow == null) {
+        taskPanelIconColor(running = running, active = active)
+    } else {
+        taskPanelRunningRailColor()
+    }
+    val rails = remember { Path() }
+    val leftRoute = remember { Path() }
+    val rightRoute = remember { Path() }
+    val leftHead = remember { Path() }
+    val rightHead = remember { Path() }
+    val measure = remember { PathMeasure() }
+    val segment = remember { Path() }
+    val lead = remember { Path() }
+    Canvas(Modifier.size(24.dp)) {
+        val unit = size.minDimension / 24f
+        val ox = (size.width - 24f * unit) / 2f
+        val oy = (size.height - 24f * unit) / 2f
+        fun x(v: Float) = ox + v * unit
+        fun y(v: Float) = oy + v * unit
+
+        leftRoute.reset()
+        leftRoute.moveTo(x(12f), y(20.6f))
+        leftRoute.lineTo(x(12f), y(15.8f))
+        leftRoute.cubicTo(x(12f), y(11.4f), x(9.5f), y(9.2f), x(6.4f), y(6.7f))
+
+        rightRoute.reset()
+        rightRoute.moveTo(x(12f), y(20.6f))
+        rightRoute.lineTo(x(12f), y(15.8f))
+        rightRoute.cubicTo(x(12f), y(11.4f), x(14.5f), y(9.2f), x(17.6f), y(6.7f))
+
+        rails.reset()
+        rails.moveTo(x(12f), y(20.6f))
+        rails.lineTo(x(12f), y(15.8f))
+        rails.cubicTo(x(12f), y(11.4f), x(9.5f), y(9.2f), x(6.4f), y(6.7f))
+        rails.moveTo(x(12f), y(15.8f))
+        rails.cubicTo(x(12f), y(11.4f), x(14.5f), y(9.2f), x(17.6f), y(6.7f))
+
+        buildRoundedTriangle(
+            leftHead,
+            x(4.4f), y(5.1f),
+            x(9.8f), y(5.4f),
+            x(5.9f), y(10.2f),
+            0.9f * unit,
+        )
+        buildRoundedTriangle(
+            rightHead,
+            x(19.6f), y(5.1f),
+            x(18.1f), y(10.2f),
+            x(14.2f), y(5.4f),
+            0.9f * unit,
+        )
+        val stroke = Stroke(width = 1.85f * unit, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+        drawPath(rails, railColor, style = stroke)
+        drawPath(leftHead, railColor)
+        drawPath(rightHead, railColor)
+
+        if (flow == null) return@Canvas
+
+        fun drawStream(route: Path, head: Path, pulse: TaskRoutePulse) {
+            if (pulse.end > pulse.start && pulse.opacity > 0.01f) {
+                measure.setPath(route, false)
+                val len = measure.length
+                segment.reset()
+                if (measure.getSegment(pulse.start * len, pulse.end * len, segment, true)) {
+                    drawPath(segment, KiteColors.Running.copy(alpha = pulse.opacity), style = stroke)
+                }
+                val tipStart = maxOf(pulse.start, pulse.end - 0.13f)
+                if (pulse.end > tipStart && pulse.end < 0.995f) {
+                    lead.reset()
+                    if (measure.getSegment(tipStart * len, pulse.end * len, lead, true)) {
+                        drawPath(lead, KiteColors.Text.copy(alpha = 0.65f * pulse.opacity), style = stroke)
+                    }
+                }
+            }
+            if (pulse.tipGlow > 0.01f) {
+                drawPath(head, KiteColors.Running.copy(alpha = pulse.tipGlow))
+            }
+        }
+
+        drawStream(leftRoute, leftHead, flow.left)
+        drawStream(rightRoute, rightHead, flow.right)
+    }
 }
 
 @Composable
@@ -154,7 +327,7 @@ internal fun AssociatedTaskPanel(
             ).joinToString(" · "),
             working = running, splitMode = splitMode, onClose = onClose,
             collapseLabel = R.string.associated_tasks_collapse,
-            icon = { TaskPanelIcon(running) },
+            icon = { TaskPanelIcon(running = running, active = true) },
         )
         if (tasks.failed) {
             Text(stringResource(R.string.associated_tasks_unavailable), color = KiteColors.Warning,
@@ -202,7 +375,7 @@ private fun TaskCard(row: AssociatedTaskRow, parentProvider: String, inspect: ()
             Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(12.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            HarnessIcon(task.provider ?: parentProvider, Modifier.size(26.dp).taskMotion(row.running))
+            HarnessIcon(task.provider ?: parentProvider, Modifier.size(26.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 2,
                     overflow = TextOverflow.Ellipsis, color = KiteColors.Text)

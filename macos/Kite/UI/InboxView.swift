@@ -98,7 +98,7 @@ struct InboxView: View {
 
     init(
         model: ClientModel,
-        initialFilter: InboxFilter = .pending,
+        initialFilter: InboxFilter = .unread,
         keyboardActive: Bool = true,
         onBack: (() -> Void)? = nil,
         onFilterChange: @escaping (InboxFilter) -> Void = { _ in },

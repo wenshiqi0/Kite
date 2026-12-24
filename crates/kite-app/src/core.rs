@@ -2935,6 +2935,16 @@ impl AppCore {
         })
         .await
     }
+    /// Flush caches and close live transports for app exit while keeping
+    /// persisted connection intents so relaunch reconnects saved hosts.
+    pub async fn shutdown(self: &Arc<Self>) -> Result<(), AppError> {
+        let core = self.clone();
+        dispatch(async move {
+            let _guard = core.operations.lock().await;
+            core.disconnect_inner(false).await
+        })
+        .await
+    }
     async fn disconnect_inner(&self, notify: bool) -> Result<(), AppError> {
         self.disconnect_inner_mode(notify, false).await
     }

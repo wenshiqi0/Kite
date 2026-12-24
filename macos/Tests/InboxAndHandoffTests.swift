@@ -428,7 +428,7 @@ final class InboxAndHandoffTests: XCTestCase {
         }
 
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(observedFilter, .pending, "An Inbox with only unread notices must open on Pending")
+        XCTAssertEqual(observedFilter, .unread, "An Inbox with only unread notices must open on Unread")
         for filter in InboxFilter.allCases {
             observedFilter = nil
             view.rootView = page(filter)
@@ -443,7 +443,7 @@ final class InboxAndHandoffTests: XCTestCase {
         observedFilter = nil
         view.rootView = page()
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(observedFilter, .pending, "Reopening after visiting All must return to Pending")
+        XCTAssertEqual(observedFilter, .unread, "Reopening after visiting All must return to Unread")
         XCTAssertEqual(model.pendingActionCount, 0)
         XCTAssertEqual(model.unreadCount, 1)
         XCTAssertEqual(core.notifications(), notices)
@@ -453,6 +453,27 @@ final class InboxAndHandoffTests: XCTestCase {
         let projection = InboxFilterProjection(pendingActions: model.pendingActions, notices: model.notifications)
         XCTAssertEqual(InboxFilter.allCases.map { projection.rows(for: $0).count }, [0, 1, 200])
 
+        core.change {
+            let pending = InboxPendingActionInfo(
+                hostId: "h1", hostLabel: "studio.local", sessionId: "s-pending", sessionTitle: "Pending approval",
+                provider: "codex", kind: .approval, summary: "Approve command", updatedMs: now
+            )
+            $0.pendingActions = [pending]
+            $0.pendingActionCount = 1
+        }
+        model.accept(try core.snapshot())
+        view.rootView = page(.pending)
+        try await Task.sleep(for: .milliseconds(50))
+        observedFilter = nil
+        view.rootView = page()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(model.pendingActionCount, 1)
+        XCTAssertEqual(observedFilter, .unread, "An Inbox with pending actions must still open on Unread")
+
+        core.change {
+            $0.pendingActions = []
+            $0.pendingActionCount = 0
+        }
         var readNotices = notices
         readNotices[0].read = true
         core.setNotices(readNotices)
@@ -463,7 +484,7 @@ final class InboxAndHandoffTests: XCTestCase {
         view.rootView = page()
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(model.unreadCount, 0)
-        XCTAssertEqual(observedFilter, .pending, "An Inbox with no unread notices must open on Pending")
+        XCTAssertEqual(observedFilter, .unread, "An Inbox with no unread notices must open on Unread")
         XCTAssertTrue(core.calls.isEmpty)
         try await verifyInboxFilterClicks(projection, width: size.width, in: window)
     }

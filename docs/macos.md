@@ -60,7 +60,7 @@ Also include the specific local name in `[General]`'s `always-real-ip` list to a
 
 Click the Kite mark beside the display notch to open the workspace. On displays without a notch, click the capsule at the top of the screen. Hover to preview the workspace and use the up chevron to collapse it.
 
-**Recent** is the first filter. Press **⌘F** or click the magnifying glass to search conversations. Press **↓** to move from search into the results, then use the arrow keys and **Return** to open one. The list options menu includes harness filters, sorting, project grouping and archived sessions. The Inbox opens on **Pending**, with unread and all notices available separately.
+**Recent** is the first filter. Press **⌘F** or click the magnifying glass to search conversations. Press **↓** to move from search into the results, then use the arrow keys and **Return** to open one. The list options menu includes harness filters, sorting, project grouping and archived sessions. The Inbox opens on **Unread**, with pending actions and all notices available separately.
 
 Click a chat title to read or copy its full text. Wide or long Markdown tables offer **View Full Table**, where you can scroll and copy the full table in the workspace. Use the back arrow or **Esc** to return from an inline detail. Click the pixel bee in the chat toolbar to open the read-only Swarm view for Codex and Antigravity sessions. When the display has enough room, Kite expands the workspace to show chat on the left and the Swarm overview on the right. On narrower displays, Swarm fills the workspace.
 
@@ -74,7 +74,7 @@ Chat synchronizes conversation history, Markdown, tool output, attachments, appr
 
 The desktop button or **⌘⇧D** opens a separate resizable window in Watch mode. Reopening the desktop brings the same window forward. The expand button toggles native full screen. Switch to Operate to send mouse, keyboard and committed IME input, or stay in Watch to pan a zoomed image without sending input. Deactivating or closing the window releases keys and buttons. Press **⌘⌥W** from the desktop to return to Watch. Pause or resume the Agent independently in the chat's **…** menu.
 
-Text clipboard sharing is off by default and can be enabled in Settings. Synchronization requires the foreground desktop window and Operate mode. Collapsing the workspace preserves SSH and chat connections, and initialization and recovery continue while it is collapsed. Closing the desktop window stops its stream. Use **Quit Kite** to exit. Disconnecting or quitting the Mac client leaves remote agents and independently running host services alive.
+Text clipboard sharing is off by default and can be enabled in Settings. Synchronization requires the foreground desktop window and Operate mode. Collapsing the workspace preserves SSH and chat connections, and initialization and recovery continue while it is collapsed. Closing the desktop window stops its stream. Use **Quit Kite** to exit. Quitting Kite preserves your connected machines so relaunching Kite automatically reconnects them, while explicitly disconnecting a machine clears its auto-reconnect intent. Disconnecting or quitting the Mac client leaves remote agents and independently running host services alive.
 
 The Finder icon is the existing four-panel orange Kite mark in native Mac icon sizes. Its editable generator is `macos/scripts/generate-icon.swift`.
 

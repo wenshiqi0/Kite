@@ -299,6 +299,141 @@ final class ChatTranscriptViewportTests: XCTestCase {
         try await fixture.settle()
         assertVisibleRowsAttached("down-end", step: 24)
     }
+
+    func testNonLiveUpwardScrollDuringContentShrinkDetachesFollow() {
+        let tracker = ChatTailTracker()
+        tracker.reset(scope: ChatTranscriptScope(host: "h", conversation: "c"))
+        tracker.syncGeometry(offset: 1_000, contentHeight: 1_500, viewportHeight: 500)
+        XCTAssertTrue(tracker.following)
+
+        // Clamping at bottom when content shrinks must keep following.
+        tracker.didNonLiveBoundsChange(offset: 900, contentHeight: 1_400, viewportHeight: 500)
+        XCTAssertTrue(tracker.following)
+
+        // Scrolling upward away from bottom while content shrinks or viewport grows must detach follow.
+        tracker.didNonLiveBoundsChange(offset: 700, contentHeight: 1_350, viewportHeight: 500)
+        XCTAssertFalse(tracker.following)
+
+        tracker.jump()
+        tracker.syncGeometry(offset: 850, contentHeight: 1_350, viewportHeight: 500)
+        tracker.didNonLiveBoundsChange(offset: 650, contentHeight: 1_350, viewportHeight: 544)
+        XCTAssertFalse(tracker.following)
+    }
+
+    @MainActor
+    func testNonLiveScrollUpThroughUnmeasuredRowsPreservesAnchorAndStaysDetached() async throws {
+        let fixture = try await TranscriptScrollFixture.open()
+        defer { fixture.window.close() }
+        let tableView = try XCTUnwrap(fixture.document as? NSTableView)
+
+        for _ in 0..<12 {
+            let visible = tableView.rows(in: tableView.visibleRect)
+            let anchorRow = min(239, visible.location + visible.length - 1)
+            let beforeViewportY = tableView.rect(ofRow: anchorRow).minY - fixture.offset
+
+            let step: CGFloat = 64
+            let targetY = max(0, fixture.offset - step)
+            fixture.scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+            fixture.scrollView.reflectScrolledClipView(fixture.scrollView.contentView)
+            try await fixture.settle()
+
+            let afterViewportY = tableView.rect(ofRow: anchorRow).minY - fixture.offset
+            // Stepping up by `step` moves the anchor row down by ~`step`; unmeasured rows above it
+            // must not push it further downward beyond the user's scroll delta.
+            XCTAssertEqual(afterViewportY, beforeViewportY + step, accuracy: 3,
+                           "Unmeasured rows during non-live scroll must stay anchored. \(transcriptGeometry(in: fixture.scrollView))")
+            XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
+        }
+
+        // Subsequent tail growth must not pull the detached viewport back to the bottom.
+        let detachedOffset = fixture.offset
+        fixture.model.revision += 1
+        fixture.model.replyGrowth += 180
+        try await fixture.settle()
+        XCTAssertEqual(fixture.offset, detachedOffset, accuracy: 2)
+        XCTAssertFalse(transcriptAtLatest(fixture.scrollView))
+    }
+
+    @MainActor
+    func testPrependingFinalOlderPagePreservesVisibleMessageAcrossUnmeasuredHeightFlush() async throws {
+        let model = PaginatedTranscriptModel()
+        let (hosting, window) = presentTranscriptFixture(PaginatedTranscript(model: model))
+        defer { window.close() }
+
+        try await waitForLayout(hosting, describing: "Expected paginated transcript layout", every: .milliseconds(10)) {
+            guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
+            return scroll.documentView != nil && scroll.contentView.bounds.height > 0 && transcriptAtLatest(scroll)
+        }
+        let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
+
+        // Scroll to the top so row 0 (.older) and row 1 (message 40) are visible.
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try await Task.sleep(for: .milliseconds(50))
+        hosting.layoutSubtreeIfNeeded()
+
+        let oldMessageIndex = 1 // row 0 is .older, row 1 is message 40
+        let expectedViewportY = tableView.rect(ofRow: oldMessageIndex).minY - scrollView.documentVisibleRect.minY
+
+        // Prepend the final page (messages 0..<40) with uneven tall/short unmeasured heights and remove .older.
+        model.hasOlder = false
+        model.firstMessage = 0
+        try await Task.sleep(for: .milliseconds(120))
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+
+        let newMessageIndex = 40 // .older was removed, messages 0..<40 prepended before 40
+        let afterViewportY = tableView.rect(ofRow: newMessageIndex).minY - scrollView.documentVisibleRect.minY
+        XCTAssertEqual(afterViewportY, expectedViewportY, accuracy: 3,
+                       "Removing .older and prepending unmeasured rows must keep message 40 anchored. \(transcriptGeometry(in: scrollView))")
+        XCTAssertFalse(transcriptAtLatest(scrollView))
+    }
+}
+
+@MainActor @Observable
+private final class PaginatedTranscriptModel {
+    var hasOlder = true
+    var firstMessage = 40
+}
+
+private struct PaginatedTranscript: View {
+    let model: PaginatedTranscriptModel
+    private let heights: [CGFloat] = [420, 28, 310, 44, 620, 32, 180]
+
+    private enum Row: Identifiable, Equatable {
+        case older
+        case message(Int, CGFloat)
+
+        var id: Int {
+            switch self {
+            case .older: -1
+            case .message(let index, _): index
+            }
+        }
+    }
+
+    var body: some View {
+        var rows: [Row] = []
+        if model.hasOlder { rows.append(.older) }
+        for index in model.firstMessage..<60 {
+            rows.append(.message(index, heights[index % heights.count]))
+        }
+        return ChatTranscriptViewport(
+            scope: ChatTranscriptScope(host: "fixture", conversation: "paginated"),
+            rows: rows,
+            loadOlder: model.hasOlder ? {} : nil
+        ) { row, _ in
+            switch row {
+            case .older:
+                Text("Load older").frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32)
+            case .message(let index, let height):
+                Text("Message \(index)")
+                    .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
+            }
+        }
+    }
 }
 
 @MainActor

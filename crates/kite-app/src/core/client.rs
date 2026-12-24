@@ -594,17 +594,33 @@ impl ClientCore {
     pub async fn restore_connection(&self) -> Result<(), AppError> {
         let _guard = self.operations.lock().await;
         let hosts = lock(&self.base.connection_intents).clone();
+        let mut first_error = None;
         for host in hosts {
-            let runtime = self.runtime(&host)?;
+            let runtime = match self.runtime(&host) {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    continue;
+                }
+            };
             if matches!(
                 runtime.snapshot().connection,
                 ConnectionPhase::Disconnected | ConnectionPhase::Failed
             ) {
                 *lock(&runtime.desired_connection) = Some(host);
-                runtime.restore_connection().await?;
+                if let Err(error) = runtime.restore_connection().await
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
             }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub fn network_changed(&self, available: bool) {
@@ -649,6 +665,17 @@ impl ClientCore {
         hosts.extend(lock(&self.runtimes).keys().cloned());
         for host in hosts {
             self.runtime(&host)?.disconnect().await?;
+        }
+        Ok(())
+    }
+
+    /// Flush caches and close active transports for process exit without
+    /// clearing persisted connection intents.
+    pub async fn shutdown(&self) -> Result<(), AppError> {
+        let _guard = self.operations.lock().await;
+        let runtimes: Vec<_> = lock(&self.runtimes).values().cloned().collect();
+        for runtime in runtimes {
+            runtime.shutdown().await?;
         }
         Ok(())
     }
@@ -2147,8 +2174,17 @@ mod tests {
             .unwrap();
         assert_eq!(persisted.hosts, BTreeSet::from(["other".into()]));
 
-        // Reopening the client restores every requested connection without taking selection.
+        // Clean shutdown flushes transports without erasing persisted intents,
+        // so reopening the client restores every previously connected host.
         client.select_host("host".into()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let after_shutdown: recovery::Connections = lock(&client.base.store)
+            .as_ref()
+            .unwrap()
+            .read_document("connections")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_shutdown.hosts, BTreeSet::from(["other".into()]));
         drop(client);
         let reopened = ClientCore::with_auth(
             first.core.secrets.clone(),
