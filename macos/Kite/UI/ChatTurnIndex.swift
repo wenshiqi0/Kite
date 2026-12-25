@@ -68,6 +68,66 @@ enum ChatTurnIndex {
         return stops
     }
 
+    /// Incrementally updates only the trailing turn's answer preview when a live reply updates
+    /// in place at the tail of an unchanged entry sequence, avoiding an O(N) scan per delta.
+    static func updateTrailingTurn(
+        _ existing: [ChatTurnStop],
+        for entries: [ChatEntry]
+    ) -> [ChatTurnStop] {
+        guard !existing.isEmpty,
+              let lastStop = existing.last,
+              case .message(let tailItem)? = entries.last,
+              tailItem.role == .assistant else {
+            return build(from: entries)
+        }
+
+        // Scan backward only within the final turn back to `lastStop.id`.
+        var currentFinalAnswer: String?
+        var currentAnyAnswer: String?
+        var foundStop = false
+        for index in stride(from: entries.count - 1, through: 0, by: -1) {
+            let entry = entries[index]
+            if entry.id == lastStop.id {
+                foundStop = true
+                break
+            }
+            guard case .message(let item) = entry else { continue }
+            switch item.role {
+            case .user:
+                // A newer real user turn exists after `lastStop`; fall back to a full rebuild.
+                if !item.isGlobalChatInstructions && !item.isChatSkillContextOnly && !userQuestionPreview(from: item.blocks).isEmpty {
+                    return build(from: entries)
+                }
+            case .assistant:
+                guard !item.isChatSkillContextOnly else { continue }
+                let preview = assistantAnswerPreview(from: item.blocks)
+                guard !preview.isEmpty else { continue }
+                if currentAnyAnswer == nil {
+                    currentAnyAnswer = preview
+                }
+                if !item.intermediate && currentFinalAnswer == nil {
+                    currentFinalAnswer = preview
+                }
+            case .tool, .error:
+                continue
+            }
+        }
+        guard foundStop else { return build(from: entries) }
+
+        let nextAnswer = currentFinalAnswer ?? currentAnyAnswer ?? ""
+        if nextAnswer == lastStop.answerPreview {
+            return existing
+        }
+        var updated = existing
+        updated[updated.count - 1] = ChatTurnStop(
+            id: lastStop.id,
+            ordinal: lastStop.ordinal,
+            questionPreview: lastStop.questionPreview,
+            answerPreview: nextAnswer
+        )
+        return updated
+    }
+
     /// Returns the turn stop ID that owns `entryID`, or nil if `entryID` precedes the first turn.
     static func turnID(
         containing entryID: ChatEntry.ID,

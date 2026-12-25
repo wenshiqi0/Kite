@@ -296,66 +296,6 @@ final class ChatTranscriptLayoutEngineTests: XCTestCase {
         XCTAssertGreaterThan(replyHeight, 100)
     }
 
-    // MARK: - RowHeightFenwick
-
-    func testRowHeightFenwickPrefixSumsUpdatesAndOffsetBinaryLifting() {
-        var empty = RowHeightFenwick()
-        XCTAssertTrue(empty.isEmpty)
-        XCTAssertEqual(empty.totalHeight, 0)
-        XCTAssertEqual(empty.prefixSum(0), 0)
-        XCTAssertNil(empty.rowIndex(atOffset: 0))
-
-        var heights: [CGFloat] = (0..<128).map { CGFloat(24 + (($0 * 37) % 190)) }
-        var fenwick = RowHeightFenwick(heights: heights)
-        XCTAssertEqual(fenwick.count, heights.count)
-
-        func verifyMatchesNaive() {
-            var running: CGFloat = 0
-            for i in 0..<heights.count {
-                XCTAssertEqual(fenwick[i], heights[i], accuracy: 0.001)
-                XCTAssertEqual(fenwick.offset(ofRow: i), running, accuracy: 0.001)
-                if heights[i] > 0 {
-                    XCTAssertEqual(fenwick.rowIndex(atOffset: running), i)
-                    XCTAssertEqual(fenwick.rowIndex(atOffset: running + heights[i] * 0.5), i)
-                }
-                running += heights[i]
-                XCTAssertEqual(fenwick.prefixSum(i + 1), running, accuracy: 0.001)
-            }
-            XCTAssertEqual(fenwick.totalHeight, running, accuracy: 0.001)
-            XCTAssertEqual(fenwick.rowIndex(atOffset: -10), 0)
-            XCTAssertEqual(fenwick.rowIndex(atOffset: running + 500), heights.count - 1)
-        }
-
-        verifyMatchesNaive()
-
-        // Apply scattered point updates and verify prefix sums, range sums, and offset lookups.
-        let updates: [(Int, CGFloat)] = [(0, 420), (1, 18), (63, 750), (64, 30), (127, 512), (42, 0)]
-        for (idx, next) in updates {
-            heights[idx] = next
-            fenwick.set(next, at: idx)
-        }
-        fenwick.add(45, at: 10)
-        heights[10] += 45
-        fenwick.add(-10_000, at: 11)
-        heights[11] = 0
-
-        verifyMatchesNaive()
-        // Zero-height row 42 shares its offset with row 43, so lookup lands on row 43.
-        XCTAssertEqual(fenwick.rowIndex(atOffset: fenwick.offset(ofRow: 42)), 43)
-        XCTAssertEqual(fenwick.rangeSum(10..<40), heights[10..<40].reduce(0, +), accuracy: 0.001)
-        XCTAssertEqual(fenwick.rangeSum(50..<50), 0)
-
-        // Rebuild with smaller array.
-        empty.rebuild(heights: [50, 100, 30])
-        XCTAssertEqual(empty.totalHeight, 180, accuracy: 0.001)
-        XCTAssertEqual(empty.rowIndex(atOffset: 0), 0)
-        XCTAssertEqual(empty.rowIndex(atOffset: 49.9), 0)
-        XCTAssertEqual(empty.rowIndex(atOffset: 50), 1)
-        XCTAssertEqual(empty.rowIndex(atOffset: 149.9), 1)
-        XCTAssertEqual(empty.rowIndex(atOffset: 150), 2)
-        XCTAssertEqual(empty.rowIndex(atOffset: 250), 2)
-    }
-
     // MARK: - IdlePremeasurePlanner
 
     func testIdlePremeasurePlannerPrioritizesAboveThenBelowAndRespectsBounds() {

@@ -252,5 +252,5 @@ macos/scripts/test.sh -only-testing:KiteTests/LongTranscriptBenchmarkTests
 
 ### In-app macOS performance HUD
 
-`macos/Kite/UI/ChatPerformanceHUD.swift` provides `ChatPerformanceMonitor` and `ChatPerformanceHUD` (toggled via `⌥⌘P` when attached in `ChatPane.swift` with `.chatPerformanceHUD(...)`). When disabled, no sampling task or timer runs and layout recording calls return immediately. When enabled, it displays rolling 120-sample `FPS`, `P95` frame interval, `Drop` count (> 16.7 ms), process `RSS` (via `MACH_TASK_BASIC_INFO`), `Rows`, and height-`Cache` coverage.
+`macos/Kite/UI/ChatPerformanceHUD.swift` provides `ChatPerformanceMonitor` and `ChatPerformanceHUD` (toggled via `⌥⌘P` in `ChatPane.swift`). When disabled, no sampling task or timer runs and `ChatPane` passes `onLayoutMetric: nil` to `ChatTranscriptViewport` so zero metric tasks are allocated. When enabled, it displays rolling 120-sample layout pass `P50` / `P95` duration (or `FPS` / `Drop` when fed display timestamps via `recordFrameTimestamp`), over-budget pass count (`Over`, > 16.7 ms), process `RSS` (via `MACH_TASK_BASIC_INFO`), `Rows`, and height-`Cache` coverage.
 

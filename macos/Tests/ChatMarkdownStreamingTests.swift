@@ -651,6 +651,42 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         XCTAssertEqual(metrics.blocksParsed, 0)
     }
 
+    func testLinkReferenceDefinitionsInsideBlockquoteListAndMultilineLabelsMatchFullParse() {
+        let cases: [(name: String, markdown: String)] = [
+            (
+                "blockquote",
+                "[指南][ref]\n\n> [ref]: https://example.com/guide"
+            ),
+            (
+                "list",
+                "[文档][list-ref]\n\n- [list-ref]: https://example.com/list"
+            ),
+            (
+                "multiline",
+                "[规范][multi\nline]\n\n[multi\nline]: https://example.com/multi"
+            )
+        ]
+
+        for testCase in cases {
+            ChatMarkdownDocument.resetCachesForTesting()
+            let split = ChatMarkdownBlockSplitter.split(testCase.markdown, streaming: true)
+            XCTAssertTrue(
+                split.requiresFullDocumentParse,
+                "Expected requiresFullDocumentParse for \(testCase.name) link reference definition"
+            )
+
+            let streamed = ChatMarkdownDocument(source: testCase.markdown, streaming: true)
+            let direct = ChatMarkdownDocument(source: testCase.markdown, streaming: false)
+            XCTAssertEqual(streamed.blocks, direct.blocks, "Mismatch for \(testCase.name)")
+            XCTAssertEqual(streamed.selectionText, direct.selectionText, "Selection mismatch for \(testCase.name)")
+
+            let links = streamed.blocks.flatMap { block -> [URL] in
+                block.text.runs.compactMap(\.link)
+            }
+            XCTAssertFalse(links.isEmpty, "Expected resolved link URL in first paragraph for \(testCase.name)")
+        }
+    }
+
     // MARK: - Helpers
 
     private func runConcurrentGCDPrewarm(_ messages: [(source: String, allowsAttachmentLinks: Bool)]) {

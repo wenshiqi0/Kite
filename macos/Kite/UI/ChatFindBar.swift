@@ -6,6 +6,11 @@ private struct ChatSearchEntriesBox: @unchecked Sendable {
     let entries: [ChatEntry]
 }
 
+enum ChatFindRefreshMode: Equatable {
+    case userInitiated
+    case passive
+}
+
 @MainActor @Observable
 final class ChatFindController {
     var isPresented = false
@@ -16,9 +21,12 @@ final class ChatFindController {
     private(set) var selectedIndex: Int?
     private(set) var isSearching = false
     private(set) var pendingLoadOlderSearch = false
+    private(set) var loadOlderAnchorFirstEntryID: ChatEntry.ID?
 
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var searchGeneration: UInt64 = 0
+    @ObservationIgnored private var queuedPassiveEntries: [ChatEntry]?
+    @ObservationIgnored private var queuedPassiveNavigate: (@MainActor (ChatEntry.ID) -> Void)?
 
     var trimmedQuery: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -55,6 +63,7 @@ final class ChatFindController {
         selectedIndex = nil
         isSearching = false
         pendingLoadOlderSearch = false
+        loadOlderAnchorFirstEntryID = nil
     }
 
     func reset(clearOptions: Bool = false) {
@@ -64,17 +73,26 @@ final class ChatFindController {
         }
     }
 
-    func beginLoadOlderAndContinue() {
-        pendingLoadOlderSearch = !trimmedQuery.isEmpty
+    func beginLoadOlderAndContinue(beforeFirstEntryID: ChatEntry.ID? = nil) {
+        guard !trimmedQuery.isEmpty else {
+            pendingLoadOlderSearch = false
+            loadOlderAnchorFirstEntryID = nil
+            return
+        }
+        pendingLoadOlderSearch = true
+        loadOlderAnchorFirstEntryID = beforeFirstEntryID
     }
 
     func finishLoadOlderWithoutNewEntries() {
         pendingLoadOlderSearch = false
+        loadOlderAnchorFirstEntryID = nil
     }
 
     func cancelSearch() {
         searchTask?.cancel()
         searchTask = nil
+        queuedPassiveEntries = nil
+        queuedPassiveNavigate = nil
         searchGeneration &+= 1
         isSearching = false
     }
@@ -83,76 +101,141 @@ final class ChatFindController {
         in entries: [ChatEntry],
         debounceNanoseconds: UInt64 = 120_000_000,
         preserveSelection: Bool = false,
+        mode: ChatFindRefreshMode? = nil,
         onNavigate: @escaping @MainActor (ChatEntry.ID) -> Void
     ) {
-        searchTask?.cancel()
-        searchTask = nil
-        searchGeneration &+= 1
-        let generation = searchGeneration
-
+        let effectiveMode = mode ?? (preserveSelection ? .passive : .userInitiated)
         let needle = trimmedQuery
         guard !needle.isEmpty else {
+            cancelSearch()
             matches = []
             selectedIndex = nil
-            isSearching = false
             pendingLoadOlderSearch = false
+            loadOlderAnchorFirstEntryID = nil
             return
         }
+
+        // Coalesce passive transcript updates while a search is already in flight so rapid streaming
+        // deltas neither starve a user-initiated query nor restart scans on every delta.
+        let olderPageArrivedNow = pendingLoadOlderSearch && hasOlderPageArrived(in: entries)
+        if effectiveMode == .passive, searchTask != nil, !olderPageArrivedNow {
+            queuedPassiveEntries = entries
+            queuedPassiveNavigate = onNavigate
+            return
+        }
+
+        searchTask?.cancel()
+        searchTask = nil
+        queuedPassiveEntries = nil
+        queuedPassiveNavigate = nil
+        searchGeneration &+= 1
+        let generation = searchGeneration
 
         isSearching = true
         let options = ChatTranscriptSearchOptions(includeTools: includeTools)
         let boxed = ChatSearchEntriesBox(entries: entries)
-        let previousEntryID = preserveSelection ? currentMatch?.entryID : nil
-        let preferNewOlder = pendingLoadOlderSearch
-        let previousMatchIDs = preferNewOlder ? Set(matches.map(\.entryID)) : []
+        let previousEntryID = (preserveSelection || effectiveMode == .passive) ? currentMatch?.entryID : nil
+        let effectiveDebounce: UInt64 = effectiveMode == .userInitiated ? debounceNanoseconds : 0
 
         searchTask = Task { @MainActor [weak self] in
-            if debounceNanoseconds > 0 {
-                try? await Task.sleep(nanoseconds: debounceNanoseconds)
+            if effectiveDebounce > 0 {
+                try? await Task.sleep(nanoseconds: effectiveDebounce)
             }
             guard !Task.isCancelled, let self, self.searchGeneration == generation else { return }
 
-            let found = await Task.detached(priority: .userInitiated) {
+            let worker = Task.detached(priority: .userInitiated) {
                 ChatTranscriptSearcher.search(
                     query: needle,
                     in: boxed.entries,
                     options: options,
                     checkCancellation: true
                 )
-            }.value
+            }
+            let found = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
 
             guard !Task.isCancelled, self.searchGeneration == generation else { return }
             self.searchTask = nil
             self.isSearching = false
             self.matches = found
 
-            guard !found.isEmpty else {
+            let prependedIDs = self.consumePrependedEntryIDsIfArrived(in: boxed.entries)
+
+            if found.isEmpty {
                 self.selectedIndex = nil
-                if preferNewOlder {
-                    self.pendingLoadOlderSearch = false
+            } else if let prependedIDs {
+                if let olderMatchIndex = found.firstIndex(where: { prependedIDs.contains($0.entryID) }) {
+                    self.selectedIndex = olderMatchIndex
+                    onNavigate(found[olderMatchIndex].entryID)
+                } else if let previousEntryID,
+                          let preservedIndex = found.firstIndex(where: { $0.entryID == previousEntryID }) {
+                    self.selectedIndex = preservedIndex
+                } else {
+                    self.selectedIndex = 0
                 }
-                return
-            }
-
-            if preferNewOlder {
-                self.pendingLoadOlderSearch = false
-                if let newOlderIndex = found.firstIndex(where: { !previousMatchIDs.contains($0.entryID) }) {
-                    self.selectedIndex = newOlderIndex
-                    onNavigate(found[newOlderIndex].entryID)
-                    return
+            } else if effectiveMode == .passive {
+                // Passive refreshes (streaming deltas or normal upward pagination) must never
+                // hijack the user's reading anchor, even when transitioning from 0 matches to >= 1.
+                if let previousEntryID,
+                   let preservedIndex = found.firstIndex(where: { $0.entryID == previousEntryID }) {
+                    self.selectedIndex = preservedIndex
+                } else {
+                    self.selectedIndex = 0
+                }
+            } else {
+                // User-initiated query or option change.
+                if preserveSelection,
+                   let previousEntryID,
+                   let preservedIndex = found.firstIndex(where: { $0.entryID == previousEntryID }) {
+                    self.selectedIndex = preservedIndex
+                } else {
+                    self.selectedIndex = 0
+                    onNavigate(found[0].entryID)
                 }
             }
 
-            if preserveSelection,
-               let previousEntryID,
-               let preservedIndex = found.firstIndex(where: { $0.entryID == previousEntryID }) {
-                self.selectedIndex = preservedIndex
-                return
+            if let nextEntries = self.queuedPassiveEntries, let nextNavigate = self.queuedPassiveNavigate {
+                self.queuedPassiveEntries = nil
+                self.queuedPassiveNavigate = nil
+                self.scheduleSearch(
+                    in: nextEntries,
+                    debounceNanoseconds: 0,
+                    preserveSelection: true,
+                    mode: .passive,
+                    onNavigate: nextNavigate
+                )
             }
-
-            self.selectedIndex = 0
-            onNavigate(found[0].entryID)
         }
+    }
+
+    private func hasOlderPageArrived(in entries: [ChatEntry]) -> Bool {
+        guard pendingLoadOlderSearch else { return false }
+        guard let anchor = loadOlderAnchorFirstEntryID else {
+            return !entries.isEmpty
+        }
+        guard let anchorIndex = entries.firstIndex(where: { $0.id == anchor }) else {
+            return false
+        }
+        return anchorIndex > 0
+    }
+
+    private func consumePrependedEntryIDsIfArrived(in entries: [ChatEntry]) -> Set<ChatEntry.ID>? {
+        guard pendingLoadOlderSearch else { return nil }
+        guard let anchor = loadOlderAnchorFirstEntryID else {
+            guard !entries.isEmpty else { return nil }
+            pendingLoadOlderSearch = false
+            loadOlderAnchorFirstEntryID = nil
+            return Set(entries.map(\.id))
+        }
+        guard let anchorIndex = entries.firstIndex(where: { $0.id == anchor }), anchorIndex > 0 else {
+            return nil
+        }
+        pendingLoadOlderSearch = false
+        loadOlderAnchorFirstEntryID = nil
+        return Set(entries[0..<anchorIndex].map(\.id))
     }
 
     func step(forward: Bool, onNavigate: (ChatEntry.ID) -> Void) {

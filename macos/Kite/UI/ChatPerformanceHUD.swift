@@ -54,12 +54,17 @@ final class ChatPerformanceMonitor {
 
     private(set) var enabled = false
     private(set) var fps: Double = 0
+    private(set) var p50LayoutMs: Double = 0
     private(set) var p95FrameMs: Double = 0
     private(set) var droppedFrames: Int = 0
+    private(set) var hasFrameTimestamps = false
     private(set) var residentMiB: Double = 0
     private(set) var rowCount: Int = 0
     private(set) var cachedHeights: Int = 0
     private(set) var sampleCount: Int = 0
+
+    var p95LayoutMs: Double { p95FrameMs }
+    var overBudgetPasses: Int { droppedFrames }
 
     var cacheHitRatio: Double {
         guard rowCount > 0 else { return 0 }
@@ -126,8 +131,10 @@ final class ChatPerformanceMonitor {
         lastFrameTimestamp = nil
         sampleCount = 0
         fps = 0
+        p50LayoutMs = 0
         p95FrameMs = 0
         droppedFrames = 0
+        hasFrameTimestamps = false
         if enabled {
             residentMiB = ProcessMemoryMetrics.residentMiB()
         }
@@ -169,6 +176,7 @@ final class ChatPerformanceMonitor {
             return
         }
         let deltaMs = max(0, (timestamp - previous) * 1_000.0)
+        hasFrameTimestamps = true
         recordLayoutSample(
             durationMs: deltaMs,
             rowCount: rowCount ?? self.rowCount,
@@ -180,6 +188,7 @@ final class ChatPerformanceMonitor {
         guard filledCount > 0 else {
             sampleCount = 0
             fps = 0
+            p50LayoutMs = 0
             p95FrameMs = 0
             droppedFrames = 0
             return
@@ -189,6 +198,7 @@ final class ChatPerformanceMonitor {
         let sum = active.reduce(0, +)
         let meanMs = sum / Double(active.count)
         fps = meanMs > 0 ? min(Self.maxReportedFPS, 1_000.0 / meanMs) : Self.maxReportedFPS
+        p50LayoutMs = ChatPerformanceStats.percentile(active, fraction: 0.50)
         p95FrameMs = ChatPerformanceStats.percentile(active, fraction: 0.95)
         droppedFrames = active.reduce(0) { count, sample in
             count + (sample > Self.droppedFrameThresholdMs ? 1 : 0)
@@ -208,11 +218,21 @@ struct ChatPerformanceHUD: View {
         if monitor.enabled {
             let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
             HStack(spacing: 10) {
-                metricCell(
-                    label: "FPS",
-                    value: monitor.sampleCount > 0 ? String(format: "%.0f", monitor.fps) : "--",
-                    valueColor: fpsColor
-                )
+                if monitor.hasFrameTimestamps {
+                    metricCell(
+                        label: "FPS",
+                        value: monitor.sampleCount > 0 ? String(format: "%.0f", monitor.fps) : "--",
+                        valueColor: fpsColor
+                    )
+                } else {
+                    metricCell(
+                        label: "P50",
+                        value: monitor.sampleCount > 0 ? String(format: "%.1fms", monitor.p50LayoutMs) : "--",
+                        valueColor: monitor.p50LayoutMs > ChatPerformanceMonitor.droppedFrameThresholdMs
+                            ? KitePalette.warning
+                            : (monitor.sampleCount > 0 ? KitePalette.running : KitePalette.muted)
+                    )
+                }
                 divider
                 metricCell(
                     label: "P95",
@@ -223,7 +243,7 @@ struct ChatPerformanceHUD: View {
                 )
                 divider
                 metricCell(
-                    label: "Drop",
+                    label: monitor.hasFrameTimestamps ? "Drop" : "Over",
                     value: "\(monitor.droppedFrames)",
                     valueColor: monitor.droppedFrames > 0 ? KitePalette.warning : KitePalette.text
                 )

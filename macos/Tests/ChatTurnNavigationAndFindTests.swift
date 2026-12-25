@@ -327,7 +327,7 @@ final class ChatTurnNavigationAndFindTests: XCTestCase {
         XCTAssertEqual(navigated.last, .message("u3"))
 
         // Simulate loading older history containing an even older match and continuing search.
-        controller.beginLoadOlderAndContinue()
+        controller.beginLoadOlderAndContinue(beforeFirstEntryID: initialEntries.first?.id)
         XCTAssertTrue(controller.pendingLoadOlderSearch)
         let expandedEntries = ChatTimeline.project([
             item("u1", .user, [.text(text: "Older turn alpha")]),
@@ -335,7 +335,12 @@ final class ChatTurnNavigationAndFindTests: XCTestCase {
             item("a2", .assistant, [.text(text: "Reply beta")]),
             item("u3", .user, [.text(text: "Third turn alpha")])
         ])
-        controller.scheduleSearch(in: expandedEntries, debounceNanoseconds: 0, preserveSelection: true) { id in
+        controller.scheduleSearch(
+            in: expandedEntries,
+            debounceNanoseconds: 0,
+            preserveSelection: true,
+            mode: .passive
+        ) { id in
             navigated.append(id)
         }
         try await waitUntil { !controller.isSearching && controller.matches.count == 3 }
@@ -350,6 +355,159 @@ final class ChatTurnNavigationAndFindTests: XCTestCase {
         XCTAssertEqual(controller.matches, [])
         XCTAssertNil(controller.selectedIndex)
         XCTAssertFalse(controller.includeTools)
+    }
+
+    @MainActor
+    func testPassiveRefreshFromZeroMatchesDoesNotHijackReadingPosition() async throws {
+        let controller = ChatFindController()
+        let initialEntries = ChatTimeline.project([
+            item("u1", .user, [.text(text: "First question")]),
+            item("a1", .assistant, [.text(text: "Initial answer")])
+        ])
+
+        var navigated: [ChatEntry.ID] = []
+        controller.open()
+        controller.query = "needle"
+        controller.scheduleSearch(
+            in: initialEntries,
+            debounceNanoseconds: 0,
+            preserveSelection: false,
+            mode: .userInitiated
+        ) { navigated.append($0) }
+        try await waitUntil { !controller.isSearching }
+        XCTAssertTrue(controller.matches.isEmpty)
+        XCTAssertNil(controller.selectedIndex)
+        XCTAssertTrue(navigated.isEmpty)
+
+        // 1. Streaming tail delta brings the first match while the user is reading older history.
+        let withStreamMatch = ChatTimeline.project([
+            item("u1", .user, [.text(text: "First question")]),
+            item("a1", .assistant, [.text(text: "Initial answer now contains needle")])
+        ])
+        controller.scheduleSearch(
+            in: withStreamMatch,
+            debounceNanoseconds: 0,
+            preserveSelection: true,
+            mode: .passive
+        ) { navigated.append($0) }
+        try await waitUntil { !controller.isSearching && controller.matches.count == 1 }
+        XCTAssertEqual(controller.matches.map(\.entryID), [.message("a1")])
+        XCTAssertEqual(controller.selectedIndex, 0)
+        XCTAssertTrue(
+            navigated.isEmpty,
+            "Passive refresh transitioning from 0 matches to 1 via streaming must not navigate"
+        )
+
+        // 2. Normal upward pagination brings a match from older history without clicking "Load older & continue".
+        controller.query = "older-only"
+        controller.scheduleSearch(
+            in: initialEntries,
+            debounceNanoseconds: 0,
+            preserveSelection: false,
+            mode: .userInitiated
+        ) { navigated.append($0) }
+        try await waitUntil { !controller.isSearching && controller.matches.isEmpty }
+        let withNormalOlderPage = ChatTimeline.project([
+            item("u0", .user, [.text(text: "History containing older-only")]),
+            item("u1", .user, [.text(text: "First question")]),
+            item("a1", .assistant, [.text(text: "Initial answer")])
+        ])
+        controller.scheduleSearch(
+            in: withNormalOlderPage,
+            debounceNanoseconds: 0,
+            preserveSelection: true,
+            mode: .passive
+        ) { navigated.append($0) }
+        try await waitUntil { !controller.isSearching && controller.matches.count == 1 }
+        XCTAssertTrue(
+            navigated.isEmpty,
+            "Passive refresh after normal upward scroll pagination must not hijack reading position"
+        )
+    }
+
+    @MainActor
+    func testLoadOlderContinueIgnoresStreamingTailMatchUntilOlderPagePrepends() async throws {
+        let controller = ChatFindController()
+        let baseEntries = ChatTimeline.project([
+            item("u2", .user, [.text(text: "Second question")]),
+            item("a2", .assistant, [.text(text: "Working on it...")])
+        ])
+
+        var navigated: [ChatEntry.ID] = []
+        controller.open()
+        controller.query = "target-token"
+        controller.scheduleSearch(
+            in: baseEntries,
+            debounceNanoseconds: 0,
+            preserveSelection: false,
+            mode: .userInitiated
+        ) { navigated.append($0) }
+        try await waitUntil { !controller.isSearching && controller.matches.isEmpty }
+
+        // User explicitly clicks "Load older & continue".
+        controller.beginLoadOlderAndContinue(beforeFirstEntryID: baseEntries.first?.id)
+        XCTAssertTrue(controller.pendingLoadOlderSearch)
+
+        // A streaming tail update arrives FIRST with a matching token before the older page lands.
+        let afterTailDelta = ChatTimeline.project([
+            item("u2", .user, [.text(text: "Second question")]),
+            item("a2", .assistant, [.text(text: "Working on it... found target-token at tail")])
+        ])
+        controller.scheduleSearch(
+            in: afterTailDelta,
+            debounceNanoseconds: 0,
+            preserveSelection: true,
+            mode: .passive
+        ) { navigated.append($0) }
+        try await waitUntil { !controller.isSearching && controller.matches.count == 1 }
+        XCTAssertTrue(
+            controller.pendingLoadOlderSearch,
+            "Tail streaming delta must not prematurely consume pendingLoadOlderSearch"
+        )
+        XCTAssertTrue(
+            navigated.isEmpty,
+            "Tail streaming match must not steal navigation from pending load-older search"
+        )
+
+        // Now the actual older page prepends before `u2` with an older match.
+        let afterOlderPrepend = ChatTimeline.project([
+            item("u1", .user, [.text(text: "Earlier discussion of target-token")]),
+            item("u2", .user, [.text(text: "Second question")]),
+            item("a2", .assistant, [.text(text: "Working on it... found target-token at tail")])
+        ])
+        controller.scheduleSearch(
+            in: afterOlderPrepend,
+            debounceNanoseconds: 0,
+            preserveSelection: true,
+            mode: .passive
+        ) { navigated.append($0) }
+        try await waitUntil { !controller.isSearching && controller.matches.count == 2 }
+        XCTAssertFalse(controller.pendingLoadOlderSearch)
+        XCTAssertEqual(controller.currentMatch?.entryID, .message("u1"))
+        XCTAssertEqual(navigated, [.message("u1")])
+    }
+
+    func testTurnIndexIncrementalTrailingUpdateMatchesFullBuild() {
+        let baseEntries = ChatTimeline.project([
+            item("u1", .user, [.text(text: "First question")]),
+            item("a1", .assistant, [.text(text: "First final answer")]),
+            item("u2", .user, [.text(text: "Second question")]),
+            item("a2-mid", .assistant, [.text(text: "Checking logs...")], intermediate: true),
+            item("a2-final", .assistant, [.text(text: "Partial stream")])
+        ])
+        let initialStops = ChatTurnIndex.build(from: baseEntries)
+
+        let updatedEntries = ChatTimeline.project([
+            item("u1", .user, [.text(text: "First question")]),
+            item("a1", .assistant, [.text(text: "First final answer")]),
+            item("u2", .user, [.text(text: "Second question")]),
+            item("a2-mid", .assistant, [.text(text: "Checking logs...")], intermediate: true),
+            item("a2-final", .assistant, [.text(text: "Completed final answer after streaming")])
+        ])
+        let incremental = ChatTurnIndex.updateTrailingTurn(initialStops, for: updatedEntries)
+        let rebuilt = ChatTurnIndex.build(from: updatedEntries)
+        XCTAssertEqual(incremental, rebuilt)
+        XCTAssertEqual(incremental.last?.answerPreview, "Completed final answer after streaming")
     }
 
     // MARK: - Helpers

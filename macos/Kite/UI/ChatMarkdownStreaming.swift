@@ -157,7 +157,7 @@ enum ChatMarkdownBlockSplitter {
         let lines = scanLines(utf8)
         var rawBlocks: [RawBlock] = []
         var active: ActiveBlock?
-        var requiresFullDocumentParse = false
+        let requiresFullDocumentParse = containsLinkReferenceDefinition(in: utf8, lines: lines)
 
         var index = 0
         while index < lines.count {
@@ -466,10 +466,6 @@ enum ChatMarkdownBlockSplitter {
             // Starting a new top-level block seals the preceding top-level block.
             if !rawBlocks.isEmpty {
                 rawBlocks[rawBlocks.count - 1].explicitlyClosed = true
-            }
-
-            if !requiresFullDocumentParse && isPotentialLinkReferenceDefinition(in: utf8, range: range, indent: indent) {
-                requiresFullDocumentParse = true
             }
 
             if indent.columns >= 4 {
@@ -1201,6 +1197,140 @@ enum ChatMarkdownBlockSplitter {
     }
 
     // MARK: - Link Reference Definitions & Multi-Line HTML Blocks
+
+    /// Scans all lines outside fenced code blocks for link/footnote reference definitions,
+    /// including definitions nested inside blockquotes (`> [ref]: ...`), lists (`- [ref]: ...`),
+    /// or spanning multiple lines (`[multi\nline]: ...`).
+    private static func containsLinkReferenceDefinition(
+        in utf8: String.UTF8View, lines: [LineRecord]
+    ) -> Bool {
+        var openFence: FenceInfo?
+        var openLabelActive = false
+
+        for line in lines {
+            let range = line.contentRange
+            let indent = leadingIndent(in: utf8, range: range)
+
+            if let fence = openFence {
+                if isClosingFence(in: utf8, range: range, indent: indent, fence: fence) {
+                    openFence = nil
+                }
+                continue
+            }
+
+            if indent.isBlank {
+                openLabelActive = false
+                continue
+            }
+
+            if let fence = parseOpeningFence(in: utf8, range: range, indent: indent) {
+                openFence = fence
+                openLabelActive = false
+                continue
+            }
+
+            // Strip any nesting blockquote (`> `) and list marker (`- ` / `1. `) prefixes.
+            let innerRange = stripContainerPrefixes(in: utf8, range: range)
+            let innerIndent = leadingIndent(in: utf8, range: innerRange)
+            if innerIndent.isBlank {
+                openLabelActive = false
+                continue
+            }
+            if innerIndent.columns >= 4 {
+                openLabelActive = false
+                continue
+            }
+
+            if isPotentialLinkReferenceDefinition(in: utf8, range: innerRange, indent: innerIndent) {
+                return true
+            }
+
+            if openLabelActive {
+                if hasUnescapedClosingBracketColon(in: utf8, from: innerIndent.contentStart, to: innerRange.upperBound) {
+                    return true
+                }
+                if containsUnescapedByte(0x5B, in: utf8, from: innerIndent.contentStart, to: innerRange.upperBound)
+                    || containsUnescapedByte(0x5D, in: utf8, from: innerIndent.contentStart, to: innerRange.upperBound) {
+                    openLabelActive = false
+                }
+            }
+
+            if utf8[innerIndent.contentStart] == 0x5B { // '['
+                let afterOpen = utf8.index(after: innerIndent.contentStart)
+                if !containsUnescapedByte(0x5B, in: utf8, from: afterOpen, to: innerRange.upperBound)
+                    && !containsUnescapedByte(0x5D, in: utf8, from: afterOpen, to: innerRange.upperBound) {
+                    openLabelActive = true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func stripContainerPrefixes(
+        in utf8: String.UTF8View, range: Range<String.Index>
+    ) -> Range<String.Index> {
+        var current = range
+        while current.lowerBound < current.upperBound {
+            let indent = leadingIndent(in: utf8, range: current)
+            guard !indent.isBlank, indent.columns <= 3 else { break }
+            let byte = utf8[indent.contentStart]
+            if byte == 0x3E { // '>'
+                var next = utf8.index(after: indent.contentStart)
+                if next < current.upperBound && (utf8[next] == 0x20 || utf8[next] == 0x09) {
+                    next = utf8.index(after: next)
+                }
+                current = next..<current.upperBound
+                continue
+            }
+            if let marker = parseListMarker(in: utf8, range: current, indent: indent) {
+                current = marker.contentStart..<current.upperBound
+                continue
+            }
+            break
+        }
+        return current
+    }
+
+    private static func hasUnescapedClosingBracketColon(
+        in utf8: String.UTF8View, from start: String.Index, to end: String.Index
+    ) -> Bool {
+        var cursor = start
+        var escaped = false
+        while cursor < end {
+            let byte = utf8[cursor]
+            if escaped {
+                escaped = false
+            } else if byte == 0x5C {
+                escaped = true
+            } else if byte == 0x5B {
+                return false
+            } else if byte == 0x5D {
+                let next = utf8.index(after: cursor)
+                return next < end && utf8[next] == 0x3A
+            }
+            cursor = utf8.index(after: cursor)
+        }
+        return false
+    }
+
+    private static func containsUnescapedByte(
+        _ target: UInt8, in utf8: String.UTF8View, from start: String.Index, to end: String.Index
+    ) -> Bool {
+        var cursor = start
+        var escaped = false
+        while cursor < end {
+            let byte = utf8[cursor]
+            if escaped {
+                escaped = false
+            } else if byte == 0x5C {
+                escaped = true
+            } else if byte == target {
+                return true
+            }
+            cursor = utf8.index(after: cursor)
+        }
+        return false
+    }
 
     private static func isPotentialLinkReferenceDefinition(
         in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo

@@ -131,12 +131,13 @@ private struct ChatTranscriptSection: View {
                             in: model.chatEntries,
                             debounceNanoseconds: debounce ? 120_000_000 : 0,
                             preserveSelection: false,
+                            mode: .userInitiated,
                             onNavigate: navigateToEntry
                         )
                     },
                     onNavigate: navigateToEntry,
                     onLoadOlderAndContinue: {
-                        findController.beginLoadOlderAndContinue()
+                        findController.beginLoadOlderAndContinue(beforeFirstEntryID: model.chatEntries.first?.id)
                         loadOlder()
                     },
                     onClose: {
@@ -170,13 +171,13 @@ private struct ChatTranscriptSection: View {
                     onPrewarm: { row in
                         prewarmRow(row)
                     },
-                    onLayoutMetric: { frameMs, rowCount, cachedHeights in
+                    onLayoutMetric: perfMonitor.enabled ? { frameMs, rowCount, cachedHeights in
                         perfMonitor.recordLayoutSample(
                             durationMs: frameMs,
                             rowCount: rowCount,
                             cachedHeights: cachedHeights
                         )
-                    }
+                    } : nil
                 ) { row, hold in
                     switch row {
                     case .empty(let waiting, let loading):
@@ -315,9 +316,16 @@ private struct ChatTranscriptSection: View {
                 localScrollToID = nil
             }
         }
-        .onChange(of: transcriptKey, initial: true) { _, _ in
+        .onChange(of: transcriptKey, initial: true) { oldKey, newKey in
             let latestEntries = model.chatEntries
-            let nextStops = ChatTurnIndex.build(from: latestEntries)
+            let tailOnlyUpdate = oldKey.scope == newKey.scope
+                && oldKey.entryCount == newKey.entryCount
+                && oldKey.firstID == newKey.firstID
+                && oldKey.lastID == newKey.lastID
+                && !turnStops.isEmpty
+            let nextStops = tailOnlyUpdate
+                ? ChatTurnIndex.updateTrailingTurn(turnStops, for: latestEntries)
+                : ChatTurnIndex.build(from: latestEntries)
             if turnStops != nextStops {
                 turnStops = nextStops
             }
@@ -327,17 +335,18 @@ private struct ChatTranscriptSection: View {
             if findController.isPresented && !findController.trimmedQuery.isEmpty {
                 findController.scheduleSearch(
                     in: latestEntries,
-                    debounceNanoseconds: findController.pendingLoadOlderSearch ? 0 : 120_000_000,
+                    debounceNanoseconds: 0,
                     preserveSelection: true,
+                    mode: .passive,
                     onNavigate: navigateToEntry
                 )
             }
         }
         .onChange(of: searchRefreshKey) { oldKey, newKey in
-            if oldKey.transcript == newKey.transcript
-                && oldKey.historyLoading
+            if oldKey.historyLoading
                 && !newKey.historyLoading
-                && findController.pendingLoadOlderSearch {
+                && findController.pendingLoadOlderSearch
+                && newKey.transcript.firstID == findController.loadOlderAnchorFirstEntryID {
                 findController.finishLoadOlderWithoutNewEntries()
             }
         }
