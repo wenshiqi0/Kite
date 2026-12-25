@@ -224,3 +224,33 @@ See [Bun server development](development/bun-server.md) for the strict typecheck
 `NativePresentationTest.responsePhaseChangesKeepTheSameSelectableMarkdown` retains the native text object across phase changes and completion of an already displayed strong span, while unfinished final markers still follow CommonMark. `WorkspaceRefinementPresentationTest.streamingRepliesRetainTheirViewAndFollowOnlyWhileReadingTheTail` uses the production tail follower with synthetic long replies. It awaits each of 24 actual Android draws and measured text heights, checks native-view retention and absence of hidden/zero-height draws, preserves a reader's history position, resumes explicit tail following and handles completion with a shorter reply and removed feedback. These are local native presentation checks; physical-handset flicker remains separate acceptance.
 
 The [dropdown and chat list regressions](product/2026-11-24/android-list-stability/acceptance.md) retain an open permission menu when settings are inserted before it, preserve a model popup's identity and bounds during chat updates, and verify a bounded pool of native Markdown views during local scrolling. Native recycling checks remove old selection and attachment actions without discarding unchanged rendered text. The viewport fixture also combines resizing with appended/removed rows and checks the tail on every draw. The continuously animated streaming fixture awaits rendered content and geometry instead of global UI idleness.
+
+## Long-transcript performance benchmarks
+
+Standardized deterministic benchmarks use a fixed-seed SplitMix64 generator (`0x4B49544520260001`) to produce mixed 5,000-row and 20,000-row conversations containing user prompts, multi-section CJK + Markdown assistant replies (headings, lists, fenced code blocks, and GFM tables), consecutive tool-call bursts, and periodic turn errors.
+
+### Commands
+
+```bash
+# Rust domain parsing, merge, and AppCore 20k pagination + 200-step streaming delta checks
+cargo test -p kite-app --test long_transcript_perf -- --nocapture
+
+# macOS 5k/20k viewport, prepend anchor, streaming Markdown, and scroll-up XCTest suite
+macos/scripts/test.sh -only-testing:KiteTests/LongTranscriptBenchmarkTests
+```
+
+### Scenarios and metrics
+
+| Suite | Scenario | Scope & invariants | Structured log line |
+| --- | --- | --- | --- |
+| Rust (`crates/kite-app/tests/long_transcript_perf.rs`) | `parse_and_merge` | Parses 5k & 20k synthetic JSONL (paged 2,000/page and single-shot), merges overlapping pages via `history::merge`, and runs `Item::presentation()` while checking exact IDs, roles, and tool completion | `[KITE-RUST-BENCH] scenario=parse_and_merge items=... paged_total_ms=... page_p50_ms=... page_p95_ms=... merge_ms=... presentation_ms=... single_shot_ms=...` |
+| Rust (`crates/kite-app/tests/long_transcript_perf.rs`) | `app_core_20k_e2e` | Drives `AppCore` over an in-process loopback SSH peer: opens trailing 2k page, prepends 9 older pages via `load_older_history` to 20,000 items, then streams 200 tail chunks and verifies exact incremental `conversation_since` edits (no full-list replay) plus journal overflow reset | `[KITE-RUST-BENCH] scenario=app_core_20k_e2e items=20000 pages=... initial_open_ms=... prepend_total_ms=... prepend_p50_ms=... prepend_p95_ms=... stream_steps=200 stream_total_ms=... stream_p50_ms=... stream_p95_ms=... stream_max_ms=...` |
+| macOS (`macos/Tests/LongTranscriptBenchmarkTests.swift`) | `stress_20k_open_and_timeline` | Projects 20,000 rows through `ChatTimeline` and mounts `ChatTranscriptViewport` in an offscreen 1100×900 window until bottom settle; verifies offscreen laziness and Mach RSS | `[KITE-BENCH] scenario=stress_20k_open_and_timeline items=... rows=20000 appeared=... timeline_ms=... open_ms=... rss_mb=...` |
+| macOS (`macos/Tests/LongTranscriptBenchmarkTests.swift`) | `history_prepend_5k_anchor` | Opens trailing 300 rows, prepends 10 batches to 5,000 rows, measures per-batch P50/P95 latency, and verifies visible reading-anchor stability | `[KITE-BENCH] scenario=history_prepend_5k_anchor rows=5000 batches=10 p50_ms=... p95_ms=... total_ms=... rss_mb=...` |
+| macOS (`macos/Tests/LongTranscriptBenchmarkTests.swift`) | `streaming_6k_markdown_growth` | Streams a ~6,000-character multi-section CJK/code/table Markdown reply in 150 cumulative chunks; records `ChatMarkdownDocument` parse and SwiftUI layout P50/P95 | `[KITE-BENCH] scenario=streaming_6k_markdown_growth chunks=150 chars=... sections=... parse_p50_ms=... parse_p95_ms=... frame_p50_ms=... frame_p95_ms=... total_ms=... rss_mb=...` |
+| macOS (`macos/Tests/LongTranscriptBenchmarkTests.swift`) | `scroll_up_long_transcript` | Scrolls upward 60 steps through a 5,000-row transcript in a 1100×900 window, checks visible-row attachment, and reports step P50/P95, dropped frames (> 16.7 ms), and RSS | `[KITE-BENCH] scenario=scroll_up_long_transcript rows=5000 steps=60 appeared=... p50_ms=... p95_ms=... dropped=... rss_mb=...` |
+
+### In-app macOS performance HUD
+
+`macos/Kite/UI/ChatPerformanceHUD.swift` provides `ChatPerformanceMonitor` and `ChatPerformanceHUD` (toggled via `⌥⌘P` when attached in `ChatPane.swift` with `.chatPerformanceHUD(...)`). When disabled, no sampling task or timer runs and layout recording calls return immediately. When enabled, it displays rolling 120-sample `FPS`, `P95` frame interval, `Drop` count (> 16.7 ms), process `RSS` (via `MACH_TASK_BASIC_INFO`), `Rows`, and height-`Cache` coverage.
+
