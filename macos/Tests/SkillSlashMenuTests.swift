@@ -189,6 +189,49 @@ final class SkillSlashMenuTests: XCTestCase {
         menu.updateEditor(text: "/", selection: NSRange(location: 1, length: 0), hasMarkedText: false)
         XCTAssertTrue(menu.isOpen(canUseSkills: true))
 
+        // B-1 (shift): Inserting/deleting prefix before dismissed slash shifts dismissal without reopening.
+        menu.reset(draft: "")
+        menu.updateEditor(text: "a /med", selection: NSRange(location: 6, length: 0), hasMarkedText: false)
+        menu.dismiss()
+        XCTAssertEqual(menu.dismissedSlashStart, 2)
+        menu.updateEditor(text: "a /med", selection: NSRange(location: 0, length: 0), hasMarkedText: false)
+        menu.updateEditor(text: "xa /med", selection: NSRange(location: 1, length: 0), hasMarkedText: false)
+        XCTAssertEqual(menu.dismissedSlashStart, 3)
+        menu.updateEditor(text: "xa /med", selection: NSRange(location: 7, length: 0), hasMarkedText: false)
+        XCTAssertFalse(menu.isOpen(canUseSkills: true))
+
+        // Deleting prefix before dismissed slash shifts dismissal back.
+        menu.updateEditor(text: "xa /med", selection: NSRange(location: 1, length: 0), hasMarkedText: false)
+        menu.updateEditor(text: "a /med", selection: NSRange(location: 0, length: 0), hasMarkedText: false)
+        XCTAssertEqual(menu.dismissedSlashStart, 2)
+        menu.updateEditor(text: "a /med", selection: NSRange(location: 6, length: 0), hasMarkedText: false)
+        XCTAssertFalse(menu.isOpen(canUseSkills: true))
+
+        // Pasting '/new ' at offset 0 before dismissed '/med' shifts dismissal to '/med' and allows '/new' to open.
+        menu.reset(draft: "")
+        menu.updateEditor(text: "/med", selection: NSRange(location: 4, length: 0), hasMarkedText: false)
+        menu.dismiss()
+        XCTAssertEqual(menu.dismissedSlashStart, 0)
+        menu.updateEditor(text: "/med", selection: NSRange(location: 0, length: 0), hasMarkedText: false)
+        menu.updateEditor(text: "/new /med", selection: NSRange(location: 5, length: 0), hasMarkedText: false)
+        XCTAssertEqual(menu.dismissedSlashStart, 5)
+        menu.updateEditor(text: "/new /med", selection: NSRange(location: 4, length: 0), hasMarkedText: false)
+        XCTAssertTrue(menu.isOpen(canUseSkills: true))
+        XCTAssertEqual(menu.query(canUseSkills: true), "new")
+        menu.updateEditor(text: "/new /med", selection: NSRange(location: 9, length: 0), hasMarkedText: false)
+        XCTAssertFalse(menu.isOpen(canUseSkills: true))
+
+        // IME marked text before dismissed slash reconciles cleanly against the pre-IME text upon commit.
+        menu.reset(draft: "")
+        menu.updateEditor(text: "a /med", selection: NSRange(location: 6, length: 0), hasMarkedText: false)
+        menu.dismiss()
+        menu.updateEditor(text: "a /med", selection: NSRange(location: 0, length: 0), hasMarkedText: false)
+        menu.updateEditor(text: "nia /med", selection: NSRange(location: 2, length: 0), hasMarkedText: true)
+        menu.updateEditor(text: "你a /med", selection: NSRange(location: 1, length: 0), hasMarkedText: false)
+        XCTAssertEqual(menu.dismissedSlashStart, 3)
+        menu.updateEditor(text: "你a /med", selection: NSRange(location: 7, length: 0), hasMarkedText: false)
+        XCTAssertFalse(menu.isOpen(canUseSkills: true))
+
         // B-2: Manual open transitions into slash filtering and closes when trigger invalidates.
         menu.reset(draft: "")
         menu.openManual()

@@ -88,19 +88,72 @@ internal fun isDismissedSlashStillPresent(text: String, dismissedStart: Int): Bo
     return dismissedStart == 0 || text[dismissedStart - 1].isWhitespace()
 }
 
+private fun regionsEqual(a: String, aStart: Int, b: String, bStart: Int, length: Int): Boolean {
+    if (length <= 0) return true
+    return a.regionMatches(aStart, b, bStart, length)
+}
+
 internal fun reconcileDismissedSlashStart(
     dismissedStart: Int?,
     previousText: String,
     previousSelectionStart: Int,
     previousSelectionEnd: Int,
     newText: String,
+    newSelectionStart: Int,
+    newSelectionEnd: Int,
 ): Int? {
     if (dismissedStart == null) return null
     if (newText == previousText) return dismissedStart
-    if (previousSelectionStart != previousSelectionEnd) {
-        val selMin = minOf(previousSelectionStart, previousSelectionEnd)
-        val selMax = maxOf(previousSelectionStart, previousSelectionEnd)
-        if (dismissedStart in selMin until selMax) return null
+    val oldLen = previousText.length
+    val newLen = newText.length
+    val prevMin = minOf(previousSelectionStart, previousSelectionEnd).coerceIn(0, oldLen)
+    val prevMax = maxOf(previousSelectionStart, previousSelectionEnd).coerceIn(prevMin, oldLen)
+    val newMin = minOf(newSelectionStart, newSelectionEnd).coerceIn(0, newLen)
+    val newMax = maxOf(newSelectionStart, newSelectionEnd).coerceIn(newMin, newLen)
+
+    val oldEditStart: Int
+    val oldEditEnd: Int
+    when {
+        newMin == newMax && newMax >= prevMin &&
+            oldLen - prevMax == newLen - newMax &&
+            regionsEqual(previousText, 0, newText, 0, prevMin) &&
+            regionsEqual(previousText, prevMax, newText, newMax, oldLen - prevMax) -> {
+            oldEditStart = prevMin
+            oldEditEnd = prevMax
+        }
+        prevMin == prevMax && newMin == newMax && newMax < prevMin &&
+            oldLen - prevMax == newLen - newMax &&
+            regionsEqual(previousText, 0, newText, 0, newMax) &&
+            regionsEqual(previousText, prevMax, newText, newMax, oldLen - prevMax) -> {
+            oldEditStart = newMax
+            oldEditEnd = prevMax
+        }
+        prevMin == prevMax && newMin == newMax && newMax == prevMin && newLen < oldLen &&
+            regionsEqual(previousText, 0, newText, 0, prevMin) &&
+            regionsEqual(previousText, prevMin + (oldLen - newLen), newText, prevMin, newLen - prevMin) -> {
+            oldEditStart = prevMin
+            oldEditEnd = prevMin + (oldLen - newLen)
+        }
+        else -> {
+            var prefix = 0
+            val minLen = minOf(oldLen, newLen)
+            while (prefix < minLen && previousText[prefix] == newText[prefix]) {
+                prefix++
+            }
+            var suffix = 0
+            val maxSuffix = minOf(oldLen - prefix, newLen - prefix)
+            while (suffix < maxSuffix && previousText[oldLen - 1 - suffix] == newText[newLen - 1 - suffix]) {
+                suffix++
+            }
+            oldEditStart = prefix
+            oldEditEnd = oldLen - suffix
+        }
     }
-    return if (isDismissedSlashStillPresent(newText, dismissedStart)) dismissedStart else null
+
+    val nextStart = when {
+        dismissedStart < oldEditStart -> dismissedStart
+        dismissedStart >= oldEditEnd -> dismissedStart + (newLen - oldLen)
+        else -> return null
+    }
+    return if (isDismissedSlashStillPresent(newText, nextStart)) nextStart else null
 }

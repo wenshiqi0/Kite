@@ -1576,7 +1576,9 @@ internal sealed class MainWindow : Window
             lastDraftText,
             lastDraftSelectionStart,
             lastDraftSelectionEnd,
-            currentText);
+            currentText,
+            selStart,
+            selEnd);
         if (textChanged)
         {
             manualSkillMenuOpen = false;

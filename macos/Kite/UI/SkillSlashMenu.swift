@@ -109,22 +109,84 @@ enum SlashSkillMatcher {
         return dismissedStart == 0 || isWhitespace(ns.character(at: dismissedStart - 1))
     }
 
+    private static func regionsEqual(
+        _ a: NSString,
+        _ aStart: Int,
+        _ b: NSString,
+        _ bStart: Int,
+        length: Int
+    ) -> Bool {
+        if length <= 0 { return true }
+        for i in 0..<length {
+            if a.character(at: aStart + i) != b.character(at: bStart + i) {
+                return false
+            }
+        }
+        return true
+    }
+
     static func reconcileDismissedSlashStart(
         _ dismissedStart: Int?,
         previousText: String,
         previousSelection: NSRange,
-        newText: String
+        newText: String,
+        newSelection: NSRange
     ) -> Int? {
         guard let dismissedStart else { return nil }
         if newText == previousText { return dismissedStart }
-        if previousSelection.length > 0 {
-            let selStart = previousSelection.location
-            let selEnd = previousSelection.location + previousSelection.length
-            if dismissedStart >= selStart && dismissedStart < selEnd {
-                return nil
+        let oldNS = previousText as NSString
+        let newNS = newText as NSString
+        let oldLen = oldNS.length
+        let newLen = newNS.length
+        let prevMin = max(0, min(previousSelection.location, oldLen))
+        let prevMax = max(prevMin, min(previousSelection.location + previousSelection.length, oldLen))
+        let newMin = max(0, min(newSelection.location, newLen))
+        let newMax = max(newMin, min(newSelection.location + newSelection.length, newLen))
+
+        let oldEditStart: Int
+        let oldEditEnd: Int
+        if newMin == newMax && newMax >= prevMin &&
+            oldLen - prevMax == newLen - newMax &&
+            regionsEqual(oldNS, 0, newNS, 0, length: prevMin) &&
+            regionsEqual(oldNS, prevMax, newNS, newMax, length: oldLen - prevMax) {
+            oldEditStart = prevMin
+            oldEditEnd = prevMax
+        } else if prevMin == prevMax && newMin == newMax && newMax < prevMin &&
+            oldLen - prevMax == newLen - newMax &&
+            regionsEqual(oldNS, 0, newNS, 0, length: newMax) &&
+            regionsEqual(oldNS, prevMax, newNS, newMax, length: oldLen - prevMax) {
+            oldEditStart = newMax
+            oldEditEnd = prevMax
+        } else if prevMin == prevMax && newMin == newMax && newMax == prevMin && newLen < oldLen &&
+            regionsEqual(oldNS, 0, newNS, 0, length: prevMin) &&
+            regionsEqual(oldNS, prevMin + (oldLen - newLen), newNS, prevMin, length: newLen - prevMin) {
+            oldEditStart = prevMin
+            oldEditEnd = prevMin + (oldLen - newLen)
+        } else {
+            var prefix = 0
+            let minLen = min(oldLen, newLen)
+            while prefix < minLen && oldNS.character(at: prefix) == newNS.character(at: prefix) {
+                prefix += 1
             }
+            var suffix = 0
+            let maxSuffix = min(oldLen - prefix, newLen - prefix)
+            while suffix < maxSuffix &&
+                oldNS.character(at: oldLen - 1 - suffix) == newNS.character(at: newLen - 1 - suffix) {
+                suffix += 1
+            }
+            oldEditStart = prefix
+            oldEditEnd = oldLen - suffix
         }
-        return isDismissedSlashStillPresent(in: newText, dismissedStart: dismissedStart) ? dismissedStart : nil
+
+        let nextStart: Int
+        if dismissedStart < oldEditStart {
+            nextStart = dismissedStart
+        } else if dismissedStart >= oldEditEnd {
+            nextStart = dismissedStart + (newLen - oldLen)
+        } else {
+            return nil
+        }
+        return isDismissedSlashStillPresent(in: newText, dismissedStart: nextStart) ? nextStart : nil
     }
 }
 
@@ -157,48 +219,55 @@ final class ComposerSkillMenuState {
     var highlightedPath: String? = nil
     var highlightScrollToken: UInt64 = 0
     @ObservationIgnored let editorController = ComposerEditorController()
+    @ObservationIgnored private var lastReconciledText = ""
+    @ObservationIgnored private var lastReconciledSelection = NSRange(location: 0, length: 0)
 
     func reset(draft: String = "") {
         manualOpen = false
         dismissedSlashStart = nil
         activeText = draft
         activeSelection = NSRange(location: (draft as NSString).length, length: 0)
+        lastReconciledText = activeText
+        lastReconciledSelection = activeSelection
         hasMarkedText = false
         highlightedPath = nil
     }
 
     func syncExternalDraft(_ draft: String) {
-        let previousText = activeText
-        let previousSelection = activeSelection
         activeText = draft
         activeSelection = NSRange(location: (draft as NSString).length, length: 0)
+        guard !hasMarkedText else { return }
         dismissedSlashStart = SlashSkillMatcher.reconcileDismissedSlashStart(
             dismissedSlashStart,
-            previousText: previousText,
-            previousSelection: previousSelection,
-            newText: draft
+            previousText: lastReconciledText,
+            previousSelection: lastReconciledSelection,
+            newText: activeText,
+            newSelection: activeSelection
         )
-        if draft != previousText {
+        if activeText != lastReconciledText {
             manualOpen = false
         }
+        lastReconciledText = activeText
+        lastReconciledSelection = activeSelection
     }
 
     func updateEditor(text: String, selection: NSRange, hasMarkedText: Bool) {
-        let previousText = activeText
-        let previousSelection = activeSelection
         activeText = text
         activeSelection = selection
         self.hasMarkedText = hasMarkedText
         guard !hasMarkedText else { return }
         dismissedSlashStart = SlashSkillMatcher.reconcileDismissedSlashStart(
             dismissedSlashStart,
-            previousText: previousText,
-            previousSelection: previousSelection,
-            newText: text
+            previousText: lastReconciledText,
+            previousSelection: lastReconciledSelection,
+            newText: text,
+            newSelection: selection
         )
-        if text != previousText {
+        if text != lastReconciledText {
             manualOpen = false
         }
+        lastReconciledText = text
+        lastReconciledSelection = selection
     }
 
     func activeSlashTrigger(canUseSkills: Bool) -> SlashSkillTrigger? {
@@ -229,6 +298,10 @@ final class ComposerSkillMenuState {
 
     func openManual() {
         dismissedSlashStart = nil
+        if !hasMarkedText {
+            lastReconciledText = activeText
+            lastReconciledSelection = activeSelection
+        }
         let raw = SlashSkillMatcher.findTrigger(in: activeText, selection: activeSelection)
         manualOpen = raw == nil
         editorController.focusEditor()
@@ -237,6 +310,10 @@ final class ComposerSkillMenuState {
     func dismiss() {
         if let raw = SlashSkillMatcher.findTrigger(in: activeText, selection: activeSelection) {
             dismissedSlashStart = raw.start
+        }
+        if !hasMarkedText {
+            lastReconciledText = activeText
+            lastReconciledSelection = activeSelection
         }
         manualOpen = false
     }
@@ -262,6 +339,8 @@ final class ComposerSkillMenuState {
             let cleaned = SlashSkillMatcher.removeTrigger(from: activeText, trigger: trigger)
             activeText = cleaned.text
             activeSelection = NSRange(location: cleaned.cursor, length: 0)
+            lastReconciledText = activeText
+            lastReconciledSelection = activeSelection
             model.draft = cleaned.text
             editorController.replaceDraft(cleaned.text, cursor: cleaned.cursor, focus: true)
             if !alreadySelected {

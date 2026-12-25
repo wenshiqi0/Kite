@@ -64,6 +64,8 @@ class ComposerSkillSlashState(initialDraft: String = "") {
             previousSelectionStart = lastSelectionStart,
             previousSelectionEnd = lastSelectionEnd,
             newText = fieldValue.text,
+            newSelectionStart = fieldValue.selection.start,
+            newSelectionEnd = fieldValue.selection.end,
         )
         if (textChanged) {
             manualOpen = false

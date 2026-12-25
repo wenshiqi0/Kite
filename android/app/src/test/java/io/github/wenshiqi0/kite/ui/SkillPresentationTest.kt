@@ -115,6 +115,46 @@ class SkillPresentationTest {
         val replaced = TextFieldValue("/r", TextRange(2))
         state.syncDraft(replaced)
         assertTrue(state.isOpen(replaced, canUseSkills = true))
+
+        // B-1 (shift): Inserting/deleting text before a dismissed slash shifts dismissal without reopening.
+        val prefixSlash = TextFieldValue("a /med", TextRange(6))
+        state.syncDraft(prefixSlash)
+        state.dismiss(prefixSlash)
+        assertEquals(2, state.dismissedSlashStart)
+        state.syncDraft(TextFieldValue("a /med", TextRange(0)))
+        state.syncDraft(TextFieldValue("xa /med", TextRange(1)))
+        assertEquals(3, state.dismissedSlashStart)
+        val backAtEnd = TextFieldValue("xa /med", TextRange(7))
+        state.syncDraft(backAtEnd)
+        assertFalse(state.isOpen(backAtEnd, canUseSkills = true))
+
+        // Deleting prefix text before the dismissed slash shifts dismissal back cleanly.
+        state.syncDraft(TextFieldValue("xa /med", TextRange(1)))
+        state.syncDraft(TextFieldValue("a /med", TextRange(0)))
+        assertEquals(2, state.dismissedSlashStart)
+        state.syncDraft(TextFieldValue("a /med", TextRange(6)))
+        assertFalse(state.isOpen(TextFieldValue("a /med", TextRange(6)), canUseSkills = true))
+
+        // Breaking the whitespace boundary before the dismissed slash invalidates dismissal.
+        state.syncDraft(TextFieldValue("a /med", TextRange(2)))
+        state.syncDraft(TextFieldValue("a/med", TextRange(1)))
+        assertNull(state.dismissedSlashStart)
+
+        // Pasting '/new ' at offset 0 before dismissed '/med' shifts dismissal to '/med' and allows '/new' to open.
+        val soleSlash = TextFieldValue("/med", TextRange(4))
+        state.syncDraft(soleSlash)
+        state.dismiss(soleSlash)
+        assertEquals(0, state.dismissedSlashStart)
+        state.syncDraft(TextFieldValue("/med", TextRange(0)))
+        state.syncDraft(TextFieldValue("/new /med", TextRange(5)))
+        assertEquals(5, state.dismissedSlashStart)
+        val atNewSlash = TextFieldValue("/new /med", TextRange(4))
+        state.syncDraft(atNewSlash)
+        assertTrue(state.isOpen(atNewSlash, canUseSkills = true))
+        assertEquals("new", state.activeSlashTrigger(atNewSlash, canUseSkills = true)?.query)
+        val atOldSlash = TextFieldValue("/new /med", TextRange(9))
+        state.syncDraft(atOldSlash)
+        assertFalse(state.isOpen(atOldSlash, canUseSkills = true))
     }
 
     @Test fun manualOpenExitsWhenSlashFilteringStartsOrInvalidates() {

@@ -129,21 +129,80 @@ internal static class SkillSlashHelper
         return dismissedStart == 0 || char.IsWhiteSpace(text[dismissedStart - 1]);
     }
 
+    private static bool RegionsEqual(string a, int aStart, string b, int bStart, int length)
+    {
+        if (length <= 0) return true;
+        return a.AsSpan(aStart, length).SequenceEqual(b.AsSpan(bStart, length));
+    }
+
     public static int? ReconcileDismissedSlashStart(
         int? dismissedStart,
         string previousText,
         int previousSelectionStart,
         int previousSelectionEnd,
-        string newText)
+        string newText,
+        int newSelectionStart,
+        int newSelectionEnd)
     {
         if (dismissedStart is null) return null;
         if (newText == previousText) return dismissedStart;
-        if (previousSelectionStart != previousSelectionEnd)
+        int oldLen = previousText.Length;
+        int newLen = newText.Length;
+        int prevMin = Math.Clamp(Math.Min(previousSelectionStart, previousSelectionEnd), 0, oldLen);
+        int prevMax = Math.Clamp(Math.Max(previousSelectionStart, previousSelectionEnd), prevMin, oldLen);
+        int newMin = Math.Clamp(Math.Min(newSelectionStart, newSelectionEnd), 0, newLen);
+        int newMax = Math.Clamp(Math.Max(newSelectionStart, newSelectionEnd), newMin, newLen);
+
+        int oldEditStart;
+        int oldEditEnd;
+        if (newMin == newMax && newMax >= prevMin &&
+            oldLen - prevMax == newLen - newMax &&
+            RegionsEqual(previousText, 0, newText, 0, prevMin) &&
+            RegionsEqual(previousText, prevMax, newText, newMax, oldLen - prevMax))
         {
-            int selMin = Math.Min(previousSelectionStart, previousSelectionEnd);
-            int selMax = Math.Max(previousSelectionStart, previousSelectionEnd);
-            if (dismissedStart.Value >= selMin && dismissedStart.Value < selMax) return null;
+            oldEditStart = prevMin;
+            oldEditEnd = prevMax;
         }
-        return IsDismissedSlashStillPresent(newText, dismissedStart.Value) ? dismissedStart : null;
+        else if (prevMin == prevMax && newMin == newMax && newMax < prevMin &&
+            oldLen - prevMax == newLen - newMax &&
+            RegionsEqual(previousText, 0, newText, 0, newMax) &&
+            RegionsEqual(previousText, prevMax, newText, newMax, oldLen - prevMax))
+        {
+            oldEditStart = newMax;
+            oldEditEnd = prevMax;
+        }
+        else if (prevMin == prevMax && newMin == newMax && newMax == prevMin && newLen < oldLen &&
+            RegionsEqual(previousText, 0, newText, 0, prevMin) &&
+            RegionsEqual(previousText, prevMin + (oldLen - newLen), newText, prevMin, newLen - prevMin))
+        {
+            oldEditStart = prevMin;
+            oldEditEnd = prevMin + (oldLen - newLen);
+        }
+        else
+        {
+            int prefix = 0;
+            int minLen = Math.Min(oldLen, newLen);
+            while (prefix < minLen && previousText[prefix] == newText[prefix]) prefix++;
+            int suffix = 0;
+            int maxSuffix = Math.Min(oldLen - prefix, newLen - prefix);
+            while (suffix < maxSuffix && previousText[oldLen - 1 - suffix] == newText[newLen - 1 - suffix]) suffix++;
+            oldEditStart = prefix;
+            oldEditEnd = oldLen - suffix;
+        }
+
+        int nextStart;
+        if (dismissedStart.Value < oldEditStart)
+        {
+            nextStart = dismissedStart.Value;
+        }
+        else if (dismissedStart.Value >= oldEditEnd)
+        {
+            nextStart = dismissedStart.Value + (newLen - oldLen);
+        }
+        else
+        {
+            return null;
+        }
+        return IsDismissedSlashStillPresent(newText, nextStart) ? nextStart : null;
     }
 }
