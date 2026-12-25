@@ -99,11 +99,41 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
     var didScrollToID: (Row.ID) -> Void = { _ in }
     var estimatedHeight: ((Row, CGFloat) -> CGFloat)? = nil
     var onPrewarm: ((Row) -> Void)? = nil
-    var onLayoutMetric: (@MainActor (_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)? = nil
-    var metricClock: @MainActor () -> CFTimeInterval = { CACurrentMediaTime() }
-    @ViewBuilder let rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
+    let onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?
+    let metricClock: (() -> CFTimeInterval)?
+    let rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
 
     @State private var controls = ChatTranscriptControls()
+
+    init(
+        scope: ChatTranscriptScope,
+        rows: [Row],
+        contentInset: CGFloat = 16,
+        rowSpacing: CGFloat = 12,
+        keyboardActive: Bool = true,
+        loadOlder: (() -> Void)? = nil,
+        scrollToID: Row.ID? = nil,
+        didScrollToID: @escaping (Row.ID) -> Void = { _ in },
+        estimatedHeight: ((Row, CGFloat) -> CGFloat)? = nil,
+        onPrewarm: ((Row) -> Void)? = nil,
+        onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)? = nil,
+        metricClock: (() -> CFTimeInterval)? = nil,
+        @ViewBuilder rowContent: @escaping (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
+    ) {
+        self.scope = scope
+        self.rows = rows
+        self.contentInset = contentInset
+        self.rowSpacing = rowSpacing
+        self.keyboardActive = keyboardActive
+        self.loadOlder = loadOlder
+        self.scrollToID = scrollToID
+        self.didScrollToID = didScrollToID
+        self.estimatedHeight = estimatedHeight
+        self.onPrewarm = onPrewarm
+        self.onLayoutMetric = onLayoutMetric
+        self.metricClock = metricClock
+        self.rowContent = rowContent
+    }
 
     var body: some View {
         ChatTranscriptTableRepresentable(
@@ -305,8 +335,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
     let didScrollToID: (Row.ID) -> Void
     let estimatedHeight: ((Row, CGFloat) -> CGFloat)?
     let onPrewarm: ((Row) -> Void)?
-    let onLayoutMetric: (@MainActor (_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?
-    let metricClock: @MainActor () -> CFTimeInterval
+    let onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?
+    let metricClock: (() -> CFTimeInterval)?
     let controls: ChatTranscriptControls
     let rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
 
@@ -404,8 +434,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         private var didScrollToID: (Row.ID) -> Void
         private var estimatedHeight: ((Row, CGFloat) -> CGFloat)?
         private var onPrewarm: ((Row) -> Void)?
-        private var onLayoutMetric: (@MainActor (_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?
-        private var metricClock: @MainActor () -> CFTimeInterval = { CACurrentMediaTime() }
+        private var onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?
+        private var metricClock: () -> CFTimeInterval = { CACurrentMediaTime() }
         private var colorScheme: ColorScheme = .dark
         private var openURL: OpenURLAction = OpenURLAction { _ in .systemAction }
         private var openChatReadingPage: @MainActor (ChatReadingPage) -> Void = { _ in }
@@ -582,8 +612,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             didScrollToID: @escaping (Row.ID) -> Void,
             estimatedHeight: ((Row, CGFloat) -> CGFloat)?,
             onPrewarm: ((Row) -> Void)?,
-            onLayoutMetric: (@MainActor (_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?,
-            metricClock: @escaping @MainActor () -> CFTimeInterval,
+            onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?,
+            metricClock: (() -> CFTimeInterval)?,
             rowContent: @escaping (_ row: Row, _ hold: @escaping () -> Void) -> RowContent,
             colorScheme: ColorScheme,
             openURL: OpenURLAction,
@@ -597,7 +627,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             self.estimatedHeight = estimatedHeight
             self.onPrewarm = onPrewarm
             self.onLayoutMetric = onLayoutMetric
-            self.metricClock = metricClock
+            self.metricClock = metricClock ?? { CACurrentMediaTime() }
             self.colorScheme = colorScheme
             self.openURL = openURL
             self.openChatReadingPage = openChatReadingPage

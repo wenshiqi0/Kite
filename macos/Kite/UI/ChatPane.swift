@@ -287,7 +287,6 @@ private struct ChatTranscriptSection: View {
     }
 
     @MainActor
-    @ViewBuilder
     private func viewportSection(
         pane: ChatPaneState,
         destination: Destination,
@@ -300,17 +299,9 @@ private struct ChatTranscriptSection: View {
         let loadOlderAction: () -> Void = {
             triggerLoadOlder(pane: pane, destination: destination)
         }
-        let layoutMetricHandler: (@MainActor (Double, Int, Int) -> Void)? = perfMonitor.enabled
-            ? { frameMs, rowCount, cachedHeights in
-                perfMonitor.recordLayoutSample(
-                    durationMs: frameMs,
-                    rowCount: rowCount,
-                    cachedHeights: cachedHeights
-                )
-            }
-            : nil
+        let layoutMetricHandler = makeLayoutMetricHandler()
 
-        GeometryReader { proxy in
+        return GeometryReader { proxy in
             ChatTranscriptViewport(
                 scope: scope,
                 rows: rows,
@@ -332,10 +323,12 @@ private struct ChatTranscriptSection: View {
                 onPrewarm: { row in
                     prewarmRow(row)
                 },
-                onLayoutMetric: layoutMetricHandler
-            ) { row, hold in
-                viewportRowView(row: row, hold: hold, loadOlder: loadOlderAction)
-            }
+                onLayoutMetric: layoutMetricHandler,
+                metricClock: nil,
+                rowContent: { row, hold in
+                    viewportRowView(row: row, hold: hold, loadOlder: loadOlderAction)
+                }
+            )
             .frame(width: proxy.size.width, height: proxy.size.height)
             .environment(\.chatPerformanceMonitor, perfMonitor)
             .overlay(alignment: .topTrailing) {
@@ -351,6 +344,18 @@ private struct ChatTranscriptSection: View {
                     destination: destination
                 )
             }
+        }
+    }
+
+    @MainActor
+    private func makeLayoutMetricHandler() -> ((Double, Int, Int) -> Void)? {
+        guard perfMonitor.enabled else { return nil }
+        return { frameMs, rowCount, cachedHeights in
+            perfMonitor.recordLayoutSample(
+                durationMs: frameMs,
+                rowCount: rowCount,
+                cachedHeights: cachedHeights
+            )
         }
     }
 

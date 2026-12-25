@@ -865,26 +865,33 @@ private struct MetricsToggleTranscript: View {
         let height: CGFloat
     }
 
+    private func makeMetricCallback() -> ((Double, Int, Int) -> Void)? {
+        guard model.metricsEnabled else { return nil }
+        return { _, _, _ in
+            clockProbe?.callbacks += 1
+        }
+    }
+
     var body: some View {
         let rows = (0..<80).map { index in
             Row(id: index, height: (index.isMultiple(of: 2) ? 48 : 110) + (index == 79 ? model.tailExtraHeight : 0))
         }
+        let metricCallback = makeMetricCallback()
         ChatTranscriptViewport(
             scope: ChatTranscriptScope(host: "fixture", conversation: "metrics-toggle"),
             rows: rows,
             contentInset: model.contentInset,
             rowSpacing: model.rowSpacing,
-            onLayoutMetric: model.metricsEnabled ? { _, _, _ in
-                clockProbe?.callbacks += 1
-            } : nil,
+            onLayoutMetric: metricCallback,
             metricClock: {
                 clockProbe?.clockCalls += 1
                 return CACurrentMediaTime()
+            },
+            rowContent: { row, _ in
+                Text("Row \(row.id)")
+                    .frame(maxWidth: .infinity, minHeight: row.height, maxHeight: row.height, alignment: .topLeading)
             }
-        ) { row, _ in
-            Text("Row \(row.id)")
-                .frame(maxWidth: .infinity, minHeight: row.height, maxHeight: row.height, alignment: .topLeading)
-        }
+        )
     }
 }
 
@@ -1219,10 +1226,11 @@ private struct EstimatedTranscript: View {
             },
             onLayoutMetric: { frameMs, rowCount, cachedHeights in
                 recorder.metrics.append((frameMs: frameMs, rowCount: rowCount, cachedHeights: cachedHeights))
+            },
+            rowContent: { row, _ in
+                Text("Estimated row \(row.id)")
+                    .frame(maxWidth: .infinity, minHeight: row.height, maxHeight: row.height, alignment: .topLeading)
             }
-        ) { row, _ in
-            Text("Estimated row \(row.id)")
-                .frame(maxWidth: .infinity, minHeight: row.height, maxHeight: row.height, alignment: .topLeading)
-        }
+        )
     }
 }
