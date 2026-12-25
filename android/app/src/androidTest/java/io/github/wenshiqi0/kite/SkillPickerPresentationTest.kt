@@ -24,7 +24,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
@@ -105,25 +108,43 @@ class SkillPickerPresentationTest {
         draft: SkillDraftInfo,
         fieldValue: TextFieldValue,
         menu: ComposerSkillSlashState,
+        skillsEnabled: Boolean = true,
         onFieldChange: (TextFieldValue) -> Unit,
         onSelectSkill: (ChatSkillInfo, Boolean) -> Unit,
     ) {
+        val focusRequester = remember { FocusRequester() }
+        var focusToken by remember { mutableIntStateOf(0) }
+        LaunchedEffect(focusToken) {
+            if (focusToken > 0) {
+                kotlinx.coroutines.yield()
+                runCatching { focusRequester.requestFocus() }
+            }
+        }
         val trigger = menu.activeSlashTrigger(fieldValue, canUseSkills = true)
         val open = menu.isOpen(fieldValue, canUseSkills = true)
         val query = trigger?.query.orEmpty()
         val matches = remember(draft.available, query) { filterSkills(draft.available, query) }
         val selectedPaths = remember(draft.selected) { draft.selected.map { it.path }.toSet() }
         fun pick(skill: ChatSkillInfo) {
-            menu.pick(
+            if (!skillsEnabled) return
+            val picked = menu.pick(
                 skill = skill,
                 fieldValue = fieldValue,
                 canUseSkills = true,
+                skillsEnabled = skillsEnabled,
                 selectedPaths = selectedPaths,
                 onDraftChange = onFieldChange,
                 onSelectSkill = onSelectSkill,
             )
+            if (picked) focusToken++
         }
         Column(Modifier.fillMaxSize().background(KiteColors.Background).statusBarsPadding().navigationBarsPadding().imePadding()) {
+            TextButton(onClick = {
+                menu.openManual(fieldValue)
+                focusToken++
+            }) {
+                Text("打开 Skills")
+            }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 if (open) {
                     SkillSlashMenuScrim(onDismiss = { menu.dismiss(fieldValue) })
@@ -132,7 +153,7 @@ class SkillPickerPresentationTest {
                         query = query,
                         highlightedIndex = menu.highlightedIndex(matches),
                         highlightScrollToken = menu.highlightScrollToken,
-                        enabled = true,
+                        enabled = skillsEnabled,
                         onPick = ::pick,
                         onRefresh = {},
                         onDismiss = { menu.dismiss(fieldValue) },
@@ -149,7 +170,7 @@ class SkillPickerPresentationTest {
                     },
                     modifier = Modifier.fillMaxWidth(),
                     selectedSkills = draft.selected,
-                    skillsEnabled = true,
+                    skillsEnabled = skillsEnabled,
                     onRemoveSkill = { skill -> onSelectSkill(skill, false) },
                     onPreviewKey = { event ->
                         menu.handlePreviewKey(
@@ -158,11 +179,12 @@ class SkillPickerPresentationTest {
                             canUseSkills = true,
                             matches = matches,
                             selectedSkills = draft.selected,
-                            skillsEnabled = true,
+                            skillsEnabled = skillsEnabled,
                             onPick = ::pick,
                             onRemoveSkill = { skill -> onSelectSkill(skill, false) },
                         )
                     },
+                    focusRequester = focusRequester,
                 )
             }
         }
@@ -254,12 +276,101 @@ class SkillPickerPresentationTest {
             waitFor("Removed first chip") { find(description = "取消选择 项目进展报告") == null }
             assertNotNull(find(description = "取消选择 review"))
 
-            // Escape closes menu without deleting the typed '/' text.
-            setText(requireNotNull(find(editable = true)), "/")
-            waitFor("Menu re-opens on new slash") { find(text = "检查代码中的问题") != null }
+            // Escape closes menu without deleting the typed '/' text, and Left/Right cursor moves keep it closed (B-1).
+            setText(requireNotNull(find(editable = true)), "/rep")
+            waitFor("Menu re-opens on new slash") { find(text = "汇总本周进展") != null }
             test.sendKeyDownUpSync(KeyEvent.KEYCODE_ESCAPE)
-            waitFor("Escape dismisses menu while keeping draft") { find(text = "检查代码中的问题") == null }
-            assertEquals("/", fieldValue.text)
+            waitFor("Escape dismisses menu while keeping draft") { find(text = "汇总本周进展") == null }
+            assertEquals("/rep", fieldValue.text)
+            test.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT)
+            SystemClock.sleep(80)
+            test.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+            SystemClock.sleep(120)
+            assertNull("Cursor left/right must not reopen dismissed slash fragment", find(text = "汇总本周进展"))
+        }
+    }
+
+    @Test fun auxiliaryOpenFocusesEditorSupportsArrowSelectionAndBusyGuardsDraft() {
+        val report = ChatSkillInfo(
+            "report", "Write weekly progress report", "/owned/report/SKILL.md",
+            "项目进展报告", "汇总本周进展",
+        )
+        val review = ChatSkillInfo("review", "检查代码中的问题", "/owned/review/SKILL.md", null, null)
+        var draft by mutableStateOf(SkillDraftInfo(listOf(report, review), emptyList(), true, false, ""))
+        var fieldValue by mutableStateOf(TextFieldValue(""))
+        var skillsEnabled by mutableStateOf(true)
+        val menu = ComposerSkillSlashState()
+        overlay({
+            SlashComposerHarness(
+                draft = draft,
+                fieldValue = fieldValue,
+                menu = menu,
+                skillsEnabled = skillsEnabled,
+                onFieldChange = { fieldValue = it },
+                onSelectSkill = { skill, selected ->
+                    draft = draft.copy(
+                        selected = if (selected) {
+                            if (draft.selected.any { it.path == skill.path }) draft.selected else draft.selected + skill
+                        } else {
+                            draft.selected.filterNot { it.path == skill.path }
+                        },
+                    )
+                },
+            )
+        }) {
+            // B-4: Open from unfocused state via auxiliary button -> editor gains focus so arrow+Enter works immediately.
+            waitFor("Auxiliary open button") { find(text = "打开 Skills") != null }
+            click(requireNotNull(find(text = "打开 Skills")))
+            waitFor("Menu opens and editor is focused") {
+                find(text = "检查代码中的问题") != null && find(editable = true)?.isFocused == true
+            }
+            test.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+            SystemClock.sleep(100)
+            test.sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER)
+            waitFor("Keyboard selection picks review and keeps focus") {
+                find(text = "检查代码中的问题") == null &&
+                    find(description = "取消选择 review") != null &&
+                    find(editable = true)?.isFocused == true
+            }
+
+            // B-4 (click path): Open from auxiliary button, tap a skill row, verify menu collapses and editor stays focused for continued typing.
+            click(requireNotNull(find(text = "打开 Skills")))
+            waitFor("Menu opens for tap selection") { find(text = "汇总本周进展") != null }
+            click(requireNotNull(find(text = "项目进展报告")))
+            waitFor("Tap selection adds skill, collapses menu, and keeps editor focused") {
+                find(text = "汇总本周进展") == null &&
+                    find(description = "取消选择 项目进展报告") != null &&
+                    find(editable = true)?.isFocused == true
+            }
+
+            // B-2: Auxiliary open -> '/rep' -> '/rep ' (space) closes menu cleanly.
+            click(requireNotNull(find(text = "打开 Skills")))
+            waitFor("Menu opens before slash transition") { find(text = "检查代码中的问题") != null }
+            setText(requireNotNull(find(editable = true)), "/rep")
+            waitFor("Slash query filters inside transitioned menu") { find(text = "检查代码中的问题") == null && find(text = "汇总本周进展") != null }
+            setText(requireNotNull(find(editable = true)), "/rep ")
+            waitFor("Invalidating slash trigger closes menu") { find(text = "汇总本周进展") == null }
+
+            // B-3: While busy (skillsEnabled=false), Enter/Tab must not strip '/rep' or close menu.
+            main { skillsEnabled = false }
+            setText(requireNotNull(find(editable = true)), "/rep")
+            waitFor("Slash menu opens while busy") { find(text = "汇总本周进展") != null }
+            test.sendKeyDownUpSync(KeyEvent.KEYCODE_TAB)
+            SystemClock.sleep(120)
+            assertEquals("/rep", fieldValue.text)
+            assertNotNull("Menu remains open when selection cannot proceed while busy", find(text = "汇总本周进展"))
+            var disabledRow = find(text = "项目进展报告")
+            while (disabledRow != null && !disabledRow.isClickable) disabledRow = disabledRow.parent
+            val rowNode = requireNotNull(disabledRow) { "Expected disabled skill row node" }
+            assertFalse("Skill row must be disabled while busy", rowNode.isEnabled)
+            assertFalse(
+                "Skill row must not expose click action while busy",
+                rowNode.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK },
+            )
+            rowNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            SystemClock.sleep(100)
+            assertEquals("/rep", fieldValue.text)
+            assertNotNull("Menu stays intact while busy", find(text = "汇总本周进展"))
         }
     }
 

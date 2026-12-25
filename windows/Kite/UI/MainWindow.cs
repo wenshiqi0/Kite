@@ -38,6 +38,8 @@ internal sealed class MainWindow : Window
     private readonly ListBox skillMenuList = new() { MaxHeight = 240, Focusable = false, BorderThickness = new Thickness(0), Background = Brushes.Transparent, Padding = new Thickness(4) };
     private bool manualSkillMenuOpen, imeComposing, skillBusy;
     private int? dismissedSlashStart;
+    private string lastDraftText = "";
+    private int lastDraftSelectionStart, lastDraftSelectionEnd;
     private string? highlightedSkillPath;
     private IReadOnlyList<SkillItem> visibleSkillMatches = Array.Empty<SkillItem>();
     private readonly List<Border> skillRowBorders = [];
@@ -228,7 +230,10 @@ internal sealed class MainWindow : Window
                         if (idx >= 0 && idx < visibleSkillMatches.Count)
                         {
                             e.Handled = true;
-                            await PickSkillAsync(visibleSkillMatches[idx]);
+                            if (CanMutateSkills())
+                            {
+                                await PickSkillAsync(visibleSkillMatches[idx]);
+                            }
                             return;
                         }
                     }
@@ -236,7 +241,7 @@ internal sealed class MainWindow : Window
                 return;
             }
             if (e.Key == Key.Back && Keyboard.Modifiers == ModifierKeys.None && !e.IsRepeat &&
-                draft.SelectionLength == 0 && draft.CaretIndex == 0 && CanChooseSkills())
+                draft.SelectionLength == 0 && draft.CaretIndex == 0 && CanMutateSkills())
             {
                 var selected = SelectedSkills();
                 if (selected.Count > 0)
@@ -367,7 +372,16 @@ internal sealed class MainWindow : Window
         try
         {
             string nextContext = state.Text("conversation_context");
-            if (context != nextContext) { CloseSkillMenu(); imeComposing = false; drafts[context] = draft.Text; context = nextContext; draft.Text = drafts.GetValueOrDefault(context, ""); messages.Clear(); }
+            if (context != nextContext)
+            {
+                CloseSkillMenu();
+                imeComposing = false;
+                drafts[context] = draft.Text;
+                context = nextContext;
+                draft.Text = drafts.GetValueOrDefault(context, "");
+                SyncLastDraftSnapshot();
+                messages.Clear();
+            }
             var host = state.Array("hosts").FirstOrDefault(h => h.Text("id") == HostId);
             title.Text = HostId.Length > 0 ? $"{host.Text("username")}@{host.Text("host")}" : "欢迎使用 Kite";
             string connection = state.Text("connection");
@@ -660,7 +674,7 @@ internal sealed class MainWindow : Window
         }
         bool canChoose = CanChooseSkills();
         skillsButton.IsEnabled = canChoose;
-        RenderSelectedSkillChips(canChoose);
+        RenderSelectedSkillChips();
         if (!canChoose && skillPopup.IsOpen)
         {
             CloseSkillMenu();
@@ -760,13 +774,24 @@ internal sealed class MainWindow : Window
         string host = HostId, agent = AgentId, origin = context, text = draft.Text;
         if (agent.Length == 0 || (!state.Field("composer").Array("uploads").Any() && string.IsNullOrWhiteSpace(text) && !state.Field("composer").Field("skills").Array("selected").Any())) return;
         if (!sending.Add(origin)) return;
+        RenderSelectedSkillChips();
+        if (skillPopup.IsOpen) RenderSkillMenu();
         try
         {
             drafts[origin] = text; await Core.Call(new { op = "prompt_agent", host_id = host, agent_id = agent, text });
             if (drafts.GetValueOrDefault(origin) == text) drafts.Remove(origin);
-            if (context == origin && draft.Text == text) draft.Clear();
+            if (context == origin && draft.Text == text)
+            {
+                draft.Clear();
+                SyncLastDraftSnapshot();
+            }
         }
-        finally { sending.Remove(origin); }
+        finally
+        {
+            sending.Remove(origin);
+            RenderSelectedSkillChips();
+            if (skillPopup.IsOpen) RenderSkillMenu();
+        }
     }
     private Task ShowKey()
     {
@@ -1518,6 +1543,13 @@ internal sealed class MainWindow : Window
         var provider = state.Array("providers").FirstOrDefault(p => p.Text("id") == providerId);
         return provider.ValueKind == JsonValueKind.Object && provider.Flag("skills");
     }
+    private bool CanMutateSkills() => CanChooseSkills() && !skillBusy && !sending.Contains(context);
+    private void SyncLastDraftSnapshot()
+    {
+        lastDraftText = draft.Text;
+        lastDraftSelectionStart = draft.SelectionStart;
+        lastDraftSelectionEnd = draft.SelectionStart + draft.SelectionLength;
+    }
     private List<SkillItem> AvailableSkills() =>
         state.ValueKind == JsonValueKind.Object
             ? state.Field("composer").Field("skills").Array("available").Select(SkillItem.FromJson).ToList()
@@ -1535,11 +1567,25 @@ internal sealed class MainWindow : Window
     }
     private void UpdateSkillMenuFromEditor()
     {
-        var raw = SkillSlashHelper.FindTrigger(draft.Text, draft.SelectionStart, draft.SelectionStart + draft.SelectionLength);
-        if (raw is null || raw.Start != dismissedSlashStart)
+        string currentText = draft.Text;
+        int selStart = draft.SelectionStart;
+        int selEnd = selStart + draft.SelectionLength;
+        bool textChanged = currentText != lastDraftText;
+        dismissedSlashStart = SkillSlashHelper.ReconcileDismissedSlashStart(
+            dismissedSlashStart,
+            lastDraftText,
+            lastDraftSelectionStart,
+            lastDraftSelectionEnd,
+            currentText);
+        if (textChanged)
         {
-            dismissedSlashStart = null;
+            manualSkillMenuOpen = false;
         }
+        lastDraftText = currentText;
+        lastDraftSelectionStart = selStart;
+        lastDraftSelectionEnd = selEnd;
+
+        var raw = SkillSlashHelper.FindTrigger(currentText, selStart, selEnd);
         bool canChoose = CanChooseSkills();
         bool shouldOpen = canChoose && (manualSkillMenuOpen || (raw is not null && dismissedSlashStart != raw.Start));
         if (!shouldOpen)
@@ -1564,6 +1610,7 @@ internal sealed class MainWindow : Window
     {
         var raw = SkillSlashHelper.FindTrigger(draft.Text, draft.SelectionStart, draft.SelectionStart + draft.SelectionLength);
         if (raw is not null) dismissedSlashStart = raw.Start;
+        SyncLastDraftSnapshot();
         manualSkillMenuOpen = false;
         skillPopup.IsOpen = false;
     }
@@ -1608,10 +1655,11 @@ internal sealed class MainWindow : Window
             skillRowIndicators[i].Background = highlighted ? SkillFocusBrush : Brushes.Transparent;
         }
     }
-    private void RenderSelectedSkillChips(bool canChoose)
+    private void RenderSelectedSkillChips()
     {
         var selected = SelectedSkills();
-        string sig = canChoose + "|" + string.Join("|", selected.Select(s => s.Path + ":" + s.PresentationName));
+        bool chipInteractive = CanMutateSkills();
+        string sig = chipInteractive + "|" + string.Join("|", selected.Select(s => s.Path + ":" + s.PresentationName));
         if (sig == selectedSkillsSignature) return;
         selectedSkillsSignature = sig;
         selectedSkillsWrap.Children.Clear();
@@ -1648,7 +1696,6 @@ internal sealed class MainWindow : Window
                 FontSize = 12,
                 VerticalAlignment = VerticalAlignment.Center,
             });
-            bool chipInteractive = canChoose && !skillBusy;
             var chip = new Border
             {
                 Child = chipContent,
@@ -1666,7 +1713,7 @@ internal sealed class MainWindow : Window
             string path = skill.Path;
             chip.PreviewMouseLeftButtonDown += async (_, e) =>
             {
-                if (!CanChooseSkills() || skillBusy) return;
+                if (!CanMutateSkills()) return;
                 e.Handled = true;
                 await SelectSkillAsync(path, selected: false);
                 draft.Focus();
@@ -1713,7 +1760,8 @@ internal sealed class MainWindow : Window
             skillMenuStatus.Visibility = Visibility.Collapsed;
         }
 
-        string sig = query + "|" + loading + "|" + loaded + "|" + details + "|"
+        bool canMutate = CanMutateSkills();
+        string sig = query + "|" + loading + "|" + loaded + "|" + details + "|" + canMutate + "|"
             + string.Join(";", matches.Select(m => m.Path + ":" + m.PresentationName + ":" + selectedPaths.Contains(m.Path)));
         int highlighted = HighlightedSkillIndex();
         if (sig == skillMenuSignature)
@@ -1790,7 +1838,8 @@ internal sealed class MainWindow : Window
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(8, 6, 8, 6),
                 Background = isHighlighted ? SkillSelectedBrush : Brushes.Transparent,
-                Cursor = Cursors.Hand,
+                Opacity = canMutate ? 1.0 : 0.55,
+                Cursor = canMutate ? Cursors.Hand : Cursors.Arrow,
                 Child = rowGrid,
             };
             rowBorder.MouseEnter += (_, _) =>
@@ -1801,6 +1850,7 @@ internal sealed class MainWindow : Window
             rowBorder.PreviewMouseLeftButtonDown += async (_, e) =>
             {
                 e.Handled = true;
+                if (!CanMutateSkills()) return;
                 await PickSkillAsync(skill);
             };
 
@@ -1818,9 +1868,11 @@ internal sealed class MainWindow : Window
     }
     private async Task SelectSkillAsync(string path, bool selected)
     {
-        if (skillBusy || !CanChooseSkills()) return;
+        if (!CanMutateSkills()) return;
         string host = HostId, agent = AgentId;
         skillBusy = true;
+        RenderSelectedSkillChips();
+        if (skillPopup.IsOpen) RenderSkillMenu();
         try
         {
             await Safe(new { op = "select_skill", host_id = host, agent_id = agent, path, selected });
@@ -1829,12 +1881,13 @@ internal sealed class MainWindow : Window
         finally
         {
             skillBusy = false;
-            RenderSelectedSkillChips(CanChooseSkills());
+            RenderSelectedSkillChips();
+            if (skillPopup.IsOpen) RenderSkillMenu();
         }
     }
     private async Task PickSkillAsync(SkillItem skill)
     {
-        if (!CanChooseSkills()) return;
+        if (!CanMutateSkills()) return;
         var trigger = ActiveSlashTrigger();
         bool alreadySelected = SelectedSkills().Any(s => s.Path == skill.Path);
         if (trigger is not null)
@@ -1846,6 +1899,7 @@ internal sealed class MainWindow : Window
                 draft.Text = cleaned.Text;
                 draft.CaretIndex = cleaned.Cursor;
                 drafts[context] = cleaned.Text;
+                SyncLastDraftSnapshot();
             }
             finally { rendering = false; }
             CloseSkillMenu();
@@ -1871,7 +1925,9 @@ internal sealed class MainWindow : Window
             return;
         }
         dismissedSlashStart = null;
-        manualSkillMenuOpen = true;
+        SyncLastDraftSnapshot();
+        var raw = SkillSlashHelper.FindTrigger(lastDraftText, lastDraftSelectionStart, lastDraftSelectionEnd);
+        manualSkillMenuOpen = raw is null;
         skillPopupBorder.Width = Math.Max(320, draftContainer.ActualWidth);
         skillPopup.IsOpen = true;
         RenderSkillMenu();

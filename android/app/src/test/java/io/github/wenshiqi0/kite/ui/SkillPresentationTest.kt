@@ -4,6 +4,8 @@ import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ChatSkillInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ItemRole
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -79,6 +81,89 @@ class SkillPresentationTest {
         assertEquals(0, stepHighlightIndex(2, 3, 1))
         assertEquals(2, stepHighlightIndex(0, 3, -1))
         assertEquals(1, stepHighlightIndex(2, 3, -1))
+    }
+
+    @Test fun escDismissalSurvivesCursorMovementAndClearsWhenSlashDeletedOrReplaced() {
+        val state = ComposerSkillSlashState()
+        val slashMed = TextFieldValue("/med", TextRange(4))
+        state.syncDraft(slashMed)
+        assertTrue(state.isOpen(slashMed, canUseSkills = true))
+
+        // B-1: Esc followed by Left then Right cursor moves on unchanged text must keep menu closed.
+        state.dismiss(slashMed)
+        assertFalse(state.isOpen(slashMed, canUseSkills = true))
+        val movedLeft = TextFieldValue("/med", TextRange(3))
+        state.syncDraft(movedLeft)
+        assertFalse(state.isOpen(movedLeft, canUseSkills = true))
+        val movedRight = TextFieldValue("/med", TextRange(4))
+        state.syncDraft(movedRight)
+        assertFalse(state.isOpen(movedRight, canUseSkills = true))
+
+        // Deleting '/' clears dismissal; typing a fresh '/' reopens the menu.
+        val cleared = TextFieldValue("", TextRange(0))
+        state.syncDraft(cleared)
+        assertNull(state.dismissedSlashStart)
+        val freshSlash = TextFieldValue("/", TextRange(1))
+        state.syncDraft(freshSlash)
+        assertTrue(state.isOpen(freshSlash, canUseSkills = true))
+
+        // Replacing a selection spanning the dismissed '/' also reopens the menu.
+        state.dismiss(freshSlash)
+        assertFalse(state.isOpen(freshSlash, canUseSkills = true))
+        val selectedAll = TextFieldValue("/", TextRange(0, 1))
+        state.syncDraft(selectedAll)
+        val replaced = TextFieldValue("/r", TextRange(2))
+        state.syncDraft(replaced)
+        assertTrue(state.isOpen(replaced, canUseSkills = true))
+    }
+
+    @Test fun manualOpenExitsWhenSlashFilteringStartsOrInvalidates() {
+        val state = ComposerSkillSlashState()
+        val empty = TextFieldValue("", TextRange(0))
+        state.openManual(empty)
+        assertTrue(state.isOpen(empty, canUseSkills = true))
+
+        // B-2: Typing '/med' transitions from manual mode into slash filtering.
+        val slashMed = TextFieldValue("/med", TextRange(4))
+        state.syncDraft(slashMed)
+        assertFalse(state.manualOpen)
+        assertTrue(state.isOpen(slashMed, canUseSkills = true))
+
+        // Space, second slash, newline, or deleting '/' now closes the menu cleanly.
+        for (invalid in listOf(
+            TextFieldValue("/med ", TextRange(5)),
+            TextFieldValue("/med/", TextRange(5)),
+            TextFieldValue("/med\n", TextRange(5)),
+            TextFieldValue("", TextRange(0)),
+        )) {
+            state.openManual(empty)
+            state.syncDraft(slashMed)
+            state.syncDraft(invalid)
+            assertFalse("Expected menu closed for '${invalid.text}'", state.isOpen(invalid, canUseSkills = true))
+        }
+    }
+
+    @Test fun pickWhenBusyPreservesDraftAndMenuWithoutSelecting() {
+        val state = ComposerSkillSlashState()
+        val slashMed = TextFieldValue("/med", TextRange(4))
+        state.syncDraft(slashMed)
+        assertTrue(state.isOpen(slashMed, canUseSkills = true))
+
+        var draftText = slashMed.text
+        var selectedCalls = 0
+        val picked = state.pick(
+            skill = photos,
+            fieldValue = slashMed,
+            canUseSkills = true,
+            skillsEnabled = false,
+            selectedPaths = emptySet(),
+            onDraftChange = { draftText = it.text },
+            onSelectSkill = { _, _ -> selectedCalls++ },
+        )
+        assertFalse(picked)
+        assertEquals("/med", draftText)
+        assertEquals(0, selectedCalls)
+        assertTrue(state.isOpen(slashMed, canUseSkills = true))
     }
 
     @Test fun onlyPureSkillContextLeavesTheUserBubbleAndOrdinaryTextStaysUnchanged() {

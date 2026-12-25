@@ -370,5 +370,11 @@ using (var doc = JsonDocument.Parse("""
     Check(filtered.Select(s => s.Name).SequenceEqual(new[] { "medeo-dev", "my-medeo-helper", "aws-sso-login" }), "skill ranking prioritizes name prefix");
 }
 Check(SkillSlashHelper.StepIndex(0, 3, -1) == 2 && SkillSlashHelper.StepIndex(2, 3, 1) == 0 && SkillSlashHelper.StepIndex(0, 0, 1) == -1, "skill highlight step wrap");
+// B-1: Esc dismissal survives pure cursor movement and clears when '/' is deleted or replaced.
+Check(SkillSlashHelper.ReconcileDismissedSlashStart(0, "/med", 4, 4, "/med") == 0, "dismissal survives pure cursor move");
+Check(SkillSlashHelper.ReconcileDismissedSlashStart(0, "/med", 4, 4, "/meda") == 0, "dismissal survives typing on same slash");
+Check(SkillSlashHelper.ReconcileDismissedSlashStart(0, "/med", 4, 4, "") is null, "dismissal clears when slash deleted");
+Check(SkillSlashHelper.ReconcileDismissedSlashStart(0, "/med", 0, 4, "/") is null, "dismissal clears when selection spanning slash replaced");
+Check(SkillSlashHelper.IsDismissedSlashStillPresent("hello /med", 6) && !SkillSlashHelper.IsDismissedSlashStillPresent("hello /med", 5), "dismissed slash boundary check");
 
 Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff & slash skills");

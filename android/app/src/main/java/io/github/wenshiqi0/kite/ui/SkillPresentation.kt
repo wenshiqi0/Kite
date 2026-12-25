@@ -81,3 +81,26 @@ internal fun stepHighlightIndex(current: Int, count: Int, delta: Int): Int {
     val base = if (current in 0 until count) current else 0
     return Math.floorMod(base + delta, count)
 }
+
+internal fun isDismissedSlashStillPresent(text: String, dismissedStart: Int): Boolean {
+    if (dismissedStart < 0 || dismissedStart >= text.length) return false
+    if (text[dismissedStart] != '/') return false
+    return dismissedStart == 0 || text[dismissedStart - 1].isWhitespace()
+}
+
+internal fun reconcileDismissedSlashStart(
+    dismissedStart: Int?,
+    previousText: String,
+    previousSelectionStart: Int,
+    previousSelectionEnd: Int,
+    newText: String,
+): Int? {
+    if (dismissedStart == null) return null
+    if (newText == previousText) return dismissedStart
+    if (previousSelectionStart != previousSelectionEnd) {
+        val selMin = minOf(previousSelectionStart, previousSelectionEnd)
+        val selMax = maxOf(previousSelectionStart, previousSelectionEnd)
+        if (dismissedStart in selMin until selMax) return null
+    }
+    return if (isDismissedSlashStillPresent(newText, dismissedStart)) dismissedStart else null
+}

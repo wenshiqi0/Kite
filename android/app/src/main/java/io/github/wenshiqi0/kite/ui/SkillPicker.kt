@@ -43,7 +43,7 @@ import io.github.wenshiqi0.kite.core.SkillDraftInfo
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 
 @Stable
-class ComposerSkillSlashState {
+class ComposerSkillSlashState(initialDraft: String = "") {
     var manualOpen by mutableStateOf(false)
         private set
     var dismissedSlashStart by mutableStateOf<Int?>(null)
@@ -52,16 +52,25 @@ class ComposerSkillSlashState {
         private set
     var highlightScrollToken by mutableIntStateOf(0)
         private set
+    private var lastText: String = initialDraft
+    private var lastSelectionStart: Int = initialDraft.length
+    private var lastSelectionEnd: Int = initialDraft.length
 
     fun syncDraft(fieldValue: TextFieldValue) {
-        val raw = findSlashSkillTrigger(
-            fieldValue.text,
-            fieldValue.selection.start,
-            fieldValue.selection.end,
+        val textChanged = fieldValue.text != lastText
+        dismissedSlashStart = reconcileDismissedSlashStart(
+            dismissedStart = dismissedSlashStart,
+            previousText = lastText,
+            previousSelectionStart = lastSelectionStart,
+            previousSelectionEnd = lastSelectionEnd,
+            newText = fieldValue.text,
         )
-        if (raw == null || raw.start != dismissedSlashStart) {
-            dismissedSlashStart = null
+        if (textChanged) {
+            manualOpen = false
         }
+        lastText = fieldValue.text
+        lastSelectionStart = fieldValue.selection.start
+        lastSelectionEnd = fieldValue.selection.end
     }
 
     fun activeSlashTrigger(fieldValue: TextFieldValue, canUseSkills: Boolean): SlashSkillTrigger? {
@@ -83,9 +92,17 @@ class ComposerSkillSlashState {
         return if (idx >= 0) idx else 0
     }
 
-    fun openManual() {
+    fun openManual(fieldValue: TextFieldValue = TextFieldValue("")) {
         dismissedSlashStart = null
-        manualOpen = true
+        lastText = fieldValue.text
+        lastSelectionStart = fieldValue.selection.start
+        lastSelectionEnd = fieldValue.selection.end
+        val raw = findSlashSkillTrigger(
+            fieldValue.text,
+            fieldValue.selection.start,
+            fieldValue.selection.end,
+        )
+        manualOpen = raw == null
     }
 
     fun dismiss(fieldValue: TextFieldValue) {
@@ -97,6 +114,9 @@ class ComposerSkillSlashState {
         if (raw != null) {
             dismissedSlashStart = raw.start
         }
+        lastText = fieldValue.text
+        lastSelectionStart = fieldValue.selection.start
+        lastSelectionEnd = fieldValue.selection.end
         manualOpen = false
     }
 
@@ -118,14 +138,20 @@ class ComposerSkillSlashState {
         skill: ChatSkillInfo,
         fieldValue: TextFieldValue,
         canUseSkills: Boolean,
+        skillsEnabled: Boolean,
         selectedPaths: Set<String>,
         onDraftChange: (TextFieldValue) -> Unit,
         onSelectSkill: (ChatSkillInfo, Boolean) -> Unit,
-    ) {
+    ): Boolean {
+        if (!canUseSkills || !skillsEnabled) return false
         val trigger = activeSlashTrigger(fieldValue, canUseSkills)
         if (trigger != null) {
             val cleaned = removeSlashSkillTrigger(fieldValue.text, trigger)
-            onDraftChange(TextFieldValue(cleaned.text, TextRange(cleaned.cursor)))
+            val nextValue = TextFieldValue(cleaned.text, TextRange(cleaned.cursor))
+            lastText = nextValue.text
+            lastSelectionStart = nextValue.selection.start
+            lastSelectionEnd = nextValue.selection.end
+            onDraftChange(nextValue)
             if (skill.path !in selectedPaths) {
                 onSelectSkill(skill, true)
             }
@@ -133,6 +159,7 @@ class ComposerSkillSlashState {
             onSelectSkill(skill, skill.path !in selectedPaths)
         }
         close()
+        return true
     }
 
     fun handlePreviewKey(
@@ -165,7 +192,9 @@ class ComposerSkillSlashState {
                     Key.Enter, Key.NumPadEnter, Key.Tab -> {
                         val idx = highlightedIndex(matches)
                         if (idx in matches.indices) {
-                            onPick(matches[idx])
+                            if (skillsEnabled) {
+                                onPick(matches[idx])
+                            }
                             return true
                         }
                     }

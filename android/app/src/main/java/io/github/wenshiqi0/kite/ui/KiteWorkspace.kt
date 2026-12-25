@@ -39,6 +39,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -198,8 +199,10 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         vm.resetSwarmContext(boardKey)
     }
     val skillMenu = remember(state?.selectedHost, state?.selectedSession, state?.selectedAgent) {
-        ComposerSkillSlashState()
+        ComposerSkillSlashState(vm.draft)
     }
+    val draftFocusRequester = remember { FocusRequester() }
+    var draftFocusToken by remember { mutableIntStateOf(0) }
     var draftFieldValue by remember(state?.selectedHost, state?.selectedSession, state?.selectedAgent) {
         mutableStateOf(TextFieldValue(vm.draft, TextRange(vm.draft.length)))
     }
@@ -215,7 +218,15 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     )
     val visibleDraftText = if (editDraft) vm.draft else ""
     if (draftFieldValue.text != visibleDraftText) {
-        draftFieldValue = TextFieldValue(visibleDraftText, TextRange(visibleDraftText.length))
+        val next = TextFieldValue(visibleDraftText, TextRange(visibleDraftText.length))
+        draftFieldValue = next
+        skillMenu.syncDraft(next)
+    }
+    LaunchedEffect(draftFocusToken) {
+        if (draftFocusToken > 0 && editDraft) {
+            withFrameNanos {}
+            runCatching { draftFocusRequester.requestFocus() }
+        }
     }
     val canUseSkills = editDraft &&
         !initializingSession &&
@@ -248,17 +259,22 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     }
     fun pickSkillFromMenu(skill: ChatSkillInfo) {
         val id = agent?.id ?: return
-        skillMenu.pick(
+        if (!skillsInteractive) return
+        val picked = skillMenu.pick(
             skill = skill,
             fieldValue = draftFieldValue,
             canUseSkills = canUseSkills,
+            skillsEnabled = skillsInteractive,
             selectedPaths = selectedSkillPaths,
             onDraftChange = { cleaned ->
                 draftFieldValue = cleaned
                 if (vm.draft != cleaned.text) vm.draft = cleaned.text
             },
-            onSelectSkill = { picked, selected -> vm.selectSkill(id, picked.path, selected) },
+            onSelectSkill = { choice, selected -> vm.selectSkill(id, choice.path, selected) },
         )
+        if (picked) {
+            draftFocusToken++
+        }
     }
     val initializationFailed = vm.sessionStartup == SessionStartupPhase.FAILED
     val showInitialization = (initializingSession || initializationFailed) && (vm.creatingAgent || entries.isEmpty())
@@ -767,7 +783,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                                 enabled = providerInfo?.skills == true && state?.composer?.ready == true && !vm.sending,
                                 onClick = {
                                     plus = false
-                                    skillMenu.openManual()
+                                    skillMenu.openManual(draftFieldValue)
+                                    draftFocusToken++
                                     agent?.id?.let(vm::refreshSkills)
                                 },
                             )
@@ -804,6 +821,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                                 onRemoveSkill = { skill -> agent?.id?.let { vm.selectSkill(it, skill.path, false) } },
                             )
                         },
+                        focusRequester = draftFocusRequester,
                     )
                     ComposerActionButton(
                         working = vm.sessionStartup == SessionStartupPhase.READY && if (providerInfo?.managedChat == true) state?.responsePhase in listOf(ResponsePhase.SENDING, ResponsePhase.THINKING, ResponsePhase.TOOL, ResponsePhase.RESPONDING, ResponsePhase.WAITING) else agent?.status in listOf("working", "blocked"),

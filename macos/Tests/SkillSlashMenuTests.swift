@@ -170,6 +170,43 @@ final class SkillSlashMenuTests: XCTestCase {
     }
 
     @MainActor
+    func testEscDismissalSurvivesCursorMoveAndManualEntryExitsOnSlashInvalidation() {
+        let menu = ComposerSkillMenuState()
+
+        // B-1: Esc on '/med' followed by Left/Right cursor moves keeps the menu closed.
+        menu.updateEditor(text: "/med", selection: NSRange(location: 4, length: 0), hasMarkedText: false)
+        XCTAssertTrue(menu.isOpen(canUseSkills: true))
+        menu.dismiss()
+        XCTAssertFalse(menu.isOpen(canUseSkills: true))
+        menu.updateEditor(text: "/med", selection: NSRange(location: 3, length: 0), hasMarkedText: false)
+        XCTAssertFalse(menu.isOpen(canUseSkills: true))
+        menu.updateEditor(text: "/med", selection: NSRange(location: 4, length: 0), hasMarkedText: false)
+        XCTAssertFalse(menu.isOpen(canUseSkills: true))
+
+        // Deleting '/' clears dismissal; typing a fresh '/' reopens.
+        menu.updateEditor(text: "", selection: NSRange(location: 0, length: 0), hasMarkedText: false)
+        XCTAssertNil(menu.dismissedSlashStart)
+        menu.updateEditor(text: "/", selection: NSRange(location: 1, length: 0), hasMarkedText: false)
+        XCTAssertTrue(menu.isOpen(canUseSkills: true))
+
+        // B-2: Manual open transitions into slash filtering and closes when trigger invalidates.
+        menu.reset(draft: "")
+        menu.openManual()
+        XCTAssertTrue(menu.isOpen(canUseSkills: true))
+        menu.updateEditor(text: "/med", selection: NSRange(location: 4, length: 0), hasMarkedText: false)
+        XCTAssertFalse(menu.manualOpen)
+        XCTAssertTrue(menu.isOpen(canUseSkills: true))
+        menu.updateEditor(text: "/med ", selection: NSRange(location: 5, length: 0), hasMarkedText: false)
+        XCTAssertFalse(menu.isOpen(canUseSkills: true))
+
+        menu.reset(draft: "")
+        menu.openManual()
+        menu.updateEditor(text: "/med", selection: NSRange(location: 4, length: 0), hasMarkedText: false)
+        menu.updateEditor(text: "/med/", selection: NSRange(location: 5, length: 0), hasMarkedText: false)
+        XCTAssertFalse(menu.isOpen(canUseSkills: true))
+    }
+
+    @MainActor
     func testChatPaneSlashMenuArrowSelectionAutoCollapseAndInBoxChips() async throws {
         let report = ChatSkillInfo(
             name: "report", description: "Write weekly progress report", path: "/skills/report/SKILL.md",
@@ -220,15 +257,19 @@ final class SkillSlashMenuTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === editor)
         XCTAssertTrue(nativeView(ComposerTextView.self, in: host) === editor)
 
-        // Escape dismisses without deleting the typed '/' text.
-        editor.insertText("/", replacementRange: NSRange(location: NSNotFound, length: 0))
+        // Escape dismisses without deleting the typed '/' text, and Left/Right cursor moves keep it closed (B-1).
+        editor.insertText("/rep", replacementRange: NSRange(location: NSNotFound, length: 0))
         let escape = try XCTUnwrap(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
             windowNumber: window.windowNumber, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}",
             isARepeat: false, keyCode: 53
         ))
         XCTAssertTrue(editor.performKeyEquivalent(with: escape))
-        XCTAssertEqual(editor.string, "帮我处理 /")
+        XCTAssertEqual(editor.string, "帮我处理 /rep")
+        let endLoc = (editor.string as NSString).length
+        editor.setSelectedRange(NSRange(location: endLoc - 1, length: 0))
+        editor.setSelectedRange(NSRange(location: endLoc, length: 0))
+        XCTAssertFalse(editor.performKeyEquivalent(with: escape), "Dismissed slash must not reopen after cursor move")
 
         // Backspace at caret 0 with empty selection removes the last selected skill chip.
         editor.applyDraft("", selection: NSRange(location: 0, length: 0))

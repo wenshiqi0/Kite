@@ -101,6 +101,31 @@ enum SlashSkillMatcher {
         let base = (0..<count).contains(current) ? current : 0
         return ((base + delta) % count + count) % count
     }
+
+    static func isDismissedSlashStillPresent(in text: String, dismissedStart: Int) -> Bool {
+        let ns = text as NSString
+        guard dismissedStart >= 0, dismissedStart < ns.length else { return false }
+        guard ns.character(at: dismissedStart) == 0x2F else { return false }
+        return dismissedStart == 0 || isWhitespace(ns.character(at: dismissedStart - 1))
+    }
+
+    static func reconcileDismissedSlashStart(
+        _ dismissedStart: Int?,
+        previousText: String,
+        previousSelection: NSRange,
+        newText: String
+    ) -> Int? {
+        guard let dismissedStart else { return nil }
+        if newText == previousText { return dismissedStart }
+        if previousSelection.length > 0 {
+            let selStart = previousSelection.location
+            let selEnd = previousSelection.location + previousSelection.length
+            if dismissedStart >= selStart && dismissedStart < selEnd {
+                return nil
+            }
+        }
+        return isDismissedSlashStillPresent(in: newText, dismissedStart: dismissedStart) ? dismissedStart : nil
+    }
 }
 
 @MainActor
@@ -143,22 +168,36 @@ final class ComposerSkillMenuState {
     }
 
     func syncExternalDraft(_ draft: String) {
+        let previousText = activeText
+        let previousSelection = activeSelection
         activeText = draft
         activeSelection = NSRange(location: (draft as NSString).length, length: 0)
-        let raw = SlashSkillMatcher.findTrigger(in: draft, selection: activeSelection)
-        if raw == nil || raw?.start != dismissedSlashStart {
-            dismissedSlashStart = nil
+        dismissedSlashStart = SlashSkillMatcher.reconcileDismissedSlashStart(
+            dismissedSlashStart,
+            previousText: previousText,
+            previousSelection: previousSelection,
+            newText: draft
+        )
+        if draft != previousText {
+            manualOpen = false
         }
     }
 
     func updateEditor(text: String, selection: NSRange, hasMarkedText: Bool) {
+        let previousText = activeText
+        let previousSelection = activeSelection
         activeText = text
         activeSelection = selection
         self.hasMarkedText = hasMarkedText
         guard !hasMarkedText else { return }
-        let raw = SlashSkillMatcher.findTrigger(in: text, selection: selection)
-        if raw == nil || raw?.start != dismissedSlashStart {
-            dismissedSlashStart = nil
+        dismissedSlashStart = SlashSkillMatcher.reconcileDismissedSlashStart(
+            dismissedSlashStart,
+            previousText: previousText,
+            previousSelection: previousSelection,
+            newText: text
+        )
+        if text != previousText {
+            manualOpen = false
         }
     }
 
@@ -190,7 +229,8 @@ final class ComposerSkillMenuState {
 
     func openManual() {
         dismissedSlashStart = nil
-        manualOpen = true
+        let raw = SlashSkillMatcher.findTrigger(in: activeText, selection: activeSelection)
+        manualOpen = raw == nil
         editorController.focusEditor()
     }
 

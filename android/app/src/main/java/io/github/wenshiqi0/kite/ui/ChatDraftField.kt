@@ -8,6 +8,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.KeyEvent
@@ -36,6 +38,7 @@ fun ChatDraftField(
     skillsEnabled: Boolean = enabled,
     onRemoveSkill: (ChatSkillInfo) -> Unit = {},
     onPreviewKey: (KeyEvent) -> Boolean = { false },
+    focusRequester: FocusRequester? = null,
 ) {
     var fieldValue by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
     if (fieldValue.text != value) {
@@ -54,6 +57,7 @@ fun ChatDraftField(
         skillsEnabled = skillsEnabled,
         onRemoveSkill = onRemoveSkill,
         onPreviewKey = onPreviewKey,
+        focusRequester = focusRequester,
     )
 }
 
@@ -68,6 +72,7 @@ fun ChatDraftField(
     skillsEnabled: Boolean = enabled,
     onRemoveSkill: (ChatSkillInfo) -> Unit = {},
     onPreviewKey: (KeyEvent) -> Boolean = { false },
+    focusRequester: FocusRequester? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
     val description = stringResource(R.string.message_input)
@@ -95,6 +100,7 @@ fun ChatDraftField(
                 cursorBrush = SolidColor(KiteColors.Focus),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .let { if (focusRequester != null) it.focusRequester(focusRequester) else it }
                     .onPreviewKeyEvent(onPreviewKey)
                     .semantics {
                         contentDescription = description

@@ -121,4 +121,29 @@ internal static class SkillSlashHelper
         int next = (baseIndex + delta) % count;
         return next < 0 ? next + count : next;
     }
+
+    public static bool IsDismissedSlashStillPresent(string text, int dismissedStart)
+    {
+        if (dismissedStart < 0 || dismissedStart >= text.Length) return false;
+        if (text[dismissedStart] != '/') return false;
+        return dismissedStart == 0 || char.IsWhiteSpace(text[dismissedStart - 1]);
+    }
+
+    public static int? ReconcileDismissedSlashStart(
+        int? dismissedStart,
+        string previousText,
+        int previousSelectionStart,
+        int previousSelectionEnd,
+        string newText)
+    {
+        if (dismissedStart is null) return null;
+        if (newText == previousText) return dismissedStart;
+        if (previousSelectionStart != previousSelectionEnd)
+        {
+            int selMin = Math.Min(previousSelectionStart, previousSelectionEnd);
+            int selMax = Math.Max(previousSelectionStart, previousSelectionEnd);
+            if (dismissedStart.Value >= selMin && dismissedStart.Value < selMax) return null;
+        }
+        return IsDismissedSlashStillPresent(newText, dismissedStart.Value) ? dismissedStart : null;
+    }
 }
