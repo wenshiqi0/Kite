@@ -16,7 +16,14 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-PREFIX = "Kite-macos-arm64/"
+ARCHITECTURES = {"arm64": "Apple Silicon", "x86_64": "Intel"}
+HOST = "Contents/Resources/host/Kite Host.app/Contents"
+EXECUTABLES = (
+    "Contents/MacOS/Kite",
+    f"{HOST}/MacOS/kite-node",
+    f"{HOST}/MacOS/bun",
+    f"{HOST}/MacOS/host-platform",
+)
 DISTRIBUTION_EXTENSION = ".dmg"
 
 
@@ -29,30 +36,40 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def verify_payload(archive, version, commit, version_code):
+def package_prefix(arch):
+    require(arch in ARCHITECTURES, "Unsupported Mac architecture")
+    return f"Kite-macos-{arch}/"
+
+
+def verify_payload(archive, version, commit, version_code, arch):
+    prefix = package_prefix(arch)
     with zipfile.ZipFile(archive) as bundle:
         names = bundle.namelist()
         require(len(names) == len(set(names)) and bundle.testzip() is None, "Invalid Mac ZIP")
-        require(all(name.startswith(PREFIX) and ".." not in PurePosixPath(name).parts for name in names), "Unsafe Mac ZIP path")
-        manifest = json.loads(bundle.read(PREFIX + "build-manifest.json"))
+        require(all(name.startswith(prefix) and ".." not in PurePosixPath(name).parts for name in names), "Unsafe Mac ZIP path")
+        manifest = json.loads(bundle.read(prefix + "build-manifest.json"))
         require(manifest["version"] == version and manifest["source_commit"] == commit and manifest["version_code"] == version_code
-                and manifest["dirty"] is False and manifest["target"] == "macos-arm64"
+                and manifest["dirty"] is False and manifest["target"] == f"macos-{arch}"
                 and manifest["built_on"] == "macos" and manifest["requires_local_signing"] is True
                 and manifest["notarized"] is False, "Mac package provenance does not match")
         files = manifest["sha256"]
-        required = {"Kite.app/Contents/MacOS/Kite", "Kite.app/Contents/Info.plist", "Install Kite.command",
+        required = {f"Kite.app/{HOST}/Info.plist", "Kite.app/Contents/Info.plist", "Install Kite.command",
                     "scripts/install-release.sh", "scripts/sign-app.sh", "scripts/install.sh",
                     "scripts/install-keychain-helper.sh", "scripts/keychain-helper.swift", "scripts/configure-signing.sh"}
+        for executable in EXECUTABLES:
+            name = "Kite.app/" + executable
+            require(name in files and bundle.getinfo(prefix + name).external_attr >> 16 & 0o111,
+                    f"Missing or non-executable Mac binary: {executable}")
         require(required <= files.keys(), "Mac installation files are incomplete")
-        require(set(names) == {PREFIX + "build-manifest.json"} | {PREFIX + name for name in files}, "Unverified Mac ZIP files")
+        require(set(names) == {prefix + "build-manifest.json"} | {prefix + name for name in files}, "Unverified Mac ZIP files")
         for name, checksum in files.items():
             path = PurePosixPath(name)
             require(not path.is_absolute() and ".." not in path.parts, "Unsafe Mac file path")
-            require(digest(bundle.read(PREFIX + name)) == checksum, "Mac file checksum mismatch")
-            mode = bundle.getinfo(PREFIX + name).external_attr >> 16
+            require(digest(bundle.read(prefix + name)) == checksum, "Mac file checksum mismatch")
+            mode = bundle.getinfo(prefix + name).external_attr >> 16
             require(stat.S_ISREG(mode), "Mac package must contain regular files")
-        require(bundle.getinfo(PREFIX + "Install Kite.command").external_attr >> 16 & 0o111, "Mac installer must be executable")
-        info = plistlib.loads(bundle.read(PREFIX + "Kite.app/Contents/Info.plist"))
+        require(bundle.getinfo(prefix + "Install Kite.command").external_attr >> 16 & 0o111, "Mac installer must be executable")
+        info = plistlib.loads(bundle.read(prefix + "Kite.app/Contents/Info.plist"))
         require(info["CFBundleIdentifier"] == "io.github.wenshiqi0.kite.mac"
                 and info["CFBundleShortVersionString"] == version and str(info["CFBundleVersion"]) == str(version_code) and info["LSUIElement"] is True,
                 "Mac application version or menu bar configuration does not match")
@@ -81,9 +98,10 @@ def mounted_disk_image(image):
                 subprocess.run(["hdiutil", "detach", str(mount)], check=True, capture_output=True, timeout=60)
 
 
-def verify_mounted_payload(mount, payload):
+def verify_mounted_payload(mount, payload, arch):
+    prefix = package_prefix(arch)
     with zipfile.ZipFile(payload) as bundle:
-        expected_manifest = bundle.read(PREFIX + "build-manifest.json")
+        expected_manifest = bundle.read(prefix + "build-manifest.json")
         require((mount / "build-manifest.json").read_bytes() == expected_manifest, "DMG payload manifest mismatch")
         manifest = json.loads(expected_manifest)
         expected = set(manifest["sha256"]) | {"build-manifest.json"}
@@ -103,8 +121,9 @@ def verify_mounted_payload(mount, payload):
         require((mount / "Install Kite.command").stat().st_mode & 0o111, "DMG installer must be executable")
 
 
-def verify(archive, version, commit, version_code):
-    require(archive.suffix == DISTRIBUTION_EXTENSION, "Mac releases require a DMG")
+def verify(archive, version, commit, version_code, arch):
+    prefix = package_prefix(arch)
+    require(archive.name == f"kite-{version}-macos-{arch}.dmg", "Unexpected Mac disk image name")
     receipt = json.loads(archive.with_suffix(".dmg.manifest.json").read_text())
     image_hash = digest(archive.read_bytes())
     require(receipt["asset"] == archive.name and receipt["sha256"] == image_hash and receipt["bytes"] == archive.stat().st_size,
@@ -112,36 +131,44 @@ def verify(archive, version, commit, version_code):
     require(receipt["version"] == version and receipt["version_code"] == version_code and receipt["source_commit"] == commit
             and receipt["format"] == "UDZO" and receipt["mount_validation"] == "passed" and receipt["read_only"] is True,
             "DMG validation receipt does not match this source")
-    payload_name = f"kite-{version}-macos-arm64.payload.zip"
+    payload_name = f"kite-{version}-macos-{arch}.payload.zip"
     require(receipt["payload"] == payload_name, "Unexpected DMG verification payload")
     payload = archive.parent / payload_name
     require(digest(payload.read_bytes()) == receipt["payload_sha256"], "DMG verification payload checksum mismatch")
-    verify_payload(payload, version, commit, version_code)
+    verify_payload(payload, version, commit, version_code, arch)
     with zipfile.ZipFile(payload) as bundle:
-        require(digest(bundle.read(PREFIX + "build-manifest.json")) == receipt["payload_manifest_sha256"], "DMG manifest digest mismatch")
+        require(digest(bundle.read(prefix + "build-manifest.json")) == receipt["payload_manifest_sha256"], "DMG manifest digest mismatch")
     with archive.open("rb") as image:
         require(archive.stat().st_size >= 512, "Invalid UDIF disk image")
         image.seek(-512, 2)
         require(image.read(4) == b"koly", "Invalid UDIF disk image trailer")
     if platform.system() == "Darwin":
         with mounted_disk_image(archive) as mount:
-            verify_mounted_payload(mount, payload)
+            verify_mounted_payload(mount, payload, arch)
     return {"asset": archive.name, "bytes": archive.stat().st_size, "sha256": image_hash,
-            "target": "macos-arm64", "format": "dmg", "mountValidation": "passed",
+            "target": f"macos-{arch}", "format": "dmg", "mountValidation": "passed",
             "payloadManifestSha256": receipt["payload_manifest_sha256"], "requiresLocalSigning": True, "notarized": False}
 
 
-def package(app, output, version, commit, version_code):
+def check_architecture(app, arch):
+    for executable in EXECUTABLES:
+        binary = app / executable
+        require(binary.is_file(), f"Missing Mac binary: {executable}")
+        slices = subprocess.check_output(["lipo", "-archs", str(binary)], text=True).split()
+        require(slices == [arch], f"Expected {arch} for {executable}, found {slices}")
+
+
+def package(app, output, version, commit, version_code, arch):
+    prefix = package_prefix(arch)
     require(re.fullmatch(r"\d+\.\d+\.\d+(?:-alpha\.[1-9]\d*)?", version), "Invalid Mac version")
     require(re.fullmatch(r"[0-9a-f]{40}", commit), "Invalid source commit")
-    architectures = subprocess.check_output(["lipo", "-archs", str(app / "Contents/MacOS/Kite")], text=True).split()
-    require(architectures == ["arm64"], "Mac release requires an arm64 application")
+    check_architecture(app, arch)
     require(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() == commit, "Wrong source checkout")
     require(not subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip(), "Commit source before packaging")
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="kite-mac-package-") as temporary:
-        stage = Path(temporary) / PREFIX.rstrip("/")
+        stage = Path(temporary) / prefix.rstrip("/")
         stage.mkdir()
         subprocess.run(["ditto", str(app), str(stage / "Kite.app")], check=True)
         info_path = stage / "Kite.app/Contents/Info.plist"
@@ -155,7 +182,7 @@ def package(app, output, version, commit, version_code):
         launcher.write_text('#!/bin/sh\nset -eu\nPACKAGE_DIR=$(cd "$(dirname "$0")" && pwd)\n"$PACKAGE_DIR/scripts/install-release.sh"\n')
         launcher.chmod(0o755)
         (stage / "README.txt").write_text(
-            f"Kite {version} — macOS 14+, Apple Silicon\n\n"
+            f"Kite {version} — macOS 14+, {ARCHITECTURES[arch]}\n\n"
             "Mount the DMG, quit the installed Kite, then open Install Kite.command. Click the Kite icon at the top of the screen to open your sessions.\n"
             "Installation reuses this Mac's pinned signing certificate and Keychain helper. Existing SSH keys, hosts and trust records remain on this Mac.\n"
             "This package is not Developer ID signed or notarized. macOS may require allowing the installer in System Settings > Privacy & Security.\n\n"
@@ -166,33 +193,34 @@ def package(app, output, version, commit, version_code):
         )
         files = {path.relative_to(stage).as_posix(): digest(path.read_bytes()) for path in sorted(stage.rglob("*")) if path.is_file()}
         manifest = {"version": version, "version_code": version_code, "source_commit": commit, "dirty": False,
-                    "target": "macos-arm64", "built_on": "macos", "requires_local_signing": True, "notarized": False, "sha256": files}
+                    "target": f"macos-{arch}", "built_on": "macos", "requires_local_signing": True, "notarized": False, "sha256": files}
         (stage / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        archive = output / f"kite-{version}-macos-arm64.dmg"
-        payload = output / f"kite-{version}-macos-arm64.payload.zip"
+        archive = output / f"kite-{version}-macos-{arch}.dmg"
+        payload = output / f"kite-{version}-macos-{arch}.payload.zip"
         require(not archive.exists() and not payload.exists(), "Mac release package already exists")
         with zipfile.ZipFile(payload, "x", compression=zipfile.ZIP_DEFLATED) as bundle:
             for path in sorted(stage.rglob("*")):
                 require(not path.is_symlink(), "Unexpected Mac bundle symlink")
                 if path.is_file():
-                    bundle.write(path, PREFIX + path.relative_to(stage).as_posix())
-        verify_payload(payload, version, commit, version_code)
+                    bundle.write(path, prefix + path.relative_to(stage).as_posix())
+        verify_payload(payload, version, commit, version_code, arch)
         subprocess.run(["hdiutil", "create", "-srcfolder", str(stage), "-volname", f"Kite {version}", "-fs", "HFS+",
                         "-format", "UDZO", "-imagekey", "zlib-level=9", str(archive)], check=True, capture_output=True, timeout=300)
         with mounted_disk_image(archive) as mount:
-            verify_mounted_payload(mount, payload)
+            verify_mounted_payload(mount, payload, arch)
         receipt = {"asset": archive.name, "version": version, "version_code": version_code, "source_commit": commit,
                    "sha256": digest(archive.read_bytes()), "bytes": archive.stat().st_size, "format": "UDZO",
                    "mount_validation": "passed", "read_only": True, "payload": payload.name,
                    "payload_sha256": digest(payload.read_bytes()), "payload_manifest_sha256": digest((stage / "build-manifest.json").read_bytes())}
         archive.with_suffix(".dmg.manifest.json").write_text(json.dumps(receipt, indent=2) + "\n")
-        metadata = verify(archive, version, commit, version_code)
+        metadata = verify(archive, version, commit, version_code, arch)
         archive.with_suffix(".dmg.sha256").write_text(f"{metadata['sha256']}  {archive.name}\n")
         return metadata
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=ARCHITECTURES, required=True)
     parser.add_argument("--verify", type=Path)
     parser.add_argument("--app", type=Path)
     parser.add_argument("--output", type=Path)
@@ -201,10 +229,10 @@ def main():
     parser.add_argument("--version-code", type=int, required=True)
     args = parser.parse_args()
     if args.verify:
-        result = verify(args.verify, args.version, args.commit, args.version_code)
+        result = verify(args.verify, args.version, args.commit, args.version_code, args.arch)
     else:
         require(args.app and args.output and args.version_code, "App, output and version code are required")
-        result = package(args.app, args.output, args.version, args.commit, args.version_code)
+        result = package(args.app, args.output, args.version, args.commit, args.version_code, args.arch)
     print(json.dumps(result))
 
 

@@ -12,13 +12,15 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
+from test_release_macos import macos_artifact
+
 spec = importlib.util.spec_from_file_location("release_alpha", Path(__file__).with_name("release-alpha.py"))
 publisher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(publisher)
 
 
 class PublicationTests(unittest.TestCase):
-    def publish(self, version, expected_prerelease, existing=None, windows=False, recovery=False):
+    def publish(self, version, expected_prerelease, existing=None, windows=False, recovery=False, macos=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             def git(*args):
@@ -32,7 +34,11 @@ class PublicationTests(unittest.TestCase):
             (root / "android/version.properties").write_text(f"versionName={version}\nversionCode=106\n")
             notes = root / "docs/release-notes" / (version + ".md")
             notes.parent.mkdir(parents=True)
-            notes.write_text("Release fixture notes\n")
+            notes.write_text("<!-- Kite-Release-Targets: all -->\n" if macos else "Release fixture notes\n")
+            if macos:
+                for script in ("macos/scripts/package-release.py", "scripts/release-targets.py"):
+                    (root / script).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(publisher.ROOT / script, root / script)
             (root / ".gitignore").write_text("android/release-output/\n")
             git("add", ".")
             git("commit", "-m", "release source")
@@ -79,6 +85,12 @@ class PublicationTests(unittest.TestCase):
                         bundle.writestr("Kite/" + name, data)
                 archive.with_suffix(".zip.sha256").write_text(f"{publisher.digest(archive)}  {archive.name}\n")
                 arguments += ["--windows-artifact-dir", str(artifact)]
+            if macos:
+                mac_dir = output.parent / "mac-artifacts"
+                mac_dir.mkdir()
+                for arch in ("arm64", "x86_64"):
+                    macos_artifact(mac_dir, version, 106, head, arch)
+                arguments += ["--macos-artifact-dir", str(mac_dir)]
             draft = {"draft": True, "prerelease": expected_prerelease, "assets": []}
             public = {"draft": False, "prerelease": expected_prerelease,
                       "html_url": "https://github.com/fixture/kite/releases/tag/v" + version}
@@ -92,7 +104,8 @@ class PublicationTests(unittest.TestCase):
                     if "/jobs?" in args[2]:
                         return json.dumps({"jobs": [{"name": name, "conclusion": "success"} for name in (
                             "Build Release APK", "Build and verify Windows client / cross-build",
-                            "Build and verify Windows client / windows-runtime")]})
+                            "Build and verify Windows client / windows-runtime", "Build and verify Mac client / build",
+                            "Build and verify Mac client / build-intel")]})
                     return json.dumps({"head_sha": head, "head_branch": "v" + version,
                         "path": ".github/workflows/android-release.yml", "event": "push", "status": "completed"})
                 if args[1:3] == ("release", "download"):
@@ -109,6 +122,12 @@ class PublicationTests(unittest.TestCase):
                  patch.dict(os.environ, environment), \
                  patch.object(sys, "argv", arguments):
                 publisher.main()
+            if macos:
+                manifest = json.loads(manifest_file.read_text())
+                for arch, key in (("arm64", "macosClient"), ("x86_64", "macosIntelClient")):
+                    name = f"kite-{version}-macos-{arch}.dmg"
+                    self.assertEqual(manifest[key]["asset"], name)
+                    self.assertIn(f"{publisher.digest(output / name)}  {name}", sums.read_text().splitlines())
             if recovery:
                 manifest = json.loads(manifest_file.read_text())
                 self.assertEqual(manifest["sourceCommit"], head)
@@ -141,6 +160,15 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(len(downloads), 6)
         self.assertIn("kite-0.2.1-windows-x64.zip", [call[call.index("--pattern") + 1] for call in downloads])
 
+    @patch("platform.system", return_value="Linux")
+    def test_publish_and_recover_both_mac_images_without_internal_payloads(self, _system):
+        for recovery in (False, True):
+            with self.subTest(recovery=recovery):
+                calls = self.publish("0.2.1", False, windows=True, macos=True, recovery=recovery)
+                downloads = [call[call.index("--pattern") + 1] for call in calls if call[1:3] == ("release", "download")]
+                self.assertCountEqual([name for name in downloads if "macos" in name],
+                                      ["kite-0.2.1-macos-arm64.dmg", "kite-0.2.1-macos-x86_64.dmg"])
+
     def test_recovery_can_publish_the_original_tag_bytes_from_verified_builds(self):
         calls = self.publish("0.2.1", False, windows=True, recovery=True)
         downloads = [call for call in calls if call[1:3] == ("release", "download")]
@@ -153,7 +181,8 @@ class PublicationTests(unittest.TestCase):
                     "event": "push", "status": "completed"}
         jobs = {"jobs": [{"name": name, "conclusion": "success"} for name in (
             "Build Release APK", "Build and verify Windows client / cross-build",
-            "Build and verify Windows client / windows-runtime", "Build and verify Mac client / build")]}
+            "Build and verify Windows client / windows-runtime", "Build and verify Mac client / build",
+            "Build and verify Mac client / build-intel")]}
         with patch.object(publisher, "run", side_effect=[json.dumps(metadata), json.dumps(jobs)]):
             self.assertEqual(publisher.verify_build_run("fixture/kite", "17", tag, head), metadata)
         for wrong in ({"head_sha": "b" * 40}, {"head_branch": "v0.2.2"}, {"status": "in_progress"},
@@ -161,6 +190,14 @@ class PublicationTests(unittest.TestCase):
             with patch.object(publisher, "run", return_value=json.dumps(metadata | wrong)):
                 with self.subTest(wrong=wrong), self.assertRaisesRegex(RuntimeError, "does not match"):
                     publisher.verify_build_run("fixture/kite", "17", tag, head)
+        # Old tags had one Mac job. Only their recovery may omit the Intel job.
+        old_jobs = {"jobs": jobs["jobs"][:-1]}
+        with patch.object(publisher, "run", side_effect=[json.dumps(metadata), json.dumps(old_jobs)]):
+            with self.assertRaisesRegex(RuntimeError, "runtime validation must pass"):
+                publisher.verify_build_run("fixture/kite", "17", tag, head)
+        with patch.object(publisher, "macos_packager", return_value={}), \
+             patch.object(publisher, "run", side_effect=[json.dumps(metadata), json.dumps(old_jobs)]):
+            self.assertEqual(publisher.verify_build_run("fixture/kite", "17", tag, head), metadata)
         jobs["jobs"][-1]["conclusion"] = "failure"
         with patch.object(publisher, "run", side_effect=[json.dumps(metadata), json.dumps(jobs)]):
             with self.assertRaisesRegex(RuntimeError, "runtime validation must pass"):

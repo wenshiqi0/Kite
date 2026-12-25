@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Run the install/signing protocol fixture without compiling the client Core."""
 import importlib.util
+import os
 from pathlib import Path
+import platform
+import shutil
 import plistlib
 import subprocess
 import tempfile
@@ -21,13 +24,20 @@ def main():
         binary.parent.mkdir(parents=True)
         source = root / 'fixture.swift'
         source.write_text('print("Owned Kite installer fixture; no application or host services")\n')
-        subprocess.run(['xcrun', 'swiftc', '-target', 'arm64-apple-macosx14.0', str(source), '-o', str(binary)], check=True)
+        arch = platform.machine()
+        subprocess.run(['xcrun', 'swiftc', '-target', f'{arch}-apple-macosx14.0', str(source), '-o', str(binary)], check=True)
+        host = app / packager.HOST
+        (host / 'MacOS').mkdir(parents=True)
+        shutil.copy2(ROOT / 'macos/HostPlatform/Info.plist', host / 'Info.plist')
+        for name in ('kite-node', 'bun', 'host-platform'):
+            shutil.copy2(binary, host / 'MacOS' / name)
         info = {'CFBundleIdentifier': 'io.github.wenshiqi0.kite.mac', 'CFBundleExecutable': 'Kite', 'CFBundlePackageType': 'APPL',
                 'CFBundleShortVersionString': properties['versionName'], 'CFBundleVersion': properties['versionCode'], 'LSUIElement': True}
         (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
-        subprocess.run(['codesign', '--force', '--sign', '-', str(app)], check=True)
+        subprocess.run([str(ROOT / 'macos/scripts/sign-app.sh'), str(app)],
+                       env=dict(os.environ, KITE_MAC_ADHOC='1'), check=True)
         commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-        metadata = packager.package(app, root / 'output', properties['versionName'], commit, int(properties['versionCode']))
+        metadata = packager.package(app, root / 'output', properties['versionName'], commit, int(properties['versionCode']), arch)
         subprocess.run(['python3', str(ROOT / 'macos/scripts/test-install-release.py'), str(root / 'output' / metadata['asset'])], check=True)
 
 

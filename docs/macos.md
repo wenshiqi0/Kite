@@ -4,7 +4,9 @@ Kite's Mac app uses SwiftUI/AppKit and the same Rust Core as Android. Its client
 
 ## Build and run
 
-GitHub Releases include an Apple Silicon Mac DMG built from the same immutable tag as the other platforms. Open the disk image, quit Kite, then open **Install Kite.command** from the mounted volume. The image is read-only; installation stages the app in a temporary writable directory, signs it with this Mac's pinned certificate, verifies the existing Keychain helper and installs into `~/Applications/Kite.app`. Updates reuse the helper without replacing it; neither streaming credentials nor signing private keys are uploaded.
+Choose the DMG for your Mac from GitHub Releases. For Apple Silicon, use `kite-<version>-macos-arm64.dmg`. For Intel, use `kite-<version>-macos-x86_64.dmg`. Both require macOS 14 or later and include the native Kite host.
+
+Open the disk image, quit Kite, then open **Install Kite.command** from the mounted volume. The image is read-only. The installer stages the app in a temporary writable directory, signs it with this Mac's pinned certificate, verifies the existing Keychain helper and installs into `~/Applications/Kite.app`. Updates reuse the installed helper. Streaming credentials and signing private keys stay on the Mac.
 
 The DMG is not Developer ID signed or notarized. It uses the existing local certificate model; use its installation command instead of dragging the ad hoc signed `Kite.app` to Applications. First setup requires a persistent Code Signing certificate, `scripts/configure-signing.sh <certificate-SHA-1>` and Apple's Command Line Tools for the one-time helper compilation. Certificate configuration writes only to the user's private application-support directory when run from the image. Existing configured Macs can install updates without rebuilding the client or helper. Follow macOS Privacy & Security authorization for the downloaded installer when requested.
 
@@ -88,4 +90,4 @@ The [real-host Computer Use run](product/2026-11-02/macos-client/computer-use-va
 
 Run `macos/scripts/test.sh` for offline native H.264 decoding/restart, Opus packet decoding, Annex B framing and display/input geometry. Live tests skip unless an explicit owned-host configuration is supplied. They require an isolated 1920×1080 QA Sunshine instance on port 48200 and a disposable project; never point them at an active user desktop. The test host uses a distinct bundle identifier.
 
-See the dated [Mac client acceptance record](product/2026-11-02/macos-client/acceptance.md) for the actual local and cross-machine results. Intel Macs, Developer ID/notarized distribution, physical audio devices, WAN/Tailscale quality and macOS hosting require separate validation.
+See the dated [Mac client acceptance record](product/2026-11-02/macos-client/acceptance.md) for the actual local and cross-machine results. Live sessions on Intel Macs, Developer ID/notarized distribution, physical audio devices, WAN/Tailscale quality and macOS hosting require separate validation.

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -131,6 +132,11 @@ def include_windows(artifact_dir, output, version, head):
                          "builtOn": "linux", "runtimeValidation": "passed"}
 
 
+def macos_packager():
+    # Recovery uses the original tag's verifier and its set of required architectures.
+    return runpy.run_path(str(ROOT / "macos/scripts/package-release.py"))
+
+
 def verify_build_run(repo, run_id, tag, head):
     """Publication recovery can reuse only successful builds of this exact source tag."""
     require(re.fullmatch(r"[1-9]\d*", str(run_id)), "Invalid verified build run ID.")
@@ -145,25 +151,34 @@ def verify_build_run(repo, run_id, tag, head):
                 "Build and verify Windows client / windows-runtime")
     if (ROOT / "macos/scripts/package-release.py").is_file():
         required += ("Build and verify Mac client / build",)
+        if "x86_64" in macos_packager().get("ARCHITECTURES", ()):
+            required += ("Build and verify Mac client / build-intel",)
     require(all(completed.get(name) == "success" for name in required),
             "Required platform builds and Windows runtime validation must pass before recovery.")
     return metadata
 
 
 def include_macos(artifact_dir, output, version, head, code):
-    # Recovery follows the immutable tag's format, including published ZIP tags.
-    import runpy
-    extension = runpy.run_path(str(ROOT / "macos/scripts/package-release.py")).get("DISTRIBUTION_EXTENSION", ".zip")
-    candidates = list(artifact_dir.rglob(f"kite-{version}-macos-arm64{extension}"))
-    require(len(candidates) == 1, "Expected exactly one Mac client package")
-    archive = candidates[0]
-    checksum = archive.with_name(archive.name + ".sha256")
-    require(checksum.is_file() and checksum.read_text().strip() == f"{digest(archive)}  {archive.name}", "Mac package checksum mismatch")
-    metadata = json.loads(run(sys.executable, str(ROOT / "macos/scripts/package-release.py"),
-                              "--verify", str(archive), "--version", version, "--commit", head, "--version-code", str(code)))
-    destination = output / archive.name
-    shutil.copyfile(archive, destination)
-    return destination, metadata
+    """Verify every required Mac package before staging any of the original bytes."""
+    packager = macos_packager()
+    extension = packager.get("DISTRIBUTION_EXTENSION", ".zip")
+    # Single-architecture ZIP and DMG tags predate the arch argument.
+    architectures = packager.get("ARCHITECTURES", ("arm64",))
+    verified = {}
+    for arch in architectures:
+        candidates = list(artifact_dir.rglob(f"kite-{version}-macos-{arch}{extension}"))
+        require(len(candidates) == 1, f"Expected exactly one {arch} Mac client package")
+        archive = candidates[0]
+        checksum = archive.with_name(archive.name + ".sha256")
+        require(checksum.is_file() and checksum.read_text().strip() == f"{digest(archive)}  {archive.name}",
+                f"Mac {arch} package checksum mismatch")
+        options = {"arch": arch} if "ARCHITECTURES" in packager else {}
+        metadata = packager["verify"](archive, version, head, code, **options)
+        require(metadata["target"] == f"macos-{arch}", "Unexpected Mac target")
+        verified[arch] = (archive, metadata)
+    for archive, _ in verified.values():
+        shutil.copyfile(archive, output / archive.name)
+    return {arch: (output / archive.name, metadata) for arch, (archive, metadata) in verified.items()}
 
 
 def inspect_apk(apk, tools, version, code, *, v3=True):
@@ -235,7 +250,7 @@ def main():
     parser.add_argument("--notes-file", type=Path)
     parser.add_argument("--windows-artifact-dir", type=Path,
                         help="include the Windows package after its CI runtime checks pass")
-    parser.add_argument("--macos-artifact-dir", type=Path, help="include the tagged Mac client package")
+    parser.add_argument("--macos-artifact-dir", type=Path, help="include all Mac client packages required by the tag")
     parser.add_argument("--windows", action="store_true", help="publish the Windows-only client from main")
     parser.add_argument("--source-dir", type=Path, help="immutable source checkout for publication recovery")
     parser.add_argument("--verified-run-id", help="completed tagged build whose verified artifacts are being recovered")
@@ -278,7 +293,6 @@ def main():
         return
     notes = (args.notes_file or ROOT / "docs/release-notes" / f"{version}.md").resolve()
     if args.windows:
-        import runpy
         require(not args.build_only, "Use windows/scripts/build-linux.sh for local Windows builds")
         require(notes.is_file(), "Provide Windows release notes with --notes-file")
         targets = runpy.run_path(str(ROOT / "scripts/release-targets.py"))
@@ -404,14 +418,16 @@ def main():
         checksummed.append(windows)
         manifest["windowsClient"] = windows_manifest
     if (ROOT / "macos/scripts/package-release.py").is_file():
-        import runpy
         release_targets = runpy.run_path(str(ROOT / "scripts/release-targets.py"))["select_targets"]("tag", notes.read_text())
         require(not release_targets.get("macos") or args.macos_artifact_dir, "The release requires its verified Mac package")
     if args.macos_artifact_dir:
-        macos, macos_manifest = include_macos(args.macos_artifact_dir, output, version, head, code)
-        assets.append(macos)
-        checksummed.append(macos)
-        manifest["macosClient"] = macos_manifest
+        # Keep the existing Apple Silicon manifest field for consumers of older releases.
+        fields = {"arm64": "macosClient", "x86_64": "macosIntelClient"}
+        packages = include_macos(args.macos_artifact_dir, output, version, head, code)
+        for arch, (macos, macos_manifest) in packages.items():
+            assets.append(macos)
+            checksummed.append(macos)
+            manifest[fields[arch]] = macos_manifest
     if args.verified_run_id:
         manifest["publicationRecovery"] = {"buildRun": int(args.verified_run_id),
                                            "toolsCommit": os.environ.get("GITHUB_SHA", "")}

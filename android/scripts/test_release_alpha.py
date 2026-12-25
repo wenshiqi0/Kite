@@ -37,7 +37,8 @@ class DraftPublicationTests(unittest.TestCase):
             with patch.object(release_alpha, "ROOT", root), patch.dict(os.environ, {"GITHUB_REF_TYPE": "branch"}), contextlib.redirect_stdout(io.StringIO()):
                 with patch.object(sys, "argv", ["release-alpha.py", "--check-only"]):
                     release_alpha.main()
-                with patch.object(sys, "argv", ["release-alpha.py", "--build-only"]), patch.dict(os.environ, {"KITE_ALPHA_KEYSTORE": str(root / "missing.keystore")}):
+                with patch.object(sys, "platform", "linux"), patch.object(sys, "argv", ["release-alpha.py", "--build-only"]), \
+                     patch.dict(os.environ, {"KITE_ALPHA_KEYSTORE": str(root / "missing.keystore")}):
                     with self.assertRaisesRegex(RuntimeError, "signing keystore"):
                         release_alpha.main()
                 for mode in ([], ["--publish-only"]):

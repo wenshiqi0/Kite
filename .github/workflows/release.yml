@@ -13,7 +13,7 @@ on:
         required: false
         type: string
       build_run_id:
-        description: 'Recovery only: existing Release Build run with all builds and Windows tests passed'
+        description: 'Recovery only: existing Release Build run with all required platform checks passed'
         required: false
         type: string
 
@@ -120,7 +120,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         if: steps.source.outputs.macos == 'true'
         with:
-          name: Kite-macos-arm64
+          pattern: Kite-macos-*
           path: ${{ runner.temp }}/macos-release-artifact
           run-id: ${{ inputs.build_run_id }}
           github-token: ${{ github.token }}
@@ -128,9 +128,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          INCLUDE_MACOS: ${{ steps.source.outputs.macos }}
         run: |
           macos_args=()
-          if [ -d "$RUNNER_TEMP/macos-release-artifact" ]; then
+          if [ "$INCLUDE_MACOS" = true ]; then
             macos_args=(--macos-artifact-dir "$RUNNER_TEMP/macos-release-artifact")
           fi
           python3 android/scripts/release-alpha.py --publish-only \
