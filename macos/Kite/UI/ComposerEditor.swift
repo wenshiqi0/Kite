@@ -6,12 +6,22 @@ struct ComposerEditor: NSViewRepresentable {
     let onSubmit: () -> Void
     var keyboardActive = true
     var onFocusChange: ((Bool) -> Void)? = nil
+    var controller: ComposerEditorController? = nil
+    var onSelectionChange: ((String, NSRange, Bool) -> Void)? = nil
+    var onSkillKeyDown: ((NSEvent) -> Bool)? = nil
+    var onSkillCancel: (() -> Bool)? = nil
+    var onBackspaceAtStart: (() -> Bool)? = nil
 
     func makeNSView(context: Context) -> ComposerScrollView { ComposerScrollView(frame: .zero) }
 
     func updateNSView(_ view: ComposerScrollView, context: Context) {
+        controller?.textView = view.editor
         view.editor.onEdit = onEdit
         view.editor.onSubmit = onSubmit
+        view.editor.onSelectionChange = onSelectionChange
+        view.editor.onSkillKeyDown = onSkillKeyDown
+        view.editor.onSkillCancel = onSkillCancel
+        view.editor.onBackspaceAtStart = onBackspaceAtStart
         view.onFocusChange = onFocusChange
         view.editor.applyDraft(text)
         view.editor.setKeyboardActive(keyboardActive)
@@ -87,11 +97,16 @@ final class ComposerScrollView: NSScrollView {
 final class ComposerTextView: NSTextView {
     var onEdit: ((String) -> Void)?
     var onSubmit: (() -> Void)?
+    var onSelectionChange: ((String, NSRange, Bool) -> Void)?
+    var onSkillKeyDown: ((NSEvent) -> Bool)?
+    var onSkillCancel: (() -> Bool)?
+    var onBackspaceAtStart: (() -> Bool)?
 
     private var placeholder = ""
     private let draftUndoManager = UndoManager()
     private var committedDraft = ""
     private var updatingMarkedText = false
+    private var suppressingSelectionCallback = false
     private(set) var keyboardActive = true
     private var windowObservers: [NSObjectProtocol] = []
 
@@ -125,11 +140,23 @@ final class ComposerTextView: NSTextView {
 
     deinit { windowObservers.forEach(NotificationCenter.default.removeObserver) }
 
-    func applyDraft(_ draft: String) {
-        guard !hasMarkedText(), string != draft else { return }
-        committedDraft = draft
-        string = draft
-        draftUndoManager.removeAllActions()
+    func applyDraft(_ draft: String, selection: NSRange? = nil) {
+        guard !hasMarkedText() else { return }
+        let changedText = string != draft
+        guard changedText || selection != nil else { return }
+        suppressingSelectionCallback = true
+        defer { suppressingSelectionCallback = false }
+        if changedText {
+            committedDraft = draft
+            string = draft
+            draftUndoManager.removeAllActions()
+        }
+        if let selection {
+            let maxLoc = (string as NSString).length
+            let loc = max(0, min(selection.location, maxLoc))
+            let len = max(0, min(selection.length, maxLoc - loc))
+            setSelectedRange(NSRange(location: loc, length: len))
+        }
         needsDisplay = true
     }
 
@@ -199,11 +226,18 @@ final class ComposerTextView: NSTextView {
         draftDidChange()
     }
 
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
+        guard !suppressingSelectionCallback, !updatingMarkedText else { return }
+        onSelectionChange?(string, selectedRange(), hasMarkedText())
+    }
+
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         updatingMarkedText = true
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
         updatingMarkedText = false
         needsDisplay = true
+        onSelectionChange?(self.string, self.selectedRange(), hasMarkedText())
     }
 
     override func unmarkText() {
@@ -219,18 +253,51 @@ final class ComposerTextView: NSTextView {
     private func draftDidChange() {
         needsDisplay = true
         // NSTextView includes marked candidates in its string during conversion.
-        guard !updatingMarkedText, !hasMarkedText(), string != committedDraft else { return }
-        committedDraft = string
-        onEdit?(string)
+        guard !updatingMarkedText, !hasMarkedText() else { return }
+        if string != committedDraft {
+            committedDraft = string
+            onEdit?(string)
+        }
+        onSelectionChange?(string, selectedRange(), false)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        keyboardActive && (handleSubmit(event) || super.performKeyEquivalent(with: event))
+        guard keyboardActive else { return false }
+        if handleSubmit(event) { return true }
+        if !hasMarkedText(),
+           window?.isKeyWindow == true,
+           window?.firstResponder === self,
+           event.type == .keyDown,
+           event.keyCode == 53,
+           onSkillCancel?() == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     override func keyDown(with event: NSEvent) {
-        if !keyboardActive { nextResponder?.keyDown(with: event) }
-        else if !handleSubmit(event) { super.keyDown(with: event) }
+        if !keyboardActive {
+            nextResponder?.keyDown(with: event)
+            return
+        }
+        if handleSubmit(event) { return }
+        if !hasMarkedText(), onSkillKeyDown?(event) == true { return }
+        if !hasMarkedText(), handleBackspaceAtStart(event) { return }
+        super.keyDown(with: event)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if keyboardActive, !hasMarkedText(), onSkillCancel?() == true { return }
+        super.cancelOperation(sender)
+    }
+
+    private func handleBackspaceAtStart(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              event.keyCode == 51,
+              !event.isARepeat,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+              selectedRange() == NSRange(location: 0, length: 0) else { return false }
+        return onBackspaceAtStart?() == true
     }
 
     private func handleSubmit(_ event: NSEvent) -> Bool {

@@ -4,28 +4,65 @@ struct ChatPane: View {
     @Bindable var model: ClientModel
     var openDesktop: (() -> Void)?
     var keyboardActive = true
+    @State private var skillMenu = ComposerSkillMenuState()
     @State private var findController = ChatFindController()
     @Environment(\.kiteMotion) private var motion
 
     var body: some View {
+        let target = model.destination
+        let scope = ChatTranscriptScope(host: target.host, conversation: target.conversation)
+        let skillMenuOpen = keyboardActive && skillMenu.isOpen(canUseSkills: model.canChooseSkills)
         VStack(spacing: 0) {
-            ChatTranscriptSection(
-                model: model,
-                findController: findController,
-                openDesktop: openDesktop,
-                keyboardActive: keyboardActive
-            )
+            ZStack(alignment: .bottom) {
+                ChatTranscriptSection(
+                    model: model,
+                    findController: findController,
+                    openDesktop: openDesktop,
+                    keyboardActive: keyboardActive
+                )
+                if skillMenuOpen {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { skillMenu.dismiss() }
+                        .zIndex(9)
+                    SkillSlashMenuView(model: model, target: target, state: skillMenu)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 6)
+                        .zIndex(10)
+                }
+            }
             Rectangle()
                 .fill(KitePalette.line)
                 .frame(height: 1)
-            ChatComposer(model: model, keyboardActive: keyboardActive)
+            ChatComposer(model: model, keyboardActive: keyboardActive, skillMenu: skillMenu)
                 .background(KitePalette.surface)
         }
         .foregroundStyle(KitePalette.text)
         .background(KitePalette.background)
-        .onExitCommand(perform: keyboardActive && findController.isPresented ? {
-            withAnimation(motion.micro) {
-                findController.dismiss()
+        .onChange(of: scope) { _, _ in
+            skillMenu.reset(draft: model.draft)
+        }
+        .onChange(of: model.draft) { _, nextDraft in
+            if skillMenu.activeText != nextDraft {
+                skillMenu.syncExternalDraft(nextDraft)
+            }
+        }
+        .onChange(of: keyboardActive) { _, active in
+            if !active { skillMenu.close() }
+        }
+        .onChange(of: skillMenuOpen) { _, open in
+            guard open, let skills = model.snapshot?.composer.skills else { return }
+            if (!skills.loaded || !skills.details.isEmpty) && !skills.loading {
+                model.refreshSkills(for: target)
+            }
+        }
+        .onExitCommand(perform: keyboardActive && (skillMenuOpen || findController.isPresented) ? {
+            if skillMenuOpen {
+                skillMenu.dismiss()
+            } else if findController.isPresented {
+                withAnimation(motion.micro) {
+                    findController.dismiss()
+                }
             }
         } : nil)
     }
@@ -799,113 +836,6 @@ struct QuestionCard: View {
     private func selectionSymbol(_ selected: Bool, multiSelect: Bool) -> String {
         if multiSelect { return selected ? "checkmark.square.fill" : "square" }
         return selected ? "largecircle.fill.circle" : "circle"
-    }
-}
-
-struct SkillPicker: View {
-    let model: ClientModel
-    let target: Destination
-    @State private var search = ""
-    @FocusState private var searchFocused: Bool
-
-    var body: some View {
-        if model.destination == target, let skills = model.snapshot?.composer.skills {
-            let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-            let matches = skills.available.filter { skill in
-                query.isEmpty || (skill.displayName ?? skill.name).localizedCaseInsensitiveContains(query)
-                    || skill.description.localizedCaseInsensitiveContains(query)
-            }
-            let selectedPaths = Set(skills.selected.map(\.path))
-            let searchShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(KitePalette.muted)
-                        .accessibilityHidden(true)
-                    TextField(tr("search_skills"), text: $search)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-                        .foregroundStyle(KitePalette.text)
-                        .focused($searchFocused)
-                        .focusEffectDisabled()
-                        .accessibilityIdentifier("chat-skill-search")
-                    if !search.isEmpty {
-                        Button {
-                            search = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(KitePalette.muted)
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                        .accessibilityLabel(chatExtra("clear_search"))
-                    }
-                    if skills.loading { ProgressView().controlSize(.small).tint(KitePalette.running) }
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(KitePalette.field, in: searchShape)
-                .overlay {
-                    searchShape.strokeBorder(
-                        searchFocused ? KitePalette.focus : KitePalette.outline,
-                        lineWidth: searchFocused ? 1.5 : 1
-                    ).allowsHitTesting(false)
-                }
-                if matches.isEmpty && !skills.loading {
-                    Text(chatExtra(query.isEmpty ? "skills_empty" : "skills_no_match"))
-                        .font(.callout).foregroundStyle(KitePalette.muted)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(matches, id: \.path) { skill in
-                                let selected = selectedPaths.contains(skill.path)
-                                Button {
-                                    model.selectSkill(skill.path, selected: !selected, for: target)
-                                } label: {
-                                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(skill.displayName ?? skill.name)
-                                                .font(.callout.weight(.medium))
-                                                .foregroundStyle(KitePalette.text)
-                                            Text(skill.shortDescription ?? skill.description)
-                                                .font(.caption)
-                                                .foregroundStyle(KitePalette.muted)
-                                        }
-                                        Spacer(minLength: 8)
-                                        if selected {
-                                            Image(systemName: "checkmark")
-                                                .foregroundStyle(KitePalette.link)
-                                                .accessibilityHidden(true)
-                                        }
-                                    }
-                                    .padding(.horizontal, 8).padding(.vertical, 9)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(
-                                        selected ? KitePalette.selected : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    )
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .focusEffectDisabled()
-                                .disabled(!model.canChooseSkills)
-                                .accessibilityAddTraits(selected ? .isSelected : [])
-                                Rectangle()
-                                    .fill(KitePalette.line)
-                                    .frame(height: 1)
-                                    .padding(.horizontal, 8)
-                            }
-                        }
-                    }.scrollBounceBehavior(.basedOnSize)
-                }
-            }
-            .foregroundStyle(KitePalette.text)
-            .padding(16)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }
     }
 }
 

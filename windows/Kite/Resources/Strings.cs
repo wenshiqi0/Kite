@@ -13,6 +13,17 @@ internal static class Strings
     public const string ToolDetailsLoading = "正在读取工具详情…";
     public const string ToolDetailsLoadFailed = "工具详情读取失败。收起后可重试。";
 
+    public const string SkillsTitle = "选择 Skills";
+    public const string SkillsLoading = "正在加载 Skills…";
+    public const string SkillsLoadError = "Skills 加载失败，请重试";
+    public const string SkillsPartialError = "部分 Skills 未能加载，可刷新重试";
+    public const string SkillsEmpty = "当前会话没有可用的 Skill";
+    public const string SkillsNoMatch = "没有找到匹配的 Skill";
+    public const string SkillsNoDescription = "暂无简介";
+    public const string SkillsRefresh = "刷新";
+    public const string SkillsClose = "关闭";
+    public static string SkillsRemoveTooltip(string name) => $"取消选择 {name}";
+
     public const string InboxTitle = "收件箱";
     public const string InboxButton = "收件箱";
     public const string InboxTooltip = "跨主机统一收件箱（待审批、待回答与通知事件）";

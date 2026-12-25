@@ -1,6 +1,6 @@
 # 会话图谱、Provider 接入与交互规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-24
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-25
 > 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)、[RFC 0042](../../rfcs/0042-pi-rpc.md)
 
 ## 1. 会话图谱与核心模型（RFC 0027）
@@ -91,7 +91,7 @@
 
 | Provider | 协议与机制 | 专项规则 |
 | --- | --- | --- |
-| **Codex** | 持久 `app-server v2`，同一终端的 Codex 前台进程与 Kite 客户端共享同一 owner 和 thread ID | 1. **速度档位**：模型目录公布 `serviceTiers` 加速档位时同时提供标准速度；按主机和会话持久化，随下一条消息提交，切换模型若不支持则回退标准速度。<br>2. **显式 Skill**：按 `cwd` 经 `skills/list` 查询，Rust 持有每条消息选择；Android 加号菜单选入可移除标签，发送成功清除、失败保留，不改全局 skill 配置。<br>3. **套餐额度**：独立于聊天只读查询，客户端销毁即取消；不保存账户凭据，不凭缺失字段猜测余额，不以重置时间推断发送权限。<br>4. **原生历史 DB**：无 JSONL 时通过主机能力 `historyNativeApi` 只读原生历史数据库，在私有目录维护投影；推理条目不进入正文。<br>5. **关联任务**：以平层“关联任务”列表展示真实后代（不画多级树）；通过只读 `thread/list` 获取元数据与事实，Rust 统一裁定状态；点击只读查看并复用主聊天条目渲染组件，不创建独立终端或改变原会话引用。 |
+| **Codex** | 持久 `app-server v2`，同一终端的 Codex 前台进程与 Kite 客户端共享同一 owner 和 thread ID | 1. **速度档位**：模型目录公布 `serviceTiers` 加速档位时同时提供标准速度；按主机和会话持久化，随下一条消息提交，切换模型若不支持则回退标准速度。<br>2. **显式 Skill**：按 `cwd` 经 `skills/list` 查询，Rust 持有每条消息选择；各客户端统一支持输入框 `/` 唤起内联菜单（及辅助按钮）选入、选中即自动收起并在输入框内部展示可移除标签，发送成功清除、失败保留，不改全局 skill 配置。<br>3. **套餐额度**：独立于聊天只读查询，客户端销毁即取消；不保存账户凭据，不凭缺失字段猜测余额，不以重置时间推断发送权限。<br>4. **原生历史 DB**：无 JSONL 时通过主机能力 `historyNativeApi` 只读原生历史数据库，在私有目录维护投影；推理条目不进入正文。<br>5. **关联任务**：以平层“关联任务”列表展示真实后代（不画多级树）；通过只读 `thread/list` 获取元数据与事实，Rust 统一裁定状态；点击只读查看并复用主聊天条目渲染组件，不创建独立终端或改变原会话引用。 |
 | **DSH** | 显式环境变量启用，经鉴权模型健康探测与原生协议连接（[RFC 0021](../../rfcs/0021-dsh-provider.md)） | 模型列表与健康探测结果取交集校验；内部规范化到统一聊天事件，不向 DSH 发送 Codex 私有 RPC。 |
 | **Ply** | 独立 ACP v1 插件 `ply acp`（[RFC 0025](../../rfcs/0025-ply-acp.md)） | Ply 0.1.0 未声明 stdio 支持且关闭 HTTP 和 SSE 时使用空 `mcpServers`，避免因不支持外部 MCP 服务而启动失败。恢复仅保存原生 `sessionId`，私有快照留存 Ply；支持模型、思考强度、工具事件、权限与取消。 |
 | **Antigravity** | 显式启用 `agy acp`（[RFC 0032](../../rfcs/0032-antigravity-acp.md)） | 以已鉴权的 `session/list` 为发现依据；持久保存原生 ID 冷启动恢复，归档释放前确认原生上下文可查询。<br>`session/prompt` 持续等待原生结果。显式中断发送 `session/cancel`，若 5 秒内没有该轮响应，则关闭原生连接并向进程组发送终止信号。继续会话沿用原生 `sessionId`。<br>权限面板提供独立 `tool_permission`（`default` / `turbo` 对应 `--dangerously-skip-permissions`），随下一条消息生效；切换时等旧进程退出并以同一原生 `sessionId` 恢复，不批准已挂起审批，不改全局配置。<br>对于 `agy acp` 将超大 MCP 输出落盘后在 `tool_call_update` 返回的内部 `resource_link`（`name === "mcp_tool_output"` 或 `.system_generated/steps/*/output.txt`），不投影为 `kite_attachment`、不复制到 `uploads/`，改为有界读取前 16 KiB 合法 UTF-8 字面文本并附加截断与原路径说明作为普通工具输出，保持纯工具条目正常折叠进工具组。 |
@@ -124,6 +124,7 @@
 ### 6.2 输入区、中断与异步问题（RFC 0009）
 
 - Android 输入区不提供语音识别入口。空草稿且 agent 工作中显示中断按钮；草稿含文字、附件或 Skill 时可继续发送追加指令。中断经 Rust 校验当前会话取消活跃 turn（终端型使用已验证 Escape），保留会话和草稿，与进程暂停独立。
+- 支持 `skills` 的会话在各客户端输入区统一支持 `/` 快捷唤起内联 Skill 菜单（及 `+` / `Skills` 辅助入口）：支持 `↑`/`↓` 方向键与滑动/滚轮选择，选中后自动收起并清除 `/<query>` 触发词，已选 Skill 直接展示在输入框内部且可移除，由 Rust `SkillDraft`（`refresh_skills` / `select_skill`）维护会话隔离的选择态，详见[多端共同规则](client-and-media.md#41-共同规则)。
 - 阻塞问题通过原 RPC 应答；异步问题通过历史体 v2 独立传输控制记录，Rust 统一识别 Codex `request_user_input_async` 与 Antigravity `ask_question`（含单选、多选与自填），关联真实 call ID 决定待答状态并通过对应 provider 通道提交回答（Codex 保持终端消息封装，Antigravity 在发往 `agy acp` 前解包为可读问答并在 Kite 历史保留结构化回执）。
 - 答题卡/弹层可随时关闭并保留草稿，不隐藏普通输入区；用户显式发送普通新消息时，Rust 先对仍待答的阻塞问题回复空 answers 跳过，再发送新消息；仅关闭界面不提交也不跳过。
 

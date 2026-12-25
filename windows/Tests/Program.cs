@@ -336,4 +336,69 @@ using (var doc = JsonDocument.Parse("""{"host_id":"h2","session_id":"s2","initia
     Check(res.HostId == "h2" && res.SessionId == "s2" && !res.Sent && res.InitialDraft == "Continue Wave 3 implementation.", "parse session handoff draft result");
 }
 
-Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow & session handoff");
+// Slash skill menu trigger detection, removal, ranking, and keyboard highlight stepping.
+Check(SkillSlashHelper.FindTrigger("/", 1, 1) == new SlashSkillTrigger(0, 1, ""), "slash at start");
+Check(SkillSlashHelper.FindTrigger("/med", 4, 4) == new SlashSkillTrigger(0, 4, "med"), "slash query at start");
+Check(SkillSlashHelper.FindTrigger("帮我用 /med", 8, 8) == new SlashSkillTrigger(4, 8, "med"), "slash after whitespace");
+Check(SkillSlashHelper.FindTrigger("line1\n/med", 10, 10) == new SlashSkillTrigger(6, 10, "med"), "slash after newline");
+Check(SkillSlashHelper.FindTrigger("hello /med world", 10, 10) == new SlashSkillTrigger(6, 10, "med"), "slash before space");
+Check(SkillSlashHelper.FindTrigger("/med", 1, 4) is null, "reject active text selection");
+Check(SkillSlashHelper.FindTrigger("打开/关闭", 5, 5) is null, "reject inline CJK slash");
+Check(SkillSlashHelper.FindTrigger("A/B", 3, 3) is null, "reject inline ASCII slash");
+Check(SkillSlashHelper.FindTrigger("https://example.com", 19, 19) is null, "reject URL");
+Check(SkillSlashHelper.FindTrigger("/home/wenshiqi", 14, 14) is null, "reject file path");
+Check(SkillSlashHelper.FindTrigger("/home/wenshiqi", 5, 5) is null, "reject mid-path cursor");
+Check(SkillSlashHelper.FindTrigger("/med ", 5, 5) is null, "close after trailing space");
+Check(SkillSlashHelper.FindTrigger("/med\n", 5, 5) is null, "close after newline");
+
+Check(SkillSlashHelper.RemoveTrigger("/", new SlashSkillTrigger(0, 1, "")) == new SlashRemovalResult("", 0), "remove solo slash");
+Check(SkillSlashHelper.RemoveTrigger("hello /med", new SlashSkillTrigger(6, 10, "med")) == new SlashRemovalResult("hello ", 6), "remove trailing slash query");
+Check(SkillSlashHelper.RemoveTrigger("/med world", new SlashSkillTrigger(0, 4, "med")) == new SlashRemovalResult("world", 0), "remove leading slash query");
+Check(SkillSlashHelper.RemoveTrigger("hello /med world", new SlashSkillTrigger(6, 10, "med")) == new SlashRemovalResult("hello world", 6), "remove middle slash query without double space");
+
+using (var doc = JsonDocument.Parse("""
+[
+  {"name":"aws-sso-login","description":"Used by medeo-dev","path":"/skills/aws/SKILL.md","display_name":null,"short_description":null},
+  {"name":"my-medeo-helper","description":"Helper","path":"/skills/helper/SKILL.md","display_name":null,"short_description":null},
+  {"name":"medeo-dev","description":"Operate infra","path":"/skills/medeo/SKILL.md","display_name":"Medeo Dev","short_description":"Operate Medeo infra"}
+]
+"""))
+{
+    var skills = doc.RootElement.Array().Select(SkillItem.FromJson).ToList();
+    Check(skills[2].PresentationName == "Medeo Dev" && skills[2].PresentationDescription == "Operate Medeo infra", "skill friendly metadata");
+    var filtered = SkillSlashHelper.FilterSkills(skills, "medeo");
+    Check(filtered.Select(s => s.Name).SequenceEqual(new[] { "medeo-dev", "my-medeo-helper", "aws-sso-login" }), "skill ranking prioritizes name prefix");
+}
+Check(SkillSlashHelper.StepIndex(0, 3, -1) == 2 && SkillSlashHelper.StepIndex(2, 3, 1) == 0 && SkillSlashHelper.StepIndex(0, 0, 1) == -1, "skill highlight step wrap");
+// B-1: Esc dismissal tracks all dismissed slash offsets, shifts across edits, and clears only deleted/replaced slashes.
+Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 0 }, "/med", 4, 4, "/med", 3, 3).SetEquals(new[] { 0 }), "dismissal survives pure cursor move");
+Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 0 }, "/med", 4, 4, "/meda", 5, 5).SetEquals(new[] { 0 }), "dismissal survives typing on same slash");
+Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 0 }, "/med", 4, 4, "", 0, 0).Count == 0, "dismissal clears when slash deleted");
+Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 0 }, "/med", 0, 4, "/", 1, 1).Count == 0, "dismissal clears when selection spanning slash replaced");
+Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 2 }, "a /med", 0, 0, "xa /med", 1, 1).SetEquals(new[] { 3 }), "dismissal shifts right on prefix insert");
+Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 3 }, "xa /med", 1, 1, "a /med", 0, 0).SetEquals(new[] { 2 }), "dismissal shifts left on prefix backspace");
+Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 3 }, "xa /med", 0, 0, "a /med", 0, 0).SetEquals(new[] { 2 }), "dismissal shifts left on prefix forward-delete");
+Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 0 }, "/med", 0, 0, "/new /med", 5, 5).SetEquals(new[] { 5 }), "dismissal shifts to old slash when '/new ' pasted at offset 0");
+{
+    // Multiple dismissed slashes in the same draft survive cursor bounces; deleting+retyping one reopens only that slash.
+    var dismissed = SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 0 }, "/med", 0, 0, "/new /med", 5, 5);
+    Check(dismissed.SetEquals(new[] { 5 }), "shifted old slash before second dismiss");
+    var triggerNew = SkillSlashHelper.FindTrigger("/new /med", 4, 4);
+    Check(triggerNew is { Start: 0, Query: "new" } && !dismissed.Contains(triggerNew.Start), "pasted '/new' triggers before second Esc");
+    dismissed.Add(triggerNew!.Start);
+    Check(dismissed.SetEquals(new[] { 0, 5 }), "second Esc preserves both dismissed slashes");
+    dismissed = SkillSlashHelper.ReconcileDismissedSlashStarts(dismissed, "/new /med", 4, 4, "/new /med", 9, 9);
+    var triggerOld = SkillSlashHelper.FindTrigger("/new /med", 9, 9);
+    Check(triggerOld is { Start: 5 } && dismissed.Contains(triggerOld.Start), "bouncing to offset 9 stays dismissed");
+    dismissed = SkillSlashHelper.ReconcileDismissedSlashStarts(dismissed, "/new /med", 9, 9, "/new /med", 4, 4);
+    Check(dismissed.Contains(0) && dismissed.Contains(5), "bouncing back to offset 4 stays dismissed");
+    dismissed = SkillSlashHelper.ReconcileDismissedSlashStarts(dismissed, "/new /med", 1, 1, "new /med", 0, 0);
+    Check(dismissed.SetEquals(new[] { 4 }), "deleting first slash drops only first dismissal and shifts second");
+    dismissed = SkillSlashHelper.ReconcileDismissedSlashStarts(dismissed, "new /med", 0, 0, "/new /med", 1, 1);
+    Check(dismissed.SetEquals(new[] { 5 }), "retyping first slash reopens offset 0 while keeping offset 5 dismissed");
+}
+Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 2 }, "a /med", 2, 2, "a/med", 1, 1).Count == 0, "dismissal clears when whitespace boundary before slash removed");
+Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 2 }, "a /med", 0, 2, "/med", 0, 0).SetEquals(new[] { 0 }), "dismissal shifts to 0 when prefix before slash deleted");
+Check(SkillSlashHelper.IsDismissedSlashStillPresent("hello /med", 6) && !SkillSlashHelper.IsDismissedSlashStillPresent("hello /med", 5), "dismissed slash boundary check");
+
+Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff & slash skills");

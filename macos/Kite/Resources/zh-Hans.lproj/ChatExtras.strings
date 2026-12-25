@@ -7,6 +7,13 @@
 "clear_search" = "清除搜索";
 "skills_empty" = "暂无可用技能";
 "skills_no_match" = "没有匹配的技能";
+"skills_loading" = "正在加载技能…";
+"skills_load_error" = "技能加载失败，请重试";
+"skills_partial_error" = "部分技能未能加载，可刷新重试";
+"skills_refresh" = "刷新技能";
+"skills_no_description" = "暂无简介";
+"skills_remove" = "取消选择 %@";
+"skills_close" = "关闭";
 "tool_mcp_action" = "调用外部工具";
 "tool_desktop_screenshot" = "获取桌面截图";
 "tool_desktop_click" = "点击桌面";
