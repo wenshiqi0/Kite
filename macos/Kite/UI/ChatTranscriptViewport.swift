@@ -937,6 +937,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
                 var changedHeights = IndexSet()
 
+                @MainActor
                 func inspectSurvivingRow(oldIndex: Int, newIndex: Int, forceInsetCheck: Bool) {
                     let row = newRows[newIndex]
                     let contentChanged = forceRefreshVisible || oldRows[oldIndex] != row
