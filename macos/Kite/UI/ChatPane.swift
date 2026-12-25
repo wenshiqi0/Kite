@@ -4,10 +4,17 @@ struct ChatPane: View {
     @Bindable var model: ClientModel
     var openDesktop: (() -> Void)?
     var keyboardActive = true
+    @State private var findController = ChatFindController()
+    @Environment(\.kiteMotion) private var motion
 
     var body: some View {
         VStack(spacing: 0) {
-            ChatTranscriptSection(model: model, openDesktop: openDesktop, keyboardActive: keyboardActive)
+            ChatTranscriptSection(
+                model: model,
+                findController: findController,
+                openDesktop: openDesktop,
+                keyboardActive: keyboardActive
+            )
             Rectangle()
                 .fill(KitePalette.line)
                 .frame(height: 1)
@@ -16,13 +23,38 @@ struct ChatPane: View {
         }
         .foregroundStyle(KitePalette.text)
         .background(KitePalette.background)
+        .onExitCommand(perform: keyboardActive && findController.isPresented ? {
+            withAnimation(motion.micro) {
+                findController.dismiss()
+            }
+        } : nil)
     }
 }
 
 private struct ChatTranscriptSection: View {
     let model: ClientModel
+    @Bindable var findController: ChatFindController
     var openDesktop: (() -> Void)?
     let keyboardActive: Bool
+
+    @Environment(\.kiteMotion) private var motion
+    @State private var turnStops: [ChatTurnStop] = []
+    @State private var bookmarkedIDs: Set<ChatEntry.ID> = []
+    @State private var localScrollToID: Row.ID?
+    @State private var activeTurnID: ChatEntry.ID?
+
+    private struct TranscriptIndexKey: Equatable {
+        let scope: ChatTranscriptScope
+        let revision: UInt64
+        let entryCount: Int
+        let firstID: ChatEntry.ID?
+        let lastID: ChatEntry.ID?
+    }
+
+    private struct SearchRefreshKey: Equatable {
+        let transcript: TranscriptIndexKey
+        let historyLoading: Bool
+    }
 
     private enum Row: Identifiable, Equatable {
         case empty(waiting: Bool, loading: Bool)
@@ -61,75 +93,224 @@ private struct ChatTranscriptSection: View {
     var body: some View {
         let pane = model.chatPaneState
         let destination = pane.destination
+        let scope = ChatTranscriptScope(host: destination.host, conversation: destination.conversation)
+        let bookmarkKey = ChatTurnBookmarkStore.conversationKey(host: destination.host, conversation: destination.conversation)
         let context = destination.conversation.isEmpty ? nil : destination.conversation
         let entries = model.chatEntries
+        let transcriptKey = TranscriptIndexKey(
+            scope: scope,
+            revision: model.messageRevision,
+            entryCount: entries.count,
+            firstID: entries.first?.id,
+            lastID: entries.last?.id
+        )
+        let searchRefreshKey = SearchRefreshKey(transcript: transcriptKey, historyLoading: pane.historyLoading)
         let loadOlder: () -> Void = {
             guard pane.hasOlderHistory, !pane.historyLoading else { return }
             model.command { try await $0.loadOlderHistory(context: destination.conversation) }
         }
-        let rows = buildRows(pane: pane, destination: destination, context: context, entries: entries)
-        ChatTranscriptViewport(
-            scope: ChatTranscriptScope(host: destination.host, conversation: destination.conversation),
-            rows: rows,
-            contentInset: 12,
-            rowSpacing: 8,
-            keyboardActive: keyboardActive,
-            loadOlder: pane.hasOlderHistory ? loadOlder : nil,
-            scrollToID: model.questionReopenTarget.map { Row.ID.request($0) },
-            didScrollToID: { id in
-                if case .request(let target) = id {
-                    model.clearQuestionReopen(for: target)
-                }
+        let navigateToEntry: @MainActor (ChatEntry.ID) -> Void = { entryID in
+            localScrollToID = .entry(entryID)
+            if let ownerTurn = ChatTurnIndex.turnID(containing: entryID, in: model.chatEntries, stops: turnStops) {
+                activeTurnID = ownerTurn
             }
-        ) { row, hold in
-            switch row {
-            case .empty(let waiting, let loading):
-                VStack(spacing: 10) {
-                    if loading { ProgressView().controlSize(.small).tint(KitePalette.running) }
-                    Text(tr(waiting ? "history_waiting" : "chat_no_messages"))
-                        .font(.callout).foregroundStyle(KitePalette.muted)
-                }
-                .frame(maxWidth: .infinity).padding(.vertical, 24)
-            case .entry(let entry, let entryContext, let working, let streaming, let canOpenDesktop):
-                let streamingID: String? = if streaming, case .message(let item) = entry { item.id } else { nil }
-                ChatEntryRow(
-                    model: model,
-                    entry: entry,
-                    context: entryContext,
-                    working: working,
-                    streamingID: streamingID,
-                    inspect: hold,
-                    openDesktop: canOpenDesktop ? openDesktop : nil
+        }
+        let rows = buildRows(pane: pane, destination: destination, context: context, entries: entries)
+        let effectiveScrollToID: Row.ID? = model.questionReopenTarget.map { Row.ID.request($0) } ?? localScrollToID
+
+        VStack(spacing: 0) {
+            if findController.isPresented {
+                ChatFindBar(
+                    controller: findController,
+                    keyboardActive: keyboardActive,
+                    hasOlderHistory: pane.hasOlderHistory,
+                    historyLoading: pane.historyLoading,
+                    onScheduleSearch: { debounce in
+                        findController.scheduleSearch(
+                            in: model.chatEntries,
+                            debounceNanoseconds: debounce ? 120_000_000 : 0,
+                            preserveSelection: false,
+                            onNavigate: navigateToEntry
+                        )
+                    },
+                    onNavigate: navigateToEntry,
+                    onLoadOlderAndContinue: {
+                        findController.beginLoadOlderAndContinue()
+                        loadOlder()
+                    },
+                    onClose: {
+                        withAnimation(motion.micro) {
+                            findController.dismiss()
+                        }
+                    }
                 )
-            case .olderHistory(let loading):
-                Button(tr("load_older_history")) { hold(); loadOlder() }
-                    .buttonStyle(KiteSecondaryButtonStyle())
-                    .disabled(loading)
-            case .retryHistory:
-                Button(tr("retry_history")) { model.command { try await $0.retryHistory() } }
-                    .buttonStyle(KiteSecondaryButtonStyle())
-            case .approval(let approval, let target):
-                ApprovalCard(model: model, approval: approval, target: target)
-            case .question(let question, let target):
-                QuestionCard(model: model, question: question, target: target)
-            case .failure(let details):
-                ChatTurnFailure(details: details)
-            case .phase(let phase):
-                HStack(spacing: 8) {
-                    if phase != .waiting { ProgressView().controlSize(.small).tint(KitePalette.running) }
-                    Text(phaseLabel(phase))
-                        .font(.caption)
-                        .foregroundStyle(phase == .waiting ? KitePalette.warning : KitePalette.running)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            GeometryReader { proxy in
+                ChatTranscriptViewport(
+                    scope: scope,
+                    rows: rows,
+                    contentInset: 12,
+                    rowSpacing: 8,
+                    keyboardActive: keyboardActive,
+                    loadOlder: pane.hasOlderHistory ? loadOlder : nil,
+                    scrollToID: effectiveScrollToID,
+                    didScrollToID: { id in
+                        if case .request(let target) = id {
+                            model.clearQuestionReopen(for: target)
+                        } else if localScrollToID == id {
+                            localScrollToID = nil
+                        }
+                    }
+                ) { row, hold in
+                    switch row {
+                    case .empty(let waiting, let loading):
+                        VStack(spacing: 10) {
+                            if loading { ProgressView().controlSize(.small).tint(KitePalette.running) }
+                            Text(tr(waiting ? "history_waiting" : "chat_no_messages"))
+                                .font(.callout).foregroundStyle(KitePalette.muted)
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 24)
+                    case .entry(let entry, let entryContext, let working, let streaming, let canOpenDesktop):
+                        let streamingID: String? = if streaming, case .message(let item) = entry { item.id } else { nil }
+                        ChatEntryRow(
+                            model: model,
+                            entry: entry,
+                            context: entryContext,
+                            working: working,
+                            streamingID: streamingID,
+                            inspect: hold,
+                            openDesktop: canOpenDesktop ? openDesktop : nil
+                        )
+                    case .olderHistory(let loading):
+                        Button(tr("load_older_history")) { hold(); loadOlder() }
+                            .buttonStyle(KiteSecondaryButtonStyle())
+                            .disabled(loading)
+                    case .retryHistory:
+                        Button(tr("retry_history")) { model.command { try await $0.retryHistory() } }
+                            .buttonStyle(KiteSecondaryButtonStyle())
+                    case .approval(let approval, let target):
+                        ApprovalCard(model: model, approval: approval, target: target)
+                    case .question(let question, let target):
+                        QuestionCard(model: model, question: question, target: target)
+                    case .failure(let details):
+                        ChatTurnFailure(details: details)
+                    case .phase(let phase):
+                        HStack(spacing: 8) {
+                            if phase != .waiting { ProgressView().controlSize(.small).tint(KitePalette.running) }
+                            Text(phaseLabel(phase))
+                                .font(.caption)
+                                .foregroundStyle(phase == .waiting ? KitePalette.warning : KitePalette.running)
+                        }
+                    }
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .overlay(alignment: .topTrailing) {
+                    HStack(spacing: 6) {
+                        if pane.historyLoading, !entries.isEmpty {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(KitePalette.running)
+                                .allowsHitTesting(false)
+                        }
+                        if !findController.isPresented {
+                            if !entries.isEmpty {
+                                ChatFindTriggerButton(keyboardActive: keyboardActive) {
+                                    withAnimation(motion.micro) {
+                                        findController.open()
+                                    }
+                                }
+                                .disabled(!keyboardActive)
+                            } else {
+                                Button("") {
+                                    withAnimation(motion.micro) {
+                                        findController.open()
+                                    }
+                                }
+                                .labelsHidden()
+                                .opacity(0)
+                                .frame(width: 0, height: 0)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                                .keyboardShortcut(keyboardActive ? KeyboardShortcut("f", modifiers: [.command, .shift]) : nil)
+                            }
+                        }
+                    }
+                    .padding(.top, 8)
+                    .padding(.trailing, 14)
+                }
+                .overlay(alignment: .trailing) {
+                    if ChatTurnRail.shouldDisplay(stopCount: turnStops.count, viewportSize: proxy.size) {
+                        ChatTurnRail(
+                            stops: turnStops,
+                            activeStopID: activeTurnID,
+                            bookmarkedIDs: bookmarkedIDs,
+                            onSelect: { stopID in
+                                activeTurnID = stopID
+                                localScrollToID = .entry(stopID)
+                            },
+                            onToggleBookmark: { stopID in
+                                guard !bookmarkKey.isEmpty else { return }
+                                ChatTurnBookmarkStore.shared.toggle(stopID, in: bookmarkKey)
+                                bookmarkedIDs = ChatTurnBookmarkStore.shared.bookmarks(for: bookmarkKey)
+                            }
+                        )
+                        .padding(.trailing, 14)
+                        .padding(.top, 44)
+                        .padding(.bottom, 54)
+                    }
                 }
             }
         }
-        .overlay(alignment: .topTrailing) {
-            if pane.historyLoading, !entries.isEmpty {
-                ProgressView().controlSize(.small)
-                    .tint(KitePalette.running)
-                    .padding(10)
-                    .allowsHitTesting(false)
+        .onChange(of: scope, initial: true) { oldScope, newScope in
+            if oldScope != newScope {
+                findController.reset(clearOptions: true)
+                localScrollToID = nil
+                activeTurnID = nil
             }
+            let key = ChatTurnBookmarkStore.conversationKey(host: newScope.host, conversation: newScope.conversation)
+            bookmarkedIDs = ChatTurnBookmarkStore.shared.bookmarks(for: key)
+        }
+        .onChange(of: keyboardActive) { _, active in
+            if !active {
+                findController.reset()
+                localScrollToID = nil
+            }
+        }
+        .onChange(of: model.questionReopenTarget) { _, target in
+            if target != nil {
+                localScrollToID = nil
+            }
+        }
+        .onChange(of: transcriptKey, initial: true) { _, _ in
+            let latestEntries = model.chatEntries
+            let nextStops = ChatTurnIndex.build(from: latestEntries)
+            if turnStops != nextStops {
+                turnStops = nextStops
+            }
+            if let activeTurnID, !nextStops.contains(where: { $0.id == activeTurnID }) {
+                self.activeTurnID = nil
+            }
+            if findController.isPresented && !findController.trimmedQuery.isEmpty {
+                findController.scheduleSearch(
+                    in: latestEntries,
+                    debounceNanoseconds: findController.pendingLoadOlderSearch ? 0 : 120_000_000,
+                    preserveSelection: true,
+                    onNavigate: navigateToEntry
+                )
+            }
+        }
+        .onChange(of: searchRefreshKey) { oldKey, newKey in
+            if oldKey.transcript == newKey.transcript
+                && oldKey.historyLoading
+                && !newKey.historyLoading
+                && findController.pendingLoadOlderSearch {
+                findController.finishLoadOlderWithoutNewEntries()
+            }
+        }
+        .onDisappear {
+            findController.cancelSearch()
         }
     }
 
