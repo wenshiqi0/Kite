@@ -518,11 +518,17 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
         XCTAssertEqual(timeline.entries.count, initialTailRows)
 
         let model = PrependBenchmarkModel(entries: timeline.entries, hasOlder: true)
+        let frameObserver = PrependAnchorFrameObserver(contentInset: PrependBenchmarkView.contentInset)
         let (hosting, window) = presentBenchmarkWindow(
-            PrependBenchmarkView(model: model),
+            PrependBenchmarkView(model: model, onLayoutPass: {
+                frameObserver.recordFrame(source: "layoutPass")
+            }),
             size: NSSize(width: 1_100, height: 900)
         )
-        defer { closeBenchmarkWindow(window) }
+        defer {
+            frameObserver.detach()
+            closeBenchmarkWindow(window)
+        }
 
         try await waitForBenchmarkCondition(
             hosting: hosting,
@@ -537,10 +543,13 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
         let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
         let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
         let scale = max(1.0, window.backingScaleFactor)
+        frameObserver.attach(scrollView: scrollView, tableView: tableView, scale: scale)
 
         var prependDurationsMs: [Double] = []
         prependDurationsMs.reserveCapacity(batchCount)
         var maxDriftPx = 0
+        var totalSampledFrames = 0
+        var totalMissingFrames = 0
         var revision: UInt64 = 2
 
         for batch in 0..<batchCount {
@@ -559,7 +568,8 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
             XCTAssertGreaterThan(visibleBefore.length, 0, "Expected visible rows before prepend batch \(batch)")
             let oldAnchorRowIndex = max(1, visibleBefore.location)
             let anchorEntryID = model.entries[oldAnchorRowIndex - 1].id
-            let beforeYPx = Int(((tableView.rect(ofRow: oldAnchorRowIndex).minY - scrollView.documentVisibleRect.minY) * scale).rounded())
+            let beforeTopInset: CGFloat = oldAnchorRowIndex == 0 ? PrependBenchmarkView.contentInset : 0
+            let beforeYPx = Int(((tableView.rect(ofRow: oldAnchorRowIndex).minY + beforeTopInset - scrollView.documentVisibleRect.minY) * scale).rounded())
 
             let isFinalBatch = batch == batchCount - 1
             let nextStart = isFinalBatch ? 0 : max(0, currentStart - batchSize)
@@ -576,6 +586,13 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
             )))
             revision += 1
             currentStart = nextStart
+            let anchorEntryIndex = try XCTUnwrap(timeline.entries.firstIndex(where: { $0.id == anchorEntryID }))
+            let newAnchorRowIndex = anchorEntryIndex + (isFinalBatch ? 0 : 1)
+            frameObserver.beginBatch(
+                newRowCount: expectedContentRows + 1,
+                newAnchorRowIndex: newAnchorRowIndex,
+                expectedContentYPx: beforeYPx
+            )
             model.entries = timeline.entries
             if isFinalBatch {
                 model.hasOlder = false
@@ -589,21 +606,42 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
             ) {
                 tableView.numberOfRows == expectedContentRows + 1
             }
-            await Task.yield()
-            window.layoutIfNeeded()
-            hosting.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            for _ in 0..<2 {
+                await Task.yield()
+                window.layoutIfNeeded()
+                hosting.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+            }
             let stepMs = (CACurrentMediaTime() - stepStart) * 1_000.0
             prependDurationsMs.append(stepMs)
 
-            let anchorEntryIndex = try XCTUnwrap(model.entries.firstIndex(where: { $0.id == anchorEntryID }))
-            let newAnchorRowIndex = anchorEntryIndex + (isFinalBatch ? 0 : 1)
-            let afterYPx = Int(((tableView.rect(ofRow: newAnchorRowIndex).minY - scrollView.documentVisibleRect.minY) * scale).rounded())
-            let driftPx = abs(afterYPx - beforeYPx)
-            maxDriftPx = max(maxDriftPx, driftPx)
-            XCTAssertEqual(
-                driftPx,
+            let liveSampledFrames = frameObserver.currentSampledFrames
+            XCTAssertGreaterThan(
+                liveSampledFrames,
                 0,
-                "Prepend batch \(batch) drifted reading anchor by \(driftPx)px (before=\(beforeYPx)px, after=\(afterYPx)px). \(transcriptGeometry(in: scrollView))"
+                "Expected live layout/draw/bounds frames to be sampled during prepend batch \(batch)"
+            )
+            frameObserver.recordFrame(source: "post-settle")
+            let batchReport = frameObserver.finishBatch()
+            totalSampledFrames += batchReport.sampledFrames
+            totalMissingFrames += batchReport.missingFrames
+            maxDriftPx = max(maxDriftPx, batchReport.maxDriftPx)
+
+            XCTAssertGreaterThan(
+                batchReport.sampledFrames,
+                0,
+                "Expected sampled frames during prepend batch \(batch)"
+            )
+            XCTAssertEqual(
+                batchReport.missingFrames,
+                0,
+                "Prepend batch \(batch) lost preselected anchor in \(batchReport.missingFrames) sampled frame(s): \(batchReport.worstDetail ?? "none"). \(transcriptGeometry(in: scrollView))"
+            )
+            XCTAssertEqual(
+                batchReport.maxDriftPx,
+                0,
+                "Prepend batch \(batch) drifted reading anchor by \(batchReport.maxDriftPx)px across \(batchReport.sampledFrames) sampled frames: \(batchReport.worstDetail ?? "none"). \(transcriptGeometry(in: scrollView))"
             )
             XCTAssertFalse(
                 transcriptAtLatest(scrollView),
@@ -642,6 +680,9 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
         XCTAssertEqual(currentStart, 0)
         XCTAssertFalse(model.hasOlder)
         XCTAssertEqual(tableView.numberOfRows, totalRows + 1)
+        XCTAssertGreaterThan(totalSampledFrames, 0)
+        XCTAssertEqual(totalMissingFrames, 0)
+        XCTAssertEqual(maxDriftPx, 0)
 
         let p50 = ChatPerformanceStats.percentile(prependDurationsMs, fraction: 0.50)
         let p95 = ChatPerformanceStats.percentile(prependDurationsMs, fraction: 0.95)
@@ -653,6 +694,8 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
             String(format: "p50_ms=%.2f", p50),
             String(format: "p95_ms=%.2f", p95),
             String(format: "total_ms=%.2f", totalMs),
+            "sampled_frames=\(totalSampledFrames)",
+            "missing_frames=\(totalMissingFrames)",
             "max_drift_px=\(maxDriftPx)"
         ]
         if let rssMiB {
@@ -1197,8 +1240,147 @@ private final class PrependBenchmarkModel {
     }
 }
 
+@MainActor
+private final class PrependAnchorFrameObserver: NSObject {
+    struct BatchResult {
+        let sampledFrames: Int
+        let missingFrames: Int
+        let maxDriftPx: Int
+        let worstDetail: String?
+    }
+
+    private struct ActiveBatch {
+        let newRowCount: Int
+        let newAnchorRowIndex: Int
+        let expectedContentYPx: Int
+        var sampledFrames: Int = 0
+        var missingFrames: Int = 0
+        var maxDriftPx: Int = 0
+        var worstDetail: String?
+    }
+
+    private let contentInset: CGFloat
+    private weak var scrollView: NSScrollView?
+    private weak var tableView: NSTableView?
+    private var scale: CGFloat = 1.0
+    private var activeBatch: ActiveBatch?
+
+    var currentSampledFrames: Int { activeBatch?.sampledFrames ?? 0 }
+
+    init(contentInset: CGFloat) {
+        self.contentInset = contentInset
+        super.init()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    func attach(scrollView: NSScrollView, tableView: NSTableView, scale: CGFloat) {
+        detach()
+        self.scrollView = scrollView
+        self.tableView = tableView
+        self.scale = scale
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(clipBoundsDidChange(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
+    }
+
+    func detach() {
+        NotificationCenter.default.removeObserver(self)
+        activeBatch = nil
+        scrollView = nil
+        tableView = nil
+    }
+
+    func beginBatch(
+        newRowCount: Int,
+        newAnchorRowIndex: Int,
+        expectedContentYPx: Int
+    ) {
+        activeBatch = ActiveBatch(
+            newRowCount: newRowCount,
+            newAnchorRowIndex: newAnchorRowIndex,
+            expectedContentYPx: expectedContentYPx
+        )
+    }
+
+    func finishBatch() -> BatchResult {
+        guard let batch = activeBatch else {
+            return BatchResult(sampledFrames: 0, missingFrames: 0, maxDriftPx: 0, worstDetail: nil)
+        }
+        activeBatch = nil
+        return BatchResult(
+            sampledFrames: batch.sampledFrames,
+            missingFrames: batch.missingFrames,
+            maxDriftPx: batch.maxDriftPx,
+            worstDetail: batch.worstDetail
+        )
+    }
+
+    @objc private func clipBoundsDidChange(_ notification: Notification) {
+        recordFrame(source: "boundsDidChange")
+    }
+
+    func recordFrame(source: String) {
+        guard var batch = activeBatch,
+              let scrollView,
+              let tableView else { return }
+        let currentRows = tableView.numberOfRows
+        guard currentRows == batch.newRowCount else { return }
+
+        batch.sampledFrames += 1
+
+        let anchorRow = batch.newAnchorRowIndex
+        guard anchorRow >= 0, anchorRow < currentRows else {
+            batch.missingFrames += 1
+            if batch.worstDetail == nil {
+                batch.worstDetail = "[\(source)] anchorRow \(anchorRow) out of bounds (rows=\(currentRows))"
+            }
+            activeBatch = batch
+            return
+        }
+
+        let visibleRect = scrollView.documentVisibleRect
+        let visibleRange = tableView.rows(in: visibleRect)
+        let anchorRowRect = tableView.rect(ofRow: anchorRow)
+        let inVisibleRange = visibleRange.length > 0
+            && visibleRange.location != NSNotFound
+            && anchorRow >= visibleRange.location
+            && anchorRow < visibleRange.location + visibleRange.length
+        let anchorVisible = inVisibleRange
+            && anchorRowRect.height > 0
+            && anchorRowRect.intersects(visibleRect)
+
+        if !anchorVisible {
+            batch.missingFrames += 1
+            if batch.worstDetail == nil {
+                batch.worstDetail = "[\(source)] anchor row \(anchorRow) missing from visibleRect \(visibleRect) (rowRect=\(anchorRowRect), visibleRange=\(visibleRange))"
+            }
+            activeBatch = batch
+            return
+        }
+
+        let rowTopInset: CGFloat = anchorRow == 0 ? contentInset : 0
+        let contentViewportY = anchorRowRect.minY + rowTopInset - visibleRect.minY
+        let actualYPx = Int((contentViewportY * scale).rounded())
+        let driftPx = abs(actualYPx - batch.expectedContentYPx)
+        if driftPx > batch.maxDriftPx {
+            batch.maxDriftPx = driftPx
+            batch.worstDetail = "[\(source)] drift=\(driftPx)px (before=\(batch.expectedContentYPx)px, after=\(actualYPx)px, row=\(anchorRow), visibleRect=\(visibleRect), rowRect=\(anchorRowRect))"
+        }
+        activeBatch = batch
+    }
+}
+
 private struct PrependBenchmarkView: View {
+    static let contentInset: CGFloat = 16
     let model: PrependBenchmarkModel
+    let onLayoutPass: (() -> Void)?
     @State private var clientModel = ClientModel()
 
     private enum Row: Identifiable, Equatable {
@@ -1218,7 +1400,7 @@ private struct PrependBenchmarkView: View {
         }
     }
 
-    var body: some View {
+    private func buildRows() -> [Row] {
         var rows: [Row] = []
         rows.reserveCapacity(model.entries.count + 1)
         if model.hasOlder {
@@ -1227,26 +1409,46 @@ private struct PrependBenchmarkView: View {
         for entry in model.entries {
             rows.append(.entry(entry))
         }
-        return ChatTranscriptViewport(
+        return rows
+    }
+
+    private func estimateHeight(for row: Row, width: CGFloat) -> CGFloat {
+        switch row {
+        case .older:
+            return ChatRowHeightEstimator.olderHistoryButtonHeight
+        case .entry(let entry):
+            return ChatRowHeightEstimator.estimateEntryHeight(entry, contentWidth: width)
+        }
+    }
+
+    @ViewBuilder
+    private func rowView(for row: Row, hold: @escaping () -> Void) -> some View {
+        switch row {
+        case .older:
+            Text("Load older")
+                .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32)
+        case .entry(let entry):
+            ChatEntryRow(model: clientModel, entry: entry, inspect: hold)
+        }
+    }
+
+    var body: some View {
+        let rows = buildRows()
+        let loadOlderAction: (() -> Void)? = model.hasOlder ? {} : nil
+        ChatTranscriptViewport(
             scope: ChatTranscriptScope(host: "bench", conversation: "prepend-5k"),
             rows: rows,
-            loadOlder: model.hasOlder ? {} : nil,
+            contentInset: Self.contentInset,
+            loadOlder: loadOlderAction,
             estimatedHeight: { row, width in
-                switch row {
-                case .older:
-                    ChatRowHeightEstimator.olderHistoryButtonHeight
-                case .entry(let entry):
-                    ChatRowHeightEstimator.estimateEntryHeight(entry, contentWidth: width)
-                }
+                estimateHeight(for: row, width: width)
+            },
+            onLayoutMetric: nil,
+            metricClock: nil,
+            onLayoutPass: onLayoutPass,
+            rowContent: { row, hold in
+                rowView(for: row, hold: hold)
             }
-        ) { row, hold in
-            switch row {
-            case .older:
-                Text("Load older")
-                    .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32)
-            case .entry(let entry):
-                ChatEntryRow(model: clientModel, entry: entry, inspect: hold)
-            }
-        }
+        )
     }
 }

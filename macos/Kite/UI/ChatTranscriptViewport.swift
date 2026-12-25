@@ -101,6 +101,7 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
     var onPrewarm: ((Row) -> Void)? = nil
     let onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?
     let metricClock: (() -> CFTimeInterval)?
+    let onLayoutPass: (() -> Void)?
     let rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
 
     @State private var controls = ChatTranscriptControls()
@@ -118,6 +119,7 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
         onPrewarm: ((Row) -> Void)? = nil,
         onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)? = nil,
         metricClock: (() -> CFTimeInterval)? = nil,
+        onLayoutPass: (() -> Void)? = nil,
         @ViewBuilder rowContent: @escaping (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
     ) {
         self.scope = scope
@@ -132,6 +134,7 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
         self.onPrewarm = onPrewarm
         self.onLayoutMetric = onLayoutMetric
         self.metricClock = metricClock
+        self.onLayoutPass = onLayoutPass
         self.rowContent = rowContent
     }
 
@@ -149,6 +152,7 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
             onPrewarm: onPrewarm,
             onLayoutMetric: onLayoutMetric,
             metricClock: metricClock,
+            onLayoutPass: onLayoutPass,
             controls: controls,
             rowContent: rowContent
         )
@@ -231,6 +235,18 @@ private struct ChatTranscriptCellBody<Content: View>: View {
 
 private final class TranscriptTableView: NSTableView {
     override var acceptsFirstResponder: Bool { false }
+    var onLayoutDidRun: (() -> Void)?
+    var onDrawDidRun: (() -> Void)?
+
+    override func layout() {
+        super.layout()
+        onLayoutDidRun?()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        onDrawDidRun?()
+    }
 }
 
 private final class TranscriptScrollView: NSScrollView {
@@ -337,6 +353,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
     let onPrewarm: ((Row) -> Void)?
     let onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?
     let metricClock: (() -> CFTimeInterval)?
+    let onLayoutPass: (() -> Void)?
     let controls: ChatTranscriptControls
     let rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
 
@@ -394,6 +411,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             onPrewarm: onPrewarm,
             onLayoutMetric: onLayoutMetric,
             metricClock: metricClock,
+            onLayoutPass: onLayoutPass,
             rowContent: rowContent,
             colorScheme: context.environment.colorScheme,
             openURL: context.environment.openURL,
@@ -416,6 +434,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             onPrewarm: onPrewarm,
             onLayoutMetric: onLayoutMetric,
             metricClock: metricClock,
+            onLayoutPass: onLayoutPass,
             rowContent: rowContent,
             colorScheme: context.environment.colorScheme,
             openURL: context.environment.openURL,
@@ -436,6 +455,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         private var onPrewarm: ((Row) -> Void)?
         private var onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?
         private var metricClock: () -> CFTimeInterval = { CACurrentMediaTime() }
+        private var onLayoutPass: (() -> Void)?
         private var colorScheme: ColorScheme = .dark
         private var openURL: OpenURLAction = OpenURLAction { _ in .systemAction }
         private var openChatReadingPage: @MainActor (ChatReadingPage) -> Void = { _ in }
@@ -478,6 +498,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         }
 
         private var adjustingClip = false
+        private var suppressingMidMutationLayoutPass = false
         private var isUpdatingCell = false
         private var isFlushingHeights = false
         private var needsInitialBottomAlignment = true
@@ -501,7 +522,25 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         func teardown() {
             cancelIdlePremeasure()
+            tableView?.onLayoutDidRun = nil
+            tableView?.onDrawDidRun = nil
             premeasureCell = nil
+        }
+
+        private func syncLayoutPassHooks() {
+            guard let tableView else { return }
+            if self.onLayoutPass != nil {
+                tableView.onLayoutDidRun = { [weak self] in
+                    guard let self, !self.suppressingMidMutationLayoutPass else { return }
+                    self.onLayoutPass?()
+                }
+                tableView.onDrawDidRun = { [weak self] in
+                    self?.onLayoutPass?()
+                }
+            } else {
+                tableView.onLayoutDidRun = nil
+                tableView.onDrawDidRun = nil
+            }
         }
 
         private func cancelIdlePremeasure() {
@@ -614,6 +653,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             onPrewarm: ((Row) -> Void)?,
             onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?,
             metricClock: (() -> CFTimeInterval)?,
+            onLayoutPass: (() -> Void)?,
             rowContent: @escaping (_ row: Row, _ hold: @escaping () -> Void) -> RowContent,
             colorScheme: ColorScheme,
             openURL: OpenURLAction,
@@ -628,6 +668,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             self.onPrewarm = onPrewarm
             self.onLayoutMetric = onLayoutMetric
             self.metricClock = metricClock ?? { CACurrentMediaTime() }
+            self.onLayoutPass = onLayoutPass
+            syncLayoutPassHooks()
             self.colorScheme = colorScheme
             self.openURL = openURL
             self.openChatReadingPage = openChatReadingPage
@@ -957,6 +999,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
             let shouldFollow = tracker.following && !tracker.isLiveScrolling
             withImmediateLayout {
+                let previousSuppress = suppressingMidMutationLayoutPass
+                suppressingMidMutationLayoutPass = true
                 tableView.beginUpdates()
                 if !removals.isEmpty { tableView.removeRows(at: removals, withAnimation: []) }
                 if !insertions.isEmpty { tableView.insertRows(at: insertions, withAnimation: []) }
@@ -994,7 +1038,12 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 }
 
                 if !shouldFollow, let anchor, let newIndex = rowIndex(for: anchor.id) {
-                    settleAnchor((row: newIndex, viewportY: anchor.viewportY))
+                    let resolvedAnchor = (row: newIndex, viewportY: anchor.viewportY)
+                    restoreAnchor(resolvedAnchor)
+                    suppressingMidMutationLayoutPass = previousSuppress
+                    settleAnchor(resolvedAnchor)
+                } else {
+                    suppressingMidMutationLayoutPass = previousSuppress
                 }
             }
 
@@ -1003,6 +1052,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             } else {
                 syncTrackerGeometry()
             }
+            self.onLayoutPass?()
         }
 
         private func applyHeadPrepend(
@@ -1043,6 +1093,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             }
 
             withImmediateLayout {
+                let previousSuppress = suppressingMidMutationLayoutPass
+                suppressingMidMutationLayoutPass = true
                 tableView.beginUpdates()
                 switch plan {
                 case .pureHead:
@@ -1109,7 +1161,11 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 }
 
                 if !shouldFollow, let anchor {
+                    restoreAnchor(anchor)
+                    suppressingMidMutationLayoutPass = previousSuppress
                     settleAnchor(anchor)
+                } else {
+                    suppressingMidMutationLayoutPass = previousSuppress
                 }
             }
 
@@ -1118,6 +1174,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             } else {
                 syncTrackerGeometry()
             }
+            self.onLayoutPass?()
         }
 
         private func updateCell(
@@ -1224,6 +1281,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             }
 
             performPendingScrollToIDIfReady()
+            self.onLayoutPass?()
             _ = tableView
         }
 
@@ -1412,12 +1470,16 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 anchor = nil
             }
             withImmediateLayout {
+                let previousSuppress = suppressingMidMutationLayoutPass
+                suppressingMidMutationLayoutPass = true
                 tableView.noteHeightOfRows(withIndexesChanged: changedRows)
                 if let anchor {
                     restoreAnchor(anchor)
                 }
+                suppressingMidMutationLayoutPass = previousSuppress
             }
             syncTrackerGeometry()
+            self.onLayoutPass?()
         }
 
         private func scheduleAsyncHeightFlush() {
@@ -1650,10 +1712,16 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             guard let scrollView, let tableView, anchor.row < rows.count else { return }
             for _ in 0..<4 {
                 if hasPendingHeightRows {
+                    let previousSuppress = suppressingMidMutationLayoutPass
+                    suppressingMidMutationLayoutPass = true
                     tableView.noteHeightOfRows(withIndexesChanged: takePendingHeightRows())
+                    restoreAnchor(anchor)
+                    suppressingMidMutationLayoutPass = previousSuppress
+                } else {
+                    restoreAnchor(anchor)
                 }
-                restoreAnchor(anchor)
                 tableView.layoutSubtreeIfNeeded()
+                self.onLayoutPass?()
                 let settledY = tableView.rect(ofRow: anchor.row).minY - scrollView.contentView.bounds.minY
                 if !hasPendingHeightRows && abs(settledY - anchor.viewportY) <= 0.01 {
                     break

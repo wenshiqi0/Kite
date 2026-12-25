@@ -862,6 +862,183 @@ final class ChatTurnNavigationAndFindTests: XCTestCase {
         XCTAssertTrue(navigated.isEmpty, "Expired continueIntent must never leak to subsequent normal pagination")
     }
 
+    @MainActor
+    func testB4ManualStepAndTurnJumpSupersedePendingAndInFlightContinueSearch() async throws {
+        // Timing A: beginLoadOlderAndContinue -> step(forward: true) before older page returns -> older page commits.
+        do {
+            let controller = ChatFindController()
+            var timeline = ChatTimeline()
+            XCTAssertTrue(timeline.apply(delta(1, reset: true, items: [
+                item("u2", .user, [.text(text: "Second turn alpha")]),
+                item("u3", .user, [.text(text: "Third turn alpha")])
+            ]), changingConversation: true))
+
+            var navigated: [ChatEntry.ID] = []
+            controller.open()
+            controller.query = "alpha"
+            controller.scheduleSearch(in: timeline.entries, debounceNanoseconds: 0) { navigated.append($0) }
+            try await waitUntil { !controller.isSearching && controller.matches.count == 2 }
+            XCTAssertEqual(controller.currentMatch?.entryID, .message("u3"))
+            XCTAssertEqual(navigated, [.message("u3")])
+
+            let intent = try XCTUnwrap(controller.beginLoadOlderAndContinue(context: "fixture", baseVersion: timeline.version))
+            XCTAssertTrue(controller.pendingLoadOlderSearch)
+
+            // User steps to the next match before the older page returns.
+            controller.step(forward: true) { navigated.append($0) }
+            XCTAssertEqual(controller.currentMatch?.entryID, .message("u2"))
+            XCTAssertFalse(controller.pendingLoadOlderSearch)
+            let navigatedAfterStep = navigated
+            XCTAssertEqual(navigatedAfterStep, [.message("u3"), .message("u2")])
+
+            // Older page returns containing a new hit `u1` and triggers passive refresh.
+            var enteredScan = false
+            let release = AsyncStream<Void>.makeStream()
+            defer { release.continuation.finish() }
+            controller.searchExecutor = { query, entries, options in
+                enteredScan = true
+                for await _ in release.stream { break }
+                return ChatTranscriptSearcher.search(query: query, in: entries, options: options)
+            }
+
+            XCTAssertTrue(timeline.apply(delta(2, at: 0, removing: 0, items: [
+                item("u1", .user, [.text(text: "Older turn alpha")])
+            ])))
+            controller.scheduleSearch(
+                in: timeline.entries,
+                debounceNanoseconds: 0,
+                preserveSelection: true,
+                mode: .passive,
+                timelineChange: timeline.changeSince(intent.baseVersion)
+            ) { navigated.append($0) }
+            try await waitUntil { enteredScan }
+            release.continuation.finish()
+            try await waitUntil { !controller.isSearching && controller.matches.count == 3 }
+
+            XCTAssertEqual(navigated, navigatedAfterStep, "Timing A must emit zero extra jumps after manual step")
+            XCTAssertEqual(controller.currentMatch?.entryID, .message("u2"))
+            XCTAssertEqual(controller.matches.map(\.entryID), [.message("u3"), .message("u2"), .message("u1")])
+            XCTAssertFalse(controller.pendingLoadOlderSearch)
+        }
+
+        // Timing B: beginLoadOlderAndContinue -> older page arrives and starts suspended continue scan ->
+        // step(forward: true) while scan is suspended -> scan resumes and commits passively.
+        do {
+            let controller = ChatFindController()
+            var timeline = ChatTimeline()
+            XCTAssertTrue(timeline.apply(delta(1, reset: true, items: [
+                item("u2", .user, [.text(text: "Second turn alpha")]),
+                item("u3", .user, [.text(text: "Third turn alpha")])
+            ]), changingConversation: true))
+
+            var navigated: [ChatEntry.ID] = []
+            controller.open()
+            controller.query = "alpha"
+            controller.scheduleSearch(in: timeline.entries, debounceNanoseconds: 0) { navigated.append($0) }
+            try await waitUntil { !controller.isSearching && controller.matches.count == 2 }
+            XCTAssertEqual(controller.currentMatch?.entryID, .message("u3"))
+
+            let intent = try XCTUnwrap(controller.beginLoadOlderAndContinue(context: "fixture", baseVersion: timeline.version))
+            XCTAssertTrue(controller.pendingLoadOlderSearch)
+
+            var enteredContinueScan = false
+            let release = AsyncStream<Void>.makeStream()
+            defer { release.continuation.finish() }
+            controller.searchExecutor = { query, entries, options in
+                enteredContinueScan = true
+                for await _ in release.stream { break }
+                return ChatTranscriptSearcher.search(query: query, in: entries, options: options)
+            }
+
+            XCTAssertTrue(timeline.apply(delta(2, at: 0, removing: 0, items: [
+                item("u1", .user, [.text(text: "Older turn alpha")])
+            ])))
+            controller.scheduleSearch(
+                in: timeline.entries,
+                debounceNanoseconds: 0,
+                preserveSelection: true,
+                mode: .passive,
+                timelineChange: timeline.changeSince(intent.baseVersion)
+            ) { navigated.append($0) }
+            try await waitUntil { enteredContinueScan }
+
+            // User steps manually while the continue scan is already in flight.
+            controller.step(forward: true) { navigated.append($0) }
+            XCTAssertEqual(controller.currentMatch?.entryID, .message("u2"))
+            XCTAssertFalse(controller.pendingLoadOlderSearch)
+            let navigatedAfterStep = navigated
+            XCTAssertEqual(navigatedAfterStep, [.message("u3"), .message("u2")])
+
+            release.continuation.finish()
+            try await waitUntil { !controller.isSearching && controller.matches.count == 3 }
+
+            XCTAssertEqual(navigated, navigatedAfterStep, "Timing B must emit zero extra jumps when step races in-flight continue scan")
+            XCTAssertEqual(controller.currentMatch?.entryID, .message("u2"))
+            XCTAssertEqual(controller.matches.map(\.entryID), [.message("u3"), .message("u2"), .message("u1")])
+            XCTAssertFalse(controller.pendingLoadOlderSearch)
+        }
+
+        // Turn-rail jump (`noteManualNavigation()`) supersedes both pending and in-flight continue-search jumps.
+        for interruptWhileScanning in [false, true] {
+            let controller = ChatFindController()
+            var timeline = ChatTimeline()
+            XCTAssertTrue(timeline.apply(delta(1, reset: true, items: [
+                item("u2", .user, [.text(text: "Second turn alpha")]),
+                item("u3", .user, [.text(text: "Third turn alpha")])
+            ]), changingConversation: true))
+
+            var navigated: [ChatEntry.ID] = []
+            controller.open()
+            controller.query = "alpha"
+            controller.scheduleSearch(in: timeline.entries, debounceNanoseconds: 0) { navigated.append($0) }
+            try await waitUntil { !controller.isSearching && controller.matches.count == 2 }
+            navigated.removeAll()
+
+            let intent = try XCTUnwrap(controller.beginLoadOlderAndContinue(context: "fixture", baseVersion: timeline.version))
+            if !interruptWhileScanning {
+                controller.noteManualNavigation()
+                XCTAssertFalse(controller.pendingLoadOlderSearch)
+            }
+
+            var enteredScan = false
+            let release = AsyncStream<Void>.makeStream()
+            defer { release.continuation.finish() }
+            controller.searchExecutor = { query, entries, options in
+                enteredScan = true
+                for await _ in release.stream { break }
+                return ChatTranscriptSearcher.search(query: query, in: entries, options: options)
+            }
+
+            XCTAssertTrue(timeline.apply(delta(2, at: 0, removing: 0, items: [
+                item("u1", .user, [.text(text: "Older turn alpha")])
+            ])))
+            controller.scheduleSearch(
+                in: timeline.entries,
+                debounceNanoseconds: 0,
+                preserveSelection: true,
+                mode: .passive,
+                timelineChange: timeline.changeSince(intent.baseVersion)
+            ) { navigated.append($0) }
+            try await waitUntil { enteredScan }
+
+            if interruptWhileScanning {
+                controller.noteManualNavigation()
+                XCTAssertFalse(controller.pendingLoadOlderSearch)
+            }
+
+            release.continuation.finish()
+            try await waitUntil { !controller.isSearching && controller.matches.count == 3 }
+
+            XCTAssertTrue(
+                navigated.isEmpty,
+                "Turn-rail manual navigation must suppress continue jump (interruptWhileScanning=\(interruptWhileScanning))"
+            )
+            XCTAssertEqual(controller.currentMatch?.entryID, .message("u3"))
+            XCTAssertEqual(controller.matches.map(\.entryID), [.message("u3"), .message("u2"), .message("u1")])
+            XCTAssertFalse(controller.pendingLoadOlderSearch)
+        }
+    }
+
     func testTurnIndexIncrementalTrailingUpdateMatchesFullBuild() {
         let baseEntries = ChatTimeline.project([
             item("u1", .user, [.text(text: "First question")]),

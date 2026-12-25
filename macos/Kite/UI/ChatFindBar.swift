@@ -63,6 +63,7 @@ final class ChatFindController {
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var continueSettleTask: Task<Void, Never>?
     @ObservationIgnored private var searchGeneration: UInt64 = 0
+    @ObservationIgnored private var navigationGeneration: UInt64 = 0
     @ObservationIgnored private var continueRequestGeneration: UInt64 = 0
     @ObservationIgnored private var inFlightContinueRequestGeneration: UInt64?
     @ObservationIgnored private var queuedPassiveEntries: [ChatEntry]?
@@ -159,7 +160,16 @@ final class ChatFindController {
     func cancelLoadOlderContinue() {
         continueSettleTask?.cancel()
         continueSettleTask = nil
+        inFlightContinueRequestGeneration = nil
         continueIntent = nil
+    }
+
+    /// Records a user-initiated manual navigation (match step, turn-rail selection, or direct jump)
+    /// so any pending or in-flight continue-search/auto-navigation degrades into a passive refresh
+    /// that updates results and counts without overriding the user's newer navigation target.
+    func noteManualNavigation() {
+        navigationGeneration &+= 1
+        cancelLoadOlderContinue()
     }
 
     func handleTimelineReset() {
@@ -279,6 +289,7 @@ final class ChatFindController {
         queuedPassiveNavigate = nil
         searchGeneration &+= 1
         let generation = searchGeneration
+        let capturedNavigationGeneration = navigationGeneration
 
         isSearching = true
         let options = ChatTranscriptSearchOptions(includeTools: includeTools)
@@ -327,14 +338,19 @@ final class ChatFindController {
             self.appliedIncludeTools = options.includeTools
             self.matches = found
 
+            let navigationUnchanged = self.navigationGeneration == capturedNavigationGeneration
             let consumedPrepended: [String: ChatEntry.ID]?
             if let intent = matchingContinueIntent,
                self.continueIntent == intent,
+               navigationUnchanged,
                let prependedForIntent,
                !prependedForIntent.isEmpty {
                 self.cancelLoadOlderContinue()
                 consumedPrepended = prependedForIntent
             } else {
+                if let intent = matchingContinueIntent, self.continueIntent == intent {
+                    self.cancelLoadOlderContinue()
+                }
                 consumedPrepended = nil
             }
 
@@ -354,9 +370,10 @@ final class ChatFindController {
                 } else {
                     self.selectedIndex = 0
                 }
-            } else if effectiveMode == .passive {
-                // Passive refreshes (streaming deltas or normal upward pagination) must never
-                // hijack the user's reading anchor, even when transitioning from 0 matches to >= 1.
+            } else if effectiveMode == .passive || !navigationUnchanged {
+                // Passive refreshes (streaming deltas, normal upward pagination, or scans whose
+                // auto-navigation was superseded by a newer manual step/turn jump) must never
+                // hijack the user's reading anchor.
                 if let liveSelectedEntryID,
                    let preservedIndex = found.firstIndex(where: { $0.entryID == liveSelectedEntryID }) {
                     self.selectedIndex = preservedIndex
@@ -399,6 +416,7 @@ final class ChatFindController {
                   count: matches.count,
                   forward: forward
               ) else { return }
+        noteManualNavigation()
         selectedIndex = next
         onNavigate(matches[next].entryID)
     }

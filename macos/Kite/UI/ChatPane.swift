@@ -112,6 +112,7 @@ private struct ChatTranscriptSection: View {
         }
         .onChange(of: model.questionReopenTarget) { _, target in
             if target != nil {
+                findController.noteManualNavigation()
                 localScrollToID = nil
             }
         }
@@ -325,6 +326,7 @@ private struct ChatTranscriptSection: View {
                 },
                 onLayoutMetric: layoutMetricHandler,
                 metricClock: nil,
+                onLayoutPass: nil,
                 rowContent: { row, hold in
                     viewportRowView(row: row, hold: hold, loadOlder: loadOlderAction)
                 }
@@ -482,6 +484,7 @@ private struct ChatTranscriptSection: View {
                 bookmarkedIDs: bookmarkedIDs,
                 availableHeight: max(0, viewportSize.height - ChatTurnRail.defaultVerticalChromeInset),
                 onSelect: { stopID in
+                    findController.noteManualNavigation()
                     activeTurnID = stopID
                     localScrollToID = .entry(stopID)
                 },
