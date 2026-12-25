@@ -9,6 +9,8 @@ import org.commonmark.node.Code
 import org.commonmark.node.Document
 import org.commonmark.node.FencedCodeBlock
 import org.commonmark.node.Heading
+import org.commonmark.node.HtmlBlock
+import org.commonmark.node.HtmlInline
 import org.commonmark.node.IndentedCodeBlock
 import org.commonmark.node.Link
 import org.commonmark.node.ListItem
@@ -311,6 +313,12 @@ class MarkdownStreamingTest {
             "**前段\n> 引用",
             "[说明](https://example.com/**path",
             "[说明](https://example.com/**path)",
+            "[**abc](https://a.test)",
+            "![**alt](https://a.test/a.png)",
+            "[**abc][ref]",
+            "[**abc]: https://a.test\n\n[**abc]",
+            "*a **b*",
+            "~~**abc~~",
             "<https://example.com/**path",
             "| **a | b |\n| --- | --- |\n| c | d |",
             "**已经闭合**",
@@ -319,13 +327,40 @@ class MarkdownStreamingTest {
             assertEquals("Must not alter streaming input: $input", input, stabilizeStreamingStrong(input, streaming = true))
         }
 
+        // Verify link-scoped unclosed '**' does NOT leak literal '**' outside links/images.
+        for (linkCase in listOf("[**abc](https://a.test)", "![**alt](https://a.test/a.png)")) {
+            val stabilized = stabilizeStreamingStrong(linkCase, streaming = true)
+            assertEquals(linkCase, stabilized)
+            val doc = commonMarkParser.parse(stabilized)
+            assertFalse("No StrongEmphasis expected for $linkCase", hasNodeType(doc, StrongEmphasis::class.java))
+            assertFalse("Must not leak trailing '**' outside link for $linkCase", collectPlainText(doc).endsWith("**"))
+        }
+
         // Verify with CommonMark parser that stabilized text actually parses as StrongEmphasis without literal '**'.
-        for (streamingInput in listOf("**正在输出", "第 1 段\n\n**正在输出", "- **正在输出", "> **正在输出", "结果：**正在输出")) {
+        for (streamingInput in listOf(
+            "**正在输出",
+            "**abc [link](https://a.test) 尾",
+            "**abc [link](https://a.test/(v)/path) 尾",
+            "第 1 段\n\n**正在输出",
+            "- **正在输出",
+            "> **正在输出",
+            "结果：**正在输出",
+        )) {
             val stabilized = stabilizeStreamingStrong(streamingInput, streaming = true)
+            assertEquals("$streamingInput**", stabilized)
             val doc = commonMarkParser.parse(stabilized)
             assertTrue("Expected StrongEmphasis in $stabilized", hasNodeType(doc, StrongEmphasis::class.java))
             assertFalse("Must not leak literal '**' in $stabilized", collectPlainText(doc).contains("**"))
         }
+        val linkInsideStrong = stabilizeStreamingStrong("**abc [link](https://a.test) 尾", streaming = true)
+        assertEquals(listOf("https://a.test"), collectLinkDestinations(commonMarkParser.parse(linkInsideStrong)))
+
+        // Strong opened before a link with its own unclosed '**' closes the outer strong cleanly.
+        val nestedOuterStrong = stabilizeStreamingStrong("**abc [**inner](https://a.test) 尾", streaming = true)
+        assertEquals("**abc [**inner](https://a.test) 尾**", nestedOuterStrong)
+        val nestedDoc = commonMarkParser.parse(nestedOuterStrong)
+        assertTrue(hasNodeType(nestedDoc, StrongEmphasis::class.java))
+        assertEquals("abc **inner 尾", collectPlainText(nestedDoc))
 
         // Verify unclosed finalization renders literal '**'.
         val literalDoc = commonMarkParser.parse(stabilizeStreamingStrong("**正在输出", streaming = false))
@@ -393,6 +428,104 @@ class MarkdownStreamingTest {
         assertEquals(oneShotSummary, incrementalSummary)
     }
 
+    @Test fun b3HtmlBlocksAllSevenTypesAndUnclosedFencesMatchFullCommonMarkParse() {
+        fun assertSplitMatchesFullDocument(source: String) {
+            val fullAst = summarizeAst(commonMarkParser.parse(source))
+            for (streaming in listOf(false, true)) {
+                val split = splitMarkdown(source, streaming = streaming)
+                assertEquals(source, split.stablePrefix + split.openTail)
+                val chunkedAst = if (split.requiresFullDocumentParse) {
+                    summarizeAst(commonMarkParser.parse(source))
+                } else {
+                    buildList {
+                        for (range in split.stableBlocks) {
+                            addAll(summarizeAst(commonMarkParser.parse(source.substring(range))))
+                        }
+                        if (split.openTail.isNotEmpty()) {
+                            addAll(summarizeAst(commonMarkParser.parse(split.openTail)))
+                        }
+                    }
+                }
+                assertEquals(
+                    "Split AST diverged from full-document CommonMark parse (streaming=$streaming) for:\n$source",
+                    fullAst,
+                    chunkedAst,
+                )
+            }
+        }
+
+        // Direct review repro 1: Type 6 HTML block must stay one HtmlBlock, never produce <h1>abc</h1>.
+        val divRepro = "<div>\n# abc\n</div>"
+        assertSplitMatchesFullDocument(divRepro)
+        val divSplit = splitMarkdown(divRepro, streaming = false)
+        assertEquals(listOf("HTML(<div>\n# abc\n</div>)"), summarizeAst(commonMarkParser.parse(divRepro)))
+        assertFalse(hasNodeType(commonMarkParser.parse(divRepro.substring(divSplit.stableBlocks.single())), Heading::class.java))
+
+        // Direct review repro 2: unclosed fenced code block preserves trailing blank lines inside code.
+        val tildeRepro = "text\n~~~\n\n"
+        assertSplitMatchesFullDocument(tildeRepro)
+        val tildeDoc = commonMarkParser.parse(tildeRepro)
+        assertEquals("\n", (tildeDoc.lastChild as FencedCodeBlock).literal)
+        val tildeSplit = splitMarkdown(tildeRepro, streaming = false)
+        val tildeSplitCode = commonMarkParser.parse(tildeRepro.substring(tildeSplit.stableBlocks.last())).firstChild as FencedCodeBlock
+        assertEquals("\n", tildeSplitCode.literal)
+
+        val backtickBlankRepro = "text\n```\n\n\n"
+        assertSplitMatchesFullDocument(backtickBlankRepro)
+        val backtickSplit = splitMarkdown(backtickBlankRepro, streaming = false)
+        val backtickSplitCode = commonMarkParser.parse(backtickBlankRepro.substring(backtickSplit.stableBlocks.last())).firstChild as FencedCodeBlock
+        assertEquals("\n\n", backtickSplitCode.literal)
+
+        // All 7 CommonMark §4.6 HTML block types + container nesting + unclosed fences with blank lines.
+        val cases = listOf(
+            // Type 1: <pre>, <script>, <style> (including blank lines inside)
+            "<pre>\n# not heading\n</pre>",
+            "<pre>\n# not heading\n\nstill pre\n</pre>\n\n# Real Heading",
+            "<script>\n# not heading\n</script>\n\nAfter",
+            "<style>\n# not heading\n</style>\n\nAfter",
+            "<textarea>\n# not heading\n</textarea>\n\nAfter",
+            // Type 2: HTML comments (closed & unclosed with blank lines)
+            "<!--\n# not heading\n-->",
+            "<!--\n# not heading\n-->\n\n# Real",
+            "text\n<!--\n\n",
+            // Type 3: Processing instructions
+            "<?\n# not heading\n?>\n\n# Real",
+            // Type 4: Declarations
+            "<!DOCTYPE\n# not heading\n>\n\n# Real",
+            // Type 5: CDATA
+            "<![CDATA[\n# not heading\n]]>\n\n# Real",
+            // Type 6: Standard block tags (interrupt paragraph, end on blank line)
+            "<div>\n# abc\n</div>\n\n# Real",
+            "Para\n<div>\n# not heading\n</div>\n\n# Real",
+            "<table>\n<tr><td># not heading</td></tr>\n</table>\n\nNext",
+            "</div>\n# not heading\n\n# Real",
+            // Type 7: Standalone open/close tag (ends on blank line, cannot interrupt paragraph)
+            "<custom-box data-x=\"1\">\n# not heading\n</custom-box>\n\n# Real",
+            "Para\n<custom-box>\n# Real Heading",
+            "</custom-box>\n# not heading\n\n# Real",
+            // Unclosed fences with blank lines & CRLF
+            "text\n~~~\ncode\n\n",
+            "text\n~~~\n\r\n",
+            "text\n~~~\n   \n",
+            "```\n\n",
+            // Nested fences and HTML blocks inside lists and blockquotes
+            "- ~~~\n\n",
+            "- ~~~\n  code\n\nnext",
+            "- ~~~\n  code\n\n- item 2",
+            "> ~~~\n>\n\nnext",
+            "> ~~~\n>\n>\n\nnext",
+            "> <div>\n> # not heading\n> </div>\n>\n> # Quote Heading",
+            "> <div>\n> # not heading\n# Outside Heading",
+            "- <div>\n  # not heading\n  </div>\n\n  after div",
+            "- <!--\n  # not heading\n  -->\n\n  after comment",
+            "> <pre>\n> # not heading\n> </pre>\n\n# Real",
+            "> <!--\n>\n\nnext",
+        )
+        for (source in cases) {
+            assertSplitMatchesFullDocument(source)
+        }
+    }
+
     // --- Helpers -------------------------------------------------------------
 
     private fun MarkdownSplit.slices(source: String): List<String> =
@@ -450,6 +583,8 @@ class MarkdownStreamingTest {
             is Paragraph -> "P(${childrenOf(node).joinToString("") { describe(it) }})"
             is FencedCodeBlock -> "FC(${node.info}:${node.literal})"
             is IndentedCodeBlock -> "IC(${node.literal})"
+            is HtmlBlock -> "HTML(${node.literal})"
+            is HtmlInline -> "HI(${node.literal})"
             is TableBlock -> "TBL(${childrenOf(node).joinToString("|") { describe(it) }})"
             is TableRow -> "TR(${childrenOf(node).joinToString(",") { describe(it) }})"
             is TableCell -> "TC(${node.alignment}:${childrenOf(node).joinToString("") { describe(it) }})"

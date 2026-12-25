@@ -1,5 +1,8 @@
 package io.github.wenshiqi0.kite.ui
 
+import io.github.wenshiqi0.kite.core.BlockInfo
+import io.github.wenshiqi0.kite.core.ItemInfo
+import io.github.wenshiqi0.kite.core.ItemRole
 import java.util.Collections
 
 /**
@@ -268,4 +271,146 @@ class MarkdownDocumentCache<T : Any>(
     }
 
     private fun textCost(text: String): Long = maxOf(2L, text.length.toLong() * 2L)
+}
+
+internal const val MAX_PREWARM_RUNS: Int = 32
+internal const val MAX_PREWARM_CHARS: Int = 128_000
+internal const val MAX_PREWARM_SCANNED_RUNS: Int = 64
+internal const val MAX_PREWARM_SCANNED_CHARS: Int = 256_000
+
+internal data class PrewarmBudget(
+    val maxWarmedRuns: Int = MAX_PREWARM_RUNS,
+    val maxWarmedChars: Int = MAX_PREWARM_CHARS,
+    val maxScannedRuns: Int = MAX_PREWARM_SCANNED_RUNS,
+    val maxScannedChars: Int = MAX_PREWARM_SCANNED_CHARS,
+    val maxScannedItems: Int = maxOf(maxScannedRuns * 4, 256),
+)
+
+internal data class PrewarmOutcome(
+    val scannedRuns: Int,
+    val scannedChars: Int,
+    val warmedRuns: Int,
+    val warmedChars: Int,
+    val skippedOversizedRuns: Int,
+    val cacheHitRuns: Int,
+)
+
+/**
+ * Pure-Kotlin bounded prewarm planner/executor for nearby non-streaming transcript items.
+ *
+ * Guarantees:
+ * - Every candidate run consumes traversal budget (`scannedRuns` / `scannedChars`) before
+ *   cache lookup or parsing, so 100% cache-hit bursts remain strictly bounded.
+ * - Any run whose raw or normalized length exceeds remaining `maxWarmedChars - warmedChars`
+ *   is skipped BEFORE normalization (for raw length) and BEFORE parsing (for normalized length),
+ *   never truncated into a corrupted cached entry.
+ * - Total newly parsed characters per call are strictly `<= budget.maxWarmedChars`.
+ */
+internal suspend fun runBoundedPrewarm(
+    items: List<ItemInfo>,
+    budget: PrewarmBudget = PrewarmBudget(),
+    onCheckActive: suspend () -> Unit = {},
+    buildKey: (markdown: String, allowAttachments: Boolean) -> MarkdownKey,
+    prewarmKey: (MarkdownKey) -> Boolean,
+): PrewarmOutcome {
+    if (items.isEmpty()) {
+        return PrewarmOutcome(0, 0, 0, 0, 0, 0)
+    }
+
+    val seenRaw = HashSet<Pair<String, Boolean>>()
+    val seenKeys = HashSet<MarkdownKey>()
+    var scannedItems = 0
+    var scannedRuns = 0
+    var scannedChars = 0
+    var warmedRuns = 0
+    var warmedChars = 0
+    var skippedOversizedRuns = 0
+    var cacheHitRuns = 0
+
+    outer@ for (item in items) {
+        onCheckActive()
+        if (scannedItems >= budget.maxScannedItems ||
+            warmedRuns >= budget.maxWarmedRuns ||
+            warmedChars >= budget.maxWarmedChars ||
+            scannedRuns >= budget.maxScannedRuns ||
+            scannedChars >= budget.maxScannedChars
+        ) {
+            break
+        }
+        scannedItems++
+        if (item.role == ItemRole.ERROR || item.isSkillContextOnly || isGlobalInstructionsMessage(item)) {
+            continue
+        }
+        for (run in itemContentRuns(item.blocks)) {
+            onCheckActive()
+            if (warmedRuns >= budget.maxWarmedRuns ||
+                warmedChars >= budget.maxWarmedChars ||
+                scannedRuns >= budget.maxScannedRuns ||
+                scannedChars >= budget.maxScannedChars
+            ) {
+                break@outer
+            }
+            val first = run.blocks.firstOrNull() ?: continue
+            if (first !is BlockInfo.Text && first !is BlockInfo.Attachment) continue
+            if (first is BlockInfo.Attachment && !isInlineFile(first.file)) continue
+
+            // Consume run traversal budget BEFORE any string assembly, normalization, or cache lookup.
+            scannedRuns++
+
+            val remainingWarmChars = budget.maxWarmedChars - warmedChars
+            val rawLowerBoundChars = run.blocks.sumOf { block ->
+                when (block) {
+                    is BlockInfo.Text -> block.text.length
+                    is BlockInfo.Attachment -> block.file.name.length
+                    else -> 0
+                }
+            }
+            if (rawLowerBoundChars > remainingWarmChars) {
+                skippedOversizedRuns++
+                continue
+            }
+
+            val hasAttachments = run.blocks.any { it is BlockInfo.Attachment }
+            val markdown = inlineFileMarkdown(run.blocks)
+            if (markdown.isBlank()) continue
+
+            // Enforce remaining character budget BEFORE normalization / key construction (never truncate).
+            if (markdown.length > remainingWarmChars) {
+                skippedOversizedRuns++
+                continue
+            }
+            if (markdown.length > budget.maxScannedChars - scannedChars) {
+                break@outer
+            }
+            if (!seenRaw.add(markdown to hasAttachments)) {
+                scannedChars += markdown.length
+                continue
+            }
+
+            val key = buildKey(markdown, hasAttachments)
+            scannedChars += key.effective.length
+
+            if (!seenKeys.add(key)) continue
+            if (key.effective.length > remainingWarmChars) {
+                skippedOversizedRuns++
+                continue
+            }
+
+            if (prewarmKey(key)) {
+                warmedRuns++
+                warmedChars += key.effective.length
+            } else {
+                cacheHitRuns++
+            }
+        }
+    }
+
+    return PrewarmOutcome(
+        scannedRuns = scannedRuns,
+        scannedChars = scannedChars,
+        warmedRuns = warmedRuns,
+        warmedChars = warmedChars,
+        skippedOversizedRuns = skippedOversizedRuns,
+        cacheHitRuns = cacheHitRuns,
+    )
 }

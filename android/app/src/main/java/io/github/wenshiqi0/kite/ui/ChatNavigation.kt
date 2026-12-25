@@ -523,6 +523,7 @@ fun ChatTurnSheet(
                             bookmarked = bookmarked,
                             onSelect = {
                                 controller.closeTurns()
+                                controller.noteManualNavigation()
                                 onJump(item.stop.key)
                             },
                             onToggleBookmark = { controller.toggleBookmark(item.stop.key) },

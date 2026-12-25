@@ -293,6 +293,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         transcriptHolder.userScrollGeneration += 1L
         anchorTracker.onUserMoved()
         transcriptHolder.anchorBaseVersion = null
+        findController.noteManualNavigation()
         transcriptHolder.activeContinuePage?.let { pending ->
             transcriptHolder.activeContinuePage = null
             findController.finishContinue(pending, null)
@@ -575,6 +576,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val draggingHistory by chatScroll.interactionSource.collectIsDraggedAsState()
     fun pauseHistory(){followTail=false}
     fun jumpToLatest(){
+        findController.noteManualNavigation()
         transcriptHolder.jumpJob?.cancel()
         transcriptHolder.jumpJob = null
         anchorTracker.clear()
@@ -1388,7 +1390,10 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     if (!hideChrome && !vm.settingsVisible) {
         ChatTurnSheet(
             controller = findController,
-            onJump = ::jumpToRow,
+            onJump = { key ->
+                findController.noteManualNavigation()
+                jumpToRow(key)
+            },
         )
     }
     if (!hideChrome && !vm.settingsVisible) state?.pendingHostKey?.let { p -> AlertDialog(onDismissRequest = vm::disconnect,
