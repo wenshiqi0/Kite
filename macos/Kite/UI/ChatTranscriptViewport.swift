@@ -96,6 +96,9 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
     var loadOlder: (() -> Void)? = nil
     var scrollToID: Row.ID? = nil
     var didScrollToID: (Row.ID) -> Void = { _ in }
+    var estimatedHeight: ((Row, CGFloat) -> CGFloat)? = nil
+    var onPrewarm: ((Row) -> Void)? = nil
+    var onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)? = nil
     @ViewBuilder let rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
 
     @State private var controls = ChatTranscriptControls()
@@ -110,6 +113,9 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
             loadOlder: loadOlder,
             scrollToID: scrollToID,
             didScrollToID: didScrollToID,
+            estimatedHeight: estimatedHeight,
+            onPrewarm: onPrewarm,
+            onLayoutMetric: onLayoutMetric,
             controls: controls,
             rowContent: rowContent
         )
@@ -276,6 +282,13 @@ private enum ChatTranscriptLayoutConstants {
     static let footerCellID = NSUserInterfaceItemIdentifier("ChatTranscriptFooterCell")
     static let estimatedRowHeight: CGFloat = 28
     static let maxAdaptiveRowHeight: CGFloat = 240
+    static let idlePremeasureInitialDelayMs = 250
+    static let idlePremeasureBatchDelayMs = 50
+    static let idlePremeasureMaxRowsPerBatch = 4
+    static let idlePremeasureLookaheadPrewarmCount = 4
+    static let idlePremeasureBudgetMs: Double = 4.0
+    static let idlePremeasureMaxAboveDistance = 48
+    static let idlePremeasureMaxBelowDistance = 24
 }
 
 private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, RowContent: View>: NSViewRepresentable {
@@ -287,11 +300,18 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
     let loadOlder: (() -> Void)?
     let scrollToID: Row.ID?
     let didScrollToID: (Row.ID) -> Void
+    let estimatedHeight: ((Row, CGFloat) -> CGFloat)?
+    let onPrewarm: ((Row) -> Void)?
+    let onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?
     let controls: ChatTranscriptControls
     let rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
 
     func makeCoordinator() -> Coordinator {
         Coordinator(controls: controls, rowContent: rowContent, didScrollToID: didScrollToID)
+    }
+
+    static func dismantleNSView(_ scrollView: TranscriptScrollView, coordinator: Coordinator) {
+        coordinator.teardown()
     }
 
     func makeNSView(context: Context) -> TranscriptScrollView {
@@ -336,6 +356,9 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             keyboardActive: keyboardActive,
             scrollToID: scrollToID,
             didScrollToID: didScrollToID,
+            estimatedHeight: estimatedHeight,
+            onPrewarm: onPrewarm,
+            onLayoutMetric: onLayoutMetric,
             rowContent: rowContent,
             colorScheme: context.environment.colorScheme,
             openURL: context.environment.openURL,
@@ -354,6 +377,9 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             keyboardActive: keyboardActive,
             scrollToID: scrollToID,
             didScrollToID: didScrollToID,
+            estimatedHeight: estimatedHeight,
+            onPrewarm: onPrewarm,
+            onLayoutMetric: onLayoutMetric,
             rowContent: rowContent,
             colorScheme: context.environment.colorScheme,
             openURL: context.environment.openURL,
@@ -370,6 +396,9 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         var loadOlder: (() -> Void)?
         private var requestedOlder = false
         private var didScrollToID: (Row.ID) -> Void
+        private var estimatedHeight: ((Row, CGFloat) -> CGFloat)?
+        private var onPrewarm: ((Row) -> Void)?
+        private var onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?
         private var colorScheme: ColorScheme = .dark
         private var openURL: OpenURLAction = OpenURLAction { _ in .systemAction }
         private var openChatReadingPage: @MainActor (ChatReadingPage) -> Void = { _ in }
@@ -384,6 +413,11 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         private var contentInset: CGFloat = 16
         private var rowSpacing: CGFloat = 12
         private var heightCache: [Row.ID: CGFloat] = [:]
+        private var estimatedHeightCache: [Row.ID: CGFloat] = [:]
+        private var estimatedWidth: CGFloat = 0
+        private var prewarmedIDs: Set<Row.ID> = []
+        private var premeasureCell: Cell?
+        private var idlePremeasureTask: Task<Void, Never>?
         private var defaultRowHeight: CGFloat = ChatTranscriptLayoutConstants.estimatedRowHeight
         private var measuredWidth: CGFloat = 0
         private var pendingRealizedHeightRows = IndexSet()
@@ -423,7 +457,53 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         }
 
         deinit {
+            idlePremeasureTask?.cancel()
             NotificationCenter.default.removeObserver(self)
+        }
+
+        func teardown() {
+            cancelIdlePremeasure()
+            premeasureCell = nil
+        }
+
+        private func cancelIdlePremeasure() {
+            idlePremeasureTask?.cancel()
+            idlePremeasureTask = nil
+        }
+
+        private func emitLayoutMetric(frameMs: Double) {
+            guard let callback = onLayoutMetric else { return }
+            let rowCount = rows.count
+            let cachedHeights = heightCache.count
+            Task { @MainActor in
+                callback(frameMs, rowCount, cachedHeights)
+            }
+        }
+
+        private func unmeasuredHeight(forRow row: Int) -> CGFloat {
+            let item = rows[row]
+            if let cached = estimatedHeightCache[item.id] {
+                return cached
+            }
+            guard let estimator = estimatedHeight else {
+                return defaultRowHeight
+            }
+            let width = currentContentWidth > 0 ? currentContentWidth : measuredWidth
+            if estimatedHeightCache.isEmpty {
+                estimatedWidth = width
+            }
+            let raw = estimator(item, width)
+            let clamped = raw.isFinite ? max(1, ceil(raw)) : defaultRowHeight
+            estimatedHeightCache[item.id] = clamped
+            return clamped
+        }
+
+        private func currentKnownHeight(forRow row: Int) -> CGFloat {
+            let id = rows[row].id
+            if let measured = heightCache[id] {
+                return measured
+            }
+            return unmeasuredHeight(forRow: row)
         }
 
         private var footerHeight: CGFloat { 28 + contentInset }
@@ -492,18 +572,27 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             keyboardActive: Bool,
             scrollToID: Row.ID?,
             didScrollToID: @escaping (Row.ID) -> Void,
+            estimatedHeight: ((Row, CGFloat) -> CGFloat)?,
+            onPrewarm: ((Row) -> Void)?,
+            onLayoutMetric: ((_ frameMs: Double, _ rowCount: Int, _ cachedHeights: Int) -> Void)?,
             rowContent: @escaping (_ row: Row, _ hold: @escaping () -> Void) -> RowContent,
             colorScheme: ColorScheme,
             openURL: OpenURLAction,
             openChatReadingPage: @escaping @MainActor (ChatReadingPage) -> Void
         ) {
             let appearanceChanged = self.colorScheme != colorScheme
+            let estimatorPresenceChanged = (self.estimatedHeight == nil) != (estimatedHeight == nil)
+            let keyboardBecameActive = !self.keyboardActive && keyboardActive
             self.rowContent = rowContent
             self.didScrollToID = didScrollToID
+            self.estimatedHeight = estimatedHeight
+            self.onPrewarm = onPrewarm
+            self.onLayoutMetric = onLayoutMetric
             self.colorScheme = colorScheme
             self.openURL = openURL
             self.openChatReadingPage = openChatReadingPage
             if self.keyboardActive && !keyboardActive {
+                cancelIdlePremeasure()
                 resignTranscriptResponder()
             }
             self.keyboardActive = keyboardActive
@@ -514,9 +603,14 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             self.rowSpacing = rowSpacing
 
             if scopeChanged || metricsChanged {
+                cancelIdlePremeasure()
+                premeasureCell = nil
                 self.scope = scope
                 tracker.reset(scope: scope)
                 heightCache.removeAll(keepingCapacity: true)
+                estimatedHeightCache.removeAll(keepingCapacity: true)
+                estimatedWidth = 0
+                prewarmedIDs.removeAll(keepingCapacity: true)
                 defaultRowHeight = ChatTranscriptLayoutConstants.estimatedRowHeight
                 clearPendingHeightRows()
                 lastHandledScrollToID = nil
@@ -525,7 +619,24 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 needsInitialBottomAlignment = true
                 reloadTableAndSettle()
             } else if self.rows != rows || appearanceChanged {
+                if estimatorPresenceChanged {
+                    estimatedHeightCache.removeAll(keepingCapacity: true)
+                    estimatedWidth = currentContentWidth
+                }
                 applyRowUpdate(from: self.rows, to: rows, forceRefreshVisible: appearanceChanged)
+            } else if estimatorPresenceChanged {
+                cancelIdlePremeasure()
+                estimatedHeightCache.removeAll(keepingCapacity: true)
+                estimatedWidth = currentContentWidth
+                if !rows.isEmpty {
+                    let unmeasured = IndexSet(rows.indices.filter { heightCache[rows[$0].id] == nil })
+                    if !unmeasured.isEmpty {
+                        applyHeightChanges(unmeasured, preserveVisualAnchor: true, isFirstRealization: false)
+                    }
+                }
+                scheduleIdlePremeasure(initial: true)
+            } else if keyboardBecameActive {
+                scheduleIdlePremeasure(initial: true)
             }
 
             if let scrollToID {
@@ -575,6 +686,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         private func reloadTableAndSettle() {
             guard let scrollView, let tableView else { return }
+            let startNs = DispatchTime.now().uptimeNanoseconds
             withImmediateLayout {
                 tableView.reloadData()
             }
@@ -582,6 +694,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 measuredWidth = currentContentWidth
                 if !rows.isEmpty {
                     settleToLatest()
+                    scheduleIdlePremeasure(initial: true)
                 } else {
                     needsInitialBottomAlignment = false
                     syncTrackerGeometry()
@@ -589,6 +702,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             } else {
                 syncTrackerGeometry()
             }
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+            emitLayoutMetric(frameMs: elapsedMs)
         }
 
         private func applyRowUpdate(from oldRows: [Row], to newRows: [Row], forceRefreshVisible: Bool) {
@@ -597,9 +712,22 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 return
             }
 
+            cancelIdlePremeasure()
+            let startNs = DispatchTime.now().uptimeNanoseconds
+            defer {
+                let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                emitLayoutMetric(frameMs: elapsedMs)
+                if !tracker.isLiveScrolling {
+                    scheduleIdlePremeasure(initial: true)
+                }
+            }
+
             if oldRows.isEmpty || newRows.isEmpty {
                 rows = newRows
                 heightCache.removeAll(keepingCapacity: true)
+                estimatedHeightCache.removeAll(keepingCapacity: true)
+                estimatedWidth = currentContentWidth
+                prewarmedIDs.removeAll(keepingCapacity: true)
                 defaultRowHeight = ChatTranscriptLayoutConstants.estimatedRowHeight
                 clearPendingHeightRows()
                 withImmediateLayout {
@@ -624,7 +752,10 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                             changedHeights.insert(index)
                         }
                     } else {
-                        heightCache.removeValue(forKey: newRows[index].id)
+                        let id = newRows[index].id
+                        heightCache.removeValue(forKey: id)
+                        estimatedHeightCache.removeValue(forKey: id)
+                        prewarmedIDs.remove(id)
                     }
                 }
                 if !changedHeights.isEmpty {
@@ -652,7 +783,10 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                         }
                     } else {
                         if needsContentUpdate {
-                            heightCache.removeValue(forKey: newRows[index].id)
+                            let id = newRows[index].id
+                            heightCache.removeValue(forKey: id)
+                            estimatedHeightCache.removeValue(forKey: id)
+                            prewarmedIDs.remove(id)
                         }
                         if isFormerLast { changedHeights.insert(index) }
                     }
@@ -682,6 +816,17 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 return
             }
 
+            if let headPrepend = ChatTranscriptRowDiff.detectHeadPrepend(oldRows: oldRows, newRows: newRows) {
+                applyHeadPrepend(
+                    headPrepend,
+                    from: oldRows,
+                    to: newRows,
+                    contentWidth: contentWidth,
+                    forceRefreshVisible: forceRefreshVisible
+                )
+                return
+            }
+
             // General structural diff preserving live cells and their SwiftUI @State.
             let survivingIDs = Set(newRows.map(\.id))
             let preferNonLeading = loadOlder != nil || (oldRows.first?.id == newRows.first?.id && newRows.count > oldRows.count)
@@ -698,8 +843,10 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             let oldByID = Dictionary(uniqueKeysWithValues: oldRows.map { ($0.id, $0) })
             rows = newRows
 
-            // Prune heights for removed rows.
+            // Prune cached heights and prewarm state for removed rows.
             heightCache = heightCache.filter { survivingIDs.contains($0.key) }
+            estimatedHeightCache = estimatedHeightCache.filter { survivingIDs.contains($0.key) }
+            prewarmedIDs = prewarmedIDs.intersection(survivingIDs)
             clearPendingHeightRows()
 
             let shouldFollow = tracker.following && !tracker.isLiveScrolling
@@ -725,6 +872,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                         }
                     } else if oldByID[row.id] != row {
                         heightCache.removeValue(forKey: row.id)
+                        estimatedHeightCache.removeValue(forKey: row.id)
+                        prewarmedIDs.remove(row.id)
                     } else if index == 0 || index == newRows.count - 1 {
                         changedHeights.insert(index)
                     }
@@ -736,6 +885,110 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
                 if !shouldFollow, let anchor, let newIndex = rowIndex(for: anchor.id) {
                     restoreAnchor((row: newIndex, viewportY: anchor.viewportY))
+                }
+            }
+
+            if shouldFollow {
+                settleToLatest()
+            } else {
+                syncTrackerGeometry()
+            }
+        }
+
+        private func applyHeadPrepend(
+            _ plan: ChatHeadPrependPlan,
+            from oldRows: [Row],
+            to newRows: [Row],
+            contentWidth: CGFloat,
+            forceRefreshVisible: Bool
+        ) {
+            guard let tableView else {
+                rows = newRows
+                return
+            }
+
+            let anchor = captureHeadPrependAnchor(for: plan, in: oldRows)
+            rows = newRows
+            clearPendingHeightRows()
+
+            switch plan {
+            case .pureHead, .afterPreservedLeading:
+                break
+            case .replacingRemovedLeading:
+                let removedID = oldRows[0].id
+                heightCache.removeValue(forKey: removedID)
+                estimatedHeightCache.removeValue(forKey: removedID)
+                prewarmedIDs.remove(removedID)
+            }
+
+            let shouldFollow = tracker.following && !tracker.isLiveScrolling
+            withImmediateLayout {
+                tableView.beginUpdates()
+                switch plan {
+                case .pureHead(let insertedCount):
+                    tableView.insertRows(at: IndexSet(0..<insertedCount), withAnimation: [])
+                case .afterPreservedLeading(let insertedCount):
+                    tableView.insertRows(at: IndexSet(1..<(1 + insertedCount)), withAnimation: [])
+                case .replacingRemovedLeading(let insertedCount):
+                    tableView.removeRows(at: IndexSet(integer: 0), withAnimation: [])
+                    tableView.insertRows(at: IndexSet(0..<insertedCount), withAnimation: [])
+                }
+                tableView.endUpdates()
+
+                var changedHeights = IndexSet()
+
+                func inspectSurvivingRow(oldIndex: Int, newIndex: Int, forceInsetCheck: Bool) {
+                    let row = newRows[newIndex]
+                    let contentChanged = forceRefreshVisible || oldRows[oldIndex] != row
+                    let expectedTop = topInset(forRow: newIndex)
+                    let expectedBottom = bottomInset(forRow: newIndex)
+                    if let cell = tableView.view(atColumn: 0, row: newIndex, makeIfNecessary: false) as? Cell {
+                        let insetChanged = cell.topInset != expectedTop
+                            || cell.bottomInset != expectedBottom
+                            || cell.horizontalInset != contentInset
+                        if contentChanged || insetChanged {
+                            let heightChanged = updateCell(cell, forRow: newIndex, contentWidth: contentWidth)
+                            if heightChanged || insetChanged {
+                                changedHeights.insert(newIndex)
+                            }
+                        }
+                    } else {
+                        if contentChanged {
+                            heightCache.removeValue(forKey: row.id)
+                            estimatedHeightCache.removeValue(forKey: row.id)
+                            prewarmedIDs.remove(row.id)
+                        }
+                        if forceInsetCheck {
+                            changedHeights.insert(newIndex)
+                        }
+                    }
+                }
+
+                switch plan {
+                case .pureHead(let insertedCount):
+                    for oldIndex in 0..<oldRows.count {
+                        let newIndex = oldIndex + insertedCount
+                        inspectSurvivingRow(oldIndex: oldIndex, newIndex: newIndex, forceInsetCheck: oldIndex == 0)
+                    }
+                case .afterPreservedLeading(let insertedCount):
+                    inspectSurvivingRow(oldIndex: 0, newIndex: 0, forceInsetCheck: oldRows.count == 1)
+                    for oldIndex in 1..<oldRows.count {
+                        let newIndex = oldIndex + insertedCount
+                        inspectSurvivingRow(oldIndex: oldIndex, newIndex: newIndex, forceInsetCheck: false)
+                    }
+                case .replacingRemovedLeading(let insertedCount):
+                    for oldIndex in 1..<oldRows.count {
+                        let newIndex = oldIndex - 1 + insertedCount
+                        inspectSurvivingRow(oldIndex: oldIndex, newIndex: newIndex, forceInsetCheck: newIndex == 0)
+                    }
+                }
+
+                if !changedHeights.isEmpty {
+                    tableView.noteHeightOfRows(withIndexesChanged: changedHeights)
+                }
+
+                if !shouldFollow, let anchor {
+                    restoreAnchor(anchor)
                 }
             }
 
@@ -764,17 +1017,20 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             cell.renderedColorScheme = colorScheme
             if insetChanged { cell.needsLayout = true }
 
+            let previous = currentKnownHeight(forRow: index)
+
             isUpdatingCell = true
             cell.hostingController.rootView = makeCellBody(for: row, width: contentWidth)
             isUpdatingCell = false
 
             guard contentWidth > 0 else {
                 heightCache.removeValue(forKey: row.id)
+                estimatedHeightCache.removeValue(forKey: row.id)
                 return insetChanged
             }
             let measured = cell.measureContentHeight(forWidth: contentWidth)
-            let previous = heightCache[row.id] ?? defaultRowHeight
             heightCache[row.id] = measured
+            estimatedHeightCache.removeValue(forKey: row.id)
             return abs(measured - previous) > 0.5 || insetChanged
         }
 
@@ -812,11 +1068,22 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 handleWidthChange(to: contentWidth)
             } else if measuredWidth == 0 {
                 measuredWidth = contentWidth
+                if !estimatedHeightCache.isEmpty && abs(estimatedWidth - contentWidth) > 0.5 {
+                    estimatedHeightCache.removeAll(keepingCapacity: true)
+                    estimatedWidth = contentWidth
+                    let unmeasured = IndexSet(rows.indices.filter { heightCache[rows[$0].id] == nil })
+                    if !unmeasured.isEmpty {
+                        withImmediateLayout {
+                            tableView.noteHeightOfRows(withIndexesChanged: unmeasured)
+                        }
+                    }
+                }
             }
 
             if needsInitialBottomAlignment {
                 if !rows.isEmpty {
                     settleToLatest()
+                    scheduleIdlePremeasure(initial: true)
                 } else {
                     needsInitialBottomAlignment = false
                     syncTrackerGeometry()
@@ -830,16 +1097,22 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         }
 
         private func handleWidthChange(to newWidth: CGFloat) {
+            cancelIdlePremeasure()
             guard let tableView, !rows.isEmpty else {
                 heightCache.removeAll(keepingCapacity: true)
+                estimatedHeightCache.removeAll(keepingCapacity: true)
+                estimatedWidth = newWidth
                 return
             }
+            let startNs = DispatchTime.now().uptimeNanoseconds
             let shouldFollow = tracker.following && !tracker.isLiveScrolling
             let anchor = shouldFollow ? nil : captureRealizationAnchor(excluding: IndexSet())
             heightCache.removeAll(keepingCapacity: true)
+            estimatedHeightCache.removeAll(keepingCapacity: true)
+            estimatedWidth = newWidth
             clearPendingHeightRows()
             let visible = tableView.rows(in: tableView.visibleRect)
-            if visible.length > 0 {
+            if visible.length > 0 && visible.location != NSNotFound {
                 for row in visible.location..<(visible.location + visible.length) where row < rows.count {
                     if let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? Cell {
                         _ = updateCell(cell, forRow: row, contentWidth: newWidth)
@@ -857,6 +1130,9 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             } else {
                 syncTrackerGeometry()
             }
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+            emitLayoutMetric(frameMs: elapsedMs)
+            scheduleIdlePremeasure(initial: true)
         }
 
         private func performPendingScrollToIDIfReady() {
@@ -940,9 +1216,9 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                     }
                 }
 
-                // Adapt unmeasured row estimate once on initial settle so tall transcripts
-                // do not instantiate multiple wasted offscreen rows per scroll frame.
-                if wasInitial && !heightCache.isEmpty {
+                // Adapt unmeasured row estimate once on initial settle when no custom estimator
+                // is provided, so tall transcripts do not instantiate wasted offscreen rows.
+                if wasInitial && estimatedHeight == nil && !heightCache.isEmpty {
                     let average = heightCache.values.reduce(0, +) / CGFloat(heightCache.count)
                     let nextDefault = min(
                         ChatTranscriptLayoutConstants.maxAdaptiveRowHeight,
@@ -1015,6 +1291,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         private func flushPendingHeights() {
             guard !isFlushingHeights, hasPendingHeightRows, !rows.isEmpty else { return }
+            let startNs = DispatchTime.now().uptimeNanoseconds
             isFlushingHeights = true
             defer { isFlushingHeights = false }
 
@@ -1037,6 +1314,12 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                     preserveVisualAnchor: true,
                     isFirstRealization: false
                 )
+            }
+
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+            emitLayoutMetric(frameMs: elapsedMs)
+            if !tracker.isLiveScrolling && idlePremeasureTask == nil {
+                scheduleIdlePremeasure(initial: true)
             }
         }
 
@@ -1092,6 +1375,68 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             }
             let fallback = lower
             return (row: fallback, viewportY: tableView.rect(ofRow: fallback).minY - visibleRect.minY)
+        }
+
+        private func captureHeadPrependAnchor(
+            for plan: ChatHeadPrependPlan,
+            in oldRows: [Row]
+        ) -> (row: Int, viewportY: CGFloat)? {
+            guard let scrollView, let tableView, !oldRows.isEmpty else { return nil }
+            let visibleRect = scrollView.contentView.bounds
+            let visible = tableView.rows(in: visibleRect)
+            guard visible.length > 0, visible.location != NSNotFound else { return nil }
+            let lower = max(0, visible.location)
+            let upper = min(oldRows.count - 1, visible.location + visible.length - 1)
+            guard lower <= upper else { return nil }
+
+            switch plan {
+            case .pureHead(let insertedCount):
+                if lower == 0 {
+                    if upper >= 1 {
+                        // Row 1 has topInset == 0 both before and after prepend, preserving exact pixel alignment
+                        // for both old row 0's content and row 1.
+                        return (
+                            row: 1 + insertedCount,
+                            viewportY: tableView.rect(ofRow: 1).minY - visibleRect.minY
+                        )
+                    }
+                    // Compensate for row 0 losing its leading contentInset once rows prepend above it.
+                    return (
+                        row: insertedCount,
+                        viewportY: tableView.rect(ofRow: 0).minY + topInset(forRow: 0) - visibleRect.minY
+                    )
+                }
+                return (
+                    row: lower + insertedCount,
+                    viewportY: tableView.rect(ofRow: lower).minY - visibleRect.minY
+                )
+            case .afterPreservedLeading(let insertedCount):
+                // Row 0 stays pinned (e.g. "Load older" button); anchor to the first visible message after it.
+                if lower == 0 && upper > 0 {
+                    return (
+                        row: 1 + insertedCount,
+                        viewportY: tableView.rect(ofRow: 1).minY - visibleRect.minY
+                    )
+                }
+                let newRow = lower == 0 ? 0 : lower + insertedCount
+                return (
+                    row: newRow,
+                    viewportY: tableView.rect(ofRow: lower).minY - visibleRect.minY
+                )
+            case .replacingRemovedLeading(let insertedCount):
+                // Row 0 was removed; anchor to the first surviving visible row (>= 1).
+                if lower == 0 {
+                    guard upper >= 1 else { return nil }
+                    return (
+                        row: insertedCount,
+                        viewportY: tableView.rect(ofRow: 1).minY - visibleRect.minY
+                    )
+                }
+                return (
+                    row: lower - 1 + insertedCount,
+                    viewportY: tableView.rect(ofRow: lower).minY - visibleRect.minY
+                )
+            }
         }
 
         private func captureAnchorByIDIfNeeded(
@@ -1155,7 +1500,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
             if row >= rows.count { return footerHeight }
-            let contentHeight = heightCache[rows[row].id] ?? defaultRowHeight
+            let contentHeight = currentKnownHeight(forRow: row)
             return topInset(forRow: row) + contentHeight + bottomInset(forRow: row)
         }
 
@@ -1170,9 +1515,10 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 let width = self.currentContentWidth
                 guard width > 0 else { return }
                 let nextHeight = cell.measureContentHeight(forWidth: width)
-                let cached = self.heightCache[rowID] ?? self.defaultRowHeight
+                let cached = self.currentKnownHeight(forRow: currentIndex)
                 guard abs(nextHeight - cached) > 0.5 else { return }
                 self.heightCache[rowID] = nextHeight
+                self.estimatedHeightCache.removeValue(forKey: rowID)
                 self.pendingLayoutHeightRows.insert(currentIndex)
                 self.scheduleAsyncHeightFlush()
             }
@@ -1232,9 +1578,11 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             }
 
             if contentWidth > 0 && heightCache[item.id] == nil {
+                let previous = unmeasuredHeight(forRow: row)
                 let measured = cell.measureContentHeight(forWidth: contentWidth)
                 heightCache[item.id] = measured
-                if abs(measured - defaultRowHeight) > 0.5 {
+                estimatedHeightCache.removeValue(forKey: item.id)
+                if abs(measured - previous) > 0.5 {
                     pendingRealizedHeightRows.insert(row)
                     scheduleAsyncHeightFlush()
                 }
@@ -1244,10 +1592,164 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             return cell
         }
 
+        // MARK: - Bounded Idle Premeasurement & Prewarm
+
+        private var canRunIdlePremeasure: Bool {
+            guard !tracker.isLiveScrolling,
+                  !adjustingClip,
+                  !isUpdatingCell,
+                  !isFlushingHeights,
+                  !needsInitialBottomAlignment,
+                  !hasPendingHeightRows,
+                  keyboardActive,
+                  !rows.isEmpty,
+                  let scrollView,
+                  let window = scrollView.window,
+                  window.isVisible,
+                  currentContentWidth > 0 else {
+                return false
+            }
+            return true
+        }
+
+        private func scheduleIdlePremeasure(initial: Bool) {
+            cancelIdlePremeasure()
+            guard !tracker.isLiveScrolling,
+                  !needsInitialBottomAlignment,
+                  keyboardActive,
+                  !rows.isEmpty,
+                  let scrollView,
+                  scrollView.window?.isVisible == true,
+                  currentContentWidth > 0 else {
+                return
+            }
+            let delayMs = initial
+                ? ChatTranscriptLayoutConstants.idlePremeasureInitialDelayMs
+                : ChatTranscriptLayoutConstants.idlePremeasureBatchDelayMs
+            idlePremeasureTask = Task(priority: .utility) { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, let self else { return }
+                self.runIdlePremeasureStep()
+            }
+        }
+
+        private func measureOffscreenHeight(for row: Row, contentWidth: CGFloat) -> CGFloat {
+            let body = makeCellBody(for: row, width: contentWidth)
+            let cell: Cell
+            if let existing = premeasureCell {
+                cell = existing
+                isUpdatingCell = true
+                cell.hostingController.rootView = body
+                isUpdatingCell = false
+            } else {
+                isUpdatingCell = true
+                cell = Cell(rootView: body)
+                isUpdatingCell = false
+                premeasureCell = cell
+            }
+            cell.rowID = AnyHashable(row.id)
+            cell.renderedRow = row
+            cell.renderedWidth = contentWidth
+            cell.renderedColorScheme = colorScheme
+            return cell.measureContentHeight(forWidth: contentWidth)
+        }
+
+        private func runIdlePremeasureStep() {
+            idlePremeasureTask = nil
+            guard canRunIdlePremeasure, let scrollView, let tableView else { return }
+
+            let contentWidth = currentContentWidth
+            guard contentWidth > 0 else { return }
+
+            let visibleRange = tableView.rows(in: scrollView.documentVisibleRect)
+            guard visibleRange.length > 0, visibleRange.location != NSNotFound else { return }
+            let clampedLower = max(0, min(rows.count, visibleRange.location))
+            let clampedUpper = max(clampedLower, min(rows.count, visibleRange.location + visibleRange.length))
+            let visibleRows = clampedLower..<clampedUpper
+
+            let candidates = IdlePremeasurePlanner.selectRows(
+                visibleRows: visibleRows,
+                totalRows: rows.count,
+                isCached: { self.heightCache[self.rows[$0].id] != nil },
+                budget: ChatTranscriptLayoutConstants.idlePremeasureMaxRowsPerBatch,
+                maxAboveDistance: ChatTranscriptLayoutConstants.idlePremeasureMaxAboveDistance,
+                maxBelowDistance: ChatTranscriptLayoutConstants.idlePremeasureMaxBelowDistance
+            )
+            guard !candidates.isEmpty else { return }
+
+            let startNs = DispatchTime.now().uptimeNanoseconds
+            var changedHeights = IndexSet()
+            var measuredAny = false
+
+            for rowIndex in candidates {
+                if measuredAny {
+                    let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                    if elapsedMs >= ChatTranscriptLayoutConstants.idlePremeasureBudgetMs {
+                        break
+                    }
+                }
+                guard rowIndex < rows.count else { continue }
+                let row = rows[rowIndex]
+                guard heightCache[row.id] == nil else { continue }
+
+                if let onPrewarm, prewarmedIDs.insert(row.id).inserted {
+                    onPrewarm(row)
+                }
+
+                let previous = unmeasuredHeight(forRow: rowIndex)
+                let measured = measureOffscreenHeight(for: row, contentWidth: contentWidth)
+                heightCache[row.id] = measured
+                estimatedHeightCache.removeValue(forKey: row.id)
+                measuredAny = true
+
+                if abs(measured - previous) > 0.5 {
+                    changedHeights.insert(rowIndex)
+                }
+            }
+
+            // Look ahead slightly to kick off background prewarming for the next idle batch.
+            if let onPrewarm {
+                let lookahead = IdlePremeasurePlanner.selectRows(
+                    visibleRows: visibleRows,
+                    totalRows: rows.count,
+                    isCached: { self.heightCache[self.rows[$0].id] != nil },
+                    budget: ChatTranscriptLayoutConstants.idlePremeasureLookaheadPrewarmCount,
+                    maxAboveDistance: ChatTranscriptLayoutConstants.idlePremeasureMaxAboveDistance,
+                    maxBelowDistance: ChatTranscriptLayoutConstants.idlePremeasureMaxBelowDistance
+                )
+                for rowIndex in lookahead where rowIndex < rows.count {
+                    let row = rows[rowIndex]
+                    if prewarmedIDs.insert(row.id).inserted {
+                        onPrewarm(row)
+                    }
+                }
+            }
+
+            if !changedHeights.isEmpty {
+                applyHeightChanges(changedHeights, preserveVisualAnchor: true, isFirstRealization: false)
+            }
+
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+            emitLayoutMetric(frameMs: elapsedMs)
+
+            let remaining = IdlePremeasurePlanner.selectRows(
+                visibleRows: visibleRows,
+                totalRows: rows.count,
+                isCached: { self.heightCache[self.rows[$0].id] != nil },
+                budget: 1,
+                maxAboveDistance: ChatTranscriptLayoutConstants.idlePremeasureMaxAboveDistance,
+                maxBelowDistance: ChatTranscriptLayoutConstants.idlePremeasureMaxBelowDistance
+            )
+            if !remaining.isEmpty && canRunIdlePremeasure {
+                scheduleIdlePremeasure(initial: false)
+            }
+        }
+
         // MARK: - Scroll Notifications
 
         @objc private func willStartLiveScroll(_ notification: Notification) {
             guard let scrollView else { return }
+            cancelIdlePremeasure()
             requestedOlder = false
             tracker.beginLiveScroll(
                 offset: scrollView.contentView.bounds.minY,
@@ -1259,6 +1761,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         @objc private func didLiveScroll(_ notification: Notification) {
             guard let scrollView else { return }
+            cancelIdlePremeasure()
             let offset = scrollView.contentView.bounds.minY
             if let loadOlder, !requestedOlder, offset < tracker.lastOffset, offset <= 120 {
                 requestedOlder = true
@@ -1288,6 +1791,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             } else {
                 refreshJumpControl()
             }
+            scheduleIdlePremeasure(initial: true)
         }
 
         @objc private func boundsDidChange(_ notification: Notification) {
@@ -1298,6 +1802,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 viewportHeight: scrollView.contentView.bounds.height
             )
             refreshJumpControl()
+            scheduleIdlePremeasure(initial: true)
         }
     }
 }

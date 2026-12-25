@@ -474,6 +474,216 @@ final class ChatTranscriptViewportTests: XCTestCase {
                        "Streaming growth of a tall reply straddling the top edge must not follow a visible trailing .phase row")
         XCTAssertFalse(transcriptAtLatest(scrollView))
     }
+
+    @MainActor
+    func testHeadPrependKeepingAndRemovingOlderRowPreservesReadingAnchor() async throws {
+        let model = PaginatedTranscriptModel()
+        let (hosting, window) = presentTranscriptFixture(PaginatedTranscript(model: model))
+        defer { window.close() }
+
+        try await waitForLayout(hosting, describing: "Expected paginated transcript layout", every: .milliseconds(10)) {
+            guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
+            return scroll.documentView != nil && scroll.contentView.bounds.height > 0 && transcriptAtLatest(scroll)
+        }
+        let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
+
+        // Scroll to the top so row 0 (.older) and row 1 (message 40) are visible.
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try await Task.sleep(for: .milliseconds(50))
+        hosting.layoutSubtreeIfNeeded()
+
+        let expectedViewportY1 = tableView.rect(ofRow: 1).minY - scrollView.documentVisibleRect.minY
+
+        // Form B1: Prepend an intermediate page (messages 20..<40) while keeping .older at index 0.
+        model.firstMessage = 20
+        try await waitForLayout(hosting, describing: "Expected intermediate older page prepend", every: .milliseconds(10)) {
+            tableView.numberOfRows == 42 // .older + 40 messages + footer
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+
+        // Message 40 moved from index 1 to index 21 (row 0 is still .older, rows 1...20 are messages 20...39).
+        let afterViewportY1 = tableView.rect(ofRow: 21).minY - scrollView.documentVisibleRect.minY
+        XCTAssertEqual(afterViewportY1, expectedViewportY1, accuracy: 3,
+                       "Keeping .older at index 0 while prepending older messages must keep message 40 anchored. \(transcriptGeometry(in: scrollView))")
+        XCTAssertFalse(transcriptAtLatest(scrollView))
+
+        // Scroll to the top again so row 0 (.older) and row 1 (message 20) are visible.
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try await Task.sleep(for: .milliseconds(50))
+        hosting.layoutSubtreeIfNeeded()
+
+        let expectedViewportY2 = tableView.rect(ofRow: 1).minY - scrollView.documentVisibleRect.minY
+
+        // Form B2: Prepend final page (messages 0..<20) and remove .older from index 0.
+        model.hasOlder = false
+        model.firstMessage = 0
+        try await waitForLayout(hosting, describing: "Expected final older page prepend", every: .milliseconds(10)) {
+            tableView.numberOfRows == 61 // 60 messages + footer
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+
+        let afterViewportY2 = tableView.rect(ofRow: 20).minY - scrollView.documentVisibleRect.minY
+        XCTAssertEqual(afterViewportY2, expectedViewportY2, accuracy: 3,
+                       "Removing .older while prepending final page must keep message 20 anchored. \(transcriptGeometry(in: scrollView))")
+        XCTAssertFalse(transcriptAtLatest(scrollView))
+    }
+
+    @MainActor
+    func testPureHeadPrependWithoutOlderButtonPreservesReadingAnchor() async throws {
+        let model = PaginatedTranscriptModel()
+        model.hasOlder = false
+        model.firstMessage = 30
+        let (hosting, window) = presentTranscriptFixture(PaginatedTranscript(model: model))
+        defer { window.close() }
+
+        try await waitForLayout(hosting, describing: "Expected pure head-prepend fixture layout", every: .milliseconds(10)) {
+            guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
+            return scroll.documentView != nil && scroll.contentView.bounds.height > 0 && transcriptAtLatest(scroll)
+        }
+        let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
+
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try await Task.sleep(for: .milliseconds(50))
+        hosting.layoutSubtreeIfNeeded()
+
+        let expectedViewportY = tableView.rect(ofRow: 1).minY - scrollView.documentVisibleRect.minY
+
+        // Form A: Pure prepend of messages 0..<30 directly at index 0.
+        model.firstMessage = 0
+        try await waitForLayout(hosting, describing: "Expected pure head prepend of 30 rows", every: .milliseconds(10)) {
+            tableView.numberOfRows == 61 // 60 messages + footer
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+
+        let afterViewportY = tableView.rect(ofRow: 31).minY - scrollView.documentVisibleRect.minY
+        XCTAssertEqual(afterViewportY, expectedViewportY, accuracy: 3,
+                       "Pure head prepend must keep visible message 31 anchored. \(transcriptGeometry(in: scrollView))")
+        XCTAssertFalse(transcriptAtLatest(scrollView))
+    }
+
+    @MainActor
+    func testEstimatedHeightIsCachedAndAppliedToOffscreenRows() async throws {
+        let model = EstimatedTranscriptModel()
+        let recorder = ViewportTelemetryRecorder()
+        let (hosting, window) = presentTranscriptFixture(
+            EstimatedTranscript(model: model, recorder: recorder, uniformEstimate: nil)
+        )
+        defer { window.close() }
+
+        try await waitForLayout(hosting, describing: "Expected estimated transcript layout", every: .milliseconds(10)) {
+            guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
+            return scroll.documentView != nil && scroll.contentView.bounds.height > 0
+                && transcriptAtLatest(scroll) && !recorder.metrics.isEmpty
+        }
+        let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
+
+        // Offscreen rows 0 (44pt + 16 topInset + 12 spacing = 72pt) and 1 (360pt + 12 spacing = 372pt)
+        // must immediately use content-aware estimates rather than a uniform defaultRowHeight.
+        XCTAssertEqual(tableView.rect(ofRow: 0).height, 72, accuracy: 2)
+        XCTAssertEqual(tableView.rect(ofRow: 1).height, 372, accuracy: 2)
+
+        let callsBeforeTailUpdate = (0..<10).map { recorder.estimateCalls[$0, default: 0] }
+        XCTAssertTrue(callsBeforeTailUpdate.allSatisfy { $0 >= 1 }, "Expected offscreen rows to be estimated")
+
+        // Mutating only the tail row must reuse cached estimates for untouched offscreen rows.
+        let tailBefore = tableView.rect(ofRow: 119).height
+        model.tailExtraHeight += 80
+        try await waitForLayout(hosting, describing: "Expected tail row growth of 80pt", every: .milliseconds(10)) {
+            abs(tableView.rect(ofRow: 119).height - (tailBefore + 80)) <= 1
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        hosting.layoutSubtreeIfNeeded()
+
+        let callsAfterTailUpdate = (0..<10).map { recorder.estimateCalls[$0, default: 0] }
+        XCTAssertEqual(callsAfterTailUpdate, callsBeforeTailUpdate,
+                       "Untouched offscreen rows must hit estimatedHeightCache without re-running the estimator")
+        let lastMetric = try XCTUnwrap(recorder.metrics.last)
+        XCTAssertEqual(lastMetric.rowCount, 120)
+        XCTAssertGreaterThan(lastMetric.cachedHeights, 0)
+    }
+
+    @MainActor
+    func testIdlePremeasurementRunsWhenIdleAndIsSuppressedDuringLiveScroll() async throws {
+        let model = EstimatedTranscriptModel()
+        let recorder = ViewportTelemetryRecorder()
+        // Provide a deliberately coarse estimate (100pt) while true heights alternate 44pt/360pt
+        // so idle premeasurement exercises anchor-preserving height updates above the viewport.
+        let (hosting, window) = presentTranscriptFixture(
+            EstimatedTranscript(model: model, recorder: recorder, uniformEstimate: 100)
+        )
+        defer { window.close() }
+
+        try await waitForLayout(hosting, describing: "Expected idle premeasure fixture layout", every: .milliseconds(10)) {
+            guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
+            return scroll.documentView != nil && scroll.contentView.bounds.height > 0 && transcriptAtLatest(scroll)
+        }
+        let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
+
+        // Phase 1: Start a live scroll gesture immediately and hold it past the idle debounce window.
+        let gesture = TranscriptLiveScroll(in: scrollView)
+        try scrollTranscript(scrollView, .began)
+        if !gesture.started {
+            try await Task.sleep(for: .milliseconds(20))
+            hosting.layoutSubtreeIfNeeded()
+            if !gesture.started { try scrollTranscript(scrollView, .changed, vertical: -1) }
+        }
+        try await waitForLayout(hosting, describing: "Expected AppKit live scroll to start", every: .milliseconds(10)) {
+            gesture.isActive
+        }
+        try scrollTranscript(scrollView, .changed, vertical: 48)
+        try await Task.sleep(for: .milliseconds(20))
+        hosting.layoutSubtreeIfNeeded()
+
+        let prewarmCountAtLiveScroll = recorder.prewarmedIDs.count
+        try await Task.sleep(for: .milliseconds(360))
+        hosting.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(gesture.isActive)
+        XCTAssertEqual(recorder.prewarmedIDs.count, prewarmCountAtLiveScroll,
+                       "Idle premeasurement and prewarm must stay suppressed while live scrolling is active")
+
+        // Phase 2: End live scroll, confirm detached, and verify idle premeasurement runs above viewport without jumping.
+        try scrollTranscript(scrollView, .ended)
+        try await waitForLayout(hosting, describing: "Expected AppKit live scroll to end", every: .milliseconds(10)) {
+            gesture.ended
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertFalse(transcriptAtLatest(scrollView))
+
+        let visible = tableView.rows(in: scrollView.documentVisibleRect)
+        XCTAssertGreaterThan(visible.length, 0)
+        let anchorRow = visible.location
+        let anchorViewportY = tableView.rect(ofRow: anchorRow).minY - scrollView.documentVisibleRect.minY
+
+        try await waitForLayout(
+            hosting,
+            describing: "Expected idle premeasurement to prewarm offscreen rows after scrolling stopped (prewarmed=\(recorder.prewarmedIDs))",
+            every: .milliseconds(25)
+        ) {
+            recorder.prewarmedIDs.count >= prewarmCountAtLiveScroll + 4
+        }
+        hosting.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(recorder.prewarmedIDs.contains { $0 < anchorRow },
+                      "Idle premeasurement should prioritize unmeasured rows above the viewport")
+        XCTAssertEqual(
+            tableView.rect(ofRow: anchorRow).minY - scrollView.documentVisibleRect.minY,
+            anchorViewportY,
+            accuracy: 2,
+            "Idle premeasurement above the viewport must preserve the visible reading anchor with zero jump"
+        )
+    }
 }
 
 @MainActor @Observable
@@ -764,6 +974,53 @@ private struct UnevenTranscript: View {
             .background {
                 if row.isLatest { TranscriptLayoutProbe(identifier: TranscriptScrollModel.replyProbe) }
             }
+        }
+    }
+}
+
+@MainActor @Observable
+private final class EstimatedTranscriptModel {
+    var tailExtraHeight: CGFloat = 0
+}
+
+@MainActor
+private final class ViewportTelemetryRecorder {
+    var estimateCalls: [Int: Int] = [:]
+    var prewarmedIDs: [Int] = []
+    var metrics: [(frameMs: Double, rowCount: Int, cachedHeights: Int)] = []
+}
+
+private struct EstimatedTranscript: View {
+    let model: EstimatedTranscriptModel
+    let recorder: ViewportTelemetryRecorder
+    let uniformEstimate: CGFloat?
+
+    private struct Row: Identifiable, Equatable {
+        let id: Int
+        let height: CGFloat
+    }
+
+    var body: some View {
+        let rows = (0..<120).map { index in
+            let base: CGFloat = index.isMultiple(of: 2) ? 44 : 360
+            return Row(id: index, height: base + (index == 119 ? model.tailExtraHeight : 0))
+        }
+        ChatTranscriptViewport(
+            scope: ChatTranscriptScope(host: "fixture", conversation: "estimated"),
+            rows: rows,
+            estimatedHeight: { row, _ in
+                recorder.estimateCalls[row.id, default: 0] += 1
+                return uniformEstimate ?? row.height
+            },
+            onPrewarm: { row in
+                recorder.prewarmedIDs.append(row.id)
+            },
+            onLayoutMetric: { frameMs, rowCount, cachedHeights in
+                recorder.metrics.append((frameMs: frameMs, rowCount: rowCount, cachedHeights: cachedHeights))
+            }
+        ) { row, _ in
+            Text("Estimated row \(row.id)")
+                .frame(maxWidth: .infinity, minHeight: row.height, maxHeight: row.height, alignment: .topLeading)
         }
     }
 }
