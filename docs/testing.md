@@ -267,5 +267,6 @@ macos/scripts/test.sh -only-testing:KiteTests/LongTranscriptBenchmarkTests \
 ### 既有记录与 HUD
 
 - [Rust 夹具](../crates/kite-app/tests/long_transcript_perf.rs) 在 `36c40fdd` 输出 `[KITE-RUST-BENCH]`。汇总时映射为 `[KITE-BENCH]`、`platform=rust`、`scope=core`，保留原日志。`pages` 不等于逻辑页数时按每次实际收到的编辑验收。
-- [macOS XCTest](../macos/Tests/LongTranscriptBenchmarkTests.swift) 已输出四个原生场景，查找待补。列表窗口为 1100 × 900 pt，流式正文宽 620 pt。旧 `rss_mb` 实为 MiB，`frame_*_ms` 是逐步解析与布局耗时之和，`dropped` 是超预算滚动步骤数。旧头插 `total_ms` 含每批回到顶部的准备时间，分位数仅计单批更新。不得把旧字段当作独立布局耗时、真实掉帧或像素零漂移证据。
+- [macOS XCTest](../macos/Tests/LongTranscriptBenchmarkTests.swift) 已输出全部五个原生场景（含 `find_long_transcript`），按 `platform=macos scope=native`、`rss_mib`、独立 `parse`/`layout` 分位数、`final_reparses`、`over_budget_steps` 与 `max_drift_px` 记录；列表窗口为 1100 × 900 pt，流式正文宽 620 pt。早期 `36c40fdd` 记录中的 `rss_mb` 实为 MiB、`frame_*_ms` 为解析与布局之和、`dropped` 为超预算步骤数，历史对比时不得混同。
+- [Android JVM 基准](../android/app/src/test/java/io/github/wenshiqi0/kite/ui/LongTranscriptBenchmarkTest.kt) 输出全部五个 `platform=android scope=jvm` 场景（`timeline_ms`、`anchor_errors`、`split_p50_ms`/`parse_p50_ms`/`final_reparses`、`find_long_transcript`）；[Android 设备基准](../android/app/src/androidTest/java/io/github/wenshiqi0/kite/ChatNavigationPresentationTest.kt) 提供独立隔离的 `platform=android scope=native` 绘制与像素零漂移用例。
 - [macOS HUD](../macos/Kite/UI/ChatPerformanceHUD.swift) 用 `⌥⌘P` 切换。用可计数的时钟、采样源与回调测试关闭、开启、关闭和退出页面。关闭时专用读钟、注册、分发和采集次数增量均为零。启用时验证最近 120 个布局样本的 P50/P95、`Over`（耗时大于 16.7 ms）、`Rows`、实测高度缓存覆盖率与可用的进程 RSS。帧时间戳另设窗口。只有帧源时才展示对应帧率，布局、滚动步骤和视频帧均不得充当聊天渲染帧。Android 若只取得堆占用，应标为 `heap_mib`。

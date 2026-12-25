@@ -46,7 +46,7 @@ M2 的两个最小反例分别要求 `requiresFullDocumentParse=false` 和 `true
 
 ## macOS 一致性审计
 
-以下为 `36c40fdd` 的静态对照。“已有”表示可核对实现路径，“待验证”需要实际窗口或仪器数据。文件名相对 [macos/Kite/UI](../../macos/Kite/UI/)，模型在 [Data](../../macos/Kite/Data/)，测试在 [macos/Tests](../../macos/Tests/)。第 2 轮指出的三项分别对应 T2、M2、N3。
+以下表格记录基线版本 `36c40fdd` 的逐项静态审计与缺口清单（对应代码缺口 T1/T2、M1–M3、N1–N4、§4.1.3 视口跟随、H1 HUD 与 `find_long_transcript` 基准已在本分支一并收口，实际 AppKit/XCTest 回归以 `macos-15` CI 为准）。文件名相对 [macos/Kite/UI](../../macos/Kite/UI/)，模型在 [Data](../../macos/Kite/Data/)，测试在 [macos/Tests](../../macos/Tests/)。PR #93 第 2 轮指出的三项分别对应 T2、M2、N3。
 
 | 规则 | 已有证据 | 缺口与建议复核 |
 | --- | --- | --- |
@@ -69,7 +69,7 @@ M2 的两个最小反例分别要求 `requiresFullDocumentParse=false` 和 `true
 
 ## Android 并行实施与测试分工
 
-以下为待实施的接口和文件分工，代码块只列签名。相对路径从 `android/app/src/` 起，`ui/` 表示 `main/java/io/github/wenshiqi0/kite/ui/`，`test/` 表示 `test/java/io/github/wenshiqi0/kite/ui/`，`device/` 表示 `androidTest/java/io/github/wenshiqi0/kite/`。每个文件只有一个写入方，未列出的调用方以保持原接口为先。
+以下为 Android 长对话模块的接口与文件分工（已完成实现、JVM 基准单测、`:app:compileDebugAndroidTestKotlin` 与 `:app:lintRelease` 验证；设备端 `scope=native` 绘制验收需在隔离设备运行），代码块只列签名。相对路径从 `android/app/src/` 起，`ui/` 表示 `main/java/io/github/wenshiqi0/kite/ui/`，`test/` 表示 `test/java/io/github/wenshiqi0/kite/ui/`，`device/` 表示 `androidTest/java/io/github/wenshiqi0/kite/`。每个文件只有一个写入方，未列出的调用方以保持原接口为先。
 
 复用 [Gradle 现有依赖](../../android/app/build.gradle.kts#L98) 和[版本目录](../../android/gradle/libs.versions.toml)。不改 Gradle、Rust、协议或生成绑定。仅用现有 Compose Material 3、Markwon core/tables/strikethrough/tasklist、kotlinx-coroutines 和 JUnit 4。四路按以下签名开发。A 先提供变更类型，B 独立，C 的算法先以 `List<ChatEntry>` 和测试替身开发，D 先做夹具与 HUD，最后由 D 统一接入。A 的 `version`、`snapshotSince` 与 `rowIndexOf` 由 UI 在主线程读取，后台任务只拿该版本冻结的行和变更值。不得在多个分支复制同名占位实现。
 
@@ -195,7 +195,7 @@ fun close()
   --tests '*ChatTailMarginTest' --tests '*MarkdownNormalizationTest'
 ```
 
-2. **各路实现后**。下列新增测试名在对照版本尚不存在。按 A、B、C、D 顺序列出各自命令，接口齐备后可独立执行。单独重跑基准时用 `--rerun` 强制重执行该测试任务，核对 JUnit XML 的实际用例数与标准输出。
+2. **分模块与基准验证**。以下按 A、B、C、D 顺序列出各模块对应测试命令。单独重跑基准时用 `--rerun` 强制重执行该测试任务，核对 JUnit XML 的实际用例数与标准输出。
 
 ```bash
 ./android/gradlew -p android :app:testReleaseUnitTest \
