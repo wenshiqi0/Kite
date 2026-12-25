@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 import XCTest
 @testable import Kite
@@ -689,6 +690,201 @@ final class ChatTranscriptViewportTests: XCTestCase {
             accuracy: 2,
             "Idle premeasurement above the viewport must preserve the visible reading anchor with zero jump"
         )
+    }
+
+    @MainActor
+    func testSpacingChangeDoesNotResetDetachedFollowState() async throws {
+        let model = MetricsToggleTranscriptModel()
+        let (hosting, window) = presentTranscriptFixture(MetricsToggleTranscript(model: model))
+        defer { window.close() }
+
+        try await waitForLayout(hosting, describing: "Expected metrics fixture to settle at bottom", every: .milliseconds(10)) {
+            guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
+            return scroll.documentView != nil && scroll.contentView.bounds.height > 0 && transcriptAtLatest(scroll)
+        }
+        let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
+
+        // Detach by scrolling upward into history.
+        let detachedOffset = max(0, scrollView.documentVisibleRect.minY - 600)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: detachedOffset))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try await Task.sleep(for: .milliseconds(60))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertFalse(transcriptAtLatest(scrollView))
+
+        let visibleBefore = tableView.rows(in: scrollView.documentVisibleRect)
+        XCTAssertGreaterThan(visibleBefore.length, 0)
+        let anchorRow = visibleBefore.location
+        let expectedViewportY = tableView.rect(ofRow: anchorRow).minY - scrollView.documentVisibleRect.minY
+
+        // Mutate spacing & inset only (same conversation scope) — must NOT reset follow or snap to bottom.
+        model.rowSpacing = 8
+        model.contentInset = 12
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+
+        XCTAssertFalse(transcriptAtLatest(scrollView), "Changing rowSpacing/contentInset must not re-enable tail following")
+        let afterViewportY = tableView.rect(ofRow: anchorRow).minY - scrollView.documentVisibleRect.minY
+        XCTAssertEqual(afterViewportY, expectedViewportY, accuracy: 2)
+
+        // Subsequent tail growth must keep the reader detached.
+        let offsetBeforeGrowth = scrollView.documentVisibleRect.minY
+        model.tailExtraHeight += 140
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertFalse(transcriptAtLatest(scrollView))
+        XCTAssertEqual(scrollView.documentVisibleRect.minY, offsetBeforeGrowth, accuracy: 2)
+    }
+
+    @MainActor
+    func testHeightOnlyViewportResizeFollowsAtTailAndPreservesDetachedAnchor() async throws {
+        let model = MetricsToggleTranscriptModel()
+        let (hosting, window) = presentTranscriptFixture(MetricsToggleTranscript(model: model))
+        defer { window.close() }
+
+        try await waitForLayout(hosting, describing: "Expected height-resize fixture at bottom", every: .milliseconds(10)) {
+            guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
+            return scroll.documentView != nil && scroll.contentView.bounds.height > 0 && transcriptAtLatest(scroll)
+        }
+        let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
+        let originalSize = window.contentLayoutRect.size
+
+        // While following, shrinking ONLY window height must keep viewport pinned to the real tail.
+        window.setContentSize(NSSize(width: originalSize.width, height: originalSize.height - 140))
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        try await waitForLayout(hosting, describing: "Expected height shrink while following to stay at latest", every: .milliseconds(10)) {
+            transcriptAtLatest(scrollView)
+        }
+
+        // Growing ONLY window height while following must also stay pinned to the real tail.
+        window.setContentSize(originalSize)
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        try await waitForLayout(hosting, describing: "Expected height growth while following to stay at latest", every: .milliseconds(10)) {
+            transcriptAtLatest(scrollView)
+        }
+
+        // Detach by scrolling upward, then shrink & grow ONLY height: must stay detached at the same top anchor.
+        let detachedOffset = max(0, scrollView.documentVisibleRect.minY - 500)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: detachedOffset))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try await Task.sleep(for: .milliseconds(60))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertFalse(transcriptAtLatest(scrollView))
+
+        let visibleBefore = tableView.rows(in: scrollView.documentVisibleRect)
+        let anchorRow = visibleBefore.location
+        let expectedViewportY = tableView.rect(ofRow: anchorRow).minY - scrollView.documentVisibleRect.minY
+
+        window.setContentSize(NSSize(width: originalSize.width, height: originalSize.height - 120))
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(60))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertFalse(transcriptAtLatest(scrollView))
+        XCTAssertEqual(tableView.rect(ofRow: anchorRow).minY - scrollView.documentVisibleRect.minY, expectedViewportY, accuracy: 2)
+
+        window.setContentSize(originalSize)
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(60))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertFalse(transcriptAtLatest(scrollView))
+        XCTAssertEqual(tableView.rect(ofRow: anchorRow).minY - scrollView.documentVisibleRect.minY, expectedViewportY, accuracy: 2)
+    }
+
+    @MainActor
+    func testDisabledLayoutMetricsPerformsZeroClockReadsAcrossUpdates() async throws {
+        let model = MetricsToggleTranscriptModel()
+        let clockProbe = MetricClockProbe()
+        let (hosting, window) = presentTranscriptFixture(
+            MetricsToggleTranscript(model: model, clockProbe: clockProbe)
+        )
+        defer { window.close() }
+
+        try await waitForLayout(hosting, describing: "Expected disabled-metric viewport layout", every: .milliseconds(10)) {
+            guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
+            return scroll.documentView != nil && scroll.contentView.bounds.height > 0 && transcriptAtLatest(scroll)
+        }
+        model.tailExtraHeight += 90
+        try await Task.sleep(for: .milliseconds(60))
+        hosting.layoutSubtreeIfNeeded()
+        let originalSize = window.contentLayoutRect.size
+        window.setContentSize(NSSize(width: originalSize.width - 40, height: originalSize.height))
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(60))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertEqual(clockProbe.clockCalls, 0, "Disabled onLayoutMetric must perform zero dedicated clock reads")
+        XCTAssertEqual(clockProbe.callbacks, 0)
+
+        // Enable metrics -> clock and callback must fire on updates.
+        model.metricsEnabled = true
+        model.tailExtraHeight += 90
+        try await waitForLayout(hosting, describing: "Expected layout metric callback when enabled", every: .milliseconds(10)) {
+            clockProbe.callbacks > 0 && clockProbe.clockCalls > 0
+        }
+
+        // Disable metrics again -> subsequent updates must add zero clock reads or callbacks.
+        model.metricsEnabled = false
+        try await Task.sleep(for: .milliseconds(40))
+        hosting.layoutSubtreeIfNeeded()
+        let callsAfterDisable = clockProbe.clockCalls
+        let callbacksAfterDisable = clockProbe.callbacks
+        model.tailExtraHeight += 90
+        try await Task.sleep(for: .milliseconds(60))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertEqual(clockProbe.clockCalls, callsAfterDisable)
+        XCTAssertEqual(clockProbe.callbacks, callbacksAfterDisable)
+    }
+}
+
+@MainActor @Observable
+private final class MetricsToggleTranscriptModel {
+    var contentInset: CGFloat = 16
+    var rowSpacing: CGFloat = 12
+    var tailExtraHeight: CGFloat = 0
+    var metricsEnabled = false
+}
+
+@MainActor
+private final class MetricClockProbe {
+    var clockCalls = 0
+    var callbacks = 0
+}
+
+private struct MetricsToggleTranscript: View {
+    let model: MetricsToggleTranscriptModel
+    var clockProbe: MetricClockProbe? = nil
+
+    private struct Row: Identifiable, Equatable {
+        let id: Int
+        let height: CGFloat
+    }
+
+    var body: some View {
+        let rows = (0..<80).map { index in
+            Row(id: index, height: (index.isMultiple(of: 2) ? 48 : 110) + (index == 79 ? model.tailExtraHeight : 0))
+        }
+        ChatTranscriptViewport(
+            scope: ChatTranscriptScope(host: "fixture", conversation: "metrics-toggle"),
+            rows: rows,
+            contentInset: model.contentInset,
+            rowSpacing: model.rowSpacing,
+            onLayoutMetric: model.metricsEnabled ? { _, _, _ in
+                clockProbe?.callbacks += 1
+            } : nil,
+            metricClock: {
+                clockProbe?.clockCalls += 1
+                return CACurrentMediaTime()
+            }
+        ) { row, _ in
+            Text("Row \(row.id)")
+                .frame(maxWidth: .infinity, minHeight: row.height, maxHeight: row.height, alignment: .topLeading)
+        }
     }
 }
 

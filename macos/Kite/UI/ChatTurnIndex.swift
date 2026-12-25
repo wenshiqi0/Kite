@@ -8,6 +8,11 @@ struct ChatTurnStop: Identifiable, Equatable {
     let answerPreview: String
 }
 
+struct ChatTurnIndexUpdateResult: Equatable {
+    let stops: [ChatTurnStop]
+    let usedTrailingFastPath: Bool
+}
+
 enum ChatTurnIndex {
     static let maxQuestionPreviewLength = 80
     static let maxAnswerPreviewLength = 96
@@ -66,6 +71,36 @@ enum ChatTurnIndex {
 
         finalizeCurrentTurn()
         return stops
+    }
+
+    /// Updates the turn index from explicit `ChatTimelineChange` provenance.
+    /// Uses `updateTrailingTurn` ONLY when `baseVersion` is contiguous (`change.from == baseVersion`),
+    /// the change is not a `reset`, `change.tailOnly` is true, and `existing` is non-empty.
+    /// Non-tail edits, same-length resets, prepends, role changes, and skipped versions rebuild fully.
+    static func applyUpdate(
+        _ existing: [ChatTurnStop],
+        from baseVersion: ChatTimelineVersion?,
+        change: ChatTimelineChange,
+        entries: [ChatEntry]
+    ) -> ChatTurnIndexUpdateResult {
+        if let baseVersion, baseVersion == change.to, change.edits.isEmpty, !change.reset {
+            return ChatTurnIndexUpdateResult(stops: existing, usedTrailingFastPath: true)
+        }
+        let canUseTrailingFastPath = !existing.isEmpty
+            && baseVersion != nil
+            && change.from == baseVersion
+            && !change.reset
+            && change.tailOnly
+        if canUseTrailingFastPath {
+            return ChatTurnIndexUpdateResult(
+                stops: updateTrailingTurn(existing, for: entries),
+                usedTrailingFastPath: true
+            )
+        }
+        return ChatTurnIndexUpdateResult(
+            stops: build(from: entries),
+            usedTrailingFastPath: false
+        )
     }
 
     /// Incrementally updates only the trailing turn's answer preview when a live reply updates
@@ -406,102 +441,140 @@ final class ChatTurnBookmarkStore: @unchecked Sendable {
         self.maxBookmarksPerConversation = max(1, maxBookmarksPerConversation)
     }
 
-    static func conversationKey(host: String?, conversation: String) -> String {
-        guard !conversation.isEmpty else { return "" }
-        if let host, !host.isEmpty {
-            return "\(host)\u{1F}\(conversation)"
-        }
-        return conversation
+    /// Legacy joined key format (`host + US + context`) retained only for reading/migrating
+    /// bookmarks persisted before switching to opaque Rust `conversationContext` keys.
+    static func legacyConversationKey(host: String?, conversation: String) -> String? {
+        guard !conversation.isEmpty, let host, !host.isEmpty else { return nil }
+        return "\(host)\u{1F}\(conversation)"
     }
 
-    func bookmarks(for conversation: String) -> Set<ChatEntry.ID> {
+    /// Returns the canonical opaque `conversationContext` directly without parsing or re-joining host.
+    static func conversationKey(conversationContext: String) -> String {
+        conversationContext
+    }
+
+    func bookmarks(for conversation: String, legacyHost: String? = nil) -> Set<ChatEntry.ID> {
         guard !conversation.isEmpty else { return [] }
         return lock.withLock {
             loadIfNeededLocked()
-            guard let record = records.first(where: { $0.conversation == conversation }) else {
-                return []
-            }
-            return Set(record.entryKeys.compactMap(Self.decodeEntryID))
+            let combined = combinedEntryKeysLocked(for: conversation, legacyHost: legacyHost)
+            return Set(combined.compactMap(Self.decodeEntryID))
         }
     }
 
-    func contains(_ id: ChatEntry.ID, in conversation: String) -> Bool {
+    func contains(_ id: ChatEntry.ID, in conversation: String, legacyHost: String? = nil) -> Bool {
         guard !conversation.isEmpty else { return false }
         let encoded = Self.encodeEntryID(id)
         return lock.withLock {
             loadIfNeededLocked()
-            return records.first(where: { $0.conversation == conversation })?.entryKeys.contains(encoded) == true
+            return combinedEntryKeysLocked(for: conversation, legacyHost: legacyHost).contains(encoded)
         }
     }
 
     @discardableResult
-    func toggle(_ id: ChatEntry.ID, in conversation: String) -> Bool {
+    func toggle(_ id: ChatEntry.ID, in conversation: String, legacyHost: String? = nil) -> Bool {
         guard !conversation.isEmpty else { return false }
         let encoded = Self.encodeEntryID(id)
         return lock.withLock {
             loadIfNeededLocked()
+            var entryKeys = extractAndConsolidateRecordLocked(for: conversation, legacyHost: legacyHost)
             let nowBookmarked: Bool
-            if let existingIndex = records.firstIndex(where: { $0.conversation == conversation }) {
-                var record = records.remove(at: existingIndex)
-                if let keyIndex = record.entryKeys.firstIndex(of: encoded) {
-                    record.entryKeys.remove(at: keyIndex)
-                    nowBookmarked = false
-                } else {
-                    record.entryKeys.append(encoded)
-                    trimEntries(&record.entryKeys)
-                    nowBookmarked = true
-                }
-                if !record.entryKeys.isEmpty {
-                    records.append(record)
-                }
+            if let keyIndex = entryKeys.firstIndex(of: encoded) {
+                entryKeys.remove(at: keyIndex)
+                nowBookmarked = false
             } else {
-                records.append(ConversationRecord(conversation: conversation, entryKeys: [encoded]))
-                trimConversationsLocked()
+                entryKeys.append(encoded)
+                trimEntries(&entryKeys)
                 nowBookmarked = true
+            }
+            if !entryKeys.isEmpty {
+                records.append(ConversationRecord(conversation: conversation, entryKeys: entryKeys))
+                trimConversationsLocked()
             }
             persistLocked()
             return nowBookmarked
         }
     }
 
-    func setBookmarked(_ bookmarked: Bool, id: ChatEntry.ID, in conversation: String) {
+    func setBookmarked(_ bookmarked: Bool, id: ChatEntry.ID, in conversation: String, legacyHost: String? = nil) {
         guard !conversation.isEmpty else { return }
         let encoded = Self.encodeEntryID(id)
         lock.withLock {
             loadIfNeededLocked()
-            if let existingIndex = records.firstIndex(where: { $0.conversation == conversation }) {
-                var record = records.remove(at: existingIndex)
-                if bookmarked {
-                    if let keyIndex = record.entryKeys.firstIndex(of: encoded) {
-                        record.entryKeys.remove(at: keyIndex)
-                    }
-                    record.entryKeys.append(encoded)
-                    trimEntries(&record.entryKeys)
-                    records.append(record)
-                } else {
-                    record.entryKeys.removeAll { $0 == encoded }
-                    if !record.entryKeys.isEmpty {
-                        records.append(record)
-                    }
-                }
-            } else if bookmarked {
-                records.append(ConversationRecord(conversation: conversation, entryKeys: [encoded]))
+            var entryKeys = extractAndConsolidateRecordLocked(for: conversation, legacyHost: legacyHost)
+            if bookmarked {
+                entryKeys.removeAll { $0 == encoded }
+                entryKeys.append(encoded)
+                trimEntries(&entryKeys)
+            } else {
+                entryKeys.removeAll { $0 == encoded }
+            }
+            if !entryKeys.isEmpty {
+                records.append(ConversationRecord(conversation: conversation, entryKeys: entryKeys))
                 trimConversationsLocked()
             }
             persistLocked()
         }
     }
 
-    func clear(conversation: String) {
+    func clear(conversation: String, legacyHost: String? = nil) {
         guard !conversation.isEmpty else { return }
         lock.withLock {
             loadIfNeededLocked()
+            let matchingKeys = matchingStorageKeysLocked(for: conversation, legacyHost: legacyHost)
             let before = records.count
-            records.removeAll { $0.conversation == conversation }
+            records.removeAll { matchingKeys.contains($0.conversation) }
             if records.count != before {
                 persistLocked()
             }
         }
+    }
+
+    private func matchingStorageKeysLocked(for conversation: String, legacyHost: String?) -> Set<String> {
+        var keys: Set<String> = [conversation]
+        if let legacyHost, !legacyHost.isEmpty {
+            keys.insert("\(legacyHost)\u{1F}\(conversation)")
+            keys.insert("\(legacyHost)::\(conversation)")
+        } else {
+            let unitSepSuffix = "\u{1F}\(conversation)"
+            let colonSuffix = "::\(conversation)"
+            let legacyCandidates = records.filter {
+                $0.conversation.hasSuffix(unitSepSuffix) || $0.conversation.hasSuffix(colonSuffix)
+            }
+            if legacyCandidates.count == 1, let only = legacyCandidates.first {
+                keys.insert(only.conversation)
+            }
+        }
+        return keys
+    }
+
+    private func combinedEntryKeysLocked(for conversation: String, legacyHost: String?) -> [String] {
+        let matchingKeys = matchingStorageKeysLocked(for: conversation, legacyHost: legacyHost)
+        var ordered: [String] = []
+        var seen = Set<String>()
+        // Preserve legacy entries first, then canonical entries, so canonical order wins on dedupe/trim.
+        for record in records where record.conversation != conversation && matchingKeys.contains(record.conversation) {
+            for key in record.entryKeys where seen.insert(key).inserted {
+                ordered.append(key)
+            }
+        }
+        if let canonical = records.first(where: { $0.conversation == conversation }) {
+            for key in canonical.entryKeys {
+                if !seen.insert(key).inserted {
+                    ordered.removeAll { $0 == key }
+                }
+                ordered.append(key)
+            }
+        }
+        trimEntries(&ordered)
+        return ordered
+    }
+
+    private func extractAndConsolidateRecordLocked(for conversation: String, legacyHost: String?) -> [String] {
+        let matchingKeys = matchingStorageKeysLocked(for: conversation, legacyHost: legacyHost)
+        let merged = combinedEntryKeysLocked(for: conversation, legacyHost: legacyHost)
+        records.removeAll { matchingKeys.contains($0.conversation) }
+        return merged
     }
 
     private func loadIfNeededLocked() {
@@ -565,10 +638,26 @@ struct ChatTranscriptSearchOptions: Equatable, Sendable {
     }
 }
 
-struct ChatTranscriptSearchMatch: Equatable {
+struct ChatTranscriptSearchMatch: Equatable, Sendable {
     let entryID: ChatEntry.ID
     let matchCount: Int
     let preview: String
+    /// Exact item IDs inside this entry that actually matched the query.
+    /// For `.message(item)` this is `[item.id]`; for `.work(group)` only the individual
+    /// `ChatToolCall.id`s that matched are recorded.
+    let itemIDs: Set<String>
+
+    init(
+        entryID: ChatEntry.ID,
+        matchCount: Int,
+        preview: String,
+        itemIDs: Set<String> = []
+    ) {
+        self.entryID = entryID
+        self.matchCount = matchCount
+        self.preview = preview
+        self.itemIDs = itemIDs
+    }
 }
 
 enum ChatTranscriptSearcher {
@@ -591,7 +680,12 @@ enum ChatTranscriptSearcher {
             if checkCancellation && Task.isCancelled {
                 return []
             }
-            if let match = matchEntry(entry, needle: needle, options: options) {
+            if let match = matchEntry(
+                entry,
+                needle: needle,
+                options: options,
+                checkCancellation: checkCancellation
+            ) {
                 matches.append(match)
             }
         }
@@ -613,10 +707,12 @@ enum ChatTranscriptSearcher {
     private static func matchEntry(
         _ entry: ChatEntry,
         needle: String,
-        options: ChatTranscriptSearchOptions
+        options: ChatTranscriptSearchOptions,
+        checkCancellation: Bool
     ) -> ChatTranscriptSearchMatch? {
         var totalMatches = 0
         var firstPreview: String?
+        var matchedItemIDs = Set<String>()
 
         func scan(_ text: String) {
             guard !text.isEmpty else { return }
@@ -683,10 +779,20 @@ enum ChatTranscriptSearcher {
         case .message(let item):
             guard !item.isGlobalChatInstructions else { return nil }
             scanBlocks(item.blocks)
+            if totalMatches > 0 {
+                matchedItemIDs.insert(item.id)
+            }
         case .work(let group):
             guard options.includeTools else { return nil }
             for call in group.calls {
+                if checkCancellation && Task.isCancelled {
+                    return nil
+                }
+                let before = totalMatches
                 scanTool(call.tool)
+                if totalMatches > before {
+                    matchedItemIDs.insert(call.id)
+                }
             }
         }
 
@@ -694,7 +800,8 @@ enum ChatTranscriptSearcher {
         return ChatTranscriptSearchMatch(
             entryID: entry.id,
             matchCount: totalMatches,
-            preview: firstPreview ?? ""
+            preview: firstPreview ?? "",
+            itemIDs: matchedItemIDs
         )
     }
 
@@ -721,10 +828,17 @@ struct ChatTurnRail: View {
     static let minimumTurns = 3
     static let minimumViewportWidth: CGFloat = 400
     static let minimumViewportHeight: CGFloat = 200
+    static let railVerticalPadding: CGFloat = 12
+    static let compactTickHitHeight: CGFloat = 8
+    static let compactTickSpacing: CGFloat = 2
+    static let regularTickHitHeight: CGFloat = 11
+    static let regularTickSpacing: CGFloat = 3
+    static let defaultVerticalChromeInset: CGFloat = 98
 
     let stops: [ChatTurnStop]
     let activeStopID: ChatEntry.ID?
     let bookmarkedIDs: Set<ChatEntry.ID>
+    var availableHeight: CGFloat? = nil
     let onSelect: (ChatEntry.ID) -> Void
     let onToggleBookmark: (ChatEntry.ID) -> Void
 
@@ -734,10 +848,40 @@ struct ChatTurnRail: View {
     @State private var cardHovered = false
     @State private var hideTask: Task<Void, Never>?
 
-    static func shouldDisplay(stopCount: Int, viewportSize: CGSize) -> Bool {
+    static func maxVisibleStops(forAvailableHeight availableHeight: CGFloat) -> Int {
+        let usable = availableHeight - railVerticalPadding
+        guard usable >= compactTickHitHeight else { return 0 }
+        let fit = Int(floor((usable + compactTickSpacing) / (compactTickHitHeight + compactTickSpacing)))
+        return max(1, min(ChatTurnIndex.maxVisibleStops, fit))
+    }
+
+    static func tickMetrics(forStopCount count: Int, availableHeight: CGFloat?) -> (hitHeight: CGFloat, spacing: CGFloat) {
+        guard count > 0 else { return (regularTickHitHeight, regularTickSpacing) }
+        if count <= 14 {
+            let regularTotal = railVerticalPadding
+                + CGFloat(count) * regularTickHitHeight
+                + CGFloat(max(0, count - 1)) * regularTickSpacing
+            if availableHeight == nil || regularTotal <= (availableHeight ?? .greatestFiniteMagnitude) {
+                return (regularTickHitHeight, regularTickSpacing)
+            }
+        }
+        return (compactTickHitHeight, compactTickSpacing)
+    }
+
+    static func shouldDisplay(
+        stopCount: Int,
+        viewportSize: CGSize,
+        verticalChromeInset: CGFloat = defaultVerticalChromeInset
+    ) -> Bool {
         stopCount >= minimumTurns
             && viewportSize.width >= minimumViewportWidth
             && viewportSize.height >= minimumViewportHeight
+            && maxVisibleStops(forAvailableHeight: viewportSize.height - verticalChromeInset) >= minimumTurns
+    }
+
+    private var effectiveMaxVisibleStops: Int {
+        guard let availableHeight else { return ChatTurnIndex.maxVisibleStops }
+        return Self.maxVisibleStops(forAvailableHeight: availableHeight)
     }
 
     private var visibleStops: [ChatTurnStop] {
@@ -747,7 +891,7 @@ struct ChatTurnRail: View {
         }
         return ChatTurnIndex.sampleStops(
             stops,
-            limit: ChatTurnIndex.maxVisibleStops,
+            limit: effectiveMaxVisibleStops,
             prioritizing: pinned
         )
     }
@@ -763,8 +907,7 @@ struct ChatTurnRail: View {
 
     var body: some View {
         let sampled = visibleStops
-        let tickHitHeight: CGFloat = sampled.count > 14 ? 8 : 11
-        let tickSpacing: CGFloat = sampled.count > 14 ? 2 : 3
+        let metrics = Self.tickMetrics(forStopCount: sampled.count, availableHeight: availableHeight)
         let railShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
 
         HStack(alignment: .center, spacing: 6) {
@@ -773,9 +916,9 @@ struct ChatTurnRail: View {
                     .transition(.opacity)
             }
 
-            VStack(alignment: .trailing, spacing: tickSpacing) {
+            VStack(alignment: .trailing, spacing: metrics.spacing) {
                 ForEach(sampled) { stop in
-                    tickButton(for: stop, hitHeight: tickHitHeight)
+                    tickButton(for: stop, hitHeight: metrics.hitHeight)
                 }
             }
             .padding(.horizontal, 4)
