@@ -623,8 +623,9 @@ final class ChatTranscriptViewportTests: XCTestCase {
         defer { window.close() }
 
         try await waitForLayout(hosting, describing: "Expected idle premeasure fixture layout", every: .milliseconds(10)) {
-            guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
-            return scroll.documentView != nil && scroll.contentView.bounds.height > 0 && transcriptAtLatest(scroll)
+            guard let scroll = nativeView(NSScrollView.self, in: hosting),
+                  let document = scroll.documentView else { return false }
+            return document.bounds.height > 4_000 && scroll.contentView.bounds.height > 0 && transcriptAtLatest(scroll)
         }
         let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
         let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
@@ -645,8 +646,13 @@ final class ChatTranscriptViewportTests: XCTestCase {
         hosting.layoutSubtreeIfNeeded()
 
         let prewarmCountAtLiveScroll = recorder.prewarmedIDs.count
-        try await Task.sleep(for: .milliseconds(360))
-        hosting.layoutSubtreeIfNeeded()
+        // Hold the gesture past the 250ms idle debounce while mimicking a resting trackpad touch
+        // (zero-delta .changed events keep the gesture alive with zero velocity before .ended).
+        for _ in 0..<3 {
+            try await Task.sleep(for: .milliseconds(120))
+            try scrollTranscript(scrollView, .changed, vertical: 0)
+            hosting.layoutSubtreeIfNeeded()
+        }
 
         XCTAssertTrue(gesture.isActive)
         XCTAssertEqual(recorder.prewarmedIDs.count, prewarmCountAtLiveScroll,

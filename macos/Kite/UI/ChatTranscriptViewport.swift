@@ -879,12 +879,16 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                     }
                 }
 
+                if !insertions.isEmpty {
+                    changedHeights.formUnion(insertions)
+                }
+
                 if !changedHeights.isEmpty {
                     tableView.noteHeightOfRows(withIndexesChanged: changedHeights)
                 }
 
                 if !shouldFollow, let anchor, let newIndex = rowIndex(for: anchor.id) {
-                    restoreAnchor((row: newIndex, viewportY: anchor.viewportY))
+                    settleAnchor((row: newIndex, viewportY: anchor.viewportY))
                 }
             }
 
@@ -922,20 +926,30 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             }
 
             let shouldFollow = tracker.following && !tracker.isLiveScrolling
+            let insertedIndices: IndexSet
+            switch plan {
+            case .pureHead(let insertedCount):
+                insertedIndices = IndexSet(0..<insertedCount)
+            case .afterPreservedLeading(let insertedCount):
+                insertedIndices = IndexSet(1..<(1 + insertedCount))
+            case .replacingRemovedLeading(let insertedCount):
+                insertedIndices = IndexSet(0..<insertedCount)
+            }
+
             withImmediateLayout {
                 tableView.beginUpdates()
                 switch plan {
-                case .pureHead(let insertedCount):
-                    tableView.insertRows(at: IndexSet(0..<insertedCount), withAnimation: [])
-                case .afterPreservedLeading(let insertedCount):
-                    tableView.insertRows(at: IndexSet(1..<(1 + insertedCount)), withAnimation: [])
-                case .replacingRemovedLeading(let insertedCount):
+                case .pureHead:
+                    tableView.insertRows(at: insertedIndices, withAnimation: [])
+                case .afterPreservedLeading:
+                    tableView.insertRows(at: insertedIndices, withAnimation: [])
+                case .replacingRemovedLeading:
                     tableView.removeRows(at: IndexSet(integer: 0), withAnimation: [])
-                    tableView.insertRows(at: IndexSet(0..<insertedCount), withAnimation: [])
+                    tableView.insertRows(at: insertedIndices, withAnimation: [])
                 }
                 tableView.endUpdates()
 
-                var changedHeights = IndexSet()
+                var changedHeights = insertedIndices
 
                 @MainActor
                 func inspectSurvivingRow(oldIndex: Int, newIndex: Int, forceInsetCheck: Bool) {
@@ -989,7 +1003,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 }
 
                 if !shouldFollow, let anchor {
-                    restoreAnchor(anchor)
+                    settleAnchor(anchor)
                 }
             }
 
@@ -1123,7 +1137,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             withImmediateLayout {
                 tableView.noteHeightOfRows(withIndexesChanged: IndexSet(0..<rows.count))
                 if !shouldFollow, let anchor {
-                    restoreAnchor(anchor)
+                    settleAnchor(anchor)
                 }
             }
             if shouldFollow {
@@ -1475,6 +1489,21 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             if abs(constrained.origin.y - clip.bounds.minY) > 0.5 {
                 clip.scroll(to: constrained.origin)
                 scrollView.reflectScrolledClipView(clip)
+            }
+        }
+
+        private func settleAnchor(_ anchor: (row: Int, viewportY: CGFloat)) {
+            guard let scrollView, let tableView, anchor.row < rows.count else { return }
+            for _ in 0..<4 {
+                if hasPendingHeightRows {
+                    tableView.noteHeightOfRows(withIndexesChanged: takePendingHeightRows())
+                }
+                restoreAnchor(anchor)
+                tableView.layoutSubtreeIfNeeded()
+                let settledY = tableView.rect(ofRow: anchor.row).minY - scrollView.contentView.bounds.minY
+                if !hasPendingHeightRows && abs(settledY - anchor.viewportY) <= 0.5 {
+                    break
+                }
             }
         }
 
