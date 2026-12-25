@@ -49,8 +49,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -195,14 +197,12 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         val boardKey = if (isAntigravitySession) "${state?.selectedHost}/${currentSession?.id}" else null
         vm.resetSwarmContext(boardKey)
     }
-    var skillPicker by remember(state?.selectedHost, state?.selectedSession, state?.selectedAgent) { mutableStateOf(false) }
-    if (skillPicker && agent != null && state != null) SkillPicker(
-        draft = state.composer.skills,
-        enabled = !vm.sending && !vm.skillBusy && state.composer.ready,
-        select = { skill, selected -> vm.selectSkill(agent.id, skill.path, selected) },
-        refresh = { vm.refreshSkills(agent.id) },
-        dismiss = { skillPicker = false },
-    )
+    val skillMenu = remember(state?.selectedHost, state?.selectedSession, state?.selectedAgent) {
+        ComposerSkillSlashState()
+    }
+    var draftFieldValue by remember(state?.selectedHost, state?.selectedSession, state?.selectedAgent) {
+        mutableStateOf(TextFieldValue(vm.draft, TextRange(vm.draft.length)))
+    }
     var answerRequest by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(state?.selectedHost, state?.selectedSession, state?.question?.id) { if (answerRequest != state?.question?.id) answerRequest = null }
     var arrows by remember { mutableStateOf(false) }
@@ -213,6 +213,53 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val editDraft = !initializingSession || vm.canEditStartingDraft(
         state?.selectedHost, currentSession?.id, currentSession?.provider
     )
+    val visibleDraftText = if (editDraft) vm.draft else ""
+    if (draftFieldValue.text != visibleDraftText) {
+        draftFieldValue = TextFieldValue(visibleDraftText, TextRange(visibleDraftText.length))
+    }
+    val canUseSkills = editDraft &&
+        !initializingSession &&
+        agent != null &&
+        providerInfo?.skills == true &&
+        state?.connection == ConnectionStatus.CONNECTED &&
+        state.composer.ready
+    val activeSlashTrigger = skillMenu.activeSlashTrigger(draftFieldValue, canUseSkills)
+    val skillMenuOpen = skillMenu.isOpen(draftFieldValue, canUseSkills)
+    val skillDraft = state?.composer?.skills
+    val skillMenuQuery = activeSlashTrigger?.query.orEmpty()
+    val filteredSkills = remember(skillDraft?.available, skillMenuQuery) {
+        filterSkills(skillDraft?.available.orEmpty(), skillMenuQuery)
+    }
+    val selectedSkillPaths = remember(skillDraft?.selected) {
+        skillDraft?.selected.orEmpty().map { it.path }.toSet()
+    }
+    val skillsInteractive = canUseSkills && !vm.sending && !vm.skillBusy
+    LaunchedEffect(skillMenuOpen, agent?.id) {
+        if (skillMenuOpen && agent != null && skillDraft != null &&
+            (!skillDraft.loaded || skillDraft.details.isNotBlank()) && !skillDraft.loading
+        ) {
+            vm.refreshSkills(agent.id)
+        }
+    }
+    fun updateDraftField(next: TextFieldValue) {
+        draftFieldValue = next
+        skillMenu.syncDraft(next)
+        if (vm.draft != next.text) vm.draft = next.text
+    }
+    fun pickSkillFromMenu(skill: ChatSkillInfo) {
+        val id = agent?.id ?: return
+        skillMenu.pick(
+            skill = skill,
+            fieldValue = draftFieldValue,
+            canUseSkills = canUseSkills,
+            selectedPaths = selectedSkillPaths,
+            onDraftChange = { cleaned ->
+                draftFieldValue = cleaned
+                if (vm.draft != cleaned.text) vm.draft = cleaned.text
+            },
+            onSelectSkill = { picked, selected -> vm.selectSkill(id, picked.path, selected) },
+        )
+    }
     val initializationFailed = vm.sessionStartup == SessionStartupPhase.FAILED
     val showInitialization = (initializingSession || initializationFailed) && (vm.creatingAgent || entries.isEmpty())
     val conversationContext=timeline.context
@@ -358,6 +405,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         }
     }
     BackHandler(enabled = drawerActive) { scope.launch { drawer.close() } }
+    BackHandler(enabled = skillMenuOpen) { skillMenu.dismiss(draftFieldValue) }
     ModalNavigationDrawer(drawerState = drawer, scrimColor = if (hideChrome) Color.Transparent else DrawerDefaults.scrimColor, gesturesEnabled = drawerActive, drawerContent = {
         ModalDrawerSheet(drawerState = drawer, modifier = Modifier.width(310.dp), drawerContainerColor = KiteColors.Surface) {
             SessionDrawer(vm, state, close = { scope.launch { drawer.close() } }, open = { host, id -> vm.openSession(id, host); scope.launch { drawer.close() } }, create = { showNewSession(); scope.launch { drawer.close() } }, manageHosts = { vm.openHostManager(); scope.launch { drawer.close() } },
@@ -548,7 +596,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         }
                     }
                 }
-                ChatViewport(chatScroll,conversationContext,{followTail && !touchingHistory && !vm.inPip && !vm.pipTransition},Modifier.weight(1f).fillMaxWidth().background(KiteColors.Background)){
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                ChatViewport(chatScroll,conversationContext,{followTail && !touchingHistory && !vm.inPip && !vm.pipTransition},Modifier.fillMaxSize().background(KiteColors.Background)){
                 if (showInitialization) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
                     val details = state?.failure?.takeIf { it.kind == FailureKind.AGENT_START }?.details
                         ?: state?.composer?.details
@@ -662,6 +711,21 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 if(!followTail&&latestVisible&&entries.isNotEmpty())LatestMessageButton(::jumpToLatest,Modifier.align(Alignment.BottomEnd).padding(8.dp))
                 }
                 }
+                if (skillMenuOpen && agent != null && skillDraft != null) {
+                    SkillSlashMenuScrim(onDismiss = { skillMenu.dismiss(draftFieldValue) })
+                    SkillSlashMenu(
+                        draft = skillDraft,
+                        query = skillMenuQuery,
+                        highlightedIndex = skillMenu.highlightedIndex(filteredSkills),
+                        highlightScrollToken = skillMenu.highlightScrollToken,
+                        enabled = skillsInteractive,
+                        onPick = ::pickSkillFromMenu,
+                        onRefresh = { vm.refreshSkills(agent.id) },
+                        onDismiss = { skillMenu.dismiss(draftFieldValue) },
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+                }
+                }
                 Column(Modifier.fillMaxWidth().onSizeChanged{footerHeight=with(density){it.height.toDp()}}){
                 if (!initializingSession && !showInitialization && currentSession != null && (currentSession.archived || agent == null)) {
                     Row(Modifier.fillMaxWidth().background(Paper).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -692,10 +756,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     else if(composeReason==R.string.composer_backend_unavailable)TextButton(onClick={vm.engine.command{vm.engine.core.reloadComposer()}}){Text(stringResource(R.string.retry))}
                 }
                 AttachmentDrafts(vm, state?.composer?.uploads.orEmpty(), onExternalActivityChanged = updatePip, inspect = ::pauseHistory)
-                SkillDrafts(state?.composer?.skills?.selected.orEmpty(), !vm.sending && !vm.skillBusy) { skill ->
-                    agent?.id?.let { vm.selectSkill(it, skill.path, false) }
-                }
-                Row(Modifier.widthIn(max=680.dp).fillMaxWidth().align(Alignment.CenterHorizontally).padding(horizontal=10.dp,vertical=6.dp).padding(bottom=6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.widthIn(max=680.dp).fillMaxWidth().align(Alignment.CenterHorizontally).padding(horizontal=10.dp,vertical=6.dp).padding(bottom=6.dp), verticalAlignment = Alignment.Bottom) {
                     if (providerInfo?.skills == true || providerInfo?.attachments == true) Box {
                         var plus by remember { mutableStateOf(false) }
                         IconButton(onClick = { plus = true }, enabled = !initializingSession, modifier = Modifier.semantics { contentDescription = addDescription }) { ProductIcon(Mark.Plus) }
@@ -704,7 +765,11 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                                 text = { Text(stringResource(R.string.skills_title)) },
                                 leadingIcon = { ProductIcon(Mark.Skill) },
                                 enabled = providerInfo?.skills == true && state?.composer?.ready == true && !vm.sending,
-                                onClick = { plus = false; skillPicker = true; agent?.id?.let(vm::refreshSkills) },
+                                onClick = {
+                                    plus = false
+                                    skillMenu.openManual()
+                                    agent?.id?.let(vm::refreshSkills)
+                                },
                             )
                             if (providerInfo?.attachments == true) buildList {
                                 val modalities = state?.composer?.models?.find { it.model == state.composer.model }?.modalities.orEmpty()
@@ -718,7 +783,28 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     }
                     val modelSettingsLabel = stringResource(R.string.model_and_effort_settings)
                     if (providerInfo?.models == true) IconButton(onClick={modelSettings=true;vm.refreshUsage()},enabled=!initializingSession&&providerInfo?.models==true,modifier=Modifier.size(48.dp).semantics{contentDescription=modelSettingsLabel}){ProductIcon(Mark.Settings,modifier=Modifier.size(19.dp))}
-                    ChatDraftField(if(editDraft) vm.draft else "",{vm.draft=it},Modifier.weight(1f),onFocus={vm.hideTouchpad();videoReference.value?.closeRemoteKeyboard(false);vm.releaseModifiers()},enabled=editDraft)
+                    ChatDraftField(
+                        value = draftFieldValue,
+                        onValueChange = ::updateDraftField,
+                        modifier = Modifier.weight(1f),
+                        onFocus = { vm.hideTouchpad(); videoReference.value?.closeRemoteKeyboard(false); vm.releaseModifiers() },
+                        enabled = editDraft,
+                        selectedSkills = skillDraft?.selected.orEmpty(),
+                        skillsEnabled = skillsInteractive,
+                        onRemoveSkill = { skill -> agent?.id?.let { vm.selectSkill(it, skill.path, false) } },
+                        onPreviewKey = { event ->
+                            skillMenu.handlePreviewKey(
+                                event = event,
+                                fieldValue = draftFieldValue,
+                                canUseSkills = canUseSkills,
+                                matches = filteredSkills,
+                                selectedSkills = skillDraft?.selected.orEmpty(),
+                                skillsEnabled = skillsInteractive,
+                                onPick = ::pickSkillFromMenu,
+                                onRemoveSkill = { skill -> agent?.id?.let { vm.selectSkill(it, skill.path, false) } },
+                            )
+                        },
+                    )
                     ComposerActionButton(
                         working = vm.sessionStartup == SessionStartupPhase.READY && if (providerInfo?.managedChat == true) state?.responsePhase in listOf(ResponsePhase.SENDING, ResponsePhase.THINKING, ResponsePhase.TOOL, ResponsePhase.RESPONDING, ResponsePhase.WAITING) else agent?.status in listOf("working", "blocked"),
                         hasInput = !vm.creatingAgent && (vm.draft.isNotBlank() || !state?.composer?.uploads.isNullOrEmpty() || !state?.composer?.skills?.selected.isNullOrEmpty()),
@@ -726,7 +812,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         canInterrupt = !vm.submissionLocked && agent != null && state?.agentPause == AgentPauseStatus.RUNNING && (providerInfo?.managedChat == true || providerInfo?.terminal == true),
                         sending = vm.sending,
                         interrupting = vm.interrupting,
-                        onSend = { agent?.id?.let(vm::sendPrompt) },
+                        onSend = { skillMenu.close(); agent?.id?.let(vm::sendPrompt) },
                         onInterrupt = { agent?.id?.let(vm::interruptAgent) },
                     )
                 }

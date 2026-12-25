@@ -19,7 +19,7 @@ internal sealed class MainWindow : Window
     private readonly DispatcherTimer timer, clipboardTimer;
     private JsonElement state;
     private bool rendering, refreshing, clipboardBusy, closing;
-    private string context = "", hostSignature = "", sessionSignature = "", interactionSignature = "", modelSignature = "";
+    private string context = "", hostSignature = "", sessionSignature = "", interactionSignature = "", modelSignature = "", selectedSkillsSignature = "", skillMenuSignature = "";
     private readonly Dictionary<string, string> drafts = [];
     private readonly HashSet<string> sending = [];
     private readonly ConversationMirror conversation = new();
@@ -27,7 +27,21 @@ internal sealed class MainWindow : Window
     private readonly ListBox hosts = new(), sessions = new(), chat = new();
     private readonly TextBlock title = Ui.Label("欢迎使用 Kite", 22), status = Ui.Label("添加主机，开始远程工作。", 12, Ui.Muted), sessionMetaLine = Ui.Label("", 11, Ui.Accent), history = Ui.Label("", 12, Ui.Muted);
     private readonly TextBox sessionSearch = new() { ToolTip = "跨主机搜索会话", Margin = new Thickness(0, 4, 0, 4) };
-    private readonly TextBox draft = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 80, MaxHeight = 220, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+    private readonly TextBox draft = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 64, MaxHeight = 200, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(4) };
+    private readonly WrapPanel selectedSkillsWrap = new() { Margin = new Thickness(2, 2, 2, 4) };
+    private readonly ScrollViewer selectedSkillsScroll = new() { MaxHeight = 76, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false, Visibility = Visibility.Collapsed };
+    private readonly Border draftContainer = new() { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(6, 4, 6, 4) };
+    private readonly Popup skillPopup = new() { Placement = PlacementMode.Top, VerticalOffset = -4, AllowsTransparency = true, StaysOpen = true, Focusable = false };
+    private readonly Border skillPopupBorder = new() { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(12), Focusable = false };
+    private readonly TextBlock skillMenuTitle = new() { FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly TextBlock skillMenuStatus = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 8, 12, 8), Visibility = Visibility.Collapsed };
+    private readonly ListBox skillMenuList = new() { MaxHeight = 240, Focusable = false, BorderThickness = new Thickness(0), Background = Brushes.Transparent, Padding = new Thickness(4) };
+    private bool manualSkillMenuOpen, imeComposing, skillBusy;
+    private int? dismissedSlashStart;
+    private string? highlightedSkillPath;
+    private IReadOnlyList<SkillItem> visibleSkillMatches = Array.Empty<SkillItem>();
+    private readonly List<Border> skillRowBorders = [];
+    private readonly List<Border> skillRowIndicators = [];
     private readonly ComboBox models = new() { MinWidth = 150, MaxWidth = 250, DisplayMemberPath = "Label", SelectedValuePath = "Id" }, efforts = new() { MinWidth = 85, Margin = new Thickness(6, 0, 6, 0) };
     private readonly StackPanel interactions = new(), uploadPanel = new();
     private readonly CheckBox archived = new() { Content = "显示归档", Foreground = Ui.Muted, Margin = new Thickness(0, 10, 0, 4) };
@@ -38,12 +52,13 @@ internal sealed class MainWindow : Window
     private readonly Border desktopPanel = new() { Background = Brushes.Black, Visibility = Visibility.Collapsed };
     private readonly Grid desktopRoot = new();
     private static readonly Brush AmberBrush = Ui.Brush("#F59E0B"), InboxPendingBg = Ui.Brush("#92400E"), InboxUnreadBg = Ui.Brush("#155E75"), DefaultButtonBg = Ui.Brush("#293649"), DesktopContextBg = Ui.Brush("#141C29"), PendingCardBg = Ui.Brush("#3B2A14"), UnreadCardBg = Ui.Brush("#1B2A3D");
+    private static readonly Brush SkillSurfaceBrush = Ui.Brush("#141F2F"), SkillFieldBrush = Ui.Brush("#1D2D43"), SkillSelectedBrush = Ui.Brush("#203B5B"), SkillTextBrush = Ui.Brush("#E9EFF8"), SkillMutedBrush = Ui.Brush("#A5B6CB"), SkillLinkBrush = Ui.Brush("#92C6FF"), SkillLineBrush = Ui.Brush("#2B3B50"), SkillOutlineBrush = Ui.Brush("#41526B"), SkillFocusBrush = Ui.Brush("#7FB6ED"), SkillErrorBrush = Ui.Brush("#FF908E");
     private readonly TextBlock desktopStatus = Ui.Label("只看", 12, Ui.Muted);
     private readonly TextBlock desktopAgentStatus = Ui.Label(Strings.DesktopStatusIdle, 12, Ui.Accent);
     private readonly TextBlock desktopAgentTitle = Ui.Label(Strings.ActiveSessionNone, 12, Ui.Foreground);
     private readonly CheckBox clipboard = new() { Content = "共享文本剪贴板", Foreground = Ui.Muted, Margin = new Thickness(8, 8, 0, 4) }, mute = new() { Content = "静音", Foreground = Ui.Muted, Margin = new Thickness(8, 8, 0, 4) };
     private Window? fullscreen;
-    private Button send = null!, connect = null!, operate = null!, pair = null!, inboxButton = null!, handoffButton = null!, sessionHandoffButton = null!;
+    private Button send = null!, connect = null!, operate = null!, pair = null!, inboxButton = null!, handoffButton = null!, sessionHandoffButton = null!, skillsButton = null!, skillRefreshButton = null!;
     private long lastNotificationRevision = -1;
     private IReadOnlyList<InboxNotice> cachedNotices = Array.Empty<InboxNotice>();
     private readonly List<string> handoffTempFiles = [];
@@ -74,7 +89,19 @@ internal sealed class MainWindow : Window
         timer = new DispatcherTimer(TimeSpan.FromMilliseconds(150), DispatcherPriority.Background, async (_, _) => await Refresh(), Dispatcher);
         clipboardTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, async (_, _) => await SynchronizeClipboard(), Dispatcher);
         Loaded += async (_, _) => await Initialize();
-        Deactivated += (_, _) => LoseInput();
+        Deactivated += (_, _) => { LoseInput(); CloseSkillMenu(); };
+        LocationChanged += (_, _) => { if (skillPopup.IsOpen) DismissSkillMenu(); };
+        SizeChanged += (_, _) => { if (skillPopup.IsOpen) skillPopupBorder.Width = Math.Max(320, draftContainer.ActualWidth); };
+        PreviewMouseDown += (_, e) =>
+        {
+            if (!skillPopup.IsOpen) return;
+            if (e.OriginalSource is DependencyObject source &&
+                (IsDescendantOf(source, draftContainer) || IsDescendantOf(source, skillPopupBorder) || IsDescendantOf(source, skillsButton)))
+            {
+                return;
+            }
+            DismissSkillMenu();
+        };
         Activated += async (_, _) =>
         {
             if (client is not null)
@@ -142,13 +169,83 @@ internal sealed class MainWindow : Window
         DockPanel.SetDock(header, Dock.Top); workspace.Children.Add(header);
         var composer = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
         composer.Children.Add(interactions); composer.Children.Add(uploadPanel);
-        composer.Children.Add(Ui.Row(models, efforts, Ui.Button("设置", ComposerSettings), Ui.Button("附件", Upload), Ui.Button("Skills", Skills)));
-        composer.Children.Add(draft);
+        skillsButton = Ui.Button("Skills", Skills);
+        composer.Children.Add(Ui.Row(models, efforts, Ui.Button("设置", ComposerSettings), Ui.Button("附件", Upload), skillsButton));
+        BuildDraftInputBox();
+        BuildSkillPopup();
+        composer.Children.Add(draftContainer);
         send = Ui.Button("发送  Ctrl+Enter", Send);
         composer.Children.Add(Ui.Row(send, Ui.Button("中断", async () => await Core.Call(new { op = "interrupt_agent", host_id = HostId, agent_id = AgentId })), Ui.Button("暂停 / 继续 Agent", async () => await Core.Call(new { op = "set_agent_paused", host_id = HostId, agent_id = AgentId, paused = state.Text("agent_pause") != "Paused" })), Ui.Button("更早消息", LoadOlderHistory), Ui.Button("重试历史", async () => await Core.Call(new { op = "retry_history" }))));
         composer.Children.Add(history); DockPanel.SetDock(composer, Dock.Bottom); workspace.Children.Add(composer);
-        draft.TextChanged += (_, _) => { if (!rendering) drafts[context] = draft.Text; };
-        draft.PreviewKeyDown += async (_, e) => { if (e.Key == Key.Enter && Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) { e.Handled = true; await SendGuarded(); } };
+        TextCompositionManager.AddPreviewTextInputStartHandler(draft, (_, e) => imeComposing = !string.IsNullOrEmpty(e.TextComposition.CompositionText));
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(draft, (_, e) => imeComposing = !string.IsNullOrEmpty(e.TextComposition.CompositionText));
+        TextCompositionManager.AddPreviewTextInputHandler(draft, (_, _) => imeComposing = false);
+        draft.TextChanged += (_, _) =>
+        {
+            if (rendering) return;
+            drafts[context] = draft.Text;
+            if (!imeComposing) UpdateSkillMenuFromEditor();
+        };
+        draft.SelectionChanged += (_, _) =>
+        {
+            if (!rendering && !imeComposing) UpdateSkillMenuFromEditor();
+        };
+        draft.PreviewKeyDown += async (_, e) =>
+        {
+            if (e.Key == Key.Enter && Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
+            {
+                CloseSkillMenu();
+                e.Handled = true;
+                await SendGuarded();
+                return;
+            }
+            if (imeComposing) return;
+            if (skillPopup.IsOpen)
+            {
+                if (e.Key == Key.Escape)
+                {
+                    DismissSkillMenu();
+                    e.Handled = true;
+                    return;
+                }
+                if (Keyboard.Modifiers == ModifierKeys.None)
+                {
+                    if (e.Key == Key.Down)
+                    {
+                        MoveSkillHighlight(1);
+                        e.Handled = true;
+                        return;
+                    }
+                    if (e.Key == Key.Up)
+                    {
+                        MoveSkillHighlight(-1);
+                        e.Handled = true;
+                        return;
+                    }
+                    if ((e.Key == Key.Enter || e.Key == Key.Tab) && !e.IsRepeat)
+                    {
+                        int idx = HighlightedSkillIndex();
+                        if (idx >= 0 && idx < visibleSkillMatches.Count)
+                        {
+                            e.Handled = true;
+                            await PickSkillAsync(visibleSkillMatches[idx]);
+                            return;
+                        }
+                    }
+                }
+                return;
+            }
+            if (e.Key == Key.Back && Keyboard.Modifiers == ModifierKeys.None && !e.IsRepeat &&
+                draft.SelectionLength == 0 && draft.CaretIndex == 0 && CanChooseSkills())
+            {
+                var selected = SelectedSkills();
+                if (selected.Count > 0)
+                {
+                    e.Handled = true;
+                    await SelectSkillAsync(selected[^1].Path, selected: false);
+                }
+            }
+        };
         models.SelectionChanged += async (_, _) => { if (rendering) return; UpdateEfforts(); await SetModel(); };
         efforts.SelectionChanged += async (_, _) => { if (!rendering) await SetModel(); };
         var body = new Grid(); body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -270,7 +367,7 @@ internal sealed class MainWindow : Window
         try
         {
             string nextContext = state.Text("conversation_context");
-            if (context != nextContext) { drafts[context] = draft.Text; context = nextContext; draft.Text = drafts.GetValueOrDefault(context, ""); messages.Clear(); }
+            if (context != nextContext) { CloseSkillMenu(); imeComposing = false; drafts[context] = draft.Text; context = nextContext; draft.Text = drafts.GetValueOrDefault(context, ""); messages.Clear(); }
             var host = state.Array("hosts").FirstOrDefault(h => h.Text("id") == HostId);
             title.Text = HostId.Length > 0 ? $"{host.Text("username")}@{host.Text("host")}" : "欢迎使用 Kite";
             string connection = state.Text("connection");
@@ -561,6 +658,17 @@ internal sealed class MainWindow : Window
             string id = upload.Field("file").Text("id"), host = HostId, agent = AgentId;
             uploadPanel.Children.Add(Ui.Button((upload.Flag("failed") ? "上传失败 · " : upload.Flag("ready") ? "✓ " : "上传中 · ") + upload.Field("file").Text("name") + "  ×", async () => await Core.Call(new { op = "remove_attachment", host_id = host, agent_id = agent, upload_id = id })));
         }
+        bool canChoose = CanChooseSkills();
+        skillsButton.IsEnabled = canChoose;
+        RenderSelectedSkillChips(canChoose);
+        if (!canChoose && skillPopup.IsOpen)
+        {
+            CloseSkillMenu();
+        }
+        else if (skillPopup.IsOpen)
+        {
+            RenderSkillMenu();
+        }
     }
     private void UpdateEfforts()
     {
@@ -648,6 +756,7 @@ internal sealed class MainWindow : Window
     private async Task SendGuarded() { try { await Send(); } catch (Exception error) { status.Text = error.Message; } }
     private async Task Send()
     {
+        CloseSkillMenu();
         string host = HostId, agent = AgentId, origin = context, text = draft.Text;
         if (agent.Length == 0 || (!state.Field("composer").Array("uploads").Any() && string.IsNullOrWhiteSpace(text) && !state.Field("composer").Field("skills").Array("selected").Any())) return;
         if (!sending.Add(origin)) return;
@@ -1308,16 +1417,466 @@ internal sealed class MainWindow : Window
         if (mins > 0 && mins % 60 == 0) return $"{mins / 60}小时";
         return $"{mins}分钟";
     }
+    private void BuildDraftInputBox()
+    {
+        draftContainer.Background = SkillFieldBrush;
+        draftContainer.BorderBrush = SkillOutlineBrush;
+        selectedSkillsScroll.Content = selectedSkillsWrap;
+        var inner = new StackPanel();
+        inner.Children.Add(selectedSkillsScroll);
+        inner.Children.Add(draft);
+        draftContainer.Child = inner;
+        draft.GotKeyboardFocus += (_, _) => draftContainer.BorderBrush = SkillFocusBrush;
+        draft.LostKeyboardFocus += (_, _) =>
+        {
+            imeComposing = false;
+            draftContainer.BorderBrush = SkillOutlineBrush;
+        };
+        draftContainer.MouseLeftButtonDown += (_, _) => draft.Focus();
+        draftContainer.SizeChanged += (_, _) =>
+        {
+            if (skillPopup.IsOpen) skillPopupBorder.Width = Math.Max(320, draftContainer.ActualWidth);
+        };
+    }
+    private void BuildSkillPopup()
+    {
+        skillPopupBorder.Background = SkillSurfaceBrush;
+        skillPopupBorder.BorderBrush = SkillOutlineBrush;
+        skillMenuTitle.Foreground = SkillTextBrush;
+        skillMenuStatus.Foreground = SkillMutedBrush;
+        ScrollViewer.SetHorizontalScrollBarVisibility(skillMenuList, ScrollBarVisibility.Disabled);
+        ScrollViewer.SetVerticalScrollBarVisibility(skillMenuList, ScrollBarVisibility.Auto);
+        skillMenuList.ItemContainerStyle = new Style(typeof(ListBoxItem))
+        {
+            Setters =
+            {
+                new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch),
+                new Setter(Control.PaddingProperty, new Thickness(0)),
+                new Setter(FrameworkElement.MarginProperty, new Thickness(0, 1, 0, 1)),
+                new Setter(UIElement.FocusableProperty, false),
+            },
+        };
+
+        var header = new DockPanel { Margin = new Thickness(10, 6, 6, 6) };
+        var closeBtn = new Button
+        {
+            Content = "×",
+            ToolTip = Strings.SkillsClose,
+            Focusable = false,
+            Padding = new Thickness(6, 2, 6, 2),
+            Margin = new Thickness(4, 0, 0, 0),
+            Background = Brushes.Transparent,
+            Foreground = SkillMutedBrush,
+        };
+        closeBtn.Click += (_, _) => DismissSkillMenu();
+        DockPanel.SetDock(closeBtn, Dock.Right);
+        header.Children.Add(closeBtn);
+
+        skillRefreshButton = new Button
+        {
+            Content = Strings.SkillsRefresh,
+            Focusable = false,
+            Padding = new Thickness(8, 2, 8, 2),
+            Margin = new Thickness(4, 0, 0, 0),
+            Background = Brushes.Transparent,
+            Foreground = SkillLinkBrush,
+        };
+        skillRefreshButton.Click += async (_, _) => await RefreshSkillsAsync();
+        DockPanel.SetDock(skillRefreshButton, Dock.Right);
+        header.Children.Add(skillRefreshButton);
+        header.Children.Add(skillMenuTitle);
+
+        var body = new StackPanel();
+        body.Children.Add(header);
+        body.Children.Add(new Border { Height = 1, Background = SkillLineBrush });
+        body.Children.Add(skillMenuStatus);
+        body.Children.Add(skillMenuList);
+        skillPopupBorder.Child = body;
+        skillPopup.PlacementTarget = draftContainer;
+        skillPopup.Child = skillPopupBorder;
+    }
+    private static bool IsDescendantOf(DependencyObject? source, DependencyObject ancestor)
+    {
+        var current = source;
+        while (current is not null)
+        {
+            if (ReferenceEquals(current, ancestor)) return true;
+            current = current is Visual || current is System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(current)
+                : LogicalTreeHelper.GetParent(current);
+        }
+        return false;
+    }
+    private bool CanChooseSkills()
+    {
+        if (state.ValueKind != JsonValueKind.Object) return false;
+        if (state.Text("connection") != "Connected" || AgentId.Length == 0) return false;
+        if (!state.Field("composer").Flag("ready")) return false;
+        var activeAgent = state.Array("agents").FirstOrDefault(a => a.Text("id") == AgentId);
+        string providerId = activeAgent.ValueKind == JsonValueKind.Object ? activeAgent.Text("agent") : "";
+        if (providerId.Length == 0) return false;
+        var provider = state.Array("providers").FirstOrDefault(p => p.Text("id") == providerId);
+        return provider.ValueKind == JsonValueKind.Object && provider.Flag("skills");
+    }
+    private List<SkillItem> AvailableSkills() =>
+        state.ValueKind == JsonValueKind.Object
+            ? state.Field("composer").Field("skills").Array("available").Select(SkillItem.FromJson).ToList()
+            : [];
+    private List<SkillItem> SelectedSkills() =>
+        state.ValueKind == JsonValueKind.Object
+            ? state.Field("composer").Field("skills").Array("selected").Select(SkillItem.FromJson).ToList()
+            : [];
+    private SlashSkillTrigger? ActiveSlashTrigger()
+    {
+        if (!CanChooseSkills()) return null;
+        var raw = SkillSlashHelper.FindTrigger(draft.Text, draft.SelectionStart, draft.SelectionStart + draft.SelectionLength);
+        if (raw is null || dismissedSlashStart == raw.Start) return null;
+        return raw;
+    }
+    private void UpdateSkillMenuFromEditor()
+    {
+        var raw = SkillSlashHelper.FindTrigger(draft.Text, draft.SelectionStart, draft.SelectionStart + draft.SelectionLength);
+        if (raw is null || raw.Start != dismissedSlashStart)
+        {
+            dismissedSlashStart = null;
+        }
+        bool canChoose = CanChooseSkills();
+        bool shouldOpen = canChoose && (manualSkillMenuOpen || (raw is not null && dismissedSlashStart != raw.Start));
+        if (!shouldOpen)
+        {
+            if (skillPopup.IsOpen) skillPopup.IsOpen = false;
+            return;
+        }
+        bool opening = !skillPopup.IsOpen;
+        skillPopupBorder.Width = Math.Max(320, draftContainer.ActualWidth);
+        skillPopup.IsOpen = true;
+        RenderSkillMenu();
+        if (opening)
+        {
+            var skills = state.Field("composer").Field("skills");
+            if ((!skills.Flag("loaded") || skills.Text("details").Length > 0) && !skills.Flag("loading"))
+            {
+                _ = RefreshSkillsAsync();
+            }
+        }
+    }
+    private void DismissSkillMenu()
+    {
+        var raw = SkillSlashHelper.FindTrigger(draft.Text, draft.SelectionStart, draft.SelectionStart + draft.SelectionLength);
+        if (raw is not null) dismissedSlashStart = raw.Start;
+        manualSkillMenuOpen = false;
+        skillPopup.IsOpen = false;
+    }
+    private void CloseSkillMenu()
+    {
+        manualSkillMenuOpen = false;
+        dismissedSlashStart = null;
+        highlightedSkillPath = null;
+        skillMenuSignature = "";
+        skillPopup.IsOpen = false;
+    }
+    private int HighlightedSkillIndex()
+    {
+        if (visibleSkillMatches.Count == 0) return -1;
+        if (!string.IsNullOrEmpty(highlightedSkillPath))
+        {
+            for (int i = 0; i < visibleSkillMatches.Count; i++)
+            {
+                if (visibleSkillMatches[i].Path == highlightedSkillPath) return i;
+            }
+        }
+        return 0;
+    }
+    private void MoveSkillHighlight(int delta)
+    {
+        if (visibleSkillMatches.Count == 0) return;
+        int next = SkillSlashHelper.StepIndex(HighlightedSkillIndex(), visibleSkillMatches.Count, delta);
+        if (next < 0 || next >= visibleSkillMatches.Count) return;
+        highlightedSkillPath = visibleSkillMatches[next].Path;
+        ApplySkillRowHighlights(next);
+        if (next < skillMenuList.Items.Count)
+        {
+            skillMenuList.ScrollIntoView(skillMenuList.Items[next]);
+        }
+    }
+    private void ApplySkillRowHighlights(int activeIndex)
+    {
+        for (int i = 0; i < skillRowBorders.Count; i++)
+        {
+            bool highlighted = i == activeIndex;
+            skillRowBorders[i].Background = highlighted ? SkillSelectedBrush : Brushes.Transparent;
+            skillRowIndicators[i].Background = highlighted ? SkillFocusBrush : Brushes.Transparent;
+        }
+    }
+    private void RenderSelectedSkillChips(bool canChoose)
+    {
+        var selected = SelectedSkills();
+        string sig = canChoose + "|" + string.Join("|", selected.Select(s => s.Path + ":" + s.PresentationName));
+        if (sig == selectedSkillsSignature) return;
+        selectedSkillsSignature = sig;
+        selectedSkillsWrap.Children.Clear();
+        if (selected.Count == 0)
+        {
+            selectedSkillsScroll.Visibility = Visibility.Collapsed;
+            return;
+        }
+        selectedSkillsScroll.Visibility = Visibility.Visible;
+        foreach (var skill in selected)
+        {
+            var chipContent = new StackPanel { Orientation = Orientation.Horizontal };
+            chipContent.Children.Add(new TextBlock
+            {
+                Text = "✦ ",
+                Foreground = SkillLinkBrush,
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            chipContent.Children.Add(new TextBlock
+            {
+                Text = skill.PresentationName,
+                Foreground = SkillTextBrush,
+                FontSize = 12,
+                FontWeight = FontWeights.Medium,
+                MaxWidth = 180,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            chipContent.Children.Add(new TextBlock
+            {
+                Text = "  ×",
+                Foreground = SkillMutedBrush,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            bool chipInteractive = canChoose && !skillBusy;
+            var chip = new Border
+            {
+                Child = chipContent,
+                Background = SkillSelectedBrush,
+                BorderBrush = SkillLinkBrush,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(8, 3, 8, 3),
+                Margin = new Thickness(0, 0, 6, 4),
+                Opacity = chipInteractive ? 1.0 : 0.5,
+                Cursor = chipInteractive ? Cursors.Hand : Cursors.Arrow,
+                Focusable = false,
+                ToolTip = Strings.SkillsRemoveTooltip(skill.PresentationName),
+            };
+            string path = skill.Path;
+            chip.PreviewMouseLeftButtonDown += async (_, e) =>
+            {
+                if (!CanChooseSkills() || skillBusy) return;
+                e.Handled = true;
+                await SelectSkillAsync(path, selected: false);
+                draft.Focus();
+            };
+            selectedSkillsWrap.Children.Add(chip);
+        }
+    }
+    private void RenderSkillMenu()
+    {
+        var skillsNode = state.Field("composer").Field("skills");
+        bool loading = skillsNode.Flag("loading");
+        bool loaded = skillsNode.Flag("loaded");
+        string details = skillsNode.Text("details");
+        var trigger = ActiveSlashTrigger();
+        string query = trigger?.Query ?? "";
+        var available = AvailableSkills();
+        var selectedPaths = SelectedSkills().Select(s => s.Path).ToHashSet();
+        var matches = SkillSlashHelper.FilterSkills(available, query);
+        visibleSkillMatches = matches;
+
+        skillMenuTitle.Text = string.IsNullOrEmpty(query) ? Strings.SkillsTitle : "/" + query;
+        skillRefreshButton.IsEnabled = CanChooseSkills() && !loading;
+
+        if (loading && available.Count == 0)
+        {
+            skillMenuStatus.Text = Strings.SkillsLoading;
+            skillMenuStatus.Foreground = SkillMutedBrush;
+            skillMenuStatus.Visibility = Visibility.Visible;
+        }
+        else if (details.Length > 0)
+        {
+            skillMenuStatus.Text = loaded ? Strings.SkillsPartialError : Strings.SkillsLoadError;
+            skillMenuStatus.Foreground = SkillErrorBrush;
+            skillMenuStatus.Visibility = Visibility.Visible;
+        }
+        else if (!loading && loaded && matches.Count == 0)
+        {
+            skillMenuStatus.Text = string.IsNullOrEmpty(query) ? Strings.SkillsEmpty : Strings.SkillsNoMatch;
+            skillMenuStatus.Foreground = SkillMutedBrush;
+            skillMenuStatus.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            skillMenuStatus.Visibility = Visibility.Collapsed;
+        }
+
+        string sig = query + "|" + loading + "|" + loaded + "|" + details + "|"
+            + string.Join(";", matches.Select(m => m.Path + ":" + m.PresentationName + ":" + selectedPaths.Contains(m.Path)));
+        int highlighted = HighlightedSkillIndex();
+        if (sig == skillMenuSignature)
+        {
+            ApplySkillRowHighlights(highlighted);
+            return;
+        }
+        skillMenuSignature = sig;
+        skillMenuList.Items.Clear();
+        skillRowBorders.Clear();
+        skillRowIndicators.Clear();
+        skillMenuList.Visibility = matches.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        for (int i = 0; i < matches.Count; i++)
+        {
+            int rowIndex = i;
+            var skill = matches[i];
+            bool isSelected = selectedPaths.Contains(skill.Path);
+            bool isHighlighted = i == highlighted;
+
+            var indicator = new Border
+            {
+                Width = 3,
+                Height = 18,
+                CornerRadius = new CornerRadius(1.5),
+                Margin = new Thickness(0, 2, 8, 0),
+                VerticalAlignment = VerticalAlignment.Top,
+                Background = isHighlighted ? SkillFocusBrush : Brushes.Transparent,
+            };
+            var textCol = new StackPanel();
+            textCol.Children.Add(new TextBlock
+            {
+                Text = skill.PresentationName,
+                Foreground = SkillTextBrush,
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+            string desc = skill.PresentationDescription;
+            textCol.Children.Add(new TextBlock
+            {
+                Text = string.IsNullOrWhiteSpace(desc) ? Strings.SkillsNoDescription : desc,
+                Foreground = SkillMutedBrush,
+                FontSize = 12,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 2, 0, 0),
+            });
+
+            var rowGrid = new Grid();
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            Grid.SetColumn(indicator, 0);
+            rowGrid.Children.Add(indicator);
+            Grid.SetColumn(textCol, 1);
+            rowGrid.Children.Add(textCol);
+            if (isSelected)
+            {
+                var check = new TextBlock
+                {
+                    Text = "✓",
+                    Foreground = SkillLinkBrush,
+                    FontSize = 13,
+                    FontWeight = FontWeights.Bold,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(8, 0, 4, 0),
+                };
+                Grid.SetColumn(check, 2);
+                rowGrid.Children.Add(check);
+            }
+
+            var rowBorder = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(8, 6, 8, 6),
+                Background = isHighlighted ? SkillSelectedBrush : Brushes.Transparent,
+                Cursor = Cursors.Hand,
+                Child = rowGrid,
+            };
+            rowBorder.MouseEnter += (_, _) =>
+            {
+                highlightedSkillPath = skill.Path;
+                ApplySkillRowHighlights(rowIndex);
+            };
+            rowBorder.PreviewMouseLeftButtonDown += async (_, e) =>
+            {
+                e.Handled = true;
+                await PickSkillAsync(skill);
+            };
+
+            skillRowBorders.Add(rowBorder);
+            skillRowIndicators.Add(indicator);
+            skillMenuList.Items.Add(new ListBoxItem { Content = rowBorder, Focusable = false });
+        }
+    }
+    private async Task RefreshSkillsAsync()
+    {
+        if (!CanChooseSkills()) return;
+        string agent = AgentId;
+        await Safe(new { op = "refresh_skills", agent_id = agent });
+        await Refresh(true);
+    }
+    private async Task SelectSkillAsync(string path, bool selected)
+    {
+        if (skillBusy || !CanChooseSkills()) return;
+        string host = HostId, agent = AgentId;
+        skillBusy = true;
+        try
+        {
+            await Safe(new { op = "select_skill", host_id = host, agent_id = agent, path, selected });
+            await Refresh(true);
+        }
+        finally
+        {
+            skillBusy = false;
+            RenderSelectedSkillChips(CanChooseSkills());
+        }
+    }
+    private async Task PickSkillAsync(SkillItem skill)
+    {
+        if (!CanChooseSkills()) return;
+        var trigger = ActiveSlashTrigger();
+        bool alreadySelected = SelectedSkills().Any(s => s.Path == skill.Path);
+        if (trigger is not null)
+        {
+            var cleaned = SkillSlashHelper.RemoveTrigger(draft.Text, trigger);
+            rendering = true;
+            try
+            {
+                draft.Text = cleaned.Text;
+                draft.CaretIndex = cleaned.Cursor;
+                drafts[context] = cleaned.Text;
+            }
+            finally { rendering = false; }
+            CloseSkillMenu();
+            draft.Focus();
+            if (!alreadySelected)
+            {
+                await SelectSkillAsync(skill.Path, selected: true);
+            }
+        }
+        else
+        {
+            CloseSkillMenu();
+            draft.Focus();
+            await SelectSkillAsync(skill.Path, selected: !alreadySelected);
+        }
+    }
     private async Task Skills()
     {
-        string host = HostId, agent = AgentId; await Core.Call(new { op = "refresh_skills", agent_id = agent }); await Refresh(true);
-        var panel = new StackPanel { Margin = new Thickness(20) }; var selected = state.Field("composer").Field("skills").Array("selected").Select(s => s.Text("path")).ToHashSet();
-        foreach (var skill in state.Field("composer").Field("skills").Array("available"))
+        if (!CanChooseSkills()) return;
+        if (skillPopup.IsOpen && manualSkillMenuOpen)
         {
-            string path = skill.Text("path"); var check = new CheckBox { Content = skill.Text("name") + "\n" + skill.Text("description"), Foreground = Ui.Foreground, IsChecked = selected.Contains(path), Margin = new Thickness(0, 0, 0, 12) };
-            check.Checked += async (_, _) => await Safe(new { op = "select_skill", host_id = host, agent_id = agent, path, selected = true }); check.Unchecked += async (_, _) => await Safe(new { op = "select_skill", host_id = host, agent_id = agent, path, selected = false }); panel.Children.Add(check);
+            DismissSkillMenu();
+            return;
         }
-        new Window { Title = "选择 Skills", Owner = this, Width = 600, Height = 560, Content = new ScrollViewer { Content = panel }, WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();
+        dismissedSlashStart = null;
+        manualSkillMenuOpen = true;
+        skillPopupBorder.Width = Math.Max(320, draftContainer.ActualWidth);
+        skillPopup.IsOpen = true;
+        RenderSkillMenu();
+        draft.Focus();
+        await RefreshSkillsAsync();
     }
     private async Task HostResources()
     {

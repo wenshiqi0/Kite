@@ -10,6 +10,8 @@ on:
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/ChatEntryContent.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/ComposerActionButton.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/ChatDraftField.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/SkillPicker.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/SkillPresentation.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/Item*.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/Markdown*.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/Attachment*.kt'
@@ -30,6 +32,7 @@ on:
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/WorkspaceUsagePresentation.kt'
       - 'android/app/src/main/res/values/usage.xml'
       - 'android/app/src/androidTest/java/io/github/wenshiqi0/kite/NativePresentationTest.kt'
+      - 'android/app/src/androidTest/java/io/github/wenshiqi0/kite/SkillPickerPresentationTest.kt'
       - 'android/app/src/androidTest/java/io/github/wenshiqi0/kite/WorkspaceRefinementPresentationTest.kt'
       - 'android/app/src/androidTest/java/io/github/wenshiqi0/kite/ChatStabilityPresentationTest.kt'
 
@@ -113,6 +116,7 @@ jobs:
           adb -P 5038 -s emulator-5584 install -r -t android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           adb -P 5038 -s emulator-5584 shell pm grant io.github.wenshiqi0.kite android.permission.POST_NOTIFICATIONS
           tests=(
+            io.github.wenshiqi0.kite.SkillPickerPresentationTest
             io.github.wenshiqi0.kite.SwarmPanelPresentationTest
             'io.github.wenshiqi0.kite.AssociatedTaskPresentationTest#chatHeaderLeavesRoomForTheTitleAndOpensNativeCodexSwarm'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#wideTableOpensScrollableViewerWithoutLosingOtherMarkdown'
