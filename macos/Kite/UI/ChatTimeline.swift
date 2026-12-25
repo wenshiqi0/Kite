@@ -33,6 +33,7 @@ struct ChatTimeline {
     private(set) var entries: [ChatEntry] = []
     private var items: [ItemInfo] = []
     private var rowByItem: [String: Int] = [:]
+    private var rowIndexOffset = 0
 
     var lastAssistantID: String? { items.last { $0.role == .assistant }?.id }
 
@@ -69,9 +70,13 @@ struct ChatTimeline {
     }
 
     private mutating func splice(at index: Int, removing: Int, adding: [ItemInfo]) {
+        if removing == 0 && adding.isEmpty { return }
         if index == items.count {
             items.append(contentsOf: adding)
             appendEntries(for: adding)
+            return
+        }
+        if index == 0, removing == 0, !adding.isEmpty, prependEntries(for: adding) {
             return
         }
         if removing == 1, adding.count == 1, replaceInRow(old: items[index], new: adding[0]) {
@@ -82,8 +87,77 @@ struct ChatTimeline {
         rebuild(keepingIdentity: true)
     }
 
+    /// Incremental O(K) projection for head prepends (`loadOlderHistory`), preserving boundary
+    /// tool-group anchor identity and shifting existing `rowByItem` indices in O(1) via `rowIndexOffset`.
+    private mutating func prependEntries(for adding: [ItemInfo]) -> Bool {
+        // Fall back to full rebuild if any prepended item ID collides with an existing item.
+        guard !adding.contains(where: { rowByItem[$0.id] != nil }) else { return false }
+
+        var leadingEntries: [ChatEntry] = []
+        leadingEntries.reserveCapacity(adding.count)
+        var leadingRowMap: [(String, Int)] = []
+        leadingRowMap.reserveCapacity(adding.count)
+        var work: ChatWorkGroup?
+
+        for item in adding {
+            if let tool = item.chatTool {
+                leadingRowMap.append((item.id, leadingEntries.count))
+                if work == nil { work = ChatWorkGroup(anchor: item.id, calls: []) }
+                work?.calls.append(ChatToolCall(id: item.id, tool: tool))
+            } else {
+                if let group = work {
+                    leadingEntries.append(.work(group))
+                    work = nil
+                }
+                leadingRowMap.append((item.id, leadingEntries.count))
+                leadingEntries.append(.message(item))
+            }
+        }
+        if let work {
+            leadingEntries.append(.work(work))
+        }
+
+        var combinedItems: [ItemInfo] = []
+        combinedItems.reserveCapacity(adding.count + items.count)
+        combinedItems.append(contentsOf: adding)
+        combinedItems.append(contentsOf: items)
+        items = combinedItems
+
+        let shift: Int
+        var combinedEntries: [ChatEntry] = []
+        if case .work(let leadingTail)? = leadingEntries.last,
+           case .work(let existingHead)? = entries.first {
+            // Merge adjacent tool runs across the prepend boundary while keeping existingHead's anchor identity.
+            var mergedCalls: [ChatToolCall] = []
+            mergedCalls.reserveCapacity(leadingTail.calls.count + existingHead.calls.count)
+            mergedCalls.append(contentsOf: leadingTail.calls)
+            mergedCalls.append(contentsOf: existingHead.calls)
+            let mergedGroup = ChatWorkGroup(anchor: existingHead.anchor, calls: mergedCalls)
+
+            shift = leadingEntries.count - 1
+            combinedEntries.reserveCapacity(shift + entries.count)
+            combinedEntries.append(contentsOf: leadingEntries.dropLast())
+            combinedEntries.append(.work(mergedGroup))
+            combinedEntries.append(contentsOf: entries.dropFirst())
+        } else {
+            shift = leadingEntries.count
+            combinedEntries.reserveCapacity(shift + entries.count)
+            combinedEntries.append(contentsOf: leadingEntries)
+            combinedEntries.append(contentsOf: entries)
+        }
+        entries = combinedEntries
+
+        rowIndexOffset += shift
+        for (itemID, localRow) in leadingRowMap {
+            rowByItem[itemID] = localRow - rowIndexOffset
+        }
+        return true
+    }
+
     private mutating func replaceInRow(old: ItemInfo, new: ItemInfo) -> Bool {
-        guard old.id == new.id, let rowIndex = rowByItem[old.id] else { return false }
+        guard old.id == new.id, let storedIndex = rowByItem[old.id] else { return false }
+        let rowIndex = storedIndex + rowIndexOffset
+        guard entries.indices.contains(rowIndex) else { return false }
         switch entries[rowIndex] {
         case .message where new.chatTool == nil:
             entries[rowIndex] = .message(new)
@@ -104,6 +178,7 @@ struct ChatTimeline {
         }) : []
         entries.removeAll(keepingCapacity: true)
         rowByItem.removeAll(keepingCapacity: true)
+        rowIndexOffset = 0
         appendEntries(for: items, preserving: anchors)
     }
 
@@ -116,7 +191,7 @@ struct ChatTimeline {
 
         for item in added {
             if let tool = item.chatTool {
-                rowByItem[item.id] = entries.count
+                rowByItem[item.id] = entries.count - rowIndexOffset
                 if work == nil { work = ChatWorkGroup(anchor: item.id, calls: []) }
                 work?.calls.append(ChatToolCall(id: item.id, tool: tool))
             } else {
@@ -124,7 +199,7 @@ struct ChatTimeline {
                     addWork(group, preserving: anchors)
                     work = nil
                 }
-                rowByItem[item.id] = entries.count
+                rowByItem[item.id] = entries.count - rowIndexOffset
                 entries.append(.message(item))
             }
         }
