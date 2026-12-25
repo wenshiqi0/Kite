@@ -1,0 +1,1887 @@
+import AppKit
+import CoreText
+import Foundation
+import SwiftUI
+
+/// A top-level Markdown block boundary detected by `ChatMarkdownBlockSplitter`.
+struct ChatMarkdownBlockSlice: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case heading
+        case fencedCodeBlock(closed: Bool)
+        case indentedCodeBlock
+        case table
+        case list
+        case blockQuote
+        case thematicBreak
+        case paragraph
+    }
+
+    /// Exact slice text of this top-level block (without trailing inter-block blank lines).
+    let source: String
+    /// 1-based starting line number in the full document.
+    let startLine: Int
+    /// Coarse top-level Markdown construct classification.
+    let kind: Kind
+    /// True when subsequent appended text cannot alter this block's AST.
+    let isClosed: Bool
+}
+
+/// Result of splitting a Markdown document into a frozen prefix of closed top-level blocks
+/// and a trailing open tail of 0–2 blocks that may still evolve while streaming.
+struct ChatMarkdownSplitResult: Equatable, Sendable {
+    let stableBlocks: [ChatMarkdownBlockSlice]
+    let openTailBlocks: [ChatMarkdownBlockSlice]
+    let stablePrefix: String
+    let openTail: String
+    /// True when the document contains link/footnote reference definitions (`[label]: ...`)
+    /// that can affect resolution across top-level blocks and require full-document parsing.
+    let requiresFullDocumentParse: Bool
+}
+
+/// Lightweight counters exposed internally for unit tests and benchmarks to verify
+/// frozen-block reuse vs newly parsed blocks during streaming.
+struct ChatMarkdownParseMetrics: Equatable, Sendable {
+    var documentCacheHits: Int = 0
+    var blockCacheHits: Int = 0
+    var blocksParsed: Int = 0
+    var fullDocumentParses: Int = 0
+    var parsedCharacterCount: Int = 0
+    var reusedCharacterCount: Int = 0
+}
+
+/// Deterministic, O(N) linear top-level Markdown block boundary splitter.
+enum ChatMarkdownBlockSplitter {
+    private struct LineRecord {
+        let start: String.Index
+        let contentEnd: String.Index
+        let end: String.Index
+        let lineNumber: Int
+        let hasNewline: Bool
+
+        var contentRange: Range<String.Index> { start..<contentEnd }
+    }
+
+    private struct IndentInfo {
+        let columns: Int
+        let contentStart: String.Index
+        let isBlank: Bool
+    }
+
+    private enum ListStyle: Equatable {
+        case unordered(UInt8) // '-', '*', '+'
+        case ordered(UInt8)   // '.', ')'
+    }
+
+    private struct ListMarker {
+        let style: ListStyle
+        let startNumber: Int?
+        let contentIndent: Int
+        let contentStart: String.Index
+        let hasContent: Bool
+
+        var canInterruptParagraph: Bool {
+            hasContent && (startNumber == nil || startNumber == 1)
+        }
+    }
+
+    private struct FenceInfo {
+        let marker: UInt8
+        let length: Int
+    }
+
+    private struct NestedFenceInfo {
+        let marker: UInt8
+        let length: Int
+        let minIndent: Int
+    }
+
+    private enum HTMLCloser {
+        case comment        // -->
+        case processing     // ?>
+        case declaration    // >
+        case cdata          // ]]>
+        case rawTag         // </pre>, </script>, </style>, </textarea>
+    }
+
+    private enum ActiveBlock {
+        case fencedCode(startLineIndex: Int, fence: FenceInfo)
+        case htmlBlock(startLineIndex: Int, closer: HTMLCloser)
+        case indentedCode(startLineIndex: Int, lastContentLineIndex: Int)
+        case list(
+            startLineIndex: Int,
+            lastContentLineIndex: Int,
+            style: ListStyle,
+            contentIndent: Int,
+            nestedFence: NestedFenceInfo?,
+            sawBlankSinceContent: Bool
+        )
+        case blockQuote(
+            startLineIndex: Int,
+            lastContentLineIndex: Int,
+            canLazyContinue: Bool,
+            nestedFence: FenceInfo?
+        )
+        case table(startLineIndex: Int, lastContentLineIndex: Int)
+        case paragraph(startLineIndex: Int, lastContentLineIndex: Int)
+    }
+
+    private struct RawBlock {
+        let startLineIndex: Int
+        let endLineIndex: Int
+        let kind: ChatMarkdownBlockSlice.Kind
+        var explicitlyClosed: Bool
+        let canContinueAcrossBlankLine: Bool
+
+        var canAbsorbAdjacentLine: Bool {
+            switch kind {
+            case .paragraph, .list, .blockQuote, .table, .indentedCodeBlock:
+                return true
+            case .heading, .thematicBreak, .fencedCodeBlock:
+                return false
+            }
+        }
+    }
+
+    static func split(_ source: String, streaming: Bool) -> ChatMarkdownSplitResult {
+        guard !source.isEmpty else {
+            return ChatMarkdownSplitResult(
+                stableBlocks: [],
+                openTailBlocks: [],
+                stablePrefix: "",
+                openTail: "",
+                requiresFullDocumentParse: false
+            )
+        }
+
+        let utf8 = source.utf8
+        let lines = scanLines(utf8)
+        var rawBlocks: [RawBlock] = []
+        var active: ActiveBlock?
+        let requiresFullDocumentParse = containsLinkReferenceDefinition(in: utf8, lines: lines)
+
+        var index = 0
+        while index < lines.count {
+            let line = lines[index]
+            let range = line.contentRange
+            let indent = leadingIndent(in: utf8, range: range)
+
+            if let current = active {
+                switch current {
+                case .fencedCode(let startLineIndex, let fence):
+                    if isClosingFence(in: utf8, range: range, indent: indent, fence: fence) {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: index,
+                            kind: .fencedCodeBlock(closed: true),
+                            explicitlyClosed: line.hasNewline,
+                            canContinueAcrossBlankLine: false
+                        ))
+                        active = nil
+                    }
+                    index += 1
+
+                case .htmlBlock(let startLineIndex, let closer):
+                    if matchesHTMLCloser(in: utf8, range: range, closer: closer) {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: index,
+                            kind: .paragraph,
+                            explicitlyClosed: line.hasNewline,
+                            canContinueAcrossBlankLine: false
+                        ))
+                        active = nil
+                    }
+                    index += 1
+
+                case .indentedCode(let startLineIndex, let lastContentLineIndex):
+                    if indent.isBlank {
+                        index += 1
+                    } else if indent.columns >= 4 {
+                        active = .indentedCode(startLineIndex: startLineIndex, lastContentLineIndex: index)
+                        index += 1
+                    } else {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: lastContentLineIndex,
+                            kind: .indentedCodeBlock,
+                            explicitlyClosed: true,
+                            canContinueAcrossBlankLine: true
+                        ))
+                        active = nil
+                        // Reprocess this non-indented line as a new top-level block.
+                    }
+
+                case .list(
+                    let startLineIndex,
+                    let lastContentLineIndex,
+                    let style,
+                    let contentIndent,
+                    let nestedFence,
+                    let sawBlank
+                ):
+                    if let nestedFence {
+                        if indent.isBlank {
+                            index += 1
+                            continue
+                        } else if indent.columns >= nestedFence.minIndent {
+                            let relativeIndent = indent.columns - nestedFence.minIndent
+                            let closed = relativeIndent <= 3 && isClosingFenceAtContent(
+                                in: utf8,
+                                contentStart: indent.contentStart,
+                                upperBound: range.upperBound,
+                                fence: FenceInfo(marker: nestedFence.marker, length: nestedFence.length)
+                            )
+                            active = .list(
+                                startLineIndex: startLineIndex,
+                                lastContentLineIndex: index,
+                                style: style,
+                                contentIndent: contentIndent,
+                                nestedFence: closed ? nil : nestedFence,
+                                sawBlankSinceContent: false
+                            )
+                            index += 1
+                            continue
+                        }
+                        // Unindented non-blank line closes the nested fence; fall through to list checks.
+                    }
+
+                    if indent.isBlank {
+                        active = .list(
+                            startLineIndex: startLineIndex,
+                            lastContentLineIndex: lastContentLineIndex,
+                            style: style,
+                            contentIndent: contentIndent,
+                            nestedFence: nil,
+                            sawBlankSinceContent: true
+                        )
+                        index += 1
+                    } else if indent.columns >= contentIndent {
+                        let relativeIndent = indent.columns - contentIndent
+                        var openedNestedFence: NestedFenceInfo?
+                        if relativeIndent <= 3,
+                           let fence = parseOpeningFenceAtContent(
+                               in: utf8,
+                               contentStart: indent.contentStart,
+                               upperBound: range.upperBound
+                           ) {
+                            openedNestedFence = NestedFenceInfo(
+                                marker: fence.marker,
+                                length: fence.length,
+                                minIndent: contentIndent
+                            )
+                        }
+                        active = .list(
+                            startLineIndex: startLineIndex,
+                            lastContentLineIndex: index,
+                            style: style,
+                            contentIndent: contentIndent,
+                            nestedFence: openedNestedFence,
+                            sawBlankSinceContent: false
+                        )
+                        index += 1
+                    } else if indent.columns <= 3 && isThematicBreak(in: utf8, range: range, indent: indent) {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: lastContentLineIndex,
+                            kind: .list,
+                            explicitlyClosed: true,
+                            canContinueAcrossBlankLine: true
+                        ))
+                        active = nil
+                    } else if indent.columns <= 3,
+                              let marker = parseListMarker(in: utf8, range: range, indent: indent) {
+                        if marker.style == style {
+                            let openedNestedFence = parseListItemInlineFence(
+                                in: utf8,
+                                marker: marker,
+                                upperBound: range.upperBound
+                            )
+                            active = .list(
+                                startLineIndex: startLineIndex,
+                                lastContentLineIndex: index,
+                                style: style,
+                                contentIndent: marker.contentIndent,
+                                nestedFence: openedNestedFence,
+                                sawBlankSinceContent: false
+                            )
+                            index += 1
+                        } else {
+                            rawBlocks.append(RawBlock(
+                                startLineIndex: startLineIndex,
+                                endLineIndex: lastContentLineIndex,
+                                kind: .list,
+                                explicitlyClosed: true,
+                                canContinueAcrossBlankLine: true
+                            ))
+                            active = nil
+                        }
+                    } else if sawBlank {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: lastContentLineIndex,
+                            kind: .list,
+                            explicitlyClosed: true,
+                            canContinueAcrossBlankLine: true
+                        ))
+                        active = nil
+                    } else if indent.columns <= 3 && startsBlockInterruptingList(in: utf8, range: range, indent: indent) {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: lastContentLineIndex,
+                            kind: .list,
+                            explicitlyClosed: true,
+                            canContinueAcrossBlankLine: true
+                        ))
+                        active = nil
+                    } else {
+                        // Lazy continuation line inside the current list item.
+                        active = .list(
+                            startLineIndex: startLineIndex,
+                            lastContentLineIndex: index,
+                            style: style,
+                            contentIndent: contentIndent,
+                            nestedFence: nil,
+                            sawBlankSinceContent: false
+                        )
+                        index += 1
+                    }
+
+                case .blockQuote(let startLineIndex, let lastContentLineIndex, let canLazyContinue, let nestedFence):
+                    if indent.isBlank {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: lastContentLineIndex,
+                            kind: .blockQuote,
+                            explicitlyClosed: true,
+                            canContinueAcrossBlankLine: false
+                        ))
+                        active = nil
+                        index += 1
+                    } else if isBlockQuoteStart(in: utf8, range: range, indent: indent) {
+                        let inner = updateBlockQuoteInnerState(
+                            in: utf8,
+                            range: range,
+                            indent: indent,
+                            nestedFence: nestedFence
+                        )
+                        active = .blockQuote(
+                            startLineIndex: startLineIndex,
+                            lastContentLineIndex: index,
+                            canLazyContinue: inner.canLazyContinue,
+                            nestedFence: inner.nestedFence
+                        )
+                        index += 1
+                    } else if !canLazyContinue
+                        || (indent.columns <= 3 && startsBlockInterruptingBlockQuote(in: utf8, range: range, indent: indent)) {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: lastContentLineIndex,
+                            kind: .blockQuote,
+                            explicitlyClosed: true,
+                            canContinueAcrossBlankLine: false
+                        ))
+                        active = nil
+                    } else {
+                        active = .blockQuote(
+                            startLineIndex: startLineIndex,
+                            lastContentLineIndex: index,
+                            canLazyContinue: true,
+                            nestedFence: nil
+                        )
+                        index += 1
+                    }
+
+                case .table(let startLineIndex, let lastContentLineIndex):
+                    if indent.isBlank {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: lastContentLineIndex,
+                            kind: .table,
+                            explicitlyClosed: true,
+                            canContinueAcrossBlankLine: false
+                        ))
+                        active = nil
+                        index += 1
+                    } else if indent.columns <= 3 && startsBlockInterruptingTable(in: utf8, range: range, indent: indent) {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: lastContentLineIndex,
+                            kind: .table,
+                            explicitlyClosed: true,
+                            canContinueAcrossBlankLine: false
+                        ))
+                        active = nil
+                    } else {
+                        active = .table(startLineIndex: startLineIndex, lastContentLineIndex: index)
+                        index += 1
+                    }
+
+                case .paragraph(let startLineIndex, let lastContentLineIndex):
+                    if indent.isBlank {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: lastContentLineIndex,
+                            kind: .paragraph,
+                            explicitlyClosed: true,
+                            canContinueAcrossBlankLine: false
+                        ))
+                        active = nil
+                        index += 1
+                    } else if isSetextUnderline(in: utf8, range: range, indent: indent) {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: index,
+                            kind: .heading,
+                            explicitlyClosed: false,
+                            canContinueAcrossBlankLine: false
+                        ))
+                        active = nil
+                        index += 1
+                    } else if indent.columns <= 3 && startsBlockInterruptingParagraph(in: utf8, range: range, indent: indent) {
+                        rawBlocks.append(RawBlock(
+                            startLineIndex: startLineIndex,
+                            endLineIndex: lastContentLineIndex,
+                            kind: .paragraph,
+                            explicitlyClosed: true,
+                            canContinueAcrossBlankLine: false
+                        ))
+                        active = nil
+                    } else {
+                        active = .paragraph(startLineIndex: startLineIndex, lastContentLineIndex: index)
+                        index += 1
+                    }
+                }
+                continue
+            }
+
+            // No active block: skip blank lines or start a new top-level block.
+            if indent.isBlank {
+                if !rawBlocks.isEmpty && !rawBlocks[rawBlocks.count - 1].canContinueAcrossBlankLine {
+                    rawBlocks[rawBlocks.count - 1].explicitlyClosed = true
+                }
+                index += 1
+                continue
+            }
+
+            // Starting a new top-level block seals the preceding top-level block.
+            if !rawBlocks.isEmpty {
+                rawBlocks[rawBlocks.count - 1].explicitlyClosed = true
+            }
+
+            if indent.columns >= 4 {
+                active = .indentedCode(startLineIndex: index, lastContentLineIndex: index)
+                index += 1
+            } else if let fence = parseOpeningFence(in: utf8, range: range, indent: indent) {
+                active = .fencedCode(startLineIndex: index, fence: fence)
+                index += 1
+            } else if isATXHeading(in: utf8, range: range, indent: indent) {
+                rawBlocks.append(RawBlock(
+                    startLineIndex: index,
+                    endLineIndex: index,
+                    kind: .heading,
+                    explicitlyClosed: false,
+                    canContinueAcrossBlankLine: false
+                ))
+                index += 1
+            } else if isThematicBreak(in: utf8, range: range, indent: indent) {
+                rawBlocks.append(RawBlock(
+                    startLineIndex: index,
+                    endLineIndex: index,
+                    kind: .thematicBreak,
+                    explicitlyClosed: false,
+                    canContinueAcrossBlankLine: false
+                ))
+                index += 1
+            } else if isBlockQuoteStart(in: utf8, range: range, indent: indent) {
+                let inner = updateBlockQuoteInnerState(
+                    in: utf8,
+                    range: range,
+                    indent: indent,
+                    nestedFence: nil
+                )
+                active = .blockQuote(
+                    startLineIndex: index,
+                    lastContentLineIndex: index,
+                    canLazyContinue: inner.canLazyContinue,
+                    nestedFence: inner.nestedFence
+                )
+                index += 1
+            } else if let marker = parseListMarker(in: utf8, range: range, indent: indent) {
+                let openedNestedFence = parseListItemInlineFence(
+                    in: utf8,
+                    marker: marker,
+                    upperBound: range.upperBound
+                )
+                active = .list(
+                    startLineIndex: index,
+                    lastContentLineIndex: index,
+                    style: marker.style,
+                    contentIndent: marker.contentIndent,
+                    nestedFence: openedNestedFence,
+                    sawBlankSinceContent: false
+                )
+                index += 1
+            } else if let htmlCloser = parseHTMLBlockOpener(in: utf8, range: range, indent: indent) {
+                if matchesHTMLCloser(in: utf8, range: range, closer: htmlCloser) {
+                    rawBlocks.append(RawBlock(
+                        startLineIndex: index,
+                        endLineIndex: index,
+                        kind: .paragraph,
+                        explicitlyClosed: false,
+                        canContinueAcrossBlankLine: false
+                    ))
+                } else {
+                    active = .htmlBlock(startLineIndex: index, closer: htmlCloser)
+                }
+                index += 1
+            } else if startsTable(at: index, lines: lines, utf8: utf8, indent: indent) {
+                active = .table(startLineIndex: index, lastContentLineIndex: index + 1)
+                index += 2
+            } else {
+                active = .paragraph(startLineIndex: index, lastContentLineIndex: index)
+                index += 1
+            }
+        }
+
+        // Flush any block still open at EOF.
+        if let active {
+            switch active {
+            case .fencedCode(let startLineIndex, _):
+                rawBlocks.append(RawBlock(
+                    startLineIndex: startLineIndex,
+                    endLineIndex: lines.count - 1,
+                    kind: .fencedCodeBlock(closed: false),
+                    explicitlyClosed: false,
+                    canContinueAcrossBlankLine: false
+                ))
+            case .htmlBlock(let startLineIndex, _):
+                rawBlocks.append(RawBlock(
+                    startLineIndex: startLineIndex,
+                    endLineIndex: lines.count - 1,
+                    kind: .paragraph,
+                    explicitlyClosed: false,
+                    canContinueAcrossBlankLine: false
+                ))
+            case .indentedCode(let startLineIndex, let lastContentLineIndex):
+                rawBlocks.append(RawBlock(
+                    startLineIndex: startLineIndex,
+                    endLineIndex: lastContentLineIndex,
+                    kind: .indentedCodeBlock,
+                    explicitlyClosed: false,
+                    canContinueAcrossBlankLine: true
+                ))
+            case .list(let startLineIndex, let lastContentLineIndex, _, _, _, _):
+                rawBlocks.append(RawBlock(
+                    startLineIndex: startLineIndex,
+                    endLineIndex: lastContentLineIndex,
+                    kind: .list,
+                    explicitlyClosed: false,
+                    canContinueAcrossBlankLine: true
+                ))
+            case .blockQuote(let startLineIndex, let lastContentLineIndex, _, _):
+                rawBlocks.append(RawBlock(
+                    startLineIndex: startLineIndex,
+                    endLineIndex: lastContentLineIndex,
+                    kind: .blockQuote,
+                    explicitlyClosed: false,
+                    canContinueAcrossBlankLine: false
+                ))
+            case .table(let startLineIndex, let lastContentLineIndex):
+                rawBlocks.append(RawBlock(
+                    startLineIndex: startLineIndex,
+                    endLineIndex: lastContentLineIndex,
+                    kind: .table,
+                    explicitlyClosed: false,
+                    canContinueAcrossBlankLine: false
+                ))
+            case .paragraph(let startLineIndex, let lastContentLineIndex):
+                rawBlocks.append(RawBlock(
+                    startLineIndex: startLineIndex,
+                    endLineIndex: lastContentLineIndex,
+                    kind: .paragraph,
+                    explicitlyClosed: false,
+                    canContinueAcrossBlankLine: false
+                ))
+            }
+        }
+
+        guard !rawBlocks.isEmpty else {
+            return ChatMarkdownSplitResult(
+                stableBlocks: [],
+                openTailBlocks: [],
+                stablePrefix: streaming ? "" : source,
+                openTail: streaming ? source : "",
+                requiresFullDocumentParse: requiresFullDocumentParse
+            )
+        }
+
+        let stableCount: Int
+        if !streaming {
+            stableCount = rawBlocks.count
+        } else {
+            let last = rawBlocks[rawBlocks.count - 1]
+            if last.explicitlyClosed {
+                stableCount = rawBlocks.count
+            } else {
+                var candidateCount = rawBlocks.count - 1
+                if candidateCount > 0 {
+                    let previous = rawBlocks[candidateCount - 1]
+                    let adjacentWithoutBlank = previous.endLineIndex + 1 == last.startLineIndex
+                    let lastOpenerIncomplete = !lines[last.startLineIndex].hasNewline
+                    if adjacentWithoutBlank && lastOpenerIncomplete && previous.canAbsorbAdjacentLine {
+                        candidateCount -= 1
+                    }
+                }
+                stableCount = candidateCount
+            }
+        }
+
+        func makeSlice(_ raw: RawBlock, closed: Bool) -> ChatMarkdownBlockSlice {
+            let start = lines[raw.startLineIndex].start
+            let end = lines[raw.endLineIndex].contentEnd
+            return ChatMarkdownBlockSlice(
+                source: String(source[start..<end]),
+                startLine: lines[raw.startLineIndex].lineNumber,
+                kind: raw.kind,
+                isClosed: closed
+            )
+        }
+
+        let stableBlocks = rawBlocks[..<stableCount].map { makeSlice($0, closed: true) }
+        let openTailBlocks = rawBlocks[stableCount...].map { makeSlice($0, closed: false) }
+
+        let stablePrefix: String
+        let openTail: String
+        if stableCount == 0 {
+            stablePrefix = ""
+            openTail = source
+        } else if stableCount == rawBlocks.count {
+            stablePrefix = source
+            openTail = ""
+        } else {
+            let splitIndex = lines[rawBlocks[stableCount].startLineIndex].start
+            stablePrefix = String(source[..<splitIndex])
+            openTail = String(source[splitIndex...])
+        }
+
+        return ChatMarkdownSplitResult(
+            stableBlocks: stableBlocks,
+            openTailBlocks: openTailBlocks,
+            stablePrefix: stablePrefix,
+            openTail: openTail,
+            requiresFullDocumentParse: requiresFullDocumentParse
+        )
+    }
+
+    // MARK: - Line Scanning & Classifiers
+
+    private static func scanLines(_ utf8: String.UTF8View) -> [LineRecord] {
+        var lines: [LineRecord] = []
+        var index = utf8.startIndex
+        var lineNumber = 1
+        while index < utf8.endIndex {
+            let lineStart = index
+            while index < utf8.endIndex {
+                let byte = utf8[index]
+                if byte == 0x0A || byte == 0x0D { break }
+                index = utf8.index(after: index)
+            }
+            let contentEnd = index
+            var hasNewline = false
+            if index < utf8.endIndex {
+                hasNewline = true
+                let byte = utf8[index]
+                index = utf8.index(after: index)
+                if byte == 0x0D, index < utf8.endIndex, utf8[index] == 0x0A {
+                    index = utf8.index(after: index)
+                }
+            }
+            lines.append(LineRecord(
+                start: lineStart,
+                contentEnd: contentEnd,
+                end: index,
+                lineNumber: lineNumber,
+                hasNewline: hasNewline
+            ))
+            lineNumber += 1
+        }
+        return lines
+    }
+
+    private static func leadingIndent(in utf8: String.UTF8View, range: Range<String.Index>) -> IndentInfo {
+        var columns = 0
+        var index = range.lowerBound
+        while index < range.upperBound {
+            let byte = utf8[index]
+            if byte == 0x20 { // space
+                columns += 1
+                index = utf8.index(after: index)
+            } else if byte == 0x09 { // tab
+                columns += 4 - (columns % 4)
+                index = utf8.index(after: index)
+            } else {
+                return IndentInfo(columns: columns, contentStart: index, isBlank: false)
+            }
+        }
+        return IndentInfo(columns: columns, contentStart: range.upperBound, isBlank: true)
+    }
+
+    private static func parseOpeningFence(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> FenceInfo? {
+        guard indent.columns <= 3, !indent.isBlank else { return nil }
+        return parseOpeningFenceAtContent(in: utf8, contentStart: indent.contentStart, upperBound: range.upperBound)
+    }
+
+    private static func parseOpeningFenceAtContent(
+        in utf8: String.UTF8View, contentStart: String.Index, upperBound: String.Index
+    ) -> FenceInfo? {
+        guard contentStart < upperBound else { return nil }
+        let marker = utf8[contentStart]
+        guard marker == 0x60 || marker == 0x7E else { return nil } // '`' or '~'
+        var index = contentStart
+        var length = 0
+        while index < upperBound && utf8[index] == marker {
+            length += 1
+            index = utf8.index(after: index)
+        }
+        guard length >= 3 else { return nil }
+        // CommonMark 4.5: backtick fence info strings cannot contain backtick characters.
+        if marker == 0x60 {
+            var scan = index
+            while scan < upperBound {
+                if utf8[scan] == 0x60 { return nil }
+                scan = utf8.index(after: scan)
+            }
+        }
+        return FenceInfo(marker: marker, length: length)
+    }
+
+    private static func isClosingFence(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo, fence: FenceInfo
+    ) -> Bool {
+        guard indent.columns <= 3, !indent.isBlank else { return false }
+        return isClosingFenceAtContent(
+            in: utf8,
+            contentStart: indent.contentStart,
+            upperBound: range.upperBound,
+            fence: fence
+        )
+    }
+
+    private static func isClosingFenceAtContent(
+        in utf8: String.UTF8View, contentStart: String.Index, upperBound: String.Index, fence: FenceInfo
+    ) -> Bool {
+        guard contentStart < upperBound, utf8[contentStart] == fence.marker else { return false }
+        var index = contentStart
+        var length = 0
+        while index < upperBound && utf8[index] == fence.marker {
+            length += 1
+            index = utf8.index(after: index)
+        }
+        guard length >= fence.length else { return false }
+        while index < upperBound {
+            let byte = utf8[index]
+            if byte != 0x20 && byte != 0x09 { return false }
+            index = utf8.index(after: index)
+        }
+        return true
+    }
+
+    private static func isATXHeading(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> Bool {
+        guard indent.columns <= 3, !indent.isBlank else { return false }
+        var index = indent.contentStart
+        var count = 0
+        while index < range.upperBound && utf8[index] == 0x23 { // '#'
+            count += 1
+            if count > 6 { return false }
+            index = utf8.index(after: index)
+        }
+        guard count >= 1 else { return false }
+        if index == range.upperBound { return true }
+        let next = utf8[index]
+        return next == 0x20 || next == 0x09
+    }
+
+    private static func isThematicBreak(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> Bool {
+        guard indent.columns <= 3, !indent.isBlank else { return false }
+        let marker = utf8[indent.contentStart]
+        guard marker == 0x2D || marker == 0x2A || marker == 0x5F else { return false } // '-', '*', '_'
+        var index = indent.contentStart
+        var count = 0
+        while index < range.upperBound {
+            let byte = utf8[index]
+            if byte == marker {
+                count += 1
+            } else if byte != 0x20 && byte != 0x09 {
+                return false
+            }
+            index = utf8.index(after: index)
+        }
+        return count >= 3
+    }
+
+    private static func isSetextUnderline(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> Bool {
+        guard indent.columns <= 3, !indent.isBlank else { return false }
+        let marker = utf8[indent.contentStart]
+        guard marker == 0x3D || marker == 0x2D else { return false } // '=' or '-'
+        var index = indent.contentStart
+        while index < range.upperBound && utf8[index] == marker {
+            index = utf8.index(after: index)
+        }
+        while index < range.upperBound {
+            let byte = utf8[index]
+            if byte != 0x20 && byte != 0x09 { return false }
+            index = utf8.index(after: index)
+        }
+        return true
+    }
+
+    private static func isBlockQuoteStart(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> Bool {
+        guard indent.columns <= 3, !indent.isBlank else { return false }
+        return utf8[indent.contentStart] == 0x3E // '>'
+    }
+
+    private static func updateBlockQuoteInnerState(
+        in utf8: String.UTF8View,
+        range: Range<String.Index>,
+        indent: IndentInfo,
+        nestedFence: FenceInfo?
+    ) -> (canLazyContinue: Bool, nestedFence: FenceInfo?) {
+        var innerStart = utf8.index(after: indent.contentStart)
+        if innerStart < range.upperBound && (utf8[innerStart] == 0x20 || utf8[innerStart] == 0x09) {
+            innerStart = utf8.index(after: innerStart)
+        }
+        let innerRange = innerStart..<range.upperBound
+        let innerIndent = leadingIndent(in: utf8, range: innerRange)
+
+        if let nestedFence {
+            if isClosingFence(in: utf8, range: innerRange, indent: innerIndent, fence: nestedFence) {
+                return (false, nil)
+            }
+            return (false, nestedFence)
+        }
+
+        if innerIndent.isBlank {
+            return (false, nil)
+        }
+        if let fence = parseOpeningFence(in: utf8, range: innerRange, indent: innerIndent) {
+            return (false, fence)
+        }
+        if isATXHeading(in: utf8, range: innerRange, indent: innerIndent)
+            || isThematicBreak(in: utf8, range: innerRange, indent: innerIndent) {
+            return (false, nil)
+        }
+        return (true, nil)
+    }
+
+    private static func parseListMarker(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> ListMarker? {
+        guard indent.columns <= 3, !indent.isBlank else { return nil }
+        guard !isThematicBreak(in: utf8, range: range, indent: indent) else { return nil }
+
+        let first = utf8[indent.contentStart]
+        let style: ListStyle
+        let startNumber: Int?
+        var afterMarker: String.Index
+        let markerWidth: Int
+
+        if first == 0x2D || first == 0x2A || first == 0x2B { // '-', '*', '+'
+            style = .unordered(first)
+            startNumber = nil
+            afterMarker = utf8.index(after: indent.contentStart)
+            markerWidth = 1
+        } else if first >= 0x30 && first <= 0x39 {
+            var index = indent.contentStart
+            var digits = 0
+            var number = 0
+            while index < range.upperBound {
+                let byte = utf8[index]
+                guard byte >= 0x30 && byte <= 0x39 else { break }
+                digits += 1
+                if digits > 9 { return nil }
+                number = number * 10 + Int(byte - 0x30)
+                index = utf8.index(after: index)
+            }
+            guard digits >= 1, index < range.upperBound else { return nil }
+            let delimiter = utf8[index]
+            guard delimiter == 0x2E || delimiter == 0x29 else { return nil } // '.' or ')'
+            style = .ordered(delimiter)
+            startNumber = number
+            afterMarker = utf8.index(after: index)
+            markerWidth = digits + 1
+        } else {
+            return nil
+        }
+
+        // Must be followed by space, tab, or end of line.
+        if afterMarker < range.upperBound {
+            let next = utf8[afterMarker]
+            guard next == 0x20 || next == 0x09 else { return nil }
+        }
+
+        let markerEndColumn = indent.columns + markerWidth
+        var column = markerEndColumn
+        var scan = afterMarker
+        while scan < range.upperBound {
+            let byte = utf8[scan]
+            if byte == 0x20 {
+                column += 1
+                scan = utf8.index(after: scan)
+            } else if byte == 0x09 {
+                column += 4 - (column % 4)
+                scan = utf8.index(after: scan)
+            } else {
+                break
+            }
+        }
+        let hasContent = scan < range.upperBound
+        let spacesAfter = column - markerEndColumn
+        let contentIndent: Int
+        if !hasContent || spacesAfter >= 5 {
+            contentIndent = markerEndColumn + 1
+        } else {
+            contentIndent = markerEndColumn + max(1, spacesAfter)
+        }
+        return ListMarker(
+            style: style,
+            startNumber: startNumber,
+            contentIndent: contentIndent,
+            contentStart: scan,
+            hasContent: hasContent
+        )
+    }
+
+    private static func parseListItemInlineFence(
+        in utf8: String.UTF8View, marker: ListMarker, upperBound: String.Index
+    ) -> NestedFenceInfo? {
+        guard marker.hasContent,
+              let fence = parseOpeningFenceAtContent(
+                  in: utf8,
+                  contentStart: marker.contentStart,
+                  upperBound: upperBound
+              ) else {
+            return nil
+        }
+        return NestedFenceInfo(marker: fence.marker, length: fence.length, minIndent: marker.contentIndent)
+    }
+
+    private static func startsBlockInterruptingParagraph(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> Bool {
+        if isATXHeading(in: utf8, range: range, indent: indent)
+            || parseOpeningFence(in: utf8, range: range, indent: indent) != nil
+            || isBlockQuoteStart(in: utf8, range: range, indent: indent)
+            || isThematicBreak(in: utf8, range: range, indent: indent)
+            || parseHTMLBlockOpener(in: utf8, range: range, indent: indent) != nil {
+            return true
+        }
+        if let marker = parseListMarker(in: utf8, range: range, indent: indent),
+           marker.canInterruptParagraph {
+            return true
+        }
+        return false
+    }
+
+    private static func startsBlockInterruptingList(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> Bool {
+        isATXHeading(in: utf8, range: range, indent: indent)
+            || parseOpeningFence(in: utf8, range: range, indent: indent) != nil
+            || isBlockQuoteStart(in: utf8, range: range, indent: indent)
+            || parseHTMLBlockOpener(in: utf8, range: range, indent: indent) != nil
+    }
+
+    private static func startsBlockInterruptingBlockQuote(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> Bool {
+        isATXHeading(in: utf8, range: range, indent: indent)
+            || parseOpeningFence(in: utf8, range: range, indent: indent) != nil
+            || isThematicBreak(in: utf8, range: range, indent: indent)
+            || parseListMarker(in: utf8, range: range, indent: indent) != nil
+            || parseHTMLBlockOpener(in: utf8, range: range, indent: indent) != nil
+    }
+
+    private static func startsBlockInterruptingTable(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> Bool {
+        if isATXHeading(in: utf8, range: range, indent: indent)
+            || parseOpeningFence(in: utf8, range: range, indent: indent) != nil
+            || isBlockQuoteStart(in: utf8, range: range, indent: indent)
+            || isThematicBreak(in: utf8, range: range, indent: indent)
+            || parseHTMLBlockOpener(in: utf8, range: range, indent: indent) != nil {
+            return true
+        }
+        if let marker = parseListMarker(in: utf8, range: range, indent: indent),
+           marker.canInterruptParagraph {
+            return true
+        }
+        return false
+    }
+
+    // MARK: - GFM Table Detection
+
+    private static func startsTable(
+        at index: Int, lines: [LineRecord], utf8: String.UTF8View, indent: IndentInfo
+    ) -> Bool {
+        guard index + 1 < lines.count else { return false }
+        let range = lines[index].contentRange
+        guard let headerCols = tableHeaderCellCount(in: utf8, range: range, indent: indent) else {
+            return false
+        }
+        let nextRange = lines[index + 1].contentRange
+        let nextIndent = leadingIndent(in: utf8, range: nextRange)
+        guard let delimCols = tableDelimiterCellCount(in: utf8, range: nextRange, indent: nextIndent) else {
+            return false
+        }
+        return headerCols == delimCols
+    }
+
+    private static func trimTrailingHorizontalSpace(
+        in utf8: String.UTF8View, from start: String.Index, to end: String.Index
+    ) -> String.Index {
+        var cursor = end
+        while cursor > start {
+            let prev = utf8.index(before: cursor)
+            let byte = utf8[prev]
+            if byte == 0x20 || byte == 0x09 {
+                cursor = prev
+            } else {
+                break
+            }
+        }
+        return cursor
+    }
+
+    private static func tableDelimiterCellCount(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> Int? {
+        guard indent.columns <= 3, !indent.isBlank else { return nil }
+        let trimmedEnd = trimTrailingHorizontalSpace(in: utf8, from: indent.contentStart, to: range.upperBound)
+        guard indent.contentStart < trimmedEnd else { return nil }
+
+        var start = indent.contentStart
+        var end = trimmedEnd
+        var hasPipe = false
+
+        if utf8[start] == 0x7C { // '|'
+            hasPipe = true
+            start = utf8.index(after: start)
+        }
+        if start < end {
+            let last = utf8.index(before: end)
+            if utf8[last] == 0x7C {
+                hasPipe = true
+                end = last
+            }
+        }
+        guard start < end else { return nil }
+
+        var cellCount = 0
+        var segmentStart = start
+        var cursor = start
+        while true {
+            let atEnd = cursor == end
+            if atEnd || utf8[cursor] == 0x7C {
+                if !atEnd { hasPipe = true }
+                guard isValidTableDelimiterCell(in: utf8, from: segmentStart, to: cursor) else {
+                    return nil
+                }
+                cellCount += 1
+                if atEnd { break }
+                cursor = utf8.index(after: cursor)
+                segmentStart = cursor
+            } else {
+                let byte = utf8[cursor]
+                if byte != 0x2D && byte != 0x3A && byte != 0x20 && byte != 0x09 {
+                    return nil
+                }
+                cursor = utf8.index(after: cursor)
+            }
+        }
+
+        if cellCount == 0 || (cellCount == 1 && !hasPipe) { return nil }
+        return cellCount
+    }
+
+    private static func isValidTableDelimiterCell(
+        in utf8: String.UTF8View, from start: String.Index, to end: String.Index
+    ) -> Bool {
+        var left = start
+        while left < end && (utf8[left] == 0x20 || utf8[left] == 0x09) {
+            left = utf8.index(after: left)
+        }
+        var right = trimTrailingHorizontalSpace(in: utf8, from: left, to: end)
+        guard left < right else { return false }
+
+        if utf8[left] == 0x3A { // ':'
+            left = utf8.index(after: left)
+        }
+        if left < right {
+            let last = utf8.index(before: right)
+            if utf8[last] == 0x3A {
+                right = last
+            }
+        }
+        guard left < right else { return false }
+
+        var cursor = left
+        while cursor < right {
+            if utf8[cursor] != 0x2D { return false } // '-'
+            cursor = utf8.index(after: cursor)
+        }
+        return true
+    }
+
+    private static func tableHeaderCellCount(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> Int? {
+        guard indent.columns <= 3, !indent.isBlank else { return nil }
+        let trimmedEnd = trimTrailingHorizontalSpace(in: utf8, from: indent.contentStart, to: range.upperBound)
+        guard indent.contentStart < trimmedEnd else { return nil }
+
+        var start = indent.contentStart
+        var end = trimmedEnd
+
+        if utf8[start] == 0x7C {
+            start = utf8.index(after: start)
+        }
+        if start < end {
+            let last = utf8.index(before: end)
+            if utf8[last] == 0x7C && !isEscaped(in: utf8, at: last, lowerBound: start) {
+                end = last
+            }
+        }
+        guard start < end else { return nil }
+
+        var cellCount = 1
+        var cursor = start
+        var escaped = false
+        while cursor < end {
+            let byte = utf8[cursor]
+            if escaped {
+                escaped = false
+            } else if byte == 0x5C { // '\'
+                escaped = true
+            } else if byte == 0x7C { // '|'
+                cellCount += 1
+            }
+            cursor = utf8.index(after: cursor)
+        }
+        return cellCount
+    }
+
+    private static func isEscaped(
+        in utf8: String.UTF8View, at target: String.Index, lowerBound: String.Index
+    ) -> Bool {
+        var backslashes = 0
+        var cursor = target
+        while cursor > lowerBound {
+            cursor = utf8.index(before: cursor)
+            if utf8[cursor] == 0x5C {
+                backslashes += 1
+            } else {
+                break
+            }
+        }
+        return (backslashes & 1) == 1
+    }
+
+    // MARK: - Link Reference Definitions & Multi-Line HTML Blocks
+
+    /// Scans all lines outside fenced code blocks for link/footnote reference definitions,
+    /// including definitions nested inside blockquotes (`> [ref]: ...`), lists (`- [ref]: ...`),
+    /// or spanning multiple lines (`[multi\nline]: ...`).
+    private static func containsLinkReferenceDefinition(
+        in utf8: String.UTF8View, lines: [LineRecord]
+    ) -> Bool {
+        var openFence: FenceInfo?
+        var openLabelActive = false
+
+        for line in lines {
+            let range = line.contentRange
+            let indent = leadingIndent(in: utf8, range: range)
+
+            if let fence = openFence {
+                if isClosingFence(in: utf8, range: range, indent: indent, fence: fence) {
+                    openFence = nil
+                }
+                continue
+            }
+
+            if indent.isBlank {
+                openLabelActive = false
+                continue
+            }
+
+            if let fence = parseOpeningFence(in: utf8, range: range, indent: indent) {
+                openFence = fence
+                openLabelActive = false
+                continue
+            }
+
+            // Strip any nesting blockquote (`> `) and list marker (`- ` / `1. `) prefixes.
+            let innerRange = stripContainerPrefixes(in: utf8, range: range)
+            let innerIndent = leadingIndent(in: utf8, range: innerRange)
+            if innerIndent.isBlank {
+                openLabelActive = false
+                continue
+            }
+            if innerIndent.columns >= 4 {
+                openLabelActive = false
+                continue
+            }
+
+            if isPotentialLinkReferenceDefinition(in: utf8, range: innerRange, indent: innerIndent) {
+                return true
+            }
+
+            if openLabelActive {
+                if hasUnescapedClosingBracketColon(in: utf8, from: innerIndent.contentStart, to: innerRange.upperBound) {
+                    return true
+                }
+                if containsUnescapedByte(0x5B, in: utf8, from: innerIndent.contentStart, to: innerRange.upperBound)
+                    || containsUnescapedByte(0x5D, in: utf8, from: innerIndent.contentStart, to: innerRange.upperBound) {
+                    openLabelActive = false
+                }
+            }
+
+            if utf8[innerIndent.contentStart] == 0x5B { // '['
+                let afterOpen = utf8.index(after: innerIndent.contentStart)
+                if !containsUnescapedByte(0x5B, in: utf8, from: afterOpen, to: innerRange.upperBound)
+                    && !containsUnescapedByte(0x5D, in: utf8, from: afterOpen, to: innerRange.upperBound) {
+                    openLabelActive = true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func stripContainerPrefixes(
+        in utf8: String.UTF8View, range: Range<String.Index>
+    ) -> Range<String.Index> {
+        var current = range
+        while current.lowerBound < current.upperBound {
+            let indent = leadingIndent(in: utf8, range: current)
+            guard !indent.isBlank, indent.columns <= 3 else { break }
+            let byte = utf8[indent.contentStart]
+            if byte == 0x3E { // '>'
+                var next = utf8.index(after: indent.contentStart)
+                if next < current.upperBound && (utf8[next] == 0x20 || utf8[next] == 0x09) {
+                    next = utf8.index(after: next)
+                }
+                current = next..<current.upperBound
+                continue
+            }
+            if let marker = parseListMarker(in: utf8, range: current, indent: indent) {
+                current = marker.contentStart..<current.upperBound
+                continue
+            }
+            break
+        }
+        return current
+    }
+
+    private static func hasUnescapedClosingBracketColon(
+        in utf8: String.UTF8View, from start: String.Index, to end: String.Index
+    ) -> Bool {
+        var cursor = start
+        var escaped = false
+        while cursor < end {
+            let byte = utf8[cursor]
+            if escaped {
+                escaped = false
+            } else if byte == 0x5C {
+                escaped = true
+            } else if byte == 0x5B {
+                return false
+            } else if byte == 0x5D {
+                let next = utf8.index(after: cursor)
+                return next < end && utf8[next] == 0x3A
+            }
+            cursor = utf8.index(after: cursor)
+        }
+        return false
+    }
+
+    private static func containsUnescapedByte(
+        _ target: UInt8, in utf8: String.UTF8View, from start: String.Index, to end: String.Index
+    ) -> Bool {
+        var cursor = start
+        var escaped = false
+        while cursor < end {
+            let byte = utf8[cursor]
+            if escaped {
+                escaped = false
+            } else if byte == 0x5C {
+                escaped = true
+            } else if byte == target {
+                return true
+            }
+            cursor = utf8.index(after: cursor)
+        }
+        return false
+    }
+
+    private static func isPotentialLinkReferenceDefinition(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> Bool {
+        guard indent.columns <= 3, !indent.isBlank, utf8[indent.contentStart] == 0x5B else { // '['
+            return false
+        }
+        var cursor = utf8.index(after: indent.contentStart)
+        var labelChars = 0
+        var escaped = false
+        while cursor < range.upperBound {
+            let byte = utf8[cursor]
+            if escaped {
+                escaped = false
+                labelChars += 1
+            } else if byte == 0x5C {
+                escaped = true
+            } else if byte == 0x5B { // unescaped '[' cannot appear inside link label
+                return false
+            } else if byte == 0x5D { // ']'
+                let next = utf8.index(after: cursor)
+                return labelChars > 0 && next < range.upperBound && utf8[next] == 0x3A // ':'
+            } else {
+                labelChars += 1
+            }
+            cursor = utf8.index(after: cursor)
+        }
+        return false
+    }
+
+    private static let htmlRawTags: [StaticString] = ["<pre", "<script", "<style", "<textarea"]
+
+    private static func parseHTMLBlockOpener(
+        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    ) -> HTMLCloser? {
+        guard indent.columns <= 3, !indent.isBlank, utf8[indent.contentStart] == 0x3C else { // '<'
+            return nil
+        }
+        let sub = utf8[indent.contentStart..<range.upperBound]
+        if startsWithASCII(sub, "<!--") { return .comment }
+        if startsWithASCII(sub, "<?") { return .processing }
+        if startsWithASCII(sub, "<![CDATA[") { return .cdata }
+        if sub.count >= 3 {
+            let secondIdx = utf8.index(after: indent.contentStart)
+            let thirdIdx = utf8.index(after: secondIdx)
+            if utf8[secondIdx] == 0x21 { // '!'
+                let third = utf8[thirdIdx]
+                if third >= 0x41 && third <= 0x5A { return .declaration } // A-Z
+            }
+        }
+        for tag in htmlRawTags {
+            if startsWithASCIICaseInsensitiveTag(sub, tag) {
+                return .rawTag
+            }
+        }
+        return nil
+    }
+
+    private static func matchesHTMLCloser(
+        in utf8: String.UTF8View, range: Range<String.Index>, closer: HTMLCloser
+    ) -> Bool {
+        let sub = utf8[range]
+        switch closer {
+        case .comment:
+            return containsASCII(sub, "-->")
+        case .processing:
+            return containsASCII(sub, "?>")
+        case .declaration:
+            return sub.contains(0x3E) // '>'
+        case .cdata:
+            return containsASCII(sub, "]]>")
+        case .rawTag:
+            return containsASCIICaseInsensitive(sub, "</pre>")
+                || containsASCIICaseInsensitive(sub, "</script>")
+                || containsASCIICaseInsensitive(sub, "</style>")
+                || containsASCIICaseInsensitive(sub, "</textarea>")
+        }
+    }
+
+    private static func startsWithASCII(_ slice: String.UTF8View.SubSequence, _ needle: StaticString) -> Bool {
+        needle.withUTF8Buffer { buffer in
+            guard slice.count >= buffer.count else { return false }
+            var idx = slice.startIndex
+            for byte in buffer {
+                if slice[idx] != byte { return false }
+                idx = slice.index(after: idx)
+            }
+            return true
+        }
+    }
+
+    private static func startsWithASCIICaseInsensitiveTag(
+        _ slice: String.UTF8View.SubSequence, _ tag: StaticString
+    ) -> Bool {
+        tag.withUTF8Buffer { buffer in
+            guard slice.count >= buffer.count else { return false }
+            var idx = slice.startIndex
+            for byte in buffer {
+                if asciiLowercased(slice[idx]) != byte { return false }
+                idx = slice.index(after: idx)
+            }
+            if idx == slice.endIndex { return true }
+            let boundary = slice[idx]
+            return boundary == 0x20 || boundary == 0x09 || boundary == 0x3E // ' ', '\t', '>'
+        }
+    }
+
+    private static func containsASCII(_ slice: String.UTF8View.SubSequence, _ needle: StaticString) -> Bool {
+        needle.withUTF8Buffer { buffer in
+            guard !buffer.isEmpty, slice.count >= buffer.count else { return false }
+            var start = slice.startIndex
+            let limit = slice.index(slice.endIndex, offsetBy: -(buffer.count - 1))
+            while start < limit {
+                var idx = start
+                var matched = true
+                for byte in buffer {
+                    if slice[idx] != byte {
+                        matched = false
+                        break
+                    }
+                    idx = slice.index(after: idx)
+                }
+                if matched { return true }
+                start = slice.index(after: start)
+            }
+            return false
+        }
+    }
+
+    private static func containsASCIICaseInsensitive(
+        _ slice: String.UTF8View.SubSequence, _ needle: StaticString
+    ) -> Bool {
+        needle.withUTF8Buffer { buffer in
+            guard !buffer.isEmpty, slice.count >= buffer.count else { return false }
+            var start = slice.startIndex
+            let limit = slice.index(slice.endIndex, offsetBy: -(buffer.count - 1))
+            while start < limit {
+                var idx = start
+                var matched = true
+                for byte in buffer {
+                    if asciiLowercased(slice[idx]) != byte {
+                        matched = false
+                        break
+                    }
+                    idx = slice.index(after: idx)
+                }
+                if matched { return true }
+                start = slice.index(after: start)
+            }
+            return false
+        }
+    }
+
+    private static func asciiLowercased(_ byte: UInt8) -> UInt8 {
+        (byte >= 0x41 && byte <= 0x5A) ? (byte + 32) : byte
+    }
+}
+
+// MARK: - Thread-Safe CoreText Table Measurement
+
+/// Non-isolated, thread-safe table column measurement using CoreText (`CTLine`) instead of AppKit `NSStringDrawing`.
+enum ChatMarkdownTableMetrics {
+    private static let measureFonts: (regular: NSFont, semibold: NSFont) = {
+        let calloutSize = NSFont.systemFontSize - 1
+        return (
+            NSFont.systemFont(ofSize: calloutSize),
+            NSFont.systemFont(ofSize: calloutSize, weight: .semibold)
+        )
+    }()
+
+    static func measureColumnWidths(count: Int, rows: [ChatMarkdownDocument.Block]) -> [CGFloat] {
+        guard count > 0 else { return [] }
+        let minimumWidth: CGFloat = 48
+        let maximumWidth: CGFloat = 340
+        let fonts = measureFonts
+        var widths = Array(repeating: minimumWidth, count: count)
+
+        for row in rows {
+            let font = row.kind == .tableHeaderRow ? fonts.semibold : fonts.regular
+            for cell in row.children {
+                guard case .tableCell(let index) = cell.kind, widths.indices.contains(index),
+                      widths[index] < maximumWidth else { continue }
+                let text = String(cell.text.characters.prefix(160))
+                guard !text.isEmpty else { continue }
+                let width = ceil(measureTextWidth(text, font: font)) + 14
+                widths[index] = min(maximumWidth, max(width, widths[index]))
+            }
+        }
+
+        // Reserve one point per separator and two for the border. Let short columns use
+        // their measured width first, then share the remaining space among longer ones.
+        let separatorsAndBorder = CGFloat(count + 1)
+        var available = max(358 - separatorsAndBorder, 122 * CGFloat(count))
+        var remainingColumns = count
+        for width in widths.sorted() {
+            let share = available / CGFloat(remainingColumns)
+            if width > share { return widths.map { min($0, floor(share)) } }
+            available -= width
+            remainingColumns -= 1
+        }
+        return widths
+    }
+
+    private static func measureTextWidth(_ text: String, font: NSFont) -> CGFloat {
+        if !text.contains(where: \.isNewline) {
+            let attributed = NSAttributedString(string: text, attributes: [.font: font])
+            let line = CTLineCreateWithAttributedString(attributed as CFAttributedString)
+            return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        }
+        var widest: CGFloat = 0
+        for segment in text.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
+            let attributed = NSAttributedString(string: String(segment), attributes: [.font: font])
+            let line = CTLineCreateWithAttributedString(attributed as CFAttributedString)
+            let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            if width > widest { widest = width }
+        }
+        return widest
+    }
+}
+
+// MARK: - Block Indexing, Caching & Prewarm
+
+extension ChatMarkdownDocument.Block {
+    func reindexed(topIndex: Int) -> Self {
+        var localIndex = 0
+        return Self.assignStableIDs(self, topIndex: topIndex, localIndex: &localIndex)
+    }
+
+    private static func assignStableIDs(_ block: Self, topIndex: Int, localIndex: inout Int) -> Self {
+        let assignedID = ChatMarkdownDocument.stableBlockID(topIndex: topIndex, localIndex: localIndex)
+        localIndex += 1
+        let reindexedChildren = block.children.map {
+            assignStableIDs($0, topIndex: topIndex, localIndex: &localIndex)
+        }
+        return Self(
+            id: assignedID,
+            kind: block.kind,
+            text: block.text,
+            children: reindexedChildren,
+            taskChecked: block.taskChecked,
+            tableColumnWidths: block.tableColumnWidths,
+            tableNeedsViewer: block.tableNeedsViewer
+        )
+    }
+}
+
+extension ChatMarkdownDocument {
+    private final class CachedDocument: NSObject {
+        let document: ChatMarkdownDocument
+        init(_ document: ChatMarkdownDocument) { self.document = document }
+    }
+
+    /// Thread-safe cached entry for a parsed top-level block slice.
+    /// Keeps an immutable lock-free fast path for its primary `topIndex` so repeated streaming deltas
+    /// reuse frozen prefix blocks in O(1) with zero tree traversal or allocations.
+    private final class CachedBlockEntry: NSObject {
+        private let lock = NSLock()
+        let primaryTopIndex: Int
+        let primaryBlocks: [Block]
+        private var secondaryTopIndex: Int?
+        private var secondaryBlocks: [Block]?
+
+        init(topIndex: Int, blocks: [Block]) {
+            self.primaryTopIndex = topIndex
+            self.primaryBlocks = blocks
+        }
+
+        func blocks(atBaseTopIndex baseTopIndex: Int) -> [Block] {
+            if baseTopIndex == primaryTopIndex {
+                return primaryBlocks
+            }
+            lock.lock()
+            if secondaryTopIndex == baseTopIndex, let secondaryBlocks {
+                lock.unlock()
+                return secondaryBlocks
+            }
+            lock.unlock()
+            let reindexed = primaryBlocks.enumerated().map { offset, block in
+                block.reindexed(topIndex: baseTopIndex + offset)
+            }
+            lock.lock()
+            secondaryTopIndex = baseTopIndex
+            secondaryBlocks = reindexed
+            lock.unlock()
+            return reindexed
+        }
+    }
+
+    private static let documentCache: NSCache<NSString, CachedDocument> = {
+        let cache = NSCache<NSString, CachedDocument>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 8 * 1024 * 1024
+        return cache
+    }()
+
+    /// Small dedicated cache for active streaming snapshots so high-frequency deltas do not evict
+    /// historical completed messages from `documentCache`.
+    private static let streamingDocumentCache: NSCache<NSString, CachedDocument> = {
+        let cache = NSCache<NSString, CachedDocument>()
+        cache.countLimit = 16
+        cache.totalCostLimit = 2 * 1024 * 1024
+        return cache
+    }()
+
+    /// Thread-safe cache of individual sealed top-level blocks keyed by `(allowsAttachmentLinks, sliceSource)`.
+    private static let blockCache: NSCache<NSString, CachedBlockEntry> = {
+        let cache = NSCache<NSString, CachedBlockEntry>()
+        cache.countLimit = 2048
+        cache.totalCostLimit = 12 * 1024 * 1024
+        return cache
+    }()
+
+    private static let maxCacheableBlockBytes = 512 * 1024
+
+    private static let metricsLock = NSLock()
+    private static var _parseMetrics = ChatMarkdownParseMetrics()
+
+    /// Snapshot of incremental parsing metrics (for unit tests and benchmarks).
+    static var parseMetrics: ChatMarkdownParseMetrics {
+        metricsLock.lock()
+        let snapshot = _parseMetrics
+        metricsLock.unlock()
+        return snapshot
+    }
+
+    static func resetParseMetrics() {
+        metricsLock.lock()
+        _parseMetrics = ChatMarkdownParseMetrics()
+        metricsLock.unlock()
+    }
+
+    static func resetCachesForTesting() {
+        documentCache.removeAllObjects()
+        streamingDocumentCache.removeAllObjects()
+        blockCache.removeAllObjects()
+        resetParseMetrics()
+    }
+
+    private static func recordMetrics(
+        documentCacheHits: Int = 0,
+        blockCacheHits: Int = 0,
+        blocksParsed: Int = 0,
+        fullDocumentParses: Int = 0,
+        parsedCharacterCount: Int = 0,
+        reusedCharacterCount: Int = 0
+    ) {
+        metricsLock.lock()
+        _parseMetrics.documentCacheHits += documentCacheHits
+        _parseMetrics.blockCacheHits += blockCacheHits
+        _parseMetrics.blocksParsed += blocksParsed
+        _parseMetrics.fullDocumentParses += fullDocumentParses
+        _parseMetrics.parsedCharacterCount += parsedCharacterCount
+        _parseMetrics.reusedCharacterCount += reusedCharacterCount
+        metricsLock.unlock()
+    }
+
+    /// Deterministic block ID derived from the top-level block ordinal (`topIndex`) and its
+    /// pre-order position inside that top-level subtree (`localIndex`).
+    /// Preserves identical IDs across streaming deltas and across `streaming: true -> false`.
+    static func stableBlockID(topIndex: Int, localIndex: Int) -> Int {
+        ((topIndex + 1) << 24) | (localIndex & 0xFF_FFFF)
+    }
+
+    private static func documentCacheKey(
+        effectiveSource: String,
+        rawDisplaySource: String,
+        allowsAttachmentLinks: Bool
+    ) -> NSString {
+        let prefix = allowsAttachmentLinks ? "1\u{0}" : "0\u{0}"
+        if effectiveSource == rawDisplaySource {
+            return (prefix + effectiveSource) as NSString
+        }
+        return (prefix + effectiveSource + "\u{0}" + rawDisplaySource) as NSString
+    }
+
+    private static func blockCacheKey(source: String, allowsAttachmentLinks: Bool) -> NSString {
+        let prefix = allowsAttachmentLinks ? "1\u{0}" : "0\u{0}"
+        return (prefix + source) as NSString
+    }
+
+    static func cached(
+        effectiveSource: String,
+        rawDisplaySource: String,
+        allowsAttachmentLinks: Bool,
+        streaming: Bool = false
+    ) -> ChatMarkdownDocument {
+        let key = documentCacheKey(
+            effectiveSource: effectiveSource,
+            rawDisplaySource: rawDisplaySource,
+            allowsAttachmentLinks: allowsAttachmentLinks
+        )
+        if let hit = documentCache.object(forKey: key) {
+            recordMetrics(documentCacheHits: 1)
+            return hit.document
+        }
+        if let hit = streamingDocumentCache.object(forKey: key) {
+            if !streaming {
+                let cost = max(64, effectiveSource.utf8.count * 4)
+                documentCache.setObject(hit, forKey: key, cost: cost)
+            }
+            recordMetrics(documentCacheHits: 1)
+            return hit.document
+        }
+
+        let document = ChatMarkdownDocument(
+            effectiveSource: effectiveSource,
+            rawDisplaySource: rawDisplaySource,
+            allowsAttachmentLinks: allowsAttachmentLinks,
+            streaming: streaming
+        )
+        let cost = max(64, effectiveSource.utf8.count * 4)
+        let entry = CachedDocument(document)
+        if streaming {
+            streamingDocumentCache.setObject(entry, forKey: key, cost: cost)
+        } else {
+            documentCache.setObject(entry, forKey: key, cost: cost)
+        }
+        return document
+    }
+
+    /// Thread-safe background prewarm entry point for a single Markdown message.
+    /// Populates both block-level and document-level caches, including CoreText table widths.
+    static func prewarm(source: String, allowsAttachmentLinks: Bool = false) {
+        guard !source.isEmpty else { return }
+        let rawDisplay = normalizeChatMarkdown(source)
+        _ = cached(
+            effectiveSource: rawDisplay,
+            rawDisplaySource: rawDisplay,
+            allowsAttachmentLinks: allowsAttachmentLinks,
+            streaming: false
+        )
+    }
+
+    /// Thread-safe batch prewarm entry point for multiple messages with per-message link policy.
+    static func prewarm(sources: [(source: String, allowsAttachmentLinks: Bool)]) {
+        for item in sources {
+            prewarm(source: item.source, allowsAttachmentLinks: item.allowsAttachmentLinks)
+        }
+    }
+
+    /// Thread-safe batch prewarm entry point for multiple messages sharing the same link policy.
+    static func prewarm(sources: [String], allowsAttachmentLinks: Bool = false) {
+        for source in sources {
+            prewarm(source: source, allowsAttachmentLinks: allowsAttachmentLinks)
+        }
+    }
+
+    static func buildIncrementalBlocks(
+        effectiveSource: String,
+        rawDisplaySource: String,
+        allowsAttachmentLinks: Bool,
+        streaming: Bool
+    ) -> [Block] {
+        guard !effectiveSource.isEmpty || !rawDisplaySource.isEmpty else { return [] }
+
+        let appendedClosingStrong: Bool
+        if effectiveSource == rawDisplaySource {
+            appendedClosingStrong = false
+        } else if effectiveSource.utf8.count == rawDisplaySource.utf8.count + 2,
+                  effectiveSource.hasPrefix(rawDisplaySource),
+                  effectiveSource.hasSuffix("**") {
+            appendedClosingStrong = true
+        } else {
+            recordMetrics(fullDocumentParses: 1, parsedCharacterCount: effectiveSource.count)
+            return parseSliceBlocks(
+                effectiveSource: effectiveSource,
+                rawDisplaySource: rawDisplaySource,
+                allowsAttachmentLinks: allowsAttachmentLinks,
+                baseTopIndex: 0
+            )
+        }
+
+        let effectiveStreaming = streaming || appendedClosingStrong
+        let split = ChatMarkdownBlockSplitter.split(rawDisplaySource, streaming: effectiveStreaming)
+
+        if split.requiresFullDocumentParse || (appendedClosingStrong && split.openTail.isEmpty) {
+            recordMetrics(fullDocumentParses: 1, parsedCharacterCount: effectiveSource.count)
+            return parseSliceBlocks(
+                effectiveSource: effectiveSource,
+                rawDisplaySource: rawDisplaySource,
+                allowsAttachmentLinks: allowsAttachmentLinks,
+                baseTopIndex: 0
+            )
+        }
+
+        if split.stableBlocks.isEmpty && split.openTail.isEmpty {
+            recordMetrics(fullDocumentParses: 1, parsedCharacterCount: effectiveSource.count)
+            return parseSliceBlocks(
+                effectiveSource: effectiveSource,
+                rawDisplaySource: rawDisplaySource,
+                allowsAttachmentLinks: allowsAttachmentLinks,
+                baseTopIndex: 0
+            )
+        }
+
+        var assembled: [Block] = []
+        assembled.reserveCapacity(split.stableBlocks.count + max(1, split.openTailBlocks.count))
+        var nextTopIndex = 0
+        var blockHits = 0
+        var blocksParsed = 0
+        var parsedChars = 0
+        var reusedChars = 0
+
+        for slice in split.stableBlocks {
+            let key = blockCacheKey(source: slice.source, allowsAttachmentLinks: allowsAttachmentLinks)
+            if let hit = blockCache.object(forKey: key) {
+                let reused = hit.blocks(atBaseTopIndex: nextTopIndex)
+                assembled.append(contentsOf: reused)
+                nextTopIndex += reused.count
+                blockHits += 1
+                reusedChars += slice.source.count
+            } else {
+                let parsed = parseSliceBlocks(
+                    effectiveSource: slice.source,
+                    rawDisplaySource: slice.source,
+                    allowsAttachmentLinks: allowsAttachmentLinks,
+                    baseTopIndex: nextTopIndex
+                )
+                let byteCount = slice.source.utf8.count
+                if byteCount <= maxCacheableBlockBytes {
+                    let entry = CachedBlockEntry(topIndex: nextTopIndex, blocks: parsed)
+                    blockCache.setObject(entry, forKey: key, cost: max(64, byteCount * 4))
+                }
+                assembled.append(contentsOf: parsed)
+                nextTopIndex += parsed.count
+                blocksParsed += 1
+                parsedChars += slice.source.count
+            }
+        }
+
+        if !split.openTail.isEmpty {
+            let rawTail = split.openTail
+            let effectiveTail = appendedClosingStrong ? (rawTail + "**") : rawTail
+            let tailBlocks = parseSliceBlocks(
+                effectiveSource: effectiveTail,
+                rawDisplaySource: rawTail,
+                allowsAttachmentLinks: allowsAttachmentLinks,
+                baseTopIndex: nextTopIndex
+            )
+            assembled.append(contentsOf: tailBlocks)
+            nextTopIndex += tailBlocks.count
+            blocksParsed += 1
+            parsedChars += effectiveTail.count
+        }
+
+        recordMetrics(
+            blockCacheHits: blockHits,
+            blocksParsed: blocksParsed,
+            parsedCharacterCount: parsedChars,
+            reusedCharacterCount: reusedChars
+        )
+        return assembled
+    }
+}
