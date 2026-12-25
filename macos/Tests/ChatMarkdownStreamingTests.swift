@@ -1,0 +1,759 @@
+import Foundation
+import SwiftUI
+import XCTest
+@testable import Kite
+
+final class ChatMarkdownStreamingTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        ChatMarkdownDocument.resetCachesForTesting()
+    }
+
+    override func tearDown() {
+        ChatMarkdownDocument.resetCachesForTesting()
+        super.tearDown()
+    }
+
+    func testBlockSplitterHandlesSingleUnsealedBlockAndClosingBoundaries() {
+        let empty = ChatMarkdownBlockSplitter.split("", streaming: true)
+        XCTAssertTrue(empty.stableBlocks.isEmpty)
+        XCTAssertTrue(empty.openTailBlocks.isEmpty)
+        XCTAssertEqual(empty.stablePrefix, "")
+        XCTAssertEqual(empty.openTail, "")
+        XCTAssertFalse(empty.requiresFullDocumentParse)
+
+        for singleOpen in [
+            "Still typing first paragraph",
+            "Still typing first paragraph\n",
+            "# Heading without blank line",
+            "# Heading with single newline\n",
+            "---",
+            "Setext Title\n---",
+            "> Quoted line without blank"
+        ] {
+            let split = ChatMarkdownBlockSplitter.split(singleOpen, streaming: true)
+            XCTAssertTrue(split.stableBlocks.isEmpty, "Single unsealed block should stay in openTail: \(singleOpen)")
+            XCTAssertEqual(split.stablePrefix, "")
+            XCTAssertEqual(split.openTail, singleOpen)
+            XCTAssertEqual(split.stablePrefix + split.openTail, singleOpen)
+        }
+
+        let sealedHeading = ChatMarkdownBlockSplitter.split("# Heading\n\n", streaming: true)
+        XCTAssertEqual(sealedHeading.stableBlocks.count, 1)
+        XCTAssertEqual(sealedHeading.stableBlocks.first?.kind, .heading)
+        XCTAssertTrue(sealedHeading.openTailBlocks.isEmpty)
+        XCTAssertEqual(sealedHeading.stablePrefix + sealedHeading.openTail, "# Heading\n\n")
+
+        let setextThenBody = ChatMarkdownBlockSplitter.split("Setext Title\n---\n\nBody", streaming: true)
+        XCTAssertEqual(setextThenBody.stableBlocks.map(\.kind), [.heading])
+        XCTAssertEqual(setextThenBody.openTailBlocks.map(\.kind), [.paragraph])
+        XCTAssertEqual(setextThenBody.openTail, "Body")
+        XCTAssertEqual(setextThenBody.stablePrefix + setextThenBody.openTail, "Setext Title\n---\n\nBody")
+
+        // Adjacent incomplete thematic break after a list item could turn into `---foo` lazy continuation;
+        // both must remain in openTail until a newline completes the opener.
+        let adjacentIncomplete = "- item 1\n---"
+        let adjacentSplit = ChatMarkdownBlockSplitter.split(adjacentIncomplete, streaming: true)
+        XCTAssertTrue(adjacentSplit.stableBlocks.isEmpty)
+        XCTAssertEqual(adjacentSplit.openTail, adjacentIncomplete)
+
+        let adjacentComplete = "- item 1\n---\nNext"
+        let adjacentCompleteSplit = ChatMarkdownBlockSplitter.split(adjacentComplete, streaming: true)
+        XCTAssertEqual(adjacentCompleteSplit.stableBlocks.map(\.kind), [.list, .thematicBreak])
+        XCTAssertEqual(adjacentCompleteSplit.openTail, "Next")
+    }
+
+    func testBlockSplitterKeepsUnclosedFencesTablesAndListsInOpenTail() {
+        // Unclosed backtick fence with interior blank lines must never split into stablePrefix.
+        let unclosedBacktick = """
+        ## Intro
+
+        ```swift
+        let first = 1
+
+        let second = 2
+        """
+        let backtickSplit = ChatMarkdownBlockSplitter.split(unclosedBacktick, streaming: true)
+        XCTAssertEqual(backtickSplit.stableBlocks.map(\.kind), [.heading])
+        XCTAssertEqual(backtickSplit.openTailBlocks.map(\.kind), [.fencedCodeBlock(closed: false)])
+        XCTAssertTrue(backtickSplit.openTail.hasPrefix("```swift\n"))
+        XCTAssertEqual(backtickSplit.stablePrefix + backtickSplit.openTail, unclosedBacktick)
+
+        // 4-tilde fence must not close on a 3-tilde line; closing fence without newline stays open,
+        // closing fence with newline seals the block.
+        let unclosedTilde = "Para\n\n   ~~~~md\n~~~\nstill code\n~~~~"
+        let tildeNoNewline = ChatMarkdownBlockSplitter.split(unclosedTilde, streaming: true)
+        XCTAssertEqual(tildeNoNewline.stableBlocks.map(\.kind), [.paragraph])
+        XCTAssertEqual(tildeNoNewline.openTailBlocks.map(\.kind), [.fencedCodeBlock(closed: true)])
+        XCTAssertEqual(tildeNoNewline.stablePrefix + tildeNoNewline.openTail, unclosedTilde)
+
+        let tildeWithNewline = ChatMarkdownBlockSplitter.split(unclosedTilde + "\n", streaming: true)
+        XCTAssertEqual(tildeWithNewline.stableBlocks.map(\.kind), [.paragraph, .fencedCodeBlock(closed: true)])
+        XCTAssertTrue(tildeWithNewline.openTail.isEmpty)
+
+        // Backtick info string containing backtick is inline code, not a fence.
+        let inlineFenceLike = "```foo`bar\n\nNext"
+        let inlineSplit = ChatMarkdownBlockSplitter.split(inlineFenceLike, streaming: true)
+        XCTAssertEqual(inlineSplit.stableBlocks.map(\.kind), [.paragraph])
+        XCTAssertEqual(inlineSplit.openTail, "Next")
+
+        // Pipe table at EOF stays in openTail; blank line seals it.
+        let openTable = "Intro\n\n| A | B |\n| :--- | ---: |\n| 1 | 2 |"
+        let openTableSplit = ChatMarkdownBlockSplitter.split(openTable, streaming: true)
+        XCTAssertEqual(openTableSplit.stableBlocks.map(\.kind), [.paragraph])
+        XCTAssertEqual(openTableSplit.openTailBlocks.map(\.kind), [.table])
+        XCTAssertTrue(openTableSplit.openTail.hasPrefix("| A | B |"))
+
+        let closedTable = openTable + "\n\nSummary"
+        let closedTableSplit = ChatMarkdownBlockSplitter.split(closedTable, streaming: true)
+        XCTAssertEqual(closedTableSplit.stableBlocks.map(\.kind), [.paragraph, .table])
+        XCTAssertEqual(closedTableSplit.openTail, "Summary")
+
+        // Loose list with nested tasks and trailing blank line must remain in openTail until a non-list block starts.
+        let openList = """
+        Heading
+
+        1. First step
+           - [x] Subtask done
+           - [ ] Subtask pending
+
+           Continued paragraph inside item 1.
+
+        2. Second step
+        """ + "\n\n"
+        let openListSplit = ChatMarkdownBlockSplitter.split(openList, streaming: true)
+        XCTAssertEqual(openListSplit.stableBlocks.map(\.kind), [.paragraph])
+        XCTAssertEqual(openListSplit.openTailBlocks.map(\.kind), [.list])
+        XCTAssertEqual(openListSplit.stablePrefix + openListSplit.openTail, openList)
+
+        let closedList = openList + "After the list"
+        let closedListSplit = ChatMarkdownBlockSplitter.split(closedList, streaming: true)
+        XCTAssertEqual(closedListSplit.stableBlocks.map(\.kind), [.paragraph, .list])
+        XCTAssertEqual(closedListSplit.openTail, "After the list")
+
+        // Blockquotes seal on blank line.
+        let quoteSplit = ChatMarkdownBlockSplitter.split("> line 1\n> line 2\n\nAfter quote", streaming: true)
+        XCTAssertEqual(quoteSplit.stableBlocks.map(\.kind), [.blockQuote])
+        XCTAssertEqual(quoteSplit.openTail, "After quote")
+
+        // Link reference definition triggers full-document fallback; inside fenced code it does not.
+        let withRef = "See [docs][ref].\n\n[ref]: https://example.com"
+        XCTAssertTrue(ChatMarkdownBlockSplitter.split(withRef, streaming: false).requiresFullDocumentParse)
+        let refInCode = "```md\n[ref]: https://example.com\n```\n\nBody"
+        XCTAssertFalse(ChatMarkdownBlockSplitter.split(refInCode, streaming: false).requiresFullDocumentParse)
+    }
+
+    func testIncrementalStreamingMatchesOneShotAndFullReferenceParse() throws {
+        let source = """
+        # 总结 **核心发现**
+
+        附件见 [运行记录](kite-attachment:0)，更多说明看 [文档](https://example.com/guide)、[邮件](mailto:dev@example.com) 以及 [本地文件](file:///tmp/ignored)。
+
+        **结论：**下一步先确认 `**已经完成。**Kite` 与 \\*\\*转义。\\*\\*Kite 保持原样，**已验证。**继续推进。
+
+        ## 检查清单
+
+        3. 主任务
+           - [x] 完成块切分
+           - [X] 校验任务复选框
+           - [ ] 待补充压测
+           - \\[x] 转义普通文本
+
+           主任务的续行段落。
+
+        4. 第二项
+
+        > ### 引用小标题
+        > 这里包含 *斜体* 和 `inline_code`。
+
+        ```swift
+        struct Sample {
+            let value = 42
+
+            func run() -> String { "**already done.**Kite" }
+        }
+        ```
+
+        ~~~sh
+        echo "tilde fence"
+        ~~~
+
+        | 指标 | 现状 | 目标 |
+        | :--- | :---: | ---: |
+        | 解析复杂度 | `O(N^2)` | **O(tail)** |
+        | 稳定性 | 一般 | 优秀 |
+
+        | C1 | C2 | C3 | C4 |
+        | --- | --- | --- | --- |
+        | a | b | c | d |
+
+        ---
+
+        收尾段落：**全部检查通过。**可以进入验收。
+        """
+
+        for allowsAttachments in [false, true] {
+            ChatMarkdownDocument.resetCachesForTesting()
+
+            var streamedDoc: ChatMarkdownDocument?
+            var offset = source.startIndex
+            while offset < source.endIndex {
+                let next = source.index(offset, offsetBy: 19, limitedBy: source.endIndex) ?? source.endIndex
+                let prefix = String(source[..<next])
+                let raw = normalizeChatMarkdown(prefix)
+                let effective = effectiveChatMarkdownSource(prefix, streaming: true, normalized: raw)
+                streamedDoc = ChatMarkdownDocument.cached(
+                    effectiveSource: effective,
+                    rawDisplaySource: raw,
+                    allowsAttachmentLinks: allowsAttachments,
+                    streaming: true
+                )
+                offset = next
+            }
+
+            let finalRaw = normalizeChatMarkdown(source)
+            let finalStreamed = ChatMarkdownDocument.cached(
+                effectiveSource: finalRaw,
+                rawDisplaySource: finalRaw,
+                allowsAttachmentLinks: allowsAttachments,
+                streaming: false
+            )
+            XCTAssertNotNil(streamedDoc)
+
+            ChatMarkdownDocument.resetCachesForTesting()
+            let oneShot = ChatMarkdownDocument(
+                source: source,
+                streaming: false,
+                allowsAttachmentLinks: allowsAttachments
+            )
+
+            // Reference full-document parse bypassing block splitting completely.
+            let referenceBlocks = ChatMarkdownDocument.parseSliceBlocks(
+                effectiveSource: finalRaw,
+                rawDisplaySource: finalRaw,
+                allowsAttachmentLinks: allowsAttachments,
+                baseTopIndex: 0
+            )
+
+            XCTAssertEqual(finalStreamed.blocks, oneShot.blocks)
+            XCTAssertEqual(finalStreamed.blocks, referenceBlocks)
+            XCTAssertEqual(finalStreamed.sections, oneShot.sections)
+            XCTAssertEqual(finalStreamed.selectionText, oneShot.selectionText)
+
+            // Verify specific semantic details: links, CJK bold spacing, task markers, and table metrics.
+            let linkSchemes = finalStreamed.blocks.flatMap { block in
+                block.text.runs.compactMap { $0.link?.scheme }
+            }
+            if allowsAttachments {
+                XCTAssertEqual(linkSchemes, ["kite-attachment", "https", "mailto"])
+            } else {
+                XCTAssertEqual(linkSchemes, ["https", "mailto"])
+            }
+
+            XCTAssertTrue(finalStreamed.selectionText.contains("结论： 下一步"))
+            XCTAssertTrue(finalStreamed.selectionText.contains("已验证。 继续推进"))
+            XCTAssertTrue(finalStreamed.selectionText.contains("**已经完成。**Kite"))
+
+            let listBlock = try XCTUnwrap(finalStreamed.blocks.first { $0.kind == .orderedList })
+            let nestedList = try XCTUnwrap(listBlock.children.first?.children.first { $0.kind == .unorderedList })
+            XCTAssertEqual(nestedList.children.map { $0.children.first?.taskChecked }, [true, true, false, nil])
+
+            let tables = finalStreamed.blocks.filter {
+                if case .table = $0.kind { return true }
+                return false
+            }
+            XCTAssertEqual(tables.count, 2)
+            XCTAssertFalse(tables[0].tableNeedsViewer)
+            XCTAssertEqual(tables[0].tableColumnWidths.count, 3)
+            XCTAssertTrue(tables[0].tableColumnWidths.allSatisfy { $0 >= 48 })
+            XCTAssertTrue(tables[1].tableNeedsViewer)
+            XCTAssertTrue(tables[1].tableColumnWidths.isEmpty)
+        }
+    }
+
+    func testStreamingIntermediateFramesPreserveUnclosedConstructsWithoutCorruption() throws {
+        // 1. Unclosed backtick fence containing a blank line and `**` must NOT close bold or split fence.
+        let openFenceText = """
+        前置段落
+
+        ```swift
+        let x = 1
+
+        **not bold inside fence
+        """
+        XCTAssertEqual(
+            effectiveChatMarkdownSource(openFenceText, streaming: true),
+            normalizeChatMarkdown(openFenceText),
+            "Unclosed ** inside an open fenced code block must not receive synthetic closing **"
+        )
+        let openFenceDoc = ChatMarkdownDocument(source: openFenceText, streaming: true)
+        XCTAssertEqual(openFenceDoc.blocks.count, 2)
+        XCTAssertEqual(openFenceDoc.blocks[1].kind, .codeBlock(languageHint: "swift"))
+        XCTAssertTrue(String(openFenceDoc.blocks[1].text.characters).contains("**not bold inside fence"))
+        assertAllBlockIDsUnique(in: openFenceDoc)
+
+        // 2. Unclosed tilde fence.
+        let openTildeText = "前置段落\n\n~~~python\ndef foo():\n\n    return 1"
+        let openTildeDoc = ChatMarkdownDocument(source: openTildeText, streaming: true)
+        XCTAssertEqual(openTildeDoc.blocks.count, 2)
+        XCTAssertEqual(openTildeDoc.blocks[1].kind, .codeBlock(languageHint: "python"))
+        assertAllBlockIDsUnique(in: openTildeDoc)
+
+        // 3. Pipe table growing row-by-row.
+        let tableFrames = [
+            "结果如下\n\n| Name | Score |",
+            "结果如下\n\n| Name | Score |\n| --- |",
+            "结果如下\n\n| Name | Score |\n| --- | --- |",
+            "结果如下\n\n| Name | Score |\n| --- | --- |\n| Alpha | 10 |",
+            "结果如下\n\n| Name | Score |\n| --- | --- |\n| Alpha | 10 |\n| Beta | 20 |",
+            "结果如下\n\n| Name | Score |\n| --- | --- |\n| Alpha | 10 |\n| Beta | 20 |\n\n收尾"
+        ]
+        for (idx, frame) in tableFrames.enumerated() {
+            let doc = ChatMarkdownDocument(source: frame, streaming: true)
+            assertAllBlockIDsUnique(in: doc)
+            if idx >= 2 {
+                let tableBlock = try XCTUnwrap(doc.blocks.dropFirst().first)
+                if case .table(let columns) = tableBlock.kind {
+                    XCTAssertEqual(columns.count, 2)
+                    let expectedRows = idx == 2 ? 1 : (idx == 3 ? 2 : 3)
+                    XCTAssertEqual(tableBlock.children.count, expectedRows)
+                } else {
+                    XCTFail("Expected table block at frame \(idx)")
+                }
+            }
+        }
+
+        // 4. Nested list growing across blank lines.
+        let listFrames = [
+            "步骤：\n\n1. 第一步",
+            "步骤：\n\n1. 第一步\n   - [x] 子步骤 A",
+            "步骤：\n\n1. 第一步\n   - [x] 子步骤 A\n\n",
+            "步骤：\n\n1. 第一步\n   - [x] 子步骤 A\n\n2. 第二步\n   - [ ] 子步骤 B"
+        ]
+        for frame in listFrames {
+            let doc = ChatMarkdownDocument(source: frame, streaming: true)
+            assertAllBlockIDsUnique(in: doc)
+            XCTAssertEqual(doc.blocks.count, 2)
+            XCTAssertEqual(doc.blocks[1].kind, .orderedList)
+        }
+
+        // 5. Blockquote growing line-by-line.
+        let quoteFrames = [
+            "前言\n\n> 第一行",
+            "前言\n\n> 第一行\n> 第二行",
+            "前言\n\n> 第一行\n> 第二行\n\n正文"
+        ]
+        for (idx, frame) in quoteFrames.enumerated() {
+            let doc = ChatMarkdownDocument(source: frame, streaming: true)
+            assertAllBlockIDsUnique(in: doc)
+            XCTAssertEqual(doc.blocks[1].kind, .blockQuote)
+            if idx == 2 { XCTAssertEqual(doc.blocks.count, 3) }
+        }
+
+        // 6. Unclosed trailing `**` after a long frozen prefix stabilizes bold without touching prefix.
+        let longPrefix = (1...12).map { "第 \($0) 段已完成内容。" }.joined(separator: "\n\n")
+        let streamingBold = longPrefix + "\n\n**正在输出加粗"
+        XCTAssertEqual(effectiveChatMarkdownSource(streamingBold, streaming: true), streamingBold + "**")
+        let boldDoc = ChatMarkdownDocument(source: streamingBold, streaming: true)
+        let lastText = try XCTUnwrap(boldDoc.blocks.last?.text)
+        XCTAssertEqual(String(lastText.characters), "正在输出加粗")
+        XCTAssertEqual(lastText.runs.first?.inlinePresentationIntent?.contains(.stronglyEmphasized), true)
+    }
+
+    func testFrozenPrefixBlockAndSectionIDsRemainStableAcross25StreamingDeltas() {
+        let frozenPrefix = """
+        概览说明段落，含 [附件](kite-attachment:0)。
+
+        ## 第一部分
+
+        - [x] 任务一
+        - [ ] 任务二
+
+        > 引用摘要行一
+        > 引用摘要行二
+
+        ```swift
+        let fixed = 123
+        ```
+
+        | 列一 | 列二 |
+        | --- | --- |
+        | A | B |
+
+        ## 第二部分
+        """ + "\n\n"
+
+        let initialSource = frozenPrefix + "开始输出尾部"
+        let baseline = ChatMarkdownDocument(
+            source: initialSource,
+            streaming: true,
+            allowsAttachmentLinks: true
+        )
+        // Frozen prefix contains 7 blocks before the active tail paragraph:
+        // [0] para, [1] h2, [2] list, [3] quote, [4] code, [5] table, [6] h2
+        let frozenCount = 7
+        XCTAssertGreaterThan(baseline.blocks.count, frozenCount)
+        let baselinePrefixTreeIDs = baseline.blocks.prefix(frozenCount).map { collectSubtreeIDs($0) }
+        let baselineSectionIDs = baseline.sections.map(\.id)
+        XCTAssertEqual(baselineSectionIDs.count, 3)
+
+        let deltas = [
+            "内容一，",
+            "内容二。",
+            "\n\n**正在流式加粗",
+            "的句子",
+            "** 收尾。",
+            "\n\n### 子标题 A\n\n",
+            "第一段说明",
+            "继续补充细节。",
+            "\n\n- 列表项 1",
+            "\n- 列表项 2",
+            "\n  - 嵌套子项",
+            "\n\n```sh\n",
+            "echo step 1\n",
+            "echo step 2\n",
+            "```\n\n",
+            "| K | V |\n",
+            "| - | - |\n",
+            "| x | 1 |\n",
+            "| y | 2 |\n\n",
+            "> 新引用第一行\n",
+            "> 新引用第二行\n\n",
+            "### 子标题 B\n\n",
+            "最后一段前半部分，",
+            "中间部分，",
+            "全部完成。"
+        ]
+        XCTAssertEqual(deltas.count, 25)
+
+        var current = initialSource
+        for (step, delta) in deltas.enumerated() {
+            current += delta
+            let raw = normalizeChatMarkdown(current)
+            let effective = effectiveChatMarkdownSource(current, streaming: true, normalized: raw)
+            let doc = ChatMarkdownDocument.cached(
+                effectiveSource: effective,
+                rawDisplaySource: raw,
+                allowsAttachmentLinks: true,
+                streaming: true
+            )
+            assertAllBlockIDsUnique(in: doc)
+            XCTAssertGreaterThanOrEqual(doc.blocks.count, frozenCount, "Step \(step) lost prefix blocks")
+            XCTAssertEqual(
+                doc.blocks.prefix(frozenCount).map { collectSubtreeIDs($0) },
+                baselinePrefixTreeIDs,
+                "Frozen prefix block/descendant IDs drifted at delta \(step)"
+            )
+            XCTAssertEqual(
+                Array(doc.sections.prefix(baselineSectionIDs.count).map(\.id)),
+                baselineSectionIDs,
+                "Frozen prefix section IDs drifted at delta \(step)"
+            )
+        }
+
+        // Phase flip streaming: true -> false must keep every frozen ID identical as well.
+        let finalized = ChatMarkdownDocument(
+            source: current,
+            streaming: false,
+            allowsAttachmentLinks: true
+        )
+        assertAllBlockIDsUnique(in: finalized)
+        XCTAssertEqual(
+            finalized.blocks.prefix(frozenCount).map { collectSubtreeIDs($0) },
+            baselinePrefixTreeIDs
+        )
+        XCTAssertEqual(
+            Array(finalized.sections.prefix(baselineSectionIDs.count).map(\.id)),
+            baselineSectionIDs
+        )
+    }
+
+    func testLongStreamingReplyReusesFrozenBlocksAndAvoidsQuadraticReparse() {
+        let fullReply = buildLongMultiSectionReply()
+        XCTAssertGreaterThanOrEqual(fullReply.count, 6_000, "Fixture should exceed 6,000 characters")
+
+        ChatMarkdownDocument.resetCachesForTesting()
+
+        // Simulate 400 chars/sec streaming in ~30-char chunks (~200+ deltas).
+        let chunkSize = 30
+        var offset = fullReply.startIndex
+        var deltaCount = 0
+        var naiveQuadraticChars = 0
+
+        while offset < fullReply.endIndex {
+            let next = fullReply.index(offset, offsetBy: chunkSize, limitedBy: fullReply.endIndex) ?? fullReply.endIndex
+            let prefix = String(fullReply[..<next])
+            let raw = normalizeChatMarkdown(prefix)
+            let effective = effectiveChatMarkdownSource(prefix, streaming: true, normalized: raw)
+            _ = ChatMarkdownDocument.cached(
+                effectiveSource: effective,
+                rawDisplaySource: raw,
+                allowsAttachmentLinks: true,
+                streaming: true
+            )
+            naiveQuadraticChars += prefix.count
+            deltaCount += 1
+            offset = next
+        }
+
+        let finalRaw = normalizeChatMarkdown(fullReply)
+        let streamedFinal = ChatMarkdownDocument.cached(
+            effectiveSource: finalRaw,
+            rawDisplaySource: finalRaw,
+            allowsAttachmentLinks: true,
+            streaming: false
+        )
+
+        let metrics = ChatMarkdownDocument.parseMetrics
+        XCTAssertGreaterThan(deltaCount, 180)
+        XCTAssertEqual(metrics.fullDocumentParses, 0)
+        XCTAssertGreaterThan(metrics.blockCacheHits, 1_000)
+
+        let totalBlockLookups = metrics.blockCacheHits + metrics.blocksParsed
+        let hitRate = Double(metrics.blockCacheHits) / Double(max(1, totalBlockLookups))
+        XCTAssertGreaterThan(hitRate, 0.85, "Expected high frozen-block hit rate, got \(hitRate)")
+        XCTAssertGreaterThan(
+            metrics.reusedCharacterCount,
+            metrics.parsedCharacterCount * 3,
+            "Reused characters (\(metrics.reusedCharacterCount)) should greatly exceed parsed (\(metrics.parsedCharacterCount))"
+        )
+        XCTAssertLessThan(
+            metrics.parsedCharacterCount,
+            naiveQuadraticChars / 4,
+            "Incremental parsed chars (\(metrics.parsedCharacterCount)) should be far below naive O(N^2) (\(naiveQuadraticChars))"
+        )
+
+        // Verify final document matches a clean one-shot parse.
+        ChatMarkdownDocument.resetCachesForTesting()
+        let oneShot = ChatMarkdownDocument(source: fullReply, streaming: false, allowsAttachmentLinks: true)
+        XCTAssertEqual(streamedFinal.blocks, oneShot.blocks)
+        XCTAssertEqual(streamedFinal.sections, oneShot.sections)
+        XCTAssertEqual(streamedFinal.selectionText, oneShot.selectionText)
+    }
+
+    func testLinkReferenceDefinitionsFallbackMatchesFullDocumentParse() {
+        let source = """
+        请查看 [完整规范][spec-link] 与 [变更记录][notes]。
+
+        ## 说明
+
+        正文引用不会丢失链接目标。
+
+        [spec-link]: https://example.com/spec
+        [notes]: https://example.com/notes
+        """
+        let split = ChatMarkdownBlockSplitter.split(source, streaming: false)
+        XCTAssertTrue(split.requiresFullDocumentParse)
+
+        let doc = ChatMarkdownDocument(source: source, streaming: false)
+        let links = doc.blocks.first?.text.runs.compactMap { $0.link?.absoluteString } ?? []
+        XCTAssertEqual(links, ["https://example.com/spec", "https://example.com/notes"])
+    }
+
+    func testConcurrentPrewarmIsThreadSafeAndPopulatesCaches() async {
+        let messages: [(source: String, allowsAttachmentLinks: Bool)] = (0..<24).map { idx in
+            let markdown = """
+            ## 消息 #\(idx)
+
+            **结论：**第 \(idx) 条回复包含 [附件](kite-attachment:\(idx)) 和 [外部链接](https://example.com/\(idx))。
+
+            - [x] 已验证核心指标 \(idx)
+            - [ ] 待观察长对话滚动
+
+            | 项 | 数值 | 状态 |
+            | :--- | :---: | ---: |
+            | 批次 \(idx) | `\(idx * 17)` | **正常** |
+            | 延迟 | \(12 + idx)ms | 通过 |
+
+            ```swift
+            let messageIndex = \(idx)
+            ```
+            """
+            return (markdown, idx % 2 == 0)
+        }
+
+        ChatMarkdownDocument.resetCachesForTesting()
+
+        // Exercise concurrent GCD prewarming across multiple background threads simultaneously.
+        runConcurrentGCDPrewarm(messages)
+
+        // Also exercise Swift concurrency TaskGroup batch prewarming.
+        await withTaskGroup(of: Void.self) { group in
+            for chunkStart in stride(from: 0, to: messages.count, by: 6) {
+                let slice = Array(messages[chunkStart..<min(chunkStart + 6, messages.count)])
+                group.addTask {
+                    ChatMarkdownDocument.prewarm(sources: slice)
+                }
+            }
+        }
+
+        // Every prewarmed message must now hit documentCache with zero additional parsing.
+        ChatMarkdownDocument.resetParseMetrics()
+        for item in messages {
+            let raw = normalizeChatMarkdown(item.source)
+            let doc = ChatMarkdownDocument.cached(
+                effectiveSource: raw,
+                rawDisplaySource: raw,
+                allowsAttachmentLinks: item.allowsAttachmentLinks,
+                streaming: false
+            )
+            XCTAssertFalse(doc.blocks.isEmpty)
+            let table = doc.blocks.first {
+                if case .table = $0.kind { return true }
+                return false
+            }
+            XCTAssertNotNil(table)
+            XCTAssertEqual(table?.tableColumnWidths.count, 3)
+            XCTAssertTrue(table?.tableColumnWidths.allSatisfy { $0 >= 48 } == true)
+        }
+
+        let metrics = ChatMarkdownDocument.parseMetrics
+        XCTAssertEqual(metrics.documentCacheHits, messages.count)
+        XCTAssertEqual(metrics.blocksParsed, 0)
+        XCTAssertEqual(metrics.fullDocumentParses, 0)
+    }
+
+    func testStreamingDocumentCacheDoesNotEvictHistoricalCompletedDocuments() {
+        ChatMarkdownDocument.resetCachesForTesting()
+
+        let historical = (0..<20).map { idx in
+            "## 历史消息 \(idx)\n\n这是已经完成缓存的对话内容第 \(idx) 条。"
+        }
+        ChatMarkdownDocument.prewarm(sources: historical)
+
+        // Stream 40 rapid intermediate frames for a new assistant response.
+        var active = "## 正在输出\n\n第一段已完成。\n\n"
+        for step in 0..<40 {
+            active += "增量片段\(step)。"
+            let raw = normalizeChatMarkdown(active)
+            let effective = effectiveChatMarkdownSource(active, streaming: true, normalized: raw)
+            _ = ChatMarkdownDocument.cached(
+                effectiveSource: effective,
+                rawDisplaySource: raw,
+                allowsAttachmentLinks: false,
+                streaming: true
+            )
+        }
+
+        // All 20 historical completed messages should still reside in documentCache.
+        ChatMarkdownDocument.resetParseMetrics()
+        for source in historical {
+            let raw = normalizeChatMarkdown(source)
+            _ = ChatMarkdownDocument.cached(
+                effectiveSource: raw,
+                rawDisplaySource: raw,
+                allowsAttachmentLinks: false,
+                streaming: false
+            )
+        }
+        let metrics = ChatMarkdownDocument.parseMetrics
+        XCTAssertEqual(metrics.documentCacheHits, historical.count)
+        XCTAssertEqual(metrics.blocksParsed, 0)
+    }
+
+    func testLinkReferenceDefinitionsInsideBlockquoteListAndMultilineLabelsMatchFullParse() {
+        let cases: [(name: String, markdown: String)] = [
+            (
+                "blockquote",
+                "[指南][ref]\n\n> [ref]: https://example.com/guide"
+            ),
+            (
+                "list",
+                "[文档][list-ref]\n\n- [list-ref]: https://example.com/list"
+            ),
+            (
+                "multiline",
+                "[规范][multi\nline]\n\n[multi\nline]: https://example.com/multi"
+            )
+        ]
+
+        for testCase in cases {
+            ChatMarkdownDocument.resetCachesForTesting()
+            let split = ChatMarkdownBlockSplitter.split(testCase.markdown, streaming: true)
+            XCTAssertTrue(
+                split.requiresFullDocumentParse,
+                "Expected requiresFullDocumentParse for \(testCase.name) link reference definition"
+            )
+
+            let streamed = ChatMarkdownDocument(source: testCase.markdown, streaming: true)
+            let direct = ChatMarkdownDocument(source: testCase.markdown, streaming: false)
+            XCTAssertEqual(streamed.blocks, direct.blocks, "Mismatch for \(testCase.name)")
+            XCTAssertEqual(streamed.selectionText, direct.selectionText, "Selection mismatch for \(testCase.name)")
+
+            let links = streamed.blocks.flatMap { block -> [URL] in
+                block.text.runs.compactMap(\.link)
+            }
+            XCTAssertFalse(links.isEmpty, "Expected resolved link URL in first paragraph for \(testCase.name)")
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func runConcurrentGCDPrewarm(_ messages: [(source: String, allowsAttachmentLinks: Bool)]) {
+        DispatchQueue.concurrentPerform(iterations: messages.count * 2) { iteration in
+            let item = messages[iteration % messages.count]
+            ChatMarkdownDocument.prewarm(
+                source: item.source,
+                allowsAttachmentLinks: item.allowsAttachmentLinks
+            )
+        }
+    }
+
+    private func collectSubtreeIDs(_ block: ChatMarkdownDocument.Block) -> [Int] {
+        [block.id] + block.children.flatMap { collectSubtreeIDs($0) }
+    }
+
+    private func assertAllBlockIDsUnique(
+        in document: ChatMarkdownDocument,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let allIDs = document.blocks.flatMap { collectSubtreeIDs($0) }
+        XCTAssertEqual(
+            Set(allIDs).count,
+            allIDs.count,
+            "Duplicate Block.id detected in document",
+            file: file,
+            line: line
+        )
+        let sectionIDs = document.sections.map(\.id)
+        XCTAssertEqual(
+            Set(sectionIDs).count,
+            sectionIDs.count,
+            "Duplicate Section.id detected in document",
+            file: file,
+            line: line
+        )
+    }
+
+    private func buildLongMultiSectionReply() -> String {
+        var sections: [String] = []
+        for idx in 1...10 {
+            let section = """
+            ## 第 \(idx) 节：流式增量解析与缓存设计
+
+            **结论：**第 \(idx) 节总结了长对话场景下 Markdown 增量解析的边界条件、缓存命中策略与视图复用机制。在持续流式输出时，已封口的顶层块不应再次调用全文解析，而应直接复用冻结块及其预计算列宽，参见 [日志 \(idx)](kite-attachment:\(idx))。
+
+            - [x] 已完成第 \(idx) 节块边界线性扫描校验
+            - [ ] 待在长会话基准中复核第 \(idx) 节吞吐表现
+            - 保持稳定 `Block.id` 与 `Section.id` 以避免 SwiftUI 重建已冻结子树
+
+            > 第 \(idx) 节补充说明：当尾部存在未闭合的代码围栏、表格或加粗标记时，仅在 `openTail` 范围内执行解析。
+
+            ```swift
+            func handleStreamingDelta\(idx)(prefixCount: Int, tailLength: Int) -> Int {
+                // Keep frozen prefix cached and only reparse the active tail slice.
+                return prefixCount + tailLength
+            }
+            ```
+
+            | 阶段 | 处理范围 | 复杂度 |
+            | :--- | :---: | ---: |
+            | 块切分 \(idx) | 顶层边界 | `O(N)` |
+            | 尾部重解析 | 活跃尾部 | `O(tail)` |
+            """
+            sections.append(section)
+        }
+        return sections.joined(separator: "\n\n")
+    }
+}
