@@ -755,4 +755,28 @@
     <string name="swarm_member_inspect_title">Swarm 成员只读记录</string>
     <string name="swarm_member_inspect_unavailable">暂时无法读取该成员的对话记录。</string>
     <string name="swarm_swipe_hint">左滑打开 Swarm 蜂巢面板</string>
+
+    <string name="chat_find_open">在对话中查找</string>
+    <string name="chat_find_count">%1$d / %2$d</string>
+    <string name="chat_find_empty">无匹配内容</string>
+    <string name="chat_find_previous">上一个匹配</string>
+    <string name="chat_find_next">下一个匹配</string>
+    <string name="chat_find_clear">清空查找</string>
+    <string name="chat_find_include_tools">包含工具</string>
+    <string name="chat_find_loaded_only">仅查找已加载的消息</string>
+    <string name="chat_find_load_older">加载更早并继续查找</string>
+    <string name="chat_turns_open">对话轮次</string>
+    <string name="chat_turn_ordinal">第 %1$d 轮</string>
+    <string name="chat_turn_no_reply">暂无助手回复</string>
+    <string name="chat_turns_empty">暂无对话轮次</string>
+    <string name="chat_bookmarks">书签</string>
+    <string name="chat_bookmark_add">加入书签</string>
+    <string name="chat_bookmark_remove">移除书签</string>
+    <string name="chat_bookmarks_empty">暂无书签</string>
+    <string name="chat_bookmark_unloaded">该书签位于尚未加载的历史消息中</string>
+    <string name="chat_perf_toggle">聊天性能面板</string>
+    <string name="chat_perf_layout">布局 P50/P95 %1$.1f / %2$.1f ms</string>
+    <string name="chat_perf_over">超预算 %1$d 次</string>
+    <string name="chat_perf_rows">%1$d 行</string>
+    <string name="chat_perf_heap">堆内存 %1$.1f MiB</string>
 </resources>
