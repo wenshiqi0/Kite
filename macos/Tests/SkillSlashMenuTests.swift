@@ -185,7 +185,7 @@ final class SkillSlashMenuTests: XCTestCase {
 
         // Deleting '/' clears dismissal; typing a fresh '/' reopens.
         menu.updateEditor(text: "", selection: NSRange(location: 0, length: 0), hasMarkedText: false)
-        XCTAssertNil(menu.dismissedSlashStart)
+        XCTAssertTrue(menu.dismissedSlashStarts.isEmpty)
         menu.updateEditor(text: "/", selection: NSRange(location: 1, length: 0), hasMarkedText: false)
         XCTAssertTrue(menu.isOpen(canUseSkills: true))
 
@@ -193,31 +193,48 @@ final class SkillSlashMenuTests: XCTestCase {
         menu.reset(draft: "")
         menu.updateEditor(text: "a /med", selection: NSRange(location: 6, length: 0), hasMarkedText: false)
         menu.dismiss()
-        XCTAssertEqual(menu.dismissedSlashStart, 2)
+        XCTAssertEqual(menu.dismissedSlashStarts, [2])
         menu.updateEditor(text: "a /med", selection: NSRange(location: 0, length: 0), hasMarkedText: false)
         menu.updateEditor(text: "xa /med", selection: NSRange(location: 1, length: 0), hasMarkedText: false)
-        XCTAssertEqual(menu.dismissedSlashStart, 3)
+        XCTAssertEqual(menu.dismissedSlashStarts, [3])
         menu.updateEditor(text: "xa /med", selection: NSRange(location: 7, length: 0), hasMarkedText: false)
         XCTAssertFalse(menu.isOpen(canUseSkills: true))
 
         // Deleting prefix before dismissed slash shifts dismissal back.
         menu.updateEditor(text: "xa /med", selection: NSRange(location: 1, length: 0), hasMarkedText: false)
         menu.updateEditor(text: "a /med", selection: NSRange(location: 0, length: 0), hasMarkedText: false)
-        XCTAssertEqual(menu.dismissedSlashStart, 2)
+        XCTAssertEqual(menu.dismissedSlashStarts, [2])
         menu.updateEditor(text: "a /med", selection: NSRange(location: 6, length: 0), hasMarkedText: false)
         XCTAssertFalse(menu.isOpen(canUseSkills: true))
 
-        // Pasting '/new ' at offset 0 before dismissed '/med' shifts dismissal to '/med' and allows '/new' to open.
+        // Pasting '/new ' at offset 0 before dismissed '/med' shifts dismissal to '/med' and allows '/new' to open;
+        // dismissing '/new' preserves '/med' dismissal across cursor bounces, while deleting+retyping '/new' reopens it.
         menu.reset(draft: "")
         menu.updateEditor(text: "/med", selection: NSRange(location: 4, length: 0), hasMarkedText: false)
         menu.dismiss()
-        XCTAssertEqual(menu.dismissedSlashStart, 0)
+        XCTAssertEqual(menu.dismissedSlashStarts, [0])
         menu.updateEditor(text: "/med", selection: NSRange(location: 0, length: 0), hasMarkedText: false)
         menu.updateEditor(text: "/new /med", selection: NSRange(location: 5, length: 0), hasMarkedText: false)
-        XCTAssertEqual(menu.dismissedSlashStart, 5)
+        XCTAssertEqual(menu.dismissedSlashStarts, [5])
         menu.updateEditor(text: "/new /med", selection: NSRange(location: 4, length: 0), hasMarkedText: false)
         XCTAssertTrue(menu.isOpen(canUseSkills: true))
         XCTAssertEqual(menu.query(canUseSkills: true), "new")
+        menu.dismiss()
+        XCTAssertEqual(menu.dismissedSlashStarts, [0, 5])
+        XCTAssertFalse(menu.isOpen(canUseSkills: true))
+        menu.updateEditor(text: "/new /med", selection: NSRange(location: 9, length: 0), hasMarkedText: false)
+        XCTAssertFalse(menu.isOpen(canUseSkills: true))
+        menu.updateEditor(text: "/new /med", selection: NSRange(location: 4, length: 0), hasMarkedText: false)
+        XCTAssertFalse(menu.isOpen(canUseSkills: true))
+
+        // Deleting and retyping '/new' clears only its dismissal while keeping '/med' dismissed.
+        menu.updateEditor(text: "/new /med", selection: NSRange(location: 1, length: 0), hasMarkedText: false)
+        menu.updateEditor(text: "new /med", selection: NSRange(location: 0, length: 0), hasMarkedText: false)
+        XCTAssertEqual(menu.dismissedSlashStarts, [4])
+        menu.updateEditor(text: "/new /med", selection: NSRange(location: 1, length: 0), hasMarkedText: false)
+        XCTAssertEqual(menu.dismissedSlashStarts, [5])
+        menu.updateEditor(text: "/new /med", selection: NSRange(location: 4, length: 0), hasMarkedText: false)
+        XCTAssertTrue(menu.isOpen(canUseSkills: true))
         menu.updateEditor(text: "/new /med", selection: NSRange(location: 9, length: 0), hasMarkedText: false)
         XCTAssertFalse(menu.isOpen(canUseSkills: true))
 
@@ -228,7 +245,7 @@ final class SkillSlashMenuTests: XCTestCase {
         menu.updateEditor(text: "a /med", selection: NSRange(location: 0, length: 0), hasMarkedText: false)
         menu.updateEditor(text: "nia /med", selection: NSRange(location: 2, length: 0), hasMarkedText: true)
         menu.updateEditor(text: "你a /med", selection: NSRange(location: 1, length: 0), hasMarkedText: false)
-        XCTAssertEqual(menu.dismissedSlashStart, 3)
+        XCTAssertEqual(menu.dismissedSlashStarts, [3])
         menu.updateEditor(text: "你a /med", selection: NSRange(location: 7, length: 0), hasMarkedText: false)
         XCTAssertFalse(menu.isOpen(canUseSkills: true))
 

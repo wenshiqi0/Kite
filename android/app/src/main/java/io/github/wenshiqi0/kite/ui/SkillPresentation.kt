@@ -93,17 +93,17 @@ private fun regionsEqual(a: String, aStart: Int, b: String, bStart: Int, length:
     return a.regionMatches(aStart, b, bStart, length)
 }
 
-internal fun reconcileDismissedSlashStart(
-    dismissedStart: Int?,
+internal fun reconcileDismissedSlashStarts(
+    dismissedStarts: Set<Int>,
     previousText: String,
     previousSelectionStart: Int,
     previousSelectionEnd: Int,
     newText: String,
     newSelectionStart: Int,
     newSelectionEnd: Int,
-): Int? {
-    if (dismissedStart == null) return null
-    if (newText == previousText) return dismissedStart
+): Set<Int> {
+    if (dismissedStarts.isEmpty()) return emptySet()
+    if (newText == previousText) return dismissedStarts
     val oldLen = previousText.length
     val newLen = newText.length
     val prevMin = minOf(previousSelectionStart, previousSelectionEnd).coerceIn(0, oldLen)
@@ -150,10 +150,17 @@ internal fun reconcileDismissedSlashStart(
         }
     }
 
-    val nextStart = when {
-        dismissedStart < oldEditStart -> dismissedStart
-        dismissedStart >= oldEditEnd -> dismissedStart + (newLen - oldLen)
-        else -> return null
+    val delta = newLen - oldLen
+    val next = LinkedHashSet<Int>(dismissedStarts.size)
+    for (dismissedStart in dismissedStarts) {
+        val mapped = when {
+            dismissedStart < oldEditStart -> dismissedStart
+            dismissedStart >= oldEditEnd -> dismissedStart + delta
+            else -> continue
+        }
+        if (isDismissedSlashStillPresent(newText, mapped)) {
+            next.add(mapped)
+        }
     }
-    return if (isDismissedSlashStillPresent(newText, nextStart)) nextStart else null
+    return next
 }

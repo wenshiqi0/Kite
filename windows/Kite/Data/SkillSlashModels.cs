@@ -135,8 +135,8 @@ internal static class SkillSlashHelper
         return a.AsSpan(aStart, length).SequenceEqual(b.AsSpan(bStart, length));
     }
 
-    public static int? ReconcileDismissedSlashStart(
-        int? dismissedStart,
+    public static HashSet<int> ReconcileDismissedSlashStarts(
+        IReadOnlyCollection<int> dismissedStarts,
         string previousText,
         int previousSelectionStart,
         int previousSelectionEnd,
@@ -144,8 +144,8 @@ internal static class SkillSlashHelper
         int newSelectionStart,
         int newSelectionEnd)
     {
-        if (dismissedStart is null) return null;
-        if (newText == previousText) return dismissedStart;
+        if (dismissedStarts.Count == 0) return [];
+        if (newText == previousText) return [.. dismissedStarts];
         int oldLen = previousText.Length;
         int newLen = newText.Length;
         int prevMin = Math.Clamp(Math.Min(previousSelectionStart, previousSelectionEnd), 0, oldLen);
@@ -190,19 +190,28 @@ internal static class SkillSlashHelper
             oldEditEnd = oldLen - suffix;
         }
 
-        int nextStart;
-        if (dismissedStart.Value < oldEditStart)
+        int delta = newLen - oldLen;
+        var next = new HashSet<int>(dismissedStarts.Count);
+        foreach (int dismissedStart in dismissedStarts)
         {
-            nextStart = dismissedStart.Value;
+            int mapped;
+            if (dismissedStart < oldEditStart)
+            {
+                mapped = dismissedStart;
+            }
+            else if (dismissedStart >= oldEditEnd)
+            {
+                mapped = dismissedStart + delta;
+            }
+            else
+            {
+                continue;
+            }
+            if (IsDismissedSlashStillPresent(newText, mapped))
+            {
+                next.Add(mapped);
+            }
         }
-        else if (dismissedStart.Value >= oldEditEnd)
-        {
-            nextStart = dismissedStart.Value + (newLen - oldLen);
-        }
-        else
-        {
-            return null;
-        }
-        return IsDismissedSlashStillPresent(newText, nextStart) ? nextStart : null;
+        return next;
     }
 }

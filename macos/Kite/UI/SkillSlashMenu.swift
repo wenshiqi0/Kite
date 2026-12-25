@@ -125,15 +125,15 @@ enum SlashSkillMatcher {
         return true
     }
 
-    static func reconcileDismissedSlashStart(
-        _ dismissedStart: Int?,
+    static func reconcileDismissedSlashStarts(
+        _ dismissedStarts: Set<Int>,
         previousText: String,
         previousSelection: NSRange,
         newText: String,
         newSelection: NSRange
-    ) -> Int? {
-        guard let dismissedStart else { return nil }
-        if newText == previousText { return dismissedStart }
+    ) -> Set<Int> {
+        guard !dismissedStarts.isEmpty else { return [] }
+        if newText == previousText { return dismissedStarts }
         let oldNS = previousText as NSString
         let newNS = newText as NSString
         let oldLen = oldNS.length
@@ -178,15 +178,23 @@ enum SlashSkillMatcher {
             oldEditEnd = oldLen - suffix
         }
 
-        let nextStart: Int
-        if dismissedStart < oldEditStart {
-            nextStart = dismissedStart
-        } else if dismissedStart >= oldEditEnd {
-            nextStart = dismissedStart + (newLen - oldLen)
-        } else {
-            return nil
+        let delta = newLen - oldLen
+        var next: Set<Int> = []
+        next.reserveCapacity(dismissedStarts.count)
+        for dismissedStart in dismissedStarts {
+            let mapped: Int
+            if dismissedStart < oldEditStart {
+                mapped = dismissedStart
+            } else if dismissedStart >= oldEditEnd {
+                mapped = dismissedStart + delta
+            } else {
+                continue
+            }
+            if isDismissedSlashStillPresent(in: newText, dismissedStart: mapped) {
+                next.insert(mapped)
+            }
         }
-        return isDismissedSlashStillPresent(in: newText, dismissedStart: nextStart) ? nextStart : nil
+        return next
     }
 }
 
@@ -212,7 +220,7 @@ final class ComposerEditorController {
 @Observable
 final class ComposerSkillMenuState {
     var manualOpen = false
-    var dismissedSlashStart: Int? = nil
+    var dismissedSlashStarts: Set<Int> = []
     var activeText = ""
     var activeSelection = NSRange(location: 0, length: 0)
     var hasMarkedText = false
@@ -224,7 +232,7 @@ final class ComposerSkillMenuState {
 
     func reset(draft: String = "") {
         manualOpen = false
-        dismissedSlashStart = nil
+        dismissedSlashStarts = []
         activeText = draft
         activeSelection = NSRange(location: (draft as NSString).length, length: 0)
         lastReconciledText = activeText
@@ -237,8 +245,8 @@ final class ComposerSkillMenuState {
         activeText = draft
         activeSelection = NSRange(location: (draft as NSString).length, length: 0)
         guard !hasMarkedText else { return }
-        dismissedSlashStart = SlashSkillMatcher.reconcileDismissedSlashStart(
-            dismissedSlashStart,
+        dismissedSlashStarts = SlashSkillMatcher.reconcileDismissedSlashStarts(
+            dismissedSlashStarts,
             previousText: lastReconciledText,
             previousSelection: lastReconciledSelection,
             newText: activeText,
@@ -256,8 +264,8 @@ final class ComposerSkillMenuState {
         activeSelection = selection
         self.hasMarkedText = hasMarkedText
         guard !hasMarkedText else { return }
-        dismissedSlashStart = SlashSkillMatcher.reconcileDismissedSlashStart(
-            dismissedSlashStart,
+        dismissedSlashStarts = SlashSkillMatcher.reconcileDismissedSlashStarts(
+            dismissedSlashStarts,
             previousText: lastReconciledText,
             previousSelection: lastReconciledSelection,
             newText: text,
@@ -273,7 +281,7 @@ final class ComposerSkillMenuState {
     func activeSlashTrigger(canUseSkills: Bool) -> SlashSkillTrigger? {
         guard canUseSkills, !hasMarkedText else { return nil }
         guard let raw = SlashSkillMatcher.findTrigger(in: activeText, selection: activeSelection) else { return nil }
-        return dismissedSlashStart == raw.start ? nil : raw
+        return dismissedSlashStarts.contains(raw.start) ? nil : raw
     }
 
     func isOpen(canUseSkills: Bool) -> Bool {
@@ -297,19 +305,21 @@ final class ComposerSkillMenuState {
     }
 
     func openManual() {
-        dismissedSlashStart = nil
         if !hasMarkedText {
             lastReconciledText = activeText
             lastReconciledSelection = activeSelection
         }
         let raw = SlashSkillMatcher.findTrigger(in: activeText, selection: activeSelection)
+        if let raw {
+            dismissedSlashStarts.remove(raw.start)
+        }
         manualOpen = raw == nil
         editorController.focusEditor()
     }
 
     func dismiss() {
         if let raw = SlashSkillMatcher.findTrigger(in: activeText, selection: activeSelection) {
-            dismissedSlashStart = raw.start
+            dismissedSlashStarts.insert(raw.start)
         }
         if !hasMarkedText {
             lastReconciledText = activeText
@@ -320,7 +330,6 @@ final class ComposerSkillMenuState {
 
     func close() {
         manualOpen = false
-        dismissedSlashStart = nil
         highlightedPath = nil
     }
 
@@ -336,7 +345,16 @@ final class ComposerSkillMenuState {
         let trigger = activeSlashTrigger(canUseSkills: model.canChooseSkills)
         let alreadySelected = model.snapshot?.composer.skills.selected.contains(where: { $0.path == skill.path }) == true
         if let trigger {
-            let cleaned = SlashSkillMatcher.removeTrigger(from: activeText, trigger: trigger)
+            let previousText = activeText
+            let cleaned = SlashSkillMatcher.removeTrigger(from: previousText, trigger: trigger)
+            let removedLength = (previousText as NSString).length - (cleaned.text as NSString).length
+            dismissedSlashStarts = SlashSkillMatcher.reconcileDismissedSlashStarts(
+                dismissedSlashStarts,
+                previousText: previousText,
+                previousSelection: NSRange(location: trigger.start, length: max(0, removedLength)),
+                newText: cleaned.text,
+                newSelection: NSRange(location: cleaned.cursor, length: 0)
+            )
             activeText = cleaned.text
             activeSelection = NSRange(location: cleaned.cursor, length: 0)
             lastReconciledText = activeText

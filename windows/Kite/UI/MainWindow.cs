@@ -37,7 +37,7 @@ internal sealed class MainWindow : Window
     private readonly TextBlock skillMenuStatus = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 8, 12, 8), Visibility = Visibility.Collapsed };
     private readonly ListBox skillMenuList = new() { MaxHeight = 240, Focusable = false, BorderThickness = new Thickness(0), Background = Brushes.Transparent, Padding = new Thickness(4) };
     private bool manualSkillMenuOpen, imeComposing, skillBusy;
-    private int? dismissedSlashStart;
+    private HashSet<int> dismissedSlashStarts = [];
     private string lastDraftText = "";
     private int lastDraftSelectionStart, lastDraftSelectionEnd;
     private string? highlightedSkillPath;
@@ -374,7 +374,7 @@ internal sealed class MainWindow : Window
             string nextContext = state.Text("conversation_context");
             if (context != nextContext)
             {
-                CloseSkillMenu();
+                ResetSkillMenu();
                 imeComposing = false;
                 drafts[context] = draft.Text;
                 context = nextContext;
@@ -1562,7 +1562,7 @@ internal sealed class MainWindow : Window
     {
         if (!CanChooseSkills()) return null;
         var raw = SkillSlashHelper.FindTrigger(draft.Text, draft.SelectionStart, draft.SelectionStart + draft.SelectionLength);
-        if (raw is null || dismissedSlashStart == raw.Start) return null;
+        if (raw is null || dismissedSlashStarts.Contains(raw.Start)) return null;
         return raw;
     }
     private void UpdateSkillMenuFromEditor()
@@ -1571,8 +1571,8 @@ internal sealed class MainWindow : Window
         int selStart = draft.SelectionStart;
         int selEnd = selStart + draft.SelectionLength;
         bool textChanged = currentText != lastDraftText;
-        dismissedSlashStart = SkillSlashHelper.ReconcileDismissedSlashStart(
-            dismissedSlashStart,
+        dismissedSlashStarts = SkillSlashHelper.ReconcileDismissedSlashStarts(
+            dismissedSlashStarts,
             lastDraftText,
             lastDraftSelectionStart,
             lastDraftSelectionEnd,
@@ -1589,7 +1589,7 @@ internal sealed class MainWindow : Window
 
         var raw = SkillSlashHelper.FindTrigger(currentText, selStart, selEnd);
         bool canChoose = CanChooseSkills();
-        bool shouldOpen = canChoose && (manualSkillMenuOpen || (raw is not null && dismissedSlashStart != raw.Start));
+        bool shouldOpen = canChoose && (manualSkillMenuOpen || (raw is not null && !dismissedSlashStarts.Contains(raw.Start)));
         if (!shouldOpen)
         {
             if (skillPopup.IsOpen) skillPopup.IsOpen = false;
@@ -1611,7 +1611,7 @@ internal sealed class MainWindow : Window
     private void DismissSkillMenu()
     {
         var raw = SkillSlashHelper.FindTrigger(draft.Text, draft.SelectionStart, draft.SelectionStart + draft.SelectionLength);
-        if (raw is not null) dismissedSlashStart = raw.Start;
+        if (raw is not null) dismissedSlashStarts.Add(raw.Start);
         SyncLastDraftSnapshot();
         manualSkillMenuOpen = false;
         skillPopup.IsOpen = false;
@@ -1619,10 +1619,14 @@ internal sealed class MainWindow : Window
     private void CloseSkillMenu()
     {
         manualSkillMenuOpen = false;
-        dismissedSlashStart = null;
         highlightedSkillPath = null;
         skillMenuSignature = "";
         skillPopup.IsOpen = false;
+    }
+    private void ResetSkillMenu()
+    {
+        dismissedSlashStarts.Clear();
+        CloseSkillMenu();
     }
     private int HighlightedSkillIndex()
     {
@@ -1894,7 +1898,17 @@ internal sealed class MainWindow : Window
         bool alreadySelected = SelectedSkills().Any(s => s.Path == skill.Path);
         if (trigger is not null)
         {
-            var cleaned = SkillSlashHelper.RemoveTrigger(draft.Text, trigger);
+            string previousText = draft.Text;
+            var cleaned = SkillSlashHelper.RemoveTrigger(previousText, trigger);
+            int removedEnd = trigger.Start + (previousText.Length - cleaned.Text.Length);
+            dismissedSlashStarts = SkillSlashHelper.ReconcileDismissedSlashStarts(
+                dismissedSlashStarts,
+                previousText,
+                trigger.Start,
+                removedEnd,
+                cleaned.Text,
+                cleaned.Cursor,
+                cleaned.Cursor);
             rendering = true;
             try
             {
@@ -1926,9 +1940,9 @@ internal sealed class MainWindow : Window
             DismissSkillMenu();
             return;
         }
-        dismissedSlashStart = null;
         SyncLastDraftSnapshot();
         var raw = SkillSlashHelper.FindTrigger(lastDraftText, lastDraftSelectionStart, lastDraftSelectionEnd);
+        if (raw is not null) dismissedSlashStarts.Remove(raw.Start);
         manualSkillMenuOpen = raw is null;
         skillPopupBorder.Width = Math.Max(320, draftContainer.ActualWidth);
         skillPopup.IsOpen = true;

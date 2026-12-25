@@ -46,7 +46,7 @@ import io.github.wenshiqi0.kite.ui.theme.KiteColors
 class ComposerSkillSlashState(initialDraft: String = "") {
     var manualOpen by mutableStateOf(false)
         private set
-    var dismissedSlashStart by mutableStateOf<Int?>(null)
+    var dismissedSlashStarts by mutableStateOf<Set<Int>>(emptySet())
         private set
     var highlightedPath by mutableStateOf<String?>(null)
         private set
@@ -58,8 +58,8 @@ class ComposerSkillSlashState(initialDraft: String = "") {
 
     fun syncDraft(fieldValue: TextFieldValue) {
         val textChanged = fieldValue.text != lastText
-        dismissedSlashStart = reconcileDismissedSlashStart(
-            dismissedStart = dismissedSlashStart,
+        dismissedSlashStarts = reconcileDismissedSlashStarts(
+            dismissedStarts = dismissedSlashStarts,
             previousText = lastText,
             previousSelectionStart = lastSelectionStart,
             previousSelectionEnd = lastSelectionEnd,
@@ -82,7 +82,7 @@ class ComposerSkillSlashState(initialDraft: String = "") {
             fieldValue.selection.start,
             fieldValue.selection.end,
         ) ?: return null
-        return if (dismissedSlashStart == raw.start) null else raw
+        return if (raw.start in dismissedSlashStarts) null else raw
     }
 
     fun isOpen(fieldValue: TextFieldValue, canUseSkills: Boolean): Boolean =
@@ -95,7 +95,6 @@ class ComposerSkillSlashState(initialDraft: String = "") {
     }
 
     fun openManual(fieldValue: TextFieldValue = TextFieldValue("")) {
-        dismissedSlashStart = null
         lastText = fieldValue.text
         lastSelectionStart = fieldValue.selection.start
         lastSelectionEnd = fieldValue.selection.end
@@ -104,6 +103,9 @@ class ComposerSkillSlashState(initialDraft: String = "") {
             fieldValue.selection.start,
             fieldValue.selection.end,
         )
+        if (raw != null) {
+            dismissedSlashStarts = dismissedSlashStarts - raw.start
+        }
         manualOpen = raw == null
     }
 
@@ -114,7 +116,7 @@ class ComposerSkillSlashState(initialDraft: String = "") {
             fieldValue.selection.end,
         )
         if (raw != null) {
-            dismissedSlashStart = raw.start
+            dismissedSlashStarts = dismissedSlashStarts + raw.start
         }
         lastText = fieldValue.text
         lastSelectionStart = fieldValue.selection.start
@@ -124,7 +126,6 @@ class ComposerSkillSlashState(initialDraft: String = "") {
 
     fun close() {
         manualOpen = false
-        dismissedSlashStart = null
         highlightedPath = null
     }
 
@@ -149,6 +150,16 @@ class ComposerSkillSlashState(initialDraft: String = "") {
         val trigger = activeSlashTrigger(fieldValue, canUseSkills)
         if (trigger != null) {
             val cleaned = removeSlashSkillTrigger(fieldValue.text, trigger)
+            val removedEnd = trigger.start + (fieldValue.text.length - cleaned.text.length)
+            dismissedSlashStarts = reconcileDismissedSlashStarts(
+                dismissedStarts = dismissedSlashStarts,
+                previousText = fieldValue.text,
+                previousSelectionStart = trigger.start,
+                previousSelectionEnd = removedEnd,
+                newText = cleaned.text,
+                newSelectionStart = cleaned.cursor,
+                newSelectionEnd = cleaned.cursor,
+            )
             val nextValue = TextFieldValue(cleaned.text, TextRange(cleaned.cursor))
             lastText = nextValue.text
             lastSelectionStart = nextValue.selection.start
