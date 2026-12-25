@@ -328,11 +328,15 @@ final class ChatTurnNavigationAndFindTests: XCTestCase {
         let legacyKeyA = try XCTUnwrap(ChatTurnBookmarkStore.legacyConversationKey(host: "host-1", conversation: contextA))
         let legacyColonKeyB = "host-2::\(contextB)"
 
-        // Pre-populate legacy format directly in UserDefaults.
-        let legacyPayload = """
-        {"conversations":[{"conversation":"\(legacyKeyA)","entryKeys":["m:u1"]},{"conversation":"\(legacyColonKeyB)","entryKeys":["m:u1","m:u2"]}]}
-        """
-        defaults.set(Data(legacyPayload.utf8), forKey: "legacy.bookmarks")
+        // Pre-populate legacy format directly in UserDefaults with valid JSON escaping for U+001F.
+        let legacyObject: [String: Any] = [
+            "conversations": [
+                ["conversation": legacyKeyA, "entryKeys": ["m:u1"]],
+                ["conversation": legacyColonKeyB, "entryKeys": ["m:u1", "m:u2"]]
+            ]
+        ]
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyObject)
+        defaults.set(legacyData, forKey: "legacy.bookmarks")
 
         let store = ChatTurnBookmarkStore(defaults: defaults, storageKey: "legacy.bookmarks")
         XCTAssertEqual(store.bookmarks(for: contextA, legacyHost: "host-1"), [.message("u1")])
