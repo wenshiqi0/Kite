@@ -64,8 +64,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -216,62 +222,374 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val initializationFailed = vm.sessionStartup == SessionStartupPhase.FAILED
     val showInitialization = (initializingSession || initializationFailed) && (vm.creatingAgent || entries.isEmpty())
     val conversationContext=timeline.context
+    val timelineVersion = timeline.version
     val streamingId=timeline.messages.lastOrNull{it.role==ItemRole.ASSISTANT}?.id
+    val hasAgentStartFailure = state?.failure?.kind == FailureKind.AGENT_START
+    val showEmptyWelcome = agent == null && currentSession == null
+    val hasOlderHistory = state?.history?.hasOlder == true
+    val leadingChatRows = countLeadingChatRows(hasAgentStartFailure, showEmptyWelcome, hasOlderHistory)
     val chatScroll = key(conversationContext) { rememberLazyListState(cacheWindow = ChatHistoryCacheWindow) }
     var followTail by remember(conversationContext){mutableStateOf(true)}
     var touchingHistory by remember(conversationContext){mutableStateOf(false)}
     val tailMargin=remember(conversationContext){ChatTailMargin()}
     val followGate=remember(conversationContext){ChatTailFollowGate()}
     var latestVisible by remember(conversationContext){mutableStateOf(false)}
-    var requestedOlder by remember(conversationContext) { mutableStateOf(false) }
-    var olderAnchor by remember(conversationContext) { mutableStateOf<Pair<String, Int>?>(null) }
-    val firstChatKey = entries.firstOrNull()?.key
-    LaunchedEffect(conversationContext, firstChatKey, state?.history?.failed) {
-        val anchor = olderAnchor ?: return@LaunchedEffect
-        if (state?.history?.failed == true || firstChatKey != anchor.first) {
-            olderAnchor = null
-            // The button may be the first visible item. Keep the actual message
-            // in place, including when a large prepend exceeds Compose's key map.
-            if (!followTail && chatScroll.firstVisibleItemIndex <= 1) {
-                val row = entries.indexOfFirst { it.key == anchor.first }
-                if (row > 0) {
-                    val header = if (state?.history?.hasOlder == true) 1 else 0
-                    val error = if (state?.failure?.kind == FailureKind.AGENT_START) 1 else 0
-                    chatScroll.scrollToItem(header + error + row, -anchor.second)
+    var olderRequestInFlight by remember(conversationContext) { mutableStateOf(false) }
+    val transcriptHolder = remember(conversationContext) { WorkspaceTranscriptHolder() }
+    val anchorTracker = remember(conversationContext) { ChatAnchorTracker() }
+    val bookmarkStore = remember(context) { SharedPrefsBookmarkStore(context) }
+    var perfHudEnabled by remember { mutableStateOf(false) }
+    val perfStats = remember { ChatPerformanceStats() }
+    val currentCoreSnapshot = rememberUpdatedState(state)
+    val currentConversationContext = rememberUpdatedState(conversationContext)
+    val currentResponsePhase = rememberUpdatedState(state?.responsePhase)
+
+    SideEffect {
+        transcriptHolder.leadingRows = leadingChatRows
+        transcriptHolder.rowCount = entries.size
+    }
+
+    val layoutMetricsCallback: ((Long) -> Unit)? = remember(perfHudEnabled, perfStats, transcriptHolder) {
+        if (perfHudEnabled) {
+            { durationNs -> perfStats.recordLayout(durationNs, transcriptHolder.rowCount) }
+        } else {
+            null
+        }
+    }
+
+    fun jumpToRow(key: String) {
+        val targetContext = currentConversationContext.value
+        if (targetContext.isEmpty() || timeline.context != targetContext) return
+        if (timeline.rowIndexOf(key) == null) return
+        followTail = false
+        followGate.onProgrammaticNavigation()
+        anchorTracker.clear()
+        transcriptHolder.anchorBaseVersion = null
+        transcriptHolder.jumpJob?.cancel()
+        transcriptHolder.jumpJob = scope.launch {
+            transcriptHolder.programmaticScroll = true
+            try {
+                if (timeline.context != targetContext || currentConversationContext.value != targetContext) return@launch
+                val freshRow = timeline.rowIndexOf(key) ?: return@launch
+                val targetIndex = transcriptHolder.leadingRows + freshRow
+                chatScroll.scrollToItem(targetIndex, 0)
+            } finally {
+                transcriptHolder.programmaticScroll = false
+                followGate.onProgrammaticNavigation()
+            }
+        }
+    }
+
+    val currentJumpToRow = rememberUpdatedState(::jumpToRow)
+    val findController = remember(conversationContext, bookmarkStore) {
+        ChatFindController(
+            scope = scope,
+            store = bookmarkStore,
+            onJump = { key -> currentJumpToRow.value(key) },
+        ).also { it.resetForContext(conversationContext) }
+    }
+
+    fun recordUserScrolled() {
+        transcriptHolder.userScrollGeneration += 1L
+        anchorTracker.onUserMoved()
+        transcriptHolder.anchorBaseVersion = null
+        transcriptHolder.activeContinuePage?.let { pending ->
+            transcriptHolder.activeContinuePage = null
+            findController.finishContinue(pending, null)
+        }
+    }
+
+    fun requestOlder(page: FindPage?) {
+        val snapshotState = currentCoreSnapshot.value
+        val targetContext = currentConversationContext.value
+        val valid = transcriptHolder.activeOlderRequestId == 0L &&
+            targetContext.isNotEmpty() &&
+            snapshotState != null &&
+            snapshotState.connection == ConnectionStatus.CONNECTED &&
+            snapshotState.conversationContext == targetContext &&
+            snapshotState.history.hasOlder &&
+            !snapshotState.history.loading &&
+            timeline.context == targetContext &&
+            (page == null || page.base.context == targetContext)
+        if (!valid) {
+            if (page != null) {
+                findController.finishContinue(page, null)
+            }
+            return
+        }
+
+        val baseVersion = page?.base ?: timeline.version
+        val requestId = ++transcriptHolder.nextOlderRequestId
+        val startUserScrollGen = transcriptHolder.userScrollGeneration
+        transcriptHolder.activeOlderRequestId = requestId
+        transcriptHolder.activeContinuePage = page
+        transcriptHolder.anchorBaseVersion = baseVersion
+        transcriptHolder.anchorCapturedLeadingRows = transcriptHolder.leadingRows
+        transcriptHolder.anchorUserScrollGen = startUserScrollGen
+        olderRequestInFlight = true
+        followTail = false
+        followGate.onProgrammaticNavigation()
+        anchorTracker.capture(chatScroll.layoutInfo, timeline::rowIndexOf)
+
+        var commandDone = false
+        var commandFailed = false
+        vm.engine.command {
+            try {
+                vm.engine.core.loadOlderHistory(targetContext)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                commandFailed = true
+                throw error
+            } finally {
+                commandDone = true
+            }
+        }
+
+        transcriptHolder.olderJob?.cancel()
+        transcriptHolder.olderJob = scope.launch {
+            var resolved = false
+            var sawLoadingTrue = snapshotState.history.loading
+            var settledWithoutPrependAtMs: Long? = null
+            var commandDoneAtMs: Long? = null
+            var lastCheckedVersion = baseVersion
+            val startedAtMs = System.nanoTime() / 1_000_000L
+
+            fun readTick(): OlderWatchTick {
+                val s = currentCoreSnapshot.value
+                return OlderWatchTick(
+                    timelineContext = timeline.context,
+                    timelineVersion = timeline.version,
+                    timelineAppliedContext = timeline.appliedContext,
+                    timelineRevision = timeline.revision,
+                    snapshotContext = s?.conversationContext,
+                    snapshotRevision = s?.conversationRevision,
+                    connected = s?.connection == ConnectionStatus.CONNECTED,
+                    hasOlder = s?.history?.hasOlder == true,
+                    loading = s?.history?.loading == true,
+                    failed = s?.history?.failed == true,
+                )
+            }
+
+            try {
+                withTimeoutOrNull(OLDER_REQUEST_TIMEOUT_MS) {
+                    val ticks = merge(
+                        snapshotFlow { readTick() },
+                        flow {
+                            while (true) {
+                                delay(OLDER_POLL_INTERVAL_MS)
+                                emit(readTick())
+                            }
+                        },
+                    )
+
+                    ticks.first { tick ->
+                        if (transcriptHolder.activeOlderRequestId != requestId) {
+                            return@first true
+                        }
+                        val nowMs = System.nanoTime() / 1_000_000L
+                        if (commandDone && commandDoneAtMs == null) {
+                            commandDoneAtMs = nowMs
+                        }
+
+                        if (tick.timelineContext != targetContext ||
+                            tick.snapshotContext != targetContext ||
+                            !tick.connected ||
+                            tick.failed ||
+                            commandFailed
+                        ) {
+                            resolved = true
+                            if (page != null) findController.finishContinue(page, null)
+                            anchorTracker.clear()
+                            transcriptHolder.anchorBaseVersion = null
+                            return@first true
+                        }
+
+                        if (tick.loading) {
+                            sawLoadingTrue = true
+                            settledWithoutPrependAtMs = null
+                        }
+
+                        if (tick.timelineVersion != lastCheckedVersion) {
+                            lastCheckedVersion = tick.timelineVersion
+                            val snap = timeline.snapshotSince(baseVersion)
+                            if (snap.change.reset) {
+                                resolved = true
+                                if (page != null) findController.finishContinue(page, null)
+                                anchorTracker.clear()
+                                transcriptHolder.anchorBaseVersion = null
+                                return@first true
+                            }
+                            if (snap.change.prepended.isNotEmpty()) {
+                                resolved = true
+                                transcriptHolder.lastPrependVersion = tick.timelineVersion
+                                val userMoved = transcriptHolder.userScrollGeneration != startUserScrollGen
+                                if (userMoved) {
+                                    anchorTracker.clear()
+                                    transcriptHolder.anchorBaseVersion = null
+                                    if (page != null) findController.finishContinue(page, null)
+                                } else if (page != null) {
+                                    findController.finishContinue(page, snap)
+                                }
+                                return@first true
+                            }
+                        }
+
+                        val caughtUp = tick.snapshotRevision != null &&
+                            tick.timelineAppliedContext == targetContext &&
+                            tick.timelineRevision >= tick.snapshotRevision
+                        val doneAt = commandDoneAtMs
+                        if (sawLoadingTrue && !tick.loading && caughtUp) {
+                            val since = settledWithoutPrependAtMs ?: nowMs.also { settledWithoutPrependAtMs = it }
+                            if (nowMs - since >= OLDER_SETTLE_GRACE_MS) {
+                                resolved = true
+                                if (page != null) findController.finishContinue(page, null)
+                                anchorTracker.clear()
+                                transcriptHolder.anchorBaseVersion = null
+                                return@first true
+                            }
+                        } else if (!sawLoadingTrue && !tick.loading && doneAt != null) {
+                            val grace = if (!tick.hasOlder && caughtUp) OLDER_SETTLE_GRACE_MS else OLDER_NOOP_GRACE_MS
+                            if (nowMs - doneAt >= grace) {
+                                resolved = true
+                                if (page != null) findController.finishContinue(page, null)
+                                anchorTracker.clear()
+                                transcriptHolder.anchorBaseVersion = null
+                                return@first true
+                            }
+                        } else if (nowMs - startedAtMs >= OLDER_REQUEST_TIMEOUT_MS) {
+                            resolved = true
+                            if (page != null) findController.finishContinue(page, null)
+                            anchorTracker.clear()
+                            transcriptHolder.anchorBaseVersion = null
+                            return@first true
+                        }
+                        false
+                    }
+                }
+            } finally {
+                if (!resolved) {
+                    if (page != null) findController.finishContinue(page, null)
+                    if (transcriptHolder.activeOlderRequestId == requestId) {
+                        anchorTracker.clear()
+                        transcriptHolder.anchorBaseVersion = null
+                    }
+                }
+                if (transcriptHolder.activeOlderRequestId == requestId) {
+                    transcriptHolder.activeOlderRequestId = 0L
+                    transcriptHolder.activeContinuePage = null
+                    transcriptHolder.olderJob = null
+                    olderRequestInFlight = false
                 }
             }
         }
     }
-    val loadOlder by rememberUpdatedState(newValue = {
-        if (state?.history?.hasOlder == true && !state.history.loading &&
-            state.connection == ConnectionStatus.CONNECTED && state.conversationContext == conversationContext
-        ) {
-            olderAnchor = firstChatKey?.let { key ->
-                chatScroll.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }?.let { key to it.offset }
-            }
-            requestedOlder = true
-            followTail = false
-            vm.engine.command { vm.engine.core.loadOlderHistory(conversationContext) }
+
+    LaunchedEffect(conversationContext, findController, timelineVersion) {
+        if (timeline.context != conversationContext) return@LaunchedEffect
+        val previous = transcriptHolder.lastFindVersion
+        if (previous == timelineVersion) return@LaunchedEffect
+        val snapshot = timeline.snapshotSince(previous)
+        transcriptHolder.lastFindVersion = timelineVersion
+        if (!snapshot.change.reset && snapshot.change.prepended.isNotEmpty()) {
+            transcriptHolder.lastPrependVersion = timelineVersion
         }
-    })
+        findController.refresh(snapshot)
+    }
+
+    LaunchedEffect(conversationContext, chatScroll) {
+        snapshotFlow {
+            val layout = chatScroll.layoutInfo
+            val rows = timeline.rows
+            PrewarmWindow(
+                scrolling = chatScroll.isScrollInProgress,
+                firstVisibleIndex = layout.visibleItemsInfo.firstOrNull()?.index,
+                lastVisibleIndex = layout.visibleItemsInfo.lastOrNull()?.index,
+                leadingRows = transcriptHolder.leadingRows,
+                rowCount = rows.size,
+                firstRowKey = rows.firstOrNull()?.key,
+                lastRowKey = rows.lastOrNull()?.key,
+            )
+        }.collectLatest { window ->
+            if (window.scrolling) return@collectLatest
+            val firstIdx = window.firstVisibleIndex ?: return@collectLatest
+            val lastIdx = window.lastVisibleIndex ?: return@collectLatest
+            val rows = timeline.rows
+            if (rows.isEmpty()) return@collectLatest
+            val activeStreamingId = if (currentResponsePhase.value == ResponsePhase.RESPONDING) {
+                timeline.messages.lastOrNull { it.role == ItemRole.ASSISTANT }?.id
+            } else {
+                null
+            }
+            val nearby = collectNearbyNonStreamingItems(
+                rows = rows,
+                firstVisibleListIndex = firstIdx,
+                lastVisibleListIndex = lastIdx,
+                leadingRows = window.leadingRows,
+                streamingMessageId = activeStreamingId,
+            )
+            if (nearby.isNotEmpty()) {
+                prewarmMarkdown(context, nearby)
+            }
+        }
+    }
+
+    DisposableEffect(conversationContext, findController, transcriptHolder) {
+        onDispose {
+            transcriptHolder.jumpJob?.cancel()
+            transcriptHolder.jumpJob = null
+            transcriptHolder.olderJob?.cancel()
+            transcriptHolder.olderJob = null
+            transcriptHolder.activeContinuePage?.let { pending ->
+                transcriptHolder.activeContinuePage = null
+                findController.finishContinue(pending, null)
+            }
+            transcriptHolder.activeOlderRequestId = 0L
+            transcriptHolder.anchorBaseVersion = null
+            anchorTracker.clear()
+            findController.close()
+        }
+    }
+
+    val loadOlder by rememberUpdatedState(newValue = { requestOlder(null) })
+    val onUserScrolled by rememberUpdatedState(newValue = ::recordUserScrolled)
     val historyScroll=remember(conversationContext,inputDensity.density){object:NestedScrollConnection{
         override fun onPostScroll(consumed:Offset,available:Offset,source:NestedScrollSource):Offset{
+            if (consumed.y != 0f) onUserScrolled()
             if(consumed.y>0)followTail=false
             // A prepend keeps the stable row key at the same viewport offset. Layout,
             // programmatic tail-follow and one long fling must not drain the history.
-            if (!requestedOlder && (consumed.y > 0 || available.y > 0) &&
+            if (!transcriptHolder.requestedOlderInGesture && !olderRequestInFlight &&
+                (consumed.y > 0 || available.y > 0) &&
                 (source == NestedScrollSource.UserInput || !followTail) &&
                 chatScroll.firstVisibleItemIndex <= 1 &&
                 chatScroll.firstVisibleItemScrollOffset < inputDensity.density * 120
-            ) loadOlder()
+            ) {
+                transcriptHolder.requestedOlderInGesture = true
+                loadOlder()
+            }
             if(!followTail){tailMargin.scrolled(consumed.y/inputDensity.density);if(tailMargin.visible)latestVisible=true}
             return Offset.Zero
         }
     }}
     val draggingHistory by chatScroll.interactionSource.collectIsDraggedAsState()
     fun pauseHistory(){followTail=false}
-    fun jumpToLatest(){tailMargin.reset();followGate.reset();latestVisible=false;followTail=true}
-    LaunchedEffect(draggingHistory){if(draggingHistory)followTail=false}
+    fun jumpToLatest(){
+        transcriptHolder.jumpJob?.cancel()
+        transcriptHolder.jumpJob = null
+        anchorTracker.clear()
+        transcriptHolder.anchorBaseVersion = null
+        tailMargin.reset()
+        followGate.reset()
+        latestVisible=false
+        followTail=true
+    }
+    LaunchedEffect(draggingHistory){
+        if(draggingHistory){
+            followTail=false
+            onUserScrolled()
+        }
+    }
     LaunchedEffect(conversationContext,chatScroll,inputDensity.density){
         snapshotFlow{
             val layout=chatScroll.layoutInfo
@@ -284,7 +602,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             ChatTailSample(followTail,chatScroll.isScrollInProgress,chatScroll.canScrollForward,measurement)
         }.collectLatest{(following,scrolling,canForward,measurement)->
             if(measurement!=null)tailMargin.observe(measurement)
-            if(followGate.observe(following,scrolling,canForward,measurement,entries.isNotEmpty())){
+            if(followGate.observe(following,scrolling,canForward,measurement,entries.isNotEmpty(), programmaticScroll = transcriptHolder.programmaticScroll)){
                 followTail=true;tailMargin.reset()
             }
             latestVisible=shouldShowLatestIndicator(followTail,tailMargin.visible,measurement?.tailDistanceDp,measurement?.lowerBoundDp?:0f)
@@ -337,6 +655,15 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     LaunchedEffect(bridgeActive){if(!bridgeActive){videoReference.value?.closeRemoteKeyboard();vm.releaseMouseButtons()}}
     ClipboardBridge(vm,blocked=hideChrome || vm.settingsVisible || drawerActive)
     LaunchedEffect(hideChrome) { drawer.close(); if (hideChrome) { terminal = false; diagnostics = false; arrows = false; newSession = false; gestureHelp = false; usageDialog = false; controlRoomOpen = false; handoffTarget = null; noticeCenter = false } }
+    LaunchedEffect(hideChrome, vm.layout == DesktopLayout.Fullscreen, vm.settingsVisible) {
+        if (hideChrome || vm.layout == DesktopLayout.Fullscreen || vm.settingsVisible) {
+            transcriptHolder.jumpJob?.cancel()
+            transcriptHolder.jumpJob = null
+            anchorTracker.clear()
+            transcriptHolder.anchorBaseVersion = null
+            findController.close()
+        }
+    }
     LaunchedEffect(state?.pendingHostKey) { if (state?.pendingHostKey != null) controlRoomOpen = false }
     LaunchedEffect(landscape, vm.inPip) {
         if (vm.inPip) return@LaunchedEffect
@@ -345,7 +672,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     }
     LaunchedEffect(vm.layout, vm.inPip, state?.desktop?.status, state?.desktop?.sourceWidth, state?.desktop?.sourceHeight) { updatePip() }
     LaunchedEffect(vm.settingsVisible) { if (vm.settingsVisible) vm.exitTakeover() }
-    BackHandler(enabled = vm.settingsVisible || terminal || diagnostics || vm.showDesktop || panelOpen) {
+    BackHandler(enabled = vm.settingsVisible || terminal || diagnostics || findController.hasOpenOverlay || vm.showDesktop || panelOpen) {
         when {
             videoReference.value?.remoteKeyboardActive==true&&imeVisible -> videoReference.value?.closeRemoteKeyboard()
             terminal -> terminal = false
@@ -353,11 +680,12 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             vm.settingsVisible && vm.hostEditorVisible -> vm.hostEditorVisible = false
             vm.settingsVisible -> vm.settingsVisible = false
             vm.layout == DesktopLayout.Fullscreen -> vm.returnToChat(landscape)
+            findController.turnsOpen -> findController.closeTurns()
+            findController.findOpen -> findController.closeFind()
             panelOpen -> panelOpen = false
             vm.showDesktop -> enterPip()
         }
     }
-    BackHandler(enabled = drawerActive) { scope.launch { drawer.close() } }
     ModalNavigationDrawer(drawerState = drawer, scrimColor = if (hideChrome) Color.Transparent else DrawerDefaults.scrimColor, gesturesEnabled = drawerActive, drawerContent = {
         ModalDrawerSheet(drawerState = drawer, modifier = Modifier.width(310.dp), drawerContainerColor = KiteColors.Surface) {
             SessionDrawer(vm, state, close = { scope.launch { drawer.close() } }, open = { host, id -> vm.openSession(id, host); scope.launch { drawer.close() } }, create = { showNewSession(); scope.launch { drawer.close() } }, manageHosts = { vm.openHostManager(); scope.launch { drawer.close() } },
@@ -460,6 +788,24 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         else vm.takeOverDesktop()
                     },
                 ) { dismiss ->
+                    ChatNavigationActions(findController, dismiss)
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.chat_perf_toggle)) },
+                        leadingIcon = {
+                            ProductIcon(
+                                if (perfHudEnabled) Mark.Check else Mark.Dashboard,
+                                if (perfHudEnabled) KiteColors.Link else KiteColors.Muted,
+                            )
+                        },
+                        onClick = {
+                            dismiss()
+                            if (!perfHudEnabled) {
+                                perfStats.reset()
+                            }
+                            perfHudEnabled = !perfHudEnabled
+                        },
+                    )
+                    HorizontalDivider()
                     DropdownMenuItem(text = { Text(stringResource(R.string.new_session)) }, onClick = { dismiss(); showNewSession() },
                         enabled = state?.hostConnections?.any { it.connection == ConnectionStatus.CONNECTED } == true && !vm.creatingAgent && !vm.sessionBusy)
                     DropdownMenuItem(text = { Text(stringResource(R.string.open_desktop)) }, leadingIcon = { ProductIcon(Mark.Monitor) }, onClick = { dismiss(); setPanelOpen(false); vm.openDesktop() }, enabled = state?.connection == ConnectionStatus.CONNECTED)
@@ -548,7 +894,74 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         }
                     }
                 }
-                ChatViewport(chatScroll,conversationContext,{followTail && !touchingHistory && !vm.inPip && !vm.pipTransition},Modifier.weight(1f).fillMaxWidth().background(KiteColors.Background)){
+                ChatFindBar(
+                    controller = findController,
+                    hasOlder = hasOlderHistory,
+                    loading = state?.history?.loading == true || olderRequestInFlight,
+                    onContinue = {
+                        val page = findController.beginContinue(timeline.version)
+                        if (page != null) {
+                            requestOlder(page)
+                        }
+                    },
+                )
+                val anchorCorrection: () -> ChatPlacement? = {
+                    val primary = anchorTracker.primaryAnchor
+                    val baseVersion = transcriptHolder.anchorBaseVersion
+                    if (primary == null || baseVersion == null) {
+                        null
+                    } else if (transcriptHolder.userScrollGeneration != transcriptHolder.anchorUserScrollGen) {
+                        anchorTracker.clear()
+                        transcriptHolder.anchorBaseVersion = null
+                        null
+                    } else {
+                        val layoutInfo = chatScroll.layoutInfo
+                        val leading = transcriptHolder.leadingRows
+                        val versionChanged = timeline.version != baseVersion
+                        val newRowIndex = timeline.rowIndexOf(primary.key)
+                        val oldVisible = layoutInfo.visibleItemsInfo.firstOrNull { it.key == primary.key }
+                        val expectedIndex = newRowIndex?.let { leading + it }
+                        val leadingChanged = leading != transcriptHolder.anchorCapturedLeadingRows
+                        val shifted = expectedIndex == null ||
+                            oldVisible == null ||
+                            oldVisible.index != expectedIndex ||
+                            itemTopPx(oldVisible.offset, layoutInfo.viewportStartOffset) != primary.yPx
+                        val prependedConfirmed = versionChanged && (
+                            transcriptHolder.lastPrependVersion == timeline.version ||
+                                (oldVisible != null && newRowIndex != null &&
+                                    newRowIndex != oldVisible.index - transcriptHolder.anchorCapturedLeadingRows)
+                            )
+                        when {
+                            prependedConfirmed -> {
+                                transcriptHolder.anchorBaseVersion = null
+                                transcriptHolder.anchorCapturedLeadingRows = leading
+                                anchorTracker.consumeCorrection(timeline::rowIndexOf, leading, layoutInfo)
+                            }
+                            leadingChanged && shifted -> {
+                                transcriptHolder.anchorCapturedLeadingRows = leading
+                                anchorCorrectionNeeded(
+                                    anchor = primary,
+                                    rowIndex = newRowIndex,
+                                    leadingRows = leading,
+                                    beforePaddingPx = layoutInfo.beforeContentPadding,
+                                    visibleItems = layoutInfo.visibleItemsInfo.map {
+                                        VisibleChatItem(it.index, it.key, it.offset, it.size)
+                                    },
+                                    viewportStartOffset = layoutInfo.viewportStartOffset,
+                                    userMoved = false,
+                                )
+                            }
+                            else -> null
+                        }
+                    }
+                }
+                ChatViewport(
+                    state = chatScroll,
+                    context = conversationContext,
+                    following = { followTail && !touchingHistory && !vm.inPip && !vm.pipTransition },
+                    modifier = Modifier.weight(1f).fillMaxWidth().background(KiteColors.Background),
+                    anchorCorrection = anchorCorrection,
+                ) {
                 if (showInitialization) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
                     val details = state?.failure?.takeIf { it.kind == FailureKind.AGENT_START }?.details
                         ?: state?.composer?.details
@@ -560,30 +973,40 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 }
                 else {
                 val chatHistoryLabel = stringResource(R.string.chat_history_label)
-                LazyColumn(Modifier.fillMaxSize().nestedScroll(historyScroll).semantics { contentDescription=chatHistoryLabel }.pointerInput(conversationContext) {
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed=false,pass=PointerEventPass.Initial)
-                        requestedOlder=false
-                        touchingHistory=true
-                        try {
-                            do {val event=awaitPointerEvent(PointerEventPass.Initial)}while(event.changes.any{it.pressed})
-                        } finally {
-                            touchingHistory=false
-                        }
-                    }
-                }, state = chatScroll, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(CHAT_ROW_SPACING_DP.dp)) {
-                    if (state?.failure?.kind == FailureKind.AGENT_START) item {
+                LazyColumn(
+                    Modifier
+                        .fillMaxSize()
+                        .chatLayoutMetrics(layoutMetricsCallback)
+                        .nestedScroll(historyScroll)
+                        .semantics { contentDescription = chatHistoryLabel }
+                        .pointerInput(conversationContext) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                transcriptHolder.requestedOlderInGesture = false
+                                touchingHistory = true
+                                try {
+                                    do { val event = awaitPointerEvent(PointerEventPass.Initial) } while (event.changes.any { it.pressed })
+                                } finally {
+                                    touchingHistory = false
+                                }
+                            }
+                        },
+                    state = chatScroll,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(CHAT_ROW_SPACING_DP.dp),
+                ) {
+                    if (hasAgentStartFailure) item {
                         Surface(color = KiteColors.ErrorSurface, shape = RoundedCornerShape(16.dp)) {
                             Column(Modifier.padding(16.dp)) {
                                 Text(stringResource(R.string.agent_start_failed), color = KiteColors.Error)
-                                Text(state.failure!!.details, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                                Text(state?.failure?.details.orEmpty(), fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                                 currentSession?.let { session -> TextButton(onClick = { vm.resumeSession(session.id) }, enabled = !vm.sessionBusy) { Text(stringResource(R.string.retry)) } }
                                 TextButton(onClick = { vm.engine.command { vm.engine.core.clearFailure() } }) { Text(stringResource(R.string.dismiss)) }
                             }
                         }
                     }
 
-                    if (agent == null && currentSession == null) item {
+                    if (showEmptyWelcome) item {
                         Column(Modifier.fillMaxWidth().padding(top = 48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                             ProductIcon(Mark.Monitor, Muted, Modifier.size(36.dp))
                             Text(stringResource(if (state?.connection == ConnectionStatus.CONNECTED) R.string.no_active_sessions else R.string.workspace_welcome), color = Muted, modifier = Modifier.padding(16.dp))
@@ -594,11 +1017,14 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             } else Button(onClick = { vm.openMachineSettings() }) { Text(stringResource(R.string.open_host_settings)) }
                         }
                     }
-                    if (state?.history?.hasOlder == true) item(key = "history:older") {
+                    if (hasOlderHistory) item(key = "history:older") {
+                        val olderBusy = olderRequestInFlight || state?.history?.loading == true
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            TextButton(onClick = loadOlder, enabled = !state.history.loading &&
-                                state.connection == ConnectionStatus.CONNECTED) {
-                                Text(stringResource(if (state.history.loading) R.string.history_syncing else R.string.load_older_history))
+                            TextButton(
+                                onClick = { requestOlder(null) },
+                                enabled = !olderBusy && state?.connection == ConnectionStatus.CONNECTED,
+                            ) {
+                                Text(stringResource(if (olderBusy) R.string.history_syncing else R.string.load_older_history))
                             }
                         }
                     }
@@ -660,6 +1086,16 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     }
                 }
                 if(!followTail&&latestVisible&&entries.isNotEmpty())LatestMessageButton(::jumpToLatest,Modifier.align(Alignment.BottomEnd).padding(8.dp))
+                if (perfHudEnabled) {
+                    ChatPerformanceHud(
+                        enabled = true,
+                        stats = perfStats,
+                        rowCount = entries.size,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp),
+                    )
+                }
                 }
                 }
                 Column(Modifier.fillMaxWidth().onSizeChanged{footerHeight=with(density){it.height.toDp()}}){
@@ -948,6 +1384,13 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             }
         }
     }
+    BackHandler(enabled = drawerActive) { scope.launch { drawer.close() } }
+    if (!hideChrome && !vm.settingsVisible) {
+        ChatTurnSheet(
+            controller = findController,
+            onJump = ::jumpToRow,
+        )
+    }
     if (!hideChrome && !vm.settingsVisible) state?.pendingHostKey?.let { p -> AlertDialog(onDismissRequest = vm::disconnect,
         title = { Text(stringResource(R.string.host_key_title)) }, text = { Column { Text(p.address); Text(p.fingerprint, fontFamily = FontFamily.Monospace); Text(stringResource(R.string.host_key_hint)) } },
         confirmButton = { TextButton(onClick = { vm.trust(p.hostId, p.fingerprint) }) { Text(stringResource(R.string.host_key_trust)) } }, dismissButton = { TextButton(onClick = vm::disconnect) { Text(stringResource(R.string.cancel)) } }) }
@@ -1121,6 +1564,91 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         AlertDialog(onDismissRequest = { warning = null; vm.clearLocalError() }, title = { Text(stringResource(R.string.error_action)) }, text = { Text(error) }, confirmButton = { TextButton(onClick = { warning = null; vm.clearLocalError() }) { Text(stringResource(R.string.dismiss)) } })
     }
 }
+
+private class WorkspaceTranscriptHolder {
+    var lastFindVersion: TimelineVersion? = null
+    var lastPrependVersion: TimelineVersion? = null
+    var userScrollGeneration: Long = 0L
+    var programmaticScroll: Boolean = false
+    var leadingRows: Int = 0
+    var rowCount: Int = 0
+    var jumpJob: Job? = null
+    var olderJob: Job? = null
+    var activeOlderRequestId: Long = 0L
+    var nextOlderRequestId: Long = 0L
+    var activeContinuePage: FindPage? = null
+    var anchorBaseVersion: TimelineVersion? = null
+    var anchorCapturedLeadingRows: Int = 0
+    var anchorUserScrollGen: Long = 0L
+    var requestedOlderInGesture: Boolean = false
+}
+
+private data class PrewarmWindow(
+    val scrolling: Boolean,
+    val firstVisibleIndex: Int?,
+    val lastVisibleIndex: Int?,
+    val leadingRows: Int,
+    val rowCount: Int,
+    val firstRowKey: String?,
+    val lastRowKey: String?,
+)
+
+private data class OlderWatchTick(
+    val timelineContext: String,
+    val timelineVersion: TimelineVersion,
+    val timelineAppliedContext: String,
+    val timelineRevision: ULong,
+    val snapshotContext: String?,
+    val snapshotRevision: ULong?,
+    val connected: Boolean,
+    val hasOlder: Boolean,
+    val loading: Boolean,
+    val failed: Boolean,
+)
+
+internal fun countLeadingChatRows(
+    hasAgentStartFailure: Boolean,
+    showEmptyWorkspaceWelcome: Boolean,
+    hasOlderHistory: Boolean,
+): Int = (if (hasAgentStartFailure) 1 else 0) +
+    (if (showEmptyWorkspaceWelcome) 1 else 0) +
+    (if (hasOlderHistory) 1 else 0)
+
+internal fun collectNearbyNonStreamingItems(
+    rows: List<ChatEntry>,
+    firstVisibleListIndex: Int,
+    lastVisibleListIndex: Int,
+    leadingRows: Int,
+    streamingMessageId: String?,
+    marginRows: Int = PREWARM_MARGIN_ROWS,
+): List<ItemInfo> {
+    if (rows.isEmpty()) return emptyList()
+    val visStart = (firstVisibleListIndex - leadingRows).coerceIn(0, rows.lastIndex)
+    val visEnd = (lastVisibleListIndex - leadingRows).coerceIn(visStart, rows.lastIndex)
+    val items = ArrayList<ItemInfo>((visEnd - visStart + 1) + marginRows * 2)
+
+    fun maybeAdd(rowIndex: Int) {
+        if (rowIndex !in rows.indices) return
+        val message = (rows[rowIndex] as? ChatEntry.Message)?.message ?: return
+        if (message.id == streamingMessageId || message.tool != null || message.role == ItemRole.ERROR) return
+        items.add(message)
+    }
+
+    for (i in visStart..visEnd) {
+        maybeAdd(i)
+    }
+    for (distance in 1..marginRows) {
+        maybeAdd(visStart - distance)
+        maybeAdd(visEnd + distance)
+    }
+    return items
+}
+
+private const val PREWARM_MARGIN_ROWS: Int = 8
+private const val OLDER_POLL_INTERVAL_MS: Long = 100L
+private const val OLDER_SETTLE_GRACE_MS: Long = 250L
+private const val OLDER_NOOP_GRACE_MS: Long = 1_500L
+private const val OLDER_REQUEST_TIMEOUT_MS: Long = 30_000L
 
 private fun Modifier.borderTop() = border(0.5.dp, Line)
 @Composable private fun agentTitle(a: AgentInfo): String {
