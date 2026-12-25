@@ -662,7 +662,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 needsInitialBottomAlignment = true
                 reloadTableAndSettle()
             } else if metricsChanged {
-                let startTime: CFTimeInterval? = onLayoutMetric != nil ? metricClock() : nil
+                let startTime: CFTimeInterval? = onLayoutMetric != nil ? self.metricClock() : nil
                 cancelIdlePremeasure()
                 premeasureCell = nil
                 let shouldFollow = tracker.following && !tracker.isLiveScrolling
@@ -717,7 +717,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                     }
                 }
                 if let startTime {
-                    emitLayoutMetric(frameMs: (metricClock() - startTime) * 1_000.0)
+                    emitLayoutMetric(frameMs: (self.metricClock() - startTime) * 1_000.0)
                 }
             } else if self.rows != rows || appearanceChanged {
                 if estimatorPresenceChanged {
