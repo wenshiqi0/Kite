@@ -37,6 +37,7 @@ import androidx.compose.ui.text.font.FontFamily
 import java.io.File
 import org.junit.Assert.*
 import org.junit.Test
+import io.noties.markwon.core.spans.StrongEmphasisSpan
 import io.noties.markwon.ext.tables.TableRowSpan
 
 /** Exercises Android's real measure/layout and spans, which host JVM stubs cannot. */
@@ -578,7 +579,8 @@ class NativePresentationTest {
             assertTrue(view.text.toString().endsWith("尾段"))
             assertFalse(view.text.toString().endsWith("尾段**"))
             view.bind("**正在输出 ", inProgress = true)
-            assertEquals("**正在输出 ", view.text.toString())
+            assertEquals("**正在输出", view.text.toString())
+            assertTrue((view.text as Spanned).getSpans(0, view.text.length, StrongEmphasisSpan::class.java).isEmpty())
 
             // allowAttachments isolation: without files, kite-attachment: links are NOT clickable spans.
             val file = AttachmentInfo("doc1", "spec.md", "text/markdown", 1uL, false)
