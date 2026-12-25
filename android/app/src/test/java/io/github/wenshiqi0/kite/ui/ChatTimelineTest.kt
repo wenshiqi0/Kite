@@ -73,8 +73,32 @@ class ChatTimelineTest {
         timeline.apply(ConversationDeltaInfo("host/mixed", 1uL, true, listOf(ConversationEditInfo(0uL, 0uL, listOf(first, mixed, multiple, second)))))
         assertEquals(listOf("work:first", "message:mixed", "message:multiple", "work:second"), timeline.rows.map { it.key })
         assertEquals(mixed.blocks, (timeline.rows[1] as ChatEntry.Message).message.blocks)
+        assertEquals(0, timeline.rowIndexOf("work:first"))
+        assertEquals(3, timeline.rowIndexOf("work:second"))
         // An existing pure-tool row must leave the collapsed group when it gains text.
         timeline.apply(ConversationDeltaInfo("host/mixed", 2uL, false, listOf(ConversationEditInfo(0uL, 1uL, listOf(mixed.copy(id = "first"))))))
         assertTrue(timeline.rows.first() is ChatEntry.Message)
+        assertNull(timeline.rowIndexOf("work:first"))
+        assertEquals(0, timeline.rowIndexOf("message:first"))
+        assertEquals(3, timeline.rowIndexOf("work:second"))
+    }
+
+    @Test fun prependedToolMergingWithOldHeadPreservesOrderAndStableKeyWhenMixedItemFollows() {
+        val timeline = ChatTimelineState()
+        timeline.prepareContext("host/seam-order")
+        val oldTool = tool("old-t")
+        val progress = text("commentary", intermediate = true)
+        timeline.apply(ConversationDeltaInfo("host/seam-order", 1uL, true, listOf(ConversationEditInfo(0uL, 0uL, listOf(oldTool, progress)))))
+        val preservedProgress = timeline.rows[1]
+
+        val prepended = listOf(text("u0", user = true), tool("new-t1"), tool("new-t2"))
+        timeline.apply(ConversationDeltaInfo("host/seam-order", 2uL, false, listOf(ConversationEditInfo(0uL, 0uL, prepended))))
+
+        assertEquals(listOf("message:u0", "work:old-t", "message:commentary"), timeline.rows.map { it.key })
+        assertEquals(listOf("new-t1", "new-t2", "old-t"), (timeline.rows[1] as ChatEntry.Work).calls.map { it.id })
+        assertSame(preservedProgress, timeline.rows[2])
+        assertEquals(0, timeline.rowIndexOf("message:u0"))
+        assertEquals(1, timeline.rowIndexOf("work:old-t"))
+        assertEquals(2, timeline.rowIndexOf("message:commentary"))
     }
 }

@@ -8,7 +8,14 @@ internal data class ChatTailMeasurement(val lowerBoundDp: Float, val tailDistanc
     fun canResumeFollow(scrolling: Boolean, canForward: Boolean): Boolean =
         !scrolling && !canForward && tailDistanceDp?.let { it <= ChatTailMargin.HIDE_DP } == true
 }
-internal fun chatTailMeasurement(lastIndex: Int, totalItems: Int, lastBottomDp: Float, viewportEndDp: Float, afterPaddingDp: Float): ChatTailMeasurement {
+
+internal fun chatTailMeasurement(
+    lastIndex: Int,
+    totalItems: Int,
+    lastBottomDp: Float,
+    viewportEndDp: Float,
+    afterPaddingDp: Float,
+): ChatTailMeasurement {
     if (totalItems <= 0 || lastIndex !in 0 until totalItems) return ChatTailMeasurement(0f, null)
     val lower = (lastBottomDp + afterPaddingDp - viewportEndDp).coerceAtLeast(0f)
     val tail = when {
@@ -21,15 +28,21 @@ internal fun chatTailMeasurement(lastIndex: Int, totalItems: Int, lastBottomDp: 
 
 /** Once shown, only measured tail proximity or an explicit jump can hide it. */
 class ChatTailMargin {
-    companion object { const val SHOW_DP=240f; const val HIDE_DP=96f }
+    companion object {
+        const val SHOW_DP = 240f
+        const val HIDE_DP = 96f
+    }
+
     var distanceDp: Float = 0f
         private set
     var visible: Boolean = false
         private set
+
     fun scrolled(earlierDp: Float) {
         distanceDp = (distanceDp + earlierDp).coerceAtLeast(0f)
         if (distanceDp >= SHOW_DP) visible = true
     }
+
     internal fun observe(measurement: ChatTailMeasurement) {
         val tail = measurement.tailDistanceDp
         if (tail != null) observeTail(tail)
@@ -38,12 +51,17 @@ class ChatTailMargin {
             if (measurement.lowerBoundDp >= SHOW_DP) visible = true
         }
     }
+
     fun observeTail(distance: Float) {
         distanceDp = distance.coerceAtLeast(0f)
         if (distanceDp >= SHOW_DP) visible = true
         else if (distanceDp <= HIDE_DP) visible = false
     }
-    fun reset() { distanceDp = 0f; visible = false }
+
+    fun reset() {
+        distanceDp = 0f
+        visible = false
+    }
 }
 
 /** A paused tail shows the return affordance once substantive content is hidden below the fold. */
@@ -65,36 +83,55 @@ internal fun shouldShowLatestIndicator(
         (tailDistanceDp == null && lowerBoundDp > ChatTailMargin.HIDE_DP)
 )
 
-/** Keeps an explicit inspection pause at the tail until the user scrolls or jumps back. */
+/**
+ * Keeps an explicit inspection or history pause from auto-resuming on layout clamping, transient
+ * non-scrollable frames, or programmatic jumps; only a completed user scroll landing at the
+ * measured tail resumes follow.
+ */
 internal class ChatTailFollowGate {
     private var wasFollowing = true
-    private var movedAwayWhilePaused = false
+    private var activeUserScroll = false
+
+    fun onProgrammaticNavigation() {
+        activeUserScroll = false
+    }
+
     fun observe(
         following: Boolean,
         scrolling: Boolean,
         canForward: Boolean,
         measurement: ChatTailMeasurement?,
         hasEntries: Boolean,
+        programmaticScroll: Boolean = false,
     ): Boolean {
         if (following) {
             wasFollowing = true
-            movedAwayWhilePaused = false
+            activeUserScroll = false
             return false
         }
         if (wasFollowing) {
             wasFollowing = false
-            movedAwayWhilePaused = false
+            activeUserScroll = false
         }
-        if (scrolling || canForward) movedAwayWhilePaused = true
-        if (movedAwayWhilePaused && measurement?.canResumeFollow(scrolling, canForward) == true && hasEntries) {
+        if (programmaticScroll) {
+            activeUserScroll = false
+            return false
+        }
+        if (scrolling) {
+            activeUserScroll = true
+            return false
+        }
+        val finishedUserScroll = activeUserScroll
+        activeUserScroll = false
+        if (finishedUserScroll && measurement?.canResumeFollow(scrolling = false, canForward = canForward) == true && hasEntries) {
             wasFollowing = true
-            movedAwayWhilePaused = false
             return true
         }
         return false
     }
+
     fun reset() {
         wasFollowing = true
-        movedAwayWhilePaused = false
+        activeUserScroll = false
     }
 }

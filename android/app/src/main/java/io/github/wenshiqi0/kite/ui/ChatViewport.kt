@@ -18,30 +18,51 @@ import androidx.compose.ui.unit.Constraints
 @OptIn(ExperimentalFoundationApi::class)
 internal val ChatHistoryCacheWindow = LazyLayoutCacheWindow(aheadFraction = 0f, behindFraction = .5f)
 
-/** Resolve viewport resizing and its tail anchor before drawing either change. */
+/** Resolve viewport resizing, tail follow, and optional one-shot anchor correction before drawing. */
 @Composable
 internal fun ChatViewport(
     state: LazyListState,
     context: String,
     following: () -> Boolean,
     modifier: Modifier = Modifier,
+    anchorCorrection: (() -> ChatPlacement?)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
-    val previous=remember(state,context){ViewportMeasure()}
-    val currentFollowing=rememberUpdatedState(following)
-    Box(modifier.layout { measurable,constraints ->
-        val resized=previous.constraints?.let{it.maxHeight!=constraints.maxHeight || it.maxWidth!=constraints.maxWidth}==true
-        previous.constraints=constraints
-        // Scroll state must not subscribe measurement to the layout it produces.
-        if(resized && constraints.maxHeight>0) Snapshot.withoutReadObservation {
-            if(currentFollowing.value() && !state.isScrollInProgress) {
-                val last=state.layoutInfo.totalItemsCount-1
-                if(last>=0) state.requestScrollToItem(last)
+    val previous = remember(state, context) { ViewportMeasure() }
+    val currentFollowing = rememberUpdatedState(following)
+    val currentAnchorCorrection = rememberUpdatedState(anchorCorrection)
+    Box(
+        modifier.layout { measurable, constraints ->
+            val resized = previous.constraints?.let {
+                it.maxHeight != constraints.maxHeight || it.maxWidth != constraints.maxWidth
+            } == true
+            previous.constraints = constraints
+            val correction = currentAnchorCorrection.value
+            // Scroll state must not subscribe measurement to the layout it produces.
+            if (constraints.maxHeight > 0 && (resized || correction != null)) {
+                Snapshot.withoutReadObservation {
+                    if (!state.isScrollInProgress) {
+                        if (currentFollowing.value()) {
+                            if (resized) {
+                                val last = state.layoutInfo.totalItemsCount - 1
+                                if (last >= 0) state.requestScrollToItem(last)
+                            }
+                        } else if (correction != null) {
+                            val placement = correction()
+                            if (placement != null) {
+                                state.requestScrollToItem(placement.index, placement.scrollOffset)
+                            }
+                        }
+                    }
+                }
             }
-        }
-        val placeable=measurable.measure(constraints)
-        layout(placeable.width,placeable.height){placeable.place(0,0)}
-    },content=content)
+            val placeable = measurable.measure(constraints)
+            layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+        },
+        content = content,
+    )
 }
 
-private class ViewportMeasure { var constraints: Constraints?=null }
+private class ViewportMeasure {
+    var constraints: Constraints? = null
+}
