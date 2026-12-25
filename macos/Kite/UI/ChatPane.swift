@@ -42,6 +42,7 @@ private struct ChatTranscriptSection: View {
     @State private var bookmarkedIDs: Set<ChatEntry.ID> = []
     @State private var localScrollToID: Row.ID?
     @State private var activeTurnID: ChatEntry.ID?
+    @State private var perfMonitor = ChatPerformanceMonitor()
 
     private struct TranscriptIndexKey: Equatable {
         let scope: ChatTranscriptScope
@@ -162,6 +163,19 @@ private struct ChatTranscriptSection: View {
                         } else if localScrollToID == id {
                             localScrollToID = nil
                         }
+                    },
+                    estimatedHeight: { row, contentWidth in
+                        estimateRowHeight(row, contentWidth: contentWidth)
+                    },
+                    onPrewarm: { row in
+                        prewarmRow(row)
+                    },
+                    onLayoutMetric: { frameMs, rowCount, cachedHeights in
+                        perfMonitor.recordLayoutSample(
+                            durationMs: frameMs,
+                            rowCount: rowCount,
+                            cachedHeights: cachedHeights
+                        )
                     }
                 ) { row, hold in
                     switch row {
@@ -206,8 +220,10 @@ private struct ChatTranscriptSection: View {
                     }
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
+                .environment(\.chatPerformanceMonitor, perfMonitor)
                 .overlay(alignment: .topTrailing) {
                     HStack(spacing: 6) {
+                        ChatPerformanceHUD(monitor: perfMonitor)
                         if pane.historyLoading, !entries.isEmpty {
                             ProgressView()
                                 .controlSize(.small)
@@ -239,6 +255,22 @@ private struct ChatTranscriptSection: View {
                     }
                     .padding(.top, 8)
                     .padding(.trailing, 14)
+                }
+                .background {
+                    Button("") {
+                        perfMonitor.toggle()
+                        if perfMonitor.enabled {
+                            perfMonitor.updateCounts(rowCount: rows.count)
+                        }
+                    }
+                    .labelsHidden()
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .allowsHitTesting(false)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
+                    .keyboardShortcut(keyboardActive ? KeyboardShortcut("p", modifiers: [.command, .option]) : nil)
                 }
                 .overlay(alignment: .trailing) {
                     if ChatTurnRail.shouldDisplay(stopCount: turnStops.count, viewportSize: proxy.size) {
@@ -309,8 +341,52 @@ private struct ChatTranscriptSection: View {
                 findController.finishLoadOlderWithoutNewEntries()
             }
         }
+        .onChange(of: rows.count) { _, nextCount in
+            guard perfMonitor.enabled else { return }
+            perfMonitor.updateCounts(rowCount: nextCount)
+        }
         .onDisappear {
             findController.cancelSearch()
+            perfMonitor.stop()
+        }
+    }
+
+    private func estimateRowHeight(_ row: Row, contentWidth: CGFloat) -> CGFloat {
+        switch row {
+        case .entry(let entry, _, _, _, _):
+            ChatRowHeightEstimator.estimateEntryHeight(entry, contentWidth: contentWidth)
+        case .olderHistory, .retryHistory:
+            ChatRowHeightEstimator.olderHistoryButtonHeight
+        case .empty:
+            ChatRowHeightEstimator.emptyStateHeight
+        case .approval:
+            ChatRowHeightEstimator.approvalCardDefaultHeight
+        case .question:
+            ChatRowHeightEstimator.questionCardDefaultHeight
+        case .failure(let details):
+            ChatRowHeightEstimator.estimateFailureHeight(details, contentWidth: contentWidth)
+        case .phase:
+            ChatRowHeightEstimator.phaseRowHeight
+        }
+    }
+
+    private func prewarmRow(_ row: Row) {
+        guard case .entry(.message(let item), _, _, let streaming, _) = row,
+              !streaming,
+              !item.isGlobalChatInstructions,
+              item.role != .error,
+              item.role != .tool,
+              !item.isChatSkillContextOnly else { return }
+        var sources: [(source: String, allowsAttachmentLinks: Bool)] = []
+        for run in chatItemRuns(item.blocks) {
+            if case .prose(let markdown, let files) = run.content,
+               !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sources.append((source: markdown, allowsAttachmentLinks: !files.isEmpty))
+            }
+        }
+        guard !sources.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            ChatMarkdownDocument.prewarm(sources: sources)
         }
     }
 

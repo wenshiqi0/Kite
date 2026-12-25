@@ -566,7 +566,8 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
             let document = ChatMarkdownDocument.cached(
                 effectiveSource: effectiveSource,
                 rawDisplaySource: rawDisplay,
-                allowsAttachmentLinks: false
+                allowsAttachmentLinks: false,
+                streaming: true
             )
             let parseMs = (CACurrentMediaTime() - parseStart) * 1_000.0
             lastDocument = document
@@ -795,7 +796,10 @@ private struct BenchmarkTranscriptView: View {
     var body: some View {
         ChatTranscriptViewport(
             scope: ChatTranscriptScope(host: "bench", conversation: "long-transcript"),
-            rows: fixture.entries
+            rows: fixture.entries,
+            estimatedHeight: { entry, width in
+                ChatRowHeightEstimator.estimateEntryHeight(entry, contentWidth: width)
+            }
         ) { entry, hold in
             ChatEntryRow(model: model, entry: entry, inspect: hold)
                 .background {
@@ -855,7 +859,15 @@ private struct PrependBenchmarkView: View {
         return ChatTranscriptViewport(
             scope: ChatTranscriptScope(host: "bench", conversation: "prepend-5k"),
             rows: rows,
-            loadOlder: model.hasOlder ? {} : nil
+            loadOlder: model.hasOlder ? {} : nil,
+            estimatedHeight: { row, width in
+                switch row {
+                case .older:
+                    ChatRowHeightEstimator.olderHistoryButtonHeight
+                case .entry(let entry):
+                    ChatRowHeightEstimator.estimateEntryHeight(entry, contentWidth: width)
+                }
+            }
         ) { row, hold in
             switch row {
             case .older:
