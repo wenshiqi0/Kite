@@ -1,5 +1,18 @@
 package io.github.wenshiqi0.kite.ui
 
+import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension
+import org.commonmark.ext.gfm.tables.TablesExtension
+import org.commonmark.node.Code
+import org.commonmark.node.FencedCodeBlock
+import org.commonmark.node.HardLineBreak
+import org.commonmark.node.HtmlInline
+import org.commonmark.node.IndentedCodeBlock
+import org.commonmark.node.Node
+import org.commonmark.node.SoftLineBreak
+import org.commonmark.node.StrongEmphasis
+import org.commonmark.node.Text
+import org.commonmark.parser.Parser
+
 /** Result of deterministic top-level Markdown splitting for incremental parsing. */
 data class MarkdownSplit(
     val stableBlocks: List<IntRange>,
@@ -64,7 +77,14 @@ fun splitMarkdown(source: String, streaming: Boolean): MarkdownSplit {
     for (i in 0 until stableCount) {
         val raw = rawBlocks[i]
         val start = lines[raw.startLineIndex].start
-        val endExclusive = lines[raw.endLineIndex].contentEnd
+        val endLine = lines[raw.endLineIndex]
+        // An empty trailing line inside an unclosed fenced code block or raw HTML block
+        // contributes a semantic newline; slicing at contentEnd would silently drop it.
+        val endExclusive = if (endLine.contentEnd == endLine.start && endLine.hasNewline) {
+            endLine.end
+        } else {
+            endLine.contentEnd
+        }
         if (endExclusive > start) {
             stableBlocks.add(start until endExclusive)
         }
@@ -129,7 +149,54 @@ internal fun stabilizeStreamingStrong(normalized: String, streaming: Boolean): S
         }
     }
     if (!hasStabilizableUnclosedStrong(paragraphText)) return normalized
+    val verifyTarget = if (scanned.requiresFullDocumentParse && paragraphText.contains(']')) {
+        if (normalized.length > MAX_FULL_DOC_STRONG_VERIFY_CHARS) return normalized
+        normalized
+    } else {
+        paragraphText
+    }
+    if (!verifiesStrongStabilizationWithCommonMark(verifyTarget)) return normalized
     return "$normalized**"
+}
+
+private const val MAX_FULL_DOC_STRONG_VERIFY_CHARS = 32_768
+
+private val streamingStrongVerifyParser: Parser = Parser.builder()
+    .extensions(listOf(TablesExtension.create(), StrikethroughExtension.create()))
+    .build()
+
+private data class AstStrongMetrics(
+    val strongCount: Int,
+    val visibleChars: Int,
+)
+
+private fun verifiesStrongStabilizationWithCommonMark(candidate: String): Boolean {
+    val before = measureStrongAndVisibleChars(streamingStrongVerifyParser.parse(candidate))
+    val after = measureStrongAndVisibleChars(streamingStrongVerifyParser.parse("$candidate**"))
+    return after.strongCount > before.strongCount && (before.visibleChars - after.visibleChars) == 2
+}
+
+private fun measureStrongAndVisibleChars(root: Node): AstStrongMetrics {
+    var strongCount = 0
+    var visibleChars = 0
+    fun walk(node: Node?) {
+        var current = node
+        while (current != null) {
+            when (current) {
+                is StrongEmphasis -> strongCount++
+                is Text -> visibleChars += current.literal.length
+                is Code -> visibleChars += current.literal.length
+                is HtmlInline -> visibleChars += current.literal.length
+                is FencedCodeBlock -> visibleChars += current.literal.length
+                is IndentedCodeBlock -> visibleChars += current.literal.length
+                is SoftLineBreak, is HardLineBreak -> visibleChars += 1
+            }
+            walk(current.firstChild)
+            current = current.next
+        }
+    }
+    walk(root)
+    return AstStrongMetrics(strongCount = strongCount, visibleChars = visibleChars)
 }
 
 private fun hasStabilizableUnclosedStrong(paragraph: String): Boolean {
@@ -137,8 +204,17 @@ private fun hasStabilizableUnclosedStrong(paragraph: String): Boolean {
 
     var i = 0
     val len = paragraph.length
-    var hasOpenStrong = false
-    var openerEnd = -1
+    val strongOpeners = ArrayList<Int>(4)
+    val bracketStack = ArrayList<Int>(4)
+
+    fun popBracketScope() {
+        if (bracketStack.isNotEmpty()) {
+            val savedDepth = bracketStack.removeAt(bracketStack.lastIndex)
+            while (strongOpeners.size > savedDepth) {
+                strongOpeners.removeAt(strongOpeners.lastIndex)
+            }
+        }
+    }
 
     while (i < len) {
         val c = paragraph[i]
@@ -154,7 +230,7 @@ private fun hasStabilizableUnclosedStrong(paragraph: String): Boolean {
             var end = i
             while (end < len && paragraph[end] == '`') end++
             val ticks = end - i
-            val closeStart = findMatchingBacktickRun(paragraph, end, ticks)
+            val closeStart = findMatchingBacktickRun(paragraph, end, len, ticks)
             if (closeStart < 0) {
                 // Inside a potentially unclosed inline code span while streaming.
                 return false
@@ -162,25 +238,56 @@ private fun hasStabilizableUnclosedStrong(paragraph: String): Boolean {
             i = closeStart + ticks
             continue
         }
-        if (c == ']' && i + 1 < len && paragraph[i + 1] == '(') {
-            val closeParen = findLinkDestinationEnd(paragraph, i + 2)
-            if (closeParen < 0) {
-                // Inside an incomplete link destination while streaming.
-                return false
-            }
-            i = closeParen + 1
+        if (c == '!' && i + 1 < len && paragraph[i + 1] == '[') {
+            bracketStack.add(strongOpeners.size)
+            i += 2
             continue
         }
-        if (c == '<' && i + 1 < len && paragraph[i + 1].isAsciiLetter()) {
-            val closeAngle = findAutolinkOrTagEnd(paragraph, i + 1)
+        if (c == '[') {
+            bracketStack.add(strongOpeners.size)
+            i++
+            continue
+        }
+        if (c == ']') {
+            if (i + 1 < len && paragraph[i + 1] == '(') {
+                val closeParen = scanInlineLinkTail(paragraph, i + 1, len)
+                if (closeParen < 0) {
+                    // Inside an incomplete link destination while streaming.
+                    return false
+                }
+                popBracketScope()
+                i = closeParen + 1
+                continue
+            }
+            if (i + 1 < len && paragraph[i + 1] == '[') {
+                val closeBracket = scanReferenceLinkLabelEnd(paragraph, i + 1, len)
+                if (closeBracket < 0) {
+                    if (bracketStack.isNotEmpty()) return false
+                    i++
+                    continue
+                }
+                popBracketScope()
+                i = closeBracket + 1
+                continue
+            }
+            if (bracketStack.isNotEmpty()) {
+                bracketStack.removeAt(bracketStack.lastIndex)
+            }
+            i++
+            continue
+        }
+        if (c == '<') {
+            val closeAngle = scanAutolinkOrRawHtmlEnd(paragraph, i, len)
             if (closeAngle >= 0) {
                 i = closeAngle + 1
                 continue
             }
             // Incomplete autolink/URI at EOF without whitespace: do not rewrite.
-            if (isUnbrokenAutolinkTail(paragraph, i + 1)) {
+            if (i + 1 < len && paragraph[i + 1].isAsciiLetter() && isUnbrokenAutolinkTail(paragraph, i + 1)) {
                 return false
             }
+            i++
+            continue
         }
         if (c == '*') {
             var end = i
@@ -196,12 +303,10 @@ private fun hasStabilizableUnclosedStrong(paragraph: String): Boolean {
                 val leftFlanking = !afterWs && (!afterPunct || beforeWs || beforePunct)
                 val rightFlanking = !beforeWs && (!beforePunct || afterWs || afterPunct)
 
-                if (hasOpenStrong && rightFlanking && openerEnd < i) {
-                    hasOpenStrong = false
-                    openerEnd = -1
-                } else if (!hasOpenStrong && leftFlanking && !rightFlanking) {
-                    hasOpenStrong = true
-                    openerEnd = end
+                if (strongOpeners.isNotEmpty() && rightFlanking && strongOpeners.last() < i) {
+                    strongOpeners.removeAt(strongOpeners.lastIndex)
+                } else if (leftFlanking && !rightFlanking) {
+                    strongOpeners.add(end)
                 }
             }
             i = end
@@ -210,16 +315,26 @@ private fun hasStabilizableUnclosedStrong(paragraph: String): Boolean {
         i++
     }
 
-    return hasOpenStrong && openerEnd in 0 until len
+    return strongOpeners.isNotEmpty() && strongOpeners.last() in 0 until len
 }
 
-private fun findMatchingBacktickRun(text: String, from: Int, ticks: Int): Int {
+internal fun findMatchingBacktickRun(
+    text: String,
+    from: Int,
+    limit: Int,
+    ticks: Int,
+    stopAtUnescapedPipe: Boolean = false,
+): Int {
     var i = from
-    val len = text.length
-    while (i < len) {
-        if (text[i] == '`') {
+    while (i < limit) {
+        val c = text[i]
+        if (stopAtUnescapedPipe && c == '|') {
+            // In GFM tables, cell splitting runs before inline parsing and honors `\|`.
+            if (!isEscapedChar(text, i, from)) return -1
+        }
+        if (c == '`') {
             var end = i
-            while (end < len && text[end] == '`') end++
+            while (end < limit && text[end] == '`') end++
             if (end - i == ticks) return i
             i = end
         } else {
@@ -229,37 +344,404 @@ private fun findMatchingBacktickRun(text: String, from: Int, ticks: Int): Int {
     return -1
 }
 
-private fun findLinkDestinationEnd(text: String, from: Int): Int {
-    var i = from
-    val len = text.length
-    var parens = 0
-    while (i < len) {
+/**
+ * Scans a CommonMark inline link tail `(...)` starting at `text[openParenIndex] == '('`.
+ * Supports angle-bracket destinations `<...>`, backslash-escaped punctuation `\)`, balanced
+ * nested parentheses inside bare destinations, and optional quoted/parenthesized titles.
+ * Returns the index of the closing `)` strictly before [limit], or `-1` if invalid/unclosed.
+ */
+internal fun scanInlineLinkTail(
+    text: String,
+    openParenIndex: Int,
+    limit: Int,
+    stopAtUnescapedPipe: Boolean = false,
+): Int {
+    if (openParenIndex >= limit || text[openParenIndex] != '(') return -1
+    var i = skipOptionalLinkWhitespace(text, openParenIndex + 1, limit)
+    if (i >= limit) return -1
+    if (text[i] == ')') return i
+
+    // Optional link destination
+    if (text[i] == '<') {
+        i++
+        var closed = false
+        while (i < limit) {
+            val c = text[i]
+            when {
+                c == '>' -> {
+                    i++
+                    closed = true
+                    break
+                }
+                c == '<' || c == '\n' || c == '\r' -> return -1
+                stopAtUnescapedPipe && c == '|' -> return -1
+                c == '\\' && i + 1 < limit && text[i + 1].isAsciiPunctuation() -> i += 2
+                else -> i++
+            }
+        }
+        if (!closed) return -1
+    } else {
+        val destStart = i
+        var parens = 0
+        while (i < limit) {
+            val c = text[i]
+            when {
+                c <= ' ' || c == '\u007F' -> break
+                stopAtUnescapedPipe && c == '|' -> return -1
+                c == '\\' && i + 1 < limit && text[i + 1].isAsciiPunctuation() -> i += 2
+                c == '(' -> {
+                    parens++
+                    if (parens > 32) return -1
+                    i++
+                }
+                c == ')' -> {
+                    if (parens == 0) break
+                    parens--
+                    i++
+                }
+                else -> i++
+            }
+        }
+        if (parens != 0 || i == destStart) return -1
+    }
+
+    val wsStart = i
+    i = skipOptionalLinkWhitespace(text, i, limit)
+    if (i >= limit) return -1
+    if (text[i] == ')') return i
+
+    // Optional link title must be separated from the destination by whitespace.
+    if (i == wsStart) return -1
+    val openQuote = text[i]
+    val closeQuote = when (openQuote) {
+        '"' -> '"'
+        '\'' -> '\''
+        '(' -> ')'
+        else -> return -1
+    }
+    i++
+    var titleClosed = false
+    while (i < limit) {
         val c = text[i]
         when {
-            c == '\\' && i + 1 < len && text[i + 1].isAsciiPunctuation() -> i += 2
-            c == '(' -> {
-                parens++
+            stopAtUnescapedPipe && c == '|' -> return -1
+            c == '\\' && i + 1 < limit && text[i + 1].isAsciiPunctuation() -> i += 2
+            c == closeQuote -> {
                 i++
+                titleClosed = true
+                break
             }
-            c == ')' -> {
-                if (parens == 0) return i
-                parens--
-                i++
-            }
+            openQuote == '(' && c == '(' -> return -1
             else -> i++
+        }
+    }
+    if (!titleClosed) return -1
+
+    i = skipOptionalLinkWhitespace(text, i, limit)
+    return if (i < limit && text[i] == ')') i else -1
+}
+
+private fun skipOptionalLinkWhitespace(text: String, from: Int, limit: Int): Int {
+    var i = from
+    var sawLineBreak = false
+    while (i < limit) {
+        when (text[i]) {
+            ' ', '\t' -> i++
+            '\n' -> {
+                if (sawLineBreak) break
+                sawLineBreak = true
+                i++
+            }
+            '\r' -> {
+                if (sawLineBreak) break
+                sawLineBreak = true
+                i++
+                if (i < limit && text[i] == '\n') i++
+            }
+            else -> break
+        }
+    }
+    return i
+}
+
+/**
+ * Scans a reference link label `[...]` (including collapsed `[]`) starting at `text[openBracketIndex] == '['`.
+ * Returns the index of the closing `]`, or `-1` if invalid/unclosed.
+ */
+internal fun scanReferenceLinkLabelEnd(
+    text: String,
+    openBracketIndex: Int,
+    limit: Int,
+    stopAtUnescapedPipe: Boolean = false,
+): Int {
+    if (openBracketIndex >= limit || text[openBracketIndex] != '[') return -1
+    var i = openBracketIndex + 1
+    if (i < limit && text[i] == ']') return i // collapsed reference `[]`
+    var chars = 0
+    var hasNonSpace = false
+    while (i < limit && chars <= 999) {
+        val c = text[i]
+        when {
+            stopAtUnescapedPipe && c == '|' -> return -1
+            c == '\\' && i + 1 < limit && text[i + 1].isAsciiPunctuation() -> {
+                hasNonSpace = true
+                chars += 2
+                i += 2
+            }
+            c == '[' -> return -1
+            c == ']' -> return if (hasNonSpace) i else -1
+            else -> {
+                if (!c.isCommonMarkWhitespace()) hasNonSpace = true
+                chars++
+                i++
+            }
         }
     }
     return -1
 }
 
-private fun findAutolinkOrTagEnd(text: String, from: Int): Int {
-    var i = from
-    val len = text.length
-    while (i < len) {
+/**
+ * Scans a CommonMark autolink (`<scheme:...>` / `<email@host>`) or inline raw HTML construct
+ * (`<tag ...>`, `</tag>`, `<!--...-->`, `<?...?>`, `<!A...>`, `<![CDATA[...]]>`) starting at
+ * `text[openAngleIndex] == '<'`. Returns the index of the closing `>`, or `-1` if neither.
+ */
+internal fun scanAutolinkOrRawHtmlEnd(
+    text: String,
+    openAngleIndex: Int,
+    limit: Int,
+    stopAtUnescapedPipe: Boolean = false,
+): Int {
+    if (openAngleIndex + 2 >= limit || text[openAngleIndex] != '<') return -1
+    val next = text[openAngleIndex + 1]
+
+    // HTML comment <!-- ... -->
+    if (startsWithLiteral(text, openAngleIndex, limit, "<!--")) {
+        var i = openAngleIndex + 4
+        if (i < limit && (text[i] == '>' || (text[i] == '-' && i + 1 < limit && text[i + 1] == '>'))) {
+            return -1
+        }
+        while (i + 2 < limit) {
+            if (stopAtUnescapedPipe && text[i] == '|' && !isEscapedChar(text, i, openAngleIndex)) return -1
+            if (text[i] == '-' && text[i + 1] == '-') {
+                return if (text[i + 2] == '>') i + 2 else -1
+            }
+            i++
+        }
+        return -1
+    }
+    // Processing instruction <? ... ?>
+    if (next == '?') {
+        var i = openAngleIndex + 2
+        while (i + 1 < limit) {
+            if (stopAtUnescapedPipe && text[i] == '|' && !isEscapedChar(text, i, openAngleIndex)) return -1
+            if (text[i] == '?' && text[i + 1] == '>') return i + 1
+            i++
+        }
+        return -1
+    }
+    // CDATA <![CDATA[ ... ]]>
+    if (startsWithLiteral(text, openAngleIndex, limit, "<![CDATA[")) {
+        var i = openAngleIndex + 9
+        while (i + 2 < limit) {
+            if (stopAtUnescapedPipe && text[i] == '|' && !isEscapedChar(text, i, openAngleIndex)) return -1
+            if (text[i] == ']' && text[i + 1] == ']' && text[i + 2] == '>') return i + 2
+            i++
+        }
+        return -1
+    }
+    // Declaration <![A-Z]+ ws ... >
+    if (next == '!' && openAngleIndex + 3 < limit && text[openAngleIndex + 2] in 'A'..'Z') {
+        var i = openAngleIndex + 3
+        while (i < limit && text[i] in 'A'..'Z') i++
+        if (i < limit && text[i].isHtmlWhitespace()) {
+            while (i < limit) {
+                val c = text[i]
+                if (stopAtUnescapedPipe && c == '|' && !isEscapedChar(text, i, openAngleIndex)) return -1
+                if (c == '>') return i
+                i++
+            }
+        }
+        return -1
+    }
+    // Closing HTML tag </tag>
+    if (next == '/') {
+        return scanClosingHtmlTagEnd(text, openAngleIndex, limit, stopAtUnescapedPipe)
+    }
+    // URI autolink <scheme:...>
+    scanUriAutolinkEnd(text, openAngleIndex, limit, stopAtUnescapedPipe)?.let { return it }
+    // Email autolink <local@domain>
+    scanEmailAutolinkEnd(text, openAngleIndex, limit, stopAtUnescapedPipe)?.let { return it }
+    // Opening HTML tag <tag ...>
+    return scanOpeningHtmlTagEnd(text, openAngleIndex, limit, stopAtUnescapedPipe)
+}
+
+private fun scanUriAutolinkEnd(
+    text: String,
+    openAngleIndex: Int,
+    limit: Int,
+    stopAtUnescapedPipe: Boolean,
+): Int? {
+    var i = openAngleIndex + 1
+    if (i >= limit || !text[i].isAsciiLetter()) return null
+    val schemeStart = i
+    i++
+    while (i < limit && i - schemeStart < 32) {
         val c = text[i]
-        if (c == '>') return i
-        if (c == '<' || c == '\n' || c == '\r') return -1
+        if (c.isAsciiLetter() || c in '0'..'9' || c == '+' || c == '.' || c == '-') {
+            i++
+        } else {
+            break
+        }
+    }
+    val schemeLen = i - schemeStart
+    if (schemeLen !in 2..32 || i >= limit || text[i] != ':') return null
+    i++ // consume ':'
+    while (i < limit) {
+        val c = text[i]
+        when {
+            c == '>' -> return i
+            c <= ' ' || c == '\u007F' || c == '<' -> return null
+            stopAtUnescapedPipe && c == '|' && !isEscapedChar(text, i, openAngleIndex) -> return null
+            else -> i++
+        }
+    }
+    return null
+}
+
+private fun scanEmailAutolinkEnd(
+    text: String,
+    openAngleIndex: Int,
+    limit: Int,
+    stopAtUnescapedPipe: Boolean,
+): Int? {
+    var i = openAngleIndex + 1
+    val localStart = i
+    while (i < limit) {
+        val c = text[i]
+        if (stopAtUnescapedPipe && c == '|' && !isEscapedChar(text, i, openAngleIndex)) return null
+        if (c.isAsciiLetter() || c in '0'..'9' || c in ".!#$%&'*+/=?^_`{|}~-") {
+            i++
+        } else {
+            break
+        }
+    }
+    if (i == localStart || i >= limit || text[i] != '@') return null
+    i++ // consume '@'
+    var labelLen = 0
+    var lastChar = '\u0000'
+    while (i < limit) {
+        val c = text[i]
+        when {
+            c == '>' -> return if (labelLen in 1..63 && lastChar != '-') i else null
+            c == '.' -> {
+                if (labelLen !in 1..63 || lastChar == '-') return null
+                labelLen = 0
+                lastChar = '.'
+                i++
+            }
+            c.isAsciiLetter() || c in '0'..'9' -> {
+                labelLen++
+                if (labelLen > 63) return null
+                lastChar = c
+                i++
+            }
+            c == '-' -> {
+                if (labelLen == 0) return null
+                labelLen++
+                if (labelLen > 63) return null
+                lastChar = c
+                i++
+            }
+            else -> return null
+        }
+    }
+    return null
+}
+
+private fun scanClosingHtmlTagEnd(
+    text: String,
+    openAngleIndex: Int,
+    limit: Int,
+    stopAtUnescapedPipe: Boolean,
+): Int {
+    var i = openAngleIndex + 2
+    if (i >= limit || !text[i].isAsciiLetter()) return -1
+    i++
+    while (i < limit && (text[i].isAsciiLetter() || text[i] in '0'..'9' || text[i] == '-')) i++
+    while (i < limit && text[i].isHtmlWhitespace()) i++
+    if (stopAtUnescapedPipe && i < limit && text[i] == '|') return -1
+    return if (i < limit && text[i] == '>') i else -1
+}
+
+private fun scanOpeningHtmlTagEnd(
+    text: String,
+    openAngleIndex: Int,
+    limit: Int,
+    stopAtUnescapedPipe: Boolean,
+): Int {
+    var i = openAngleIndex + 1
+    if (i >= limit || !text[i].isAsciiLetter()) return -1
+    i++
+    while (i < limit && (text[i].isAsciiLetter() || text[i] in '0'..'9' || text[i] == '-')) i++
+
+    while (i < limit) {
+        val wsStart = i
+        while (i < limit && text[i].isHtmlWhitespace()) i++
+        if (i >= limit) return -1
+        if (text[i] == '>') return i
+        if (text[i] == '/' && i + 1 < limit && text[i + 1] == '>') return i + 1
+        if (i == wsStart) return -1
+
+        // Attribute name: [A-Za-z_:][A-Za-z0-9:._-]*
+        val nameFirst = text[i]
+        if (!nameFirst.isAsciiLetter() && nameFirst != '_' && nameFirst != ':') return -1
         i++
+        while (i < limit) {
+            val c = text[i]
+            if (c.isAsciiLetter() || c in '0'..'9' || c == '_' || c == '.' || c == ':' || c == '-') {
+                i++
+            } else {
+                break
+            }
+        }
+        val afterName = i
+        while (i < limit && text[i].isHtmlWhitespace()) i++
+        if (i < limit && text[i] == '=') {
+            i++
+            while (i < limit && text[i].isHtmlWhitespace()) i++
+            if (i >= limit) return -1
+            when (val q = text[i]) {
+                '\'', '"' -> {
+                    i++
+                    var closed = false
+                    while (i < limit) {
+                        val c = text[i]
+                        if (stopAtUnescapedPipe && c == '|' && !isEscapedChar(text, i, openAngleIndex)) return -1
+                        if (c == q) {
+                            i++
+                            closed = true
+                            break
+                        }
+                        i++
+                    }
+                    if (!closed) return -1
+                }
+                else -> {
+                    val valStart = i
+                    while (i < limit) {
+                        val c = text[i]
+                        if (stopAtUnescapedPipe && c == '|' && !isEscapedChar(text, i, openAngleIndex)) return -1
+                        if (c <= ' ' || c == '\u007F' || c == '"' || c == '\'' || c == '=' || c == '<' || c == '>' || c == '`') {
+                            break
+                        }
+                        i++
+                    }
+                    if (i == valStart) return -1
+                }
+            }
+        } else {
+            i = afterName
+        }
     }
     return -1
 }
@@ -300,6 +782,7 @@ internal data class MarkdownLineInfo(
     val kind: MarkdownLineKind,
     val contentStart: Int,
     val resetsInlineState: Boolean,
+    val relativeIndent: Int = 0,
 )
 
 internal enum class TopBlockKind {
@@ -366,6 +849,8 @@ private enum class HtmlCloser {
     DECLARATION,
     CDATA,
     RAW_TAG,
+    BLANK_LINE_T6,
+    BLANK_LINE_T7,
 }
 
 private sealed class ActiveLeaf {
@@ -570,18 +1055,31 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
                         }
                     } else {
                         lineInfos.add(MarkdownLineInfo(MarkdownLineKind.FENCED_CODE, cursor.index, true))
-                        if (!remainingWs.isBlank) {
-                            topBlock?.lastContentLineIndex = lineIndex
-                        }
+                        // Every line inside a fenced code block (including empty lines) is code content.
+                        topBlock?.lastContentLineIndex = lineIndex
                     }
                     resetOpenLabel()
                     continue
                 }
                 is ActiveLeaf.HtmlBlock -> {
-                    lineInfos.add(MarkdownLineInfo(MarkdownLineKind.HTML_BLOCK, cursor.index, true))
-                    if (!remainingWs.isBlank) {
+                    if (leaf.closer == HtmlCloser.BLANK_LINE_T6 || leaf.closer == HtmlCloser.BLANK_LINE_T7) {
+                        if (remainingWs.isBlank) {
+                            activeLeaf = null
+                            if (containers.isEmpty()) {
+                                flushTopBlock(explicitlyClosed = true)
+                            }
+                            lineInfos.add(MarkdownLineInfo(MarkdownLineKind.BLANK, line.contentEnd, true))
+                            resetOpenLabel()
+                            continue
+                        }
+                        lineInfos.add(MarkdownLineInfo(MarkdownLineKind.HTML_BLOCK, cursor.index, true))
                         topBlock?.lastContentLineIndex = lineIndex
+                        resetOpenLabel()
+                        continue
                     }
+                    lineInfos.add(MarkdownLineInfo(MarkdownLineKind.HTML_BLOCK, cursor.index, true))
+                    // Types 1-5 HTML blocks retain blank lines until their explicit closing marker or EOF.
+                    topBlock?.lastContentLineIndex = lineIndex
                     if (matchesHtmlCloser(source, cursor.index, line.contentEnd, leaf.closer)) {
                         activeLeaf = null
                         if (containers.isEmpty()) {
@@ -671,9 +1169,21 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
                             flushTopBlock(explicitlyClosed = true)
                         }
                     } else {
+                        if (remainingWs.columns <= 3 &&
+                            isAmbiguousHtmlVersionTag(source, remainingWs.contentIndex, line.contentEnd)
+                        ) {
+                            requiresFullDocumentParse = true
+                        }
                         leaf.lineCount += 1
                         topBlock?.lastContentLineIndex = lineIndex
-                        lineInfos.add(MarkdownLineInfo(MarkdownLineKind.PARAGRAPH, remainingWs.contentIndex, false))
+                        lineInfos.add(
+                            MarkdownLineInfo(
+                                kind = MarkdownLineKind.PARAGRAPH,
+                                contentStart = remainingWs.contentIndex,
+                                resetsInlineState = false,
+                                relativeIndent = remainingWs.columns,
+                            ),
+                        )
                         scanParagraphLineForReferenceDef(
                             contentStart = remainingWs.contentIndex,
                             contentEnd = line.contentEnd,
@@ -699,9 +1209,21 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
                     startsBlockInterruptingParagraph(source, remainingWs, line.contentEnd))
 
             if (canLazyContinue) {
+                if (remainingWs.columns <= 3 &&
+                    isAmbiguousHtmlVersionTag(source, remainingWs.contentIndex, line.contentEnd)
+                ) {
+                    requiresFullDocumentParse = true
+                }
                 activeLeaf.lineCount += 1
                 topBlock?.lastContentLineIndex = lineIndex
-                lineInfos.add(MarkdownLineInfo(MarkdownLineKind.PARAGRAPH, remainingWs.contentIndex, false))
+                lineInfos.add(
+                    MarkdownLineInfo(
+                        kind = MarkdownLineKind.PARAGRAPH,
+                        contentStart = remainingWs.contentIndex,
+                        resetsInlineState = false,
+                        relativeIndent = remainingWs.columns,
+                    ),
+                )
                 scanParagraphLineForReferenceDef(
                     contentStart = remainingWs.contentIndex,
                     contentEnd = line.contentEnd,
@@ -894,17 +1416,28 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
                 break
             }
 
-            val htmlCloser = parseHtmlBlockOpener(source, remainingWs.contentIndex, line.contentEnd)
+            val htmlCloser = parseHtmlBlockOpener(
+                source = source,
+                contentStart = remainingWs.contentIndex,
+                contentEnd = line.contentEnd,
+                allowType7 = true,
+            )
             if (htmlCloser != null) {
+                if (isAmbiguousHtmlVersionTag(source, remainingWs.contentIndex, line.contentEnd)) {
+                    requiresFullDocumentParse = true
+                }
                 lineInfos.add(MarkdownLineInfo(MarkdownLineKind.HTML_BLOCK, remainingWs.contentIndex, true))
-                if (matchesHtmlCloser(source, remainingWs.contentIndex, line.contentEnd, htmlCloser)) {
+                val closesOnSameLine = htmlCloser != HtmlCloser.BLANK_LINE_T6 &&
+                    htmlCloser != HtmlCloser.BLANK_LINE_T7 &&
+                    matchesHtmlCloser(source, remainingWs.contentIndex, line.contentEnd, htmlCloser)
+                if (closesOnSameLine) {
                     if (topBlock == null) {
                         rawBlocks.add(
                             RawTopBlock(
                                 startLineIndex = lineIndex,
                                 endLineIndex = lineIndex,
                                 kind = TopBlockKind.HTML_BLOCK,
-                                explicitlyClosed = false,
+                                explicitlyClosed = line.hasNewline,
                                 canContinueAcrossBlankLine = false,
                             ),
                         )
@@ -932,6 +1465,9 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
             }
 
             // Default: start a new paragraph.
+            if (isAmbiguousHtmlVersionTag(source, remainingWs.contentIndex, line.contentEnd)) {
+                requiresFullDocumentParse = true
+            }
             activeLeaf = ActiveLeaf.Paragraph(
                 startLineIndex = lineIndex,
                 firstLineContentStart = remainingWs.contentIndex,
@@ -949,7 +1485,14 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
             } else {
                 topBlock!!.lastContentLineIndex = lineIndex
             }
-            lineInfos.add(MarkdownLineInfo(MarkdownLineKind.PARAGRAPH, remainingWs.contentIndex, true))
+            lineInfos.add(
+                MarkdownLineInfo(
+                    kind = MarkdownLineKind.PARAGRAPH,
+                    contentStart = remainingWs.contentIndex,
+                    resetsInlineState = true,
+                    relativeIndent = remainingWs.columns,
+                ),
+            )
             scanParagraphLineForReferenceDef(
                 contentStart = remainingWs.contentIndex,
                 contentEnd = line.contentEnd,
@@ -968,11 +1511,7 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
 
     // Flush any top-level block still open at EOF.
     topBlock?.let { tb ->
-        val endLine = when (tb.kind) {
-            TopBlockKind.FENCED_CODE, TopBlockKind.HTML_BLOCK -> lines.lastIndex
-            else -> tb.lastContentLineIndex
-        }
-        flushTopBlock(explicitlyClosed = false, overrideEndLine = endLine)
+        flushTopBlock(explicitlyClosed = false, overrideEndLine = tb.lastContentLineIndex)
     }
 
     val trailingOpenParagraphLines = (activeLeaf as? ActiveLeaf.Paragraph)?.let { para ->
@@ -1255,7 +1794,7 @@ private fun startsBlockInterruptingParagraph(
         isAtxHeading(source, start, contentEnd) ||
         parseOpeningFence(source, start, contentEnd) != null ||
         isThematicBreak(source, start, contentEnd) ||
-        parseHtmlBlockOpener(source, start, contentEnd) != null
+        parseHtmlBlockOpener(source, start, contentEnd, allowType7 = false) != null
     ) {
         return true
     }
@@ -1356,23 +1895,100 @@ private fun isEscapedChar(source: String, target: Int, lowerBound: Int): Boolean
     return (backslashes and 1) == 1
 }
 
-// --- HTML Blocks (CommonMark types 1–5) -------------------------------------
+// --- HTML Blocks (CommonMark §4.6 types 1–7, aligned with commonmark 0.13) --
 
-private val htmlRawTags = arrayOf("<pre", "<script", "<style", "<textarea")
+private val htmlType1Tags = arrayOf("<script", "<pre", "<style")
 
-private fun parseHtmlBlockOpener(source: String, contentStart: Int, contentEnd: Int): HtmlCloser? {
+private val htmlType6Tags: Set<String> = hashSetOf(
+    "address", "article", "aside", "base", "basefont", "blockquote", "body",
+    "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir",
+    "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+    "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header",
+    "hr", "html", "iframe", "legend", "li", "link", "main", "menu", "menuitem",
+    "nav", "noframes", "ol", "optgroup", "option", "p", "param", "section",
+    "source", "summary", "table", "tbody", "td", "tfoot", "th", "thead",
+    "title", "tr", "track", "ul",
+)
+
+private fun parseHtmlBlockOpener(
+    source: String,
+    contentStart: Int,
+    contentEnd: Int,
+    allowType7: Boolean,
+): HtmlCloser? {
     if (contentStart >= contentEnd || source[contentStart] != '<') return null
     val len = contentEnd - contentStart
+    // Type 1: <script>, <pre>, <style>
+    for (tag in htmlType1Tags) {
+        if (startsWithTagIgnoreCase(source, contentStart, contentEnd, tag)) return HtmlCloser.RAW_TAG
+    }
+    // Type 2: <!--
     if (startsWithLiteral(source, contentStart, contentEnd, "<!--")) return HtmlCloser.COMMENT
+    // Type 3: <?
     if (startsWithLiteral(source, contentStart, contentEnd, "<?")) return HtmlCloser.PROCESSING
-    if (startsWithLiteral(source, contentStart, contentEnd, "<![CDATA[")) return HtmlCloser.CDATA
+    // Type 4: <![A-Z]
     if (len >= 3 && source[contentStart + 1] == '!' && source[contentStart + 2] in 'A'..'Z') {
         return HtmlCloser.DECLARATION
     }
-    for (tag in htmlRawTags) {
-        if (startsWithTagIgnoreCase(source, contentStart, contentEnd, tag)) return HtmlCloser.RAW_TAG
-    }
+    // Type 5: <![CDATA[
+    if (startsWithLiteral(source, contentStart, contentEnd, "<![CDATA[")) return HtmlCloser.CDATA
+    // Type 6: standard block-level HTML tags (open or close), ends on blank line, can interrupt paragraph
+    if (matchesHtmlType6Opener(source, contentStart, contentEnd)) return HtmlCloser.BLANK_LINE_T6
+    // Type 7: complete standalone open or close tag on a single line, ends on blank line, cannot interrupt paragraph
+    if (allowType7 && matchesHtmlType7Opener(source, contentStart, contentEnd)) return HtmlCloser.BLANK_LINE_T7
     return null
+}
+
+/**
+ * Flags HTML tags whose block-type classification differs between CommonMark 0.29 (commonmark-java 0.13)
+ * and CommonMark 0.30/0.31 (`<textarea>`, `<search>`) so splitting safely falls back to full-document parse.
+ */
+private fun isAmbiguousHtmlVersionTag(source: String, contentStart: Int, contentEnd: Int): Boolean {
+    if (contentStart >= contentEnd || source[contentStart] != '<') return false
+    var i = contentStart + 1
+    if (i < contentEnd && source[i] == '/') i++
+    val nameStart = i
+    while (i < contentEnd && (source[i].isAsciiLetter() || source[i] in '0'..'9' || source[i] == '-')) i++
+    val nameLen = i - nameStart
+    if (nameLen != 8 && nameLen != 6) return false
+    val name = buildString(nameLen) {
+        for (idx in nameStart until i) append(source[idx].asciiLower())
+    }
+    if (name != "textarea" && name != "search") return false
+    if (i == contentEnd) return true
+    val next = source[i]
+    return next.isHtmlWhitespace() || next == '>' || (next == '/' && i + 1 < contentEnd && source[i + 1] == '>')
+}
+
+private fun matchesHtmlType6Opener(source: String, contentStart: Int, contentEnd: Int): Boolean {
+    var i = contentStart + 1
+    if (i < contentEnd && source[i] == '/') i++
+    val nameStart = i
+    while (i < contentEnd && (source[i].isAsciiLetter() || source[i] in '0'..'9')) i++
+    val nameLen = i - nameStart
+    if (nameLen == 0 || nameLen > 10) return false
+    val name = buildString(nameLen) {
+        for (idx in nameStart until i) append(source[idx].asciiLower())
+    }
+    if (name !in htmlType6Tags) return false
+    if (i == contentEnd) return true
+    val next = source[i]
+    return next.isHtmlWhitespace() || next == '>' || (next == '/' && i + 1 < contentEnd && source[i + 1] == '>')
+}
+
+private fun matchesHtmlType7Opener(source: String, contentStart: Int, contentEnd: Int): Boolean {
+    val closeEnd = if (contentStart + 1 < contentEnd && source[contentStart + 1] == '/') {
+        scanClosingHtmlTagEnd(source, contentStart, contentEnd, stopAtUnescapedPipe = false)
+    } else {
+        scanOpeningHtmlTagEnd(source, contentStart, contentEnd, stopAtUnescapedPipe = false)
+    }
+    if (closeEnd < 0) return false
+    var i = closeEnd + 1
+    while (i < contentEnd) {
+        if (!source[i].isHtmlWhitespace()) return false
+        i++
+    }
+    return true
 }
 
 private fun matchesHtmlCloser(source: String, start: Int, end: Int, closer: HtmlCloser): Boolean = when (closer) {
@@ -1383,8 +1999,10 @@ private fun matchesHtmlCloser(source: String, start: Int, end: Int, closer: Html
     HtmlCloser.RAW_TAG ->
         containsIgnoreCase(source, start, end, "</pre>") ||
             containsIgnoreCase(source, start, end, "</script>") ||
-            containsIgnoreCase(source, start, end, "</style>") ||
-            containsIgnoreCase(source, start, end, "</textarea>")
+            containsIgnoreCase(source, start, end, "</style>")
+    HtmlCloser.BLANK_LINE_T6,
+    HtmlCloser.BLANK_LINE_T7,
+    -> false
 }
 
 private fun startsWithLiteral(source: String, start: Int, end: Int, needle: String): Boolean {
@@ -1403,7 +2021,7 @@ private fun startsWithTagIgnoreCase(source: String, start: Int, end: Int, tag: S
     val boundary = start + tag.length
     if (boundary == end) return true
     val next = source[boundary]
-    return next == ' ' || next == '\t' || next == '>'
+    return next.isHtmlWhitespace() || next == '>'
 }
 
 private fun containsChar(source: String, start: Int, end: Int, target: Char): Boolean {
@@ -1444,11 +2062,13 @@ private fun containsIgnoreCase(source: String, start: Int, end: Int, needle: Str
 }
 
 private fun Char.asciiLower(): Char = if (this in 'A'..'Z') (this.code + 32).toChar() else this
-private fun Char.isAsciiLetter(): Boolean = this in 'a'..'z' || this in 'A'..'Z'
-private fun Char.isAsciiPunctuation(): Boolean =
+internal fun Char.isAsciiLetter(): Boolean = this in 'a'..'z' || this in 'A'..'Z'
+internal fun Char.isAsciiPunctuation(): Boolean =
     this in '!'..'/' || this in ':'..'@' || this in '['..'`' || this in '{'..'~'
+private fun Char.isHtmlWhitespace(): Boolean =
+    this == ' ' || this == '\t' || this == '\u000B' || this == '\u000C' || this == '\n' || this == '\r'
 
-private fun Char.isCommonMarkWhitespace(): Boolean =
+internal fun Char.isCommonMarkWhitespace(): Boolean =
     this == ' ' || this == '\t' || this == '\n' || this == '\r' || this == '\u000C' ||
         Character.getType(this) == Character.SPACE_SEPARATOR.toInt()
 

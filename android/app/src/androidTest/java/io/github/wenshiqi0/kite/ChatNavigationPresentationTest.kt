@@ -62,6 +62,8 @@ import io.github.wenshiqi0.kite.ui.InMemoryBookmarkStore
 import io.github.wenshiqi0.kite.ui.MarkdownRenderer
 import io.github.wenshiqi0.kite.ui.MarkdownTextView
 import io.github.wenshiqi0.kite.ui.SharedPrefsBookmarkStore
+import io.github.wenshiqi0.kite.ui.TimelineChange
+import io.github.wenshiqi0.kite.ui.TimelineSnapshot
 import io.github.wenshiqi0.kite.ui.TimelineVersion
 import io.github.wenshiqi0.kite.ui.chatEntries
 import io.github.wenshiqi0.kite.ui.chatLayoutMetrics
@@ -71,11 +73,13 @@ import io.github.wenshiqi0.kite.ui.tool
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import io.github.wenshiqi0.kite.ui.theme.KiteTheme
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -281,15 +285,20 @@ class ChatNavigationPresentationTest {
                 val expectedAnchor = requireNotNull(anchorBefore)
 
                 // Open find bar without query: anchor stays at exact top pixel (max_drift_px == 0).
-                val findOpenDrifts = mutableListOf<Int>()
+                val sampledFrames = AtomicInteger(0)
+                val missingAnchorFrames = AtomicInteger(0)
+                val maxFindOpenDriftPx = AtomicInteger(0)
                 var drawListener: ViewTreeObserver.OnDrawListener? = null
                 main {
                     drawListener = ViewTreeObserver.OnDrawListener {
+                        sampledFrames.incrementAndGet()
                         val info = listState.layoutInfo
                         val current = info.visibleItemsInfo.firstOrNull { it.key == expectedAnchor.key }
-                        if (current != null) {
-                            val yPx = itemTopPx(current.offset, info.viewportStartOffset)
-                            findOpenDrifts.add(abs(yPx - expectedAnchor.yPx))
+                        if (current == null) {
+                            missingAnchorFrames.incrementAndGet()
+                        } else {
+                            val drift = abs(itemTopPx(current.offset, info.viewportStartOffset) - expectedAnchor.yPx)
+                            maxFindOpenDriftPx.accumulateAndGet(drift, ::maxOf)
                         }
                     }.also { root.viewTreeObserver.addOnDrawListener(it) }
                     controller.openFind()
@@ -300,8 +309,9 @@ class ChatNavigationPresentationTest {
                     drawListener?.let { root.viewTreeObserver.removeOnDrawListener(it) }
                     drawListener = null
                 }
-                assertTrue("Expected drawn frames on find bar open", findOpenDrifts.isNotEmpty())
-                assertEquals("Opening find bar must keep anchor top stable", 0, findOpenDrifts.max())
+                assertTrue("Expected drawn frames on find bar open", sampledFrames.get() > 0)
+                assertEquals("Anchor disappeared on find bar open frames", 0, missingAnchorFrames.get())
+                assertEquals("Opening find bar must keep anchor top stable", 0, maxFindOpenDriftPx.get())
 
                 // Run explicit query -> jumps once to latest match.
                 main { controller.setQuery("NEEDLE_TOKEN", includeTools = false) }
@@ -558,17 +568,22 @@ class ChatNavigationPresentationTest {
                 test.waitForIdleSync()
 
                 lateinit var anchor: ChatAnchor
-                val batchDrifts = mutableListOf<Int>()
+                val sampledFrames = AtomicInteger(0)
+                val missingAnchorFrames = AtomicInteger(0)
+                val batchMaxDriftPx = AtomicInteger(0)
                 var listener: ViewTreeObserver.OnDrawListener? = null
                 main {
                     anchor = requireNotNull(anchorTracker.capture(prependList.layoutInfo, prependTimeline::rowIndexOf))
                     pendingBaseVersion = prependTimeline.version
                     listener = ViewTreeObserver.OnDrawListener {
+                        sampledFrames.incrementAndGet()
                         val info = prependList.layoutInfo
                         val item = info.visibleItemsInfo.firstOrNull { it.key == anchor.key }
-                        if (item != null) {
-                            val afterYPx = itemTopPx(item.offset, info.viewportStartOffset)
-                            batchDrifts.add(abs(afterYPx - anchor.yPx))
+                        if (item == null) {
+                            missingAnchorFrames.incrementAndGet()
+                        } else {
+                            val drift = abs(itemTopPx(item.offset, info.viewportStartOffset) - anchor.yPx)
+                            batchMaxDriftPx.accumulateAndGet(drift, ::maxOf)
                         }
                     }.also { root.viewTreeObserver.addOnDrawListener(it) }
 
@@ -585,7 +600,7 @@ class ChatNavigationPresentationTest {
                 }
                 currentStart = nextStart
                 waitFor("Batch $batch applied and drawn") {
-                    prependTimeline.rows.size == 180 - currentStart && batchDrifts.isNotEmpty()
+                    prependTimeline.rows.size == 180 - currentStart && sampledFrames.get() > 0
                 }
                 test.waitForIdleSync()
                 SystemClock.sleep(80)
@@ -593,9 +608,11 @@ class ChatNavigationPresentationTest {
                     listener?.let { root.viewTreeObserver.removeOnDrawListener(it) }
                     listener = null
                 }
-                val batchMax = batchDrifts.maxOrNull() ?: Int.MAX_VALUE
+                assertTrue("Batch $batch expected drawn frames", sampledFrames.get() > 0)
+                assertEquals("Batch $batch had missing anchor frames", 0, missingAnchorFrames.get())
+                val batchMax = batchMaxDriftPx.get()
                 maxDriftPx = maxOf(maxDriftPx, batchMax)
-                assertEquals("Batch $batch drifted reading anchor: $batchDrifts", 0, batchMax)
+                assertEquals("Batch $batch drifted reading anchor by $batchMax px", 0, batchMax)
                 assertTrue("Batch $batch must not snap back to tail", prependList.canScrollForward)
             }
             assertEquals("Expected zero max pixel drift across all prepend draws", 0, maxDriftPx)
@@ -750,17 +767,23 @@ class ChatNavigationPresentationTest {
                 }
 
                 lateinit var anchor: ChatAnchor
-                val drifts = mutableListOf<Int>()
+                val sampledFrames = AtomicInteger(0)
+                val missingAnchorFrames = AtomicInteger(0)
+                val batchMaxDriftPx = AtomicInteger(0)
                 var listener: ViewTreeObserver.OnDrawListener? = null
                 val startNs = System.nanoTime()
                 main {
                     anchor = requireNotNull(tracker.capture(listState.layoutInfo, timeline::rowIndexOf))
                     pendingBase = timeline.version
                     listener = ViewTreeObserver.OnDrawListener {
+                        sampledFrames.incrementAndGet()
                         val info = listState.layoutInfo
                         val item = info.visibleItemsInfo.firstOrNull { it.key == anchor.key }
-                        if (item != null) {
-                            drifts.add(abs(itemTopPx(item.offset, info.viewportStartOffset) - anchor.yPx))
+                        if (item == null) {
+                            missingAnchorFrames.incrementAndGet()
+                        } else {
+                            val drift = abs(itemTopPx(item.offset, info.viewportStartOffset) - anchor.yPx)
+                            batchMaxDriftPx.accumulateAndGet(drift, ::maxOf)
                         }
                     }.also { root.viewTreeObserver.addOnDrawListener(it) }
                     timeline.apply(ConversationDeltaInfo(ctx, rev, false, listOf(ConversationEditInfo(0uL, 0uL, pageItems))))
@@ -769,7 +792,7 @@ class ChatNavigationPresentationTest {
                 }
                 currentStart = nextStart
                 waitFor("5k prepend batch $batch settled") {
-                    timeline.rows.size == totalRows - currentStart && drifts.isNotEmpty()
+                    timeline.rows.size == totalRows - currentStart && sampledFrames.get() > 0
                 }
                 test.waitForIdleSync()
                 durationsMs.add((System.nanoTime() - startNs) / 1_000_000.0)
@@ -777,7 +800,9 @@ class ChatNavigationPresentationTest {
                     listener?.let { root.viewTreeObserver.removeOnDrawListener(it) }
                     listener = null
                 }
-                val batchMax = drifts.maxOrNull() ?: Int.MAX_VALUE
+                assertTrue("Batch $batch expected drawn frames", sampledFrames.get() > 0)
+                assertEquals("Batch $batch had missing anchor frames", 0, missingAnchorFrames.get())
+                val batchMax = batchMaxDriftPx.get()
                 maxDriftPx = maxOf(maxDriftPx, batchMax)
                 assertEquals("Batch $batch drifted by $batchMax px", 0, batchMax)
                 assertTrue("Batch $batch must stay away from bottom", listState.canScrollForward)
@@ -956,20 +981,157 @@ class ChatNavigationPresentationTest {
         entries[workIdx] = workRow.copy(messages = updated)
         val frozen = entries.toList()
 
-        runBlocking(Dispatchers.Default) {
+        runBlocking {
             for (includeTools in listOf(false, true)) {
                 val samplesMs = ArrayList<Double>(queryIterations)
                 var matchedRows = 0
                 var matches = 0
-                repeat(queryIterations) {
-                    val startNs = System.nanoTime()
-                    val hits = search(frozen, uniqueToken, includeTools)
-                    samplesMs.add((System.nanoTime() - startNs) / 1_000_000.0)
-                    matchedRows = hits.size
-                    matches = hits.sumOf { it.count }
+                withContext(Dispatchers.Default) {
+                    repeat(queryIterations) {
+                        val startNs = System.nanoTime()
+                        val hits = search(frozen, uniqueToken, includeTools)
+                        samplesMs.add((System.nanoTime() - startNs) / 1_000_000.0)
+                        matchedRows = hits.size
+                        matches = hits.sumOf { it.count }
+                    }
                 }
                 assertEquals(if (includeTools) 3 else 2, matchedRows)
                 assertEquals(if (includeTools) 4 else 2, matches)
+
+                // Independent of pure scan timing, mount a real ChatFindController and measure
+                // passive refresh jump callbacks across 0->1 hit, streaming tail update, and normal prepend.
+                var passiveJumpCount = 0
+                val passiveCtx = "native-bench/find-20k-passive-$includeTools"
+                val controller = ChatFindController(
+                    scope = this,
+                    store = InMemoryBookmarkStore(),
+                    onJump = { passiveJumpCount++ },
+                    dispatcher = Dispatchers.Default,
+                    debounceMs = 0L,
+                )
+                val v1 = TimelineVersion(passiveCtx, 1uL, 1L)
+                val initialBaseRows = chatEntries(
+                    listOf(
+                        ItemInfo(
+                            id = "bench-passive-base",
+                            role = ItemRole.ASSISTANT,
+                            blocks = listOf(BlockInfo.Text("initial baseline without match")),
+                            intermediate = false,
+                            origin = null,
+                        ),
+                    ),
+                )
+                controller.resetForContext(passiveCtx)
+                controller.refresh(
+                    TimelineSnapshot(
+                        rows = initialBaseRows,
+                        change = TimelineChange(
+                            from = null,
+                            to = v1,
+                            reset = true,
+                            edits = emptyList(),
+                            tailOnly = false,
+                            prepended = emptyMap(),
+                        ),
+                    ),
+                )
+                controller.openFind()
+                controller.setQuery(uniqueToken, includeTools = includeTools)
+                controller.awaitIdle()
+                assertEquals(0, controller.hits.size)
+                assertEquals(0, passiveJumpCount)
+
+                // 1) Passive 0 -> 1 match
+                val v2 = TimelineVersion(passiveCtx, 2uL, 1L)
+                val oneHitRow = ChatEntry.Message(
+                    ItemInfo(
+                        id = "bench-passive-hit-1",
+                        role = ItemRole.ASSISTANT,
+                        blocks = listOf(BlockInfo.Text("passive 0->1 match $uniqueToken")),
+                        intermediate = false,
+                        origin = null,
+                    ),
+                )
+                val rowsV2 = initialBaseRows + oneHitRow
+                controller.refresh(
+                    TimelineSnapshot(
+                        rows = rowsV2,
+                        change = TimelineChange(
+                            from = v1,
+                            to = v2,
+                            reset = false,
+                            edits = emptyList(),
+                            tailOnly = true,
+                            prepended = emptyMap(),
+                        ),
+                    ),
+                )
+                controller.awaitIdle()
+                assertEquals(1, controller.hits.size)
+                assertEquals(0, passiveJumpCount)
+
+                // 2) Passive streaming tail update
+                val v3 = TimelineVersion(passiveCtx, 3uL, 1L)
+                val tailUpdatedRow = ChatEntry.Message(
+                    ItemInfo(
+                        id = "bench-passive-tail",
+                        role = ItemRole.ASSISTANT,
+                        blocks = listOf(BlockInfo.Text("streaming tail update $uniqueToken")),
+                        intermediate = false,
+                        origin = null,
+                    ),
+                )
+                val rowsV3 = rowsV2 + tailUpdatedRow
+                controller.refresh(
+                    TimelineSnapshot(
+                        rows = rowsV3,
+                        change = TimelineChange(
+                            from = v2,
+                            to = v3,
+                            reset = false,
+                            edits = emptyList(),
+                            tailOnly = true,
+                            prepended = emptyMap(),
+                        ),
+                    ),
+                )
+                controller.awaitIdle()
+                assertEquals(2, controller.hits.size)
+                assertEquals(0, passiveJumpCount)
+
+                // 3) Passive normal prepend (no beginContinue) incorporating the 20k transcript + older match
+                val v4 = TimelineVersion(passiveCtx, 4uL, 1L)
+                val olderPrependedRow = ChatEntry.Message(
+                    ItemInfo(
+                        id = "bench-passive-older",
+                        role = ItemRole.USER,
+                        blocks = listOf(BlockInfo.Text("older page passive match $uniqueToken")),
+                        intermediate = false,
+                        origin = null,
+                    ),
+                )
+                val rowsV4 = buildList(frozen.size + rowsV3.size + 1) {
+                    add(olderPrependedRow)
+                    addAll(frozen)
+                    addAll(rowsV3)
+                }
+                controller.refresh(
+                    TimelineSnapshot(
+                        rows = rowsV4,
+                        change = TimelineChange(
+                            from = v3,
+                            to = v4,
+                            reset = false,
+                            edits = emptyList(),
+                            tailOnly = false,
+                            prepended = mapOf("bench-passive-older" to "message:bench-passive-older"),
+                        ),
+                    ),
+                )
+                controller.awaitIdle()
+                assertEquals(matchedRows + 3, controller.hits.size)
+                assertEquals("Passive refreshes must never invoke onJump", 0, passiveJumpCount)
+
                 emitNativeBench(
                     "find_long_transcript",
                     listOf(
@@ -980,7 +1142,7 @@ class ChatNavigationPresentationTest {
                         "matches=$matches",
                         String.format(Locale.ROOT, "p50_ms=%.2f", ChatPerformanceStats.percentile(samplesMs, 0.50)),
                         String.format(Locale.ROOT, "p95_ms=%.2f", ChatPerformanceStats.percentile(samplesMs, 0.95)),
-                        "passive_jumps=0",
+                        "passive_jumps=$passiveJumpCount",
                     ),
                 )
             }

@@ -603,4 +603,189 @@ class ChatFindControllerTest {
         controller.awaitIdle()
         assertTrue(jumps.isEmpty())
     }
+
+    @Test
+    fun b4ManualStepOrNavigationDuringContinueYieldsAutoJumpInBothTimings() = runBlocking {
+        // Timing A: beginContinue -> step(true) BEFORE older page arrives -> finishContinue
+        run {
+            val jumps = mutableListOf<String>()
+            val controller = ChatFindController(
+                scope = this,
+                store = InMemoryBookmarkStore(),
+                onJump = { jumps.add(it) },
+                dispatcher = Dispatchers.Default,
+                debounceMs = 0L,
+            )
+            val v1 = version(1uL)
+            val initialRows = chatEntries(
+                listOf(
+                    msg("u1", ItemRole.USER, "first needle"),
+                    msg("u2", ItemRole.USER, "second needle"),
+                ),
+            )
+            controller.refresh(snapshot(initialRows, from = null, to = v1))
+            controller.setQuery("needle", includeTools = false)
+            controller.awaitIdle()
+            assertEquals(listOf("message:u2"), jumps)
+            assertEquals("message:u2", controller.selectedHit?.rowKey)
+
+            val page = controller.beginContinue(v1)
+            assertNotNull(page)
+            assertTrue(controller.isContinuePending)
+
+            // User steps to the second match BEFORE the older page returns.
+            controller.step(forward = true)
+            assertFalse(controller.isContinuePending)
+            assertEquals("message:u1", controller.selectedHit?.rowKey)
+            assertEquals(listOf("message:u2", "message:u1"), jumps)
+
+            // Older page arrives with a new older match: must merge into hits with ZERO extra jumps
+            // and preserve the user's stepped selection (`message:u1`).
+            val v2 = version(2uL)
+            val expandedRows = chatEntries(
+                listOf(
+                    msg("u0", ItemRole.USER, "older page needle"),
+                    msg("u1", ItemRole.USER, "first needle"),
+                    msg("u2", ItemRole.USER, "second needle"),
+                ),
+            )
+            controller.finishContinue(
+                page!!,
+                snapshot(expandedRows, from = v1, to = v2, prepended = mapOf("u0" to "message:u0")),
+            )
+            controller.awaitIdle()
+
+            assertEquals(listOf("message:u2", "message:u1", "message:u0"), controller.hits.map { it.rowKey })
+            assertEquals("message:u1", controller.selectedHit?.rowKey)
+            assertEquals("Timing A must emit zero extra jumps after user step", listOf("message:u2", "message:u1"), jumps)
+        }
+
+        // Timing B: beginContinue -> finishContinue starts suspended Continue scan -> step(true) -> scan resumes
+        run {
+            val jumps = mutableListOf<String>()
+            val continueScanStarted = CompletableDeferred<Unit>()
+            val releaseContinueScan = CompletableDeferred<Unit>()
+            val scanCount = AtomicInteger(0)
+
+            val controller = ChatFindController(
+                scope = this,
+                store = InMemoryBookmarkStore(),
+                onJump = { jumps.add(it) },
+                dispatcher = Dispatchers.Default,
+                debounceMs = 0L,
+                searchFn = { rows, query, includeTools ->
+                    if (scanCount.incrementAndGet() == 2) {
+                        continueScanStarted.complete(Unit)
+                        releaseContinueScan.await()
+                    }
+                    search(rows, query, includeTools)
+                },
+            )
+            val v1 = version(1uL)
+            val initialRows = chatEntries(
+                listOf(
+                    msg("u1", ItemRole.USER, "first needle"),
+                    msg("u2", ItemRole.USER, "second needle"),
+                ),
+            )
+            controller.refresh(snapshot(initialRows, from = null, to = v1))
+            controller.setQuery("needle", includeTools = false)
+            controller.awaitIdle()
+            assertEquals(listOf("message:u2"), jumps)
+
+            val page = controller.beginContinue(v1)!!
+            val v2 = version(2uL)
+            val expandedRows = chatEntries(
+                listOf(
+                    msg("u0", ItemRole.USER, "older page needle"),
+                    msg("u1", ItemRole.USER, "first needle"),
+                    msg("u2", ItemRole.USER, "second needle"),
+                ),
+            )
+            controller.finishContinue(
+                page,
+                snapshot(expandedRows, from = v1, to = v2, prepended = mapOf("u0" to "message:u0")),
+            )
+            continueScanStarted.await()
+
+            // User steps while the Continue scan is suspended in flight.
+            controller.step(forward = true)
+            assertEquals("message:u1", controller.selectedHit?.rowKey)
+            assertEquals(listOf("message:u2", "message:u1"), jumps)
+
+            releaseContinueScan.complete(Unit)
+            controller.awaitIdle()
+
+            assertEquals(listOf("message:u2", "message:u1", "message:u0"), controller.hits.map { it.rowKey })
+            assertEquals("message:u1", controller.selectedHit?.rowKey)
+            assertEquals("Timing B must emit zero extra jumps after user step", listOf("message:u2", "message:u1"), jumps)
+        }
+
+        // Manual turn/bookmark navigation (`noteManualNavigation()`) revokes Continue jump in both Timing A & B.
+        for (timingB in listOf(false, true)) {
+            val jumps = mutableListOf<String>()
+            val continueScanStarted = CompletableDeferred<Unit>()
+            val releaseContinueScan = CompletableDeferred<Unit>()
+            val scanCount = AtomicInteger(0)
+
+            val controller = ChatFindController(
+                scope = this,
+                store = InMemoryBookmarkStore(),
+                onJump = { jumps.add(it) },
+                dispatcher = Dispatchers.Default,
+                debounceMs = 0L,
+                searchFn = { rows, query, includeTools ->
+                    if (timingB && scanCount.incrementAndGet() == 2) {
+                        continueScanStarted.complete(Unit)
+                        releaseContinueScan.await()
+                    }
+                    search(rows, query, includeTools)
+                },
+            )
+            val v1 = version(1uL)
+            val initialRows = chatEntries(
+                listOf(
+                    msg("u1", ItemRole.USER, "turn 1 needle"),
+                    msg("u2", ItemRole.USER, "turn 2 needle"),
+                ),
+            )
+            controller.refresh(snapshot(initialRows, from = null, to = v1))
+            controller.setQuery("needle", includeTools = false)
+            controller.awaitIdle()
+            jumps.clear()
+
+            val page = controller.beginContinue(v1)!!
+            val v2 = version(2uL)
+            val expandedRows = chatEntries(
+                listOf(
+                    msg("u0", ItemRole.USER, "older turn needle"),
+                    msg("u1", ItemRole.USER, "turn 1 needle"),
+                    msg("u2", ItemRole.USER, "turn 2 needle"),
+                ),
+            )
+            if (!timingB) {
+                // Timing A: manual turn/bookmark jump before page returns.
+                controller.noteManualNavigation()
+                assertFalse(controller.isContinuePending)
+                controller.finishContinue(
+                    page,
+                    snapshot(expandedRows, from = v1, to = v2, prepended = mapOf("u0" to "message:u0")),
+                )
+            } else {
+                // Timing B: manual turn/bookmark jump while Continue scan is in flight.
+                controller.finishContinue(
+                    page,
+                    snapshot(expandedRows, from = v1, to = v2, prepended = mapOf("u0" to "message:u0")),
+                )
+                continueScanStarted.await()
+                controller.noteManualNavigation()
+                releaseContinueScan.complete(Unit)
+            }
+            controller.awaitIdle()
+
+            assertEquals(listOf("message:u2", "message:u1", "message:u0"), controller.hits.map { it.rowKey })
+            assertEquals("message:u2", controller.selectedHit?.rowKey)
+            assertTrue("Manual navigation (timingB=$timingB) must suppress continue jump", jumps.isEmpty())
+        }
+    }
 }

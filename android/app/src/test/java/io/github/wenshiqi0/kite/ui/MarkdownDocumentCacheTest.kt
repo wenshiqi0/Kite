@@ -1,5 +1,8 @@
 package io.github.wenshiqi0.kite.ui
 
+import io.github.wenshiqi0.kite.core.BlockInfo
+import io.github.wenshiqi0.kite.core.ItemInfo
+import io.github.wenshiqi0.kite.core.ItemRole
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -335,6 +338,142 @@ class MarkdownDocumentCacheTest {
             it
         }
         assertEquals(1, parseCalls.get() - beforeReparse)
+    }
+
+    @Test fun b7PrewarmEnforcesBudgetBeforeNormalizeAndParseAndBoundsCacheHits() = runBlocking {
+        fun textItem(id: String, text: String) = ItemInfo(
+            id = id,
+            role = ItemRole.ASSISTANT,
+            blocks = listOf(BlockInfo.Text(text)),
+            intermediate = false,
+            origin = null,
+        )
+
+        // 1. A single 200,000-char run MUST be skipped BEFORE normalization and BEFORE parsing (0 calls, no truncation).
+        val cache1 = MarkdownDocumentCache<String>(maxEntries = 32, maxBytes = 2L * 1024 * 1024)
+        val normalizeCalls1 = AtomicInteger(0)
+        val parseCalls1 = AtomicInteger(0)
+        val oversizedItem = textItem("huge", "a".repeat(200_000))
+
+        val outcome1 = runBoundedPrewarm(
+            items = listOf(oversizedItem),
+            buildKey = { markdown, allowAttachments ->
+                normalizeCalls1.incrementAndGet()
+                val raw = normalizeCjkStrong(markdown)
+                MarkdownKey(raw = raw, effective = raw, allowAttachments = allowAttachments)
+            },
+            prewarmKey = { key ->
+                if (cache1.containsFinalized(key)) return@runBoundedPrewarm false
+                cache1.prewarm(key) { slice ->
+                    parseCalls1.incrementAndGet()
+                    slice
+                }
+                true
+            },
+        )
+        assertEquals("Oversized 200k run must trigger 0 normalizations", 0, normalizeCalls1.get())
+        assertEquals("Oversized 200k run must trigger 0 parses", 0, parseCalls1.get())
+        assertEquals(0, outcome1.warmedRuns)
+        assertEquals(0, outcome1.warmedChars)
+        assertEquals(1, outcome1.skippedOversizedRuns)
+        assertEquals(0, cache1.statsSnapshot().finalizedEntries)
+
+        // 2. Oversized 200k run followed by a normal run: oversized skipped, normal warmed;
+        //    subsequent runs that would push total over MAX_PREWARM_CHARS are skipped before normalize/parse.
+        val cache2 = MarkdownDocumentCache<String>(maxEntries = 32, maxBytes = 2L * 1024 * 1024)
+        val normalizeCalls2 = AtomicInteger(0)
+        val parsedCharTotal2 = AtomicInteger(0)
+        val items2 = listOf(
+            textItem("huge-0", "x".repeat(200_000)),
+            textItem("med-1", "a".repeat(50_000)),
+            textItem("med-2", "b".repeat(50_000)),
+            textItem("med-3", "c".repeat(50_000)), // 50k > remaining 28k -> skipped before normalize/parse
+            textItem("small-4", "d".repeat(20_000)), // 20k <= remaining 28k -> warmed (total 120k <= 128k)
+        )
+        val outcome2 = runBoundedPrewarm(
+            items = items2,
+            buildKey = { markdown, allowAttachments ->
+                normalizeCalls2.incrementAndGet()
+                val raw = normalizeCjkStrong(markdown)
+                MarkdownKey(raw = raw, effective = raw, allowAttachments = allowAttachments)
+            },
+            prewarmKey = { key ->
+                if (cache2.containsFinalized(key)) return@runBoundedPrewarm false
+                cache2.prewarm(key) { slice ->
+                    parsedCharTotal2.addAndGet(slice.length)
+                    slice
+                }
+                true
+            },
+        )
+        assertEquals(3, normalizeCalls2.get())
+        assertEquals(3, outcome2.warmedRuns)
+        assertEquals(120_000, outcome2.warmedChars)
+        assertTrue(outcome2.warmedChars <= MAX_PREWARM_CHARS)
+        assertEquals(120_000, parsedCharTotal2.get())
+        assertEquals(2, outcome2.skippedOversizedRuns)
+
+        // 3. CJK expansion that crosses remaining budget after normalization is skipped before parse (no truncation).
+        val cjkBoundary = "**已经完成。**Kite**结论：**x" // length 21, expands by +2 spaces -> 23 > 21
+        val smallBudget = PrewarmBudget(
+            maxWarmedRuns = 8,
+            maxWarmedChars = cjkBoundary.length,
+            maxScannedRuns = 16,
+            maxScannedChars = 64,
+        )
+        assertEquals(21, cjkBoundary.length)
+        assertTrue(normalizeCjkStrong(cjkBoundary).length > smallBudget.maxWarmedChars)
+        val parseCalls3 = AtomicInteger(0)
+        val outcome3 = runBoundedPrewarm(
+            items = listOf(textItem("cjk-edge", cjkBoundary)),
+            budget = smallBudget,
+            buildKey = { markdown, allowAttachments ->
+                val raw = normalizeCjkStrong(markdown)
+                MarkdownKey(raw = raw, effective = raw, allowAttachments = allowAttachments)
+            },
+            prewarmKey = {
+                parseCalls3.incrementAndGet()
+                true
+            },
+        )
+        assertEquals(0, parseCalls3.get())
+        assertEquals(0, outcome3.warmedRuns)
+        assertEquals(1, outcome3.skippedOversizedRuns)
+
+        // 4. 100% cache-hit scenario MUST stay strictly bounded by traversal limits (`maxScannedRuns` and `maxScannedChars`).
+        val manyCachedItems = (0 until 200).map { idx -> textItem("hit-$idx", "Cached item #$idx") }
+        val hitKeyBuilds = AtomicInteger(0)
+        val hitPrewarmChecks = AtomicInteger(0)
+        val hitOutcome = runBoundedPrewarm(
+            items = manyCachedItems,
+            buildKey = { markdown, allowAttachments ->
+                hitKeyBuilds.incrementAndGet()
+                MarkdownKey(raw = markdown, effective = markdown, allowAttachments = allowAttachments)
+            },
+            prewarmKey = {
+                hitPrewarmChecks.incrementAndGet()
+                false // simulate 100% cache hit
+            },
+        )
+        assertEquals(MAX_PREWARM_SCANNED_RUNS, hitOutcome.scannedRuns)
+        assertEquals(MAX_PREWARM_SCANNED_RUNS, hitOutcome.cacheHitRuns)
+        assertEquals(MAX_PREWARM_SCANNED_RUNS, hitKeyBuilds.get())
+        assertEquals(MAX_PREWARM_SCANNED_RUNS, hitPrewarmChecks.get())
+        assertEquals(0, hitOutcome.warmedRuns)
+
+        // Large 100% cache-hit burst bounded by maxScannedChars before scanning all runs.
+        val largeCachedItems = (0 until 20).map { idx -> textItem("large-hit-$idx", "L$idx:" + "z".repeat(49_990)) }
+        val largeHitBuilds = AtomicInteger(0)
+        val largeHitOutcome = runBoundedPrewarm(
+            items = largeCachedItems,
+            buildKey = { markdown, allowAttachments ->
+                largeHitBuilds.incrementAndGet()
+                MarkdownKey(raw = markdown, effective = markdown, allowAttachments = allowAttachments)
+            },
+            prewarmKey = { false },
+        )
+        assertTrue("Large cache-hit burst must stop well before all 20 items", largeHitBuilds.get() <= 5)
+        assertTrue(largeHitOutcome.scannedChars <= MAX_PREWARM_SCANNED_CHARS)
     }
 
     // --- Helpers -------------------------------------------------------------

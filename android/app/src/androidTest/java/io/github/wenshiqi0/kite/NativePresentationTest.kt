@@ -609,6 +609,39 @@ class NativePresentationTest {
             assertEquals(statsBefore.blocksParsed, statsAfter.blocksParsed)
             assertTrue(statsAfter.finalizedHits > statsBefore.finalizedHits)
         }
+
+        // B-7: Oversized 200,000-char run is skipped before parsing, while normal companion still prewarms.
+        MarkdownRenderer.resetCacheForTesting()
+        val oversizedItem = ItemInfo(
+            id = "prewarm-oversized",
+            role = ItemRole.ASSISTANT,
+            blocks = listOf(BlockInfo.Text("x".repeat(200_000))),
+            intermediate = false,
+            origin = null,
+        )
+        runBlocking { prewarmMarkdown(context, listOf(oversizedItem)) }
+        val statsAfterOversized = MarkdownRenderer.cacheStats()
+        assertEquals("Oversized 200k run must not parse any block", 0, statsAfterOversized.blocksParsed)
+        assertEquals("Oversized 200k run must not full-document parse", 0, statsAfterOversized.fullDocumentParses)
+        assertEquals("Oversized 200k run must not populate finalized cache", 0, statsAfterOversized.finalizedEntries)
+
+        // All-hit burst over 100 already-warmed items stays bounded with 0 extra parses.
+        val warmBatch = (0 until 100).map { idx ->
+            ItemInfo(
+                id = "prewarm-batch-$idx",
+                role = ItemRole.ASSISTANT,
+                blocks = listOf(BlockInfo.Text("预热条目 #$idx 内容")),
+                intermediate = false,
+                origin = null,
+            )
+        }
+        runBlocking { prewarmMarkdown(context, warmBatch) }
+        val statsAfterWarm = MarkdownRenderer.cacheStats()
+        assertTrue("First pass should warm up to MAX_PREWARM_RUNS", statsAfterWarm.finalizedEntries in 1..32)
+        runBlocking { prewarmMarkdown(context, warmBatch.take(statsAfterWarm.finalizedEntries)) }
+        val statsAfterAllHits = MarkdownRenderer.cacheStats()
+        assertEquals("All-hit prewarm must perform 0 new block parses", statsAfterWarm.blocksParsed, statsAfterAllHits.blocksParsed)
+        assertEquals("All-hit prewarm must perform 0 new full parses", statsAfterWarm.fullDocumentParses, statsAfterAllHits.fullDocumentParses)
     }
     @Test fun zoomed_one_finger_drag_pans_the_viewport_without_a_second_finger()=onMain{
         val parent=VideoSurface(instrumentation.targetContext,{fail("No renderer expected")},{})

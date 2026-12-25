@@ -184,40 +184,16 @@ suspend fun prewarmMarkdown(context: Context, items: List<ItemInfo>) {
     if (items.isEmpty()) return
     val appContext = context.applicationContext
     withContext(MarkdownRenderer.prewarmDispatcher) {
-        val seen = HashSet<MarkdownKey>()
-        var warmedRuns = 0
-        var warmedChars = 0
-
-        for (item in items) {
-            currentCoroutineContext().ensureActive()
-            if (warmedRuns >= MAX_PREWARM_RUNS || warmedChars >= MAX_PREWARM_CHARS) break
-            if (item.role == ItemRole.ERROR || item.isSkillContextOnly || isGlobalInstructionsMessage(item)) {
-                continue
-            }
-            for (run in itemContentRuns(item.blocks)) {
-                currentCoroutineContext().ensureActive()
-                if (warmedRuns >= MAX_PREWARM_RUNS || warmedChars >= MAX_PREWARM_CHARS) break
-                val first = run.blocks.firstOrNull() ?: continue
-                if (first !is BlockInfo.Text && first !is BlockInfo.Attachment) continue
-                if (first is BlockInfo.Attachment && !isInlineFile(first.file)) continue
-
-                val hasAttachments = run.blocks.any { it is BlockInfo.Attachment }
-                val markdown = inlineFileMarkdown(run.blocks)
-                if (markdown.isBlank()) continue
-
-                val key = MarkdownRenderer.buildKey(markdown, streaming = false, allowAttachments = hasAttachments)
-                if (!seen.add(key)) continue
-                if (MarkdownRenderer.prewarmKey(appContext, key)) {
-                    warmedRuns++
-                    warmedChars += key.effective.length
-                }
-            }
-        }
+        runBoundedPrewarm(
+            items = items,
+            onCheckActive = { currentCoroutineContext().ensureActive() },
+            buildKey = { markdown, allowAttachments ->
+                MarkdownRenderer.buildKey(markdown, streaming = false, allowAttachments = allowAttachments)
+            },
+            prewarmKey = { key -> MarkdownRenderer.prewarmKey(appContext, key) },
+        )
     }
 }
-
-private const val MAX_PREWARM_RUNS = 32
-private const val MAX_PREWARM_CHARS = 128_000
 
 /** Styled control labels keep their parent's selection action and original wire value. */
 @Composable
@@ -554,6 +530,7 @@ object MarkdownRenderer {
 
     internal fun prewarmKey(context: Context, key: MarkdownKey): Boolean {
         if (key.raw.isEmpty() && key.effective.isEmpty()) return false
+        if (key.effective.length > MAX_PREWARM_CHARS) return false
         if (documentCache.containsFinalized(key)) return false
         if (!inFlightPrewarm.add(key)) return false
         return try {

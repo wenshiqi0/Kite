@@ -49,7 +49,10 @@ class ChatFindController(
     private sealed interface SearchMode {
         data object UserInitiated : SearchMode
         data object Passive : SearchMode
-        data class Continue(val prepended: Map<String, String>) : SearchMode
+        data class Continue(
+            val prepended: Map<String, String>,
+            val navigationGeneration: Long,
+        ) : SearchMode
     }
 
     var conversationContext: String by mutableStateOf("")
@@ -95,7 +98,9 @@ class ChatFindController(
     private var queuedPassiveRows: List<ChatEntry>? = null
 
     private var pendingContinue: FindPage? = null
+    private var pendingContinueNavGeneration: Long = 0L
     private var nextContinueRequestId: Long = 0L
+    private var navigationGeneration: Long = 0L
 
     private val bookmarkMutex = Mutex()
     private var activeBookmarkJob: Job? = null
@@ -137,6 +142,7 @@ class ChatFindController(
         }
         cancelSearchTaskOnly()
         clearContinueIntent()
+        navigationGeneration += 1L
         activeBookmarkJob?.cancel()
         activeBookmarkJob = null
         contextGeneration += 1L
@@ -219,8 +225,24 @@ class ChatFindController(
     fun step(forward: Boolean) {
         if (queryStale || hits.isEmpty()) return
         val next = steppedHitIndex(selectedIndex, hits.size, forward) ?: return
+        navigationGeneration += 1L
+        if (pendingContinue != null) {
+            isContinuePending = false
+        }
         selectedIndex = next
         onJump(hits[next].rowKey)
+    }
+
+    /**
+     * Records an explicit user-initiated navigation (such as jumping to a turn/bookmark,
+     * scrolling manually, or jumping to latest) so any pending or in-flight continue-find
+     * request yields automatic navigation authority while passive hit refreshes still commit.
+     */
+    fun noteManualNavigation() {
+        navigationGeneration += 1L
+        if (pendingContinue != null) {
+            isContinuePending = false
+        }
     }
 
     fun refresh(snapshot: TimelineSnapshot) {
@@ -286,6 +308,7 @@ class ChatFindController(
             requestId = ++nextContinueRequestId,
         )
         pendingContinue = page
+        pendingContinueNavGeneration = navigationGeneration
         isContinuePending = true
         return page
     }
@@ -295,6 +318,7 @@ class ChatFindController(
         if (active == null || active.requestId != page.requestId) {
             return
         }
+        val capturedNavGeneration = pendingContinueNavGeneration
         // Always consume single-shot intent immediately so failures or stale results never leak.
         clearContinueIntent()
 
@@ -319,8 +343,9 @@ class ChatFindController(
             snapshot.change.from == page.base &&
             trimmedQuery == page.query &&
             includeTools == page.includeTools
+        val navAuthorized = capturedNavGeneration == navigationGeneration
 
-        if (!validAttribution || snapshot.change.prepended.isEmpty()) {
+        if (!validAttribution || snapshot.change.prepended.isEmpty() || !navAuthorized) {
             val needle = trimmedQuery
             if (needle.isNotEmpty() && (unseenVersion || queryStale)) {
                 if (activeSearchJob != null) {
@@ -347,7 +372,10 @@ class ChatFindController(
             null
         }
         launchSearch(
-            mode = SearchMode.Continue(prepended = snapshot.change.prepended.toMap()),
+            mode = SearchMode.Continue(
+                prepended = snapshot.change.prepended.toMap(),
+                navigationGeneration = capturedNavGeneration,
+            ),
             needle = page.query,
             tools = page.includeTools,
             rowsSnapshot = snapshot.rows,
@@ -373,6 +401,7 @@ class ChatFindController(
 
     private fun clearContinueIntent() {
         pendingContinue = null
+        pendingContinueNavGeneration = 0L
         isContinuePending = false
     }
 
@@ -464,8 +493,12 @@ class ChatFindController(
                         selectedIndex = preserveSelectionIndex(found, currentSelectedKey)
                     }
                     is SearchMode.Continue -> {
-                        val matchIndex = found.indexOfFirst { hit ->
-                            hit.itemIds.any { itemId -> mode.prepended[itemId] == hit.rowKey }
+                        val matchIndex = if (mode.navigationGeneration == navigationGeneration) {
+                            found.indexOfFirst { hit ->
+                                hit.itemIds.any { itemId -> mode.prepended[itemId] == hit.rowKey }
+                            }
+                        } else {
+                            -1
                         }
                         if (matchIndex >= 0) {
                             selectedIndex = matchIndex
