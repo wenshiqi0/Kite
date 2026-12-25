@@ -284,6 +284,7 @@ internal data class PrewarmBudget(
     val maxScannedRuns: Int = MAX_PREWARM_SCANNED_RUNS,
     val maxScannedChars: Int = MAX_PREWARM_SCANNED_CHARS,
     val maxScannedItems: Int = maxOf(maxScannedRuns * 4, 256),
+    val maxScannedBlocks: Int = maxOf(maxScannedRuns * 4, 256),
 )
 
 internal data class PrewarmOutcome(
@@ -293,14 +294,18 @@ internal data class PrewarmOutcome(
     val warmedChars: Int,
     val skippedOversizedRuns: Int,
     val cacheHitRuns: Int,
+    val scannedBlocks: Int = 0,
 )
 
 /**
  * Pure-Kotlin bounded prewarm planner/executor for nearby non-streaming transcript items.
  *
  * Guarantees:
- * - Every candidate run consumes traversal budget (`scannedRuns` / `scannedChars`) before
- *   cache lookup or parsing, so 100% cache-hit bursts remain strictly bounded.
+ * - Lazy block/run traversal never materializes full `itemContentRuns` or copies `ItemInfo.text`
+ *   before checking `maxScannedBlocks` / `maxScannedRuns` / `maxScannedChars`.
+ * - Every visited run (including non-candidate runs) consumes `scannedRuns` and every inspected
+ *   blank or duplicate text consumes `scannedChars` before skipping, so 100% cache-hit, blank,
+ *   multi-block, and non-candidate bursts remain strictly bounded.
  * - Any run whose raw or normalized length exceeds remaining `maxWarmedChars - warmedChars`
  *   is skipped BEFORE normalization (for raw length) and BEFORE parsing (for normalized length),
  *   never truncated into a corrupted cached entry.
@@ -314,12 +319,13 @@ internal suspend fun runBoundedPrewarm(
     prewarmKey: (MarkdownKey) -> Boolean,
 ): PrewarmOutcome {
     if (items.isEmpty()) {
-        return PrewarmOutcome(0, 0, 0, 0, 0, 0)
+        return PrewarmOutcome(0, 0, 0, 0, 0, 0, 0)
     }
 
     val seenRaw = HashSet<Pair<String, Boolean>>()
     val seenKeys = HashSet<MarkdownKey>()
     var scannedItems = 0
+    var scannedBlocks = 0
     var scannedRuns = 0
     var scannedChars = 0
     var warmedRuns = 0
@@ -327,60 +333,212 @@ internal suspend fun runBoundedPrewarm(
     var skippedOversizedRuns = 0
     var cacheHitRuns = 0
 
-    outer@ for (item in items) {
-        onCheckActive()
-        if (scannedItems >= budget.maxScannedItems ||
-            warmedRuns >= budget.maxWarmedRuns ||
+    fun isBudgetExhausted(): Boolean =
+        warmedRuns >= budget.maxWarmedRuns ||
             warmedChars >= budget.maxWarmedChars ||
             scannedRuns >= budget.maxScannedRuns ||
-            scannedChars >= budget.maxScannedChars
-        ) {
+            scannedChars >= budget.maxScannedChars ||
+            scannedBlocks >= budget.maxScannedBlocks
+
+    fun isInlineContentBlock(block: BlockInfo): Boolean =
+        block is BlockInfo.Text || (block is BlockInfo.Attachment && isInlineFile(block.file))
+
+    outer@ for (item in items) {
+        onCheckActive()
+        if (scannedItems >= budget.maxScannedItems || isBudgetExhausted()) {
             break
         }
         scannedItems++
-        if (item.role == ItemRole.ERROR || item.isSkillContextOnly || isGlobalInstructionsMessage(item)) {
+        val blocks = item.blocks
+        if (item.role == ItemRole.ERROR || blocks.isEmpty()) {
             continue
         }
-        for (run in itemContentRuns(item.blocks)) {
-            onCheckActive()
-            if (warmedRuns >= budget.maxWarmedRuns ||
-                warmedChars >= budget.maxWarmedChars ||
-                scannedRuns >= budget.maxScannedRuns ||
-                scannedChars >= budget.maxScannedChars
-            ) {
-                break@outer
-            }
-            val first = run.blocks.firstOrNull() ?: continue
-            if (first !is BlockInfo.Text && first !is BlockInfo.Attachment) continue
-            if (first is BlockInfo.Attachment && !isInlineFile(first.file)) continue
-
-            // Consume run traversal budget BEFORE any string assembly, normalization, or cache lookup.
-            scannedRuns++
-
-            val remainingWarmChars = budget.maxWarmedChars - warmedChars
-            val rawLowerBoundChars = run.blocks.sumOf { block ->
-                when (block) {
-                    is BlockInfo.Text -> block.text.length
-                    is BlockInfo.Attachment -> block.file.name.length
-                    else -> 0
-                }
-            }
-            if (rawLowerBoundChars > remainingWarmChars) {
+        if (item.role == ItemRole.USER) {
+            val singleText = blocks.singleOrNull() as? BlockInfo.Text
+            if (singleText != null && singleText.text.length > budget.maxWarmedChars - warmedChars) {
+                // O(1) reject for oversized single-block USER messages before any envelope scan or copy.
+                scannedRuns++
+                scannedBlocks++
                 skippedOversizedRuns++
                 continue
             }
+            val globalResult = checkGlobalInstructionsBounded(
+                message = item,
+                maxBlocks = budget.maxScannedBlocks - scannedBlocks,
+                maxChars = minOf(budget.maxScannedChars - scannedChars, budget.maxWarmedChars - warmedChars),
+            )
+            when (globalResult.status) {
+                BoundedGlobalInstructionsCheck.IS_GLOBAL -> {
+                    scannedRuns++
+                    scannedChars = minOf(budget.maxScannedChars, scannedChars + globalResult.charsInspected)
+                    scannedBlocks = minOf(budget.maxScannedBlocks, scannedBlocks + globalResult.blocksInspected)
+                    continue
+                }
+                BoundedGlobalInstructionsCheck.BUDGET_EXCEEDED -> {
+                    scannedRuns++
+                    scannedChars = minOf(budget.maxScannedChars, scannedChars + globalResult.charsInspected)
+                    scannedBlocks = minOf(budget.maxScannedBlocks, scannedBlocks + globalResult.blocksInspected)
+                    skippedOversizedRuns++
+                    continue
+                }
+                BoundedGlobalInstructionsCheck.NOT_GLOBAL -> {
+                    // Charge any non-trivial leading whitespace / multi-block header probe work.
+                    if (globalResult.charsInspected > 64) {
+                        scannedChars = minOf(budget.maxScannedChars, scannedChars + globalResult.charsInspected)
+                    }
+                    if (globalResult.blocksInspected > 1) {
+                        scannedBlocks = minOf(budget.maxScannedBlocks, scannedBlocks + globalResult.blocksInspected - 1)
+                    }
+                }
+            }
+        }
 
-            val hasAttachments = run.blocks.any { it is BlockInfo.Attachment }
-            val markdown = inlineFileMarkdown(run.blocks)
-            if (markdown.isBlank()) continue
+        var blockIdx = 0
+        while (blockIdx < blocks.size) {
+            onCheckActive()
+            if (isBudgetExhausted()) {
+                break@outer
+            }
 
-            // Enforce remaining character budget BEFORE normalization / key construction (never truncate).
+            // Charge run traversal budget for EVERY visited run (including non-candidate runs).
+            scannedRuns++
+            val startIdx = blockIdx
+            val first = blocks[startIdx]
+
+            if (!isInlineContentBlock(first)) {
+                scannedBlocks++
+                blockIdx++
+                if (first is BlockInfo.Attachment) {
+                    // Advance past contiguous non-inline media attachments and intervening blank text
+                    // while strictly respecting block and char traversal budgets.
+                    while (blockIdx < blocks.size) {
+                        if (scannedBlocks >= budget.maxScannedBlocks || scannedChars >= budget.maxScannedChars) {
+                            break@outer
+                        }
+                        val next = blocks[blockIdx]
+                        if (next is BlockInfo.Attachment && !isInlineFile(next.file)) {
+                            scannedBlocks++
+                            blockIdx++
+                            continue
+                        }
+                        if (next is BlockInfo.Text) {
+                            val remainingScanChars = budget.maxScannedChars - scannedChars
+                            if (next.text.length > remainingScanChars) {
+                                break@outer
+                            }
+                            if (next.text.isBlank()) {
+                                var look = blockIdx
+                                var lookBlocks = 0
+                                var lookChars = 0
+                                var foundNextMedia = false
+                                while (look < blocks.size) {
+                                    val candidate = blocks[look]
+                                    if (candidate is BlockInfo.Text) {
+                                        if (scannedBlocks + lookBlocks >= budget.maxScannedBlocks ||
+                                            candidate.text.length > remainingScanChars - lookChars
+                                        ) {
+                                            break@outer
+                                        }
+                                        if (!candidate.text.isBlank()) break
+                                        lookBlocks++
+                                        lookChars += candidate.text.length
+                                        look++
+                                    } else {
+                                        if (candidate is BlockInfo.Attachment && !isInlineFile(candidate.file)) {
+                                            foundNextMedia = true
+                                        }
+                                        break
+                                    }
+                                }
+                                if (foundNextMedia) {
+                                    scannedBlocks += lookBlocks
+                                    scannedChars += lookChars
+                                    blockIdx = look
+                                    continue
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+                continue
+            }
+
+            // Lazily group one inline content run (matching `itemContentRuns` semantics) within budget.
+            val remainingWarmChars = budget.maxWarmedChars - warmedChars
+            var endIdx = startIdx
+            var rawLowerBoundChars = 0
+            var hasAttachments = false
+            var oversizedRun = false
+
+            while (endIdx < blocks.size) {
+                val block = blocks[endIdx]
+                if (!isInlineContentBlock(block)) break
+                if (endIdx > startIdx && blocks[endIdx - 1] is BlockInfo.Text && block is BlockInfo.Text) {
+                    break
+                }
+                if (scannedBlocks >= budget.maxScannedBlocks) {
+                    break@outer
+                }
+                scannedBlocks++
+                val blockLen = when (block) {
+                    is BlockInfo.Text -> block.text.length
+                    is BlockInfo.Attachment -> {
+                        hasAttachments = true
+                        block.file.name.length
+                    }
+                    else -> 0
+                }
+                endIdx++
+                if (blockLen > remainingWarmChars - rawLowerBoundChars) {
+                    oversizedRun = true
+                    break
+                }
+                rawLowerBoundChars += blockLen
+            }
+
+            if (oversizedRun) {
+                // Skip any remaining blocks belonging to this oversized run within block budget.
+                while (endIdx < blocks.size) {
+                    val block = blocks[endIdx]
+                    if (!isInlineContentBlock(block)) break
+                    if (endIdx > startIdx && blocks[endIdx - 1] is BlockInfo.Text && block is BlockInfo.Text) {
+                        break
+                    }
+                    if (scannedBlocks >= budget.maxScannedBlocks) {
+                        break@outer
+                    }
+                    scannedBlocks++
+                    endIdx++
+                }
+                blockIdx = endIdx
+                skippedOversizedRuns++
+                continue
+            }
+            blockIdx = endIdx
+
+            val remainingScanChars = budget.maxScannedChars - scannedChars
+            if (rawLowerBoundChars > remainingScanChars) {
+                break@outer
+            }
+
+            val markdown = if (!hasAttachments && endIdx == startIdx + 1) {
+                (first as BlockInfo.Text).text
+            } else {
+                inlineFileMarkdown(blocks.subList(startIdx, endIdx))
+            }
+
+            // Enforce remaining character budget BEFORE blank scan, normalization, or key construction (never truncate).
             if (markdown.length > remainingWarmChars) {
                 skippedOversizedRuns++
                 continue
             }
-            if (markdown.length > budget.maxScannedChars - scannedChars) {
+            if (markdown.length > remainingScanChars) {
                 break@outer
+            }
+            if (markdown.isBlank()) {
+                scannedChars += markdown.length
+                continue
             }
             if (!seenRaw.add(markdown to hasAttachments)) {
                 scannedChars += markdown.length
@@ -412,5 +570,6 @@ internal suspend fun runBoundedPrewarm(
         warmedChars = warmedChars,
         skippedOversizedRuns = skippedOversizedRuns,
         cacheHitRuns = cacheHitRuns,
+        scannedBlocks = scannedBlocks,
     )
 }

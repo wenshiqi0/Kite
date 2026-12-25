@@ -1196,17 +1196,14 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
                 }
             }
         } else if (!allMatched) {
-            // 2. Some containers did not match: check whether this line lazily continues an open paragraph.
-            val unmatchedContainer = containers[matchedContainers]
-            val startsSiblingListItem = unmatchedContainer is OpenContainer.ListItem &&
-                !remainingWs.isBlank && remainingWs.columns <= 3 &&
-                !isThematicBreak(source, remainingWs.contentIndex, line.contentEnd) &&
-                parseListMarker(source, remainingWs, line.contentEnd) != null
+            // 2. Some containers did not match: in commonmark-java 0.13, `matchedBlockParser`
+            // is an outer container (never the inner ParagraphParser), so HTML Type 7 blocks
+            // (open/close tags such as `<span>` or `</pre>`) and any list marker exit the
+            // unmatched container instead of lazily continuing the inner paragraph.
             val canLazyContinue = activeLeaf is ActiveLeaf.Paragraph &&
                 !remainingWs.isBlank &&
-                !startsSiblingListItem &&
                 !(remainingWs.columns <= 3 &&
-                    startsBlockInterruptingParagraph(source, remainingWs, line.contentEnd))
+                    startsBlockOnContainerExit(source, remainingWs, line.contentEnd))
 
             if (canLazyContinue) {
                 if (remainingWs.columns <= 3 &&
@@ -1800,6 +1797,26 @@ private fun startsBlockInterruptingParagraph(
     }
     val marker = parseListMarker(source, ws, contentEnd)
     return marker != null && marker.canInterruptParagraph
+}
+
+/**
+ * Matches CommonMark / commonmark-java 0.13 block starters evaluated when one or more open
+ * containers failed to match on this line (`matchedBlockParser` is an outer container, not
+ * `ParagraphParser`), so HTML Type 7 tags and any list marker exit the unmatched container.
+ */
+private fun startsBlockOnContainerExit(
+    source: String,
+    ws: IndentPeek,
+    contentEnd: Int,
+): Boolean {
+    if (ws.isBlank || ws.columns > 3) return false
+    val start = ws.contentIndex
+    return source[start] == '>' ||
+        isAtxHeading(source, start, contentEnd) ||
+        parseOpeningFence(source, start, contentEnd) != null ||
+        isThematicBreak(source, start, contentEnd) ||
+        parseHtmlBlockOpener(source, start, contentEnd, allowType7 = true) != null ||
+        parseListMarker(source, ws, contentEnd) != null
 }
 
 // --- GFM Table Detection (aligned with commonmark-ext-gfm-tables 0.13) ------

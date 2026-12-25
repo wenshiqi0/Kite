@@ -16,7 +16,7 @@ internal fun normalizeCjkStrong(source: String): String {
     }
 
     val scanned = scanMarkdownStructure(source)
-    val definedRefLabels = if (scanned.requiresFullDocumentParse) {
+    val definedRefLabels = if (source.contains("]:")) {
         collectDefinedLinkReferenceLabels(source, scanned)
     } else {
         emptySet()
@@ -234,34 +234,40 @@ private fun collectCjkSpaceInsertions(
             i++
             continue
         }
-        if (c == '!' && i + 1 < end && text[i + 1] == '[') {
-            bracketStack.add(i)
-            i += 2
-            continue
-        }
-        if (c == '[') {
+        if ((c == '!' && i + 1 < end && text[i + 1] == '[') || c == '[') {
+            val bracketIndex = if (c == '!') i + 1 else i
             if (definedRefLabels.isNotEmpty()) {
-                val closeBracket = scanReferenceLinkLabelEnd(text, i, end, stopAtUnescapedPipe)
-                if (closeBracket > i + 1) {
-                    val normalized = normalizeLinkLabel(text, i + 1, closeBracket)
-                    val afterClose = closeBracket + 1
-                    val followedByInlineOrFull = afterClose < end &&
-                        (text[afterClose] == '(' ||
-                            (text[afterClose] == '[' &&
-                                (afterClose + 1 >= end || text[afterClose + 1] != ']')))
-                    if (!followedByInlineOrFull && normalized in definedRefLabels) {
-                        // Preserve collapsed `[label][]` or shortcut `[label]` reference label verbatim.
-                        i = if (afterClose + 1 < end && text[afterClose] == '[' && text[afterClose + 1] == ']') {
-                            afterClose + 2
+                val closeBracket = scanReferenceLinkLabelEnd(text, bracketIndex, end, stopAtUnescapedPipe)
+                if (closeBracket > bracketIndex + 1) {
+                    val normalized = normalizeLinkLabel(text, bracketIndex + 1, closeBracket)
+                    if (normalized in definedRefLabels) {
+                        val afterClose = closeBracket + 1
+                        val hasValidInlineTail = afterClose < end &&
+                            text[afterClose] == '(' &&
+                            scanInlineLinkTail(text, afterClose, end, stopAtUnescapedPipe) >= 0
+                        val secondBracketClose = if (afterClose < end && text[afterClose] == '[') {
+                            scanReferenceLinkLabelEnd(text, afterClose, end, stopAtUnescapedPipe)
                         } else {
-                            afterClose
+                            -1
                         }
-                        continue
+                        val isCollapsed = secondBracketClose == afterClose + 1
+                        val hasValidFullRefLabel = secondBracketClose > afterClose + 1
+                        if (isCollapsed) {
+                            // Preserve collapsed `[label][]` / `![label][]` reference key verbatim.
+                            i = secondBracketClose + 1
+                            continue
+                        }
+                        if (!hasValidInlineTail && !hasValidFullRefLabel) {
+                            // Preserve shortcut `[label]` / `![label]` reference key verbatim
+                            // (including fallback when followed by invalid `(...)` or unclosed `[`).
+                            i = afterClose
+                            continue
+                        }
                     }
                 }
             }
             bracketStack.add(i)
-            i++
+            i = bracketIndex + 1
             continue
         }
         if (c == ']') {

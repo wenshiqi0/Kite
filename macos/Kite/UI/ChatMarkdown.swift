@@ -844,18 +844,83 @@ private func scanCodeSpan(in characters: [Character], from start: Int) -> Int? {
     return nil
 }
 
+private func normalizeMarkdownLinkLabel(_ characters: ArraySlice<Character>) -> String {
+    var result: [Character] = []
+    result.reserveCapacity(characters.count)
+    var inSpace = true
+    for ch in characters {
+        if isMarkdownWhitespace(ch) || ch.isWhitespace {
+            if !inSpace {
+                result.append(" ")
+                inSpace = true
+            }
+        } else {
+            result.append(ch)
+            inSpace = false
+        }
+    }
+    if result.last == " " {
+        result.removeLast()
+    }
+    return String(result).lowercased()
+}
+
+/// Scans a CommonMark reference link label `[...]` (including collapsed `[]`) starting at
+/// `characters[openBracketIndex] == "["`. Returns the index of the closing `]`, or `nil`.
+private func scanReferenceLinkLabelEnd(
+    in characters: [Character],
+    from openBracketIndex: Int,
+    stopAtUnescapedPipe: Bool = false
+) -> Int? {
+    guard openBracketIndex < characters.count, characters[openBracketIndex] == "[" else { return nil }
+    var cursor = openBracketIndex + 1
+    if cursor < characters.count && characters[cursor] == "]" {
+        return cursor // collapsed `[]`
+    }
+    var length = 0
+    var hasNonWhitespace = false
+    while cursor < characters.count && length <= 999 {
+        let ch = characters[cursor]
+        if stopAtUnescapedPipe && ch == "|" {
+            return nil
+        }
+        if ch == "\\", cursor + 1 < characters.count, isASCIIPunctuation(characters[cursor + 1]) {
+            hasNonWhitespace = true
+            length += 2
+            cursor += 2
+            continue
+        }
+        if ch == "[" {
+            return nil
+        }
+        if ch == "]" {
+            return hasNonWhitespace ? cursor : nil
+        }
+        if !isMarkdownWhitespace(ch) && !ch.isWhitespace {
+            hasNonWhitespace = true
+        }
+        length += 1
+        cursor += 1
+    }
+    return nil
+}
+
 /// Parses a CommonMark link destination (`<...>` or bare destination with balanced parentheses and escapes).
 /// When a bare destination terminates at an unmatched `)` (closing an enclosing inline link), `closedOuterParen` is `true`
 /// and `end` points at that closing `)`.
 private func parseMarkdownLinkDestination(
     in characters: [Character],
-    from start: Int
+    from start: Int,
+    stopAtUnescapedPipe: Bool = false
 ) -> (end: Int, closedOuterParen: Bool)? {
     guard start < characters.count else { return nil }
     if characters[start] == "<" {
         var cursor = start + 1
         while cursor < characters.count {
             let ch = characters[cursor]
+            if stopAtUnescapedPipe && ch == "|" {
+                return nil
+            }
             if ch == "\\", cursor + 1 < characters.count, isASCIIPunctuation(characters[cursor + 1]) {
                 cursor += 2
                 continue
@@ -875,6 +940,9 @@ private func parseMarkdownLinkDestination(
     var parenDepth = 0
     while cursor < characters.count {
         let ch = characters[cursor]
+        if stopAtUnescapedPipe && ch == "|" {
+            return nil
+        }
         if ch == "\\", cursor + 1 < characters.count, isASCIIPunctuation(characters[cursor + 1]) {
             cursor += 2
             continue
@@ -884,6 +952,7 @@ private func parseMarkdownLinkDestination(
         }
         if ch == "(" {
             parenDepth += 1
+            if parenDepth > 32 { return nil }
             cursor += 1
         } else if ch == ")" {
             if parenDepth == 0 {
@@ -903,7 +972,8 @@ private func parseMarkdownLinkDestination(
 private func parseMarkdownLinkTitle(
     in characters: [Character],
     from start: Int,
-    allowLineBreaks: Bool
+    allowLineBreaks: Bool,
+    stopAtUnescapedPipe: Bool = false
 ) -> Int? {
     guard start < characters.count else { return nil }
     let opener = characters[start]
@@ -918,6 +988,9 @@ private func parseMarkdownLinkTitle(
     var cursor = start + 1
     while cursor < characters.count {
         let ch = characters[cursor]
+        if stopAtUnescapedPipe && ch == "|" {
+            return nil
+        }
         if ch == "\\", cursor + 1 < characters.count, isASCIIPunctuation(characters[cursor + 1]) {
             cursor += 2
             continue
@@ -938,7 +1011,8 @@ private func parseMarkdownLinkTitle(
 /// backslash escapes (`\)`), nested balanced parentheses (`(v)`), whitespace, and optional titles.
 private func scanInlineLinkDestination(
     in characters: [Character],
-    openParenIndex: Int
+    openParenIndex: Int,
+    stopAtUnescapedPipe: Bool = false
 ) -> (end: Int, isComplete: Bool)? {
     guard openParenIndex < characters.count, characters[openParenIndex] == "(" else { return nil }
     var cursor = openParenIndex + 1
@@ -948,7 +1022,11 @@ private func scanInlineLinkDestination(
     if cursor < characters.count && characters[cursor] == ")" {
         return (end: cursor + 1, isComplete: true)
     }
-    guard let dest = parseMarkdownLinkDestination(in: characters, from: cursor) else {
+    guard let dest = parseMarkdownLinkDestination(
+        in: characters,
+        from: cursor,
+        stopAtUnescapedPipe: stopAtUnescapedPipe
+    ) else {
         return nil
     }
     if dest.closedOuterParen {
@@ -963,7 +1041,12 @@ private func scanInlineLinkDestination(
         return (end: cursor + 1, isComplete: true)
     }
     if cursor > afterDest,
-       let titleEnd = parseMarkdownLinkTitle(in: characters, from: cursor, allowLineBreaks: true) {
+       let titleEnd = parseMarkdownLinkTitle(
+           in: characters,
+           from: cursor,
+           allowLineBreaks: true,
+           stopAtUnescapedPipe: stopAtUnescapedPipe
+       ) {
         cursor = titleEnd
         while cursor < characters.count && isMarkdownWhitespace(characters[cursor]) {
             cursor += 1
@@ -1228,11 +1311,11 @@ private func parseLinkReferenceTitle(
 
 /// Matches a CommonMark §4.7 link reference definition (`[label]: <dest>` / `[label]: bare-dest`,
 /// including multiline `[multi\nline]: dest`, next-line destinations, and optional titles) at the
-/// start of a container's paragraph-line run. Returns the number of lines consumed, or `nil`.
+/// start of a container's paragraph-line run. Returns the number of lines consumed and normalized label, or `nil`.
 private func matchLeadingLinkReferenceDefinition(
     in lines: [MarkdownParagraphLine],
     from startLine: Int
-) -> Int? {
+) -> (linesConsumed: Int, normalizedLabel: String)? {
     guard startLine < lines.count,
           lines[startLine].innerIndent <= 3,
           lines[startLine].chars.first == "[" else {
@@ -1243,6 +1326,7 @@ private func matchLeadingLinkReferenceDefinition(
     var labelChar = 1
     var hasNonWhitespace = false
     var labelLength = 0
+    var rawLabelChars: [Character] = []
     var labelEnd: (line: Int, afterColon: Int)?
 
     labelScan: while labelLine < lines.count {
@@ -1253,6 +1337,8 @@ private func matchLeadingLinkReferenceDefinition(
                 hasNonWhitespace = true
                 labelLength += 2
                 if labelLength > 999 { return nil }
+                rawLabelChars.append(ch)
+                rawLabelChars.append(lineChars[labelChar + 1])
                 labelChar += 2
                 continue
             }
@@ -1269,15 +1355,17 @@ private func matchLeadingLinkReferenceDefinition(
                 labelEnd = (line: labelLine, afterColon: labelChar + 2)
                 break labelScan
             }
-            if !isMarkdownWhitespace(ch) {
+            if !isMarkdownWhitespace(ch) && !ch.isWhitespace {
                 hasNonWhitespace = true
             }
             labelLength += 1
             if labelLength > 999 { return nil }
+            rawLabelChars.append(ch)
             labelChar += 1
         }
         labelLength += 1
         if labelLength > 999 { return nil }
+        rawLabelChars.append("\n")
         labelLine += 1
         labelChar = 0
     }
@@ -1311,24 +1399,28 @@ private func matchLeadingLinkReferenceDefinition(
         cursor += 1
     }
 
+    let normalizedLabel = normalizeMarkdownLinkLabel(rawLabelChars[...])
+
     if cursor == destLineChars.count {
         if destLine + 1 < lines.count,
            let titleEndLine = parseLinkReferenceTitle(in: lines, startLine: destLine + 1, startChar: 0) {
-            return titleEndLine - startLine + 1
+            return (linesConsumed: titleEndLine - startLine + 1, normalizedLabel: normalizedLabel)
         }
-        return destLine - startLine + 1
+        return (linesConsumed: destLine - startLine + 1, normalizedLabel: normalizedLabel)
     }
 
     guard hadSpace,
           let titleEndLine = parseLinkReferenceTitle(in: lines, startLine: destLine, startChar: cursor) else {
         return nil
     }
-    return titleEndLine - startLine + 1
+    return (linesConsumed: titleEndLine - startLine + 1, normalizedLabel: normalizedLabel)
 }
 
 private func appendNormalizedInlineLines(
     _ slice: ArraySlice<MarkdownParagraphLine>,
     punctuation: String,
+    definedRefLabels: Set<String>,
+    stopAtUnescapedPipe: Bool,
     into output: inout String
 ) {
     guard let firstLine = slice.first, let lastLine = slice.last else { return }
@@ -1369,8 +1461,9 @@ private func appendNormalizedInlineLines(
         }
     }
 
-    var strongOpen = false
+    var openerIndex: Int?
     var strongHasCJK = false
+    var bracketStack: [Int] = []
     var index = 0
 
     while index < characters.count {
@@ -1378,7 +1471,7 @@ private func appendNormalizedInlineLines(
         let next = index + 1
 
         if character == "\\", next < characters.count, characters[next] != "\n" {
-            if strongOpen, characters[next].unicodeScalars.contains(where: { (0x3400...0x9fff).contains($0.value) }) {
+            if openerIndex != nil, characters[next].unicodeScalars.contains(where: { (0x3400...0x9fff).contains($0.value) }) {
                 strongHasCJK = true
             }
             appendCharacters(index..<(next + 1), into: &output)
@@ -1398,10 +1491,101 @@ private func appendNormalizedInlineLines(
             continue
         }
 
-        if character == "]" && next < characters.count && characters[next] == "(",
-           let linkScan = scanInlineLinkDestination(in: characters, openParenIndex: next) {
-            appendCharacters(index..<linkScan.end, into: &output)
-            index = linkScan.end
+        if stopAtUnescapedPipe && character == "|" {
+            openerIndex = nil
+            strongHasCJK = false
+            bracketStack.removeAll(keepingCapacity: true)
+            appendCharacters(index..<next, into: &output)
+            index = next
+            continue
+        }
+
+        if (character == "!" && next < characters.count && characters[next] == "[") || character == "[" {
+            let bracketIndex = character == "!" ? next : index
+            if !definedRefLabels.isEmpty,
+               let closeBracket = scanReferenceLinkLabelEnd(
+                   in: characters,
+                   from: bracketIndex,
+                   stopAtUnescapedPipe: stopAtUnescapedPipe
+               ),
+               closeBracket > bracketIndex + 1 {
+                let label = normalizeMarkdownLinkLabel(characters[(bracketIndex + 1)..<closeBracket])
+                if definedRefLabels.contains(label) {
+                    let afterClose = closeBracket + 1
+                    let hasValidInlineTail = afterClose < characters.count
+                        && characters[afterClose] == "("
+                        && scanInlineLinkDestination(
+                            in: characters,
+                            openParenIndex: afterClose,
+                            stopAtUnescapedPipe: stopAtUnescapedPipe
+                        )?.isComplete == true
+                    let secondBracketClose: Int? = (afterClose < characters.count && characters[afterClose] == "[")
+                        ? scanReferenceLinkLabelEnd(
+                            in: characters,
+                            from: afterClose,
+                            stopAtUnescapedPipe: stopAtUnescapedPipe
+                        )
+                        : nil
+                    let isCollapsed = secondBracketClose == afterClose + 1
+                    let hasValidFullRefLabel = (secondBracketClose ?? -1) > afterClose + 1
+                    if isCollapsed, let secondClose = secondBracketClose {
+                        // Preserve collapsed `[label][]` / `![label][]` reference key verbatim.
+                        appendCharacters(index..<(secondClose + 1), into: &output)
+                        index = secondClose + 1
+                        continue
+                    }
+                    if !hasValidInlineTail && !hasValidFullRefLabel {
+                        // Preserve shortcut `[label]` / `![label]` reference key verbatim
+                        // (including fallback when followed by invalid `(...)` or unclosed `[`).
+                        appendCharacters(index..<afterClose, into: &output)
+                        index = afterClose
+                        continue
+                    }
+                }
+            }
+            bracketStack.append(index)
+            appendCharacters(index..<(bracketIndex + 1), into: &output)
+            index = bracketIndex + 1
+            continue
+        }
+
+        if character == "]" {
+            if next < characters.count && characters[next] == "(",
+               let linkScan = scanInlineLinkDestination(
+                   in: characters,
+                   openParenIndex: next,
+                   stopAtUnescapedPipe: stopAtUnescapedPipe
+               ) {
+                if linkScan.isComplete, let bracketPos = bracketStack.popLast(), let opener = openerIndex, opener > bracketPos {
+                    openerIndex = nil
+                    strongHasCJK = false
+                }
+                appendCharacters(index..<linkScan.end, into: &output)
+                index = linkScan.end
+                continue
+            }
+            if !definedRefLabels.isEmpty && next < characters.count && characters[next] == "[",
+               let secondClose = scanReferenceLinkLabelEnd(
+                   in: characters,
+                   from: next,
+                   stopAtUnescapedPipe: stopAtUnescapedPipe
+               ) {
+                let isCollapsed = secondClose == next + 1
+                let matchesDef = isCollapsed
+                    || definedRefLabels.contains(normalizeMarkdownLinkLabel(characters[(next + 1)..<secondClose]))
+                if matchesDef {
+                    if let bracketPos = bracketStack.popLast(), let opener = openerIndex, opener > bracketPos {
+                        openerIndex = nil
+                        strongHasCJK = false
+                    }
+                    appendCharacters(index..<(secondClose + 1), into: &output)
+                    index = secondClose + 1
+                    continue
+                }
+            }
+            _ = bracketStack.popLast()
+            appendCharacters(index..<next, into: &output)
+            index = next
             continue
         }
 
@@ -1419,19 +1603,19 @@ private func appendNormalizedInlineLines(
             if count == 2 {
                 let before = index > 0 ? characters[index - 1] : nil
                 let after = end < characters.count ? characters[end] : nil
-                if strongOpen, let before, let after, punctuation.contains(before),
+                if openerIndex != nil, let before, let after, punctuation.contains(before),
                    after.isLetter || after.isNumber,
                    strongHasCJK {
                     output.append(" ")
-                    strongOpen = false
+                    openerIndex = nil
                     strongHasCJK = false
-                } else if strongOpen, let before, !before.isWhitespace,
+                } else if openerIndex != nil, let before, !before.isWhitespace,
                           after == nil || after?.isWhitespace == true || !punctuation.contains(before) ||
                               after.map(punctuation.contains) == true {
-                    strongOpen = false
+                    openerIndex = nil
                     strongHasCJK = false
                 } else if after?.isWhitespace == false {
-                    strongOpen = true
+                    openerIndex = index
                     strongHasCJK = false
                 }
             }
@@ -1439,7 +1623,7 @@ private func appendNormalizedInlineLines(
             continue
         }
 
-        if strongOpen,
+        if openerIndex != nil,
            character.unicodeScalars.contains(where: { (0x3400...0x9fff).contains($0.value) }) {
             strongHasCJK = true
         }
@@ -1452,35 +1636,27 @@ private func appendNormalizedInlineLines(
 
 /// Match the Android display normalization for strong text ending in CJK punctuation.
 /// Shares `MarkdownContainerScanner` so fenced/indented code inside lists or blockquotes,
-/// inline link/image destinations, link reference definitions, autolinks, and code spans stay literal.
+/// inline link/image destinations, link reference definitions and keys, autolinks, and code spans stay literal.
 func normalizeChatMarkdown(_ source: String) -> String {
     let punctuation = "。，！？：；、）》】」』”’"
     guard source.contains("**"), source.contains(where: punctuation.contains) else { return source }
 
+    enum NormalizedSegment {
+        case literal(Substring)
+        case paragraph([MarkdownParagraphLine])
+        case singleInline(MarkdownParagraphLine, stopAtUnescapedPipe: Bool)
+    }
+
     let utf8 = source.utf8
     let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
     var scanner = MarkdownContainerScanner()
-    var output = ""
-    output.reserveCapacity(source.utf8.count + 16)
-
+    var segments: [NormalizedSegment] = []
+    segments.reserveCapacity(lines.count)
     var paragraphLines: [MarkdownParagraphLine] = []
 
-    func flushParagraphLines() {
+    func finishParagraph() {
         guard !paragraphLines.isEmpty else { return }
-        var start = 0
-        while start < paragraphLines.count,
-              let consumed = matchLeadingLinkReferenceDefinition(in: paragraphLines, from: start) {
-            for lineIdx in start..<(start + consumed) {
-                let defLine = paragraphLines[lineIdx]
-                output.append(contentsOf: defLine.prefix)
-                output.append(contentsOf: defLine.inner)
-                output.append(contentsOf: defLine.newline)
-            }
-            start += consumed
-        }
-        if start < paragraphLines.count {
-            appendNormalizedInlineLines(paragraphLines[start...], punctuation: punctuation, into: &output)
-        }
+        segments.append(.paragraph(paragraphLines))
         paragraphLines.removeAll(keepingCapacity: true)
     }
 
@@ -1490,14 +1666,14 @@ func normalizeChatMarkdown(_ source: String) -> String {
         let result = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
 
         if result.isCode || result.kind == .blank || result.kind == .thematicBreak {
-            flushParagraphLines()
-            output.append(contentsOf: source[line.start..<line.end])
+            finishParagraph()
+            segments.append(.literal(source[line.start..<line.end]))
             continue
         }
 
         if result.kind == .paragraph {
             if result.containerChanged {
-                flushParagraphLines()
+                finishParagraph()
             }
             paragraphLines.append(MarkdownParagraphLine(
                 prefix: source[line.start..<result.innerStart],
@@ -1510,7 +1686,7 @@ func normalizeChatMarkdown(_ source: String) -> String {
         }
 
         // Single-line inline blocks (.heading, .tableRow).
-        flushParagraphLines()
+        finishParagraph()
         let singleLine = MarkdownParagraphLine(
             prefix: source[line.start..<result.innerStart],
             inner: source[result.innerStart..<line.contentEnd],
@@ -1518,9 +1694,72 @@ func normalizeChatMarkdown(_ source: String) -> String {
             innerIndent: result.innerIndent,
             chars: Array(source[result.innerStart..<line.contentEnd])
         )
-        appendNormalizedInlineLines([singleLine][...], punctuation: punctuation, into: &output)
+        segments.append(.singleInline(singleLine, stopAtUnescapedPipe: result.kind == .tableRow))
+    }
+    finishParagraph()
+
+    // Collect all defined link reference labels across the entire document (forward or backward refs)
+    // before normalizing inline segments so full, collapsed, and shortcut link/image reference keys stay intact.
+    var definedRefLabels: Set<String> = []
+    if source.contains("]:") {
+        for segment in segments {
+            guard case .paragraph(let pLines) = segment else { continue }
+            var start = 0
+            while start < pLines.count,
+                  let match = matchLeadingLinkReferenceDefinition(in: pLines, from: start) {
+                definedRefLabels.insert(match.normalizedLabel)
+                start += match.linesConsumed
+            }
+        }
     }
 
-    flushParagraphLines()
+    var output = ""
+    output.reserveCapacity(source.utf8.count + 16)
+
+    for segment in segments {
+        switch segment {
+        case .literal(let raw):
+            output.append(contentsOf: raw)
+        case .singleInline(let singleLine, let stopAtUnescapedPipe):
+            appendNormalizedInlineLines(
+                [singleLine][...],
+                punctuation: punctuation,
+                definedRefLabels: definedRefLabels,
+                stopAtUnescapedPipe: stopAtUnescapedPipe,
+                into: &output
+            )
+        case .paragraph(let pLines):
+            var start = 0
+            var consumedRefDef = false
+            while start < pLines.count,
+                  let match = matchLeadingLinkReferenceDefinition(in: pLines, from: start) {
+                for lineIdx in start..<(start + match.linesConsumed) {
+                    let defLine = pLines[lineIdx]
+                    output.append(contentsOf: defLine.prefix)
+                    output.append(contentsOf: defLine.inner)
+                    output.append(contentsOf: defLine.newline)
+                }
+                start += match.linesConsumed
+                consumedRefDef = true
+            }
+            while consumedRefDef && start < pLines.count && pLines[start].innerIndent >= 4 {
+                let codeLine = pLines[start]
+                output.append(contentsOf: codeLine.prefix)
+                output.append(contentsOf: codeLine.inner)
+                output.append(contentsOf: codeLine.newline)
+                start += 1
+            }
+            if start < pLines.count {
+                appendNormalizedInlineLines(
+                    pLines[start...],
+                    punctuation: punctuation,
+                    definedRefLabels: definedRefLabels,
+                    stopAtUnescapedPipe: false,
+                    into: &output
+                )
+            }
+        }
+    }
+
     return output
 }

@@ -11,6 +11,7 @@ import org.commonmark.node.FencedCodeBlock
 import org.commonmark.node.Heading
 import org.commonmark.node.HtmlBlock
 import org.commonmark.node.HtmlInline
+import org.commonmark.node.Image
 import org.commonmark.node.IndentedCodeBlock
 import org.commonmark.node.Link
 import org.commonmark.node.ListItem
@@ -19,6 +20,7 @@ import org.commonmark.node.Paragraph
 import org.commonmark.node.StrongEmphasis
 import org.commonmark.node.Text
 import org.commonmark.parser.Parser
+import org.commonmark.renderer.html.HtmlRenderer
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -520,10 +522,117 @@ class MarkdownStreamingTest {
             "- <!--\n  # not heading\n  -->\n\n  after comment",
             "> <pre>\n> # not heading\n> </pre>\n\n# Real",
             "> <!--\n>\n\nnext",
+            // B-3 R2: container exits before HTML Type 7 open/close tags & list markers (commonmark 0.13)
+            "- a\n<span>\n# abc",
+            "1. a\n<span>\n# abc",
+            "> a\n<span>\n# abc",
+            "> - a\n<span>\n# abc",
+            "> - a\n> <span>\n> # abc",
+            "- a\n</pre>\n# abc",
+            "1. a\n</pre>\n# abc",
+            "> a\n</pre>\n# abc",
+            "> - a\n</pre>\n# abc",
+            "- a\n<custom-el data-k=\"1\">\n# abc",
+            "- a\n  <span>\n  # abc",
+            "foo\n<span>\n# abc",
+            "- a\n<span>hello\n# abc",
+            "> a\n2. b",
+            "> a\n-",
+            "> - a\n2. b",
+            "> - a\n-",
+            "> a\n    code",
+            "- a\n    code",
+            "> a\n===",
+            "- a\n===",
         )
+        val htmlRenderer = HtmlRenderer.builder()
+            .extensions(listOf(TablesExtension.create(), StrikethroughExtension.create()))
+            .build()
         for (source in cases) {
             assertSplitMatchesFullDocument(source)
+            for (streaming in listOf(false, true)) {
+                val split = splitMarkdown(source, streaming = streaming)
+                val fullHtml = htmlRenderer.render(commonMarkParser.parse(source))
+                val chunkedHtml = if (split.requiresFullDocumentParse) {
+                    fullHtml
+                } else {
+                    buildString {
+                        for (range in split.stableBlocks) {
+                            append(htmlRenderer.render(commonMarkParser.parse(source.substring(range))))
+                        }
+                        if (split.openTail.isNotEmpty()) {
+                            append(htmlRenderer.render(commonMarkParser.parse(split.openTail)))
+                        }
+                    }
+                }
+                assertEquals(
+                    "Split HTML diverged from full-document CommonMark render (streaming=$streaming) for:\n$source",
+                    fullHtml,
+                    chunkedHtml,
+                )
+            }
         }
+    }
+
+    @Test fun b1R2CjkNormalizationPreservesAllReferenceLinkAndImageTargets() {
+        val defSuffix = "\n\n[**中文。**x]: https://a.test"
+        val refCases = listOf(
+            // Shortcut, collapsed, and full links
+            "[**中文。**x]$defSuffix",
+            "[**中文。**x][]$defSuffix",
+            "[x][**中文。**x]$defSuffix",
+            "[**中文。**x][**中文。**x]$defSuffix",
+            // Shortcut, collapsed, and full images (B-1 R2 regression)
+            "![**中文。**x]$defSuffix",
+            "![**中文。**x][]$defSuffix",
+            "![x][**中文。**x]$defSuffix",
+            "![**中文。**x][**中文。**x]$defSuffix",
+            // Fallback shortcut references when followed by invalid inline tails or invalid `[` labels
+            "[**中文。**x](bad url)$defSuffix",
+            "[**中文。**x]($defSuffix",
+            "![**中文。**x](bad url)$defSuffix",
+            "![**中文。**x]($defSuffix",
+            "[**中文。**x][unclosed$defSuffix",
+            "![**中文。**x][unclosed$defSuffix",
+            "[**中文。**x][[nested]]$defSuffix",
+            // Case/whitespace folding in reference keys
+            "[**中文。**X]$defSuffix",
+            "![**中文。**X][]$defSuffix",
+            // Valid inline link/image controls & empty parens
+            "[**中文。**x](https://b.test)$defSuffix",
+            "![**中文。**x](https://b.test)$defSuffix",
+            "[**中文。**x]()$defSuffix",
+            // Undefined full reference (must not break or create spurious link)
+            "[**中文。**x][missing]$defSuffix",
+            // Nested image inside link, heading, and GFM table cells
+            "[![**中文。**x]][r]$defSuffix\n[r]: https://link.test",
+            "## ![**中文。**x] 与 [x][**中文。**x]$defSuffix",
+            "| Col |\n| --- |\n| ![**中文。**x] 与 [x][**中文。**x] |$defSuffix",
+            // Forward and backward definition ordering
+            "[**中文。**x]: https://a.test\n\n![**中文。**x] 和 [**中文。**x](bad url)",
+        )
+
+        for (source in refCases) {
+            val normalized = normalizeCjkStrong(source)
+            val originalDoc = commonMarkParser.parse(source)
+            val normalizedDoc = commonMarkParser.parse(normalized)
+            assertEquals(
+                "Link destinations changed after normalizeCjkStrong for:\n$source\nNormalized:\n$normalized",
+                collectLinkDestinations(originalDoc),
+                collectLinkDestinations(normalizedDoc),
+            )
+            assertEquals(
+                "Image destinations changed after normalizeCjkStrong for:\n$source\nNormalized:\n$normalized",
+                collectImageDestinations(originalDoc),
+                collectImageDestinations(normalizedDoc),
+            )
+        }
+
+        // Explicitly assert image src and fallback shortcut href stay present on reviewer repros.
+        assertEquals(listOf("https://a.test"), collectImageDestinations(commonMarkParser.parse(normalizeCjkStrong("![**中文。**x]$defSuffix"))))
+        assertEquals(listOf("https://a.test"), collectImageDestinations(commonMarkParser.parse(normalizeCjkStrong("![**中文。**x][]$defSuffix"))))
+        assertEquals(listOf("https://a.test"), collectLinkDestinations(commonMarkParser.parse(normalizeCjkStrong("[**中文。**x](bad url)$defSuffix"))))
+        assertEquals(listOf("https://a.test"), collectLinkDestinations(commonMarkParser.parse(normalizeCjkStrong("[**中文。**x]($defSuffix"))))
     }
 
     // --- Helpers -------------------------------------------------------------
@@ -537,6 +646,20 @@ class MarkdownStreamingTest {
             var current = node
             while (current != null) {
                 if (current is Link) result.add(current.destination)
+                walk(current.firstChild)
+                current = current.next
+            }
+        }
+        walk(root)
+        return result
+    }
+
+    private fun collectImageDestinations(root: Node): List<String> {
+        val result = ArrayList<String>()
+        fun walk(node: Node?) {
+            var current = node
+            while (current != null) {
+                if (current is Image) result.add(current.destination)
                 walk(current.firstChild)
                 current = current.next
             }

@@ -1,5 +1,6 @@
 package io.github.wenshiqi0.kite.ui
 
+import io.github.wenshiqi0.kite.core.AttachmentInfo
 import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ItemRole
@@ -474,6 +475,142 @@ class MarkdownDocumentCacheTest {
         )
         assertTrue("Large cache-hit burst must stop well before all 20 items", largeHitBuilds.get() <= 5)
         assertTrue(largeHitOutcome.scannedChars <= MAX_PREWARM_SCANNED_CHARS)
+
+        // 5. B-7 R2: Huge USER message (both plain and global-instructions-prefixed) skips in O(1) without copying/normalizing.
+        val hugeUserPlain = ItemInfo(
+            id = "huge-user-plain",
+            role = ItemRole.USER,
+            blocks = listOf(BlockInfo.Text("u".repeat(500_000))),
+            intermediate = false,
+            origin = null,
+        )
+        val hugeUserGlobal = ItemInfo(
+            id = "huge-user-global",
+            role = ItemRole.USER,
+            blocks = listOf(BlockInfo.Text("# AGENTS.md instructions\n<INSTRUCTIONS>\n" + "g".repeat(500_000) + "\n</INSTRUCTIONS>")),
+            intermediate = false,
+            origin = null,
+        )
+        val hugeUserBlank = ItemInfo(
+            id = "huge-user-blank",
+            role = ItemRole.USER,
+            blocks = listOf(BlockInfo.Text(" ".repeat(500_000) + "tail")),
+            intermediate = false,
+            origin = null,
+        )
+        val hugeUserBuilds = AtomicInteger(0)
+        val hugeUserOutcome = runBoundedPrewarm(
+            items = listOf(hugeUserPlain, hugeUserGlobal, hugeUserBlank),
+            buildKey = { markdown, allowAttachments ->
+                hugeUserBuilds.incrementAndGet()
+                MarkdownKey(markdown, markdown, allowAttachments)
+            },
+            prewarmKey = { true },
+        )
+        assertEquals(0, hugeUserBuilds.get())
+        assertEquals(0, hugeUserOutcome.warmedRuns)
+        assertEquals(3, hugeUserOutcome.skippedOversizedRuns)
+        assertEquals(3, hugeUserOutcome.scannedBlocks)
+        assertEquals(0, hugeUserOutcome.scannedChars)
+
+        // Normal Codex global instructions USER envelope (< 128k) is still recognized and skipped cleanly.
+        val realGlobalUser = ItemInfo(
+            id = "real-global-user",
+            role = ItemRole.USER,
+            blocks = listOf(BlockInfo.Text("# AGENTS.md instructions\n\n<INSTRUCTIONS>\nRules\n</INSTRUCTIONS>")),
+            intermediate = false,
+            origin = null,
+        )
+        val realGlobalBuilds = AtomicInteger(0)
+        val realGlobalOutcome = runBoundedPrewarm(
+            items = listOf(realGlobalUser),
+            buildKey = { markdown, allowAttachments ->
+                realGlobalBuilds.incrementAndGet()
+                MarkdownKey(markdown, markdown, allowAttachments)
+            },
+            prewarmKey = { true },
+        )
+        assertEquals(0, realGlobalBuilds.get())
+        assertEquals(0, realGlobalOutcome.warmedRuns)
+
+        // 6. B-7 R2: Single ASSISTANT message with 10,000 consecutive Text blocks stays bounded (never walks 10,000 blocks).
+        val tenThousandTexts = ItemInfo(
+            id = "assistant-10k-texts",
+            role = ItemRole.ASSISTANT,
+            blocks = List(10_000) { idx -> BlockInfo.Text("Block #$idx") },
+            intermediate = false,
+            origin = null,
+        )
+        val multiBlockBuilds = AtomicInteger(0)
+        val multiBlockOutcome = runBoundedPrewarm(
+            items = listOf(tenThousandTexts),
+            buildKey = { markdown, allowAttachments ->
+                multiBlockBuilds.incrementAndGet()
+                MarkdownKey(markdown, markdown, allowAttachments)
+            },
+            prewarmKey = { false }, // 100% cache hit so scannedRuns cap is exercised
+        )
+        assertEquals(MAX_PREWARM_SCANNED_RUNS, multiBlockOutcome.scannedRuns)
+        assertEquals(MAX_PREWARM_SCANNED_RUNS, multiBlockOutcome.scannedBlocks)
+        assertEquals(MAX_PREWARM_SCANNED_RUNS, multiBlockBuilds.get())
+
+        // 7. B-7 R2: Non-candidate blocks (SkillContext & non-inline image attachments) consume run/block traversal budgets.
+        val tenThousandNonCandidates = ItemInfo(
+            id = "assistant-10k-non-candidates",
+            role = ItemRole.ASSISTANT,
+            blocks = List(10_000) { idx ->
+                if (idx % 2 == 0) {
+                    BlockInfo.SkillContext("s$idx", "/skills/s$idx/SKILL.md", "b$idx")
+                } else {
+                    BlockInfo.Attachment(AttachmentInfo(id = "img-$idx", name = "p$idx.png", mime = "image/png", size = 100uL, generatedImage = false))
+                }
+            },
+            intermediate = false,
+            origin = null,
+        )
+        val nonCandidateOutcome = runBoundedPrewarm(
+            items = listOf(tenThousandNonCandidates),
+            buildKey = { markdown, allowAttachments -> MarkdownKey(markdown, markdown, allowAttachments) },
+            prewarmKey = { true },
+        )
+        assertEquals(MAX_PREWARM_SCANNED_RUNS, nonCandidateOutcome.scannedRuns)
+        assertTrue(nonCandidateOutcome.scannedBlocks <= PrewarmBudget().maxScannedBlocks)
+        assertEquals(0, nonCandidateOutcome.warmedRuns)
+
+        // 8. B-7 R2: Blank text bursts consume scannedChars/scannedRuns before skipping.
+        val blankBurstItems = List(50) { idx -> textItem("blank-$idx", " ".repeat(60_000)) }
+        val blankOutcome = runBoundedPrewarm(
+            items = blankBurstItems,
+            buildKey = { markdown, allowAttachments -> MarkdownKey(markdown, markdown, allowAttachments) },
+            prewarmKey = { true },
+        )
+        assertTrue("Blank burst must stop once scannedChars reaches budget: $blankOutcome", blankOutcome.scannedRuns <= 5)
+        assertTrue(blankOutcome.scannedChars <= MAX_PREWARM_SCANNED_CHARS)
+        assertTrue(blankOutcome.scannedChars >= 240_000)
+        assertEquals(0, blankOutcome.warmedRuns)
+
+        // 9. B-7 R2: Single ASSISTANT message with 10,000 consecutive inline file attachments stops at block budget.
+        val tenThousandInlineFiles = ItemInfo(
+            id = "assistant-10k-inline-files",
+            role = ItemRole.ASSISTANT,
+            blocks = List(10_000) { idx ->
+                BlockInfo.Attachment(AttachmentInfo(id = "f-$idx", name = "doc-$idx.txt", mime = "text/plain", size = 12uL, generatedImage = false))
+            },
+            intermediate = false,
+            origin = null,
+        )
+        val inlineFilesBuilds = AtomicInteger(0)
+        val inlineFilesOutcome = runBoundedPrewarm(
+            items = listOf(tenThousandInlineFiles),
+            buildKey = { markdown, allowAttachments ->
+                inlineFilesBuilds.incrementAndGet()
+                MarkdownKey(markdown, markdown, allowAttachments)
+            },
+            prewarmKey = { true },
+        )
+        assertEquals(0, inlineFilesBuilds.get())
+        assertTrue(inlineFilesOutcome.scannedBlocks <= PrewarmBudget().maxScannedBlocks)
+        assertEquals(0, inlineFilesOutcome.warmedRuns)
     }
 
     // --- Helpers -------------------------------------------------------------

@@ -1182,6 +1182,84 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         let expectedImageURL = try XCTUnwrap(URL(string: "https://a.test/(v)/**中文。**x"))
         XCTAssertEqual(imageURLs, [expectedImageURL])
 
+        // B-1 R2: Reference link and image keys containing CJK strong punctuation must stay intact
+        // across full, collapsed, shortcut, fallback-invalid-inline, heading, and table forms.
+        let refDefSuffix = "\n\n[**中文。**x]: https://a.test"
+        let expectedRefURL = try XCTUnwrap(URL(string: "https://a.test"))
+        let refLinkForms: [(name: String, markdown: String, expectedLinkURLs: [URL], expectedImageURLs: [URL])] = [
+            ("full-link", "[x][**中文。**x]\(refDefSuffix)", [expectedRefURL], []),
+            ("full-link-same-label", "[**中文。**x][**中文。**x]\(refDefSuffix)", [expectedRefURL], []),
+            ("collapsed-link", "[**中文。**x][]\(refDefSuffix)", [expectedRefURL], []),
+            ("shortcut-link", "[**中文。**x]\(refDefSuffix)", [expectedRefURL], []),
+            ("shortcut-link-fallback-bad-url", "[**中文。**x](bad url)\(refDefSuffix)", [expectedRefURL], []),
+            ("shortcut-link-fallback-open-paren", "[**中文。**x](\(refDefSuffix)", [expectedRefURL], []),
+            ("shortcut-link-fallback-unclosed-bracket", "[**中文。**x][unclosed\(refDefSuffix)", [expectedRefURL], []),
+            ("shortcut-link-case-folded", "[**中文。**X]\(refDefSuffix)", [expectedRefURL], []),
+            ("full-image", "![x][**中文。**x]\(refDefSuffix)", [], [expectedRefURL]),
+            ("full-image-same-label", "![**中文。**x][**中文。**x]\(refDefSuffix)", [], [expectedRefURL]),
+            ("collapsed-image", "![**中文。**x][]\(refDefSuffix)", [], [expectedRefURL]),
+            ("shortcut-image", "![**中文。**x]\(refDefSuffix)", [], [expectedRefURL]),
+            ("shortcut-image-fallback-bad-url", "![**中文。**x](bad url)\(refDefSuffix)", [], [expectedRefURL]),
+            ("shortcut-image-fallback-open-paren", "![**中文。**x](\(refDefSuffix)", [], [expectedRefURL]),
+            ("undefined-full-ref", "[**中文。**x][missing]\(refDefSuffix)", [], []),
+            ("heading-ref-link", "## [x][**中文。**x]\(refDefSuffix)", [expectedRefURL], []),
+            ("table-ref-link", "| Col |\n| --- |\n| [x][**中文。**x] |\(refDefSuffix)", [expectedRefURL], []),
+            ("backward-def", "[**中文。**x]: https://a.test\n\n[x][**中文。**x]", [expectedRefURL], [])
+        ]
+
+        func collapseAdjacent(_ urls: [URL]) -> [URL] {
+            var out: [URL] = []
+            for url in urls where out.last != url {
+                out.append(url)
+            }
+            return out
+        }
+
+        for refCase in refLinkForms {
+            let normalized = normalizeChatMarkdown(refCase.markdown)
+            let originalAttr = try AttributedString(
+                markdown: refCase.markdown,
+                options: .init(interpretedSyntax: .full)
+            )
+            let normalizedAttr = try AttributedString(
+                markdown: normalized,
+                options: .init(interpretedSyntax: .full)
+            )
+            let originalLinks = collapseAdjacent(originalAttr.runs.compactMap(\.link))
+            let normalizedLinks = collapseAdjacent(normalizedAttr.runs.compactMap(\.link))
+            let originalImages = collapseAdjacent(originalAttr.runs.compactMap(\.imageURL))
+            let normalizedImages = collapseAdjacent(normalizedAttr.runs.compactMap(\.imageURL))
+            XCTAssertEqual(
+                normalizedLinks,
+                originalLinks,
+                "Normalized link targets diverged from original for \(refCase.name): \(normalized)"
+            )
+            XCTAssertEqual(
+                normalizedLinks,
+                refCase.expectedLinkURLs,
+                "Expected link URLs for \(refCase.name): \(normalized)"
+            )
+            XCTAssertEqual(
+                normalizedImages,
+                originalImages,
+                "Normalized image targets diverged from original for \(refCase.name): \(normalized)"
+            )
+            XCTAssertEqual(
+                normalizedImages,
+                refCase.expectedImageURLs,
+                "Expected image URLs for \(refCase.name): \(normalized)"
+            )
+            if !refCase.expectedLinkURLs.isEmpty {
+                ChatMarkdownDocument.resetCachesForTesting()
+                let doc = ChatMarkdownDocument(source: refCase.markdown, streaming: false)
+                XCTAssertEqual(
+                    collapseAdjacent(doc.blocks.flatMap { collectLinks(in: $0) }),
+                    refCase.expectedLinkURLs,
+                    "ChatMarkdownDocument link mismatch for \(refCase.name)"
+                )
+            }
+        }
+
         // Prose surrounding links, link labels, prose after reference definitions, code spans with trailing `\`,
         // and bare `<` comparisons must still normalize CJK strong punctuation properly.
         let linkLabelAndDest = "[**结论。**继续](https://a.test/(v)/**中文。**x)**后续。**补充"
