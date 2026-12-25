@@ -740,13 +740,14 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                             settleToLatest()
                         } else if let anchor, let newIndex = rowIndex(for: anchor.id) {
                             needsInitialBottomAlignment = false
-                            withImmediateLayout {
+                            withAtomicAnchorTransaction {
                                 settleAnchor((
                                     row: newIndex,
                                     viewportY: anchor.contentViewportY - topInset(forRow: newIndex)
                                 ))
                             }
                             syncTrackerGeometry()
+                            self.onLayoutPass?()
                         } else {
                             needsInitialBottomAlignment = false
                             syncTrackerGeometry()
@@ -998,9 +999,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             clearPendingHeightRows()
 
             let shouldFollow = tracker.following && !tracker.isLiveScrolling
-            withImmediateLayout {
-                let previousSuppress = suppressingMidMutationLayoutPass
-                suppressingMidMutationLayoutPass = true
+            withAtomicAnchorTransaction {
                 tableView.beginUpdates()
                 if !removals.isEmpty { tableView.removeRows(at: removals, withAnimation: []) }
                 if !insertions.isEmpty { tableView.insertRows(at: insertions, withAnimation: []) }
@@ -1035,15 +1034,11 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
                 if !changedHeights.isEmpty {
                     tableView.noteHeightOfRows(withIndexesChanged: changedHeights)
+                    tableView.tile()
                 }
 
                 if !shouldFollow, let anchor, let newIndex = rowIndex(for: anchor.id) {
-                    let resolvedAnchor = (row: newIndex, viewportY: anchor.viewportY)
-                    restoreAnchor(resolvedAnchor)
-                    suppressingMidMutationLayoutPass = previousSuppress
-                    settleAnchor(resolvedAnchor)
-                } else {
-                    suppressingMidMutationLayoutPass = previousSuppress
+                    settleAnchor((row: newIndex, viewportY: anchor.viewportY))
                 }
             }
 
@@ -1092,9 +1087,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 insertedIndices = IndexSet(0..<insertedCount)
             }
 
-            withImmediateLayout {
-                let previousSuppress = suppressingMidMutationLayoutPass
-                suppressingMidMutationLayoutPass = true
+            withAtomicAnchorTransaction {
                 tableView.beginUpdates()
                 switch plan {
                 case .pureHead:
@@ -1158,14 +1151,11 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
                 if !changedHeights.isEmpty {
                     tableView.noteHeightOfRows(withIndexesChanged: changedHeights)
+                    tableView.tile()
                 }
 
                 if !shouldFollow, let anchor {
-                    restoreAnchor(anchor)
-                    suppressingMidMutationLayoutPass = previousSuppress
                     settleAnchor(anchor)
-                } else {
-                    suppressingMidMutationLayoutPass = previousSuppress
                 }
             }
 
@@ -1276,12 +1266,14 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                     needsInitialBottomAlignment = false
                     syncTrackerGeometry()
                 }
-            } else if hasPendingHeightRows {
+            } else if !suppressingMidMutationLayoutPass && hasPendingHeightRows {
                 flushPendingHeights()
             }
 
             performPendingScrollToIDIfReady()
-            self.onLayoutPass?()
+            if !suppressingMidMutationLayoutPass {
+                self.onLayoutPass?()
+            }
             _ = tableView
         }
 
@@ -1316,8 +1308,9 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                     }
                 }
             }
-            withImmediateLayout {
+            withAtomicAnchorTransaction {
                 tableView.noteHeightOfRows(withIndexesChanged: IndexSet(0..<rows.count))
+                tableView.tile()
                 if !shouldFollow, let anchor {
                     settleAnchor(anchor)
                 }
@@ -1327,6 +1320,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             } else {
                 syncTrackerGeometry()
             }
+            self.onLayoutPass?()
             if let startTime {
                 let elapsedMs = (metricClock() - startTime) * 1_000.0
                 emitLayoutMetric(frameMs: elapsedMs)
@@ -1469,14 +1463,12 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             } else {
                 anchor = nil
             }
-            withImmediateLayout {
-                let previousSuppress = suppressingMidMutationLayoutPass
-                suppressingMidMutationLayoutPass = true
+            withAtomicAnchorTransaction {
                 tableView.noteHeightOfRows(withIndexesChanged: changedRows)
+                tableView.tile()
                 if let anchor {
                     restoreAnchor(anchor)
                 }
-                suppressingMidMutationLayoutPass = previousSuppress
             }
             syncTrackerGeometry()
             self.onLayoutPass?()
@@ -1710,21 +1702,38 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         private func settleAnchor(_ anchor: (row: Int, viewportY: CGFloat)) {
             guard let scrollView, let tableView, anchor.row < rows.count else { return }
-            for _ in 0..<4 {
+            let clip = scrollView.contentView
+            for _ in 0..<6 {
                 if hasPendingHeightRows {
-                    let previousSuppress = suppressingMidMutationLayoutPass
-                    suppressingMidMutationLayoutPass = true
                     tableView.noteHeightOfRows(withIndexesChanged: takePendingHeightRows())
-                    restoreAnchor(anchor)
-                    suppressingMidMutationLayoutPass = previousSuppress
-                } else {
-                    restoreAnchor(anchor)
+                    tableView.tile()
                 }
+                restoreAnchor(anchor)
                 tableView.layoutSubtreeIfNeeded()
-                self.onLayoutPass?()
-                let settledY = tableView.rect(ofRow: anchor.row).minY - scrollView.contentView.bounds.minY
+                let settledY = tableView.rect(ofRow: anchor.row).minY - clip.bounds.minY
                 if !hasPendingHeightRows && abs(settledY - anchor.viewportY) <= 0.01 {
                     break
+                }
+            }
+        }
+
+        private func withAtomicAnchorTransaction(_ body: () -> Void) {
+            withImmediateLayout {
+                let previousSuppress = suppressingMidMutationLayoutPass
+                suppressingMidMutationLayoutPass = true
+                let clip = scrollView?.contentView
+                let initialOrigin = clip?.bounds.origin
+                let previousPostsBounds = clip?.postsBoundsChangedNotifications ?? false
+                clip?.postsBoundsChangedNotifications = false
+
+                body()
+
+                clip?.postsBoundsChangedNotifications = previousPostsBounds
+                suppressingMidMutationLayoutPass = previousSuppress
+                if let clip, let initialOrigin, previousPostsBounds,
+                   abs(clip.bounds.origin.y - initialOrigin.y) > 0.01
+                    || abs(clip.bounds.origin.x - initialOrigin.x) > 0.01 {
+                    NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: clip)
                 }
             }
         }
