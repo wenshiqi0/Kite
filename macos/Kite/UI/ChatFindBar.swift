@@ -11,21 +11,62 @@ enum ChatFindRefreshMode: Equatable {
     case passive
 }
 
+struct ChatFindContinueIntent: Equatable, Sendable {
+    let context: String
+    let query: String
+    let includeTools: Bool
+    let requestGeneration: UInt64
+    let baseVersion: ChatTimelineVersion
+}
+
+enum ChatFindLoadOlderOutcome: Equatable, Sendable {
+    case failed
+    case disconnected
+    case noProgress
+}
+
 @MainActor @Observable
 final class ChatFindController {
     var isPresented = false
-    var query = ""
-    var includeTools = false
+    var query = "" {
+        didSet {
+            if let intent = continueIntent, intent.query != trimmedQuery {
+                cancelLoadOlderContinue()
+            }
+        }
+    }
+    var includeTools = false {
+        didSet {
+            if let intent = continueIntent, intent.includeTools != includeTools {
+                cancelLoadOlderContinue()
+            }
+        }
+    }
     var requestsFocus = false
     private(set) var matches: [ChatTranscriptSearchMatch] = []
     private(set) var selectedIndex: Int?
     private(set) var isSearching = false
-    private(set) var pendingLoadOlderSearch = false
-    private(set) var loadOlderAnchorFirstEntryID: ChatEntry.ID?
+    private(set) var appliedQuery = ""
+    private(set) var appliedIncludeTools = false
+    private(set) var continueIntent: ChatFindContinueIntent?
+
+    var pendingLoadOlderSearch: Bool { continueIntent != nil }
+    var pendingContinueBaseVersion: ChatTimelineVersion? { continueIntent?.baseVersion }
+
+    /// Optional test hook allowing deterministic suspension/cancellation testing of search commits.
+    @ObservationIgnored var searchExecutor: (@MainActor (
+        _ query: String,
+        _ entries: [ChatEntry],
+        _ options: ChatTranscriptSearchOptions
+    ) async -> [ChatTranscriptSearchMatch])?
 
     @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var continueSettleTask: Task<Void, Never>?
     @ObservationIgnored private var searchGeneration: UInt64 = 0
+    @ObservationIgnored private var continueRequestGeneration: UInt64 = 0
+    @ObservationIgnored private var inFlightContinueRequestGeneration: UInt64?
     @ObservationIgnored private var queuedPassiveEntries: [ChatEntry]?
+    @ObservationIgnored private var queuedPassiveChange: ChatTimelineChange?
     @ObservationIgnored private var queuedPassiveNavigate: (@MainActor (ChatEntry.ID) -> Void)?
 
     var trimmedQuery: String {
@@ -37,8 +78,22 @@ final class ChatFindController {
         return matches[selectedIndex]
     }
 
+    /// True only when current `matches` correspond to the active `trimmedQuery` and `includeTools`.
+    /// Disables stale result stepping during query-change debounce or option transitions (N2).
+    var canStepMatches: Bool {
+        !matches.isEmpty
+            && !trimmedQuery.isEmpty
+            && appliedQuery == trimmedQuery
+            && appliedIncludeTools == includeTools
+    }
+
+    func canLoadOlderAndContinue(hasOlderHistory: Bool, historyLoading: Bool) -> Bool {
+        hasOlderHistory && !historyLoading && !trimmedQuery.isEmpty && continueIntent == nil
+    }
+
     var countLabel: String {
         guard !trimmedQuery.isEmpty else { return "" }
+        guard appliedQuery == trimmedQuery && appliedIncludeTools == includeTools else { return "" }
         guard !matches.isEmpty else { return chatExtra("find_no_matches") }
         let position = (selectedIndex ?? 0) + 1
         return String(format: chatExtra("find_match_count"), position, matches.count)
@@ -56,42 +111,106 @@ final class ChatFindController {
 
     func dismiss() {
         cancelSearch()
+        cancelLoadOlderContinue()
         isPresented = false
         requestsFocus = false
         query = ""
         matches = []
         selectedIndex = nil
+        appliedQuery = ""
+        appliedIncludeTools = includeTools
         isSearching = false
-        pendingLoadOlderSearch = false
-        loadOlderAnchorFirstEntryID = nil
     }
 
     func reset(clearOptions: Bool = false) {
         dismiss()
         if clearOptions {
             includeTools = false
+            appliedIncludeTools = false
         }
     }
 
-    func beginLoadOlderAndContinue(beforeFirstEntryID: ChatEntry.ID? = nil) {
-        guard !trimmedQuery.isEmpty else {
-            pendingLoadOlderSearch = false
-            loadOlderAnchorFirstEntryID = nil
+    /// Starts an explicit single-page "Load older & continue" operation bound to the exact
+    /// `(context, query, includeTools, requestGeneration, baseVersion)`. Rejects blank queries
+    /// and duplicate in-flight continue requests.
+    @discardableResult
+    func beginLoadOlderAndContinue(
+        context: String,
+        baseVersion: ChatTimelineVersion
+    ) -> ChatFindContinueIntent? {
+        let needle = trimmedQuery
+        guard !context.isEmpty, !needle.isEmpty, continueIntent == nil else {
+            return nil
+        }
+        continueSettleTask?.cancel()
+        continueSettleTask = nil
+        continueRequestGeneration &+= 1
+        let intent = ChatFindContinueIntent(
+            context: context,
+            query: needle,
+            includeTools: includeTools,
+            requestGeneration: continueRequestGeneration,
+            baseVersion: baseVersion
+        )
+        continueIntent = intent
+        return intent
+    }
+
+    func cancelLoadOlderContinue() {
+        continueSettleTask?.cancel()
+        continueSettleTask = nil
+        continueIntent = nil
+    }
+
+    func handleTimelineReset() {
+        cancelLoadOlderContinue()
+    }
+
+    func finishLoadOlder(requestGeneration: UInt64, outcome: ChatFindLoadOlderOutcome) {
+        guard continueIntent?.requestGeneration == requestGeneration else { return }
+        switch outcome {
+        case .failed, .disconnected, .noProgress:
+            cancelLoadOlderContinue()
+        }
+    }
+
+    /// Called when page-loading status finishes while waiting for the corresponding timeline delta.
+    /// Keeps the intent alive briefly when status arrives ahead of the prepended body, and clears
+    /// it automatically if no prepended page lands within `graceNanoseconds`.
+    func noteLoadOlderStatusCompleted(
+        requestGeneration: UInt64,
+        currentChange: ChatTimelineChange?,
+        graceNanoseconds: UInt64 = 250_000_000
+    ) {
+        guard let intent = continueIntent, intent.requestGeneration == requestGeneration else { return }
+        if let currentChange {
+            if currentChange.reset || currentChange.to.context != intent.context {
+                cancelLoadOlderContinue()
+                return
+            }
+            if !currentChange.prepended.isEmpty {
+                return
+            }
+        }
+        guard graceNanoseconds > 0 else {
+            cancelLoadOlderContinue()
             return
         }
-        pendingLoadOlderSearch = true
-        loadOlderAnchorFirstEntryID = beforeFirstEntryID
-    }
-
-    func finishLoadOlderWithoutNewEntries() {
-        pendingLoadOlderSearch = false
-        loadOlderAnchorFirstEntryID = nil
+        continueSettleTask?.cancel()
+        continueSettleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: graceNanoseconds)
+            guard !Task.isCancelled, let self,
+                  self.continueIntent?.requestGeneration == requestGeneration else { return }
+            self.cancelLoadOlderContinue()
+        }
     }
 
     func cancelSearch() {
         searchTask?.cancel()
         searchTask = nil
+        inFlightContinueRequestGeneration = nil
         queuedPassiveEntries = nil
+        queuedPassiveChange = nil
         queuedPassiveNavigate = nil
         searchGeneration &+= 1
         isSearching = false
@@ -102,31 +221,61 @@ final class ChatFindController {
         debounceNanoseconds: UInt64 = 120_000_000,
         preserveSelection: Bool = false,
         mode: ChatFindRefreshMode? = nil,
+        timelineChange: ChatTimelineChange? = nil,
         onNavigate: @escaping @MainActor (ChatEntry.ID) -> Void
     ) {
         let effectiveMode = mode ?? (preserveSelection ? .passive : .userInitiated)
         let needle = trimmedQuery
         guard !needle.isEmpty else {
             cancelSearch()
+            cancelLoadOlderContinue()
             matches = []
             selectedIndex = nil
-            pendingLoadOlderSearch = false
-            loadOlderAnchorFirstEntryID = nil
+            appliedQuery = ""
+            appliedIncludeTools = includeTools
             return
         }
 
+        if effectiveMode == .userInitiated {
+            cancelLoadOlderContinue()
+        } else if let intent = continueIntent {
+            if intent.query != needle || intent.includeTools != includeTools {
+                cancelLoadOlderContinue()
+            } else if let timelineChange,
+                      timelineChange.reset || timelineChange.to.context != intent.context {
+                cancelLoadOlderContinue()
+            }
+        }
+
+        let matchingContinueIntent: ChatFindContinueIntent?
+        if let intent = continueIntent,
+           let timelineChange,
+           !timelineChange.reset,
+           timelineChange.to.context == intent.context,
+           intent.query == needle,
+           intent.includeTools == includeTools,
+           !timelineChange.prepended.isEmpty {
+            matchingContinueIntent = intent
+        } else {
+            matchingContinueIntent = nil
+        }
+
         // Coalesce passive transcript updates while a search is already in flight so rapid streaming
-        // deltas neither starve a user-initiated query nor restart scans on every delta.
-        let olderPageArrivedNow = pendingLoadOlderSearch && hasOlderPageArrived(in: entries)
+        // deltas neither starve a user-initiated query nor restart an already-running continue scan.
+        let olderPageArrivedNow = matchingContinueIntent != nil
+            && inFlightContinueRequestGeneration != matchingContinueIntent?.requestGeneration
         if effectiveMode == .passive, searchTask != nil, !olderPageArrivedNow {
             queuedPassiveEntries = entries
+            queuedPassiveChange = timelineChange
             queuedPassiveNavigate = onNavigate
             return
         }
 
         searchTask?.cancel()
         searchTask = nil
+        inFlightContinueRequestGeneration = matchingContinueIntent?.requestGeneration
         queuedPassiveEntries = nil
+        queuedPassiveChange = nil
         queuedPassiveNavigate = nil
         searchGeneration &+= 1
         let generation = searchGeneration
@@ -134,8 +283,9 @@ final class ChatFindController {
         isSearching = true
         let options = ChatTranscriptSearchOptions(includeTools: includeTools)
         let boxed = ChatSearchEntriesBox(entries: entries)
-        let previousEntryID = (preserveSelection || effectiveMode == .passive) ? currentMatch?.entryID : nil
         let effectiveDebounce: UInt64 = effectiveMode == .userInitiated ? debounceNanoseconds : 0
+        let executor = searchExecutor
+        let prependedForIntent = matchingContinueIntent != nil ? timelineChange?.prepended : nil
 
         searchTask = Task { @MainActor [weak self] in
             if effectiveDebounce > 0 {
@@ -143,35 +293,63 @@ final class ChatFindController {
             }
             guard !Task.isCancelled, let self, self.searchGeneration == generation else { return }
 
-            let worker = Task.detached(priority: .userInitiated) {
-                ChatTranscriptSearcher.search(
-                    query: needle,
-                    in: boxed.entries,
-                    options: options,
-                    checkCancellation: true
-                )
-            }
-            let found = await withTaskCancellationHandler {
-                await worker.value
-            } onCancel: {
-                worker.cancel()
+            let found: [ChatTranscriptSearchMatch]
+            if let executor {
+                found = await executor(needle, boxed.entries, options)
+            } else {
+                let worker = Task.detached(priority: .userInitiated) {
+                    ChatTranscriptSearcher.search(
+                        query: needle,
+                        in: boxed.entries,
+                        options: options,
+                        checkCancellation: true
+                    )
+                }
+                found = await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
             }
 
             guard !Task.isCancelled, self.searchGeneration == generation else { return }
+
+            // Re-read the live selected entry ID at commit time (N2) so any manual `step`
+            // performed while the scan was in flight is preserved rather than overwritten.
+            let liveSelectedEntryID: ChatEntry.ID? = (self.appliedQuery == needle && self.appliedIncludeTools == options.includeTools)
+                ? self.currentMatch?.entryID
+                : nil
+
             self.searchTask = nil
+            self.inFlightContinueRequestGeneration = nil
             self.isSearching = false
+            self.appliedQuery = needle
+            self.appliedIncludeTools = options.includeTools
             self.matches = found
 
-            let prependedIDs = self.consumePrependedEntryIDsIfArrived(in: boxed.entries)
+            let consumedPrepended: [String: ChatEntry.ID]?
+            if let intent = matchingContinueIntent,
+               self.continueIntent == intent,
+               let prependedForIntent,
+               !prependedForIntent.isEmpty {
+                self.cancelLoadOlderContinue()
+                consumedPrepended = prependedForIntent
+            } else {
+                consumedPrepended = nil
+            }
 
             if found.isEmpty {
                 self.selectedIndex = nil
-            } else if let prependedIDs {
-                if let olderMatchIndex = found.firstIndex(where: { prependedIDs.contains($0.entryID) }) {
+            } else if let prepended = consumedPrepended {
+                // N3: Match strictly by newly prepended item IDs mapped to their final entry ID,
+                // including calls merged into an existing leading `.work` group (even with 0 net new rows).
+                if let olderMatchIndex = found.firstIndex(where: { match in
+                    match.itemIDs.contains { itemID in prepended[itemID] == match.entryID }
+                }) {
                     self.selectedIndex = olderMatchIndex
                     onNavigate(found[olderMatchIndex].entryID)
-                } else if let previousEntryID,
-                          let preservedIndex = found.firstIndex(where: { $0.entryID == previousEntryID }) {
+                } else if let liveSelectedEntryID,
+                          let preservedIndex = found.firstIndex(where: { $0.entryID == liveSelectedEntryID }) {
                     self.selectedIndex = preservedIndex
                 } else {
                     self.selectedIndex = 0
@@ -179,8 +357,8 @@ final class ChatFindController {
             } else if effectiveMode == .passive {
                 // Passive refreshes (streaming deltas or normal upward pagination) must never
                 // hijack the user's reading anchor, even when transitioning from 0 matches to >= 1.
-                if let previousEntryID,
-                   let preservedIndex = found.firstIndex(where: { $0.entryID == previousEntryID }) {
+                if let liveSelectedEntryID,
+                   let preservedIndex = found.firstIndex(where: { $0.entryID == liveSelectedEntryID }) {
                     self.selectedIndex = preservedIndex
                 } else {
                     self.selectedIndex = 0
@@ -188,8 +366,8 @@ final class ChatFindController {
             } else {
                 // User-initiated query or option change.
                 if preserveSelection,
-                   let previousEntryID,
-                   let preservedIndex = found.firstIndex(where: { $0.entryID == previousEntryID }) {
+                   let liveSelectedEntryID,
+                   let preservedIndex = found.firstIndex(where: { $0.entryID == liveSelectedEntryID }) {
                     self.selectedIndex = preservedIndex
                 } else {
                     self.selectedIndex = 0
@@ -198,52 +376,29 @@ final class ChatFindController {
             }
 
             if let nextEntries = self.queuedPassiveEntries, let nextNavigate = self.queuedPassiveNavigate {
+                let nextChange = self.queuedPassiveChange
                 self.queuedPassiveEntries = nil
+                self.queuedPassiveChange = nil
                 self.queuedPassiveNavigate = nil
                 self.scheduleSearch(
                     in: nextEntries,
                     debounceNanoseconds: 0,
                     preserveSelection: true,
                     mode: .passive,
+                    timelineChange: nextChange,
                     onNavigate: nextNavigate
                 )
             }
         }
     }
 
-    private func hasOlderPageArrived(in entries: [ChatEntry]) -> Bool {
-        guard pendingLoadOlderSearch else { return false }
-        guard let anchor = loadOlderAnchorFirstEntryID else {
-            return !entries.isEmpty
-        }
-        guard let anchorIndex = entries.firstIndex(where: { $0.id == anchor }) else {
-            return false
-        }
-        return anchorIndex > 0
-    }
-
-    private func consumePrependedEntryIDsIfArrived(in entries: [ChatEntry]) -> Set<ChatEntry.ID>? {
-        guard pendingLoadOlderSearch else { return nil }
-        guard let anchor = loadOlderAnchorFirstEntryID else {
-            guard !entries.isEmpty else { return nil }
-            pendingLoadOlderSearch = false
-            loadOlderAnchorFirstEntryID = nil
-            return Set(entries.map(\.id))
-        }
-        guard let anchorIndex = entries.firstIndex(where: { $0.id == anchor }), anchorIndex > 0 else {
-            return nil
-        }
-        pendingLoadOlderSearch = false
-        loadOlderAnchorFirstEntryID = nil
-        return Set(entries[0..<anchorIndex].map(\.id))
-    }
-
     func step(forward: Bool, onNavigate: (ChatEntry.ID) -> Void) {
-        guard let next = ChatTranscriptSearcher.steppedIndex(
-            current: selectedIndex,
-            count: matches.count,
-            forward: forward
-        ) else { return }
+        guard canStepMatches,
+              let next = ChatTranscriptSearcher.steppedIndex(
+                  current: selectedIndex,
+                  count: matches.count,
+                  forward: forward
+              ) else { return }
         selectedIndex = next
         onNavigate(matches[next].entryID)
     }
@@ -348,7 +503,7 @@ struct ChatFindBar: View {
                         .font(.system(size: 11, weight: .semibold))
                 }
                 .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
-                .disabled(controller.matches.isEmpty)
+                .disabled(!controller.canStepMatches)
                 .keyboardShortcut(keyboardActive ? KeyboardShortcut("g", modifiers: [.command, .shift]) : nil)
                 .help(chatExtra("find_previous_shortcut"))
                 .accessibilityLabel(chatExtra("find_previous"))
@@ -361,7 +516,7 @@ struct ChatFindBar: View {
                         .font(.system(size: 11, weight: .semibold))
                 }
                 .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
-                .disabled(controller.matches.isEmpty)
+                .disabled(!controller.canStepMatches)
                 .keyboardShortcut(keyboardActive ? KeyboardShortcut("g", modifiers: .command) : nil)
                 .help(chatExtra("find_next_shortcut"))
                 .accessibilityLabel(chatExtra("find_next"))
@@ -386,7 +541,7 @@ struct ChatFindBar: View {
 
                     Spacer(minLength: 4)
 
-                    if historyLoading {
+                    if historyLoading || controller.pendingLoadOlderSearch {
                         HStack(spacing: 5) {
                             ProgressView()
                                 .controlSize(.mini)
@@ -397,15 +552,19 @@ struct ChatFindBar: View {
                                 .lineLimit(1)
                         }
                     } else {
+                        let canContinue = controller.canLoadOlderAndContinue(
+                            hasOlderHistory: hasOlderHistory,
+                            historyLoading: historyLoading
+                        )
                         Button(action: onLoadOlderAndContinue) {
                             Text(chatExtra("find_load_older_and_continue"))
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(KitePalette.link)
+                                .foregroundStyle(canContinue ? KitePalette.link : KitePalette.muted)
                                 .lineLimit(1)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
                                 .background(
-                                    loadOlderHovering ? KitePalette.selected : KitePalette.field,
+                                    (canContinue && loadOlderHovering) ? KitePalette.selected : KitePalette.field,
                                     in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 )
                                 .overlay {
@@ -417,6 +576,8 @@ struct ChatFindBar: View {
                         }
                         .buttonStyle(.plain)
                         .focusEffectDisabled()
+                        .disabled(!canContinue)
+                        .opacity(canContinue ? 1 : 0.55)
                         .onHover { loadOlderHovering = $0 }
                         .accessibilityIdentifier("chat-find-load-older")
                     }

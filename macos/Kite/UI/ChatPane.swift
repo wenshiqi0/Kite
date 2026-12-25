@@ -39,23 +39,11 @@ private struct ChatTranscriptSection: View {
 
     @Environment(\.kiteMotion) private var motion
     @State private var turnStops: [ChatTurnStop] = []
+    @State private var indexedTimelineVersion: ChatTimelineVersion?
     @State private var bookmarkedIDs: Set<ChatEntry.ID> = []
     @State private var localScrollToID: Row.ID?
     @State private var activeTurnID: ChatEntry.ID?
     @State private var perfMonitor = ChatPerformanceMonitor()
-
-    private struct TranscriptIndexKey: Equatable {
-        let scope: ChatTranscriptScope
-        let revision: UInt64
-        let entryCount: Int
-        let firstID: ChatEntry.ID?
-        let lastID: ChatEntry.ID?
-    }
-
-    private struct SearchRefreshKey: Equatable {
-        let transcript: TranscriptIndexKey
-        let historyLoading: Bool
-    }
 
     private enum Row: Identifiable, Equatable {
         case empty(waiting: Bool, loading: Bool)
@@ -95,18 +83,11 @@ private struct ChatTranscriptSection: View {
         let pane = model.chatPaneState
         let destination = pane.destination
         let scope = ChatTranscriptScope(host: destination.host, conversation: destination.conversation)
-        let bookmarkKey = ChatTurnBookmarkStore.conversationKey(host: destination.host, conversation: destination.conversation)
+        let bookmarkContext = ChatTurnBookmarkStore.conversationKey(conversationContext: destination.conversation)
         let context = destination.conversation.isEmpty ? nil : destination.conversation
         let entries = model.chatEntries
-        let transcriptKey = TranscriptIndexKey(
-            scope: scope,
-            revision: model.messageRevision,
-            entryCount: entries.count,
-            firstID: entries.first?.id,
-            lastID: entries.last?.id
-        )
-        let searchRefreshKey = SearchRefreshKey(transcript: transcriptKey, historyLoading: pane.historyLoading)
         let loadOlder: () -> Void = {
+            findController.cancelLoadOlderContinue()
             guard pane.hasOlderHistory, !pane.historyLoading else { return }
             model.command { try await $0.loadOlderHistory(context: destination.conversation) }
         }
@@ -137,8 +118,42 @@ private struct ChatTranscriptSection: View {
                     },
                     onNavigate: navigateToEntry,
                     onLoadOlderAndContinue: {
-                        findController.beginLoadOlderAndContinue(beforeFirstEntryID: model.chatEntries.first?.id)
-                        loadOlder()
+                        guard pane.hasOlderHistory, !pane.historyLoading else { return }
+                        let targetContext = destination.conversation
+                        let baseVersion = model.timelineVersion
+                        guard let intent = findController.beginLoadOlderAndContinue(
+                            context: targetContext,
+                            baseVersion: baseVersion
+                        ) else { return }
+                        Task { @MainActor in
+                            let succeeded = await model.loadOlderHistory(context: targetContext)
+                            guard findController.continueIntent?.requestGeneration == intent.requestGeneration else {
+                                return
+                            }
+                            if !succeeded {
+                                findController.finishLoadOlder(
+                                    requestGeneration: intent.requestGeneration,
+                                    outcome: model.connected ? .failed : .disconnected
+                                )
+                                return
+                            }
+                            let change = model.timelineChange(since: intent.baseVersion)
+                            if !change.prepended.isEmpty {
+                                findController.scheduleSearch(
+                                    in: model.chatEntries,
+                                    debounceNanoseconds: 0,
+                                    preserveSelection: true,
+                                    mode: .passive,
+                                    timelineChange: change,
+                                    onNavigate: navigateToEntry
+                                )
+                            } else if !model.chatPaneState.historyLoading {
+                                findController.noteLoadOlderStatusCompleted(
+                                    requestGeneration: intent.requestGeneration,
+                                    currentChange: change
+                                )
+                            }
+                        }
                     },
                     onClose: {
                         withAnimation(motion.micro) {
@@ -224,7 +239,7 @@ private struct ChatTranscriptSection: View {
                 .environment(\.chatPerformanceMonitor, perfMonitor)
                 .overlay(alignment: .topTrailing) {
                     HStack(spacing: 6) {
-                        ChatPerformanceHUD(monitor: perfMonitor)
+                        ChatPerformanceHUD(monitor: perfMonitor, rowCount: rows.count)
                         if pane.historyLoading, !entries.isEmpty {
                             ProgressView()
                                 .controlSize(.small)
@@ -279,14 +294,22 @@ private struct ChatTranscriptSection: View {
                             stops: turnStops,
                             activeStopID: activeTurnID,
                             bookmarkedIDs: bookmarkedIDs,
+                            availableHeight: max(0, proxy.size.height - ChatTurnRail.defaultVerticalChromeInset),
                             onSelect: { stopID in
                                 activeTurnID = stopID
                                 localScrollToID = .entry(stopID)
                             },
                             onToggleBookmark: { stopID in
-                                guard !bookmarkKey.isEmpty else { return }
-                                ChatTurnBookmarkStore.shared.toggle(stopID, in: bookmarkKey)
-                                bookmarkedIDs = ChatTurnBookmarkStore.shared.bookmarks(for: bookmarkKey)
+                                guard !bookmarkContext.isEmpty else { return }
+                                ChatTurnBookmarkStore.shared.toggle(
+                                    stopID,
+                                    in: bookmarkContext,
+                                    legacyHost: destination.host
+                                )
+                                bookmarkedIDs = ChatTurnBookmarkStore.shared.bookmarks(
+                                    for: bookmarkContext,
+                                    legacyHost: destination.host
+                                )
                             }
                         )
                         .padding(.trailing, 14)
@@ -299,11 +322,12 @@ private struct ChatTranscriptSection: View {
         .onChange(of: scope, initial: true) { oldScope, newScope in
             if oldScope != newScope {
                 findController.reset(clearOptions: true)
+                indexedTimelineVersion = nil
                 localScrollToID = nil
                 activeTurnID = nil
             }
-            let key = ChatTurnBookmarkStore.conversationKey(host: newScope.host, conversation: newScope.conversation)
-            bookmarkedIDs = ChatTurnBookmarkStore.shared.bookmarks(for: key)
+            let contextKey = ChatTurnBookmarkStore.conversationKey(conversationContext: newScope.conversation)
+            bookmarkedIDs = ChatTurnBookmarkStore.shared.bookmarks(for: contextKey, legacyHost: newScope.host)
         }
         .onChange(of: keyboardActive) { _, active in
             if !active {
@@ -316,46 +340,64 @@ private struct ChatTranscriptSection: View {
                 localScrollToID = nil
             }
         }
-        .onChange(of: transcriptKey, initial: true) { oldKey, newKey in
+        .onChange(of: model.timelineVersion, initial: true) { _, nextVersion in
+            let change = model.timelineChange(since: indexedTimelineVersion)
             let latestEntries = model.chatEntries
-            let tailOnlyUpdate = oldKey.scope == newKey.scope
-                && oldKey.entryCount == newKey.entryCount
-                && oldKey.firstID == newKey.firstID
-                && oldKey.lastID == newKey.lastID
-                && !turnStops.isEmpty
-            let nextStops = tailOnlyUpdate
-                ? ChatTurnIndex.updateTrailingTurn(turnStops, for: latestEntries)
-                : ChatTurnIndex.build(from: latestEntries)
-            if turnStops != nextStops {
-                turnStops = nextStops
+            let update = ChatTurnIndex.applyUpdate(
+                turnStops,
+                from: indexedTimelineVersion,
+                change: change,
+                entries: latestEntries
+            )
+            indexedTimelineVersion = nextVersion
+            if turnStops != update.stops {
+                turnStops = update.stops
             }
-            if let activeTurnID, !nextStops.contains(where: { $0.id == activeTurnID }) {
+            if let activeTurnID, !update.stops.contains(where: { $0.id == activeTurnID }) {
                 self.activeTurnID = nil
             }
+            if change.reset {
+                findController.handleTimelineReset()
+            }
             if findController.isPresented && !findController.trimmedQuery.isEmpty {
+                let searchChange = findController.pendingContinueBaseVersion.map {
+                    model.timelineChange(since: $0)
+                } ?? change
                 findController.scheduleSearch(
                     in: latestEntries,
                     debounceNanoseconds: 0,
                     preserveSelection: true,
                     mode: .passive,
+                    timelineChange: searchChange,
                     onNavigate: navigateToEntry
                 )
             }
         }
-        .onChange(of: searchRefreshKey) { oldKey, newKey in
-            if oldKey.historyLoading
-                && !newKey.historyLoading
-                && findController.pendingLoadOlderSearch
-                && newKey.transcript.firstID == findController.loadOlderAnchorFirstEntryID {
-                findController.finishLoadOlderWithoutNewEntries()
+        .onChange(of: pane.historyLoading) { wasLoading, isLoading in
+            guard wasLoading, !isLoading, let intent = findController.continueIntent else { return }
+            let change = model.timelineChange(since: intent.baseVersion)
+            if change.reset || change.to.context != intent.context {
+                findController.cancelLoadOlderContinue()
+            } else if change.prepended.isEmpty {
+                findController.noteLoadOlderStatusCompleted(
+                    requestGeneration: intent.requestGeneration,
+                    currentChange: change
+                )
             }
         }
-        .onChange(of: rows.count) { _, nextCount in
-            guard perfMonitor.enabled else { return }
-            perfMonitor.updateCounts(rowCount: nextCount)
+        .onChange(of: pane.historyFailed) { _, failed in
+            if failed {
+                findController.cancelLoadOlderContinue()
+            }
+        }
+        .onChange(of: model.connected) { _, connected in
+            if !connected {
+                findController.cancelLoadOlderContinue()
+            }
         }
         .onDisappear {
             findController.cancelSearch()
+            findController.cancelLoadOlderContinue()
             perfMonitor.stop()
         }
     }

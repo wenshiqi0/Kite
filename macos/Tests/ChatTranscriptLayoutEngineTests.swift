@@ -127,8 +127,103 @@ final class ChatTranscriptLayoutEngineTests: XCTestCase {
         let duplicatePage = [call("t-tail-1", output: "dup"), item("dup-msg", .user, [.text(text: "Dup")])]
         allItems = duplicatePage + allItems
         XCTAssertTrue(timeline.apply(delta(rev, at: 0, removing: 0, items: duplicatePage)))
+        XCTAssertFalse(timeline.lastApplyUsedPrependFastPath)
+        XCTAssertTrue(timeline.lastChange.prepended.isEmpty)
         XCTAssertTrue(reference.apply(delta(rev, reset: true, items: allItems)))
         XCTAssertEqual(timeline.entries, reference.entries)
+    }
+
+    func testChatTimelineChangeSummaryVersionGenerationsWithinPageDuplicatesAndMerge() throws {
+        var timeline = ChatTimeline()
+        let initial = [
+            call("c"),
+            call("d"),
+            item("a-tail", .assistant, [.text(text: "Initial")])
+        ]
+        XCTAssertTrue(timeline.apply(delta(1, reset: true, items: initial), changingConversation: true))
+        let v1 = timeline.version
+        XCTAssertTrue(timeline.lastChange.reset)
+        XCTAssertFalse(timeline.lastChange.tailOnly)
+        XCTAssertTrue(timeline.lastChange.prepended.isEmpty)
+
+        // Empty edit is a no-op: version and unconsumed change stay intact.
+        XCTAssertTrue(timeline.apply(delta(2, at: 0, removing: 0, items: [])))
+        XCTAssertEqual(timeline.version, v1)
+
+        // Prepend [a, b] merges into leading work:c with 0 net added rows and exact prepended item->entry mapping.
+        let mergedPage = [call("a"), call("b")]
+        XCTAssertTrue(timeline.apply(delta(2, at: 0, removing: 0, items: mergedPage)))
+        let v2 = timeline.version
+        XCTAssertNotEqual(v2, v1)
+        XCTAssertTrue(timeline.lastApplyUsedPrependFastPath)
+        XCTAssertFalse(timeline.lastChange.reset)
+        XCTAssertFalse(timeline.lastChange.tailOnly)
+        XCTAssertEqual(timeline.lastChange.from, v1)
+        XCTAssertEqual(timeline.lastChange.to, v2)
+        XCTAssertEqual(timeline.lastChange.prepended, ["a": .work("c"), "b": .work("c")])
+        XCTAssertEqual(timeline.entries.map(\.id), [.work("c"), .message("a-tail")])
+
+        // Streaming replacement of trailing assistant message sets tailOnly = true.
+        XCTAssertTrue(timeline.apply(delta(3, at: 4, removing: 1, items: [
+            item("a-tail", .assistant, [.text(text: "Updated tail")])
+        ])))
+        let v3 = timeline.version
+        XCTAssertTrue(timeline.lastChange.tailOnly)
+        XCTAssertEqual(timeline.lastChange.from, v2)
+
+        // Merging v1 -> v3 combines prepend + tail edit: tailOnly becomes false, prepended map survives.
+        let mergedSinceV1 = timeline.changeSince(v1)
+        XCTAssertEqual(mergedSinceV1.from, v1)
+        XCTAssertEqual(mergedSinceV1.to, v3)
+        XCTAssertFalse(mergedSinceV1.reset)
+        XCTAssertFalse(mergedSinceV1.tailOnly)
+        XCTAssertEqual(mergedSinceV1.prepended, ["a": .work("c"), "b": .work("c")])
+
+        // Same-revision reset increments generation so callers never confuse it with an unchanged version.
+        XCTAssertTrue(timeline.apply(delta(3, reset: true, items: [
+            call("a"), call("b"), call("c"), call("d"),
+            item("a-tail", .assistant, [.text(text: "Reset same length")])
+        ])))
+        let v4 = timeline.version
+        XCTAssertEqual(v4.revision, v3.revision)
+        XCTAssertGreaterThan(v4.generation, v3.generation)
+        XCTAssertTrue(timeline.lastChange.reset)
+        XCTAssertFalse(timeline.lastChange.tailOnly)
+        XCTAssertTrue(timeline.lastChange.prepended.isEmpty)
+        XCTAssertTrue(timeline.changeSince(v1).reset)
+        XCTAssertTrue(timeline.changeSince(v1).prepended.isEmpty)
+
+        // Within-page duplicate IDs exit the prepend fast path and fall back cleanly to full rebuild.
+        var dupTimeline = ChatTimeline()
+        var dupReference = ChatTimeline()
+        let baseItems = [item("base-1", .user, [.text(text: "Base")])]
+        XCTAssertTrue(dupTimeline.apply(delta(1, reset: true, items: baseItems)))
+        XCTAssertTrue(dupReference.apply(delta(1, reset: true, items: baseItems)))
+
+        let intraPageDuplicate = [
+            item("dup-x", .user, [.text(text: "First dup")]),
+            item("dup-x", .assistant, [.text(text: "Second dup")])
+        ]
+        XCTAssertTrue(dupTimeline.apply(delta(2, at: 0, removing: 0, items: intraPageDuplicate)))
+        XCTAssertFalse(dupTimeline.lastApplyUsedPrependFastPath)
+        XCTAssertTrue(dupTimeline.lastChange.prepended.isEmpty)
+        XCTAssertTrue(dupReference.apply(delta(2, reset: true, items: intraPageDuplicate + baseItems)))
+        XCTAssertEqual(dupTimeline.entries, dupReference.entries)
+
+        // Invalid out-of-bounds edit leaves version and entries completely untouched.
+        let versionBeforeInvalid = dupTimeline.version
+        let entriesBeforeInvalid = dupTimeline.entries
+        XCTAssertFalse(dupTimeline.apply(ConversationDeltaInfo(
+            context: "fixture",
+            revision: 3,
+            reset: false,
+            edits: [
+                ConversationEditInfo(at: 0, remove: 1, items: [item("ok", .user, [.text(text: "ok")])]),
+                ConversationEditInfo(at: 99, remove: 1, items: [])
+            ]
+        )))
+        XCTAssertEqual(dupTimeline.version, versionBeforeInvalid)
+        XCTAssertEqual(dupTimeline.entries, entriesBeforeInvalid)
     }
 
     // MARK: - Content-Aware Row Height Estimator

@@ -14,23 +14,44 @@ struct ChatMarkdown: View, Equatable {
         if lhs.source == rhs.source {
             if lhs.streaming == rhs.streaming { return true }
             let normalized = normalizeChatMarkdown(lhs.source)
-            return effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming, normalized: normalized)
-                == effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming, normalized: normalized)
+            let lhsEffective = effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming, normalized: normalized)
+            let rhsEffective = effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming, normalized: normalized)
+            guard lhsEffective == rhsEffective else { return false }
+            if !lhs.streaming || !rhs.streaming {
+                ChatMarkdownDocument.promoteCachedIfPresent(
+                    effectiveSource: lhsEffective,
+                    rawDisplaySource: normalized,
+                    allowsAttachmentLinks: lhs.allowsAttachmentLinks
+                )
+            }
+            return true
         }
         return effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming)
             == effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming)
     }
 
     var body: some View {
+        EquatableView(content: prepareDrawing())
+    }
+
+    private func prepareDrawing() -> MarkdownDrawing {
         let rawDisplay = normalizeChatMarkdown(source)
-        EquatableView(content: MarkdownDrawing(
-            displaySource: effectiveChatMarkdownSource(source, streaming: streaming, normalized: rawDisplay),
+        let displaySource = effectiveChatMarkdownSource(source, streaming: streaming, normalized: rawDisplay)
+        if !streaming {
+            ChatMarkdownDocument.promoteCachedIfPresent(
+                effectiveSource: displaySource,
+                rawDisplaySource: rawDisplay,
+                allowsAttachmentLinks: allowsAttachmentLinks
+            )
+        }
+        return MarkdownDrawing(
+            displaySource: displaySource,
             rawDisplaySource: rawDisplay,
             streaming: streaming,
             allowsAttachmentLinks: allowsAttachmentLinks,
             expandedSpacing: expandedSpacing,
             inspect: inspect
-        ))
+        )
     }
 
     private struct MarkdownDrawing: View, Equatable {
@@ -600,124 +621,310 @@ extension String {
 }
 
 /// Compute the effective Markdown text rendered on screen so phase flips without visible text changes keep view identity.
+/// Uses the shared container/fence scanner and validates synthetic closing `**` strictly inside the trailing open paragraph.
 func effectiveChatMarkdownSource(_ source: String, streaming: Bool, normalized: String? = nil) -> String {
     let display = normalized ?? normalizeChatMarkdown(source)
-    guard streaming else { return display }
-    let start = display.range(of: "\n\n", options: .backwards)?.upperBound ?? display.startIndex
-    let paragraph = display[start...]
-    guard paragraph.hasPrefix("**"),
-          let first = paragraph.dropFirst(2).first, !first.isWhitespace,
-          !paragraph.dropFirst(2).contains("**") else {
+    guard streaming,
+          display.contains("**"),
+          let lastCharacter = display.last,
+          !lastCharacter.isWhitespace,
+          !lastCharacter.isNewline,
+          lastCharacter != "*",
+          lastCharacter != "\\" else {
         return display
     }
-    let split = ChatMarkdownBlockSplitter.split(display, streaming: true)
-    if let lastTail = split.openTailBlocks.last, case .fencedCodeBlock(closed: false) = lastTail.kind {
+
+    guard let openParagraph = trailingOpenParagraphText(in: display),
+          hasUnclosedTrailingStrongOpener(in: openParagraph) else {
         return display
     }
-    let tailText = split.openTail.isEmpty ? String(paragraph) : split.openTail
+
     let options = AttributedString.MarkdownParsingOptions(
         interpretedSyntax: .full, appliesSourcePositionAttributes: true
     )
-    guard let parsed = try? AttributedString(markdown: tailText, options: options),
-          parsed.runs.last?.presentationIntent?.components.last?.kind == .paragraph,
-          (try? AttributedString(markdown: tailText + "**", options: options)) != nil else {
+    guard let before = try? AttributedString(markdown: openParagraph, options: options),
+          let after = try? AttributedString(markdown: openParagraph + "**", options: options),
+          before.runs.last?.presentationIntent?.components.last?.kind == .paragraph,
+          after.runs.last?.presentationIntent?.components.last?.kind == .paragraph else {
+        return display
+    }
+
+    let beforeCount = before.characters.count
+    let afterCount = after.characters.count
+    guard beforeCount >= 2, afterCount == beforeCount - 2 else {
+        return display
+    }
+    guard strongCharacterCount(in: after) > strongCharacterCount(in: before) else {
         return display
     }
     return display + "**"
 }
 
-/// Match the Android display normalization for strong text ending in CJK punctuation.
-func normalizeChatMarkdown(_ source: String) -> String {
-    let punctuation = "。，！？：；、）》】」』”’"
-    guard source.contains("**"), source.contains(where: punctuation.contains) else { return source }
+private func trailingOpenParagraphText(in source: String) -> String? {
+    let utf8 = source.utf8
+    let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
+    guard !lines.isEmpty, lines.last?.hasNewline == false else { return nil }
 
-    let characters = Array(source)
-    var output = ""
+    var scanner = MarkdownContainerScanner()
+    var paragraphLines: [Substring] = []
+
+    for idx in lines.indices {
+        let line = lines[idx]
+        let nextRange = (idx + 1 < lines.count) ? lines[idx + 1].contentRange : nil
+        let result = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
+
+        if result.kind == .paragraph {
+            if result.containerChanged || paragraphLines.isEmpty {
+                paragraphLines = [source[result.innerStart..<line.contentEnd]]
+            } else {
+                paragraphLines.append(source[result.innerStart..<line.contentEnd])
+            }
+        } else {
+            paragraphLines.removeAll(keepingCapacity: true)
+        }
+    }
+
+    guard !paragraphLines.isEmpty, scanner.openFence == nil else { return nil }
+    return paragraphLines.joined(separator: "\n")
+}
+
+private func hasUnclosedTrailingStrongOpener(in paragraph: String) -> Bool {
+    let characters = Array(paragraph)
+    guard characters.count >= 3 else { return false }
+
     var index = 0
-    var lineStart = true
-    var opener: Int?
-    var inlineTicks = 0
-    var fence: (marker: Character, length: Int)?
+    var strongOpener: Int?
 
     while index < characters.count {
-        if lineStart {
-            var indentEnd = index
-            while indentEnd < characters.count, characters[indentEnd] == " " { indentEnd += 1 }
-            let indent = indentEnd - index
-            if indent < 4, indentEnd < characters.count {
-                let marker = characters[indentEnd]
-                if marker == "`" || marker == "~" {
-                    let length = characters[indentEnd...].prefix { $0 == marker }.count
-                    if length >= 3, fence == nil || (fence?.marker == marker && length >= (fence?.length ?? 0)) {
-                        fence = fence == nil ? (marker, length) : nil
-                        let end = characters[index...].firstIndex(where: \.isNewline).map { $0 + 1 } ?? characters.count
-                        output += String(characters[index..<end])
-                        index = end
-                        opener = nil
-                        inlineTicks = 0
-                        continue
-                    }
-                }
-            }
-            if fence != nil || indent >= 4 {
-                let end = characters[index...].firstIndex(where: \.isNewline).map { $0 + 1 } ?? characters.count
-                output += String(characters[index..<end])
-                index = end
-                opener = nil
-                continue
-            }
-            lineStart = false
-        }
-
         let character = characters[index]
         let next = index + 1
-        if character.isNewline {
-            lineStart = true
-            if next < characters.count, characters[next].isNewline { opener = nil }
-        } else if character == "\\", next < characters.count {
-            output += String(characters[index...next])
+
+        if character == "\\", next < characters.count {
             index = next + 1
             continue
-        } else if character == "`" {
-            let count = characters[index...].prefix { $0 == "`" }.count
-            if inlineTicks == 0 { inlineTicks = count }
-            else if inlineTicks == count { inlineTicks = 0 }
-            output += String(characters[index..<(index + count)])
-            index += count
+        }
+
+        if character == "`" {
+            let tickCount = characters[index...].prefix { $0 == "`" }.count
+            var scan = index + tickCount
+            var matchedClose: Int?
+            while scan < characters.count {
+                if characters[scan] == "`" {
+                    let closeCount = characters[scan...].prefix { $0 == "`" }.count
+                    if closeCount == tickCount {
+                        matchedClose = scan + closeCount
+                        break
+                    }
+                    scan += closeCount
+                } else {
+                    scan += 1
+                }
+            }
+            guard let end = matchedClose else {
+                // Unclosed backtick run in the open paragraph: do not append synthetic closing `**`.
+                return false
+            }
+            index = end
             continue
-        } else if inlineTicks == 0,
-                  character == "<" || (character == "]" && next < characters.count && characters[next] == "("),
-                  let end = characters[next...].firstIndex(of: character == "<" ? ">" : ")") {
-            output += String(characters[index...end])
-            index = end + 1
+        }
+
+        if character == "]" && next < characters.count && characters[next] == "(" {
+            var scan = next + 1
+            var depth = 1
+            var closed = false
+            while scan < characters.count {
+                if characters[scan] == "\\", scan + 1 < characters.count {
+                    scan += 2
+                    continue
+                }
+                if characters[scan] == "(" {
+                    depth += 1
+                } else if characters[scan] == ")" {
+                    depth -= 1
+                    if depth == 0 {
+                        closed = true
+                        scan += 1
+                        break
+                    }
+                }
+                scan += 1
+            }
+            guard closed else { return false }
+            index = scan
             continue
-        } else if inlineTicks == 0, character == "*" {
+        }
+
+        if character == "<" {
+            if let close = characters[next...].firstIndex(of: ">") {
+                let inside = characters[next..<close]
+                if !inside.contains(where: { $0.isWhitespace || $0.isNewline || $0 == "<" }) {
+                    index = close + 1
+                    continue
+                }
+            }
+        }
+
+        if character == "*" {
             let count = characters[index...].prefix { $0 == "*" }.count
             let end = index + count
-            output += String(characters[index..<end])
             if count == 2 {
-                let before = index > 0 ? characters[index - 1] : nil
-                let after = end < characters.count ? characters[end] : nil
-                if let opening = opener, let before, let after, punctuation.contains(before),
-                   after.isLetter || after.isNumber,
-                   characters[(opening + 2)..<index].contains(where: { character in
-                       character.unicodeScalars.contains { (0x3400...0x9fff).contains($0.value) }
-                   }) {
-                    output += " "
-                    opener = nil
-                } else if opener != nil, let before, !before.isWhitespace,
-                          after == nil || after?.isWhitespace == true || !punctuation.contains(before) ||
-                              after.map(punctuation.contains) == true {
-                    opener = nil
-                } else if after?.isWhitespace == false {
-                    opener = index
+                let before: Character? = index > 0 ? characters[index - 1] : nil
+                let after: Character? = end < characters.count ? characters[end] : nil
+                if strongOpener == nil {
+                    if let after, !after.isWhitespace, !after.isNewline {
+                        strongOpener = index
+                    }
+                } else if let before, !before.isWhitespace, !before.isNewline {
+                    strongOpener = nil
+                } else if let after, !after.isWhitespace, !after.isNewline {
+                    strongOpener = index
                 }
             }
             index = end
             continue
         }
-        output.append(character)
+
         index = next
     }
+
+    guard let opener = strongOpener, opener + 2 < characters.count else { return false }
+    let trailing = characters[(opener + 2)...]
+    guard trailing.contains(where: { !$0.isWhitespace && !$0.isNewline }) else { return false }
+    guard let last = characters.last, !last.isWhitespace, !last.isNewline, last != "*" else { return false }
+
+    // Reject odd number of trailing backslashes, which would escape our synthetic `*`.
+    var trailingBackslashes = 0
+    var backIndex = characters.count - 1
+    while backIndex >= 0 && characters[backIndex] == "\\" {
+        trailingBackslashes += 1
+        if backIndex == 0 { break }
+        backIndex -= 1
+    }
+    return (trailingBackslashes & 1) == 0
+}
+
+private func strongCharacterCount(in attributed: AttributedString) -> Int {
+    attributed.runs.reduce(into: 0) { count, run in
+        if run.inlinePresentationIntent?.contains(.stronglyEmphasized) == true {
+            count += attributed[run.range].characters.count
+        }
+    }
+}
+
+/// Match the Android display normalization for strong text ending in CJK punctuation.
+/// Shares `MarkdownContainerScanner` so fenced/indented code inside lists or blockquotes stays literal.
+func normalizeChatMarkdown(_ source: String) -> String {
+    let punctuation = "。，！？：；、）》】」』”’"
+    guard source.contains("**"), source.contains(where: punctuation.contains) else { return source }
+
+    let utf8 = source.utf8
+    let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
+    var scanner = MarkdownContainerScanner()
+    var output = ""
+    output.reserveCapacity(source.utf8.count + 16)
+
+    var strongOpen = false
+    var strongHasCJK = false
+    var inlineTicks = 0
+
+    for idx in lines.indices {
+        let line = lines[idx]
+        let nextRange = (idx + 1 < lines.count) ? lines[idx + 1].contentRange : nil
+        let result = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
+
+        if result.isCode {
+            output.append(contentsOf: source[line.start..<line.end])
+            strongOpen = false
+            strongHasCJK = false
+            inlineTicks = 0
+            continue
+        }
+
+        if result.kind == .blank {
+            output.append(contentsOf: source[line.start..<line.end])
+            strongOpen = false
+            strongHasCJK = false
+            inlineTicks = 0
+            continue
+        }
+
+        if result.containerChanged || result.kind != .paragraph {
+            strongOpen = false
+            strongHasCJK = false
+            inlineTicks = 0
+        }
+
+        // Preserve leading container markers and indentation verbatim.
+        output.append(contentsOf: source[line.start..<result.innerStart])
+
+        let characters = Array(source[result.innerStart..<line.contentEnd])
+        var index = 0
+        while index < characters.count {
+            let character = characters[index]
+            let next = index + 1
+            if character == "\\", next < characters.count {
+                if strongOpen, characters[next].unicodeScalars.contains(where: { (0x3400...0x9fff).contains($0.value) }) {
+                    strongHasCJK = true
+                }
+                output += String(characters[index...next])
+                index = next + 1
+                continue
+            } else if character == "`" {
+                let count = characters[index...].prefix { $0 == "`" }.count
+                if inlineTicks == 0 { inlineTicks = count }
+                else if inlineTicks == count { inlineTicks = 0 }
+                output += String(characters[index..<(index + count)])
+                index += count
+                continue
+            } else if inlineTicks == 0,
+                      character == "<" || (character == "]" && next < characters.count && characters[next] == "("),
+                      let end = characters[next...].firstIndex(of: character == "<" ? ">" : ")") {
+                output += String(characters[index...end])
+                index = end + 1
+                continue
+            } else if inlineTicks == 0, character == "*" {
+                let count = characters[index...].prefix { $0 == "*" }.count
+                let end = index + count
+                output += String(characters[index..<end])
+                if count == 2 {
+                    let before = index > 0 ? characters[index - 1] : nil
+                    let after = end < characters.count ? characters[end] : nil
+                    if strongOpen, let before, let after, punctuation.contains(before),
+                       after.isLetter || after.isNumber,
+                       strongHasCJK {
+                        output += " "
+                        strongOpen = false
+                        strongHasCJK = false
+                    } else if strongOpen, let before, !before.isWhitespace,
+                              after == nil || after?.isWhitespace == true || !punctuation.contains(before) ||
+                                  after.map(punctuation.contains) == true {
+                        strongOpen = false
+                        strongHasCJK = false
+                    } else if after?.isWhitespace == false {
+                        strongOpen = true
+                        strongHasCJK = false
+                    }
+                }
+                index = end
+                continue
+            }
+            if strongOpen, inlineTicks == 0,
+               character.unicodeScalars.contains(where: { (0x3400...0x9fff).contains($0.value) }) {
+                strongHasCJK = true
+            }
+            output.append(character)
+            index = next
+        }
+
+        // Preserve exact original newline sequence (\n, \r\n, or \r).
+        output.append(contentsOf: source[line.contentEnd..<line.end])
+
+        if result.kind != .paragraph {
+            strongOpen = false
+            strongHasCJK = false
+            inlineTicks = 0
+        }
+    }
+
     return output
 }
