@@ -340,15 +340,38 @@ internal suspend fun runBoundedPrewarm(
             scannedChars >= budget.maxScannedChars ||
             scannedBlocks >= budget.maxScannedBlocks
 
+    // Scans `text` char-by-char strictly within `maxScannedChars`, charging every inspected char
+    // immediately. Returns `true` if blank, `false` if non-blank, or `null` if scan char budget
+    // was exhausted mid-scan.
+    fun isBlankBounded(text: String): Boolean? {
+        if (text.isEmpty()) return true
+        val remaining = budget.maxScannedChars - scannedChars
+        var idx = 0
+        while (idx < text.length) {
+            if (idx >= remaining) {
+                scannedChars = budget.maxScannedChars
+                return null
+            }
+            val c = text[idx]
+            idx++
+            if (!c.isWhitespace()) {
+                scannedChars += idx
+                return false
+            }
+        }
+        scannedChars += idx
+        return true
+    }
+
     // Bounded attachment classification: checks and charges `mime.length + name.length` against
     // `maxScannedChars` BEFORE invoking `isInlineFile` / `attachmentPreviewKind`.
     // Returns `true` for inline file, `false` for non-inline media, or `null` if scan budget exceeded.
     fun classifyInlineAttachmentBounded(block: BlockInfo.Attachment): Boolean? {
-        val metaCost = block.file.mime.length + block.file.name.length
-        if (metaCost > budget.maxScannedChars - scannedChars) {
+        val metaCost = block.file.mime.length.toLong() + block.file.name.length.toLong()
+        if (metaCost > (budget.maxScannedChars - scannedChars).toLong()) {
             return null
         }
-        scannedChars += metaCost
+        scannedChars += metaCost.toInt()
         return isInlineFile(block.file)
     }
 
@@ -398,8 +421,8 @@ internal suspend fun runBoundedPrewarm(
                     continue
                 }
                 BoundedGlobalInstructionsCheck.NOT_GLOBAL -> {
-                    // Charge any non-trivial leading whitespace / multi-block header probe work.
-                    if (globalResult.charsInspected > 64) {
+                    // Charge all characters inspected during header/envelope probing.
+                    if (globalResult.charsInspected > 0) {
                         scannedChars = minOf(budget.maxScannedChars, scannedChars + globalResult.charsInspected)
                     }
                     if (globalResult.blocksInspected > 1) {
@@ -443,42 +466,49 @@ internal suspend fun runBoundedPrewarm(
                             break
                         }
                         if (next is BlockInfo.Text) {
-                            val remainingScanChars = budget.maxScannedChars - scannedChars
-                            if (next.text.length > remainingScanChars) {
-                                break@outer
-                            }
-                            if (next.text.isBlank()) {
-                                var look = blockIdx
-                                var lookBlocks = 0
-                                var lookChars = 0
-                                var foundNextMedia = false
-                                while (look < blocks.size) {
-                                    val candidate = blocks[look]
-                                    if (candidate is BlockInfo.Text) {
-                                        if (scannedBlocks + lookBlocks >= budget.maxScannedBlocks ||
-                                            candidate.text.length > remainingScanChars - lookChars
-                                        ) {
-                                            break@outer
-                                        }
-                                        if (!candidate.text.isBlank()) break
-                                        lookBlocks++
-                                        lookChars += candidate.text.length
-                                        look++
-                                    } else {
-                                        if (candidate is BlockInfo.Attachment) {
-                                            val candidateInline = classifyInlineAttachmentBounded(candidate) ?: break@outer
-                                            if (!candidateInline) {
-                                                foundNextMedia = true
-                                            }
-                                        }
+                            var look = blockIdx
+                            var anyBlank = false
+                            var foundNextMedia = false
+                            while (look < blocks.size) {
+                                val candidate = blocks[look]
+                                if (candidate is BlockInfo.Text) {
+                                    if (scannedBlocks >= budget.maxScannedBlocks) {
+                                        break@outer
+                                    }
+                                    scannedBlocks++
+                                    val blank = isBlankBounded(candidate.text) ?: break@outer
+                                    if (!blank) {
                                         break
                                     }
+                                    anyBlank = true
+                                    look++
+                                } else {
+                                    if (anyBlank && candidate is BlockInfo.Attachment) {
+                                        val candidateInline = classifyInlineAttachmentBounded(candidate) ?: break@outer
+                                        if (!candidateInline) {
+                                            foundNextMedia = true
+                                        }
+                                    }
+                                    break
                                 }
-                                if (foundNextMedia) {
-                                    scannedBlocks += lookBlocks
-                                    scannedChars += lookChars
+                            }
+                            if (foundNextMedia) {
+                                // `blocks[look]` was already classified as non-inline media; consume
+                                // it immediately without re-classifying on the next loop iteration.
+                                if (scannedBlocks >= budget.maxScannedBlocks) {
+                                    break@outer
+                                }
+                                scannedBlocks++
+                                blockIdx = look + 1
+                                continue
+                            }
+                            // Blank text blocks NOT followed by an inline attachment would only
+                            // produce standalone blank runs anyway; advance past them now so they
+                            // are never scanned a second time.
+                            if (anyBlank) {
+                                val trailing = blocks.getOrNull(look)
+                                if (trailing == null || trailing !is BlockInfo.Attachment) {
                                     blockIdx = look
-                                    continue
                                 }
                             }
                         }
@@ -575,22 +605,27 @@ internal suspend fun runBoundedPrewarm(
                 scannedChars = budget.maxScannedChars
                 break@outer
             }
+            scannedChars += markdown.length
             if (markdown.length > remainingWarmChars) {
-                scannedChars += markdown.length
                 skippedOversizedRuns++
                 continue
             }
             if (markdown.isBlank()) {
-                scannedChars += markdown.length
                 continue
             }
             if (!seenRaw.add(markdown to hasAttachments)) {
-                scannedChars += markdown.length
                 continue
             }
 
             val key = buildKey(markdown, hasAttachments)
-            scannedChars += key.effective.length
+            val normalizedLen = maxOf(key.raw.length, key.effective.length)
+            val expansion = (normalizedLen - markdown.length).coerceAtLeast(0)
+            if (expansion > budget.maxScannedChars - scannedChars) {
+                scannedChars = budget.maxScannedChars
+                skippedOversizedRuns++
+                break@outer
+            }
+            scannedChars += expansion
 
             if (!seenKeys.add(key)) continue
             if (key.effective.length > remainingWarmChars) {

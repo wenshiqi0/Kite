@@ -707,6 +707,84 @@ class MarkdownDocumentCacheTest {
         assertTrue("Giant attachment metadata must stop early at scan char budget: $giantMetaOutcome", giantMetaOutcome.scannedRuns <= 2)
         assertTrue(giantMetaOutcome.scannedChars <= MAX_PREWARM_SCANNED_CHARS)
         assertEquals(0, giantMetaOutcome.warmedRuns)
+
+        // 13. B-7 R4: Trailing blank text after non-inline media MUST be charged immediately during
+        //     lookahead so 32 items of [a.png, Text(" ".repeat(200_000))] stop at `maxScannedChars`
+        //     instead of scanning 6.4M chars uncharged.
+        val mediaTrailingBlankItems = List(32) { idx ->
+            ItemInfo(
+                id = "media-blank-$idx",
+                role = ItemRole.ASSISTANT,
+                blocks = listOf(
+                    BlockInfo.Attachment(AttachmentInfo("img-$idx", "a.png", "image/png", 10uL, false)),
+                    BlockInfo.Text(" ".repeat(200_000)),
+                ),
+                intermediate = false,
+                origin = null,
+            )
+        }
+        val mediaBlankOutcome = runBoundedPrewarm(
+            items = mediaTrailingBlankItems,
+            buildKey = { markdown, allowAttachments -> MarkdownKey(markdown, markdown, allowAttachments) },
+            prewarmKey = { true },
+        )
+        assertTrue("Trailing blank lookahead must stop by item 2: $mediaBlankOutcome", mediaBlankOutcome.scannedRuns <= 2)
+        assertEquals(MAX_PREWARM_SCANNED_CHARS, mediaBlankOutcome.scannedChars)
+        assertEquals(0, mediaBlankOutcome.warmedRuns)
+
+        // 14. B-7 R4: Media lookahead followed by a second giant-metadata media attachment must share
+        //     the SAME remaining scan char budget (200k blank + 100k metadata > 256k -> stop before
+        //     classifying the second attachment and keep scannedChars <= maxScannedChars).
+        val mediaBlankGiantItem = ItemInfo(
+            id = "media-blank-giant",
+            role = ItemRole.ASSISTANT,
+            blocks = listOf(
+                BlockInfo.Attachment(AttachmentInfo("img-0", "a.png", "image/png", 10uL, false)),
+                BlockInfo.Text(" ".repeat(200_000)),
+                BlockInfo.Attachment(AttachmentInfo("img-1", "n".repeat(100_000) + ".png", "image/png", 10uL, false)),
+            ),
+            intermediate = false,
+            origin = null,
+        )
+        val mediaBlankGiantOutcome = runBoundedPrewarm(
+            items = listOf(mediaBlankGiantItem),
+            buildKey = { markdown, allowAttachments -> MarkdownKey(markdown, markdown, allowAttachments) },
+            prewarmKey = { true },
+        )
+        assertTrue(
+            "Combined blank lookahead + attachment metadata must not exceed maxScannedChars: $mediaBlankGiantOutcome",
+            mediaBlankGiantOutcome.scannedChars <= MAX_PREWARM_SCANNED_CHARS,
+        )
+        assertTrue(mediaBlankGiantOutcome.scannedChars >= 200_014)
+        assertEquals(0, mediaBlankGiantOutcome.warmedRuns)
+
+        // 15. B-7 R4: Normalization expansion (`**中文。**x` 8 -> 9 chars) must also respect remaining
+        //     `maxScannedChars` budget (two 127,996-char blanks leave 8 chars -> expansion to 9 must
+        //     stop without exceeding maxScannedChars or warming the run).
+        val normExpansionItems = listOf(
+            textItem("blank-a", " ".repeat(127_996)),
+            textItem("blank-b", " ".repeat(127_996)),
+            textItem("cjk-expand", "**中文。**x"),
+        )
+        val normExpansionPrewarms = AtomicInteger(0)
+        val normExpansionOutcome = runBoundedPrewarm(
+            items = normExpansionItems,
+            buildKey = { markdown, allowAttachments ->
+                val raw = normalizeCjkStrong(markdown)
+                MarkdownKey(raw = raw, effective = raw, allowAttachments = allowAttachments)
+            },
+            prewarmKey = {
+                normExpansionPrewarms.incrementAndGet()
+                true
+            },
+        )
+        assertEquals(0, normExpansionPrewarms.get())
+        assertEquals(0, normExpansionOutcome.warmedRuns)
+        assertEquals(1, normExpansionOutcome.skippedOversizedRuns)
+        assertTrue(
+            "Normalization expansion must never push scannedChars above maxScannedChars: $normExpansionOutcome",
+            normExpansionOutcome.scannedChars <= MAX_PREWARM_SCANNED_CHARS,
+        )
     }
 
     // --- Helpers -------------------------------------------------------------

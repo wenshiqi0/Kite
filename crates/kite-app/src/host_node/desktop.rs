@@ -415,21 +415,30 @@ fn open_private_lock_file(path: &Path, uid: u32) -> Result<File> {
     Ok(file)
 }
 
-async fn acquire_file_lock(path: &Path, uid: u32, timeout: Duration) -> Result<FileLockGuard> {
+async fn acquire_file_lock_until(
+    path: &Path,
+    uid: u32,
+    deadline: Instant,
+) -> Result<FileLockGuard> {
     let file = open_private_lock_file(path, uid)?;
-    let deadline = Instant::now() + timeout;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(FileLockGuard(file)),
             Err(fs::TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return Err(Error::Remote("desktop: desktop_busy".into()));
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(busy_error());
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                let remaining = deadline.saturating_duration_since(now);
+                tokio::time::sleep(remaining.min(Duration::from_millis(20))).await;
             }
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
     }
+}
+
+async fn acquire_file_lock(path: &Path, uid: u32, timeout: Duration) -> Result<FileLockGuard> {
+    acquire_file_lock_until(path, uid, Instant::now() + timeout).await
 }
 
 fn try_acquire_file_lock(path: &Path, uid: u32) -> Result<Option<FileLockGuard>> {
@@ -553,15 +562,67 @@ fn locked_error(holder: &str, expires_in_ms: u64) -> Error {
     ))
 }
 
-async fn inspect_lock_status(node_dir: &Path, display: &str) -> Value {
+fn busy_error() -> Error {
+    Error::Remote(
+        "desktop: desktop_busy (another desktop action is in progress; wait and retry)".into(),
+    )
+}
+
+fn invalid_token_error() -> Error {
+    Error::Remote(
+        "desktop: desktop_lock_invalid (lease expired or released; call lock without lock_token)"
+            .into(),
+    )
+}
+
+fn mismatch_error(holder: &str, expires_in_ms: u64) -> Error {
+    Error::Remote(format!(
+        "desktop: desktop_lock_mismatch (held by {holder}, expires in {expires_in_ms}ms)"
+    ))
+}
+
+fn contention_error_on_timeout(
+    paths: &DisplayLockPaths,
+    uid: u32,
+    lock_token: Option<&str>,
+) -> Error {
+    match try_acquire_file_lock(&paths.meta_lock, uid) {
+        Ok(Some(_meta)) => {
+            let now = now_ms_u64();
+            match read_active_lease(&paths.lease_file, uid, now) {
+                Ok(Some(lease)) => {
+                    let remaining = lease.expires_ms.saturating_sub(now);
+                    match lock_token {
+                        Some(tok) if constant_time_eq(&lease.token, tok) => busy_error(),
+                        Some(_) => mismatch_error(&lease.holder, remaining),
+                        None => locked_error(&lease.holder, remaining),
+                    }
+                }
+                Ok(None) => {
+                    if lock_token.is_some() {
+                        invalid_token_error()
+                    } else {
+                        busy_error()
+                    }
+                }
+                Err(err) => err,
+            }
+        }
+        Ok(None) => busy_error(),
+        Err(err) => err,
+    }
+}
+
+fn inspect_lock_status(node_dir: &Path, display: &str) -> Value {
     let paths = display_lock_paths(node_dir, display);
     let uid = match ensure_private_lock_dir(&paths.dir) {
         Ok(uid) => uid,
         Err(_) => return json!({"locked": false, "error": "desktop_lock_dir_not_private"}),
     };
-    let _meta = match acquire_file_lock(&paths.meta_lock, uid, Duration::from_secs(2)).await {
-        Ok(guard) => guard,
-        Err(_) => return json!({"locked": true, "busy": true}),
+    let _meta = match try_acquire_file_lock(&paths.meta_lock, uid) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return json!({"locked": true, "busy": true}),
+        Err(_) => return json!({"locked": false, "error": "desktop_lock_file_invalid"}),
     };
     let now = now_ms_u64();
     match read_active_lease(&paths.lease_file, uid, now) {
@@ -592,23 +653,93 @@ async fn acquire_desktop_lease(
     let deadline = started + Duration::from_millis(wait_ms);
 
     loop {
-        let Some(_exec) = try_acquire_file_lock(&paths.exec_lock, uid)? else {
-            if Instant::now() >= deadline {
-                return Err(Error::Remote(
-                    "desktop: desktop_busy (another desktop action is in progress; wait and retry)"
-                        .into(),
-                ));
+        // Step 1: Pre-check lease state under meta.lock (bounded by remaining wait_ms) BEFORE
+        // contending on exec.lock:
+        // - Explicit renewal (`Some(tok)`) fails closed immediately if missing/expired or mismatched;
+        //   it NEVER waits for a foreign holder to release and NEVER mints a new lease.
+        // - New acquisition (`None`) sees an active foreign lease immediately (even while that owner
+        //   also holds exec.lock) so timeout reports `desktop_locked` with holder/remaining TTL.
+        let pre_blocked = {
+            let _meta = acquire_file_lock_until(&paths.meta_lock, uid, deadline).await?;
+            let now = now_ms_u64();
+            match (lock_token, read_active_lease(&paths.lease_file, uid, now)?) {
+                (Some(tok), Some(existing)) => {
+                    if !constant_time_eq(&existing.token, tok) {
+                        return Err(mismatch_error(
+                            &existing.holder,
+                            existing.expires_ms.saturating_sub(now),
+                        ));
+                    }
+                    None
+                }
+                (Some(_), None) => {
+                    return Err(invalid_token_error());
+                }
+                (None, Some(existing)) => {
+                    Some((existing.holder, existing.expires_ms.saturating_sub(now)))
+                }
+                (None, None) => None,
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+        };
+
+        if let Some((active_holder, expires_in_ms)) = pre_blocked {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(locked_error(&active_holder, expires_in_ms));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let step = Duration::from_millis(expires_in_ms.clamp(20, 100)).min(remaining);
+            tokio::time::sleep(step).await;
+            continue;
+        }
+
+        // Step 2: Acquire exec.lock so lease transition does not race with an in-flight action.
+        let Some(_exec) = try_acquire_file_lock(&paths.exec_lock, uid)? else {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(contention_error_on_timeout(&paths, uid, lock_token));
+            }
+            let remaining = deadline.saturating_duration_since(now);
             tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
             continue;
         };
 
+        // Step 3: Re-verify and commit under strict exec.lock -> meta.lock order (zero TOCTOU).
         let held_info = {
-            let _meta = acquire_file_lock(&paths.meta_lock, uid, META_LOCK_TIMEOUT).await?;
+            let _meta = acquire_file_lock_until(&paths.meta_lock, uid, deadline).await?;
             let now = now_ms_u64();
-            match read_active_lease(&paths.lease_file, uid, now)? {
-                None => {
+            match (lock_token, read_active_lease(&paths.lease_file, uid, now)?) {
+                (Some(tok), Some(mut existing)) => {
+                    if !constant_time_eq(&existing.token, tok) {
+                        return Err(mismatch_error(
+                            &existing.holder,
+                            existing.expires_ms.saturating_sub(now),
+                        ));
+                    }
+                    let effective_ttl = ttl_ms.unwrap_or(existing.ttl_ms);
+                    existing.updated_ms = now;
+                    existing.ttl_ms = effective_ttl;
+                    existing.expires_ms = now.saturating_add(effective_ttl);
+                    if let Some(next_holder) = holder {
+                        existing.holder = next_holder.to_string();
+                    }
+                    atomic_write_lease(&paths.lease_file, &existing)?;
+                    return Ok(json!({
+                        "locked": true,
+                        "renewed": true,
+                        "display": existing.display,
+                        "token": existing.token,
+                        "holder": existing.holder,
+                        "acquired_ms": existing.acquired_ms,
+                        "expires_ms": existing.expires_ms,
+                        "ttl_ms": existing.ttl_ms,
+                        "waited_ms": started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    }));
+                }
+                (Some(_), None) => {
+                    return Err(invalid_token_error());
+                }
+                (None, None) => {
                     let effective_ttl = ttl_ms.unwrap_or(DEFAULT_LOCK_TTL_MS);
                     let lease = DesktopLease {
                         version: 1,
@@ -633,28 +764,7 @@ async fn acquire_desktop_lease(
                         "waited_ms": started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                     }));
                 }
-                Some(mut existing) => {
-                    if lock_token.is_some_and(|tok| constant_time_eq(&existing.token, tok)) {
-                        let effective_ttl = ttl_ms.unwrap_or(existing.ttl_ms);
-                        existing.updated_ms = now;
-                        existing.ttl_ms = effective_ttl;
-                        existing.expires_ms = now.saturating_add(effective_ttl);
-                        if let Some(next_holder) = holder {
-                            existing.holder = next_holder.to_string();
-                        }
-                        atomic_write_lease(&paths.lease_file, &existing)?;
-                        return Ok(json!({
-                            "locked": true,
-                            "renewed": true,
-                            "display": existing.display,
-                            "token": existing.token,
-                            "holder": existing.holder,
-                            "acquired_ms": existing.acquired_ms,
-                            "expires_ms": existing.expires_ms,
-                            "ttl_ms": existing.ttl_ms,
-                            "waited_ms": started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                        }));
-                    }
+                (None, Some(existing)) => {
                     (existing.holder, existing.expires_ms.saturating_sub(now))
                 }
             }
@@ -662,10 +772,11 @@ async fn acquire_desktop_lease(
         // Drop exec lock before waiting so the active holder can run actions and unlock.
         drop(_exec);
 
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(locked_error(&held_info.0, held_info.1));
         }
-        let remaining_deadline = deadline.saturating_duration_since(Instant::now());
+        let remaining_deadline = deadline.saturating_duration_since(now);
         let step = Duration::from_millis(held_info.1.clamp(20, 100)).min(remaining_deadline);
         tokio::time::sleep(step).await;
     }
@@ -677,15 +788,12 @@ async fn release_desktop_lease(node_dir: &Path, display: &str, lock_token: &str)
     let _meta = acquire_file_lock(&paths.meta_lock, uid, META_LOCK_TIMEOUT).await?;
     let now = now_ms_u64();
     match read_active_lease(&paths.lease_file, uid, now)? {
-        None => Ok(json!({
-            "locked": false,
-            "released": false,
-            "display": paths.display,
-        })),
+        None => Err(invalid_token_error()),
         Some(existing) => {
             if !constant_time_eq(&existing.token, lock_token) {
-                return Err(Error::Remote(
-                    "desktop: desktop_lock_mismatch (held by another owner)".into(),
+                return Err(mismatch_error(
+                    &existing.holder,
+                    existing.expires_ms.saturating_sub(now),
                 ));
             }
             let _ = fs::remove_file(&paths.lease_file);
@@ -737,12 +845,12 @@ async fn acquire_action_lock(
     loop {
         // Fast check without grabbing exec_lock if a foreign lease is clearly active.
         let pre_blocked = {
-            let _meta = acquire_file_lock(&paths.meta_lock, uid, META_LOCK_TIMEOUT).await?;
+            let _meta = acquire_file_lock_until(&paths.meta_lock, uid, deadline).await?;
             let now = now_ms_u64();
             match (lock_token, read_active_lease(&paths.lease_file, uid, now)?) {
                 (Some(tok), Some(existing)) => {
                     if !constant_time_eq(&existing.token, tok) {
-                        return Err(locked_error(
+                        return Err(mismatch_error(
                             &existing.holder,
                             existing.expires_ms.saturating_sub(now),
                         ));
@@ -750,10 +858,7 @@ async fn acquire_action_lock(
                     None
                 }
                 (Some(_), None) => {
-                    return Err(Error::Remote(
-                        "desktop: desktop_lock_invalid (lease expired or released; call lock again)"
-                            .into(),
-                    ));
+                    return Err(invalid_token_error());
                 }
                 (None, Some(existing)) => {
                     Some((existing.holder, existing.expires_ms.saturating_sub(now)))
@@ -763,35 +868,34 @@ async fn acquire_action_lock(
         };
 
         if let Some((holder, expires_in_ms)) = pre_blocked {
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(locked_error(&holder, expires_in_ms));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(now);
             let step = Duration::from_millis(expires_in_ms.clamp(20, 100)).min(remaining);
             tokio::time::sleep(step).await;
             continue;
         }
 
         let Some(exec) = try_acquire_file_lock(&paths.exec_lock, uid)? else {
-            if Instant::now() >= deadline {
-                return Err(Error::Remote(
-                    "desktop: desktop_busy (another desktop action is in progress; wait and retry)"
-                        .into(),
-                ));
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(contention_error_on_timeout(&paths, uid, lock_token));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(now);
             tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
             continue;
         };
 
         // Re-verify lease while holding exec_lock (strict exec_lock -> meta_lock order, zero TOCTOU).
         let recheck = {
-            let _meta = acquire_file_lock(&paths.meta_lock, uid, META_LOCK_TIMEOUT).await?;
+            let _meta = acquire_file_lock_until(&paths.meta_lock, uid, deadline).await?;
             let now = now_ms_u64();
             match (lock_token, read_active_lease(&paths.lease_file, uid, now)?) {
                 (Some(tok), Some(mut existing)) => {
                     if !constant_time_eq(&existing.token, tok) {
-                        return Err(locked_error(
+                        return Err(mismatch_error(
                             &existing.holder,
                             existing.expires_ms.saturating_sub(now),
                         ));
@@ -802,10 +906,7 @@ async fn acquire_action_lock(
                     None
                 }
                 (Some(_), None) => {
-                    return Err(Error::Remote(
-                        "desktop: desktop_lock_invalid (lease expired or released; call lock again)"
-                            .into(),
-                    ));
+                    return Err(invalid_token_error());
                 }
                 (None, Some(existing)) => {
                     Some((existing.holder, existing.expires_ms.saturating_sub(now)))
@@ -816,10 +917,11 @@ async fn acquire_action_lock(
 
         if let Some((holder, expires_in_ms)) = recheck {
             drop(exec);
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(locked_error(&holder, expires_in_ms));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(now);
             let step = Duration::from_millis(expires_in_ms.clamp(20, 100)).min(remaining);
             tokio::time::sleep(step).await;
             continue;
@@ -977,7 +1079,7 @@ pub async fn execute(config: &Config, request: Request) -> Result<Value> {
     if matches!(request, Request::Status)
         && let Some(obj) = result.as_object_mut()
     {
-        obj.insert("lock".into(), inspect_lock_status(node_dir, display).await);
+        obj.insert("lock".into(), inspect_lock_status(node_dir, display));
     }
     Ok(result)
 }
@@ -1536,7 +1638,7 @@ mod tests {
         let token_a = lock_a["token"].as_str().unwrap().to_string();
         assert_eq!(token_a.len(), 32);
 
-        let status = inspect_lock_status(node_dir, ":10.0").await;
+        let status = inspect_lock_status(node_dir, ":10.0");
         assert_eq!(status["locked"], true);
         assert_eq!(status["holder"], "agent-a");
         assert!(
@@ -1553,20 +1655,32 @@ mod tests {
 
         // 3. Mismatched unlock fails closed and preserves Agent A's lock.
         let wrong_tok = "b".repeat(32);
+        let mismatch_unlock = release_desktop_lease(node_dir, ":10", &wrong_tok)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         assert!(
-            release_desktop_lease(node_dir, ":10", &wrong_tok)
-                .await
-                .is_err()
+            mismatch_unlock.contains("desktop_lock_mismatch"),
+            "unexpected unlock mismatch error: {mismatch_unlock}"
         );
-        assert_eq!(inspect_lock_status(node_dir, ":10").await["locked"], true);
+        assert_eq!(inspect_lock_status(node_dir, ":10")["locked"], true);
 
         // 4. Stale/mismatched token on action fails closed immediately without waiting.
+        let action_start = Instant::now();
         let err = acquire_action_lock(node_dir, ":10", Some(&wrong_tok), 2_000)
             .await
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("desktop_locked"), "unexpected error: {err}");
+        assert!(
+            err.contains("desktop_lock_mismatch") && err.contains("agent-a"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            action_start.elapsed() < Duration::from_millis(500),
+            "mismatched action token must fail immediately without waiting"
+        );
 
         // 5. Agent B waiting for `:10.0` (canonicalized to `:10`) times out with holder details when wait=120ms.
         let timeout_err =
@@ -1612,7 +1726,7 @@ mod tests {
         assert_eq!(renewed["renewed"], true);
         assert_eq!(renewed["token"], token_b);
 
-        // 8. Releasing Agent B unlocks cleanly; old token fails closed with desktop_lock_invalid.
+        // 8. Releasing Agent B unlocks cleanly; old token fails closed on action, renewal, and second unlock.
         assert_eq!(
             release_desktop_lease(node_dir, ":10", &token_b)
                 .await
@@ -1628,6 +1742,262 @@ mod tests {
             invalid_err.contains("desktop_lock_invalid"),
             "unexpected error: {invalid_err}"
         );
+        let renew_after_release = acquire_desktop_lease(
+            node_dir,
+            ":10",
+            Some("agent-b"),
+            Some(5_000),
+            1_000,
+            Some(&token_b),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            renew_after_release.contains("desktop_lock_invalid"),
+            "released token renewal must fail closed instead of minting new lease: {renew_after_release}"
+        );
+        assert_eq!(
+            inspect_lock_status(node_dir, ":10")["locked"],
+            false,
+            "failed renewal must not create a new lease"
+        );
+        let second_unlock = release_desktop_lease(node_dir, ":10", &token_b)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            second_unlock.contains("desktop_lock_invalid"),
+            "unlock with already-released token must fail closed: {second_unlock}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn desktop_lock_renewal_never_mints_new_lease_and_respects_wait_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        let node_dir = root.path();
+
+        // 1. B-8: Agent A acquires a short lease; Agent B immediately tries explicit renewal with a
+        //    mismatched valid-format token and wait_ms=2000 -> MUST fail closed immediately instead
+        //    of waiting for A to expire and minting a new lease.
+        let lock_a = acquire_desktop_lease(node_dir, ":20", Some("agent-a"), Some(1_000), 0, None)
+            .await
+            .unwrap();
+        let token_a = lock_a["token"].as_str().unwrap().to_string();
+        let other_tok = "c".repeat(32);
+
+        let mismatch_start = Instant::now();
+        let mismatch_renew = acquire_desktop_lease(
+            node_dir,
+            ":20",
+            Some("agent-b"),
+            Some(5_000),
+            2_000,
+            Some(&other_tok),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            mismatch_renew.contains("desktop_lock_mismatch") && mismatch_renew.contains("agent-a"),
+            "unexpected mismatch renewal error: {mismatch_renew}"
+        );
+        assert!(
+            mismatch_start.elapsed() < Duration::from_millis(400),
+            "mismatched explicit renewal must fail immediately, took {:?}",
+            mismatch_start.elapsed()
+        );
+
+        // 2. B-8: Expire Agent A's lease -> explicit renewal and unlock with expired token BOTH fail
+        //    closed with `desktop_lock_invalid` and leave display unlocked.
+        let paths = display_lock_paths(node_dir, ":20");
+        let mut lease: DesktopLease =
+            serde_json::from_slice(&fs::read(&paths.lease_file).unwrap()).unwrap();
+        lease.expires_ms = 1;
+        atomic_write_lease(&paths.lease_file, &lease).unwrap();
+
+        let expired_renew = acquire_desktop_lease(
+            node_dir,
+            ":20",
+            Some("agent-a"),
+            Some(5_000),
+            1_000,
+            Some(&token_a),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            expired_renew.contains("desktop_lock_invalid"),
+            "expired token renewal must fail closed: {expired_renew}"
+        );
+        assert_eq!(inspect_lock_status(node_dir, ":20")["locked"], false);
+
+        // Re-write expired lease to verify unlock on expired lease also fails closed.
+        atomic_write_lease(&paths.lease_file, &lease).unwrap();
+        let expired_unlock = release_desktop_lease(node_dir, ":20", &token_a)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            expired_unlock.contains("desktop_lock_invalid"),
+            "expired unlock must fail closed: {expired_unlock}"
+        );
+
+        // 3. B-9: Fixture holds `meta.lock` directly ->
+        //    - `inspect_lock_status` returns busy in a single non-blocking attempt (NOT 2s).
+        //    - `acquire_desktop_lease(wait_ms=0)` and `acquire_action_lock(wait_ms=0)` fail
+        //      immediately (NOT 5s).
+        //    - `acquire_desktop_lease(wait_ms=100)` respects 100ms bound (NOT 5s).
+        let uid = ensure_private_lock_dir(&paths.dir).unwrap();
+        {
+            let _held_meta = try_acquire_file_lock(&paths.meta_lock, uid)
+                .unwrap()
+                .expect("acquire fixture meta.lock");
+
+            let status_start = Instant::now();
+            let status = inspect_lock_status(node_dir, ":20");
+            assert_eq!(status["locked"], true);
+            assert_eq!(status["busy"], true);
+            assert!(
+                status_start.elapsed() < Duration::from_millis(200),
+                "status must be single-attempt non-blocking, took {:?}",
+                status_start.elapsed()
+            );
+
+            let lock_zero_start = Instant::now();
+            let lock_zero = acquire_desktop_lease(node_dir, ":20", Some("b"), None, 0, None)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(lock_zero.contains("desktop_busy"), "got: {lock_zero}");
+            assert!(
+                lock_zero_start.elapsed() < Duration::from_millis(200),
+                "wait_ms=0 lock must not block 5s on meta.lock, took {:?}",
+                lock_zero_start.elapsed()
+            );
+
+            let act_zero_start = Instant::now();
+            let act_zero = acquire_action_lock(node_dir, ":20", None, 0)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(act_zero.contains("desktop_busy"), "got: {act_zero}");
+            assert!(
+                act_zero_start.elapsed() < Duration::from_millis(200),
+                "wait_ms=0 action must not block 5s on meta.lock, took {:?}",
+                act_zero_start.elapsed()
+            );
+
+            let lock_bounded_start = Instant::now();
+            let lock_bounded = acquire_desktop_lease(node_dir, ":20", Some("b"), None, 100, None)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(lock_bounded.contains("desktop_busy"), "got: {lock_bounded}");
+            assert!(
+                lock_bounded_start.elapsed() < Duration::from_millis(600),
+                "wait_ms=100 lock must respect remaining deadline, took {:?}",
+                lock_bounded_start.elapsed()
+            );
+        }
+
+        // 4. B-9: Fixture holds `exec.lock` WITH an active lease (simulating Agent A mid-screenshot)
+        //    -> Agent B requesting `lock(wait_ms=0)` or lock-less action `wait_ms=0` receives
+        //    `desktop_locked` with holder & expiry (NOT `desktop_busy`).
+        //    Meanwhile Agent A's own explicit token with wait_ms=0 gets `desktop_busy`.
+        let active_a =
+            acquire_desktop_lease(node_dir, ":20", Some("agent-a"), Some(5_000), 0, None)
+                .await
+                .unwrap();
+        let active_tok_a = active_a["token"].as_str().unwrap().to_string();
+        {
+            let _held_exec = try_acquire_file_lock(&paths.exec_lock, uid)
+                .unwrap()
+                .expect("acquire fixture exec.lock");
+
+            let b_lock_err = acquire_desktop_lease(node_dir, ":20", Some("agent-b"), None, 0, None)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                b_lock_err.contains("desktop_locked")
+                    && b_lock_err.contains("agent-a")
+                    && b_lock_err.contains("expires in"),
+                "lock contention under active lease must report desktop_locked with holder/TTL, got: {b_lock_err}"
+            );
+
+            let b_act_err = acquire_action_lock(node_dir, ":20", None, 0)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                b_act_err.contains("desktop_locked") && b_act_err.contains("agent-a"),
+                "action contention under active lease must report desktop_locked, got: {b_act_err}"
+            );
+
+            // Also verify direct `contention_error_on_timeout` for exec.lock-only race with active lease.
+            let timeout_err = contention_error_on_timeout(&paths, uid, None).to_string();
+            assert!(
+                timeout_err.contains("desktop_locked") && timeout_err.contains("agent-a"),
+                "exec.lock timeout with active lease must report desktop_locked, got: {timeout_err}"
+            );
+
+            let self_busy = acquire_action_lock(node_dir, ":20", Some(&active_tok_a), 0)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                self_busy.contains("desktop_busy"),
+                "owner overlapping own action on exec.lock should report desktop_busy, got: {self_busy}"
+            );
+
+            // And if owner's lease expires while waiting on exec.lock, explicit renewal fails closed.
+            let mut exp_lease: DesktopLease =
+                serde_json::from_slice(&fs::read(&paths.lease_file).unwrap()).unwrap();
+            exp_lease.expires_ms = 1;
+            atomic_write_lease(&paths.lease_file, &exp_lease).unwrap();
+            let timeout_expired =
+                contention_error_on_timeout(&paths, uid, Some(&active_tok_a)).to_string();
+            assert!(
+                timeout_expired.contains("desktop_lock_invalid"),
+                "exec.lock timeout after own lease expired must report desktop_lock_invalid, got: {timeout_expired}"
+            );
+
+            // 5. B-9: Fixture holds `exec.lock` WITHOUT any active lease (pure single-step action)
+            //    -> lock-less callers receive `desktop_busy`.
+            let pure_busy_lock =
+                acquire_desktop_lease(node_dir, ":20", Some("agent-b"), None, 0, None)
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string();
+            assert!(
+                pure_busy_lock.contains("desktop_busy"),
+                "pure exec.lock contention without lease must report desktop_busy, got: {pure_busy_lock}"
+            );
+            let pure_busy_act = acquire_action_lock(node_dir, ":20", None, 0)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                pure_busy_act.contains("desktop_busy"),
+                "pure exec.lock action contention without lease must report desktop_busy, got: {pure_busy_act}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

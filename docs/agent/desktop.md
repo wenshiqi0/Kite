@@ -4,7 +4,7 @@ Discover the configured target and inspect actual pixels before input:
 
 ```sh
 kite desktop status
-kite desktop lock --holder my-agent
+export KITE_DESKTOP_LOCK_TOKEN=$(kite desktop lock --holder my-agent | jq -r .token)
 kite desktop windows
 kite desktop screenshot
 kite desktop click 400 300
@@ -13,7 +13,7 @@ kite desktop scroll 0 3
 kite desktop key ctrl+l
 printf '%s' 'example text' | kite desktop type --stdin
 kite desktop launch -- firefox
-kite desktop unlock --lock-token "$TOKEN"
+kite desktop unlock && unset KITE_DESKTOP_LOCK_TOKEN
 ```
 
 One display cannot be operated concurrently: acquire `lock` before multi-step input, pass `--lock-token` (or export `KITE_DESKTOP_LOCK_TOKEN`, or `lock_token` in MCP `params`), and `unlock` when done. Concurrent callers wait up to `wait_ms` for the per-display lock file or receive `desktop_locked` with the holder and remaining TTL; leases auto-renew on use and auto-expire on timeout. `status` reports lock state without blocking.
