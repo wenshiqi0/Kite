@@ -119,7 +119,7 @@ EOF
    - 受管 Owner 保持流式优先与完整生命周期事件；避免单 socket 队头阻塞、写前截断丢数据、ext4 inode 复用越界恢复、中断残留进程组或 cgroup OOM 恢复后复死。
    - 保留 `catalog-write` 版本与 CAS、定长附件分帧及原生历史兼容合同。
 3. **网络 ACP 与跨供应商权限隔离（`docs/spec/network-acp-and-collaboration.md`）**
-   - 严格非提权：普通/strict/standalone/外部父会话不得绕过策略申请 `auto` 或 `isolated_auto`；`realpath` 工作区边界、`writeLock` 与 `@kite/auth`（Tailscale `WhoIs` / loopback HMAC+Bearer）校验不可削弱。
+   - 严格非提权要求子任务与独立会话仅从已核实的 Turbo / Full-Auto 调用方继承 `auto`。创建 `auto` 会话须有 `inheritedFromParent: true` 及 `parent`、`spawnedBy` 中恰好一项。普通人工审批、`strict` 和外部调用方不得申请 `auto`，`strict` 还禁止 `isolated_auto`。`submit` 不得将非自动策略提权至 `auto` 或覆盖人类降权。`realpath` 工作区边界、`writeLock` 与 `@kite/auth`（Tailscale `WhoIs` / loopback HMAC+Bearer）校验不可削弱。
 4. **SSH、安全、隐私与发布完整性（`docs/spec/client-and-media.md`、`docs/spec/host-and-operations.md`、`docs/releases.md`）**
    - `crates/kite-ssh` 严防通道泄漏、并发限流耗尽、permit 析构序错位与关闭态竞态；保留 `trusted_keys`、`device_id`、`SecretStore`（`ssh-ed25519` / `sunshine-identity`）及既有用户数据迁移安全。
    - 严禁提交或打印私钥、API key、token、签名 keystore、凭据或私有内容；PR workflow 不得访问发布签名密钥（`ANDROID_ALPHA_KEYSTORE_BASE64`）；私有配置文件与夹具显式 `0600`（留意 CI `umask 0022`）。

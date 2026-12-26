@@ -13,11 +13,12 @@
 
 | 层次 / 文件 | 负责内容 | 禁止事项 |
 | --- | --- | --- |
-| `packages/protocol/src/index.ts`<br>`packages/protocol/src/acp.ts` | 新增 `SessionParent`、`SessionDelegation`、`DelegationPolicy`、`RemoteSessionState` schema 校验；定义 `ACP_READ_LIMIT`（`256 KiB`）、`ACP_MAX_CHILDREN_PER_PARENT`（`16`）等常量 | 不得引入 Node/Bun 进程或文件系统依赖；不得使用 `any` 或跳过字段校验 |
-| `packages/providers/src/catalog.ts` | 在 `SessionRecord` 读写与原子修订号 CAS 写入中无损保留可选 `delegation` 字段 | 不得破坏旧版 `sessions.json` 读取；不得在目录中存对话正文或密钥 |
-| `packages/providers/src/acp.ts` | 升级 `KiteAcp`：`initialize` 能力声明（`controlPlaneVersion: 2`）；支持 `model`/`effort`/`serviceTier` 透传；实现 `_kite/session/submit`、`status`、`read`、`wait_any`、`release`；实现三档 `DelegationPolicy` 审批分流与同 `cwd` 写锁冲突检测 | **严禁**在 `KiteAcp` 中新增独立模型循环；**严禁**绕过 `HarnessLifecycle` 直接 `kill` 未知进程；**严禁**在断线时重放 prompt 或审批 |
-| `packages/host/src/acp.ts` | 扩展 `kite acp` CLI 子命令与 `kite acp mcp` 完整工具集（`spawn` / `send` / `status` / `read` / `list` / `wait_any` / `cancel` / `release` + 兼容 `kite_remote_task`）；实现跨 peer 并行 `wait_any` 与读写分桶并发限制 | 不得把 token、SSH 私钥或 provider API key 打印到 stdout/stderr/日志；不得取消 `StrictHostKeyChecking=yes` |
-| `crates/kite-agent/src/sessions.rs`<br>`crates/kite-agent/src/subagents.rs` | 解析并持久化 `SessionDelegation`；将 Codex 原生后代与跨供应商派生会话统一投影为 `AssociatedTask` 结构化模型 | 不得在 Rust 中拼接 UI 文案；不得把缺失实时事实伪造成 `working` |
+| `packages/protocol/src/index.ts`<br>`packages/protocol/src/acp.ts` | 校验 `SessionParent`、`SessionDelegation`（`parent` 与 `spawnedBy` 互斥）、`DelegationPolicy`、`RemoteSessionState`，定义 `ACP_READ_LIMIT`（`256 KiB`）、`ACP_MAX_CHILDREN_PER_PARENT`（`16`）等常量 | 不得引入 Node/Bun 进程或文件系统依赖；不得使用 `any` 或跳过字段校验 |
+| `packages/providers/src/catalog.ts` | 在 `SessionRecord` 读写与原子修订号 CAS 更新中保留可选 `delegation` 及来源，持久化人类接管后的策略 | 不得破坏旧版 `sessions.json` 读取；不得在目录中存对话正文或密钥 |
+| `packages/providers/src/owner.ts`<br>`packages/providers/src/codex.ts`<br>`crates/kite-app/src/host_node/proxy.rs` | 在受管 harness、Bun Codex 代理与原生 `kite-node` Codex 代理的 `turn/start` 识别人类接管和显式降权 | 不得因 ACP 提交触发接管或改写派生子会话策略 |
+| `packages/providers/src/acp.ts`<br>`packages/providers/src/acp-control.ts` | `KiteAcp` 发布 v2 能力，透传 `model`/`effort`/`serviceTier`，实现异步控制、四档权限校验、交互路由和同 `cwd` 写锁检测。`session/list` 返回已有的 `spawnedBy` | **严禁**在 `KiteAcp` 中新增独立模型循环；**严禁**绕过 `HarnessLifecycle` 直接 `kill` 未知进程；**严禁**在断线时重放 prompt 或审批 |
+| `packages/host/src/acp.ts` | 提供 `kite acp` CLI 与 MCP v2 工具及兼容 `kite_remote_task`，核实 `spawn` 调用方并解析来源与策略，跨 peer 并行 `wait_any` 与读写分桶限流 | 不得把 token、SSH 私钥或 provider API key 打印到 stdout/stderr/日志；不得取消 `StrictHostKeyChecking=yes` |
+| `crates/kite-agent/src/sessions.rs`<br>`crates/kite-agent/src/subagents.rs` | 保留 `SessionDelegation.spawned_by`（协议字段 `spawnedBy`）。仅 `parent` 使 `is_delegated_child()` 返回 `true`，与 Codex 原生后代统一投影为 `AssociatedTask` | 不得在 Rust 中拼接 UI 文案；不得把缺失实时事实伪造成 `working` |
 | `crates/kite-app/src/core.rs`<br>`crates/kite-app/src/host_node/` | 多主机目录下关联父子会话、推送待审批/待回答通知（复用 RFC 0017）、处理客户端“打开并接管”原子切主机切会话 | 不得在点击通知时自动批准或发送消息；不得在切换选中项时丢失后台运行态 |
 | `crates/kite-ffi/` 与原生客户端（`android/`、`macos/`、`windows/`） | 暴露更新后的 `AssociatedTask`（含来源主机、provider、状态与打开接管动作）；与主聊天复用同一条目渲染组件 | 不得在 ViewModel 实现协议逻辑；不得手改 UniFFI 生成绑定 |
 | `docs/agent/collaboration.md` | 仅在能力真实落地验收后，同步更新暴露给运行中 Agent 的精简使用指南 | 未实现的能力不得提前写入 `docs/agent/` |
@@ -44,7 +45,7 @@
 | 操作 | 是否幂等 | 断线 / 超时处理规则 |
 | --- | --- | --- |
 | `list` / `status` / `read` / `wait_any` | **是** | 允许调用方安全重试 |
-| `spawn` | 否（新建会话） | 断线后调用方须先 `list(parentSessionId, label)` 检查是否已创建，避免重复派生 |
+| `spawn` | 否（新建会话） | 断线后先按 `label` 查 `list`，仅子任务追加父机器和父会话过滤，避免重复创建 |
 | `send` / `_kite/session/submit` | **否** | **绝不自动重放**；调用方须先 `status` 检查 `activeTurnId` / `lastTurnId` 再决定是否 `read` 或补发 |
 | `cancel` | 准幂等 | 若目标已空闲返回当前终态而非破坏状态 |
 | `release` | 准幂等 | 校验活跃 turn（默认拒绝释放运行中任务）；复用 `HarnessLifecycle` 确保上下文已落盘后再回收 |
@@ -55,15 +56,18 @@
 
 1. **工作区与附件路径边界**：
    - `cwd` 与所有本地附件 `resource_link` 路径都必须经 `realpathSync` 校验位于 `--workspace` 配置根目录内，拒绝符号链接逃逸与 `..` 穿越。
-2. **三档权限策略校验**：
-   - CLI/MCP 默认路由：本机核实的普通父会话采用 `human_in_the_loop`，已受 `strict` 限制的父派发会话保持该限制；外部父引用和独立会话以及原始 ACP 未指定策略的请求保持 `strict`。不凭血缘推断或传递自动权限档位。
-   - `strict`：严格沿用 `allowCommands` 精确字符串匹配且 `raw.cwd === session.cwd`。
-   - `human_in_the_loop` 在带 `delegation.parent` 的会话中由直接父任务逐项决定，不要求子任务所在主机有真人客户端。网关保留原始请求 ID，父任务检查完整参数后使用 `_kite/session/decide` 回传一次性决定。问题通过 `_kite/session/answer` 单独答复。父任务存疑或缺少授权时在自己的会话提问，再逐级回传。仅独立会话的人工交互依赖主机通知链路。
-   - `isolated_auto`：必须同时满足“显式声明 `worktreeIsolated: true` + 服务端校验无其他活跃会话共享该 `cwd` + 目标 provider 自身支持并允许该权限档位”，任一条件不满足必须拒绝 `spawn`/`send`，不得静默回退到无限制权限。
+2. **四档权限策略校验与人类接管**
+   - `spawn` 中 `standalone: true` 与显式 `parent` 互斥。设置了 `KITE_SESSION_ID` 或 `CODEX_THREAD_ID` 时必须核实本机目录，标识非法、未唯一匹配、已归档或与显式父引用冲突时拒绝创建。默认绑定 `parent`，独立会话只记 `spawnedBy`。两者均按本机权威运行态解析权限。
+   - 仅已核实的 Turbo / Full-Auto 调用方默认继承 `auto` 并设 `inheritedFromParent: true`，显式选择其他三档时省略标记。`auto` 保留 `realpath` 与 `writeLock` 校验，不强制独立 Git linked worktree。
+   - 普通人工审批调用方默认 `human_in_the_loop`。`strict` 调用方默认 `strict`，并禁止 `isolated_auto`。两个环境变量均缺失时，外部父引用与显式独立会话均默认 `strict`，后者不写 `parent` 或 `spawnedBy`。上述调用方均不得申请 `auto` 或设置继承标记。
+   - 执行端 `session/new` 拒绝同时携带 `parent` 与 `spawnedBy`，无来源的原始请求默认 `strict`。`auto` 与 `inheritedFromParent: true` 必须成对出现且 `delegation.parent ?? delegation.spawnedBy` 有值。`_kite/session/submit` 只允许基础策略为 `auto` / `isolated_auto` 的会话使用 `auto`，并禁止 `strict` 提权到 `isolated_auto`。
+   - `strict` 仅放行 `allowCommands` 精确匹配且 `raw.cwd === session.cwd` 的命令。`isolated_auto` 须显式声明 `worktreeIsolated: true`，并由执行端验证为独立 Git linked worktree、与已知活动会话无目录重叠且 provider 允许该档位，否则拒绝 `spawn` / `send`。
+   - `human_in_the_loop` 下仅独立会话要求执行主机的 Kite Node 可达，问题与审批直达用户客户端与 Inbox。`spawnedBy` 无权代答、代批。子任务由直接父会话检查完整参数，按原请求 ID 分别通过 `_kite/session/answer` 答复问题、`_kite/session/decide` 作一次性决定。存疑或缺少授权时在自己的会话提问，再逐级回传。
+   - 仅当 `delegation` 存在且无 `parent` 时，受管 harness 的 `turn/start`（`_kiteRequireIdle !== true`）或 Codex 客户端代理流的 `turn/start` 才可触发人类接管。原策略为 `strict`，或原为 `auto` / `isolated_auto` 且该轮显式切回手动审批时，将目录策略改为 `human_in_the_loop` 并清除 `inheritedFromParent`。本轮执行与后续派发按 UI 实时权限核验，ACP `submit` 不得恢复已撤销的 `auto`。
 3. **写锁与并发防踩踏**：
    - 同一 `cwd` 上存在 `writeLock: true` 且状态为 `working` / `waiting_approval` / `waiting_question` 的会话时，拒绝新的 `writeLock: true` 会话（除非调用方显式指定不同 worktree 路径）。
 4. **配额与防爆上下文**：
-   - 每个 `parentSessionId` 下活跃未释放子会话数上限 `16`；
+   - 每台执行主机按 `parent.machine` 与 `parent.sessionId` 统计，未释放子会话上限为 `16`。独立会话不计入配额。
    - `_kite/session/read` 默认截断上限 `64 KiB`，显式 `maxBytes` 最大 `256 KiB`，超长输出按尾部优先保留并显式标注 `truncated: true`；
    - `kite acp mcp` 读写分桶：写/长等操作与只读 `status`/`read`/`list`/`cancel` 互不阻塞。
 

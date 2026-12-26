@@ -55,13 +55,14 @@ export interface SessionParent {
 export type DelegationPolicy = "strict" | "human_in_the_loop" | "isolated_auto" | "auto";
 
 export interface SessionDelegation {
-  parent?: SessionParent;
+  parent?: SessionParent;    // 派生子任务的直接父会话
+  spawnedBy?: SessionParent; // 顶层独立会话的已核实发起方，与 parent 互斥
   label?: string;       // 短任务标题（<= 120 字符），用于侧栏/关联任务展示
   role?: string;        // 角色标签（如 "reviewer" | "builder" | "researcher"）
   policy: DelegationPolicy;
   worktreeIsolated?: boolean; // 是否已由调用方隔离在独立 worktree/目录
   writeLock?: boolean;        // 是否声明写入当前 cwd（默认只读观测为 false，编码任务为 true）
-  inheritedFromParent?: boolean; // 仅当经本机权威核实的 Turbo/Full-Auto 父会话继承 `policy: "auto"` 时置为 true
+  inheritedFromParent?: boolean; // 仅从本机核实的 Turbo / Full-Auto 调用方继承 auto 时置为 true
 }
 ```
 
@@ -83,8 +84,8 @@ export type RemoteSessionState =
 
 | 方法 | 方向 | 语义与关键约束 |
 | --- | --- | --- |
-| `session/new` | Client → Server | 扩展 `_meta.kite` 接收可选 `provider`、`title`、`model`、`effort`、`serviceTier`、`delegation`（含 `parent`/`label`/`role`/`policy`/`writeLock`/`worktreeIsolated`）。当 `writeLock = true` 且同 `cwd` 已存在另一活跃写入会话且未显式允许共享时，返回冲突错误并给出占用会话摘要。 |
-| `session/list` | Client → Server | 扩展过滤参数 `_meta.kite`: `{ parentSessionId?, parentMachine?, label?, states?, includeArchived? }`；返回项附带 `_meta.kite.{ provider, state, activeTurnId, parent, label, role, gitBranch, worktree }`。 |
+| `session/new` | Client → Server | 扩展 `_meta.kite` 接收可选 `provider`、`title`、`model`、`effort`、`serviceTier`、`delegation`（见第 3.1 节）。当 `writeLock = true` 且同 `cwd` 已存在另一活跃写入会话且未显式允许共享时，返回冲突错误并给出占用会话摘要。 |
+| `session/list` | Client → Server | 扩展过滤参数 `_meta.kite` 支持 `{ parentSessionId?, parentMachine?, label?, states?, includeArchived? }`，返回项附带 `_meta.kite.{ provider, state, activeTurnId, parent, spawnedBy, label, role, gitBranch, worktree }`。仅在有值时返回 `spawnedBy`，它不参与父会话筛选。 |
 | `_kite/session/submit` | Client → Server | **非阻塞提交一轮 prompt**。参数包含 `sessionId`、`prompt`（支持 `text` 与受 workspace 白名单校验的 `resource_link`）、可选 `expectedRevision`、`model`、`effort`、`serviceTier`、`policy`、`allowCommands`、`waitMs`（0..30000，默认 0 立即返回）。立即返回 `{ sessionId, turnId, state, completed?, reply?, stopReason? }`；若在 `waitMs` 内已完成则直接带回结果，否则返回 `state: "working"` 与稳定 `turnId`。 |
 | `_kite/session/status` | Client → Server | **幂等只读查询**。返回真实 owner 状态（`RemoteSessionState`）、`activeTurnId`、`lastTurnId`、`lastTurnStatus`、`pendingInteraction`（若有挂起的审批命令或提问摘要，供调用方诊断）、`updatedAt`、`model`、`effort`、`cwd`。不触发任何模型 turn。 |
 | `_kite/session/read` | Client → Server | **有界只读结果取回**。参数 `{ sessionId, turnId?, maxBytes? (<= 256 KiB), includeToolSummaries? }`。从既有历史/投影存储与活动 owner 状态中读取指定 `turnId`（默认最近一轮）的最终公开回复、关键工具调用摘要（命令/状态/截断输出）及 `stopReason`。`loadSession` 仍保持 `false`，不承诺全量历史重放。 |
@@ -94,22 +95,20 @@ export type RemoteSessionState =
 
 ### 3.3 权限与人工介入策略（四档分流与严格非提权）
 
-在 `KiteAcp` 收到后端 `requestApproval` 或提问交互时，按该会话/该轮生效的 `DelegationPolicy` 明确分流：
+`spawn` 通过本机目录核实 `KITE_SESSION_ID` 或 `CODEX_THREAD_ID`，标识非法、无法唯一匹配、会话已归档或显式父引用冲突时拒绝创建。默认绑定 `parent`。`--standalone`（MCP `standalone: true`）与显式 `parent` 互斥，核实成功后只记录 `spawnedBy`。两个环境变量均缺失时，外部调用方可提供完整父引用，或显式创建两个引用均缺失的独立会话。
 
-1. **`strict`（显式严格模式；外部、独立及旧接口的保守默认）**：
-   - 仅当命令精确命中 `allowCommands` 且 `cwd` 匹配时回 `accept`；其余审批直接 `decline`；非审批提问返回 `-32601`。适用于无人值守构建与确定性校验脚本。
-2. **`human_in_the_loop`（本机核实的普通人工审批父会话的默认路由）**：
-   - 保留父派发会话的 `strict` 限制；血缘本身不授予自动权限，跨主机执行继续遵守目标主机与 provider 的权限边界。
-   - 远端 owner 发出审批或提问请求时，**不自动拒绝**，而是保留在 owner 的待处理交互队列中，使会话状态进入 `waiting_approval` / `waiting_question`；
-   - 通过主机通知日志（[RFC 0017](0017-agent-notifications.md)）触发事件推送，用户手机/桌面客户端收到带完整命令与工作目录的通知；
-   - 人类在 Kite 客户端直接点“允许一次 / 拒绝”或提交问题回答后，远端 owner 继续执行；主 Agent 通过 `status` / `wait_any` 感知状态从 `waiting_*` 回到 `working` / `idle`。
-   - 超过可配置挂起保护时长（默认沿用 owner 自身交互生命周期，客户端随时可 `cancel`）不会误杀后台上下文。
-3. **`isolated_auto`（隔离自动模式）**：
-   - 前置校验：`cwd` 必须显式声明 `worktreeIsolated = true` 且主机端验证其与已知其他活跃会话的工作目录不重合（或为独立 git worktree 路径）；
-   - 仅对明确支持受控自动权限的 provider 透传对应会话级策略（例如 Antigravity `tool_permission = turbo`、Ply `approval_mode = bypass`、Codex 经 `configRequirements/read` 允许的 workspace 策略），**不得绕过主机管理约束或修改全局配置**。
-4. **`auto`（已核实 Turbo / Full-Auto 父会话的权限继承模式）**：
-   - 仅当调用端从本机目录与权威运行态核实父会话已处于自动/Turbo 权限档位（Antigravity `tool_permission = turbo`、Ply `approval_mode = bypass | auto`、Codex 绑定 owner 进程核实的 `approvalPolicy = never`，或本机核实的 `auto`/`isolated_auto` 父子会话）且未显式传入更严策略时，自动设置 `policy = "auto"` 与 `inheritedFromParent = true`（不强制要求独立 Git linked worktree，仍保持 `realpath` 工作区白名单与 `writeLock` 保护）；
-   - **严格非提权**：`strict` 父会话、普通人工审批父会话、独立会话（`--standalone`）及外部调用方在 `spawn`、`/acp` `session/new` 与 `_kite/session/submit` 均禁止提权到 `auto`（`strict` 父会话同时禁止提权到 `isolated_auto`）；执行端拒绝任何缺少 `inheritedFromParent: true` + `parent` 的 `auto` 创建，并阻止 `human_in_the_loop` 会话在 `submit` 时提权到 `auto`。
+子任务与顶层独立会话按调用方当前权限选择策略，执行端按会话或该轮生效的 `DelegationPolicy` 处理交互。
+
+1. **`strict`** 是 `strict` 调用方、外部调用方、无来源的原始 ACP 请求及旧接口的默认策略。仅当命令精确命中 `allowCommands` 且 `cwd` 匹配时回 `accept`，其余审批直接 `decline`。非审批提问返回 `-32601`。
+2. **`human_in_the_loop`** 是已核实的普通人工审批调用方的默认策略。owner 保留待处理交互，进入 `waiting_approval` / `waiting_question`。
+   - 子任务仅由直接父会话通过 `decide` / `answer` 处理。独立会话要求执行主机的 Kite Node 可达，问题与审批通过[通知链路](0017-agent-notifications.md)直达用户客户端和 Inbox。`spawnedBy` 不授予代答或代批权。
+   - 收到单次审批决定或答复后，owner 继续执行，调用方可通过 `status` / `wait_any` 观察状态。挂起时沿用 owner 的交互生命周期，等待超时不终止后台会话，客户端可显式 `cancel`。
+3. **`isolated_auto`** 要求显式声明 `worktreeIsolated = true`。执行端必须核实独立 Git linked worktree、与已知活动会话的工作目录无重叠且 provider 允许该档位，不得绕过主机管理约束或修改全局配置。
+4. **`auto`** 仅从本机目录与权威运行态核实的 Turbo / Full-Auto 调用方默认继承，设置 `inheritedFromParent: true`。显式指定其他三档时不设继承标记。`auto` 保留 `realpath` 工作区白名单与 `writeLock` 保护，不强制独立 Git linked worktree。
+
+普通人工审批、`strict` 和外部调用方不得申请 `auto`，`strict` 调用方还不得申请 `isolated_auto`。`session/new` 拒绝同时携带 `parent` 和 `spawnedBy`。`policy === "auto"` 和 `inheritedFromParent === true` 必须成对出现，且要求 `delegation.parent ?? delegation.spawnedBy` 有值。`_kite/session/submit` 按当前基础策略校验，`strict` 禁止提权到两种自动策略，只有 `auto` / `isolated_auto` 可继续使用 `auto`。
+
+仅当用户从 Kite UI 直接发起顶层独立会话（有 `delegation` 且无 `parent`）的轮次时，宿主机将 `strict` 改为 `human_in_the_loop` 并清除 `inheritedFromParent`。原策略为 `auto` / `isolated_auto` 时，仅在该轮显式切回手动审批时执行同样的更新。本轮和后续派发均按用户选定的实时权限核验，ACP 提交不得恢复已撤销的 `auto`。派生子会话不适用此规则。
 
 ### 3.4 `kite acp` CLI 与 `kite acp mcp` 管理面（`@kite/host/src/acp.ts`）
 
@@ -117,7 +116,7 @@ export type RemoteSessionState =
 
 | MCP 工具 / CLI 子命令 | 作用 | 关键参数 |
 | --- | --- | --- |
-| `kite_session_spawn` / `kite acp spawn` | 创建跨机/跨供应商会话并返回 `sessionId` | `peer`, `cwd`, `provider`, `label?`, `role?`, `model?`, `effort?`, `policy?`, `parent?`, `writeLock?`, `worktreeIsolated?` |
+| `kite_session_spawn` / `kite acp spawn` | 创建跨机/跨供应商会话并返回 `sessionId` | `peer`, `cwd`, `provider`, `label?`, `role?`, `model?`, `effort?`, `policy?`, `parent?`, `standalone?`, `writeLock?`, `worktreeIsolated?` |
 | `kite_session_send` / `kite acp send` | 向已有会话提交一轮任务（默认异步，可选短 `waitMs`） | `peer`, `sessionId`, `prompt`, `attachments?`, `expectedRevision?`, `model?`, `effort?`, `policy?`, `allowCommands?`, `waitMs?` |
 | `kite_session_status` / `kite acp status` | 幂等查询状态、当前 turn 与挂起交互摘要 | `peer`, `sessionId` |
 | `kite_session_read` / `kite acp read` | 有界读取指定/最近一轮最终文本与工具摘要 | `peer`, `sessionId`, `turnId?`, `maxBytes?` |
@@ -133,14 +132,14 @@ export type RemoteSessionState =
 - `kite-agent` 与 `kite-app` 将现有的 Codex 关联任务发现模型泛化为统一的 `AssociatedTask` 视图来源：
   1. 来源 A：Codex 原生 `thread/list` 后代（保持现有只读语义不变）；
   2. 来源 B：带有 `delegation.parent` 指向当前 `(host_id, session_id)` 的跨供应商/跨机器派生会话。
-- 原生侧栏主列表默认折叠或弱化显示由另一活跃会话派生的子会话（用户仍可通过全局搜索或展开“关联任务”直接查看）；
-- 在主会话的“关联任务”平层折叠区中由 Rust 统一聚合多 Agent 阶段汇总 `WorkflowStageSummary`（运行中 / 待审批 / 待回答 / 已完成 / 失败），并展示子任务的标题（`label`）、角色（`role`）、权限策略徽章（`delegation_policy` + `inherited_from_parent`，如“继承 Turbo / 全自动 / 人工审批 / 严格白名单 / 隔离自动”）、目标主机、provider 标识与状态；点击可只读预览最近回复，并提供醒目的“打开并接管子会话”按钮原子跳转至目标机器与会话处理审批或人工介入。
+- 带 `delegation.parent` 的子会话折叠在父会话的关联任务中。无 `parent` 的独立会话进入顶层主列表，即使保留了 `spawnedBy`。
+- 在主会话的“关联任务”平层折叠区中由 Rust 统一聚合多 Agent 阶段汇总 `WorkflowStageSummary`（运行中 / 待审批 / 待回答 / 已完成 / 失败），并展示子任务的标题（`label`）、角色（`role`）、权限策略徽章（`delegation_policy` + `inherited_from_parent`，如“继承 Turbo / 全自动 / 人工审批 / 严格白名单 / 隔离自动”）、目标主机、provider 标识与状态。点击可只读预览最近回复。“打开并接管子会话”原子跳转至目标机器与会话，保留子任务策略与直接父会话的答复、审批职责。
 
 ### 3.6 安全、并发与资源上限
 
 - 保持现有 loopback + SSH 信任转发、Bearer + HMAC proof 与工作区 `realpath` 白名单。
 - 单 MCP 实例并发请求上限保持有界（`wait_any` 与只读查询和写提交分桶计数，防止长等待饿死 `cancel`/`status`）。
-- 单父会话默认活跃未释放子会话配额上限为 `16`（超限时必须先 `release` 已完成子会话），防止失控循环派生耗尽主机 cgroup 预算。
+- 每台执行主机按 `parent` 的机器与会话 ID 限制未释放子会话上限为 `16`，超限时须先 `release` 已完成子会话。顶层独立会话不计入该配额。
 - `read` 单次响应硬上限 `256 KiB`（远低于 `ACP_MESSAGE_LIMIT` 的 `2 MiB`），避免大输出撑爆调用方上下文窗口。
 
 ## 4. 备选方案
