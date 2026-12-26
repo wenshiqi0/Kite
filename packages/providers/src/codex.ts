@@ -3,12 +3,13 @@ import {
   closeSync,
   constants,
   existsSync,
+  lstatSync,
   openSync,
   readFileSync,
   rmSync,
   unlinkSync,
 } from "node:fs";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import {
   admit,
   attachCoreTerminal,
@@ -45,6 +46,7 @@ import {
 } from "@kite/protocol";
 import {
   atomic,
+  atomicBytes,
   entry,
   home,
   locked,
@@ -60,6 +62,7 @@ import {
   sleep,
   stageAtomicBytes,
   startTicks,
+  syncDirectory,
 } from "@kite/runtime";
 import type { RpcClient } from "@kite/runtime/rpc";
 import {
@@ -808,17 +811,39 @@ export function observeCodexProxyLine(pane: string, line: string): void {
   }
 }
 
+type PreviousPermState =
+  | { kind: "absent" }
+  | { kind: "non_regular" }
+  | { kind: "file"; bytes: Buffer };
+
+function snapshotPermissionFile(path: string): PreviousPermState {
+  let info: ReturnType<typeof lstatSync>;
+  try {
+    info = lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { kind: "absent" };
+    throw error;
+  }
+  if (!info.isFile()) return { kind: "non_regular" };
+  return { kind: "file", bytes: readFileSync(path) };
+}
+
 function stageCodexTurnApprovalPolicy(
   pane: string,
   threadId: string,
   approvalPolicy?: string,
+  syncDir: (dirPath: string) => void = syncDirectory,
 ): StandaloneSideEffect {
   let staged: StagedAtomicFile | undefined;
+  let targetPath: string | undefined;
   let clearPath: string | undefined;
+  let previous: PreviousPermState | undefined;
+  let removed = false;
   return {
     prepare() {
       if (!UUID.test(threadId)) return;
       const path = codexPermissionPath(threadId);
+      previous = snapshotPermissionFile(path);
       if (!approvalPolicy || approvalPolicy === "default") {
         clearPath = path;
         return;
@@ -836,13 +861,45 @@ function stageCodexTurnApprovalPolicy(
           updated_ms: Date.now(),
         }),
       );
-      staged = stageAtomicBytes(path, payload);
+      targetPath = path;
+      staged = stageAtomicBytes(path, payload, syncDir);
     },
     commit() {
       if (staged) {
         staged.commit();
       } else if (clearPath) {
-        rmSync(clearPath, { force: true });
+        try {
+          unlinkSync(clearPath);
+          removed = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+          throw error;
+        }
+        syncDir(dirname(clearPath));
+      }
+    },
+    rollback() {
+      if (staged?.committed && targetPath) {
+        if (previous?.kind === "file") {
+          try {
+            atomicBytes(targetPath, previous.bytes);
+          } catch {
+            /* rename runs before dir fsync; preserve original error */
+          }
+        } else {
+          try {
+            unlinkSync(targetPath);
+            syncDirectory(dirname(targetPath));
+          } catch {
+            /* preserve original error */
+          }
+        }
+      } else if (removed && clearPath && previous?.kind === "file") {
+        try {
+          atomicBytes(clearPath, previous.bytes);
+        } catch {
+          /* preserve original error */
+        }
       }
     },
     cleanup() {
@@ -854,7 +911,7 @@ function stageCodexTurnApprovalPolicy(
 export async function observeCodexHumanTurn(
   pane: string,
   line: string,
-  options?: { lockTimeoutMs?: number },
+  options?: { lockTimeoutMs?: number; syncDir?: (dirPath: string) => void },
 ): Promise<void> {
   const parsed = parseCodexTurnStart(line);
   if (!parsed) return;
@@ -874,8 +931,9 @@ export async function observeCodexHumanTurn(
   await reconcileStandaloneDelegationTransaction(
     { codexThreadId: threadId },
     explicitManual,
-    stageCodexTurnApprovalPolicy(pane, threadId, policy),
+    stageCodexTurnApprovalPolicy(pane, threadId, policy, options?.syncDir),
     options?.lockTimeoutMs,
+    options?.syncDir,
   );
 }
 

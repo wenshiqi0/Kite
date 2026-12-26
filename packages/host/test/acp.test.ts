@@ -1,11 +1,15 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { array, type ObjectValue, object, optionalString, parse } from "@kite/protocol";
 import { ACP_MESSAGE_LIMIT, ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
 import { reconcileStandaloneDelegationOnHumanTurn } from "@kite/providers/catalog";
-import { observeCodexHumanTurn, readCodexTurnApprovalPolicy } from "@kite/providers/codex";
+import {
+  observeCodexHumanTurn,
+  readCodexTurnApprovalPolicy,
+  registryPath,
+} from "@kite/providers/codex";
 import { lines, startTicks, tryLock } from "@kite/runtime";
 import { serveAcp } from "@kite/runtime/acp";
 import { acpTask, acpToken, probeNativeExecHarness } from "../src/acp";
@@ -1153,6 +1157,118 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
   expect(
     (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
   ).toContain("Strict parent session cannot escalate");
+
+  // Round 4 B-2 post-rename dir-fsync failure regression:
+  // (1) Standalone `human_in_the_loop` session with existing `on-request` perm file: if a `never`
+  //     turn renames the permission file and then parent dir fsync fails, rollback MUST restore
+  //     `on-request` so subsequent spawn stays `human_in_the_loop` and rejects `--policy auto`.
+  writeFileSync(
+    join(shareDir, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      revision: 102,
+      sessions: [
+        {
+          id: codexStandaloneId,
+          provider: "codex",
+          title: "Standalone HITL Codex post-rename fsync fail",
+          cwd: f.root,
+          pane_id: pane,
+          archived: false,
+          reference: {
+            source: "kite:codex",
+            agent: "codex",
+            kind: "id",
+            value: codexStandaloneThread,
+          },
+          delegation: { policy: "human_in_the_loop" },
+        },
+      ],
+    }),
+  );
+  mkdirSync(codexPermDir, { recursive: true, mode: 0o700 });
+  const ownerSock = join(f.root, "codex-r4.sock");
+  const ownerServer = Bun.serve({
+    unix: ownerSock,
+    fetch() {
+      return new Response("ok");
+    },
+  });
+  chmodSync(ownerSock, 0o600);
+  const ownerProc = Bun.spawn(
+    [process.execPath, "-e", "setInterval(() => {}, 1000)", "app-server", `unix://${ownerSock}`],
+    { stdout: "ignore", stderr: "ignore" },
+  );
+  const ownerTicks = startTicks(ownerProc.pid);
+  expect(ownerTicks).toBeTruthy();
+  const prevHome5 = process.env.HOME;
+  const prevCodexHome5 = process.env.CODEX_HOME;
+  process.env.HOME = f.root;
+  process.env.CODEX_HOME = codexHome;
+  let sawNeverBeforeRollback = false;
+  try {
+    writeFileSync(
+      registryPath(pane),
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        pid: ownerProc.pid,
+        start_ticks: ownerTicks,
+        socket: ownerSock,
+        last_open_ms: Date.now(),
+      }),
+    );
+    writeFileSync(
+      join(codexPermDir, `${codexStandaloneThread}.json`),
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        pid: ownerProc.pid,
+        start_ticks: ownerTicks,
+        thread_id: codexStandaloneThread,
+        approval_policy: "on-request",
+        updated_ms: Date.now(),
+      }),
+    );
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: codexStandaloneThread, approvalPolicy: "never" },
+        }),
+        {
+          syncDir: (dirPath) => {
+            if (dirPath === codexPermDir) {
+              sawNeverBeforeRollback =
+                readCodexTurnApprovalPolicy(pane, codexStandaloneThread) === "never";
+              throw new Error("simulated permissions dir fsync failure");
+            }
+          },
+        },
+      ),
+    ).rejects.toThrow("simulated permissions dir fsync failure");
+    expect(sawNeverBeforeRollback).toBe(true);
+    expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBe("on-request");
+    if (prevHome5 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome5;
+    if (prevCodexHome5 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome5;
+    expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+    expect(latest().policy).toBe("human_in_the_loop");
+    expect(latest().inheritedFromParent).toBeUndefined();
+    expect(
+      (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+    ).toContain("requires a verified local parent");
+  } finally {
+    if (prevHome5 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome5;
+    if (prevCodexHome5 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome5;
+    ownerServer.stop(true);
+    ownerProc.kill("SIGTERM");
+    await ownerProc.exited;
+  }
 });
 
 test("ACP defaults to the least loaded eligible peer for a nested child and honors an explicit peer", async () => {

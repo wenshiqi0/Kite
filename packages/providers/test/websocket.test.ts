@@ -5,7 +5,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { check, object, type RpcMessage, type SessionRecord } from "@kite/protocol";
-import { startTicks, tryLock } from "@kite/runtime";
+import { startTicks, syncDirectory, tryLock } from "@kite/runtime";
 import { connectBackend } from "../src/acp-backend";
 import { catalogRead, catalogRoot, catalogWrite, patchSession } from "../src/catalog";
 import { observeCodexHumanTurn, readCodexTurnApprovalPolicy, registryPath } from "../src/codex";
@@ -592,6 +592,101 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
     } finally {
       rmSync(join(permDirPath, `${thread}.json`), { recursive: true, force: true });
     }
+
+    // Round 4 B-2 post-rename dir-fsync failure regression:
+    // (1) On a `human_in_the_loop` session with existing `on-request`, if `never` replaces the
+    //     permission file and parent dir fsync fails, websocketProxy MUST NOT forward the turn
+    //     and MUST roll back the permission file to `on-request`.
+    await patchSession(record.id, { delegation: { policy: "human_in_the_loop" } });
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "on-request" },
+      }),
+    );
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    const observedDuringSync: Array<string | undefined> = [];
+    const failPermDirSync = (targetDir: string) => {
+      if (targetDir === permDirPath) {
+        observedDuringSync.push(readCodexTurnApprovalPolicy(pane, thread));
+        throw new Error("simulated permissions dir fsync failure");
+      }
+      syncDirectory(targetDir);
+    };
+    const turnsBeforeSyncFail = serverTurnStarts;
+    let syncFailOutputs = 0;
+    await expect(
+      websocketProxy(
+        socketPath,
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              Buffer.from(
+                `${JSON.stringify({
+                  id: 904,
+                  method: "turn/start",
+                  params: { threadId: thread, approvalPolicy: "never" },
+                })}\n`,
+              ),
+            );
+            controller.close();
+          },
+        }),
+        () => {
+          syncFailOutputs++;
+        },
+        (line) =>
+          observeCodexHumanTurn(pane, line.toString("utf8"), {
+            syncDir: failPermDirSync,
+          }),
+      ),
+    ).rejects.toThrow("simulated permissions dir fsync failure");
+    expect(observedDuringSync).toEqual(["never"]);
+    expect(syncFailOutputs).toBe(0);
+    expect(serverTurnStarts).toBe(turnsBeforeSyncFail);
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+
+    // (2) Existing `on-request` + `"default"` (Remove) where unlink succeeds then parent dir fsync
+    //     fails MUST restore `on-request` and not forward.
+    observedDuringSync.length = 0;
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: thread, approvalPolicy: "default" },
+        }),
+        { syncDir: failPermDirSync },
+      ),
+    ).rejects.toThrow("simulated permissions dir fsync failure");
+    expect(observedDuringSync).toEqual([undefined]);
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+
+    // (3) Absent permission file + `strict` catalog + `never` turn where both renames succeed then
+    //     permissions dir fsync fails MUST remove the newly written `never` file AND roll back
+    //     `sessions.json` to `strict` with unchanged revision.
+    rmSync(join(permDirPath, `${thread}.json`), { force: true });
+    await patchSession(record.id, { delegation: { policy: "strict" } });
+    const revBeforeStrictSyncFail = (await catalogRead()).revision;
+    observedDuringSync.length = 0;
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: thread, approvalPolicy: "never" },
+        }),
+        { syncDir: failPermDirSync },
+      ),
+    ).rejects.toThrow("simulated permissions dir fsync failure");
+    expect(observedDuringSync).toEqual(["never"]);
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBeUndefined();
+    const afterStrictSyncFail = await catalogRead();
+    expect(afterStrictSyncFail.revision).toBe(revBeforeStrictSyncFail);
+    expect(afterStrictSyncFail.sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+      "strict",
+    );
 
     // Upstream close must emit _kite/backend_closed.
     backendWs?.close();

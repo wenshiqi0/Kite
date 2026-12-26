@@ -32,12 +32,24 @@ export function privateDir(path: string): string {
   if ((info.mode & 0o7777) !== 0o700) chmodSync(path, 0o700);
   return path;
 }
+export function syncDirectory(dirPath: string): void {
+  const dir = openSync(dirPath, constants.O_RDONLY);
+  try {
+    fsyncSync(dir);
+  } finally {
+    closeSync(dir);
+  }
+}
 export interface StagedAtomicFile {
   readonly committed: boolean;
   commit(): void;
   cleanup(): void;
 }
-export function stageAtomicBytes(path: string, data: Uint8Array): StagedAtomicFile {
+export function stageAtomicBytes(
+  path: string,
+  data: Uint8Array,
+  syncDir: (dirPath: string) => void = syncDirectory,
+): StagedAtomicFile {
   const tmp = `${path}.${randomUUID()}.pending`;
   const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try {
@@ -61,12 +73,7 @@ export function stageAtomicBytes(path: string, data: Uint8Array): StagedAtomicFi
       if (renamed) return;
       renameSync(tmp, path);
       renamed = true;
-      const dir = openSync(dirname(path), constants.O_RDONLY);
-      try {
-        fsyncSync(dir);
-      } finally {
-        closeSync(dir);
-      }
+      syncDir(dirname(path));
     },
     cleanup() {
       if (!renamed && !cleaned && existsSync(tmp)) unlinkSync(tmp);

@@ -260,6 +260,7 @@ function applyStandaloneHumanTurnPolicy(record: SessionRecord, manualPermission:
 export interface StandaloneSideEffect {
   prepare(): void;
   commit(): void;
+  rollback?(): void;
   cleanup(): void;
 }
 /**
@@ -272,6 +273,7 @@ export async function reconcileStandaloneDelegationTransaction(
   manualPermission: boolean,
   sideEffect?: StandaloneSideEffect,
   timeoutMs?: number,
+  syncDir?: (dirPath: string) => void,
 ): Promise<boolean> {
   if (selector.id !== undefined && !SESSION_ID.test(selector.id)) return false;
   if (selector.codexThreadId !== undefined && !UUID.test(selector.codexThreadId)) return false;
@@ -282,6 +284,13 @@ export async function reconcileStandaloneDelegationTransaction(
     try {
       sideEffect.prepare();
       sideEffect.commit();
+    } catch (error) {
+      try {
+        sideEffect.rollback?.();
+      } catch {
+        /* preserve original error */
+      }
+      throw error;
     } finally {
       sideEffect.cleanup();
     }
@@ -309,12 +318,17 @@ export async function reconcileStandaloneDelegationTransaction(
         sideEffect?.prepare();
         if (changed) {
           const { bytes } = prepareCatalogDisk(current);
-          stagedCatalog = stageAtomicBytes(targetPath, bytes);
+          stagedCatalog = stageAtomicBytes(targetPath, bytes, syncDir);
         }
         stagedCatalog?.commit();
         sideEffect?.commit();
         return changed;
       } catch (error) {
+        try {
+          sideEffect?.rollback?.();
+        } catch {
+          /* preserve original error while still under sessions.lock */
+        }
         if (stagedCatalog?.committed && previousDiskBytes) {
           try {
             atomicBytes(targetPath, previousDiskBytes);

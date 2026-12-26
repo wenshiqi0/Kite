@@ -390,6 +390,13 @@ pub(super) fn resolve_endpoint(
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn sync_directory(dir: &Path) -> std::result::Result<(), String> {
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(any(target_os = "linux", test))]
 struct StagedPrivateFile {
     pending: PathBuf,
     target: PathBuf,
@@ -435,15 +442,20 @@ impl StagedPrivateFile {
     }
 
     fn commit(&mut self) -> std::result::Result<(), String> {
+        self.commit_with(sync_directory)
+    }
+
+    fn commit_with<S>(&mut self, mut sync_dir: S) -> std::result::Result<(), String>
+    where
+        S: FnMut(&Path) -> std::result::Result<(), String>,
+    {
         if self.committed {
             return Ok(());
         }
         fs::rename(&self.pending, &self.target).map_err(|e| e.to_string())?;
         self.committed = true;
         if let Some(parent) = self.target.parent() {
-            fs::File::open(parent)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| e.to_string())?;
+            sync_dir(parent)?;
         }
         Ok(())
     }
@@ -470,23 +482,88 @@ fn is_supported_approval_policy(policy: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
+enum PreviousPermState {
+    Absent,
+    NonRegular,
+    File(Vec<u8>),
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn snapshot_permission_file(path: &Path) -> std::result::Result<PreviousPermState, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PreviousPermState::Absent);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(PreviousPermState::NonRegular);
+    }
+    fs::read(path)
+        .map(PreviousPermState::File)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(any(target_os = "linux", test))]
 enum StagedPermissionChange {
-    Write(StagedPrivateFile),
-    Remove(PathBuf),
+    Write {
+        file: StagedPrivateFile,
+        previous: PreviousPermState,
+    },
+    Remove {
+        path: PathBuf,
+        previous: PreviousPermState,
+        removed: bool,
+    },
     Noop,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl StagedPermissionChange {
-    fn commit(self) -> std::result::Result<(), String> {
+    fn commit_with<S>(&mut self, mut sync_dir: S) -> std::result::Result<(), String>
+    where
+        S: FnMut(&Path) -> std::result::Result<(), String>,
+    {
         match self {
-            Self::Write(mut file) => file.commit(),
-            Self::Remove(path) => match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
+            Self::Write { file, .. } => file.commit_with(sync_dir),
+            Self::Remove { path, removed, .. } => match fs::remove_file(&*path) {
+                Ok(()) => {
+                    *removed = true;
+                    if let Some(parent) = path.parent() {
+                        sync_dir(parent)?;
+                    }
+                    Ok(())
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error.to_string()),
             },
             Self::Noop => Ok(()),
+        }
+    }
+
+    fn rollback(&self) {
+        match self {
+            Self::Write { file, previous } if file.committed => match previous {
+                PreviousPermState::File(bytes) => {
+                    let _ = atomic_write_private(&file.target, bytes);
+                }
+                PreviousPermState::Absent | PreviousPermState::NonRegular => {
+                    if fs::remove_file(&file.target).is_ok()
+                        && let Some(parent) = file.target.parent()
+                    {
+                        let _ = sync_directory(parent);
+                    }
+                }
+            },
+            Self::Remove {
+                path,
+                previous: PreviousPermState::File(bytes),
+                removed: true,
+            } => {
+                let _ = atomic_write_private(path, bytes);
+            }
+            _ => {}
         }
     }
 }
@@ -508,8 +585,13 @@ where
     let permissions_dir = endpoint.state_dir.join("permissions");
     ensure_private_dir(&permissions_dir, uid)?;
     let path = permissions_dir.join(format!("{thread_id}.json"));
+    let previous = snapshot_permission_file(&path)?;
     match approval_policy {
-        None | Some("") | Some("default") => Ok(StagedPermissionChange::Remove(path)),
+        None | Some("") | Some("default") => Ok(StagedPermissionChange::Remove {
+            path,
+            previous,
+            removed: false,
+        }),
         Some(policy) if is_supported_approval_policy(policy) => {
             let (pid, start_ticks) = verify_owner()?;
             let payload = json!({
@@ -522,9 +604,10 @@ where
                 "updated_ms": now_ms(),
             });
             let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            Ok(StagedPermissionChange::Write(StagedPrivateFile::stage(
-                &path, &bytes,
-            )?))
+            Ok(StagedPermissionChange::Write {
+                file: StagedPrivateFile::stage(&path, &bytes)?,
+                previous,
+            })
         }
         Some(_) => Ok(StagedPermissionChange::Noop),
     }
@@ -602,6 +685,29 @@ fn observe_codex_proxy_line_with_timeout<F>(
 ) -> std::result::Result<(), String>
 where
     F: FnOnce() -> std::result::Result<(u32, String), String>,
+{
+    observe_codex_proxy_line_with_sync(
+        endpoint,
+        line_bytes,
+        uid,
+        lock_timeout,
+        verify_owner,
+        sync_directory,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn observe_codex_proxy_line_with_sync<F, S>(
+    endpoint: &CodexEndpoint,
+    line_bytes: &[u8],
+    uid: u32,
+    lock_timeout: Duration,
+    verify_owner: F,
+    mut sync_dir: S,
+) -> std::result::Result<(), String>
+where
+    F: FnOnce() -> std::result::Result<(u32, String), String>,
+    S: FnMut(&Path) -> std::result::Result<(), String>,
 {
     if line_bytes.is_empty() {
         return Ok(());
@@ -684,7 +790,7 @@ where
     };
     // Stage permission file BEFORE staging/committing catalog so permissions dir/write failures
     // leave `sessions.json` completely untouched.
-    let staged_perm =
+    let mut staged_perm =
         stage_codex_turn_approval_policy_with(endpoint, thread_id, policy, uid, verify_owner)?;
     let mut staged_catalog = match (&sessions_path, &next_catalog_bytes) {
         (Some(path), Some(bytes)) => Some(StagedPrivateFile::stage(path, bytes)?),
@@ -692,11 +798,12 @@ where
     };
     let commit_result = (|| -> std::result::Result<(), String> {
         if let Some(catalog) = staged_catalog.as_mut() {
-            catalog.commit()?;
+            catalog.commit_with(&mut sync_dir)?;
         }
-        staged_perm.commit()
+        staged_perm.commit_with(&mut sync_dir)
     })();
     if let Err(error) = commit_result {
+        staged_perm.rollback();
         if staged_catalog.as_ref().is_some_and(|c| c.committed)
             && let (Some(path), Some(raw)) = (&sessions_path, &previous_raw)
         {
@@ -1852,6 +1959,111 @@ mod tests {
         assert_eq!(strict_rolled_back["revision"], 10);
         assert_eq!(
             strict_rolled_back["sessions"][0]["delegation"]["policy"],
+            "strict"
+        );
+
+        // Round 4 B-2 post-rename dir-fsync failure regression:
+        // (1) Existing `on-request` on `human_in_the_loop` session + `never` turn where rename
+        //     succeeds and parent dir fsync fails MUST roll back `perm_file` to `on-request`.
+        let mut hitl_catalog = catalog_downgraded.clone();
+        hitl_catalog["revision"] = json!(11);
+        hitl_catalog["sessions"][0]["delegation"] = json!({ "policy": "human_in_the_loop" });
+        fs::write(&sessions_path, serde_json::to_vec(&hitl_catalog).unwrap()).unwrap();
+        observe_codex_proxy_line_with(&sideband_ep, start_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        let perm_dir = state_dir.join("permissions");
+        let mut saw_never_on_disk = false;
+        let sync_err = observe_codex_proxy_line_with_sync(
+            &sideband_ep,
+            never_line.as_bytes(),
+            uid,
+            Duration::from_secs(1),
+            || Ok((4242, "987654".into())),
+            |dir| {
+                if dir == perm_dir {
+                    let mid: Value =
+                        serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+                    saw_never_on_disk = mid["approval_policy"] == "never";
+                    Err("simulated permissions dir fsync failure".to_string())
+                } else {
+                    sync_directory(dir)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(saw_never_on_disk);
+        assert!(sync_err.contains("simulated permissions dir fsync failure"));
+        let restored_perm: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(restored_perm["approval_policy"], "on-request");
+
+        // (2) Existing `on-request` + `"default"` (Remove) where unlink succeeds and parent dir
+        //     fsync fails MUST restore `on-request`.
+        let reset_sync_line = format!(
+            "{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\",\"approvalPolicy\":\"default\"}}}}"
+        );
+        let mut saw_removed_on_disk = false;
+        assert!(
+            observe_codex_proxy_line_with_sync(
+                &sideband_ep,
+                reset_sync_line.as_bytes(),
+                uid,
+                Duration::from_secs(1),
+                || Ok((4242, "987654".into())),
+                |dir| {
+                    if dir == perm_dir {
+                        saw_removed_on_disk = !perm_file.exists();
+                        Err("simulated remove dir fsync failure".to_string())
+                    } else {
+                        sync_directory(dir)
+                    }
+                },
+            )
+            .is_err()
+        );
+        assert!(saw_removed_on_disk);
+        let restored_after_remove: Value =
+            serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(restored_after_remove["approval_policy"], "on-request");
+
+        // (3) Absent perm file + `strict` catalog + `never` turn where both catalog & perm rename
+        //     succeed and perm dir fsync fails MUST remove the new `never` file AND roll back
+        //     `sessions.json` to `strict` with unchanged revision.
+        fs::remove_file(&perm_file).unwrap();
+        fs::write(&sessions_path, serde_json::to_vec(&strict_catalog).unwrap()).unwrap();
+        let mut saw_strict_unlocked_and_never = false;
+        assert!(
+            observe_codex_proxy_line_with_sync(
+                &sideband_ep,
+                never_line.as_bytes(),
+                uid,
+                Duration::from_secs(1),
+                || Ok((4242, "987654".into())),
+                |dir| {
+                    if dir == perm_dir {
+                        let mid_perm: Value =
+                            serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+                        let mid_cat: Value =
+                            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+                        saw_strict_unlocked_and_never = mid_perm["approval_policy"] == "never"
+                            && mid_cat["sessions"][0]["delegation"]["policy"]
+                                == "human_in_the_loop";
+                        Err("simulated strict+perm dir fsync failure".to_string())
+                    } else {
+                        sync_directory(dir)
+                    }
+                },
+            )
+            .is_err()
+        );
+        assert!(saw_strict_unlocked_and_never);
+        assert!(!perm_file.exists());
+        let strict_after_sync_fail: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(strict_after_sync_fail["revision"], 10);
+        assert_eq!(
+            strict_after_sync_fail["sessions"][0]["delegation"]["policy"],
             "strict"
         );
 
