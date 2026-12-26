@@ -2056,6 +2056,7 @@ mod tests {
                 session_id: "parent".into(),
                 provider: Some("codex".into()),
             }),
+            spawned_by: None,
             label: Some("Worker".into()),
             role: None,
             policy: DelegationPolicy::HumanInTheLoop,

@@ -1168,6 +1168,110 @@ test("v2 auto policy runs target auto tier without linked worktree while preserv
     }),
   ).rejects.toThrow();
 
+  // 9. Verified standalone session (`spawnedBy`, no `parent`) supports inherited `auto`,
+  // routes user questions to Kite client/Inbox instead of failing with -32601, rejects
+  // `answer`/`decide` from the spawner, and exposes `spawnedBy` in `session/list`.
+  const standalone = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "codex",
+        controlPlaneVersion: 2,
+        delegation: {
+          spawnedBy: parent,
+          policy: "auto",
+          inheritedFromParent: true,
+          label: "Side investigation",
+          writeLock: true,
+        },
+      },
+    },
+  });
+  const standaloneId = string(standalone.sessionId);
+  expect(object(object(standalone._meta).kite).delegation).toMatchObject({
+    spawnedBy: parent,
+    policy: "auto",
+    inheritedFromParent: true,
+    label: "Side investigation",
+  });
+  expect(object(object(standalone._meta).kite).delegation).not.toHaveProperty("parent");
+  await client.call("_kite/session/submit", { sessionId: standaloneId, prompt: f.prompt });
+  expect(f.runs.get(standaloneId)?.params).toMatchObject({ approvalPolicy: "never" });
+  f.runs.get(standaloneId)?.send({
+    id: "standalone-approve-1",
+    method: "item/commandExecution/requestApproval",
+    params: { command: "bun test", cwd: f.root },
+  });
+  f.runs.get(standaloneId)?.send({
+    id: "standalone-question-1",
+    method: "item/tool/requestUserInput",
+    params: { questions: [{ id: "scope", question: "Investigate prod logs too?" }] },
+  });
+  // Tool approval auto-accepts; question is NOT rejected with -32601 and awaits Kite client/user.
+  expect(f.writes.get(standaloneId)).toEqual([
+    { id: "standalone-approve-1", result: { decision: "accept" } },
+  ]);
+  expect(await client.call("_kite/session/status", { sessionId: standaloneId })).toMatchObject({
+    state: "waiting_question",
+    pendingInteraction: {
+      kind: "question",
+      id: "standalone-question-1",
+      question: "Investigate prod logs too?",
+    },
+  });
+  // Spawner is NOT a direct parent and cannot call answer/decide on a standalone session.
+  await expect(
+    client.call("_kite/session/answer", {
+      sessionId: standaloneId,
+      parent,
+      questionId: "standalone-question-1",
+      answers: ["yes"],
+    }),
+  ).rejects.toThrow("immediate parent");
+  f.runs.get(standaloneId)?.send({
+    method: "serverRequest/resolved",
+    params: { requestId: "standalone-question-1" },
+  });
+  expect((await client.call("_kite/session/status", { sessionId: standaloneId })).state).toBe(
+    "working",
+  );
+  f.finish(standaloneId);
+
+  const standaloneListed = array(
+    (await client.call("session/list", { _meta: { kite: {} } })).sessions,
+  )
+    .map(object)
+    .find((row) => row.sessionId === standaloneId);
+  expect(object(object(standaloneListed?._meta).kite)).toMatchObject({
+    parent: null,
+    spawnedBy: parent,
+    policy: "auto",
+    inheritedFromParent: true,
+    label: "Side investigation",
+  });
+  // Filtering by parentSessionId must NOT include standalone sessions that only set spawnedBy.
+  const childOnly = array(
+    (await client.call("session/list", { _meta: { kite: { parentSessionId: parent.sessionId } } }))
+      .sessions,
+  ).map(object);
+  expect(childOnly.some((row) => row.sessionId === standaloneId)).toBe(false);
+
+  // 10. Reject mutually exclusive parent + spawnedBy.
+  await expect(
+    client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { parent, spawnedBy: parent, policy: "human_in_the_loop" },
+        },
+      },
+    }),
+  ).rejects.toThrow("mutually exclusive");
+
   client.close();
 });
 

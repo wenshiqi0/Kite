@@ -1,4 +1,13 @@
-import { chmodSync, closeSync, constants, existsSync, openSync, rmSync, unlinkSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+} from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 import {
   admit,
@@ -62,6 +71,7 @@ import {
   catalogRoot,
   catalogUnlocked,
   patchSessionWithRevision,
+  reconcileStandaloneDelegationOnHumanTurn,
   registryKey,
   saveCatalogUnlocked,
   sessionDeleted,
@@ -749,7 +759,32 @@ export function readCodexTurnApprovalPolicy(
   }
 }
 
-export function observeCodexProxyLine(pane: string, line: string): void {
+export function codexConfigApprovalPolicy(): string | undefined {
+  const path = join(process.env.CODEX_HOME || join(home(), ".codex"), "config.toml");
+  if (!existsSync(path)) return undefined;
+  try {
+    const content = readFileSync(path, "utf8");
+    if (content.length > 256 * 1024) return undefined;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (trimmed.startsWith("[")) break;
+      const match = /^approval_policy\s*=\s*(?:"([^"\\]+)"|'([^']+)')(?:\s*(?:#.*)?)?$/.exec(
+        trimmed,
+      );
+      if (match) return match[1] ?? match[2];
+    }
+  } catch {
+    /* fail closed */
+  }
+  return undefined;
+}
+
+export function observeCodexProxyLine(
+  pane: string,
+  line: string,
+  options?: { humanTurn?: boolean },
+): void {
   if (!line.includes('"turn/start"')) return;
   try {
     const msg = object(parse(line));
@@ -758,6 +793,24 @@ export function observeCodexProxyLine(pane: string, line: string): void {
     if (typeof params.threadId !== "string" || !UUID.test(params.threadId)) return;
     const policy = typeof params.approvalPolicy === "string" ? params.approvalPolicy : undefined;
     recordCodexTurnApprovalPolicy(pane, params.threadId, policy);
+    if (
+      options?.humanTurn &&
+      (policy === undefined ||
+        policy === "" ||
+        policy === "default" ||
+        CODEX_APPROVAL_POLICIES.has(policy))
+    ) {
+      const explicitManual =
+        policy !== undefined &&
+        policy !== "" &&
+        policy !== "default" &&
+        policy !== "never" &&
+        CODEX_APPROVAL_POLICIES.has(policy);
+      void reconcileStandaloneDelegationOnHumanTurn(
+        { codexThreadId: params.threadId },
+        explicitManual,
+      ).catch(() => {});
+    }
   } catch {
     /* never interrupt proxy forwarding on malformed or partial client input */
   }
@@ -773,7 +826,7 @@ function observeCodexProxyInput(
   const flushLine = () => {
     if (!skipping && pendingBytes > 0) {
       const line = Buffer.concat(chunks, pendingBytes).toString("utf8");
-      observeCodexProxyLine(pane, line);
+      observeCodexProxyLine(pane, line, { humanTurn: true });
     }
     chunks = [];
     pendingBytes = 0;

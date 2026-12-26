@@ -55,6 +55,7 @@ pub(super) struct CodexEndpoint {
     pub(super) pid: u32,
     pub(super) start_ticks: String,
     pub(super) state_dir: PathBuf,
+    pub(super) catalog_dir: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,6 +347,7 @@ where
         pid,
         start_ticks,
         state_dir: state_dir.to_path_buf(),
+        catalog_dir: PathBuf::new(),
     })
 }
 
@@ -376,8 +378,9 @@ pub(super) fn resolve_endpoint(
     #[cfg(target_os = "linux")]
     {
         let state_dir = home.join(".local/state/kite/codex");
-        let endpoint =
+        let mut endpoint =
             read_codex_registry_with(&state_dir, pane, uid, proc_start_ticks, proc_argv)?;
+        endpoint.catalog_dir = home.join(".local/share/kite");
         Ok(PaneEndpoint::CodexWebSocket(endpoint))
     }
     #[cfg(not(target_os = "linux"))]
@@ -472,6 +475,97 @@ where
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn reconcile_standalone_delegation_on_human_turn(
+    catalog_dir: &Path,
+    thread_id: &str,
+    manual_permission: bool,
+    uid: u32,
+) -> std::result::Result<bool, String> {
+    if catalog_dir.as_os_str().is_empty() || !is_lowercase_uuid(thread_id) {
+        return Ok(false);
+    }
+    let sessions_path = catalog_dir.join("sessions.json");
+    if !sessions_path.exists() {
+        return Ok(false);
+    }
+    ensure_private_dir(catalog_dir, uid)?;
+    let lock_path = catalog_dir.join("sessions.lock");
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match lock_file.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let raw = fs::read(&sessions_path).map_err(|e| e.to_string())?;
+    let mut catalog: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let Some(root) = catalog.as_object_mut() else {
+        return Ok(false);
+    };
+    let Some(sessions) = root.get_mut("sessions").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for row in sessions.iter_mut() {
+        let Some(obj) = row.as_object_mut() else {
+            continue;
+        };
+        if obj.get("archived").and_then(Value::as_bool) == Some(true)
+            || obj.get("provider").and_then(Value::as_str) != Some("codex")
+        {
+            continue;
+        }
+        let matches_thread = obj
+            .get("reference")
+            .and_then(Value::as_object)
+            .is_some_and(|r| {
+                r.get("kind").and_then(Value::as_str) == Some("id")
+                    && r.get("agent").and_then(Value::as_str) == Some("codex")
+                    && r.get("value").and_then(Value::as_str) == Some(thread_id)
+            });
+        if !matches_thread {
+            continue;
+        }
+        let Some(delegation) = obj.get_mut("delegation").and_then(Value::as_object_mut) else {
+            break;
+        };
+        if delegation.get("parent").is_some_and(|p| !p.is_null()) {
+            break;
+        }
+        let policy = delegation.get("policy").and_then(Value::as_str);
+        if policy == Some("strict")
+            || (matches!(policy, Some("auto" | "isolated_auto")) && manual_permission)
+        {
+            delegation.insert("policy".to_string(), json!("human_in_the_loop"));
+            delegation.remove("inheritedFromParent");
+            changed = true;
+        }
+        break;
+    }
+    if !changed {
+        return Ok(false);
+    }
+    if let Some(revision) = root.get("revision").and_then(Value::as_u64) {
+        root.insert("revision".to_string(), json!(revision + 1));
+    }
+    root.insert("now_ms".to_string(), json!(now_ms()));
+    let bytes = serde_json::to_vec(&catalog).map_err(|e| e.to_string())?;
+    atomic_write_private(&sessions_path, &bytes)?;
+    Ok(true)
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn observe_codex_proxy_line_with<F>(
     endpoint: &CodexEndpoint,
     line_bytes: &[u8],
@@ -505,7 +599,27 @@ fn observe_codex_proxy_line_with<F>(
         return;
     }
     let policy = params.get("approvalPolicy").and_then(Value::as_str);
-    let _ = record_codex_turn_approval_policy_with(endpoint, thread_id, policy, uid, verify_owner);
+    if record_codex_turn_approval_policy_with(endpoint, thread_id, policy, uid, verify_owner)
+        .is_err()
+    {
+        return;
+    }
+    let recognized = match policy {
+        None | Some("") | Some("default") => true,
+        Some(p) => is_supported_approval_policy(p),
+    };
+    if recognized {
+        let explicit_manual = matches!(
+            policy,
+            Some(p) if is_supported_approval_policy(p) && p != "never"
+        );
+        let _ = reconcile_standalone_delegation_on_human_turn(
+            &endpoint.catalog_dir,
+            thread_id,
+            explicit_manual,
+            uid,
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1345,6 +1459,7 @@ mod tests {
             pid: std::process::id(),
             start_ticks: "12345".into(),
             state_dir: state_dir.clone(),
+            catalog_dir: PathBuf::new(),
         };
 
         let server = tokio::spawn(async move {
@@ -1394,12 +1509,45 @@ mod tests {
         server.await.unwrap();
 
         // Also test sideband policy writer/remover independently of /proc.
+        let catalog_dir = root.path().join("share-kite");
+        make_private_dir(&catalog_dir);
+        let child_thread = "66666666-6666-4777-8888-999999999999";
+        let sessions_path = catalog_dir.join("sessions.json");
+        fs::write(
+            &sessions_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "revision": 3,
+                "sessions": [
+                    {
+                        "id": "a".repeat(32),
+                        "provider": "codex",
+                        "title": "Standalone strict",
+                        "reference": { "source": "kite:codex", "agent": "codex", "kind": "id", "value": thread },
+                        "delegation": { "policy": "strict" }
+                    },
+                    {
+                        "id": "b".repeat(32),
+                        "provider": "codex",
+                        "title": "Child strict",
+                        "reference": { "source": "kite:codex", "agent": "codex", "kind": "id", "value": child_thread },
+                        "delegation": {
+                            "parent": { "machine": "mini", "sessionId": "c".repeat(32) },
+                            "policy": "strict"
+                        }
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let sideband_ep = CodexEndpoint {
             pane: pane.clone(),
             socket: sock,
             pid: 4242,
             start_ticks: "987654".into(),
             state_dir: state_dir.clone(),
+            catalog_dir: catalog_dir.clone(),
         };
         let start_line = format!(
             "{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\",\"approvalPolicy\":\"on-request\"}}}}"
@@ -1416,6 +1564,62 @@ mod tests {
         assert_eq!(saved["thread_id"], thread);
         assert_eq!(saved["approval_policy"], "on-request");
         assert_eq!(fs::metadata(&perm_file).unwrap().mode() & 0o777, 0o600);
+        // Standalone strict promoted to human_in_the_loop on human UI turn.
+        let catalog_after: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(catalog_after["revision"], 4);
+        assert_eq!(
+            catalog_after["sessions"][0]["delegation"]["policy"],
+            "human_in_the_loop"
+        );
+        // Delegated child strict must NEVER be unlocked by standalone reconciliation.
+        let child_line = format!(
+            "{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{child_thread}\",\"approvalPolicy\":\"never\"}}}}"
+        );
+        observe_codex_proxy_line_with(&sideband_ep, child_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        });
+        let catalog_child: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(
+            catalog_child["sessions"][1]["delegation"]["policy"],
+            "strict"
+        );
+        // Standalone auto must NOT be downgraded by omitted/default approvalPolicy.
+        let mut auto_catalog = catalog_child;
+        auto_catalog["sessions"][0]["delegation"] = json!({
+            "policy": "auto",
+            "inheritedFromParent": true,
+            "spawnedBy": { "machine": "mini", "sessionId": "d".repeat(32) }
+        });
+        fs::write(&sessions_path, serde_json::to_vec(&auto_catalog).unwrap()).unwrap();
+        let default_line =
+            format!("{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\"}}}}");
+        observe_codex_proxy_line_with(&sideband_ep, default_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        });
+        let catalog_kept: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(catalog_kept["sessions"][0]["delegation"]["policy"], "auto");
+        assert_eq!(
+            catalog_kept["sessions"][0]["delegation"]["inheritedFromParent"],
+            true
+        );
+        // Standalone auto IS downgraded to human_in_the_loop (clearing inheritedFromParent) on explicit manual turn.
+        observe_codex_proxy_line_with(&sideband_ep, start_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        });
+        let catalog_downgraded: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(
+            catalog_downgraded["sessions"][0]["delegation"]["policy"],
+            "human_in_the_loop"
+        );
+        assert!(
+            catalog_downgraded["sessions"][0]["delegation"]
+                .get("inheritedFromParent")
+                .is_none()
+        );
 
         // "default" deletes the override file.
         let reset_line = format!(
@@ -1466,6 +1670,7 @@ mod tests {
             pid: 99,
             start_ticks: "1".into(),
             state_dir: state_dir.clone(),
+            catalog_dir: PathBuf::new(),
         };
         let t1 = tokio::spawn(async move {
             serve_codex_websocket(
@@ -1508,6 +1713,7 @@ mod tests {
             pid: 99,
             start_ticks: "1".into(),
             state_dir: state_dir.clone(),
+            catalog_dir: PathBuf::new(),
         };
         let t2 = tokio::spawn(async move {
             serve_codex_websocket(
@@ -1546,6 +1752,7 @@ mod tests {
             pid: 99,
             start_ticks: "1".into(),
             state_dir,
+            catalog_dir: PathBuf::new(),
         };
         let t3 = tokio::spawn(async move {
             serve_codex_websocket(
@@ -1683,6 +1890,7 @@ mod tests {
             pid: 99,
             start_ticks: "1".into(),
             state_dir,
+            catalog_dir: PathBuf::new(),
         };
         let proxy_task = tokio::spawn(async move {
             serve_codex_websocket(server_in, Arc::new(Mutex::new(server_out)), ep, uid, None).await

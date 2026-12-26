@@ -44,6 +44,7 @@ import {
   isHarnessStateDirManaged,
   readAntigravityCatalogCache,
 } from "./antigravity-catalog";
+import { reconcileStandaloneDelegationOnHumanTurn } from "./catalog";
 import {
   connectHarness,
   type HarnessInfo,
@@ -1898,6 +1899,21 @@ export class Owner {
         inherited
           ? inherited[2]
           : permissionValues(p.sessionSettings, this.effectiveSettings);
+    if (method === "turn/start" && p._kiteRequireIdle !== true) {
+      const explicitSettings = p.sessionSettings !== undefined;
+      const manualPermission =
+        explicitSettings &&
+        (this.info.provider === "antigravity" || this.info.provider === "pi"
+          ? typeof settings.tool_permission === "string" && settings.tool_permission !== "turbo"
+          : this.info.provider === "ply"
+            ? typeof settings.approval_mode === "string" &&
+              settings.approval_mode !== "bypass" &&
+              settings.approval_mode !== "auto"
+            : false);
+      await reconcileStandaloneDelegationOnHumanTurn({ id: this.info.id }, manualPermission).catch(
+        () => undefined,
+      );
+    }
     if (this.turn) {
       check(p._kiteRequireIdle !== true, "remote session already has an active turn");
       check(!this.cancelled && this.appends < 16, "pending input limit reached");

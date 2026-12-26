@@ -3734,3 +3734,134 @@ test("Antigravity fast-start serves cached catalog immediately, runs first turn 
     rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("Owner human UI turn reconciles standalone delegation policy while ACP _kiteRequireIdle turns do not", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-agy-standalone-reconcile-"));
+  const prevHome = process.env.HOME;
+  process.env.HOME = root;
+  const sessionId = "d".repeat(32);
+  const threadId = crypto.randomUUID();
+  const shareDir = join(root, ".local/share/kite");
+  mkdirSync(shareDir, { recursive: true });
+  const writeCatalog = (delegation: Record<string, unknown>) =>
+    writeFileSync(
+      join(shareDir, "sessions.json"),
+      JSON.stringify({
+        version: 1,
+        revision: 1,
+        sessions: [
+          {
+            id: sessionId,
+            provider: "antigravity",
+            title: "Standalone owner",
+            cwd: root,
+            archived: false,
+            reference: {
+              source: "kite:harness",
+              agent: "antigravity",
+              kind: "id",
+              value: threadId,
+            },
+            delegation,
+          },
+        ],
+      }),
+    );
+  const readDelegation = () =>
+    object(array(object(parse(readFileSync(join(shareDir, "sessions.json"), "utf8"))).sessions)[0])
+      .delegation;
+
+  writeCatalog({ policy: "strict" });
+  writeFileSync(
+    join(root, "session.json"),
+    JSON.stringify({
+      id: sessionId,
+      thread: threadId,
+      provider: "antigravity",
+      cwd: root,
+      model: "gemini-pro",
+      command: [
+        "env",
+        `HOME=${root}`,
+        "KITE_FIXTURE_AGY_SIGNED_IN=1",
+        process.execPath,
+        resolve("packages/host/test/fixtures/antigravity.ts"),
+      ],
+    }),
+  );
+  const owner = new Owner(root);
+  const waitIdle = async () => {
+    for (let i = 0; i < 200; i++) {
+      const statePath = join(root, "state.json");
+      if (existsSync(statePath)) {
+        const st = object(parse(readFileSync(statePath, "utf8"))).status;
+        if (st === "done" || st === "idle") return;
+      }
+      await Bun.sleep(15);
+    }
+    throw new Error("owner did not reach idle");
+  };
+  try {
+    await owner.initialize();
+    // 1. ACP turn (_kiteRequireIdle: true) must NOT unlock standalone strict policy.
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      _kiteRequireIdle: true,
+      sessionSettings: { tool_permission: "default" },
+      input: [{ type: "text", text: "quick" }],
+    });
+    await waitIdle();
+    expect(readDelegation()).toMatchObject({ policy: "strict" });
+
+    // 2. Human UI turn (no _kiteRequireIdle) with Turbo unlocks standalone strict -> human_in_the_loop.
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      sessionSettings: { tool_permission: "turbo" },
+      input: [{ type: "text", text: "quick" }],
+    });
+    await waitIdle();
+    expect(readDelegation()).toMatchObject({ policy: "human_in_the_loop" });
+
+    // 3. Human UI turn without sessionSettings must NOT downgrade standalone auto.
+    writeCatalog({
+      policy: "auto",
+      inheritedFromParent: true,
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      input: [{ type: "text", text: "quick" }],
+    });
+    await waitIdle();
+    expect(readDelegation()).toEqual({
+      policy: "auto",
+      inheritedFromParent: true,
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+
+    // 4. Human UI turn explicitly downgrading standalone auto -> default clears auto & inheritedFromParent.
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      sessionSettings: { tool_permission: "default" },
+      input: [{ type: "text", text: "quick" }],
+    });
+    await waitIdle();
+    expect(readDelegation()).toEqual({
+      policy: "human_in_the_loop",
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+  } finally {
+    owner.close();
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);

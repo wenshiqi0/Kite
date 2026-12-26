@@ -7,8 +7,8 @@ import { join } from "node:path";
 import { check, object, type RpcMessage, type SessionRecord } from "@kite/protocol";
 import { startTicks } from "@kite/runtime";
 import { connectBackend } from "../src/acp-backend";
-import { catalogWrite } from "../src/catalog";
-import { readCodexTurnApprovalPolicy, registryPath } from "../src/codex";
+import { catalogRead, catalogWrite, patchSession } from "../src/catalog";
+import { observeCodexProxyLine, readCodexTurnApprovalPolicy, registryPath } from "../src/codex";
 import { websocketProxy, websocketRpc } from "../src/websocket";
 
 const root = mkdtempSync(join(tmpdir(), "kite-ws-test-"));
@@ -414,9 +414,61 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
     expect(backend.status).toBe("idle");
     expect(sawConcurrentWave).toBe(true);
 
-    // Outbound turn/start must invoke observeCodexProxyLine and persist approvalPolicy.
+    // Outbound turn/start via ACP connectBackend must persist approvalPolicy
+    // without unlocking a standalone strict delegation (only human UI proxy turns unlock).
+    await patchSession(record.id, { delegation: { policy: "strict" } });
     await backend.call("turn/start", { threadId: thread, approvalPolicy: "on-request" });
     expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    expect((await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+      "strict",
+    );
+
+    // Human UI proxy turn (humanTurn: true) unlocks standalone strict -> human_in_the_loop.
+    observeCodexProxyLine(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "never" },
+      }),
+      { humanTurn: true },
+    );
+    await Bun.sleep(20);
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("never");
+    expect((await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+      "human_in_the_loop",
+    );
+
+    // Omitted/default approvalPolicy on standalone auto must NOT downgrade auto.
+    await patchSession(record.id, {
+      delegation: {
+        policy: "auto",
+        inheritedFromParent: true,
+        spawnedBy: { machine: "mini", sessionId: "f".repeat(32) },
+      },
+    });
+    observeCodexProxyLine(
+      pane,
+      JSON.stringify({ method: "turn/start", params: { threadId: thread } }),
+      { humanTurn: true },
+    );
+    await Bun.sleep(20);
+    const keptAuto = (await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation;
+    expect(keptAuto?.policy).toBe("auto");
+    expect(keptAuto?.inheritedFromParent).toBe(true);
+
+    // Explicit human UI proxy downgrade on standalone auto clears inheritedFromParent and policy -> human_in_the_loop.
+    observeCodexProxyLine(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "on-request" },
+      }),
+      { humanTurn: true },
+    );
+    await Bun.sleep(20);
+    const downgraded = (await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation;
+    expect(downgraded?.policy).toBe("human_in_the_loop");
+    expect(downgraded?.inheritedFromParent).toBeUndefined();
 
     // Upstream close must emit _kite/backend_closed.
     activeWs?.close();

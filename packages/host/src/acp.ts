@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { parseArgs } from "node:util";
@@ -55,6 +55,7 @@ import { kiteAcpConnector } from "@kite/providers/acp";
 import { catalogRead } from "@kite/providers/catalog";
 import {
   backendRpc,
+  codexConfigApprovalPolicy,
   readCodexTurnApprovalPolicy,
   readRegistry,
   registryPath,
@@ -347,7 +348,7 @@ const operations = {
   spawn: {
     method: "session/new",
     description:
-      "Create a session under the verified Kite parent or an explicitly supplied parent. Omit peer to choose by capacity; omit provider/model/effort to use Kite's runtime subtask defaults. The direct parent handles child questions and manual reviews. Strict parents retain strict limits. Standalone and external callers default to strict.",
+      "Create a session under the verified Kite parent, an explicitly supplied parent, or as a top-level standalone session (`standalone: true`). Omit peer to choose by capacity; omit provider/model/effort to use Kite's runtime subtask defaults. For delegated children, the direct parent handles questions and manual reviews. Verified local Kite callers retain their permission tier (`human_in_the_loop`, `auto`, or `strict`) for standalone sessions with `spawnedBy` provenance while keeping them top-level; unverified external callers default to `strict`.",
     schema: schema(["cwd"], {
       peer: {
         ...textField,
@@ -371,7 +372,8 @@ const operations = {
       }),
       standalone: {
         ...boolField,
-        description: "Set true only for an independent session requested by the user.",
+        description:
+          "Set true to launch an independent top-level session (no parent binding; questions/approvals go directly to the user). Use when requested by the user or after the user agrees to split an unexpected out-of-context investigation.",
       },
       label: textField,
       role: textField,
@@ -628,31 +630,11 @@ async function waitAny(catalog: PeerCatalog, args: ObjectValue, signal: AbortSig
 
 interface SpawnContext {
   parent?: ObjectValue;
+  spawnedBy?: ObjectValue;
   defaultPolicy: DelegationPolicy;
   verifiedLocal: boolean;
   parentStrict: boolean;
   parentAuto: boolean;
-}
-
-function codexConfigApprovalPolicy(): string | undefined {
-  const path = join(process.env.CODEX_HOME || join(home(), ".codex"), "config.toml");
-  if (!existsSync(path)) return undefined;
-  try {
-    const content = readFileSync(path, "utf8");
-    if (content.length > 256 * 1024) return undefined;
-    for (const rawLine of content.split(/\r?\n/)) {
-      const trimmed = rawLine.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      if (trimmed.startsWith("[")) break;
-      const match = /^approval_policy\s*=\s*(?:"([^"\\]+)"|'([^']+)')(?:\s*(?:#.*)?)?$/.exec(
-        trimmed,
-      );
-      if (match) return match[1] ?? match[2];
-    }
-  } catch {
-    /* fail closed */
-  }
-  return undefined;
 }
 
 async function inspectParentAutoPermission(caller: SessionRecord): Promise<boolean> {
@@ -745,18 +727,30 @@ async function verifiedCaller(managed: string | undefined, codex: string | undef
 
 async function spawnParent(args: ObjectValue): Promise<SpawnContext> {
   const standalone = args.standalone === undefined ? false : boolean(args.standalone);
+  const managed = process.env.KITE_SESSION_ID;
+  const codex = process.env.CODEX_THREAD_ID;
   if (standalone) {
     check(args.parent === undefined, "standalone and parent are mutually exclusive");
+    if (managed === undefined && codex === undefined) {
+      return {
+        defaultPolicy: "strict",
+        verifiedLocal: false,
+        parentStrict: false,
+        parentAuto: false,
+      };
+    }
+    const { caller, parent: callerRef } = await verifiedCaller(managed, codex);
+    const parentStrict = caller.delegation?.policy === "strict";
+    const parentAuto = !parentStrict && (await inspectParentAutoPermission(caller));
     return {
-      defaultPolicy: "strict",
-      verifiedLocal: false,
-      parentStrict: false,
-      parentAuto: false,
+      spawnedBy: { ...callerRef },
+      defaultPolicy: parentStrict ? "strict" : parentAuto ? "auto" : "human_in_the_loop",
+      verifiedLocal: true,
+      parentStrict,
+      parentAuto,
     };
   }
   const explicit = args.parent === undefined ? undefined : sessionParent(args.parent);
-  const managed = process.env.KITE_SESSION_ID;
-  const codex = process.env.CODEX_THREAD_ID;
   if (managed === undefined && codex === undefined) {
     check(
       explicit,
@@ -820,7 +814,7 @@ async function sessionControl(
     const resolvedProvider = provider === undefined ? RUNTIME_DEFAULTS.subtask.provider : provider;
     check(isChatProvider(resolvedProvider), "invalid remote provider");
     const requestedPolicy = policy === undefined ? undefined : delegationPolicy(policy);
-    const { parent, defaultPolicy, verifiedLocal, parentStrict, parentAuto } =
+    const { parent, spawnedBy, defaultPolicy, verifiedLocal, parentStrict, parentAuto } =
       await spawnParent(params);
     const resolvedPolicy = requestedPolicy ?? defaultPolicy;
     check(
@@ -859,6 +853,7 @@ async function sessionControl(
                 ...(inheritedFromParent ? { inheritedFromParent: true } : {}),
                 role,
                 parent,
+                ...(spawnedBy ? { spawnedBy } : {}),
                 label,
                 writeLock,
                 worktreeIsolated,
@@ -956,7 +951,7 @@ async function mcp(catalog: PeerCatalog): Promise<void> {
         serverInfo: { name: "kite-acp", version: "1" },
         capabilities: { tools: {} },
         instructions:
-          "Use kite_session_* for every new remote task, including short tasks. Also use kite_session_list, kite_session_status, and kite_session_read (pass recentTurns for multi-turn handoff or read live/crashed turns) to inspect or recover cross-machine sessions instead of reading remote session catalogs or transcripts over SSH. kite_session_spawn binds the active Kite parent automatically (leave parent unset in a Kite session; pass a cwd inside the target host's configured --workspace roots). Set standalone only for an independent session requested by the user. Recover and search with kite_session_list (supports query and newest-first ordering), submit with kite_session_send, and inspect with kite_session_status, kite_session_wait_any, and kite_session_read. Use kite_session_answer for waiting_question and kite_session_decide for waiting_approval. The direct parent handles both, asks in its own session only when uncertain or missing authority, then relays the result to the child. kite_remote_task is reserved for existing automation. If a peer lacks session control v2, report that its gateway needs updating.",
+          "Use kite_session_* for every new remote task, including short tasks. Also use kite_session_list, kite_session_status, and kite_session_read (pass recentTurns for multi-turn handoff or read live/crashed turns) to inspect or recover cross-machine sessions instead of reading remote session catalogs or transcripts over SSH. kite_session_spawn binds the active Kite parent automatically for in-scope subtasks (leave parent unset; pass a cwd inside the target host's configured --workspace roots). Pass standalone: true to launch a top-level independent session (with spawnedBy provenance, no parent binding, and user-routed Inbox approvals/questions) when requested by the user or after proactively confirming with the user to split an unexpected out-of-context investigation. Recover and search with kite_session_list (supports query and newest-first ordering), submit with kite_session_send, and inspect with kite_session_status, kite_session_wait_any, and kite_session_read. Use kite_session_answer for waiting_question and kite_session_decide for waiting_approval on direct children. The direct parent handles both, asks in its own session only when uncertain or missing authority, then relays the result to the child. kite_remote_task is reserved for existing automation. If a peer lacks session control v2, report that its gateway needs updating.",
       };
     }
     check(initialized, "initialize MCP first");

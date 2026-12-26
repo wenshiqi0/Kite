@@ -13,6 +13,7 @@ import {
   type SessionRecord,
   session,
   string,
+  UUID,
 } from "@kite/protocol";
 import { atomic, home, locked, privateDir, readJson, same, sha256 } from "@kite/runtime";
 import { codexThread, setCodexArchived } from "./codex-storage";
@@ -224,4 +225,48 @@ export async function patchSession(
   fields: Partial<SessionRecord>,
 ): Promise<SessionRecord> {
   return (await patchSessionWithRevision(id, fields)).record;
+}
+function applyStandaloneHumanTurnPolicy(record: SessionRecord, manualPermission: boolean): boolean {
+  const delegation = record.delegation;
+  if (!delegation || delegation.parent) return false;
+  if (delegation.policy === "strict") {
+    delegation.policy = "human_in_the_loop";
+    delete delegation.inheritedFromParent;
+    return true;
+  }
+  if ((delegation.policy === "auto" || delegation.policy === "isolated_auto") && manualPermission) {
+    delegation.policy = "human_in_the_loop";
+    delete delegation.inheritedFromParent;
+    return true;
+  }
+  return false;
+}
+/**
+ * Reconcile a top-level standalone session's delegation policy when a human
+ * starts a turn directly from Kite UI (never affects delegated children).
+ */
+export async function reconcileStandaloneDelegationOnHumanTurn(
+  selector: { id?: string; codexThreadId?: string },
+  manualPermission: boolean,
+): Promise<boolean> {
+  if (selector.id !== undefined && !SESSION_ID.test(selector.id)) return false;
+  if (selector.codexThreadId !== undefined && !UUID.test(selector.codexThreadId)) return false;
+  if (selector.id === undefined && selector.codexThreadId === undefined) return false;
+  const catalogFile = join(home(), ".local/share/kite/sessions.json");
+  if (!existsSync(catalogFile)) return false;
+  return locked(join(catalogRoot(), "sessions.lock"), () => {
+    const current = catalogUnlocked();
+    const record = current.sessions.find((row) =>
+      selector.id !== undefined
+        ? row.id === selector.id
+        : !row.archived &&
+          row.provider === "codex" &&
+          row.reference?.kind === "id" &&
+          row.reference.agent === "codex" &&
+          row.reference.value === selector.codexThreadId,
+    );
+    if (!record || !applyStandaloneHumanTurnPolicy(record, manualPermission)) return false;
+    saveCatalogUnlocked(current);
+    return true;
+  });
 }

@@ -3833,6 +3833,7 @@ mod tests {
             subagents_error: false,
             delegation: Some(kite_app::SessionDelegation {
                 parent: None,
+                spawned_by: None,
                 label: Some("Coordinator".into()),
                 role: Some("lead".into()),
                 policy: kite_app::DelegationPolicy::HumanInTheLoop,
