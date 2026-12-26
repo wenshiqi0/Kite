@@ -227,30 +227,46 @@ The [dropdown and chat list regressions](product/2026-11-24/android-list-stabili
 
 ## Long-transcript performance benchmarks
 
-Standardized deterministic benchmarks use a fixed-seed SplitMix64 generator (`0x4B49544520260001`) to produce mixed 5,000-row and 20,000-row conversations containing user prompts, multi-section CJK + Markdown assistant replies (headings, lists, fenced code blocks, and GFM tables), consecutive tool-call bursts, and periodic turn errors.
+按[长对话共同规则](spec/client-and-media.md#411-长对话职责与版本)验收。下表给出跨端目标，当前实现覆盖、边界用例和 Android 分工见[长对话验收矩阵](testing/long-transcript.md)。上文 Alpha 12/13 的记录仅描述当时版本，当前打开会话与用户翻页遵循[分页规则](spec/sessions-and-providers.md#63-完整会话与界面稳定性rfc-0013)。
 
-### Commands
+### 离线运行
+
+使用 `SplitMix64` 和固定种子 `0x4B49544520260001`。生成器须在同一实现内重复生成相同 ID、内容与顺序。样本混合用户提问、连续工具调用、助手中间与正式回复、CJK、标题、列表、围栏代码、GFM 表格和周期性错误。Rust 按逻辑 `items` 计数，一次工具调用及其结果可占多条 JSONL。原生按折叠后正文 `rows` 计数，不含加载按钮、错误提示栏、审批与底部占位。各端数据分布可对照，不要求 Rust 与原生夹具逐字相同。原生流式基准使用与 macOS 夹具相同的 BMP 字符和 LF 换行，Unicode 组合字符及代理对另作正确性回归。
+
+以下命令从仓库根目录运行。依赖与工具链提前备齐，基准不连接真实主机、不调用模型、不读取用户历史。Rust 仅使用进程内回环 SSH 夹具。macOS 需要 Xcode、XcodeGen 和可运行 AppKit 的会话。Android 工具链见[构建说明](development.md#android)。
 
 ```bash
-# Rust domain parsing, merge, and AppCore 20k pagination + 200-step streaming delta checks
-cargo test -p kite-app --test long_transcript_perf -- --nocapture
+cargo test --locked --offline -p kite-app --test long_transcript_perf -- --nocapture
 
-# macOS 5k/20k viewport, prepend anchor, streaming Markdown, and scroll-up XCTest suite
-macos/scripts/test.sh -only-testing:KiteTests/LongTranscriptBenchmarkTests
+macos/scripts/test.sh -only-testing:KiteTests/LongTranscriptBenchmarkTests \
+  -only-testing:KiteTests/ChatTranscriptTests \
+  -only-testing:KiteTests/ChatMarkdownStreamingTests \
+  -only-testing:KiteTests/ChatTranscriptLayoutEngineTests \
+  -only-testing:KiteTests/ChatTranscriptViewportTests \
+  -only-testing:KiteTests/ChatTurnNavigationAndFindTests
+
+./android/gradlew -p android :app:testReleaseUnitTest :app:compileDebugAndroidTestKotlin :app:lintRelease --console=plain
 ```
 
-### Scenarios and metrics
+### 场景与指标
 
-| Suite | Scenario | Scope & invariants | Structured log line |
-| --- | --- | --- | --- |
-| Rust (`crates/kite-app/tests/long_transcript_perf.rs`) | `parse_and_merge` | Parses 5k & 20k synthetic JSONL (paged 2,000/page and single-shot), merges overlapping pages via `history::merge`, and runs `Item::presentation()` while checking exact IDs, roles, and tool completion | `[KITE-RUST-BENCH] scenario=parse_and_merge items=... paged_total_ms=... page_p50_ms=... page_p95_ms=... merge_ms=... presentation_ms=... single_shot_ms=...` |
-| Rust (`crates/kite-app/tests/long_transcript_perf.rs`) | `app_core_20k_e2e` | Drives `AppCore` over an in-process loopback SSH peer: opens trailing 2k page, prepends 9 older pages via `load_older_history` to 20,000 items, then streams 200 tail chunks and verifies exact incremental `conversation_since` edits (no full-list replay) plus journal overflow reset | `[KITE-RUST-BENCH] scenario=app_core_20k_e2e items=20000 pages=... initial_open_ms=... prepend_total_ms=... prepend_p50_ms=... prepend_p95_ms=... stream_steps=200 stream_total_ms=... stream_p50_ms=... stream_p95_ms=... stream_max_ms=...` |
-| macOS (`macos/Tests/LongTranscriptBenchmarkTests.swift`) | `stress_20k_open_and_timeline` | Projects 20,000 rows through `ChatTimeline` and mounts `ChatTranscriptViewport` in an offscreen 1100×900 window until bottom settle; verifies offscreen laziness and Mach RSS | `[KITE-BENCH] scenario=stress_20k_open_and_timeline items=... rows=20000 appeared=... timeline_ms=... open_ms=... rss_mb=...` |
-| macOS (`macos/Tests/LongTranscriptBenchmarkTests.swift`) | `history_prepend_5k_anchor` | Opens trailing 300 rows, prepends 10 batches to 5,000 rows, measures per-batch P50/P95 latency, and verifies visible reading-anchor stability | `[KITE-BENCH] scenario=history_prepend_5k_anchor rows=5000 batches=10 p50_ms=... p95_ms=... total_ms=... rss_mb=...` |
-| macOS (`macos/Tests/LongTranscriptBenchmarkTests.swift`) | `streaming_6k_markdown_growth` | Streams a ~6,000-character multi-section CJK/code/table Markdown reply in 150 cumulative chunks; records `ChatMarkdownDocument` parse and SwiftUI layout P50/P95 | `[KITE-BENCH] scenario=streaming_6k_markdown_growth chunks=150 chars=... sections=... parse_p50_ms=... parse_p95_ms=... frame_p50_ms=... frame_p95_ms=... total_ms=... rss_mb=...` |
-| macOS (`macos/Tests/LongTranscriptBenchmarkTests.swift`) | `scroll_up_long_transcript` | Scrolls upward 60 steps through a 5,000-row transcript in a 1100×900 window, checks visible-row attachment, and reports step P50/P95, dropped frames (> 16.7 ms), and RSS | `[KITE-BENCH] scenario=scroll_up_long_transcript rows=5000 steps=60 appeared=... p50_ms=... p95_ms=... dropped=... rss_mb=...` |
+统一记录格式为 `[KITE-BENCH] scenario=<name> platform=<platform> scope=<scope> key=value ...`，每次测量输出一行。`scope=core` 为 Rust，`scope=jvm` 为 Android 宿主逻辑，`scope=native` 为实际平台视图。记录提交、构建变体、设备或宿主、窗口尺寸、缩放、种子、预热和缓存状态，按相同条件做前后对照。夹具生成在计时外，Rust 解析用例单独报告 `gen_ms`。用单调时钟计毫秒，`p50_ms` / `p95_ms` 取升序样本第 `ceil(p × n)` 个值。无样本或平台不可测的字段省略，不填零。断言失败时必须保留失败结果，不能仅依据耗时判定通过。
 
-### In-app macOS performance HUD
+| `scenario` | 计时范围与正确性断言 | 主要字段 |
+| --- | --- | --- |
+| `parse_and_merge` | Rust 分别解析 5,000 和 20,000 个 Item，按 2,000 一页解析、以 16 个重叠项合并、执行 `Item::presentation()`，另测整份解析。核对 ID、角色、顺序和工具完成态 | `items`、`bytes`、`gen_ms`、`paged_total_ms`、`page_p50_ms`、`page_p95_ms`、`merge_ms`、`presentation_ms`、`single_shot_ms` |
+| `app_core_20k_e2e` | Rust `AppCore` 打开最近 2,000 项并向前补齐 9 页，每页为一次 `(0,0)` 编辑。随后提交 200 次流式更新，首步插入、其余原位替换同一尾项。核对当前版本无编辑、旧版本超出日志后 `reset` 及完整尾文 | `items`、`pages`（实际服务次数）、`initial_open_ms`、`prepend_total_ms`、`prepend_p50_ms`、`prepend_p95_ms`、`stream_steps`、`stream_total_ms`、`stream_p50_ms`、`stream_p95_ms`、`stream_max_ms` |
+| `stress_20k_open_and_timeline` | 先测投影到恰好 20,000 行，再测挂载到尾行可见且底部稳定。断言离屏行按需创建，记录出现过的不同正文行数 | `items`、`rows`、`timeline_ms`、`open_ms`、`appeared`、`rss_mib` |
+| `history_prepend_5k_anchor` | 从末尾 300 行开始，10 批各前插 470 行至 5,000 行，末批移除加载按钮。每批从应用页面到锚点稳定，核对同 ID、零漂移、未回底，`total_ms` 只累加各批耗时。另测合并到旧组且行数不变 | `rows`、`batches`、`p50_ms`、`p95_ms`、`total_ms`、`max_drift_px`、`rss_mib` |
+| `streaming_6k_markdown_growth` | 用 `seed XOR 0x53545245414D` 生成约 6,000 字符的多节回复，按 `ceil(chars × step / 150)` 给出 150 个累积前缀。分测规范化与解析、布局，核对前缀复用、等价定稿零重解析和全文等价性 | `chunks`、`chars`、`sections`、`parse_p50_ms`、`parse_p95_ms`、`layout_p50_ms`、`layout_p95_ms`、`final_reparses`、`total_ms`、`rss_mib` |
+| `scroll_up_long_transcript` | 从 5,000 行底部上滚 60 步，每步 140 个平台逻辑单位，测滚动与布局，检查可见行挂载、无空洞、离开跟随态。统计超过 16.7 ms 的步骤 | `rows`、`steps`、`appeared`、`p50_ms`、`p95_ms`、`over_budget_steps`、`rss_mib` |
+| `find_long_transcript` | 20,000 行中插入唯一测试词到两条正文及同组两个 call。`Include Tools` 关、开分别测 20 次完整扫描，计时不含输入防抖和滚动。按行分别命中 2、3 行，按出现次数为 2、4 次。另测取消、被动零跳转与边界合并 | `rows`、`queries`、`include_tools`、`matched_rows`、`matches`、`p50_ms`、`p95_ms`、`passive_jumps` |
 
-`macos/Kite/UI/ChatPerformanceHUD.swift` provides `ChatPerformanceMonitor` and `ChatPerformanceHUD` (toggled via `⌥⌘P` in `ChatPane.swift`). When disabled, no sampling task or timer runs and `ChatPane` passes `onLayoutMetric: nil` to `ChatTranscriptViewport` so zero metric tasks are allocated. When enabled, it displays rolling 120-sample layout pass `P50` / `P95` duration (or `FPS` / `Drop` when fed display timestamps via `recordFrameTimestamp`), over-budget pass count (`Over`, > 16.7 ms), process `RSS` (via `MACH_TASK_BASIC_INFO`), `Rows`, and height-`Cache` coverage.
+`scope=jvm` 可跑相同数据规模的时间线、头插定位模型、Markdown 切分/纯解析、滚动定位模型和查找。标明 `stage` 与实际计时对象，模型结果单列为 `anchor_errors`、`lookup_p95_ms`、`split_p95_ms` 等。不得以 JVM 结果填报原生 `open_ms`、`max_drift_px`、`appeared`、布局或渲染指标。`:app:compileDebugAndroidTestKotlin` 只验证编译。原生锚点与文本选择需另跑设备或平台 UI 用例，`NO-SOURCE` 或跳过用例不算通过。
 
+### 既有记录与 HUD
+
+- [Rust 夹具](../crates/kite-app/tests/long_transcript_perf.rs) 在 `36c40fdd` 输出 `[KITE-RUST-BENCH]`。汇总时映射为 `[KITE-BENCH]`、`platform=rust`、`scope=core`，保留原日志。`pages` 不等于逻辑页数时按每次实际收到的编辑验收。
+- [macOS XCTest](../macos/Tests/LongTranscriptBenchmarkTests.swift) 已输出全部五个原生场景（含 `find_long_transcript`），按 `platform=macos scope=native`、`rss_mib`、独立 `parse`/`layout` 分位数、`final_reparses`、`over_budget_steps` 与 `max_drift_px` 记录；列表窗口为 1100 × 900 pt，流式正文宽 620 pt。早期 `36c40fdd` 记录中的 `rss_mb` 实为 MiB、`frame_*_ms` 为解析与布局之和、`dropped` 为超预算步骤数，历史对比时不得混同。
+- [Android JVM 基准](../android/app/src/test/java/io/github/wenshiqi0/kite/ui/LongTranscriptBenchmarkTest.kt) 输出全部五个 `platform=android scope=jvm` 场景（`timeline_ms`、`anchor_errors`、`split_p50_ms`/`parse_p50_ms`/`final_reparses`、`find_long_transcript`）；[Android 设备基准](../android/app/src/androidTest/java/io/github/wenshiqi0/kite/ChatNavigationPresentationTest.kt) 提供独立隔离的 `platform=android scope=native` 绘制与像素零漂移用例。
+- [macOS HUD](../macos/Kite/UI/ChatPerformanceHUD.swift) 用 `⌥⌘P` 切换。用可计数的时钟、采样源与回调测试关闭、开启、关闭和退出页面。关闭时专用读钟、注册、分发和采集次数增量均为零。启用时验证最近 120 个布局样本的 P50/P95、`Over`（耗时大于 16.7 ms）、`Rows`、实测高度缓存覆盖率与可用的进程 RSS。帧时间戳另设窗口。只有帧源时才展示对应帧率，布局、滚动步骤和视频帧均不得充当聊天渲染帧。Android 若只取得堆占用，应标为 `heap_mib`。

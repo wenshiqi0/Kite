@@ -60,7 +60,37 @@ internal fun itemContentRuns(blocks: List<BlockInfo>): List<ItemContentRun> = bu
     }
 }
 
-private val fileLabelPunctuation = Regex("([\\p{Punct}])")
+private const val INLINE_ATTACHMENT_LINK_MIDDLE = "](kite-attachment:"
+
+private fun isFileLabelPunctuation(c: Char): Boolean =
+    c in '!'..'/' || c in ':'..'@' || c in '['..'`' || c in '{'..'~'
+
+private fun nonNegativeDecimalDigits(value: Int): Int {
+    var n = value
+    var digits = 1
+    while (n >= 10) {
+        n /= 10
+        digits++
+    }
+    return digits
+}
+
+/**
+ * Exact UTF-16 character length that [inlineFileMarkdown] emits for a single inline attachment
+ * without allocating any intermediate strings.
+ */
+internal fun inlineAttachmentMarkdownLength(fileName: String, fileIndex: Int, previousFile: Boolean): Int {
+    var escapedLen = fileName.length
+    for (i in fileName.indices) {
+        val c = fileName[i]
+        if (c != '\n' && c != '\r' && isFileLabelPunctuation(c)) {
+            escapedLen++
+        }
+    }
+    // `[` + escapedLabel + INLINE_ATTACHMENT_LINK_MIDDLE + digits(fileIndex) + `)` + optional space
+    return (if (previousFile) 1 else 0) + 2 + INLINE_ATTACHMENT_LINK_MIDDLE.length + escapedLen +
+        nonNegativeDecimalDigits(fileIndex)
+}
 
 /** The destinations are scoped to this rendered run, never paths or external URLs. */
 internal fun inlineFileMarkdown(blocks: List<BlockInfo>): String = buildString {
@@ -74,9 +104,20 @@ internal fun inlineFileMarkdown(blocks: List<BlockInfo>): String = buildString {
             }
             is BlockInfo.Attachment -> {
                 if (previousFile) append(' ')
-                val label = block.file.name.replace('\n', ' ').replace('\r', ' ')
-                    .replace(fileLabelPunctuation, "\\\\$1")
-                append('[').append(label).append("](kite-attachment:").append(fileIndex++).append(')')
+                append('[')
+                val name = block.file.name
+                for (i in name.indices) {
+                    val c = name[i]
+                    when {
+                        c == '\n' || c == '\r' -> append(' ')
+                        isFileLabelPunctuation(c) -> {
+                            append('\\')
+                            append(c)
+                        }
+                        else -> append(c)
+                    }
+                }
+                append(INLINE_ATTACHMENT_LINK_MIDDLE).append(fileIndex++).append(')')
                 previousFile = true
             }
             else -> error("Only text and inline files belong in a Markdown run")

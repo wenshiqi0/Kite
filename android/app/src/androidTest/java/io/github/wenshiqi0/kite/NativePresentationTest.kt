@@ -21,16 +21,23 @@ import androidx.compose.ui.graphics.toArgb
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import io.github.wenshiqi0.kite.ui.MarkdownRenderer
 import io.github.wenshiqi0.kite.ui.MarkdownTextView
+import io.github.wenshiqi0.kite.ui.CompactCodeSpan
+import io.github.wenshiqi0.kite.ui.MarkdownTableRow
 import io.github.wenshiqi0.kite.ui.markdownLabel
 import io.github.wenshiqi0.kite.ui.InlineAttachmentSpan
 import io.github.wenshiqi0.kite.ui.inlineFileMarkdown
+import io.github.wenshiqi0.kite.ui.prewarmMarkdown
 import io.github.wenshiqi0.kite.core.AttachmentInfo
 import io.github.wenshiqi0.kite.core.BlockInfo
+import io.github.wenshiqi0.kite.core.ItemInfo
+import io.github.wenshiqi0.kite.core.ItemRole
+import kotlinx.coroutines.runBlocking
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
 import java.io.File
 import org.junit.Assert.*
 import org.junit.Test
+import io.noties.markwon.core.spans.StrongEmphasisSpan
 import io.noties.markwon.ext.tables.TableRowSpan
 
 /** Exercises Android's real measure/layout and spans, which host JVM stubs cannot. */
@@ -483,6 +490,158 @@ class NativePresentationTest {
         view.openAttachment(0)
         assertEquals(1, nextClicks)
         assertEquals(1, oldClicks)
+    }
+
+    @Test fun streamingPromotionAndMutableSpanIsolationAcrossViews() = onMain {
+        MarkdownRenderer.resetCacheForTesting()
+        val tableAndCode = """
+            ## 汇总
+
+            使用 `compact` 代码与 [链接](https://example.com/spec)。
+
+            | 列 A | 列 B |
+            | --- | ---: |
+            | `alpha` | 较长的单元格内容用于验证跨宽度换行 |
+            | beta | 2 |
+        """.trimIndent()
+
+        val wideView = MarkdownTextView(instrumentation.targetContext)
+        val narrowView = MarkdownTextView(instrumentation.targetContext)
+        FrameLayout(instrumentation.targetContext).addView(wideView, FrameLayout.LayoutParams(-2, -2))
+        FrameLayout(instrumentation.targetContext).addView(narrowView, FrameLayout.LayoutParams(-2, -2))
+
+        wideView.bind(tableAndCode, inProgress = true)
+        val wideTextBeforeFinalize = wideView.text
+        val statsBeforeFinalize = MarkdownRenderer.cacheStats()
+        wideView.bind(tableAndCode, inProgress = false)
+        assertSame("Equivalent finalization must retain selectable text", wideTextBeforeFinalize, wideView.text)
+        val statsAfterFinalize = MarkdownRenderer.cacheStats()
+        assertEquals(statsBeforeFinalize.blocksParsed, statsAfterFinalize.blocksParsed)
+        assertEquals(statsBeforeFinalize.fullDocumentParses, statsAfterFinalize.fullDocumentParses)
+        assertTrue("Finalization must promote streaming entry", statsAfterFinalize.promotions > statsBeforeFinalize.promotions)
+
+        // Clearing streaming cache must keep finalized cache hit with zero new parses on a second view.
+        MarkdownRenderer.clearStreamingCacheForTesting()
+        val statsBeforeSecondView = MarkdownRenderer.cacheStats()
+        narrowView.bind(tableAndCode, inProgress = false)
+        val statsAfterSecondView = MarkdownRenderer.cacheStats()
+        assertEquals(statsBeforeSecondView.blocksParsed, statsAfterSecondView.blocksParsed)
+        assertEquals(statsBeforeSecondView.fullDocumentParses, statsAfterSecondView.fullDocumentParses)
+
+        // Verify mutable spans (MarkdownTableRow and CompactCodeSpan) are NEVER shared across views.
+        val wideBody = wideView.text as Spanned
+        val narrowBody = narrowView.text as Spanned
+        val wideRows = wideBody.getSpans(0, wideBody.length, MarkdownTableRow::class.java)
+        val narrowRows = narrowBody.getSpans(0, narrowBody.length, MarkdownTableRow::class.java)
+        assertEquals(3, wideRows.size)
+        assertEquals(3, narrowRows.size)
+        for (i in wideRows.indices) {
+            assertNotSame("Views must own distinct MarkdownTableRow instances", wideRows[i], narrowRows[i])
+        }
+        val wideCodes = wideBody.getSpans(0, wideBody.length, CompactCodeSpan::class.java)
+        val narrowCodes = narrowBody.getSpans(0, narrowBody.length, CompactCodeSpan::class.java)
+        assertTrue(wideCodes.isNotEmpty())
+        assertEquals(wideCodes.size, narrowCodes.size)
+        for (i in wideCodes.indices) {
+            assertNotSame("Views must own distinct CompactCodeSpan instances", wideCodes[i], narrowCodes[i])
+        }
+
+        val density = wideView.resources.displayMetrics.density
+        measureText(wideView, (320 * density).toInt())
+        val wideCellBefore = wideRows[1].cellWidth()
+        measureText(narrowView, (170 * density).toInt())
+        assertEquals("Measuring narrowView must not mutate wideView table rows", wideCellBefore, wideRows[1].cellWidth())
+        assertTrue(narrowRows[1].cellWidth() < wideCellBefore)
+    }
+
+    @Test fun m2ReferenceFallbackM3EdgeCasesAttachmentIsolationAndPrewarm() {
+        val context = instrumentation.targetContext
+        onMain {
+            MarkdownRenderer.resetCacheForTesting()
+            val view = MarkdownTextView(context)
+            FrameLayout(context).addView(view, FrameLayout.LayoutParams(-1, -2))
+
+            // M2 Counterexample 1: fake ref & CJK inside nested list fence stays literal code.
+            val fake = "- ~~~md\n  [fake]: /code\n  **完成。**Kite\n  ~~~"
+            view.bind(fake, inProgress = false)
+            assertTrue(view.text.toString().contains("**完成。**Kite"))
+            assertTrue((view.text as Spanned).getSpans(0, view.text.length, URLSpan::class.java).isEmpty())
+
+            // M2 Counterexample 2: real ref after closed/exited list fence resolves URLSpan.
+            val real = "[看][r]\n\n- ~~~\n  code\n\n[r]: https://example.com/real"
+            view.bind(real, inProgress = true)
+            val links = (view.text as Spanned).getSpans(0, view.text.length, URLSpan::class.java)
+            assertEquals(1, links.size)
+            assertEquals("https://example.com/real", links.single().url)
+
+            // M3: heading boundary and trailing space must not receive synthetic '**'.
+            view.bind("**前段\n# 标题\n尾段", inProgress = true)
+            assertTrue(view.text.toString().endsWith("尾段"))
+            assertFalse(view.text.toString().endsWith("尾段**"))
+            view.bind("**正在输出 ", inProgress = true)
+            assertEquals("**正在输出", view.text.toString())
+            assertTrue((view.text as Spanned).getSpans(0, view.text.length, StrongEmphasisSpan::class.java).isEmpty())
+
+            // allowAttachments isolation: without files, kite-attachment: links are NOT clickable spans.
+            val file = AttachmentInfo("doc1", "spec.md", "text/markdown", 1uL, false)
+            val attachmentText = "参考 [spec.md](kite-attachment:0)"
+            view.bind(attachmentText, inProgress = false, files = emptyList())
+            assertTrue((view.text as Spanned).getSpans(0, view.text.length, InlineAttachmentSpan::class.java).isEmpty())
+            view.bind(attachmentText, inProgress = false, files = listOf(file))
+            assertEquals(1, (view.text as Spanned).getSpans(0, view.text.length, InlineAttachmentSpan::class.java).size)
+        }
+
+        // Prewarm off main thread populates finalized cache for subsequent bind with zero parses.
+        MarkdownRenderer.resetCacheForTesting()
+        val prewarmedItem = ItemInfo(
+            id = "prewarm-1",
+            role = ItemRole.ASSISTANT,
+            blocks = listOf(BlockInfo.Text("## 预热标题\n\n已预热的正文段落。")),
+            intermediate = false,
+            origin = null,
+        )
+        runBlocking { prewarmMarkdown(context, listOf(prewarmedItem)) }
+        onMain {
+            val statsBefore = MarkdownRenderer.cacheStats()
+            val view = MarkdownTextView(context)
+            view.bind("## 预热标题\n\n已预热的正文段落。", inProgress = false)
+            val statsAfter = MarkdownRenderer.cacheStats()
+            assertEquals(statsBefore.blocksParsed, statsAfter.blocksParsed)
+            assertTrue(statsAfter.finalizedHits > statsBefore.finalizedHits)
+        }
+
+        // B-7: Oversized 200,000-char run is skipped before parsing, while normal companion still prewarms.
+        MarkdownRenderer.resetCacheForTesting()
+        val oversizedItem = ItemInfo(
+            id = "prewarm-oversized",
+            role = ItemRole.ASSISTANT,
+            blocks = listOf(BlockInfo.Text("x".repeat(200_000))),
+            intermediate = false,
+            origin = null,
+        )
+        runBlocking { prewarmMarkdown(context, listOf(oversizedItem)) }
+        val statsAfterOversized = MarkdownRenderer.cacheStats()
+        assertEquals("Oversized 200k run must not parse any block", 0, statsAfterOversized.blocksParsed)
+        assertEquals("Oversized 200k run must not full-document parse", 0, statsAfterOversized.fullDocumentParses)
+        assertEquals("Oversized 200k run must not populate finalized cache", 0, statsAfterOversized.finalizedEntries)
+
+        // All-hit burst over 100 already-warmed items stays bounded with 0 extra parses.
+        val warmBatch = (0 until 100).map { idx ->
+            ItemInfo(
+                id = "prewarm-batch-$idx",
+                role = ItemRole.ASSISTANT,
+                blocks = listOf(BlockInfo.Text("预热条目 #$idx 内容")),
+                intermediate = false,
+                origin = null,
+            )
+        }
+        runBlocking { prewarmMarkdown(context, warmBatch) }
+        val statsAfterWarm = MarkdownRenderer.cacheStats()
+        assertTrue("First pass should warm up to MAX_PREWARM_RUNS", statsAfterWarm.finalizedEntries in 1..32)
+        runBlocking { prewarmMarkdown(context, warmBatch.take(statsAfterWarm.finalizedEntries)) }
+        val statsAfterAllHits = MarkdownRenderer.cacheStats()
+        assertEquals("All-hit prewarm must perform 0 new block parses", statsAfterWarm.blocksParsed, statsAfterAllHits.blocksParsed)
+        assertEquals("All-hit prewarm must perform 0 new full parses", statsAfterWarm.fullDocumentParses, statsAfterAllHits.fullDocumentParses)
     }
     @Test fun zoomed_one_finger_drag_pans_the_viewport_without_a_second_finger()=onMain{
         val parent=VideoSurface(instrumentation.targetContext,{fail("No renderer expected")},{})

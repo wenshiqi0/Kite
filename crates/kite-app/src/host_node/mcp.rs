@@ -10,7 +10,7 @@ fn tools() -> Value {
         {"name":"kite_host_status","description":"Read this Kite host node and its configured runtime services.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"kite_sessions_list","description":"Read saved provider session references on this host; no model turn is started.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"kite_docs","description":"Read concise Kite guides once, then reuse retained bodies. Use host for SSH device authorization and service health, or desktop for X11 actions. Known topic revisions omit unchanged bodies.","inputSchema":{"type":"object","properties":{"topics":{"type":"array","items":{"type":"string"},"maxItems":4},"known":{"type":"object","additionalProperties":{"type":"string"}}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
-        {"name":"kite_desktop","description":"Operate the configured X11 desktop. Read kite_docs desktop once for parameters. Screenshot returns a native image; input changes the real desktop.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","windows","screenshot","move","click","scroll","key","type","launch"]},"params":{"type":"object"}},"required":["action"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}}
+        {"name":"kite_desktop","description":"Operate the configured X11 desktop. Read kite_docs desktop once for parameters. Screenshot returns a native image; input changes the real desktop.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","windows","screenshot","move","click","scroll","key","type","launch","lock","unlock"]},"params":{"type":"object"}},"required":["action"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}}
     ]});
     if cfg!(target_os = "macos") {
         value["tools"]
@@ -226,5 +226,41 @@ mod tests {
             first["result"].get("structuredContent").is_none(),
             "do not duplicate the document body"
         );
+    }
+    #[tokio::test]
+    async fn desktop_lock_actions_are_validated_through_mcp() {
+        let valid_tok = "a".repeat(32);
+        let lock_params = desktop_arguments(&json!({
+            "action": "lock",
+            "params": { "holder": "agent-mcp", "ttl_ms": 5000, "wait_ms": 1000 }
+        }))
+        .unwrap();
+        assert_eq!(lock_params["action"], "lock");
+        assert_eq!(lock_params["holder"], "agent-mcp");
+
+        let unlock_params = desktop_arguments(&json!({
+            "action": "unlock",
+            "params": { "lock_token": valid_tok }
+        }))
+        .unwrap();
+        assert_eq!(unlock_params["action"], "unlock");
+
+        let click_params = desktop_arguments(&json!({
+            "action": "click",
+            "params": { "x": 10, "y": 20, "lock_token": valid_tok, "wait_ms": 500 }
+        }))
+        .unwrap();
+        assert_eq!(click_params["lock_token"], valid_tok);
+        assert_eq!(click_params["wait_ms"], 500);
+
+        // Invalid lock arguments fail closed with JSON-RPC -32602.
+        let invalid = response(
+            Path::new("/missing/kite.sock"),
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kite_desktop","arguments":{"action":"unlock","params":{}}}}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(invalid["error"]["code"], -32602);
     }
 }

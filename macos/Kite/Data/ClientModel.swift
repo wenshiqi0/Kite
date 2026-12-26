@@ -142,7 +142,13 @@ final class ClientModel {
     private(set) var messageRevision: UInt64 = 0
     private(set) var chatPaneState = ChatPaneState()
     var chatEntries: [ChatEntry] { transcript.entries }
+    var timelineVersion: ChatTimelineVersion { transcript.version }
+    var lastTimelineChange: ChatTimelineChange { transcript.lastChange }
     var streamingMessageID: String? { chatPaneState.streamingMessageID }
+
+    func timelineChange(since from: ChatTimelineVersion?) -> ChatTimelineChange {
+        transcript.changeSince(from)
+    }
     var pendingActions: [InboxPendingActionInfo] { snapshot?.pendingActions ?? [] }
     var pendingActionCount: Int { Int(snapshot?.pendingActionCount ?? 0) }
     var unreadCount: Int { Int(snapshot?.unreadCount ?? 0) }
@@ -657,7 +663,7 @@ final class ClientModel {
         let next = ChatPaneState(
             destination: target,
             working: state?.agents.first { $0.id == target.agent }?.status == "working",
-            streamingMessageID: responseInProgress ? transcript.lastAssistantID : nil,
+            streamingMessageID: phase == .responding ? transcript.streamingAssistantID : nil,
             canOpenDesktop: connected && !busy,
             historyWaiting: state?.history.waiting == true,
             historyLoading: state?.history.loading == true,
@@ -679,13 +685,31 @@ final class ClientModel {
               reset || delta.reset || delta.revision >= messageRevision,
               transcript.apply(delta, changingConversation: reset) else {
             if reset {
-                transcript = ChatTimeline()
+                transcript.resetEmpty(context: state.conversationContext)
                 messageRevision = 0
             }
             return
         }
         messageRevision = delta.revision
         draftContext = destination
+    }
+
+    func loadOlderHistory(context: String) async -> Bool {
+        guard let core, !context.isEmpty, destination.conversation == context else { return false }
+        let target = destination
+        let generation = destinationGeneration
+        do {
+            try await core.loadOlderHistory(context: context)
+            if let latest = try? core.snapshot() { accept(latest) }
+            return destination == target && generation == destinationGeneration
+        } catch is CancellationError {
+            return false
+        } catch {
+            if generation == destinationGeneration {
+                reportNativeError(failureMessage(error), source: .conversation(target, nil))
+            }
+            return false
+        }
     }
 
     func subscribeHostResources(hostId: String) throws -> WorkspaceFeed? {

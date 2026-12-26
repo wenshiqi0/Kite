@@ -26,6 +26,7 @@ private final class ChatCoreFixture: KiteCore, @unchecked Sendable {
     private let lock = NSLock()
     private var state: CoreSnapshot
     private var recorded: [Call] = []
+    private var nextDelta: ConversationDeltaInfo?
     private let beforeSend: (@Sendable (String) async throws -> Void)?
 
     init(beforeSend: (@Sendable (String) async throws -> Void)? = nil) throws {
@@ -55,7 +56,18 @@ private final class ChatCoreFixture: KiteCore, @unchecked Sendable {
     var calls: [Call] { lock.withLock { recorded } }
     override func snapshot() throws -> CoreSnapshot { lock.withLock { state } }
     override func conversationSince(context: String, revision: UInt64) -> ConversationDeltaInfo {
-        ConversationDeltaInfo(context: context, revision: revision, reset: false, edits: [])
+        lock.withLock {
+            if let delta = nextDelta, delta.context == context {
+                return delta
+            }
+            return ConversationDeltaInfo(context: context, revision: revision, reset: false, edits: [])
+        }
+    }
+
+    func setDelta(_ delta: ConversationDeltaInfo) {
+        lock.withLock {
+            nextDelta = delta
+        }
     }
 
     @discardableResult
@@ -354,5 +366,66 @@ final class ChatActionsTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === initialEditor)
         XCTAssertTrue(initialEditor.hasMarkedText())
         XCTAssertEqual(model.draft, "保持输入焦点")
+    }
+
+    @MainActor
+    func testStreamingMessageIDOnlyTargetsCurrentRespondingAssistantTurn() throws {
+        let core = try ChatCoreFixture()
+        let model = try model(for: core)
+        let u1 = ItemInfo(id: "u1", role: .user, blocks: [.text(text: "Turn 1")], intermediate: false, origin: nil)
+        let a1 = ItemInfo(id: "a1", role: .assistant, blocks: [.text(text: "**未闭合定稿")], intermediate: false, origin: nil)
+        let u2 = ItemInfo(id: "u2", role: .user, blocks: [.text(text: "Turn 2")], intermediate: false, origin: nil)
+        let a2 = ItemInfo(id: "a2", role: .assistant, blocks: [.text(text: "**正在回复")], intermediate: false, origin: nil)
+
+        core.setDelta(ConversationDeltaInfo(
+            context: "first/session",
+            revision: 1,
+            reset: true,
+            edits: [ConversationEditInfo(at: 0, remove: 0, items: [u1, a1])]
+        ))
+        model.accept(core.change {
+            $0.conversationRevision = 1
+            $0.responsePhase = .idle
+        })
+        XCTAssertNil(model.streamingMessageID)
+
+        // New turn in .sending / .thinking / .tool must NEVER re-mark Turn 1's finalized reply as streaming.
+        for phase in [ResponsePhase.sending, .thinking, .tool] {
+            model.accept(core.change { $0.responsePhase = phase })
+            XCTAssertNil(
+                model.streamingMessageID,
+                "Phase \(phase) must not mark previous finalized assistant message as streaming"
+            )
+        }
+
+        // Once Turn 2's user prompt lands, even .responding must wait until Turn 2's assistant item exists.
+        core.setDelta(ConversationDeltaInfo(
+            context: "first/session",
+            revision: 2,
+            reset: false,
+            edits: [ConversationEditInfo(at: 2, remove: 0, items: [u2])]
+        ))
+        model.accept(core.change {
+            $0.conversationRevision = 2
+            $0.responsePhase = .responding
+        })
+        XCTAssertNil(model.streamingMessageID)
+
+        // Once Turn 2's assistant reply arrives during .responding, only `a2` is marked streaming.
+        core.setDelta(ConversationDeltaInfo(
+            context: "first/session",
+            revision: 3,
+            reset: false,
+            edits: [ConversationEditInfo(at: 3, remove: 0, items: [a2])]
+        ))
+        model.accept(core.change {
+            $0.conversationRevision = 3
+            $0.responsePhase = .responding
+        })
+        XCTAssertEqual(model.streamingMessageID, "a2")
+
+        // Leaving .responding immediately clears streamingMessageID.
+        model.accept(core.change { $0.responsePhase = .idle })
+        XCTAssertNil(model.streamingMessageID)
     }
 }

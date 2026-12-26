@@ -261,58 +261,110 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
         })
     }
 
-    func testProcessMemoryMetricsReadsPositiveRSS() {
+    func testProcessMemoryMetricsReadsPositiveRSS() throws {
         let bytes = ProcessMemoryMetrics.residentBytes()
         XCTAssertNotNil(bytes)
         XCTAssertGreaterThan(bytes ?? 0, 0)
-        XCTAssertGreaterThan(ProcessMemoryMetrics.residentMiB(), 1.0)
+        let mib = try XCTUnwrap(ProcessMemoryMetrics.residentMiB())
+        XCTAssertGreaterThan(mib, 1.0)
     }
 
     @MainActor
     func testPerformanceMonitorDisabledRecordsNothingAndRunsNoTask() {
-        let monitor = ChatPerformanceMonitor()
+        var clockCalls = 0
+        var rssCalls = 0
+        let monitor = ChatPerformanceMonitor(
+            enabled: false,
+            clock: {
+                clockCalls += 1
+                return 100.0
+            },
+            rssReader: {
+                rssCalls += 1
+                return 256.0
+            }
+        )
         XCTAssertFalse(monitor.enabled)
         XCTAssertFalse(monitor.isSamplingTaskActive)
+        XCTAssertEqual(clockCalls, 0)
+        XCTAssertEqual(rssCalls, 0)
 
         for step in 0..<50 {
             monitor.recordLayoutSample(durationMs: Double(step + 1), rowCount: 5_000, cachedHeights: 200)
+            monitor.recordFrameTimestamp()
         }
         monitor.updateCounts(rowCount: 20_000, cachedHeights: 1_000)
 
+        XCTAssertEqual(clockCalls, 0, "Disabled monitor must perform zero clock reads")
+        XCTAssertEqual(rssCalls, 0, "Disabled monitor must perform zero RSS polls")
         XCTAssertEqual(monitor.sampleCount, 0)
-        XCTAssertEqual(monitor.fps, 0)
-        XCTAssertEqual(monitor.p95FrameMs, 0)
-        XCTAssertEqual(monitor.droppedFrames, 0)
+        XCTAssertEqual(monitor.frameSampleCount, 0)
+        XCTAssertNil(monitor.fps)
+        XCTAssertNil(monitor.droppedFrames)
+        XCTAssertNil(monitor.residentMiB)
+        XCTAssertEqual(monitor.p50LayoutMs, 0)
+        XCTAssertEqual(monitor.p95LayoutMs, 0)
+        XCTAssertEqual(monitor.overBudgetPasses, 0)
         XCTAssertEqual(monitor.rowCount, 0)
         XCTAssertEqual(monitor.cachedHeights, 0)
         XCTAssertFalse(monitor.isSamplingTaskActive)
     }
 
     @MainActor
-    func testPerformanceMonitorComputesP95DroppedFramesAndBoundedWindow() {
-        let monitor = ChatPerformanceMonitor()
+    func testPerformanceMonitorSeparatesLayoutAndFrameWindowsAndHandlesUnavailableMetrics() throws {
+        var rssAvailable = true
+        var rssCalls = 0
+        let monitor = ChatPerformanceMonitor(
+            enabled: false,
+            rssReader: {
+                rssCalls += 1
+                return rssAvailable ? 192.5 : nil
+            }
+        )
         monitor.start()
         defer { monitor.stop() }
 
         XCTAssertTrue(monitor.enabled)
         XCTAssertTrue(monitor.isSamplingTaskActive)
-        XCTAssertGreaterThan(monitor.residentMiB, 1.0)
+        XCTAssertEqual(try XCTUnwrap(monitor.residentMiB), 192.5, accuracy: 0.01)
+        XCTAssertEqual(rssCalls, 1)
 
-        // Push 150 samples (exceeding the 120-sample ring buffer); final 120 samples are 31..150,
-        // mapped to durations: 110 fast frames (8.0 ms) + 10 slow frames (24.0 ms).
+        // H1: Push 140 fast (8 ms) + 10 slow (24 ms) layout samples -> recent 120 samples have
+        // P50 = 8 ms, P95 = 24 ms, overBudgetPasses = 10, while fps and droppedFrames remain nil.
         for index in 0..<150 {
-            let isSlow = index >= 140
-            let duration = isSlow ? 24.0 : 8.0
+            let duration = index >= 140 ? 24.0 : 8.0
             monitor.recordLayoutSample(durationMs: duration, rowCount: 5_000, cachedHeights: 1_250)
         }
 
         XCTAssertEqual(monitor.sampleCount, ChatPerformanceMonitor.maxSamples)
-        XCTAssertEqual(monitor.droppedFrames, 10)
-        XCTAssertEqual(monitor.p95FrameMs, 24.0, accuracy: 0.01)
+        XCTAssertEqual(monitor.p50LayoutMs, 8.0, accuracy: 0.01)
+        XCTAssertEqual(monitor.p95LayoutMs, 24.0, accuracy: 0.01)
+        XCTAssertEqual(monitor.overBudgetPasses, 10)
         XCTAssertEqual(monitor.rowCount, 5_000)
         XCTAssertEqual(monitor.cachedHeights, 1_250)
         XCTAssertEqual(monitor.cacheCoveragePercent, 25)
-        XCTAssertGreaterThan(monitor.fps, 60.0)
+        XCTAssertFalse(monitor.hasFrameTimestamps)
+        XCTAssertNil(monitor.fps, "Layout samples must never synthesize rendering FPS")
+        XCTAssertNil(monitor.droppedFrames, "Layout samples must never populate droppedFrames")
+
+        // Independently inject real frame timestamps: 10 frames at ~60 Hz (16 ms) + 2 dropped frames (30 ms).
+        var ts: CFTimeInterval = 10.0
+        monitor.recordFrameTimestamp(ts)
+        XCTAssertNil(monitor.fps, "First frame timestamp establishes baseline without producing an interval")
+        for step in 0..<12 {
+            ts += step < 10 ? 0.016 : 0.030
+            monitor.recordFrameTimestamp(ts)
+        }
+        XCTAssertTrue(monitor.hasFrameTimestamps)
+        XCTAssertEqual(monitor.frameSampleCount, 12)
+        XCTAssertEqual(monitor.droppedFrames, 2)
+        XCTAssertGreaterThan(try XCTUnwrap(monitor.fps), 40.0)
+        XCTAssertLessThan(try XCTUnwrap(monitor.fps), 65.0)
+        // Frame timestamps must NOT pollute the layout window.
+        XCTAssertEqual(monitor.sampleCount, ChatPerformanceMonitor.maxSamples)
+        XCTAssertEqual(monitor.p50LayoutMs, 8.0, accuracy: 0.01)
+        XCTAssertEqual(monitor.p95LayoutMs, 24.0, accuracy: 0.01)
+        XCTAssertEqual(monitor.overBudgetPasses, 10)
 
         // Exact percentile sanity check on 1...100.
         let linear = (1...100).map(Double.init)
@@ -323,9 +375,22 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
         monitor.stop()
         XCTAssertFalse(monitor.enabled)
         XCTAssertFalse(monitor.isSamplingTaskActive)
-        let frozenP95 = monitor.p95FrameMs
+        let frozenP95 = monitor.p95LayoutMs
+        let rssCallsAtStop = rssCalls
         monitor.recordLayoutSample(durationMs: 99.0, rowCount: 1, cachedHeights: 1)
-        XCTAssertEqual(monitor.p95FrameMs, frozenP95, accuracy: 0.001)
+        monitor.recordFrameTimestamp(ts + 0.1)
+        XCTAssertEqual(monitor.p95LayoutMs, frozenP95, accuracy: 0.001)
+        XCTAssertEqual(rssCalls, rssCallsAtStop)
+
+        // Restarting resets both windows cleanly; unavailable RSS reports nil rather than 0.
+        rssAvailable = false
+        monitor.start()
+        XCTAssertEqual(monitor.sampleCount, 0)
+        XCTAssertEqual(monitor.frameSampleCount, 0)
+        XCTAssertEqual(monitor.overBudgetPasses, 0)
+        XCTAssertNil(monitor.fps)
+        XCTAssertNil(monitor.droppedFrames)
+        XCTAssertNil(monitor.residentMiB, "Unavailable Mach RSS must report nil, never 0")
     }
 
     @MainActor
@@ -388,19 +453,21 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
             targetRows / 50,
             "Offscreen rows in 20k transcript must stay lazy (appeared=\(fixture.appeared.count))"
         )
-        XCTAssertGreaterThan(rssMiB, 0)
+        if let rssMiB {
+            XCTAssertGreaterThan(rssMiB, 0)
+        }
 
-        emitBenchReport(
-            scenario: "stress_20k_open_and_timeline",
-            fields: [
-                "items=\(items.count)",
-                "rows=\(entries.count)",
-                "appeared=\(fixture.appeared.count)",
-                String(format: "timeline_ms=%.2f", timelineMs),
-                String(format: "open_ms=%.2f", openMs),
-                String(format: "rss_mb=%.1f", rssMiB)
-            ]
-        )
+        var fields = [
+            "items=\(items.count)",
+            "rows=\(entries.count)",
+            String(format: "timeline_ms=%.2f", timelineMs),
+            String(format: "open_ms=%.2f", openMs),
+            "appeared=\(fixture.appeared.count)"
+        ]
+        if let rssMiB {
+            fields.append(String(format: "rss_mib=%.1f", rssMiB))
+        }
+        emitBenchReport(scenario: "stress_20k_open_and_timeline", fields: fields)
     }
 
     // MARK: - Scenario 2: History Prepend 300 -> 5,000 Rows with Reading Anchor
@@ -412,17 +479,56 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
         let batchCount = 10
         let batchSize = (totalRows - initialTailRows) / batchCount // 470 rows per page
 
-        let entries = ChatTimeline.project(
+        let fullEntries = ChatTimeline.project(
             SyntheticTranscriptGenerator.makeItemsForExactRows(targetRowCount: totalRows)
         )
-        XCTAssertEqual(entries.count, totalRows)
+        XCTAssertEqual(fullEntries.count, totalRows)
 
-        let model = PrependBenchmarkModel(allEntries: entries, startIndex: totalRows - initialTailRows)
+        func expandToItems(_ entries: ArraySlice<ChatEntry>) -> [ItemInfo] {
+            var items: [ItemInfo] = []
+            items.reserveCapacity(entries.count)
+            for entry in entries {
+                switch entry {
+                case .message(let item):
+                    items.append(item)
+                case .work(let group):
+                    for call in group.calls {
+                        items.append(ItemInfo(
+                            id: call.id,
+                            role: .tool,
+                            blocks: [.tool(tool: call.tool)],
+                            intermediate: false,
+                            origin: nil
+                        ))
+                    }
+                }
+            }
+            return items
+        }
+
+        var timeline = ChatTimeline()
+        var currentStart = totalRows - initialTailRows
+        let initialItems = expandToItems(fullEntries[currentStart..<totalRows])
+        XCTAssertTrue(timeline.apply(ConversationDeltaInfo(
+            context: "bench/prepend-5k",
+            revision: 1,
+            reset: true,
+            edits: [ConversationEditInfo(at: 0, remove: 0, items: initialItems)]
+        ), changingConversation: true))
+        XCTAssertEqual(timeline.entries.count, initialTailRows)
+
+        let model = PrependBenchmarkModel(entries: timeline.entries, hasOlder: true)
+        let frameObserver = PrependAnchorFrameObserver(contentInset: PrependBenchmarkView.contentInset)
         let (hosting, window) = presentBenchmarkWindow(
-            PrependBenchmarkView(model: model),
+            PrependBenchmarkView(model: model, onLayoutPass: {
+                frameObserver.recordFrame(source: "layoutPass")
+            }),
             size: NSSize(width: 1_100, height: 900)
         )
-        defer { closeBenchmarkWindow(window) }
+        defer {
+            frameObserver.detach()
+            closeBenchmarkWindow(window)
+        }
 
         try await waitForBenchmarkCondition(
             hosting: hosting,
@@ -436,14 +542,18 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
 
         let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
         let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
+        let scale = max(1.0, window.backingScaleFactor)
+        frameObserver.attach(scrollView: scrollView, tableView: tableView, scale: scale)
 
         var prependDurationsMs: [Double] = []
         prependDurationsMs.reserveCapacity(batchCount)
-        let totalStart = CACurrentMediaTime()
+        var maxDriftPx = 0
+        var totalSampledFrames = 0
+        var totalMissingFrames = 0
+        var revision: UInt64 = 2
 
         for batch in 0..<batchCount {
-            // Scroll to the top twice: first pass materializes & caches the top unmeasured rows,
-            // second pass guarantees row 0 (.older) and row 1 are settled cleanly at the top edge.
+            // Scroll to the top twice outside batch timing so row 0 (.older) and row 1 are settled cleanly.
             for _ in 0..<2 {
                 scrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
                 scrollView.reflectScrolledClipView(scrollView.contentView)
@@ -454,19 +564,36 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
                 hosting.layoutSubtreeIfNeeded()
             }
 
-            let oldStart = model.startIndex
             let visibleBefore = tableView.rows(in: scrollView.documentVisibleRect)
             XCTAssertGreaterThan(visibleBefore.length, 0, "Expected visible rows before prepend batch \(batch)")
             let oldAnchorRowIndex = max(1, visibleBefore.location)
-            let expectedViewportY = tableView.rect(ofRow: oldAnchorRowIndex).minY - scrollView.documentVisibleRect.minY
+            let anchorEntryID = model.entries[oldAnchorRowIndex - 1].id
+            let beforeTopInset: CGFloat = oldAnchorRowIndex == 0 ? PrependBenchmarkView.contentInset : 0
+            let beforeYPx = Int(((tableView.rect(ofRow: oldAnchorRowIndex).minY + beforeTopInset - scrollView.documentVisibleRect.minY) * scale).rounded())
 
             let isFinalBatch = batch == batchCount - 1
-            let nextStart = isFinalBatch ? 0 : max(0, oldStart - batchSize)
-            let prependedCount = oldStart - nextStart
-            let expectedContentRows = (totalRows - nextStart) + (isFinalBatch ? 0 : 1)
+            let nextStart = isFinalBatch ? 0 : max(0, currentStart - batchSize)
+            let pageItems = expandToItems(fullEntries[nextStart..<currentStart])
+            let expectedEntryCount = totalRows - nextStart
+            let expectedContentRows = expectedEntryCount + (isFinalBatch ? 0 : 1)
 
             let stepStart = CACurrentMediaTime()
-            model.startIndex = nextStart
+            XCTAssertTrue(timeline.apply(ConversationDeltaInfo(
+                context: "bench/prepend-5k",
+                revision: revision,
+                reset: false,
+                edits: [ConversationEditInfo(at: 0, remove: 0, items: pageItems)]
+            )))
+            revision += 1
+            currentStart = nextStart
+            let anchorEntryIndex = try XCTUnwrap(timeline.entries.firstIndex(where: { $0.id == anchorEntryID }))
+            let newAnchorRowIndex = anchorEntryIndex + (isFinalBatch ? 0 : 1)
+            frameObserver.beginBatch(
+                newRowCount: expectedContentRows + 1,
+                newAnchorRowIndex: newAnchorRowIndex,
+                expectedContentYPx: beforeYPx
+            )
+            model.entries = timeline.entries
             if isFinalBatch {
                 model.hasOlder = false
             }
@@ -479,19 +606,42 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
             ) {
                 tableView.numberOfRows == expectedContentRows + 1
             }
-            await Task.yield()
-            window.layoutIfNeeded()
-            hosting.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            for _ in 0..<2 {
+                await Task.yield()
+                window.layoutIfNeeded()
+                hosting.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+            }
             let stepMs = (CACurrentMediaTime() - stepStart) * 1_000.0
             prependDurationsMs.append(stepMs)
 
-            let newAnchorRowIndex = oldAnchorRowIndex + prependedCount - (isFinalBatch ? 1 : 0)
-            let afterViewportY = tableView.rect(ofRow: newAnchorRowIndex).minY - scrollView.documentVisibleRect.minY
+            let liveSampledFrames = frameObserver.currentSampledFrames
+            XCTAssertGreaterThan(
+                liveSampledFrames,
+                0,
+                "Expected live layout/draw/bounds frames to be sampled during prepend batch \(batch)"
+            )
+            frameObserver.recordFrame(source: "post-settle")
+            let batchReport = frameObserver.finishBatch()
+            totalSampledFrames += batchReport.sampledFrames
+            totalMissingFrames += batchReport.missingFrames
+            maxDriftPx = max(maxDriftPx, batchReport.maxDriftPx)
+
+            XCTAssertGreaterThan(
+                batchReport.sampledFrames,
+                0,
+                "Expected sampled frames during prepend batch \(batch)"
+            )
             XCTAssertEqual(
-                afterViewportY,
-                expectedViewportY,
-                accuracy: 6.0,
-                "Prepend batch \(batch) drifted reading anchor (oldRow=\(oldAnchorRowIndex), newRow=\(newAnchorRowIndex)). \(transcriptGeometry(in: scrollView))"
+                batchReport.missingFrames,
+                0,
+                "Prepend batch \(batch) lost preselected anchor in \(batchReport.missingFrames) sampled frame(s): \(batchReport.worstDetail ?? "none"). \(transcriptGeometry(in: scrollView))"
+            )
+            XCTAssertEqual(
+                batchReport.maxDriftPx,
+                0,
+                "Prepend batch \(batch) drifted reading anchor by \(batchReport.maxDriftPx)px across \(batchReport.sampledFrames) sampled frames: \(batchReport.worstDetail ?? "none"). \(transcriptGeometry(in: scrollView))"
             )
             XCTAssertFalse(
                 transcriptAtLatest(scrollView),
@@ -499,32 +649,72 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
             )
         }
 
-        let totalMs = (CACurrentMediaTime() - totalStart) * 1_000.0
-        XCTAssertEqual(model.startIndex, 0)
+        // Verify zero-net-row boundary tool-group merge via real ChatTimeline.apply preserves anchor identity & count.
+        var boundaryTimeline = ChatTimeline()
+        let baseTool = ToolInfo(
+            label: "Bash", summary: "boundary", name: "exec_command",
+            arguments: "{}", output: "ok", complete: true, failed: false, computer: false
+        )
+        XCTAssertTrue(boundaryTimeline.apply(ConversationDeltaInfo(
+            context: "bench/boundary",
+            revision: 1,
+            reset: true,
+            edits: [ConversationEditInfo(at: 0, remove: 0, items: [
+                ItemInfo(id: "c", role: .tool, blocks: [.tool(tool: baseTool)], intermediate: false, origin: nil),
+                ItemInfo(id: "d", role: .tool, blocks: [.tool(tool: baseTool)], intermediate: false, origin: nil)
+            ])]
+        ), changingConversation: true))
+        XCTAssertTrue(boundaryTimeline.apply(ConversationDeltaInfo(
+            context: "bench/boundary",
+            revision: 2,
+            reset: false,
+            edits: [ConversationEditInfo(at: 0, remove: 0, items: [
+                ItemInfo(id: "a", role: .tool, blocks: [.tool(tool: baseTool)], intermediate: false, origin: nil),
+                ItemInfo(id: "b", role: .tool, blocks: [.tool(tool: baseTool)], intermediate: false, origin: nil)
+            ])]
+        )))
+        XCTAssertEqual(boundaryTimeline.entries.map(\.id), [.work("c")])
+        XCTAssertEqual(boundaryTimeline.lastChange.prepended, ["a": .work("c"), "b": .work("c")])
+
+        let totalMs = prependDurationsMs.reduce(0, +)
+        XCTAssertEqual(currentStart, 0)
         XCTAssertFalse(model.hasOlder)
         XCTAssertEqual(tableView.numberOfRows, totalRows + 1)
+        XCTAssertGreaterThan(totalSampledFrames, 0)
+        XCTAssertEqual(totalMissingFrames, 0)
+        XCTAssertEqual(maxDriftPx, 0)
 
         let p50 = ChatPerformanceStats.percentile(prependDurationsMs, fraction: 0.50)
         let p95 = ChatPerformanceStats.percentile(prependDurationsMs, fraction: 0.95)
         let rssMiB = ProcessMemoryMetrics.residentMiB()
 
-        emitBenchReport(
-            scenario: "history_prepend_5k_anchor",
-            fields: [
-                "rows=\(totalRows)",
-                "batches=\(batchCount)",
-                String(format: "p50_ms=%.2f", p50),
-                String(format: "p95_ms=%.2f", p95),
-                String(format: "total_ms=%.2f", totalMs),
-                String(format: "rss_mb=%.1f", rssMiB)
-            ]
-        )
+        var fields = [
+            "rows=\(totalRows)",
+            "batches=\(batchCount)",
+            String(format: "p50_ms=%.2f", p50),
+            String(format: "p95_ms=%.2f", p95),
+            String(format: "total_ms=%.2f", totalMs),
+            "sampled_frames=\(totalSampledFrames)",
+            "missing_frames=\(totalMissingFrames)",
+            "max_drift_px=\(maxDriftPx)"
+        ]
+        if let rssMiB {
+            fields.append(String(format: "rss_mib=%.1f", rssMiB))
+        }
+        emitBenchReport(scenario: "history_prepend_5k_anchor", fields: fields)
     }
 
     // MARK: - Scenario 3: Streaming 6k-Character Markdown Growth (150 Chunks)
 
     @MainActor
     func testBenchmarkStreaming6kMarkdownGrowth() throws {
+        ChatMarkdownDocument.setParseMetricsEnabled(true)
+        ChatMarkdownDocument.resetCachesForTesting()
+        defer {
+            ChatMarkdownDocument.setParseMetricsEnabled(false)
+            ChatMarkdownDocument.resetCachesForTesting()
+        }
+
         let fullMarkdown = SyntheticTranscriptGenerator.makeStreamingMarkdown(targetCharacters: 6_000)
         XCTAssertGreaterThanOrEqual(fullMarkdown.count, 6_000)
 
@@ -551,10 +741,8 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
 
         var parseSamplesMs: [Double] = []
         var layoutSamplesMs: [Double] = []
-        var frameSamplesMs: [Double] = []
         parseSamplesMs.reserveCapacity(chunkCount)
         layoutSamplesMs.reserveCapacity(chunkCount)
-        frameSamplesMs.reserveCapacity(chunkCount)
 
         var lastDocument: ChatMarkdownDocument?
         let totalStart = CACurrentMediaTime()
@@ -582,7 +770,6 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
 
             parseSamplesMs.append(parseMs)
             layoutSamplesMs.append(layoutMs)
-            frameSamplesMs.append(parseMs + layoutMs)
         }
 
         let totalMs = (CACurrentMediaTime() - totalStart) * 1_000.0
@@ -591,26 +778,55 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(finalDoc.blocks.count, 10)
         XCTAssertGreaterThan(hosting.fittingSize.height, 400)
 
+        // Verify finalized phase flip promotes the identical streaming document with 0 reparses,
+        // even after clearing the streaming cache.
+        ChatMarkdownDocument.resetParseMetrics()
+        hosting.rootView = ChatMarkdown(source: fullMarkdown, streaming: false, expandedSpacing: true)
+            .frame(width: 620, alignment: .topLeading)
+            .preferredColorScheme(.dark)
+        hosting.layoutSubtreeIfNeeded()
+        ChatMarkdownDocument.clearStreamingCacheForTesting()
+        let finalRaw = normalizeChatMarkdown(fullMarkdown)
+        let promotedFinal = ChatMarkdownDocument.cached(
+            effectiveSource: finalRaw,
+            rawDisplaySource: finalRaw,
+            allowsAttachmentLinks: false,
+            streaming: false
+        )
+        let finalMetrics = ChatMarkdownDocument.parseMetrics
+        let finalReparses = finalMetrics.blocksParsed + finalMetrics.fullDocumentParses
+        XCTAssertEqual(finalReparses, 0, "Finalizing identical streaming Markdown must require zero reparses")
+
+        // Verify full-document equivalence against a clean one-shot parse.
+        let referenceBlocks = ChatMarkdownDocument.parseSliceBlocks(
+            effectiveSource: finalRaw,
+            rawDisplaySource: finalRaw,
+            allowsAttachmentLinks: false,
+            baseTopIndex: 0
+        )
+        XCTAssertEqual(promotedFinal.blocks, referenceBlocks)
+
         let parseP50 = ChatPerformanceStats.percentile(parseSamplesMs, fraction: 0.50)
         let parseP95 = ChatPerformanceStats.percentile(parseSamplesMs, fraction: 0.95)
-        let frameP50 = ChatPerformanceStats.percentile(frameSamplesMs, fraction: 0.50)
-        let frameP95 = ChatPerformanceStats.percentile(frameSamplesMs, fraction: 0.95)
+        let layoutP50 = ChatPerformanceStats.percentile(layoutSamplesMs, fraction: 0.50)
+        let layoutP95 = ChatPerformanceStats.percentile(layoutSamplesMs, fraction: 0.95)
         let rssMiB = ProcessMemoryMetrics.residentMiB()
 
-        emitBenchReport(
-            scenario: "streaming_6k_markdown_growth",
-            fields: [
-                "chunks=\(chunkCount)",
-                "chars=\(fullMarkdown.count)",
-                "sections=\(finalDoc.sections.count)",
-                String(format: "parse_p50_ms=%.2f", parseP50),
-                String(format: "parse_p95_ms=%.2f", parseP95),
-                String(format: "frame_p50_ms=%.2f", frameP50),
-                String(format: "frame_p95_ms=%.2f", frameP95),
-                String(format: "total_ms=%.2f", totalMs),
-                String(format: "rss_mb=%.1f", rssMiB)
-            ]
-        )
+        var fields = [
+            "chunks=\(chunkCount)",
+            "chars=\(fullMarkdown.count)",
+            "sections=\(finalDoc.sections.count)",
+            String(format: "parse_p50_ms=%.2f", parseP50),
+            String(format: "parse_p95_ms=%.2f", parseP95),
+            String(format: "layout_p50_ms=%.2f", layoutP50),
+            String(format: "layout_p95_ms=%.2f", layoutP95),
+            "final_reparses=\(finalReparses)",
+            String(format: "total_ms=%.2f", totalMs)
+        ]
+        if let rssMiB {
+            fields.append(String(format: "rss_mib=%.1f", rssMiB))
+        }
+        emitBenchReport(scenario: "streaming_6k_markdown_growth", fields: fields)
     }
 
     // MARK: - Scenario 4: Scroll Up Through 5,000-Row Long Transcript
@@ -689,30 +905,229 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
         XCTAssertLessThan(scrollView.documentVisibleRect.minY, startOffset - 2_000)
         XCTAssertFalse(transcriptAtLatest(scrollView))
         XCTAssertEqual(monitor.sampleCount, scrollSteps)
+        XCTAssertNil(monitor.fps)
+        XCTAssertNil(monitor.droppedFrames)
 
         let p50 = ChatPerformanceStats.percentile(stepSamplesMs, fraction: 0.50)
         let p95 = ChatPerformanceStats.percentile(stepSamplesMs, fraction: 0.95)
         let rssMiB = ProcessMemoryMetrics.residentMiB()
-        XCTAssertGreaterThan(rssMiB, 0)
+        if let rssMiB {
+            XCTAssertGreaterThan(rssMiB, 0)
+        }
+
+        var fields = [
+            "rows=\(totalRows)",
+            "steps=\(scrollSteps)",
+            "appeared=\(fixture.appeared.count)",
+            String(format: "p50_ms=%.2f", p50),
+            String(format: "p95_ms=%.2f", p95),
+            "over_budget_steps=\(monitor.overBudgetPasses)"
+        ]
+        if let rssMiB {
+            fields.append(String(format: "rss_mib=%.1f", rssMiB))
+        }
+        emitBenchReport(scenario: "scroll_up_long_transcript", fields: fields)
+    }
+
+    // MARK: - Scenario 5: Find Across 20,000-Row Long Transcript
+
+    @MainActor
+    func testBenchmarkFindLongTranscript() async throws {
+        let targetRows = 20_000
+        let queryIterations = 20
+        let uniqueToken = "KITE_BENCH_FIND_20K_NEEDLE"
+
+        var entries = ChatTimeline.project(
+            SyntheticTranscriptGenerator.makeItemsForExactRows(targetRowCount: targetRows)
+        )
+        XCTAssertEqual(entries.count, targetRows)
+
+        // Inject the unique token into two prose rows (early & late) and two calls of the same tool group.
+        let earlyProseIndex = try XCTUnwrap(entries.firstIndex { entry in
+            if case .message(let item) = entry, item.role == .assistant { return true }
+            return false
+        })
+        let lateProseIndex = try XCTUnwrap(entries.lastIndex { entry in
+            if case .message(let item) = entry, item.role == .assistant { return true }
+            return false
+        })
+        XCTAssertNotEqual(earlyProseIndex, lateProseIndex)
+
+        for index in [earlyProseIndex, lateProseIndex] {
+            if case .message(var item) = entries[index] {
+                item.blocks.append(.text(text: "\nMarker: \(uniqueToken)"))
+                entries[index] = .message(item)
+            }
+        }
+
+        let workGroupIndex = try XCTUnwrap(entries.firstIndex { entry in
+            if case .work(let group) = entry, group.calls.count >= 2 { return true }
+            return false
+        })
+        if case .work(var group) = entries[workGroupIndex] {
+            var firstCallTool = group.calls[0].tool
+            firstCallTool.output += " \(uniqueToken)"
+            group.calls[0] = ChatToolCall(id: group.calls[0].id, tool: firstCallTool)
+
+            let lastCallIdx = group.calls.count - 1
+            var lastCallTool = group.calls[lastCallIdx].tool
+            lastCallTool.output += " \(uniqueToken)"
+            group.calls[lastCallIdx] = ChatToolCall(id: group.calls[lastCallIdx].id, tool: lastCallTool)
+            entries[workGroupIndex] = .work(group)
+        }
+
+        func runScanBenchmark(includeTools: Bool) -> (matchedRows: Int, totalMatches: Int, p50: Double, p95: Double) {
+            let options = ChatTranscriptSearchOptions(includeTools: includeTools)
+            var samplesMs: [Double] = []
+            samplesMs.reserveCapacity(queryIterations)
+            var lastMatchedRows = 0
+            var lastTotalMatches = 0
+
+            for _ in 0..<queryIterations {
+                let start = CACurrentMediaTime()
+                let hits = ChatTranscriptSearcher.search(
+                    query: uniqueToken,
+                    in: entries,
+                    options: options,
+                    checkCancellation: true
+                )
+                let elapsedMs = (CACurrentMediaTime() - start) * 1_000.0
+                samplesMs.append(elapsedMs)
+                lastMatchedRows = hits.count
+                lastTotalMatches = hits.reduce(0) { $0 + $1.matchCount }
+            }
+
+            return (
+                matchedRows: lastMatchedRows,
+                totalMatches: lastTotalMatches,
+                p50: ChatPerformanceStats.percentile(samplesMs, fraction: 0.50),
+                p95: ChatPerformanceStats.percentile(samplesMs, fraction: 0.95)
+            )
+        }
+
+        let proseOnly = runScanBenchmark(includeTools: false)
+        XCTAssertEqual(proseOnly.matchedRows, 2)
+        XCTAssertEqual(proseOnly.totalMatches, 2)
+
+        let withTools = runScanBenchmark(includeTools: true)
+        XCTAssertEqual(withTools.matchedRows, 3)
+        XCTAssertEqual(withTools.totalMatches, 4)
+
+        // Verify passive refreshes produce 0 jumps, cancellation stops cleanly, and boundary merge navigates once.
+        let controller = ChatFindController()
+        var passiveJumps = 0
+        controller.open()
+        controller.query = uniqueToken
+        controller.scheduleSearch(
+            in: entries,
+            debounceNanoseconds: 0,
+            preserveSelection: true,
+            mode: .passive
+        ) { _ in
+            passiveJumps += 1
+        }
+        let deadline = CACurrentMediaTime() + 5.0
+        while controller.isSearching && CACurrentMediaTime() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(controller.isSearching)
+        XCTAssertEqual(controller.matches.count, 2)
+        XCTAssertEqual(passiveJumps, 0, "Passive refresh on 20k transcript must never navigate")
+
+        // Verify cancellation of an active debounced query emits zero jumps.
+        controller.query = "CANCELLED_BENCH_QUERY"
+        controller.scheduleSearch(
+            in: entries,
+            debounceNanoseconds: 200_000_000,
+            preserveSelection: false,
+            mode: .userInitiated
+        ) { _ in
+            passiveJumps += 1
+        }
+        controller.cancelSearch()
+        XCTAssertFalse(controller.isSearching)
+        XCTAssertEqual(passiveJumps, 0)
+
+        // Verify cross-page boundary tool merge in continue-search mode jumps once on new call hit.
+        var mergeTimeline = ChatTimeline()
+        let baseTool = ToolInfo(
+            label: "Bash", summary: "check", name: "exec_command",
+            arguments: "{}", output: "old", complete: true, failed: false, computer: false
+        )
+        var matchingTool = baseTool
+        matchingTool.output = "found \(uniqueToken)"
+        XCTAssertTrue(mergeTimeline.apply(ConversationDeltaInfo(
+            context: "bench/find-merge",
+            revision: 1,
+            reset: true,
+            edits: [ConversationEditInfo(at: 0, remove: 0, items: [
+                ItemInfo(id: "c", role: .tool, blocks: [.tool(tool: baseTool)], intermediate: false, origin: nil),
+                ItemInfo(id: "d", role: .tool, blocks: [.tool(tool: baseTool)], intermediate: false, origin: nil)
+            ])]
+        ), changingConversation: true))
+        let mergeController = ChatFindController()
+        var mergeNavigated: [ChatEntry.ID] = []
+        mergeController.open()
+        mergeController.includeTools = true
+        mergeController.query = uniqueToken
+        let intent = try XCTUnwrap(mergeController.beginLoadOlderAndContinue(
+            context: "bench/find-merge",
+            baseVersion: mergeTimeline.version
+        ))
+        XCTAssertTrue(mergeTimeline.apply(ConversationDeltaInfo(
+            context: "bench/find-merge",
+            revision: 2,
+            reset: false,
+            edits: [ConversationEditInfo(at: 0, remove: 0, items: [
+                ItemInfo(id: "a", role: .tool, blocks: [.tool(tool: baseTool)], intermediate: false, origin: nil),
+                ItemInfo(id: "b", role: .tool, blocks: [.tool(tool: matchingTool)], intermediate: false, origin: nil)
+            ])]
+        )))
+        mergeController.scheduleSearch(
+            in: mergeTimeline.entries,
+            debounceNanoseconds: 0,
+            preserveSelection: true,
+            mode: .passive,
+            timelineChange: mergeTimeline.changeSince(intent.baseVersion)
+        ) { mergeNavigated.append($0) }
+        let mergeDeadline = CACurrentMediaTime() + 2.0
+        while (mergeController.isSearching || mergeController.pendingLoadOlderSearch) && CACurrentMediaTime() < mergeDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(mergeNavigated, [.work("c")])
 
         emitBenchReport(
-            scenario: "scroll_up_long_transcript",
+            scenario: "find_long_transcript",
             fields: [
-                "rows=\(totalRows)",
-                "steps=\(scrollSteps)",
-                "appeared=\(fixture.appeared.count)",
-                String(format: "p50_ms=%.2f", p50),
-                String(format: "p95_ms=%.2f", p95),
-                "dropped=\(monitor.droppedFrames)",
-                String(format: "rss_mb=%.1f", rssMiB)
+                "rows=\(entries.count)",
+                "queries=\(queryIterations)",
+                "include_tools=false",
+                "matched_rows=\(proseOnly.matchedRows)",
+                "matches=\(proseOnly.totalMatches)",
+                String(format: "p50_ms=%.2f", proseOnly.p50),
+                String(format: "p95_ms=%.2f", proseOnly.p95),
+                "passive_jumps=\(passiveJumps)"
+            ]
+        )
+        emitBenchReport(
+            scenario: "find_long_transcript",
+            fields: [
+                "rows=\(entries.count)",
+                "queries=\(queryIterations)",
+                "include_tools=true",
+                "matched_rows=\(withTools.matchedRows)",
+                "matches=\(withTools.totalMatches)",
+                String(format: "p50_ms=%.2f", withTools.p50),
+                String(format: "p95_ms=%.2f", withTools.p95),
+                "passive_jumps=\(passiveJumps)"
             ]
         )
     }
 
     // MARK: - Helpers
 
-    private func emitBenchReport(scenario: String, fields: [String]) {
-        let line = "[KITE-BENCH] scenario=\(scenario) " + fields.joined(separator: " ")
+    private func emitBenchReport(scenario: String, scope: String = "native", fields: [String]) {
+        let line = "[KITE-BENCH] scenario=\(scenario) platform=macos scope=\(scope) " + fields.joined(separator: " ")
         print(line)
         fflush(stdout)
     }
@@ -816,18 +1231,156 @@ private struct BenchmarkTranscriptView: View {
 
 @MainActor @Observable
 private final class PrependBenchmarkModel {
-    let allEntries: [ChatEntry]
-    var startIndex: Int
-    var hasOlder = true
+    var entries: [ChatEntry]
+    var hasOlder: Bool
 
-    init(allEntries: [ChatEntry], startIndex: Int) {
-        self.allEntries = allEntries
-        self.startIndex = startIndex
+    init(entries: [ChatEntry], hasOlder: Bool = true) {
+        self.entries = entries
+        self.hasOlder = hasOlder
+    }
+}
+
+@MainActor
+private final class PrependAnchorFrameObserver: NSObject {
+    struct BatchResult {
+        let sampledFrames: Int
+        let missingFrames: Int
+        let maxDriftPx: Int
+        let worstDetail: String?
+    }
+
+    private struct ActiveBatch {
+        let newRowCount: Int
+        let newAnchorRowIndex: Int
+        let expectedContentYPx: Int
+        var sampledFrames: Int = 0
+        var missingFrames: Int = 0
+        var maxDriftPx: Int = 0
+        var worstDetail: String?
+    }
+
+    private let contentInset: CGFloat
+    private weak var scrollView: NSScrollView?
+    private weak var tableView: NSTableView?
+    private var scale: CGFloat = 1.0
+    private var activeBatch: ActiveBatch?
+
+    var currentSampledFrames: Int { activeBatch?.sampledFrames ?? 0 }
+
+    init(contentInset: CGFloat) {
+        self.contentInset = contentInset
+        super.init()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    func attach(scrollView: NSScrollView, tableView: NSTableView, scale: CGFloat) {
+        detach()
+        self.scrollView = scrollView
+        self.tableView = tableView
+        self.scale = scale
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(clipBoundsDidChange(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
+    }
+
+    func detach() {
+        NotificationCenter.default.removeObserver(self)
+        activeBatch = nil
+        scrollView = nil
+        tableView = nil
+    }
+
+    func beginBatch(
+        newRowCount: Int,
+        newAnchorRowIndex: Int,
+        expectedContentYPx: Int
+    ) {
+        activeBatch = ActiveBatch(
+            newRowCount: newRowCount,
+            newAnchorRowIndex: newAnchorRowIndex,
+            expectedContentYPx: expectedContentYPx
+        )
+    }
+
+    func finishBatch() -> BatchResult {
+        guard let batch = activeBatch else {
+            return BatchResult(sampledFrames: 0, missingFrames: 0, maxDriftPx: 0, worstDetail: nil)
+        }
+        activeBatch = nil
+        return BatchResult(
+            sampledFrames: batch.sampledFrames,
+            missingFrames: batch.missingFrames,
+            maxDriftPx: batch.maxDriftPx,
+            worstDetail: batch.worstDetail
+        )
+    }
+
+    @objc private func clipBoundsDidChange(_ notification: Notification) {
+        recordFrame(source: "boundsDidChange")
+    }
+
+    func recordFrame(source: String) {
+        guard var batch = activeBatch,
+              let scrollView,
+              let tableView else { return }
+        let currentRows = tableView.numberOfRows
+        guard currentRows == batch.newRowCount else { return }
+
+        batch.sampledFrames += 1
+
+        let anchorRow = batch.newAnchorRowIndex
+        guard anchorRow >= 0, anchorRow < currentRows else {
+            batch.missingFrames += 1
+            if batch.worstDetail == nil {
+                batch.worstDetail = "[\(source)] anchorRow \(anchorRow) out of bounds (rows=\(currentRows))"
+            }
+            activeBatch = batch
+            return
+        }
+
+        let visibleRect = scrollView.documentVisibleRect
+        let visibleRange = tableView.rows(in: visibleRect)
+        let anchorRowRect = tableView.rect(ofRow: anchorRow)
+        let inVisibleRange = visibleRange.length > 0
+            && visibleRange.location != NSNotFound
+            && anchorRow >= visibleRange.location
+            && anchorRow < visibleRange.location + visibleRange.length
+        let anchorVisible = inVisibleRange
+            && anchorRowRect.height > 0
+            && anchorRowRect.intersects(visibleRect)
+
+        if !anchorVisible {
+            batch.missingFrames += 1
+            if batch.worstDetail == nil {
+                batch.worstDetail = "[\(source)] anchor row \(anchorRow) missing from visibleRect \(visibleRect) (rowRect=\(anchorRowRect), visibleRange=\(visibleRange))"
+            }
+            activeBatch = batch
+            return
+        }
+
+        let rowTopInset: CGFloat = anchorRow == 0 ? contentInset : 0
+        let contentViewportY = anchorRowRect.minY + rowTopInset - visibleRect.minY
+        let actualYPx = Int((contentViewportY * scale).rounded())
+        let driftPx = abs(actualYPx - batch.expectedContentYPx)
+        if driftPx > batch.maxDriftPx {
+            batch.maxDriftPx = driftPx
+            batch.worstDetail = "[\(source)] drift=\(driftPx)px (before=\(batch.expectedContentYPx)px, after=\(actualYPx)px, row=\(anchorRow), visibleRect=\(visibleRect), rowRect=\(anchorRowRect))"
+        }
+        activeBatch = batch
     }
 }
 
 private struct PrependBenchmarkView: View {
+    static let contentInset: CGFloat = 16
     let model: PrependBenchmarkModel
+    let onLayoutPass: (() -> Void)?
     @State private var clientModel = ClientModel()
 
     private enum Row: Identifiable, Equatable {
@@ -847,35 +1400,55 @@ private struct PrependBenchmarkView: View {
         }
     }
 
-    var body: some View {
+    private func buildRows() -> [Row] {
         var rows: [Row] = []
-        rows.reserveCapacity((model.allEntries.count - model.startIndex) + 1)
+        rows.reserveCapacity(model.entries.count + 1)
         if model.hasOlder {
             rows.append(.older)
         }
-        for index in model.startIndex..<model.allEntries.count {
-            rows.append(.entry(model.allEntries[index]))
+        for entry in model.entries {
+            rows.append(.entry(entry))
         }
-        return ChatTranscriptViewport(
+        return rows
+    }
+
+    private func estimateHeight(for row: Row, width: CGFloat) -> CGFloat {
+        switch row {
+        case .older:
+            return ChatRowHeightEstimator.olderHistoryButtonHeight
+        case .entry(let entry):
+            return ChatRowHeightEstimator.estimateEntryHeight(entry, contentWidth: width)
+        }
+    }
+
+    @ViewBuilder
+    private func rowView(for row: Row, hold: @escaping () -> Void) -> some View {
+        switch row {
+        case .older:
+            Text("Load older")
+                .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32)
+        case .entry(let entry):
+            ChatEntryRow(model: clientModel, entry: entry, inspect: hold)
+        }
+    }
+
+    var body: some View {
+        let rows = buildRows()
+        let loadOlderAction: (() -> Void)? = model.hasOlder ? {} : nil
+        ChatTranscriptViewport(
             scope: ChatTranscriptScope(host: "bench", conversation: "prepend-5k"),
             rows: rows,
-            loadOlder: model.hasOlder ? {} : nil,
+            contentInset: Self.contentInset,
+            loadOlder: loadOlderAction,
             estimatedHeight: { row, width in
-                switch row {
-                case .older:
-                    ChatRowHeightEstimator.olderHistoryButtonHeight
-                case .entry(let entry):
-                    ChatRowHeightEstimator.estimateEntryHeight(entry, contentWidth: width)
-                }
+                estimateHeight(for: row, width: width)
+            },
+            onLayoutMetric: nil,
+            metricClock: nil,
+            onLayoutPass: onLayoutPass,
+            rowContent: { row, hold in
+                rowView(for: row, hold: hold)
             }
-        ) { row, hold in
-            switch row {
-            case .older:
-                Text("Load older")
-                    .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32)
-            case .entry(let entry):
-                ChatEntryRow(model: clientModel, entry: entry, inspect: hold)
-            }
-        }
+        )
     }
 }

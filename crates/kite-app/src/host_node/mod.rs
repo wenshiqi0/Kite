@@ -545,6 +545,14 @@ pub async fn rpc(socket: &Path, request: NodeRequest) -> Result<Value> {
         Duration::from_secs(60)
     } else if request.method == "status" {
         STATUS_TIMEOUT
+    } else if request.method == "desktop" {
+        let wait_ms = request
+            .params
+            .get("wait_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(desktop::DEFAULT_LOCK_WAIT_MS)
+            .min(desktop::MAX_LOCK_WAIT_MS);
+        Duration::from_millis(wait_ms) + Duration::from_secs(30)
     } else {
         Duration::from_secs(30)
     };

@@ -115,6 +115,7 @@ export function sessionEnvironment(): NodeJS.ProcessEnv {
         "CODEX_THREAD_ID",
         "KITE_SESSION_ID",
         "KITE_DESKTOP_ARTIFACTS",
+        "KITE_DESKTOP_LOCK_TOKEN",
       ].includes(key)
     )
       delete env[key];

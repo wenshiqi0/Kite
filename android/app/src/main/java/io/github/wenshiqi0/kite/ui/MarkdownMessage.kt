@@ -5,23 +5,24 @@ import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.graphics.Typeface
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
-import android.text.Spanned
-import android.text.Spannable
-import android.text.Selection
-import android.text.TextPaint
-import android.text.style.MetricAffectingSpan
+import android.graphics.Typeface
 import android.net.Uri
-import android.util.TypedValue
-import android.widget.TextView
+import android.text.Selection
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.style.ClickableSpan
+import android.text.style.MetricAffectingSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.URLSpan
-import android.text.style.ClickableSpan
+import android.util.TypedValue
 import android.view.View
+import android.widget.TextView
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,44 +38,115 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import io.github.wenshiqi0.kite.core.AttachmentInfo
+import io.github.wenshiqi0.kite.core.BlockInfo
+import io.github.wenshiqi0.kite.core.ItemInfo
+import io.github.wenshiqi0.kite.core.ItemRole
 import io.noties.markwon.AbstractMarkwonPlugin
+import io.noties.markwon.LinkResolver
 import io.noties.markwon.Markwon
 import io.noties.markwon.MarkwonConfiguration
 import io.noties.markwon.MarkwonSpansFactory
+import io.noties.markwon.MarkwonVisitor
 import io.noties.markwon.core.CoreProps
 import io.noties.markwon.core.MarkwonTheme
-import io.noties.markwon.core.spans.LinkSpan
-import io.noties.markwon.core.spans.StrongEmphasisSpan
-import io.noties.markwon.core.spans.EmphasisSpan
+import io.noties.markwon.core.spans.BlockQuoteSpan
+import io.noties.markwon.core.spans.BulletListItemSpan
+import io.noties.markwon.core.spans.CodeBlockSpan
 import io.noties.markwon.core.spans.CodeSpan
+import io.noties.markwon.core.spans.EmphasisSpan
+import io.noties.markwon.core.spans.HeadingSpan
+import io.noties.markwon.core.spans.LinkSpan
+import io.noties.markwon.core.spans.OrderedListItemSpan
+import io.noties.markwon.core.spans.StrongEmphasisSpan
+import io.noties.markwon.core.spans.ThematicBreakSpan
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TableAwareMovementMethod
+import io.noties.markwon.ext.tables.TableRowSpan
+import io.noties.markwon.ext.tables.TableSpan
+import io.noties.markwon.ext.tables.TableTheme
+import io.noties.markwon.ext.tasklist.TaskListDrawable
+import io.noties.markwon.ext.tasklist.TaskListItem
 import io.noties.markwon.ext.tasklist.TaskListPlugin
+import io.noties.markwon.ext.tasklist.TaskListProps
+import io.noties.markwon.ext.tasklist.TaskListSpan
 import io.noties.markwon.movement.MovementMethodPlugin
-import io.github.wenshiqi0.kite.core.AttachmentInfo
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import org.commonmark.ext.gfm.strikethrough.Strikethrough
+import org.commonmark.ext.gfm.tables.TableBlock
+import org.commonmark.ext.gfm.tables.TableCell
+import org.commonmark.ext.gfm.tables.TableHead
+import org.commonmark.ext.gfm.tables.TablesExtension
+import org.commonmark.node.BlockQuote
 import org.commonmark.node.Code
+import org.commonmark.node.FencedCodeBlock
+import org.commonmark.node.Heading
+import org.commonmark.node.IndentedCodeBlock
 import org.commonmark.node.Link
-import org.commonmark.node.Paragraph
+import org.commonmark.node.ListItem
+import org.commonmark.node.Node
+import org.commonmark.node.StrongEmphasis
+import org.commonmark.node.ThematicBreak
+import org.commonmark.parser.Parser
 
 /** Presentation only: original Markdown remains in the shared message history. */
 @Composable
-fun MarkdownMessage(text: String, modifier: Modifier = Modifier, color: Color = LocalContentColor.current, size: Float = 16f, streaming: Boolean = false, attachments: List<AttachmentInfo> = emptyList(), onInspect: () -> Unit = {}, onAttachmentClick: (AttachmentInfo) -> Unit = {}) {
+fun MarkdownMessage(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = LocalContentColor.current,
+    size: Float = 16f,
+    streaming: Boolean = false,
+    attachments: List<AttachmentInfo> = emptyList(),
+    onInspect: () -> Unit = {},
+    onAttachmentClick: (AttachmentInfo) -> Unit = {},
+) {
     val context = LocalContext.current
-    // Split only parsed GFM tables. Literal pipes, code fences and links stay in
-    // the normal Markwon rendering and never become separate chat messages.
-    val rendered = if ('|' in text && '\n' in text) {
-        remember(context, text, streaming) { displayMarkdown(MarkdownRenderer.get(context), text, streaming) }
-    } else null
-    val parsed = remember(context, rendered) { rendered?.let { MarkdownRenderer.get(context).toMarkdown(it) } }
-    if (parsed != null && hasMarkdownTable(parsed)) {
-        MarkdownWithTables(parsed, modifier, color, size, attachments, onInspect, onAttachmentClick)
-    } else {
-        MarkdownBody(text, parsed, modifier, color, size, streaming, attachments, onInspect, onAttachmentClick)
+    val allowAttachments = attachments.isNotEmpty()
+    // Resolve one unified immutable block plan before any rendering short-circuit so
+    // streaming -> finalized promotion runs with zero re-parsing and tables never double-parse.
+    val plan = remember(context, text, streaming, allowAttachments) {
+        MarkdownRenderer.resolveDocument(context, text, streaming, allowAttachments)
     }
+    val tableBody = remember(context, plan.key.effective, plan.key.allowAttachments, plan.hasTable) {
+        if (plan.hasTable) MarkdownRenderer.materialize(context, plan) else null
+    }
+    if (tableBody != null) {
+        MarkdownWithTables(tableBody, modifier, color, size, attachments, onInspect, onAttachmentClick)
+    } else {
+        MarkdownPlanBody(plan, modifier, color, size, attachments, onInspect, onAttachmentClick)
+    }
+}
+
+@Composable
+private fun MarkdownPlanBody(
+    plan: MarkdownDocumentPlan,
+    modifier: Modifier,
+    color: Color,
+    size: Float,
+    attachments: List<AttachmentInfo>,
+    onInspect: () -> Unit,
+    onAttachmentClick: (AttachmentInfo) -> Unit,
+) {
+    AndroidView(
+        factory = { MarkdownTextView(it) },
+        onReset = { it.resetForReuse() },
+        update = {
+            if (it.currentTextColor != color.toArgb()) it.setTextColor(color.toArgb())
+            it.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+            it.onInspect = onInspect
+            it.bindPlan(plan, attachments, onAttachmentClick)
+        },
+        modifier = modifier,
+    )
 }
 
 @Composable
@@ -103,13 +175,24 @@ internal fun MarkdownBody(
     )
 }
 
-private fun displayMarkdown(markdown: Markwon, value: String, streaming: Boolean): String {
-    val display = normalizeCjkStrong(value)
-    val tail = display.substringAfterLast("\n\n")
-    // Stabilize a leading strong span during delivery without altering code blocks.
-    val partialStrong = streaming && tail.startsWith("**") && tail.length > 2 &&
-        !tail[2].isWhitespace() && tail.indexOf("**", 2) < 0 && markdown.parse(display).lastChild is Paragraph
-    return if (partialStrong) display + "**" else display
+/**
+ * Background prewarm entry point for nearby non-streaming transcript items.
+ * Reconstructs the exact rendering input via [itemContentRuns] and [inlineFileMarkdown],
+ * deduplicates by [MarkdownKey], bounds total work per call, and honors coroutine cancellation.
+ */
+suspend fun prewarmMarkdown(context: Context, items: List<ItemInfo>) {
+    if (items.isEmpty()) return
+    val appContext = context.applicationContext
+    withContext(MarkdownRenderer.prewarmDispatcher) {
+        runBoundedPrewarm(
+            items = items,
+            onCheckActive = { currentCoroutineContext().ensureActive() },
+            buildKey = { markdown, allowAttachments ->
+                MarkdownRenderer.buildKey(markdown, streaming = false, allowAttachments = allowAttachments)
+            },
+            prewarmKey = { key -> MarkdownRenderer.prewarmKey(appContext, key) },
+        )
+    }
 }
 
 /** Styled control labels keep their parent's selection action and original wire value. */
@@ -142,13 +225,13 @@ class MarkdownTextView(context: Context) : TextView(context) {
     private val markdown = MarkdownRenderer.get(context)
     private var tableRows = emptyArray<MarkdownTableRow>()
     private var widthLimit = 0
-    private var source: String? = null
-    private var renderedSource: String? = null
+    private var boundEffective: String? = null
+    private var boundAllowAttachments = false
     private var boundSpans: Spanned? = null
-    private var streaming = false
     private var attachments = emptyList<AttachmentInfo>()
     private var onAttachmentClick: (AttachmentInfo) -> Unit = {}
     internal var onInspect: (() -> Unit)? = null
+
     init {
         setPadding(0, 0, 0, 0)
         includeFontPadding = false
@@ -157,10 +240,12 @@ class MarkdownTextView(context: Context) : TextView(context) {
         setTextColor(KiteColors.Text.toArgb())
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
     }
+
     override fun onSelectionChanged(selStart: Int, selEnd: Int) {
         super.onSelectionChanged(selStart, selEnd)
         if (selStart >= 0 && selEnd > selStart) onInspect?.invoke()
     }
+
     /** Keep the measured view reusable without carrying selection or actions to another row. */
     internal fun resetForReuse() {
         onInspect = null
@@ -170,27 +255,51 @@ class MarkdownTextView(context: Context) : TextView(context) {
         attachments = emptyList()
         onAttachmentClick = {}
     }
-    fun bind(value: String, inProgress: Boolean = false, files: List<AttachmentInfo> = emptyList(), onFileClick: (AttachmentInfo) -> Unit = {}) {
-        attachments = files
-        onAttachmentClick = onFileClick
-        if (source == value && streaming == inProgress) return
-        source = value
-        streaming = inProgress
-        val rendered = displayMarkdown(markdown, value, inProgress)
-        // The response phase can change while the visible Markdown stays identical.
-        // Retain the selectable text and its layout across those updates.
-        if (renderedSource == rendered) return
-        boundSpans = null
-        applyMarkdown(markdown.toMarkdown(rendered))
-        renderedSource = rendered
+
+    fun bind(
+        value: String,
+        inProgress: Boolean = false,
+        files: List<AttachmentInfo> = emptyList(),
+        onFileClick: (AttachmentInfo) -> Unit = {},
+    ) {
+        val allowAttachments = files.isNotEmpty()
+        // Resolve (and promote on streaming -> finalized) BEFORE any identical-text early return.
+        val plan = MarkdownRenderer.resolveDocument(context, value, inProgress, allowAttachments)
+        bindPlan(plan, files, onFileClick)
     }
 
-    internal fun bindParsed(parsed: Spanned, files: List<AttachmentInfo>, onFileClick: (AttachmentInfo) -> Unit) {
+    internal fun bindPlan(
+        plan: MarkdownDocumentPlan,
+        files: List<AttachmentInfo>,
+        onFileClick: (AttachmentInfo) -> Unit,
+    ) {
+        attachments = files
+        onAttachmentClick = onFileClick
+        // The response phase can change while the visible Markdown stays identical.
+        // Retain the selectable text and its layout across those updates.
+        if (boundSpans == null &&
+            boundEffective == plan.key.effective &&
+            boundAllowAttachments == plan.key.allowAttachments
+        ) {
+            return
+        }
+        boundSpans = null
+        boundEffective = plan.key.effective
+        boundAllowAttachments = plan.key.allowAttachments
+        // Materialize fresh per-view spans (MarkdownTableRow, CompactCodeSpan, OrderedListItemSpan, etc.).
+        applyMarkdown(MarkdownRenderer.materialize(context, plan))
+    }
+
+    internal fun bindParsed(
+        parsed: Spanned,
+        files: List<AttachmentInfo>,
+        onFileClick: (AttachmentInfo) -> Unit,
+    ) {
         attachments = files
         onAttachmentClick = onFileClick
         if (boundSpans === parsed) return
-        source = null
-        renderedSource = null
+        boundEffective = null
+        boundAllowAttachments = false
         boundSpans = parsed
         applyMarkdown(parsed)
     }
@@ -214,7 +323,9 @@ class MarkdownTextView(context: Context) : TextView(context) {
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         widthLimit = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) {
             resources.displayMetrics.widthPixels
-        } else MeasureSpec.getSize(widthMeasureSpec)
+        } else {
+            MeasureSpec.getSize(widthMeasureSpec)
+        }
         if (tableRows.isEmpty()) {
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)
             return
@@ -257,7 +368,13 @@ class MarkdownTextView(context: Context) : TextView(context) {
                 // the next line. Intersect before taking bounds so that contour
                 // cannot extend this line's background across the list prefix.
                 val band = Path().apply {
-                    addRect(maxOf(0f, lines.getLineLeft(line)), top, minOf(lines.width.toFloat(), lines.getLineRight(line)), bottom, Path.Direction.CW)
+                    addRect(
+                        maxOf(0f, lines.getLineLeft(line)),
+                        top,
+                        minOf(lines.width.toFloat(), lines.getLineRight(line)),
+                        bottom,
+                        Path.Direction.CW,
+                    )
                 }
                 path.op(band, Path.Op.INTERSECT)
                 if (!path.isEmpty) {
@@ -286,18 +403,21 @@ internal class InlineAttachmentSpan(private val index: Int) : ClickableSpan() {
     override fun onClick(widget: View) {
         (widget as? MarkdownTextView)?.openAttachment(index)
     }
+
     override fun updateDrawState(paint: TextPaint) {
         paint.color = KiteColors.Link.toArgb()
         paint.isUnderlineText = true
     }
 }
 
-private class CompactCodeSpan(theme: MarkwonTheme) : CodeSpan(theme) {
+internal class CompactCodeSpan(theme: MarkwonTheme) : CodeSpan(theme) {
     var drawCompactBackground = false
+
     override fun updateMeasureState(paint: TextPaint) {
         super.updateMeasureState(paint)
         paint.textSize *= .9f
     }
+
     override fun updateDrawState(paint: TextPaint) {
         super.updateDrawState(paint)
         paint.textSize *= .9f
@@ -306,8 +426,74 @@ private class CompactCodeSpan(theme: MarkwonTheme) : CodeSpan(theme) {
     }
 }
 
+// --- Immutable Cached Rendering Blueprints ----------------------------------
+
+internal sealed interface MarkdownSpanKind {
+    data object Strong : MarkdownSpanKind
+    data object Emphasis : MarkdownSpanKind
+    data object Strikethrough : MarkdownSpanKind
+    data object InlineCode : MarkdownSpanKind
+    data object CodeBlock : MarkdownSpanKind
+    data object BlockQuote : MarkdownSpanKind
+    data class Heading(val level: Int) : MarkdownSpanKind
+    data class BulletListItem(val level: Int) : MarkdownSpanKind
+    data class OrderedListItem(val number: String) : MarkdownSpanKind
+    data object ThematicBreak : MarkdownSpanKind
+    data class TaskList(val done: Boolean) : MarkdownSpanKind
+    data class ExternalLink(val url: String) : MarkdownSpanKind
+    data class AttachmentLink(val index: Int) : MarkdownSpanKind
+    data object TableBlock : MarkdownSpanKind
+    data class TableRow(
+        val header: Boolean,
+        val odd: Boolean,
+        val cells: List<ImmutableTableCell>,
+    ) : MarkdownSpanKind
+}
+
+internal data class ImmutableTableCell(
+    val alignment: Int,
+    val text: String,
+    val spans: List<MarkdownSpanRecord>,
+)
+
+internal data class MarkdownSpanRecord(
+    val kind: MarkdownSpanKind,
+    val start: Int,
+    val end: Int,
+    val flags: Int,
+)
+
+internal data class RenderedBlockPlan(
+    val text: String,
+    val spans: List<MarkdownSpanRecord>,
+    val hasTable: Boolean,
+)
+
+internal data class MarkdownDocumentPlan(
+    val key: MarkdownKey,
+    val blocks: List<RenderedBlockPlan>,
+    val hasTable: Boolean,
+)
+
+/** Unique-identity marker attached temporarily during Markwon.render() before extraction. */
+private class BlueprintSpanMarker(val kind: MarkdownSpanKind)
+
 object MarkdownRenderer {
     @Volatile private var instance: Markwon? = null
+    @Volatile private var blueprintNoAttachments: Markwon? = null
+    @Volatile private var blueprintWithAttachments: Markwon? = null
+    @Volatile private var prewarmNoAttachments: Markwon? = null
+    @Volatile private var prewarmWithAttachments: Markwon? = null
+    @Volatile private var cachedTableThemeDensity: Float = -1f
+    @Volatile private var cachedTableTheme: TableTheme? = null
+
+    internal val prewarmDispatcher = Dispatchers.Default.limitedParallelism(2)
+    private val inFlightPrewarm = ConcurrentHashMap.newKeySet<MarkdownKey>()
+    private val documentCache = MarkdownDocumentCache<RenderedBlockPlan>(
+        maxEntries = 256,
+        maxBytes = 8L * 1024L * 1024L,
+    )
+
     fun get(context: Context): Markwon = instance ?: synchronized(this) {
         instance ?: create(context.applicationContext).also { instance = it }
     }
@@ -317,6 +503,312 @@ object MarkdownRenderer {
         "mailto" -> !Uri.parse(link).schemeSpecificPart.isNullOrBlank()
         else -> false
     }
+
+    internal fun buildKey(value: String, streaming: Boolean, allowAttachments: Boolean): MarkdownKey {
+        val raw = normalizeCjkStrong(value)
+        val effective = stabilizeStreamingStrong(raw, streaming)
+        return MarkdownKey(raw = raw, effective = effective, allowAttachments = allowAttachments)
+    }
+
+    internal fun resolveDocument(
+        context: Context,
+        value: String,
+        streaming: Boolean,
+        allowAttachments: Boolean,
+    ): MarkdownDocumentPlan {
+        val key = buildKey(value, streaming, allowAttachments)
+        val parser = blueprintParser(context.applicationContext, allowAttachments, forPrewarm = false)
+        val blocks = documentCache.document(key, streaming) { slice ->
+            parseBlockPlan(parser, slice)
+        }
+        return MarkdownDocumentPlan(
+            key = key,
+            blocks = blocks,
+            hasTable = blocks.any { it.hasTable },
+        )
+    }
+
+    internal fun prewarmKey(context: Context, key: MarkdownKey): Boolean {
+        if (key.raw.isEmpty() && key.effective.isEmpty()) return false
+        if (key.effective.length > MAX_PREWARM_CHARS) return false
+        if (documentCache.containsFinalized(key)) return false
+        if (!inFlightPrewarm.add(key)) return false
+        return try {
+            val parser = blueprintParser(context.applicationContext, key.allowAttachments, forPrewarm = true)
+            documentCache.prewarm(key) { slice ->
+                parseBlockPlan(parser, slice)
+            }
+            true
+        } finally {
+            inFlightPrewarm.remove(key)
+        }
+    }
+
+    /**
+     * Materializes an immutable [MarkdownDocumentPlan] into a fresh [Spanned] with per-view
+     * span instances so mutable spans (`MarkdownTableRow`, `CompactCodeSpan`, `OrderedListItemSpan`,
+     * `TaskListSpan`) are never shared across views.
+     */
+    internal fun materialize(context: Context, plan: MarkdownDocumentPlan): Spanned {
+        val markwon = get(context)
+        val config = markwon.configuration()
+        val theme = config.theme()
+        val linkResolver = config.linkResolver()
+        val tableTheme = tableThemeFor(context)
+
+        val builder = SpannableStringBuilder()
+        for (block in plan.blocks) {
+            if (block.text.isEmpty()) continue
+            if (builder.isNotEmpty()) {
+                if (builder[builder.length - 1] != '\n') builder.append('\n')
+                builder.append('\n')
+            }
+            val baseOffset = builder.length
+            builder.append(block.text)
+            applyRecords(builder, block.spans, baseOffset, theme, linkResolver, tableTheme)
+        }
+        if (builder.isEmpty() && plan.key.effective.isNotEmpty()) {
+            builder.append(plan.key.effective)
+        }
+        return builder
+    }
+
+    internal fun cacheStats(): MarkdownCacheStats = documentCache.statsSnapshot()
+
+    internal fun clearStreamingCacheForTesting() {
+        documentCache.clearStreaming()
+    }
+
+    internal fun resetCacheForTesting() {
+        documentCache.clearAll()
+    }
+
+    private fun applyRecords(
+        target: SpannableStringBuilder,
+        records: List<MarkdownSpanRecord>,
+        baseOffset: Int,
+        theme: MarkwonTheme,
+        linkResolver: LinkResolver,
+        tableTheme: TableTheme,
+    ) {
+        val length = target.length
+        for (record in records) {
+            val start = baseOffset + record.start
+            val end = baseOffset + record.end
+            if (start < 0 || end <= start || end > length) continue
+            val span = instantiateSpan(record.kind, theme, linkResolver, tableTheme)
+            target.setSpan(span, start, end, record.flags)
+        }
+    }
+
+    private fun instantiateSpan(
+        kind: MarkdownSpanKind,
+        theme: MarkwonTheme,
+        linkResolver: LinkResolver,
+        tableTheme: TableTheme,
+    ): Any = when (kind) {
+        MarkdownSpanKind.Strong -> StrongEmphasisSpan()
+        MarkdownSpanKind.Emphasis -> EmphasisSpan()
+        MarkdownSpanKind.Strikethrough -> StrikethroughSpan()
+        MarkdownSpanKind.InlineCode -> CompactCodeSpan(theme)
+        MarkdownSpanKind.CodeBlock -> CodeBlockSpan(theme)
+        MarkdownSpanKind.BlockQuote -> BlockQuoteSpan(theme)
+        is MarkdownSpanKind.Heading -> HeadingSpan(theme, kind.level)
+        is MarkdownSpanKind.BulletListItem -> BulletListItemSpan(theme, kind.level)
+        is MarkdownSpanKind.OrderedListItem -> OrderedListItemSpan(theme, kind.number)
+        MarkdownSpanKind.ThematicBreak -> ThematicBreakSpan(theme)
+        is MarkdownSpanKind.TaskList -> TaskListSpan(
+            theme,
+            TaskListDrawable(KiteColors.Link.toArgb(), KiteColors.Muted.toArgb(), KiteColors.OnAccent.toArgb()),
+            kind.done,
+        )
+        is MarkdownSpanKind.ExternalLink -> LinkSpan(theme, kind.url, linkResolver)
+        is MarkdownSpanKind.AttachmentLink -> InlineAttachmentSpan(kind.index)
+        MarkdownSpanKind.TableBlock -> TableSpan()
+        is MarkdownSpanKind.TableRow -> {
+            val cells = kind.cells.map { cell ->
+                val cellBuilder = SpannableStringBuilder(cell.text)
+                applyRecords(cellBuilder, cell.spans, 0, theme, linkResolver, tableTheme)
+                TableRowSpan.Cell(cell.alignment, cellBuilder)
+            }
+            MarkdownTableRow(tableTheme, cells, kind.header, kind.odd)
+        }
+    }
+
+    private fun parseBlockPlan(parser: Markwon, slice: String): RenderedBlockPlan {
+        val node = parser.parse(slice)
+        val rendered = parser.render(node)
+        val records = extractSpanRecords(rendered)
+        val hasTable = records.any { it.kind === MarkdownSpanKind.TableBlock || it.kind is MarkdownSpanKind.TableRow }
+        return RenderedBlockPlan(
+            text = rendered.toString(),
+            spans = records,
+            hasTable = hasTable,
+        )
+    }
+
+    private fun extractSpanRecords(rendered: CharSequence): List<MarkdownSpanRecord> {
+        val spanned = rendered as? Spanned ?: return emptyList()
+        val markers = spanned.getSpans(0, spanned.length, BlueprintSpanMarker::class.java)
+        if (markers.isEmpty()) return emptyList()
+        val records = ArrayList<MarkdownSpanRecord>(markers.size)
+        for (marker in markers) {
+            val start = spanned.getSpanStart(marker)
+            val end = spanned.getSpanEnd(marker)
+            if (start < 0 || end <= start) continue
+            records.add(
+                MarkdownSpanRecord(
+                    kind = marker.kind,
+                    start = start,
+                    end = end,
+                    flags = spanned.getSpanFlags(marker),
+                ),
+            )
+        }
+        return records
+    }
+
+    private fun blueprintParser(context: Context, allowAttachments: Boolean, forPrewarm: Boolean): Markwon {
+        return if (forPrewarm) {
+            if (allowAttachments) {
+                prewarmWithAttachments ?: synchronized(this) {
+                    prewarmWithAttachments ?: createBlueprintMarkwon(context, allowAttachments = true)
+                        .also { prewarmWithAttachments = it }
+                }
+            } else {
+                prewarmNoAttachments ?: synchronized(this) {
+                    prewarmNoAttachments ?: createBlueprintMarkwon(context, allowAttachments = false)
+                        .also { prewarmNoAttachments = it }
+                }
+            }
+        } else {
+            if (allowAttachments) {
+                blueprintWithAttachments ?: synchronized(this) {
+                    blueprintWithAttachments ?: createBlueprintMarkwon(context, allowAttachments = true)
+                        .also { blueprintWithAttachments = it }
+                }
+            } else {
+                blueprintNoAttachments ?: synchronized(this) {
+                    blueprintNoAttachments ?: createBlueprintMarkwon(context, allowAttachments = false)
+                        .also { blueprintNoAttachments = it }
+                }
+            }
+        }
+    }
+
+    private fun tableThemeFor(context: Context): TableTheme {
+        val density = context.resources.displayMetrics.density
+        val existing = cachedTableTheme
+        if (existing != null && cachedTableThemeDensity == density) return existing
+        return synchronized(this) {
+            val current = cachedTableTheme
+            if (current != null && cachedTableThemeDensity == density) return@synchronized current
+            TableTheme.emptyBuilder()
+                .tableCellPadding((8 * density).toInt())
+                .tableHeaderRowBackgroundColor(KiteColors.Hover.toArgb())
+                .tableEvenRowBackgroundColor(KiteColors.Surface.toArgb())
+                .tableOddRowBackgroundColor(KiteColors.Raised.toArgb())
+                .build()
+                .also {
+                    cachedTableTheme = it
+                    cachedTableThemeDensity = density
+                }
+        }
+    }
+
+    private fun createBlueprintMarkwon(context: Context, allowAttachments: Boolean): Markwon = Markwon.builder(context)
+        .usePlugin(StrikethroughPlugin.create())
+        .usePlugin(TaskListPlugin.create(KiteColors.Link.toArgb(), KiteColors.Muted.toArgb(), KiteColors.OnAccent.toArgb()))
+        .usePlugin(object : AbstractMarkwonPlugin() {
+            override fun configureParser(builder: Parser.Builder) {
+                builder.extensions(listOf(TablesExtension.create()))
+            }
+
+            override fun configureVisitor(builder: MarkwonVisitor.Builder) {
+                builder.on(TableBlock::class.java) { visitor, table ->
+                    visitor.blockStart(table)
+                    val start = visitor.length()
+                    for (section in table.children()) {
+                        for ((index, row) in section.children().withIndex()) {
+                            val cells = row.children().filterIsInstance<TableCell>().map { cell ->
+                                val offset = visitor.length()
+                                visitor.visitChildren(cell)
+                                val alignment = when (cell.alignment) {
+                                    TableCell.Alignment.CENTER -> TableRowSpan.ALIGN_CENTER
+                                    TableCell.Alignment.RIGHT -> TableRowSpan.ALIGN_RIGHT
+                                    else -> TableRowSpan.ALIGN_LEFT
+                                }
+                                val removed = visitor.builder().removeFromEnd(offset)
+                                ImmutableTableCell(
+                                    alignment = alignment,
+                                    text = removed.toString(),
+                                    spans = extractSpanRecords(removed),
+                                )
+                            }.toList()
+                            if (cells.isEmpty()) continue
+                            visitor.ensureNewLine()
+                            val marker = BlueprintSpanMarker(
+                                MarkdownSpanKind.TableRow(
+                                    header = section is TableHead,
+                                    odd = index % 2 == 1,
+                                    cells = cells,
+                                ),
+                            )
+                            visitor.builder().append("\u00a0", marker)
+                        }
+                    }
+                    visitor.setSpans(start, BlueprintSpanMarker(MarkdownSpanKind.TableBlock))
+                    visitor.blockEnd(table)
+                }
+            }
+
+            override fun configureSpansFactory(builder: MarkwonSpansFactory.Builder) {
+                builder.setFactory(StrongEmphasis::class.java) { _, _ -> BlueprintSpanMarker(MarkdownSpanKind.Strong) }
+                builder.setFactory(org.commonmark.node.Emphasis::class.java) { _, _ -> BlueprintSpanMarker(MarkdownSpanKind.Emphasis) }
+                builder.setFactory(Strikethrough::class.java) { _, _ -> BlueprintSpanMarker(MarkdownSpanKind.Strikethrough) }
+                builder.setFactory(Code::class.java) { _, _ -> BlueprintSpanMarker(MarkdownSpanKind.InlineCode) }
+                builder.setFactory(FencedCodeBlock::class.java) { _, _ -> BlueprintSpanMarker(MarkdownSpanKind.CodeBlock) }
+                builder.setFactory(IndentedCodeBlock::class.java) { _, _ -> BlueprintSpanMarker(MarkdownSpanKind.CodeBlock) }
+                builder.setFactory(BlockQuote::class.java) { _, _ -> BlueprintSpanMarker(MarkdownSpanKind.BlockQuote) }
+                builder.setFactory(ThematicBreak::class.java) { _, _ -> BlueprintSpanMarker(MarkdownSpanKind.ThematicBreak) }
+                builder.setFactory(Heading::class.java) { _, props ->
+                    BlueprintSpanMarker(MarkdownSpanKind.Heading(CoreProps.HEADING_LEVEL.require(props)))
+                }
+                builder.setFactory(ListItem::class.java) { _, props ->
+                    if (CoreProps.LIST_ITEM_TYPE.require(props) == CoreProps.ListItemType.BULLET) {
+                        BlueprintSpanMarker(
+                            MarkdownSpanKind.BulletListItem(CoreProps.BULLET_LIST_ITEM_LEVEL.require(props)),
+                        )
+                    } else {
+                        BlueprintSpanMarker(
+                            MarkdownSpanKind.OrderedListItem("${CoreProps.ORDERED_LIST_ITEM_NUMBER.require(props)}.\u00a0"),
+                        )
+                    }
+                }
+                builder.setFactory(TaskListItem::class.java) { _, props ->
+                    BlueprintSpanMarker(MarkdownSpanKind.TaskList(TaskListProps.DONE.require(props)))
+                }
+                builder.setFactory(Link::class.java) { _, props ->
+                    val link = CoreProps.LINK_DESTINATION.require(props)
+                    val fileIndex = if (allowAttachments) {
+                        link.takeIf { it.startsWith("kite-attachment:") }
+                            ?.removePrefix("kite-attachment:")
+                            ?.toIntOrNull()
+                            ?.takeIf { it >= 0 }
+                    } else {
+                        null
+                    }
+                    when {
+                        fileIndex != null -> BlueprintSpanMarker(MarkdownSpanKind.AttachmentLink(fileIndex))
+                        isExternalLink(link) -> BlueprintSpanMarker(MarkdownSpanKind.ExternalLink(link))
+                        else -> null
+                    }
+                }
+            }
+        })
+        .build()
+
+    private fun Node.children() = generateSequence(firstChild) { it.next }
 
     private fun create(context: Context): Markwon = Markwon.builder(context)
         .usePlugin(StrikethroughPlugin.create())
@@ -328,7 +820,10 @@ object MarkdownRenderer {
                 builder.setFactory(Code::class.java) { configuration, _ -> CompactCodeSpan(configuration.theme()) }
                 builder.setFactory(Link::class.java) { configuration, props ->
                     val link = CoreProps.LINK_DESTINATION.require(props)
-                    val fileIndex = link.takeIf { it.startsWith("kite-attachment:") }?.removePrefix("kite-attachment:")?.toIntOrNull()?.takeIf { it >= 0 }
+                    val fileIndex = link.takeIf { it.startsWith("kite-attachment:") }
+                        ?.removePrefix("kite-attachment:")
+                        ?.toIntOrNull()
+                        ?.takeIf { it >= 0 }
                     when {
                         fileIndex != null -> InlineAttachmentSpan(fileIndex)
                         isExternalLink(link) -> LinkSpan(configuration.theme(), link, configuration.linkResolver())
@@ -336,6 +831,7 @@ object MarkdownRenderer {
                     }
                 }
             }
+
             override fun configureTheme(builder: MarkwonTheme.Builder) {
                 builder.linkColor(KiteColors.Link.toArgb())
                     .isLinkUnderlined(true)
@@ -347,11 +843,16 @@ object MarkdownRenderer {
                     .headingBreakHeight(0)
                     .headingTextSizeMultipliers(floatArrayOf(1.5f, 1.3f, 1.15f, 1.05f, 1f, 1f))
             }
+
             override fun configureConfiguration(builder: MarkwonConfiguration.Builder) {
                 builder.linkResolver { view, link ->
-                    if (isExternalLink(link)) try {
-                        view.context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    } catch (_: ActivityNotFoundException) { /* No compatible app installed. */ }
+                    if (isExternalLink(link)) {
+                        try {
+                            view.context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        } catch (_: ActivityNotFoundException) {
+                            /* No compatible app installed. */
+                        }
+                    }
                 }
             }
         })

@@ -6,10 +6,12 @@ import XCTest
 final class ChatMarkdownStreamingTests: XCTestCase {
     override func setUp() {
         super.setUp()
+        ChatMarkdownDocument.setParseMetricsEnabled(true)
         ChatMarkdownDocument.resetCachesForTesting()
     }
 
     override func tearDown() {
+        ChatMarkdownDocument.setParseMetricsEnabled(false)
         ChatMarkdownDocument.resetCachesForTesting()
         super.tearDown()
     }
@@ -687,7 +689,629 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testM1FinalizedPromotionOutsideEquatableShortCircuitAndOptInMetrics() throws {
+        // 1. Parse metrics remain disabled (zero increments) unless explicitly enabled.
+        ChatMarkdownDocument.setParseMetricsEnabled(false)
+        ChatMarkdownDocument.resetCachesForTesting()
+        let disabledSample = "## 指标默认关闭\n\n确认未启用测试统计时不会递增解析计数。"
+        _ = ChatMarkdownDocument.cached(
+            effectiveSource: disabledSample,
+            rawDisplaySource: disabledSample,
+            allowsAttachmentLinks: false,
+            streaming: false
+        )
+        XCTAssertEqual(ChatMarkdownDocument.parseMetrics, ChatMarkdownParseMetrics())
+
+        // 2. Enable metrics and verify streaming -> finalized promotion survives clearing streamingDocumentCache.
+        ChatMarkdownDocument.setParseMetricsEnabled(true)
+        ChatMarkdownDocument.resetCachesForTesting()
+
+        let completedSource = "## 阶段晋升验证\n\n已完成**定稿晋升。**流式缓存清空后仍应命中定稿缓存。"
+        let hosting = NSHostingView(
+            rootView: ChatMarkdown(source: completedSource, streaming: true)
+                .frame(width: 480, alignment: .topLeading)
+        )
+        hosting.layoutSubtreeIfNeeded()
+        _ = hosting.fittingSize
+
+        // Flip ONLY `streaming: true -> false`: EquatableView short-circuits drawing, yet promotion must still run.
+        ChatMarkdownDocument.resetParseMetrics()
+        hosting.rootView = ChatMarkdown(source: completedSource, streaming: false)
+            .frame(width: 480, alignment: .topLeading)
+        hosting.layoutSubtreeIfNeeded()
+        _ = hosting.fittingSize
+
+        // Clear the streaming cache completely; subsequent finalized read must hit documentCache with 0 reparses.
+        ChatMarkdownDocument.clearStreamingCacheForTesting()
+        let rawDisplay = normalizeChatMarkdown(completedSource)
+        let finalized = ChatMarkdownDocument.cached(
+            effectiveSource: rawDisplay,
+            rawDisplaySource: rawDisplay,
+            allowsAttachmentLinks: false,
+            streaming: false
+        )
+        XCTAssertFalse(finalized.blocks.isEmpty)
+        let metricsAfterPromotion = ChatMarkdownDocument.parseMetrics
+        XCTAssertEqual(metricsAfterPromotion.blocksParsed, 0)
+        XCTAssertEqual(metricsAfterPromotion.fullDocumentParses, 0)
+        XCTAssertGreaterThanOrEqual(metricsAfterPromotion.documentCacheHits, 1)
+
+        // 3. Also verify promotion when SwiftUI short-circuits through ChatMarkdown.== directly.
+        ChatMarkdownDocument.resetCachesForTesting()
+        let eqSource = "## 等价短路晋升\n\n直接通过相等性比较切到定稿阶段。"
+        let eqRaw = normalizeChatMarkdown(eqSource)
+        _ = ChatMarkdownDocument.cached(
+            effectiveSource: eqRaw,
+            rawDisplaySource: eqRaw,
+            allowsAttachmentLinks: false,
+            streaming: true
+        )
+        ChatMarkdownDocument.resetParseMetrics()
+        XCTAssertEqual(
+            ChatMarkdown(source: eqSource, streaming: true),
+            ChatMarkdown(source: eqSource, streaming: false)
+        )
+        ChatMarkdownDocument.clearStreamingCacheForTesting()
+        _ = ChatMarkdownDocument.cached(
+            effectiveSource: eqRaw,
+            rawDisplaySource: eqRaw,
+            allowsAttachmentLinks: false,
+            streaming: false
+        )
+        let eqMetrics = ChatMarkdownDocument.parseMetrics
+        XCTAssertEqual(eqMetrics.blocksParsed, 0)
+        XCTAssertEqual(eqMetrics.fullDocumentParses, 0)
+        XCTAssertEqual(eqMetrics.documentCacheHits, 1)
+
+        // 4. Unclosed synthetic `**` must NOT be promoted when finalized without a real closing `**`.
+        let unclosed = "**正在输出"
+        let streamingDoc = ChatMarkdownDocument(source: unclosed, streaming: true)
+        let finalizedUnclosed = ChatMarkdownDocument(source: unclosed, streaming: false)
+        XCTAssertEqual(String(try XCTUnwrap(streamingDoc.blocks.first?.text.characters)), "正在输出")
+        XCTAssertEqual(String(try XCTUnwrap(finalizedUnclosed.blocks.first?.text.characters)), "**正在输出")
+        XCTAssertNotEqual(
+            finalizedUnclosed.blocks.first?.text.runs.first?.inlinePresentationIntent?.contains(.stronglyEmphasized),
+            true
+        )
+    }
+
+    func testM2ContainerFencesAndLinkReferenceDefinitionsWithResolvedURLs() throws {
+        // M2 minimal counterexample 1: pseudo-definition + CJK bold inside list/blockquote fenced code.
+        let falseCases: [(name: String, markdown: String)] = [
+            (
+                "list-tilde-fence",
+                """
+                - ~~~md
+                  [fake]: /code
+                  **完成。**Kite
+                  ~~~
+                """
+            ),
+            (
+                "list-backtick-fence",
+                """
+                - ```md
+                  [fake]: /code
+                  **完成。**Kite
+                  ```
+                """
+            ),
+            (
+                "quote-list-tilde-fence",
+                """
+                > - ~~~md
+                >   [fake]: /code
+                >   **完成。**Kite
+                >   ~~~
+                """
+            ),
+            (
+                "quote-list-backtick-fence",
+                """
+                > - ```md
+                >   [fake]: /code
+                >   **完成。**Kite
+                >   ```
+                """
+            )
+        ]
+
+        for testCase in falseCases {
+            for streaming in [true, false] {
+                let split = ChatMarkdownBlockSplitter.split(testCase.markdown, streaming: streaming)
+                XCTAssertFalse(
+                    split.requiresFullDocumentParse,
+                    "Pseudo-definition inside container fence must not trigger full parse (\(testCase.name), streaming=\(streaming))"
+                )
+            }
+            // M3: CJK normalization must NOT rewrite `**完成。**Kite` inside a list/blockquote code fence.
+            XCTAssertEqual(
+                normalizeChatMarkdown(testCase.markdown),
+                testCase.markdown,
+                "CJK normalization must leave fenced code inside containers untouched (\(testCase.name))"
+            )
+            let doc = ChatMarkdownDocument(source: testCase.markdown, streaming: false)
+            let reference = ChatMarkdownDocument.parseSliceBlocks(
+                effectiveSource: testCase.markdown,
+                rawDisplaySource: testCase.markdown,
+                allowsAttachmentLinks: false,
+                baseTopIndex: 0
+            )
+            XCTAssertEqual(doc.blocks, reference, "Blocks mismatch for \(testCase.name)")
+        }
+
+        // M2 minimal counterexample 2: real definition after closing fence or exiting list without closing fence.
+        let trueRelativeCases: [(name: String, markdown: String)] = [
+            (
+                "list-tilde-closed",
+                """
+                [看][r]
+
+                - ~~~
+                  code
+                  ~~~
+
+                [r]: /real
+                """
+            ),
+            (
+                "list-backtick-closed",
+                """
+                [看][r]
+
+                - ```
+                  code
+                  ```
+
+                [r]: /real
+                """
+            ),
+            (
+                "quote-list-tilde-closed",
+                """
+                [看][r]
+
+                > - ~~~
+                >   code
+                >   ~~~
+
+                [r]: /real
+                """
+            ),
+            (
+                "quote-list-backtick-closed",
+                """
+                [看][r]
+
+                > - ```
+                >   code
+                >   ```
+
+                [r]: /real
+                """
+            ),
+            (
+                "list-tilde-unclosed-exit",
+                """
+                [看][r]
+
+                - ~~~
+                  code
+
+                [r]: /real
+                """
+            ),
+            (
+                "list-backtick-unclosed-exit",
+                """
+                [看][r]
+
+                - ```
+                  code
+
+                [r]: /real
+                """
+            ),
+            (
+                "quote-list-tilde-unclosed-exit",
+                """
+                [看][r]
+
+                > - ~~~
+                >   code
+
+                [r]: /real
+                """
+            ),
+            (
+                "quote-list-backtick-unclosed-exit",
+                """
+                [看][r]
+
+                > - ```
+                >   code
+
+                [r]: /real
+                """
+            ),
+            (
+                "quote-list-definition",
+                "[看][r]\n\n> - [r]: /real"
+            ),
+            (
+                "footnote-definition",
+                "正文引用[^n]\n\n[^n]: note"
+            ),
+            (
+                "long-ordered-list-multiline-label",
+                "[看][multi\nline]\n\n100. [multi\n     line]: /real"
+            )
+        ]
+
+        let expectedURL = try XCTUnwrap(URL(string: "https://example.com/real"))
+        for testCase in trueRelativeCases {
+            // Check exact relative `/real` form from specification.
+            for streaming in [true, false] {
+                let split = ChatMarkdownBlockSplitter.split(testCase.markdown, streaming: streaming)
+                XCTAssertTrue(
+                    split.requiresFullDocumentParse,
+                    "Expected requiresFullDocumentParse=true for \(testCase.name) (streaming=\(streaming))"
+                )
+            }
+
+            // Check resolved external URL in the first paragraph for streaming, finalized, and rewrite flows.
+            guard testCase.markdown.contains("/real") else { continue }
+            let externalMarkdown = testCase.markdown.replacingOccurrences(of: "/real", with: expectedURL.absoluteString)
+            ChatMarkdownDocument.resetCachesForTesting()
+
+            // First freeze the first paragraph before the definition arrives, then append the definition.
+            let initialPrefix = String(externalMarkdown.prefix(while: { $0 != "\n" })) + "\n\n"
+            _ = ChatMarkdownDocument.cached(
+                effectiveSource: initialPrefix,
+                rawDisplaySource: initialPrefix,
+                allowsAttachmentLinks: false,
+                streaming: true
+            )
+
+            let streamed = ChatMarkdownDocument(source: externalMarkdown, streaming: true)
+            let finalized = ChatMarkdownDocument(source: externalMarkdown, streaming: false)
+            let reference = ChatMarkdownDocument.parseSliceBlocks(
+                effectiveSource: normalizeChatMarkdown(externalMarkdown),
+                rawDisplaySource: normalizeChatMarkdown(externalMarkdown),
+                allowsAttachmentLinks: false,
+                baseTopIndex: 0
+            )
+            XCTAssertEqual(streamed.blocks, reference, "Streamed parse mismatch for \(testCase.name)")
+            XCTAssertEqual(finalized.blocks, reference, "Finalized parse mismatch for \(testCase.name)")
+
+            let firstParagraphLinks = try XCTUnwrap(streamed.blocks.first).text.runs.compactMap(\.link)
+            XCTAssertEqual(
+                firstParagraphLinks,
+                [expectedURL],
+                "First paragraph link target URL must resolve to \(expectedURL) for \(testCase.name)"
+            )
+            let finalizedLinks = try XCTUnwrap(finalized.blocks.first).text.runs.compactMap(\.link)
+            XCTAssertEqual(
+                finalizedLinks,
+                [expectedURL],
+                "Finalized first paragraph link target URL must resolve to \(expectedURL) for \(testCase.name)"
+            )
+
+            // Verify in-place rewrite removing the definition still matches full parse.
+            let rewritten = externalMarkdown.replacingOccurrences(of: expectedURL.absoluteString, with: "https://example.com/updated")
+            let rewrittenDoc = ChatMarkdownDocument(source: rewritten, streaming: false)
+            let rewrittenLinks = try XCTUnwrap(rewrittenDoc.blocks.first).text.runs.compactMap(\.link)
+            XCTAssertEqual(rewrittenLinks.map(\.absoluteString), ["https://example.com/updated"])
+        }
+    }
+
+    func testM3TrailingStrongStabilizationRestrictsToActiveOpenParagraph() throws {
+        // Active open paragraph with unclosed `**` stabilizes to strong emphasis.
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出", streaming: true), "**正在输出**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出", streaming: false), "**正在输出")
+        XCTAssertEqual(
+            ChatMarkdown(source: "**正在输出", streaming: true),
+            ChatMarkdown(source: "**正在输出**", streaming: false),
+            "Closing a stabilized strong span with real ** must preserve view equality"
+        )
+
+        // Trailing whitespace, escaped stars, code spans, indented/fenced code, and unrelated paragraphs
+        // must NOT receive synthetic closing `**`.
+        let unchangedCases: [String] = [
+            "**正在输出 ",
+            "**正在输出\n",
+            "**正在输出\\",
+            "\\*\\*正在输出",
+            "`**正在输出`",
+            "**正在输出 `code",
+            "**前段\n# 标题\n尾段",
+            "- ~~~md\n  **正在输出",
+            "> - ```md\n>   **正在输出",
+            "    **正在输出",
+            "- item\n\n      **正在输出"
+        ]
+        for input in unchangedCases {
+            let normalized = normalizeChatMarkdown(input)
+            XCTAssertEqual(
+                effectiveChatMarkdownSource(input, streaming: true, normalized: normalized),
+                normalized,
+                "Unexpected synthetic ** appended to: \(input)"
+            )
+        }
+
+        // Verify `ChatTimeline.streamingAssistantID` excludes finalized assistant replies once a new turn starts.
+        var timeline = ChatTimeline()
+        let prevAsk = ItemInfo(id: "u1", role: .user, blocks: [.text(text: "Turn 1")], intermediate: false, origin: nil)
+        let prevReply = ItemInfo(id: "a1", role: .assistant, blocks: [.text(text: "**未闭合定稿")], intermediate: false, origin: nil)
+        let nextAsk = ItemInfo(id: "u2", role: .user, blocks: [.text(text: "Turn 2")], intermediate: false, origin: nil)
+        let nextReply = ItemInfo(id: "a2", role: .assistant, blocks: [.text(text: "**正在回复")], intermediate: false, origin: nil)
+
+        XCTAssertTrue(timeline.apply(ConversationDeltaInfo(
+            context: "h/s", revision: 1, reset: true,
+            edits: [ConversationEditInfo(at: 0, remove: 0, items: [prevAsk, prevReply])]
+        )))
+        XCTAssertEqual(timeline.streamingAssistantID, "a1")
+
+        XCTAssertTrue(timeline.apply(ConversationDeltaInfo(
+            context: "h/s", revision: 2, reset: false,
+            edits: [ConversationEditInfo(at: 2, remove: 0, items: [nextAsk])]
+        )))
+        XCTAssertEqual(timeline.lastAssistantID, "a1")
+        XCTAssertNil(timeline.streamingAssistantID, "Previous turn's finalized reply must not be marked streaming once u2 arrives")
+
+        XCTAssertTrue(timeline.apply(ConversationDeltaInfo(
+            context: "h/s", revision: 3, reset: false,
+            edits: [ConversationEditInfo(at: 3, remove: 0, items: [nextReply])]
+        )))
+        XCTAssertEqual(timeline.streamingAssistantID, "a2")
+    }
+
+    func testB1CJKNormalizationPreservesLinkDestinationsAndDefinitions() throws {
+        let linkCases: [(name: String, markdown: String, expectedRawURL: String)] = [
+            (
+                "inline-nested-parens",
+                "[x](https://a.test/(v)/**中文。**x)",
+                "https://a.test/(v)/**中文。**x"
+            ),
+            (
+                "inline-escaped-paren",
+                "[x](https://a.test/a\\)/**中文。**x)",
+                "https://a.test/a)/**中文。**x"
+            ),
+            (
+                "inline-angle-bracket-nested-parens",
+                "[x](<https://a.test/(v)/**中文。**x>)",
+                "https://a.test/(v)/**中文。**x"
+            ),
+            (
+                "inline-angle-bracket-unbalanced-paren",
+                "[x](<https://a.test/(v/**中文。**x>)",
+                "https://a.test/(v/**中文。**x"
+            ),
+            (
+                "inline-nested-parens-with-title",
+                "[x](https://a.test/(v)/**中文。**x \"title)end\")",
+                "https://a.test/(v)/**中文。**x"
+            ),
+            (
+                "autolink-angle-bracket",
+                "<https://a.test/(v)/**中文。**x>",
+                "https://a.test/(v)/**中文。**x"
+            ),
+            (
+                "ref-def-bare",
+                "[x][r]\n\n[r]: https://a.test/**中文。**x",
+                "https://a.test/**中文。**x"
+            ),
+            (
+                "ref-def-angle-bracket",
+                "[x][r]\n\n[r]: <https://a.test/(v)/**中文。**x>",
+                "https://a.test/(v)/**中文。**x"
+            ),
+            (
+                "ref-def-inside-blockquote-and-list",
+                "[x][r]\n\n> - [r]: https://a.test/**中文。**x",
+                "https://a.test/**中文。**x"
+            ),
+            (
+                "ref-def-multiline-label",
+                "[x][multi\nline]\n\n[multi\nline]: https://a.test/**中文。**x",
+                "https://a.test/**中文。**x"
+            ),
+            (
+                "ref-def-ordered-list-multiline-label",
+                "[x][multi\nline]\n\n100. [multi\n     line]: https://a.test/**中文。**x",
+                "https://a.test/**中文。**x"
+            ),
+            (
+                "ref-def-next-line-dest",
+                "[x][r]\n\n[r]:\n  https://a.test/**中文。**x",
+                "https://a.test/**中文。**x"
+            )
+        ]
+
+        for testCase in linkCases {
+            XCTAssertEqual(
+                normalizeChatMarkdown(testCase.markdown),
+                testCase.markdown,
+                "CJK normalization must not alter link destination for \(testCase.name)"
+            )
+            let expectedURL = try XCTUnwrap(
+                URL(string: testCase.expectedRawURL),
+                "Expected valid URL for \(testCase.name)"
+            )
+            for streaming in [false, true] {
+                ChatMarkdownDocument.resetCachesForTesting()
+                let doc = ChatMarkdownDocument(source: testCase.markdown, streaming: streaming)
+                let links = doc.blocks.flatMap { collectLinks(in: $0) }
+                XCTAssertEqual(
+                    links,
+                    [expectedURL],
+                    "Resolved link URL mismatch for \(testCase.name) (streaming=\(streaming))"
+                )
+                let resolved = try XCTUnwrap(
+                    links.first,
+                    "Expected resolved link for \(testCase.name) (streaming=\(streaming))"
+                )
+                XCTAssertEqual(
+                    resolved.absoluteString,
+                    expectedURL.absoluteString,
+                    "Resolved link absoluteString mismatch for \(testCase.name) (streaming=\(streaming))"
+                )
+                XCTAssertEqual(
+                    resolved.absoluteString.removingPercentEncoding,
+                    testCase.expectedRawURL,
+                    "Resolved link must preserve exact unspaced destination for \(testCase.name)"
+                )
+                XCTAssertFalse(
+                    resolved.absoluteString.contains("%20") || resolved.absoluteString.contains(" "),
+                    "Resolved link must not contain injected space for \(testCase.name): \(resolved.absoluteString)"
+                )
+            }
+        }
+
+        // Image destinations with nested parentheses must also stay intact.
+        let imageMarkdown = "![图](https://a.test/(v)/**中文。**x)"
+        XCTAssertEqual(normalizeChatMarkdown(imageMarkdown), imageMarkdown)
+        let imageAttributed = try AttributedString(
+            markdown: normalizeChatMarkdown(imageMarkdown),
+            options: .init(interpretedSyntax: .full)
+        )
+        let imageURLs = imageAttributed.runs.compactMap(\.imageURL)
+        let expectedImageURL = try XCTUnwrap(URL(string: "https://a.test/(v)/**中文。**x"))
+        XCTAssertEqual(imageURLs, [expectedImageURL])
+
+        // B-1 R2: Reference link and image keys containing CJK strong punctuation must stay intact
+        // across full, collapsed, shortcut, fallback-invalid-inline, heading, and table forms.
+        let refDefSuffix = "\n\n[**中文。**x]: https://a.test"
+        let expectedRefURL = try XCTUnwrap(URL(string: "https://a.test"))
+        let expectedAltURL = try XCTUnwrap(URL(string: "https://b.test"))
+        let refLinkForms: [(name: String, markdown: String, expectedLinkURLs: [URL], expectedImageURLs: [URL])] = [
+            ("full-link", "[x][**中文。**x]\(refDefSuffix)", [expectedRefURL], []),
+            ("full-link-same-label", "[**中文。**x][**中文。**x]\(refDefSuffix)", [expectedRefURL], []),
+            ("collapsed-link", "[**中文。**x][]\(refDefSuffix)", [expectedRefURL], []),
+            ("shortcut-link", "[**中文。**x]\(refDefSuffix)", [expectedRefURL], []),
+            ("shortcut-link-fallback-bad-url", "[**中文。**x](bad url)\(refDefSuffix)", [expectedRefURL], []),
+            ("shortcut-link-fallback-open-paren", "[**中文。**x](\(refDefSuffix)", [expectedRefURL], []),
+            ("shortcut-link-fallback-unclosed-bracket", "[**中文。**x][unclosed\(refDefSuffix)", [expectedRefURL], []),
+            ("shortcut-link-case-folded", "[**中文。**X]\(refDefSuffix)", [expectedRefURL], []),
+            ("full-image", "![x][**中文。**x]\(refDefSuffix)", [], [expectedRefURL]),
+            ("full-image-same-label", "![**中文。**x][**中文。**x]\(refDefSuffix)", [], [expectedRefURL]),
+            ("collapsed-image", "![**中文。**x][]\(refDefSuffix)", [], [expectedRefURL]),
+            ("shortcut-image", "![**中文。**x]\(refDefSuffix)", [], [expectedRefURL]),
+            ("shortcut-image-fallback-bad-url", "![**中文。**x](bad url)\(refDefSuffix)", [], [expectedRefURL]),
+            ("shortcut-image-fallback-open-paren", "![**中文。**x](\(refDefSuffix)", [], [expectedRefURL]),
+            ("undefined-full-ref", "[**中文。**x][missing]\(refDefSuffix)", [], []),
+            ("heading-ref-link", "## [x][**中文。**x]\(refDefSuffix)", [expectedRefURL], []),
+            ("table-ref-link", "| Col |\n| --- |\n| [x][**中文。**x] |\(refDefSuffix)", [expectedRefURL], []),
+            ("backward-def", "[**中文。**x]: https://a.test\n\n[x][**中文。**x]", [expectedRefURL], []),
+            // B-1 R3: Definition matching only the space-inserted label must NOT turn unspaced text into links/images.
+            ("spaced-def-shortcut-link", "[**中文。**x]\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-collapsed-link", "[**中文。**x][]\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-full-link", "[a][**中文。**x]\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-fallback-bad-url", "[**中文。**x](bad url)\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-fallback-open-paren", "[**中文。**x](\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-shortcut-image", "![**中文。**x]\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-collapsed-image", "![**中文。**x][]\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-full-image", "![a][**中文。**x]\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-outer-opener", "**前缀[中文。**x]\n\n[中文。** x]: https://a.test", [], []),
+            ("spaced-def-multi-strong", "[**甲。**a **乙。**b]\n\n[**甲。** a **乙。**b]: https://a.test", [], []),
+            ("spaced-def-nested-inline-link", "[foo [**中文。**x]](https://b.test)\n\n[**中文。** x]: https://a.test", [expectedAltURL], []),
+            ("spaced-def-valid-inline-control", "[**中文。**x](https://b.test)\n\n[**中文。** x]: https://a.test", [expectedAltURL], [])
+        ]
+
+        func collapseAdjacent(_ urls: [URL]) -> [URL] {
+            var out: [URL] = []
+            for url in urls where out.last != url {
+                out.append(url)
+            }
+            return out
+        }
+
+        for refCase in refLinkForms {
+            let normalized = normalizeChatMarkdown(refCase.markdown)
+            let originalAttr = try AttributedString(
+                markdown: refCase.markdown,
+                options: .init(interpretedSyntax: .full)
+            )
+            let normalizedAttr = try AttributedString(
+                markdown: normalized,
+                options: .init(interpretedSyntax: .full)
+            )
+            let originalLinks = collapseAdjacent(originalAttr.runs.compactMap(\.link))
+            let normalizedLinks = collapseAdjacent(normalizedAttr.runs.compactMap(\.link))
+            let originalImages = collapseAdjacent(originalAttr.runs.compactMap(\.imageURL))
+            let normalizedImages = collapseAdjacent(normalizedAttr.runs.compactMap(\.imageURL))
+            XCTAssertEqual(
+                normalizedLinks,
+                originalLinks,
+                "Normalized link targets diverged from original for \(refCase.name): \(normalized)"
+            )
+            XCTAssertEqual(
+                normalizedLinks,
+                refCase.expectedLinkURLs,
+                "Expected link URLs for \(refCase.name): \(normalized)"
+            )
+            XCTAssertEqual(
+                normalizedImages,
+                originalImages,
+                "Normalized image targets diverged from original for \(refCase.name): \(normalized)"
+            )
+            XCTAssertEqual(
+                normalizedImages,
+                refCase.expectedImageURLs,
+                "Expected image URLs for \(refCase.name): \(normalized)"
+            )
+            if !refCase.expectedLinkURLs.isEmpty {
+                ChatMarkdownDocument.resetCachesForTesting()
+                let doc = ChatMarkdownDocument(source: refCase.markdown, streaming: false)
+                XCTAssertEqual(
+                    collapseAdjacent(doc.blocks.flatMap { collectLinks(in: $0) }),
+                    refCase.expectedLinkURLs,
+                    "ChatMarkdownDocument link mismatch for \(refCase.name)"
+                )
+            }
+        }
+
+        // Prose surrounding links, link labels, prose after reference definitions, code spans with trailing `\`,
+        // and bare `<` comparisons must still normalize CJK strong punctuation properly.
+        let linkLabelAndDest = "[**结论。**继续](https://a.test/(v)/**中文。**x)**后续。**补充"
+        XCTAssertEqual(
+            normalizeChatMarkdown(linkLabelAndDest),
+            "[**结论。** 继续](https://a.test/(v)/**中文。**x)**后续。** 补充"
+        )
+        let linkLabelDoc = ChatMarkdownDocument(source: linkLabelAndDest, streaming: false)
+        let labelDocLinks = linkLabelDoc.blocks.flatMap { collectLinks(in: $0) }
+        XCTAssertEqual(labelDocLinks, [expectedImageURL])
+        XCTAssertTrue(linkLabelDoc.selectionText.contains("结论。 继续"))
+        XCTAssertTrue(linkLabelDoc.selectionText.contains("后续。 补充"))
+
+        let refThenProse = "[x][r]\n\n[r]: https://a.test/**中文。**x\n**结论。**继续"
+        XCTAssertEqual(
+            normalizeChatMarkdown(refThenProse),
+            "[x][r]\n\n[r]: https://a.test/**中文。**x\n**结论。** 继续"
+        )
+        let refThenProseDoc = ChatMarkdownDocument(source: refThenProse, streaming: false)
+        let refThenProseLinks = refThenProseDoc.blocks.flatMap { collectLinks(in: $0) }
+        XCTAssertEqual(refThenProseLinks, [try XCTUnwrap(URL(string: "https://a.test/**中文。**x"))])
+        XCTAssertTrue(refThenProseDoc.selectionText.contains("结论。 继续"))
+
+        XCTAssertEqual(
+            normalizeChatMarkdown("`foo\\` **结论。**继续"),
+            "`foo\\` **结论。** 继续"
+        )
+        XCTAssertEqual(
+            normalizeChatMarkdown("a < b **结论。**继续 > c"),
+            "a < b **结论。** 继续 > c"
+        )
+    }
+
     // MARK: - Helpers
+
+    private func collectLinks(in block: ChatMarkdownDocument.Block) -> [URL] {
+        block.text.runs.compactMap(\.link) + block.children.flatMap { collectLinks(in: $0) }
+    }
 
     private func runConcurrentGCDPrewarm(_ messages: [(source: String, allowsAttachmentLinks: Bool)]) {
         DispatchQueue.concurrentPerform(iterations: messages.count * 2) { iteration in

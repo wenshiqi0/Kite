@@ -49,17 +49,624 @@ struct ChatMarkdownParseMetrics: Equatable, Sendable {
     var reusedCharacterCount: Int = 0
 }
 
+/// Byte-indexed line slice within a Markdown UTF-8 source buffer.
+struct MarkdownLineRecord {
+    let start: String.Index
+    let contentEnd: String.Index
+    let end: String.Index
+    let lineNumber: Int
+    let hasNewline: Bool
+
+    var contentRange: Range<String.Index> { start..<contentEnd }
+}
+
+/// Shared CommonMark container-stack and fenced/indented code scanner used by
+/// link-reference definition detection (M2), CJK normalization (M3), and trailing-strong
+/// stabilization (M3).
+struct MarkdownContainerScanner {
+    enum Container: Equatable {
+        case blockQuote
+        case listItem(requiredIndent: Int)
+    }
+
+    struct OpenFence: Equatable {
+        let marker: UInt8
+        let length: Int
+        let containerDepth: Int
+    }
+
+    enum LineKind: Equatable {
+        case blank
+        case fenceOpener
+        case fenceBody
+        case fenceCloser
+        case indentedCode
+        case heading
+        case thematicBreak
+        case tableRow
+        case paragraph
+    }
+
+    struct LineResult: Equatable {
+        let innerStart: String.Index
+        let innerIndent: Int
+        let kind: LineKind
+        let containerChanged: Bool
+        let containerDepth: Int
+        let isLazyContinuation: Bool
+
+        var isCode: Bool {
+            switch kind {
+            case .fenceOpener, .fenceBody, .fenceCloser, .indentedCode:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    private struct LineCursor {
+        struct IndentPeek {
+            let spaces: Int
+            let isBlank: Bool
+            let nextIndex: String.Index
+            let nextColumn: Int
+        }
+
+        var index: String.Index
+        let upperBound: String.Index
+        var column: Int
+        var virtualSpaces: Int = 0
+
+        func peekIndent(in utf8: String.UTF8View) -> IndentPeek {
+            var spaces = virtualSpaces
+            var col = column + virtualSpaces
+            var idx = index
+            while idx < upperBound {
+                let byte = utf8[idx]
+                if byte == 0x20 {
+                    spaces += 1
+                    col += 1
+                    idx = utf8.index(after: idx)
+                } else if byte == 0x09 {
+                    let advance = 4 - (col % 4)
+                    spaces += advance
+                    col += advance
+                    idx = utf8.index(after: idx)
+                } else {
+                    return IndentPeek(spaces: spaces, isBlank: false, nextIndex: idx, nextColumn: col)
+                }
+            }
+            return IndentPeek(spaces: spaces, isBlank: true, nextIndex: upperBound, nextColumn: col)
+        }
+
+        mutating func consumeColumns(_ count: Int, in utf8: String.UTF8View) -> Bool {
+            guard count > 0 else { return true }
+            var remaining = count
+            var idx = index
+            var col = column
+            var vSpaces = virtualSpaces
+
+            if vSpaces >= remaining {
+                virtualSpaces = vSpaces - remaining
+                column = col + remaining
+                return true
+            }
+            remaining -= vSpaces
+            col += vSpaces
+            vSpaces = 0
+
+            while remaining > 0 && idx < upperBound {
+                let byte = utf8[idx]
+                if byte == 0x20 {
+                    remaining -= 1
+                    col += 1
+                    idx = utf8.index(after: idx)
+                } else if byte == 0x09 {
+                    let advance = 4 - (col % 4)
+                    idx = utf8.index(after: idx)
+                    if advance <= remaining {
+                        remaining -= advance
+                        col += advance
+                    } else {
+                        vSpaces = advance - remaining
+                        col += remaining
+                        remaining = 0
+                    }
+                } else {
+                    return false
+                }
+            }
+            guard remaining == 0 else { return false }
+            index = idx
+            column = col
+            virtualSpaces = vSpaces
+            return true
+        }
+    }
+
+    private struct ScannedListMarker {
+        let requiredIndent: Int
+        let afterCursor: LineCursor
+        let canInterruptParagraph: Bool
+    }
+
+    private(set) var containers: [Container] = []
+    private(set) var openFence: OpenFence?
+    private(set) var insideParagraph = false
+    private(set) var inTable = false
+
+    mutating func advanceLine(
+        in utf8: String.UTF8View,
+        range: Range<String.Index>,
+        nextLineRange: Range<String.Index>? = nil
+    ) -> LineResult {
+        var cursor = LineCursor(index: range.lowerBound, upperBound: range.upperBound, column: 0)
+        var matchedDepth = 0
+        var containerChanged = false
+
+        // Phase 1: Match active outer containers in order.
+        containerLoop: for container in containers {
+            let peek = cursor.peekIndent(in: utf8)
+            switch container {
+            case .blockQuote:
+                if !peek.isBlank, peek.spaces <= 3, utf8[peek.nextIndex] == 0x3E { // '>'
+                    consumeBlockQuoteMarker(in: utf8, peek: peek, cursor: &cursor)
+                    matchedDepth += 1
+                } else {
+                    break containerLoop
+                }
+            case .listItem(let requiredIndent):
+                if peek.isBlank {
+                    cursor.index = cursor.upperBound
+                    cursor.column = peek.nextColumn
+                    cursor.virtualSpaces = 0
+                    matchedDepth += 1
+                } else if peek.spaces >= requiredIndent {
+                    _ = cursor.consumeColumns(requiredIndent, in: utf8)
+                    matchedDepth += 1
+                } else {
+                    break containerLoop
+                }
+            }
+        }
+
+        // Phase 2: Resolve open fenced code blocks and unmatched containers.
+        if let fence = openFence {
+            if matchedDepth >= fence.containerDepth {
+                let innerPeek = cursor.peekIndent(in: utf8)
+                if innerPeek.isBlank {
+                    return LineResult(
+                        innerStart: innerPeek.nextIndex,
+                        innerIndent: innerPeek.spaces,
+                        kind: .fenceBody,
+                        containerChanged: false,
+                        containerDepth: containers.count,
+                        isLazyContinuation: false
+                    )
+                }
+                if innerPeek.spaces <= 3 && ChatMarkdownBlockSplitter.isClosingFenceAtContent(
+                    in: utf8,
+                    contentStart: innerPeek.nextIndex,
+                    upperBound: cursor.upperBound,
+                    marker: fence.marker,
+                    minLength: fence.length
+                ) {
+                    openFence = nil
+                    insideParagraph = false
+                    inTable = false
+                    return LineResult(
+                        innerStart: innerPeek.nextIndex,
+                        innerIndent: innerPeek.spaces,
+                        kind: .fenceCloser,
+                        containerChanged: false,
+                        containerDepth: containers.count,
+                        isLazyContinuation: false
+                    )
+                }
+                return LineResult(
+                    innerStart: innerPeek.nextIndex,
+                    innerIndent: innerPeek.spaces,
+                    kind: .fenceBody,
+                    containerChanged: false,
+                    containerDepth: containers.count,
+                    isLazyContinuation: false
+                )
+            } else {
+                // Exiting a container automatically closes any fenced code block owned inside it.
+                openFence = nil
+                containers.removeSubrange(matchedDepth...)
+                containerChanged = true
+                insideParagraph = false
+                inTable = false
+            }
+        } else if matchedDepth < containers.count {
+            let peek = cursor.peekIndent(in: utf8)
+            if peek.isBlank {
+                containers.removeSubrange(matchedDepth...)
+                insideParagraph = false
+                inTable = false
+                return LineResult(
+                    innerStart: cursor.upperBound,
+                    innerIndent: 0,
+                    kind: .blank,
+                    containerChanged: true,
+                    containerDepth: containers.count,
+                    isLazyContinuation: false
+                )
+            }
+            let startsBlock = peek.spaces <= 3 && startsContainerOrInterruptingLeaf(
+                at: cursor,
+                peek: peek,
+                in: utf8
+            )
+            if insideParagraph && !startsBlock {
+                return LineResult(
+                    innerStart: peek.nextIndex,
+                    innerIndent: peek.spaces,
+                    kind: .paragraph,
+                    containerChanged: false,
+                    containerDepth: containers.count,
+                    isLazyContinuation: true
+                )
+            }
+            containers.removeSubrange(matchedDepth...)
+            containerChanged = true
+            insideParagraph = false
+            inTable = false
+        }
+
+        // Phase 3: Open any new containers (blockquotes and list items) at the current cursor.
+        while true {
+            let peek = cursor.peekIndent(in: utf8)
+            if peek.isBlank || peek.spaces > 3 { break }
+            if utf8[peek.nextIndex] == 0x3E { // '>'
+                consumeBlockQuoteMarker(in: utf8, peek: peek, cursor: &cursor)
+                containers.append(.blockQuote)
+                containerChanged = true
+                insideParagraph = false
+                inTable = false
+                continue
+            }
+            if let marker = parseListMarker(at: cursor, peek: peek, in: utf8),
+               (!insideParagraph || marker.canInterruptParagraph) {
+                cursor = marker.afterCursor
+                containers.append(.listItem(requiredIndent: marker.requiredIndent))
+                containerChanged = true
+                insideParagraph = false
+                inTable = false
+                continue
+            }
+            break
+        }
+
+        // Phase 4: Classify the leaf content inside the innermost container.
+        let innerPeek = cursor.peekIndent(in: utf8)
+        if innerPeek.isBlank {
+            insideParagraph = false
+            inTable = false
+            return LineResult(
+                innerStart: innerPeek.nextIndex,
+                innerIndent: innerPeek.spaces,
+                kind: .blank,
+                containerChanged: containerChanged,
+                containerDepth: containers.count,
+                isLazyContinuation: false
+            )
+        }
+
+        if innerPeek.spaces >= 4 && !insideParagraph {
+            inTable = false
+            return LineResult(
+                innerStart: innerPeek.nextIndex,
+                innerIndent: innerPeek.spaces,
+                kind: .indentedCode,
+                containerChanged: containerChanged,
+                containerDepth: containers.count,
+                isLazyContinuation: false
+            )
+        }
+
+        if innerPeek.spaces <= 3,
+           let fence = ChatMarkdownBlockSplitter.parseOpeningFenceSpecAtContent(
+               in: utf8,
+               contentStart: innerPeek.nextIndex,
+               upperBound: cursor.upperBound
+           ) {
+            openFence = OpenFence(
+                marker: fence.marker,
+                length: fence.length,
+                containerDepth: containers.count
+            )
+            insideParagraph = false
+            inTable = false
+            return LineResult(
+                innerStart: innerPeek.nextIndex,
+                innerIndent: innerPeek.spaces,
+                kind: .fenceOpener,
+                containerChanged: containerChanged,
+                containerDepth: containers.count,
+                isLazyContinuation: false
+            )
+        }
+
+        if innerPeek.spaces <= 3 && ChatMarkdownBlockSplitter.isATXHeadingAtContent(
+            in: utf8,
+            contentStart: innerPeek.nextIndex,
+            upperBound: cursor.upperBound
+        ) {
+            insideParagraph = false
+            inTable = false
+            return LineResult(
+                innerStart: innerPeek.nextIndex,
+                innerIndent: innerPeek.spaces,
+                kind: .heading,
+                containerChanged: containerChanged,
+                containerDepth: containers.count,
+                isLazyContinuation: false
+            )
+        }
+
+        if insideParagraph && innerPeek.spaces <= 3 && ChatMarkdownBlockSplitter.isSetextUnderlineAtContent(
+            in: utf8,
+            contentStart: innerPeek.nextIndex,
+            upperBound: cursor.upperBound
+        ) {
+            insideParagraph = false
+            inTable = false
+            return LineResult(
+                innerStart: innerPeek.nextIndex,
+                innerIndent: innerPeek.spaces,
+                kind: .heading,
+                containerChanged: containerChanged,
+                containerDepth: containers.count,
+                isLazyContinuation: false
+            )
+        }
+
+        if innerPeek.spaces <= 3 && ChatMarkdownBlockSplitter.isThematicBreakAtContent(
+            in: utf8,
+            contentStart: innerPeek.nextIndex,
+            upperBound: cursor.upperBound
+        ) {
+            insideParagraph = false
+            inTable = false
+            return LineResult(
+                innerStart: innerPeek.nextIndex,
+                innerIndent: innerPeek.spaces,
+                kind: .thematicBreak,
+                containerChanged: containerChanged,
+                containerDepth: containers.count,
+                isLazyContinuation: false
+            )
+        }
+
+        if inTable {
+            return LineResult(
+                innerStart: innerPeek.nextIndex,
+                innerIndent: innerPeek.spaces,
+                kind: .tableRow,
+                containerChanged: containerChanged,
+                containerDepth: containers.count,
+                isLazyContinuation: false
+            )
+        }
+
+        if !insideParagraph,
+           innerPeek.spaces <= 3,
+           let nextLineRange,
+           startsTableHere(
+               in: utf8,
+               currentContentStart: innerPeek.nextIndex,
+               currentUpperBound: cursor.upperBound,
+               nextLineRange: nextLineRange
+           ) {
+            inTable = true
+            insideParagraph = false
+            return LineResult(
+                innerStart: innerPeek.nextIndex,
+                innerIndent: innerPeek.spaces,
+                kind: .tableRow,
+                containerChanged: containerChanged,
+                containerDepth: containers.count,
+                isLazyContinuation: false
+            )
+        }
+
+        insideParagraph = true
+        inTable = false
+        return LineResult(
+            innerStart: innerPeek.nextIndex,
+            innerIndent: innerPeek.spaces,
+            kind: .paragraph,
+            containerChanged: containerChanged,
+            containerDepth: containers.count,
+            isLazyContinuation: false
+        )
+    }
+
+    private func consumeBlockQuoteMarker(
+        in utf8: String.UTF8View,
+        peek: LineCursor.IndentPeek,
+        cursor: inout LineCursor
+    ) {
+        cursor.index = utf8.index(after: peek.nextIndex)
+        cursor.column = peek.nextColumn + 1
+        cursor.virtualSpaces = 0
+        if cursor.index < cursor.upperBound {
+            let nextByte = utf8[cursor.index]
+            if nextByte == 0x20 {
+                cursor.index = utf8.index(after: cursor.index)
+                cursor.column += 1
+            } else if nextByte == 0x09 {
+                let advance = 4 - (cursor.column % 4)
+                cursor.index = utf8.index(after: cursor.index)
+                cursor.column += 1
+                cursor.virtualSpaces = advance - 1
+            }
+        }
+    }
+
+    private func startsContainerOrInterruptingLeaf(
+        at cursor: LineCursor,
+        peek: LineCursor.IndentPeek,
+        in utf8: String.UTF8View
+    ) -> Bool {
+        guard !peek.isBlank, peek.spaces <= 3 else { return false }
+        if utf8[peek.nextIndex] == 0x3E { return true } // '>'
+        if ChatMarkdownBlockSplitter.isThematicBreakAtContent(
+            in: utf8, contentStart: peek.nextIndex, upperBound: cursor.upperBound
+        ) {
+            return true
+        }
+        if ChatMarkdownBlockSplitter.isATXHeadingAtContent(
+            in: utf8, contentStart: peek.nextIndex, upperBound: cursor.upperBound
+        ) {
+            return true
+        }
+        if ChatMarkdownBlockSplitter.parseOpeningFenceSpecAtContent(
+            in: utf8, contentStart: peek.nextIndex, upperBound: cursor.upperBound
+        ) != nil {
+            return true
+        }
+        if parseListMarker(at: cursor, peek: peek, in: utf8) != nil {
+            return true
+        }
+        return false
+    }
+
+    private func parseListMarker(
+        at cursor: LineCursor,
+        peek: LineCursor.IndentPeek,
+        in utf8: String.UTF8View
+    ) -> ScannedListMarker? {
+        guard peek.spaces <= 3, !peek.isBlank else { return nil }
+        guard !ChatMarkdownBlockSplitter.isThematicBreakAtContent(
+            in: utf8, contentStart: peek.nextIndex, upperBound: cursor.upperBound
+        ) else {
+            return nil
+        }
+
+        let first = utf8[peek.nextIndex]
+        let startNumber: Int?
+        let afterMarker: String.Index
+        let markerWidth: Int
+
+        if first == 0x2D || first == 0x2A || first == 0x2B { // '-', '*', '+'
+            startNumber = nil
+            afterMarker = utf8.index(after: peek.nextIndex)
+            markerWidth = 1
+        } else if first >= 0x30 && first <= 0x39 {
+            var idx = peek.nextIndex
+            var digits = 0
+            var number = 0
+            while idx < cursor.upperBound {
+                let byte = utf8[idx]
+                guard byte >= 0x30 && byte <= 0x39 else { break }
+                digits += 1
+                if digits > 9 { return nil }
+                number = number * 10 + Int(byte - 0x30)
+                idx = utf8.index(after: idx)
+            }
+            guard digits >= 1, idx < cursor.upperBound else { return nil }
+            let delimiter = utf8[idx]
+            guard delimiter == 0x2E || delimiter == 0x29 else { return nil } // '.' or ')'
+            startNumber = number
+            afterMarker = utf8.index(after: idx)
+            markerWidth = digits + 1
+        } else {
+            return nil
+        }
+
+        if afterMarker < cursor.upperBound {
+            let next = utf8[afterMarker]
+            guard next == 0x20 || next == 0x09 else { return nil }
+        }
+
+        let markerEndColumn = peek.nextColumn + markerWidth
+        var col = markerEndColumn
+        var scan = afterMarker
+        while scan < cursor.upperBound {
+            let byte = utf8[scan]
+            if byte == 0x20 {
+                col += 1
+                scan = utf8.index(after: scan)
+            } else if byte == 0x09 {
+                col += 4 - (col % 4)
+                scan = utf8.index(after: scan)
+            } else {
+                break
+            }
+        }
+        let hasContent = scan < cursor.upperBound
+        let spacesAfter = col - markerEndColumn
+        let effectiveSpacesAfter = (!hasContent || spacesAfter >= 5) ? 1 : max(1, spacesAfter)
+        let requiredIndent = peek.spaces + markerWidth + effectiveSpacesAfter
+
+        var afterCursor = LineCursor(
+            index: afterMarker,
+            upperBound: cursor.upperBound,
+            column: markerEndColumn,
+            virtualSpaces: 0
+        )
+        if hasContent {
+            _ = afterCursor.consumeColumns(effectiveSpacesAfter, in: utf8)
+        } else {
+            afterCursor.index = cursor.upperBound
+        }
+
+        return ScannedListMarker(
+            requiredIndent: requiredIndent,
+            afterCursor: afterCursor,
+            canInterruptParagraph: hasContent && (startNumber == nil || startNumber == 1)
+        )
+    }
+
+    private func startsTableHere(
+        in utf8: String.UTF8View,
+        currentContentStart: String.Index,
+        currentUpperBound: String.Index,
+        nextLineRange: Range<String.Index>
+    ) -> Bool {
+        guard let headerCols = ChatMarkdownBlockSplitter.tableHeaderCellCountAtContent(
+            in: utf8,
+            contentStart: currentContentStart,
+            upperBound: currentUpperBound
+        ) else {
+            return false
+        }
+        var nextCursor = LineCursor(
+            index: nextLineRange.lowerBound,
+            upperBound: nextLineRange.upperBound,
+            column: 0
+        )
+        for container in containers {
+            let peek = nextCursor.peekIndent(in: utf8)
+            switch container {
+            case .blockQuote:
+                guard !peek.isBlank, peek.spaces <= 3, utf8[peek.nextIndex] == 0x3E else { return false }
+                consumeBlockQuoteMarker(in: utf8, peek: peek, cursor: &nextCursor)
+            case .listItem(let requiredIndent):
+                guard !peek.isBlank, peek.spaces >= requiredIndent else { return false }
+                _ = nextCursor.consumeColumns(requiredIndent, in: utf8)
+            }
+        }
+        let nextPeek = nextCursor.peekIndent(in: utf8)
+        guard !nextPeek.isBlank, nextPeek.spaces <= 3,
+              let delimCols = ChatMarkdownBlockSplitter.tableDelimiterCellCountAtContent(
+                  in: utf8,
+                  contentStart: nextPeek.nextIndex,
+                  upperBound: nextCursor.upperBound
+              ) else {
+            return false
+        }
+        return headerCols == delimCols
+    }
+}
+
 /// Deterministic, O(N) linear top-level Markdown block boundary splitter.
 enum ChatMarkdownBlockSplitter {
-    private struct LineRecord {
-        let start: String.Index
-        let contentEnd: String.Index
-        let end: String.Index
-        let lineNumber: Int
-        let hasNewline: Bool
-
-        var contentRange: Range<String.Index> { start..<contentEnd }
-    }
+    private typealias LineRecord = MarkdownLineRecord
 
     private struct IndentInfo {
         let columns: Int
@@ -675,8 +1282,8 @@ enum ChatMarkdownBlockSplitter {
 
     // MARK: - Line Scanning & Classifiers
 
-    private static func scanLines(_ utf8: String.UTF8View) -> [LineRecord] {
-        var lines: [LineRecord] = []
+    static func scanLines(_ utf8: String.UTF8View) -> [MarkdownLineRecord] {
+        var lines: [MarkdownLineRecord] = []
         var index = utf8.startIndex
         var lineNumber = 1
         while index < utf8.endIndex {
@@ -696,7 +1303,7 @@ enum ChatMarkdownBlockSplitter {
                     index = utf8.index(after: index)
                 }
             }
-            lines.append(LineRecord(
+            lines.append(MarkdownLineRecord(
                 start: lineStart,
                 contentEnd: contentEnd,
                 end: index,
@@ -731,6 +1338,13 @@ enum ChatMarkdownBlockSplitter {
     ) -> FenceInfo? {
         guard indent.columns <= 3, !indent.isBlank else { return nil }
         return parseOpeningFenceAtContent(in: utf8, contentStart: indent.contentStart, upperBound: range.upperBound)
+    }
+
+    static func parseOpeningFenceSpecAtContent(
+        in utf8: String.UTF8View, contentStart: String.Index, upperBound: String.Index
+    ) -> (marker: UInt8, length: Int)? {
+        parseOpeningFenceAtContent(in: utf8, contentStart: contentStart, upperBound: upperBound)
+            .map { ($0.marker, $0.length) }
     }
 
     private static func parseOpeningFenceAtContent(
@@ -769,6 +1383,17 @@ enum ChatMarkdownBlockSplitter {
         )
     }
 
+    static func isClosingFenceAtContent(
+        in utf8: String.UTF8View, contentStart: String.Index, upperBound: String.Index, marker: UInt8, minLength: Int
+    ) -> Bool {
+        isClosingFenceAtContent(
+            in: utf8,
+            contentStart: contentStart,
+            upperBound: upperBound,
+            fence: FenceInfo(marker: marker, length: minLength)
+        )
+    }
+
     private static func isClosingFenceAtContent(
         in utf8: String.UTF8View, contentStart: String.Index, upperBound: String.Index, fence: FenceInfo
     ) -> Bool {
@@ -792,15 +1417,21 @@ enum ChatMarkdownBlockSplitter {
         in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
     ) -> Bool {
         guard indent.columns <= 3, !indent.isBlank else { return false }
-        var index = indent.contentStart
+        return isATXHeadingAtContent(in: utf8, contentStart: indent.contentStart, upperBound: range.upperBound)
+    }
+
+    static func isATXHeadingAtContent(
+        in utf8: String.UTF8View, contentStart: String.Index, upperBound: String.Index
+    ) -> Bool {
+        var index = contentStart
         var count = 0
-        while index < range.upperBound && utf8[index] == 0x23 { // '#'
+        while index < upperBound && utf8[index] == 0x23 { // '#'
             count += 1
             if count > 6 { return false }
             index = utf8.index(after: index)
         }
         guard count >= 1 else { return false }
-        if index == range.upperBound { return true }
+        if index == upperBound { return true }
         let next = utf8[index]
         return next == 0x20 || next == 0x09
     }
@@ -809,11 +1440,18 @@ enum ChatMarkdownBlockSplitter {
         in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
     ) -> Bool {
         guard indent.columns <= 3, !indent.isBlank else { return false }
-        let marker = utf8[indent.contentStart]
+        return isThematicBreakAtContent(in: utf8, contentStart: indent.contentStart, upperBound: range.upperBound)
+    }
+
+    static func isThematicBreakAtContent(
+        in utf8: String.UTF8View, contentStart: String.Index, upperBound: String.Index
+    ) -> Bool {
+        guard contentStart < upperBound else { return false }
+        let marker = utf8[contentStart]
         guard marker == 0x2D || marker == 0x2A || marker == 0x5F else { return false } // '-', '*', '_'
-        var index = indent.contentStart
+        var index = contentStart
         var count = 0
-        while index < range.upperBound {
+        while index < upperBound {
             let byte = utf8[index]
             if byte == marker {
                 count += 1
@@ -829,13 +1467,20 @@ enum ChatMarkdownBlockSplitter {
         in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
     ) -> Bool {
         guard indent.columns <= 3, !indent.isBlank else { return false }
-        let marker = utf8[indent.contentStart]
+        return isSetextUnderlineAtContent(in: utf8, contentStart: indent.contentStart, upperBound: range.upperBound)
+    }
+
+    static func isSetextUnderlineAtContent(
+        in utf8: String.UTF8View, contentStart: String.Index, upperBound: String.Index
+    ) -> Bool {
+        guard contentStart < upperBound else { return false }
+        let marker = utf8[contentStart]
         guard marker == 0x3D || marker == 0x2D else { return false } // '=' or '-'
-        var index = indent.contentStart
-        while index < range.upperBound && utf8[index] == marker {
+        var index = contentStart
+        while index < upperBound && utf8[index] == marker {
             index = utf8.index(after: index)
         }
-        while index < range.upperBound {
+        while index < upperBound {
             let byte = utf8[index]
             if byte != 0x20 && byte != 0x09 { return false }
             index = utf8.index(after: index)
@@ -1066,10 +1711,20 @@ enum ChatMarkdownBlockSplitter {
         in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
     ) -> Int? {
         guard indent.columns <= 3, !indent.isBlank else { return nil }
-        let trimmedEnd = trimTrailingHorizontalSpace(in: utf8, from: indent.contentStart, to: range.upperBound)
-        guard indent.contentStart < trimmedEnd else { return nil }
+        return tableDelimiterCellCountAtContent(
+            in: utf8,
+            contentStart: indent.contentStart,
+            upperBound: range.upperBound
+        )
+    }
 
-        var start = indent.contentStart
+    static func tableDelimiterCellCountAtContent(
+        in utf8: String.UTF8View, contentStart: String.Index, upperBound: String.Index
+    ) -> Int? {
+        let trimmedEnd = trimTrailingHorizontalSpace(in: utf8, from: contentStart, to: upperBound)
+        guard contentStart < trimmedEnd else { return nil }
+
+        var start = contentStart
         var end = trimmedEnd
         var hasPipe = false
 
@@ -1146,10 +1801,20 @@ enum ChatMarkdownBlockSplitter {
         in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
     ) -> Int? {
         guard indent.columns <= 3, !indent.isBlank else { return nil }
-        let trimmedEnd = trimTrailingHorizontalSpace(in: utf8, from: indent.contentStart, to: range.upperBound)
-        guard indent.contentStart < trimmedEnd else { return nil }
+        return tableHeaderCellCountAtContent(
+            in: utf8,
+            contentStart: indent.contentStart,
+            upperBound: range.upperBound
+        )
+    }
 
-        var start = indent.contentStart
+    static func tableHeaderCellCountAtContent(
+        in utf8: String.UTF8View, contentStart: String.Index, upperBound: String.Index
+    ) -> Int? {
+        let trimmedEnd = trimTrailingHorizontalSpace(in: utf8, from: contentStart, to: upperBound)
+        guard contentStart < trimmedEnd else { return nil }
+
+        var start = contentStart
         var end = trimmedEnd
 
         if utf8[start] == 0x7C {
@@ -1198,97 +1863,67 @@ enum ChatMarkdownBlockSplitter {
 
     // MARK: - Link Reference Definitions & Multi-Line HTML Blocks
 
-    /// Scans all lines outside fenced code blocks for link/footnote reference definitions,
-    /// including definitions nested inside blockquotes (`> [ref]: ...`), lists (`- [ref]: ...`),
-    /// or spanning multiple lines (`[multi\nline]: ...`).
+    /// Scans all lines outside fenced/indented code blocks (including inside nested blockquotes
+    /// and lists) for link/footnote reference definitions (`[label]: ...`, `[^id]: ...`, or
+    /// multiline `[multi\nline]: ...`) using the shared `MarkdownContainerScanner`.
     private static func containsLinkReferenceDefinition(
         in utf8: String.UTF8View, lines: [LineRecord]
     ) -> Bool {
-        var openFence: FenceInfo?
+        var scanner = MarkdownContainerScanner()
         var openLabelActive = false
 
-        for line in lines {
-            let range = line.contentRange
-            let indent = leadingIndent(in: utf8, range: range)
+        for idx in lines.indices {
+            let line = lines[idx]
+            let nextRange = (idx + 1 < lines.count) ? lines[idx + 1].contentRange : nil
+            let result = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
 
-            if let fence = openFence {
-                if isClosingFence(in: utf8, range: range, indent: indent, fence: fence) {
-                    openFence = nil
-                }
-                continue
-            }
-
-            if indent.isBlank {
+            if result.isCode || result.kind == .blank {
                 openLabelActive = false
                 continue
             }
 
-            if let fence = parseOpeningFence(in: utf8, range: range, indent: indent) {
-                openFence = fence
+            if result.containerChanged {
+                openLabelActive = false
+            }
+
+            if result.kind == .heading || result.kind == .thematicBreak || result.kind == .tableRow {
                 openLabelActive = false
                 continue
             }
 
-            // Strip any nesting blockquote (`> `) and list marker (`- ` / `1. `) prefixes.
-            let innerRange = stripContainerPrefixes(in: utf8, range: range)
-            let innerIndent = leadingIndent(in: utf8, range: innerRange)
-            if innerIndent.isBlank {
-                openLabelActive = false
-                continue
-            }
-            if innerIndent.columns >= 4 {
+            guard result.innerStart < line.contentEnd else {
                 openLabelActive = false
                 continue
             }
 
-            if isPotentialLinkReferenceDefinition(in: utf8, range: innerRange, indent: innerIndent) {
+            if result.innerIndent <= 3,
+               isPotentialLinkReferenceDefinitionAtContent(
+                   in: utf8,
+                   contentStart: result.innerStart,
+                   upperBound: line.contentEnd
+               ) {
                 return true
             }
 
             if openLabelActive {
-                if hasUnescapedClosingBracketColon(in: utf8, from: innerIndent.contentStart, to: innerRange.upperBound) {
+                if hasUnescapedClosingBracketColon(in: utf8, from: result.innerStart, to: line.contentEnd) {
                     return true
                 }
-                if containsUnescapedByte(0x5B, in: utf8, from: innerIndent.contentStart, to: innerRange.upperBound)
-                    || containsUnescapedByte(0x5D, in: utf8, from: innerIndent.contentStart, to: innerRange.upperBound) {
+                if containsUnescapedByte(0x5B, in: utf8, from: result.innerStart, to: line.contentEnd)
+                    || containsUnescapedByte(0x5D, in: utf8, from: result.innerStart, to: line.contentEnd) {
                     openLabelActive = false
                 }
             }
 
-            if utf8[innerIndent.contentStart] == 0x5B { // '['
-                let afterOpen = utf8.index(after: innerIndent.contentStart)
-                if !containsUnescapedByte(0x5B, in: utf8, from: afterOpen, to: innerRange.upperBound)
-                    && !containsUnescapedByte(0x5D, in: utf8, from: afterOpen, to: innerRange.upperBound) {
+            if result.innerIndent <= 3, utf8[result.innerStart] == 0x5B { // '['
+                let afterOpen = utf8.index(after: result.innerStart)
+                if !containsUnescapedByte(0x5B, in: utf8, from: afterOpen, to: line.contentEnd)
+                    && !containsUnescapedByte(0x5D, in: utf8, from: afterOpen, to: line.contentEnd) {
                     openLabelActive = true
                 }
             }
         }
         return false
-    }
-
-    private static func stripContainerPrefixes(
-        in utf8: String.UTF8View, range: Range<String.Index>
-    ) -> Range<String.Index> {
-        var current = range
-        while current.lowerBound < current.upperBound {
-            let indent = leadingIndent(in: utf8, range: current)
-            guard !indent.isBlank, indent.columns <= 3 else { break }
-            let byte = utf8[indent.contentStart]
-            if byte == 0x3E { // '>'
-                var next = utf8.index(after: indent.contentStart)
-                if next < current.upperBound && (utf8[next] == 0x20 || utf8[next] == 0x09) {
-                    next = utf8.index(after: next)
-                }
-                current = next..<current.upperBound
-                continue
-            }
-            if let marker = parseListMarker(in: utf8, range: current, indent: indent) {
-                current = marker.contentStart..<current.upperBound
-                continue
-            }
-            break
-        }
-        return current
     }
 
     private static func hasUnescapedClosingBracketColon(
@@ -1332,16 +1967,16 @@ enum ChatMarkdownBlockSplitter {
         return false
     }
 
-    private static func isPotentialLinkReferenceDefinition(
-        in utf8: String.UTF8View, range: Range<String.Index>, indent: IndentInfo
+    private static func isPotentialLinkReferenceDefinitionAtContent(
+        in utf8: String.UTF8View, contentStart: String.Index, upperBound: String.Index
     ) -> Bool {
-        guard indent.columns <= 3, !indent.isBlank, utf8[indent.contentStart] == 0x5B else { // '['
+        guard contentStart < upperBound, utf8[contentStart] == 0x5B else { // '['
             return false
         }
-        var cursor = utf8.index(after: indent.contentStart)
+        var cursor = utf8.index(after: contentStart)
         var labelChars = 0
         var escaped = false
-        while cursor < range.upperBound {
+        while cursor < upperBound {
             let byte = utf8[cursor]
             if escaped {
                 escaped = false
@@ -1352,7 +1987,7 @@ enum ChatMarkdownBlockSplitter {
                 return false
             } else if byte == 0x5D { // ']'
                 let next = utf8.index(after: cursor)
-                return labelChars > 0 && next < range.upperBound && utf8[next] == 0x3A // ':'
+                return labelChars > 0 && next < upperBound && utf8[next] == 0x3A // ':'
             } else {
                 labelChars += 1
             }
@@ -1645,21 +2280,42 @@ extension ChatMarkdownDocument {
 
     private static let maxCacheableBlockBytes = 512 * 1024
 
-    private static let metricsLock = NSLock()
-    private static var _parseMetrics = ChatMarkdownParseMetrics()
+    private final class ParseMetricsState: @unchecked Sendable {
+        var enabled = false
+        let lock = NSLock()
+        var metrics = ChatMarkdownParseMetrics()
+    }
+
+    private static let metricsState = ParseMetricsState()
+
+    /// Whether test/benchmark parse metric counters are active. Off by default in production
+    /// so parsing takes zero metric lock acquisitions or character-count traversals.
+    static var parseMetricsEnabled: Bool {
+        metricsState.enabled
+    }
+
+    static func setParseMetricsEnabled(_ enabled: Bool) {
+        metricsState.lock.lock()
+        metricsState.enabled = enabled
+        metricsState.lock.unlock()
+    }
 
     /// Snapshot of incremental parsing metrics (for unit tests and benchmarks).
     static var parseMetrics: ChatMarkdownParseMetrics {
-        metricsLock.lock()
-        let snapshot = _parseMetrics
-        metricsLock.unlock()
+        metricsState.lock.lock()
+        let snapshot = metricsState.metrics
+        metricsState.lock.unlock()
         return snapshot
     }
 
     static func resetParseMetrics() {
-        metricsLock.lock()
-        _parseMetrics = ChatMarkdownParseMetrics()
-        metricsLock.unlock()
+        metricsState.lock.lock()
+        metricsState.metrics = ChatMarkdownParseMetrics()
+        metricsState.lock.unlock()
+    }
+
+    static func clearStreamingCacheForTesting() {
+        streamingDocumentCache.removeAllObjects()
     }
 
     static func resetCachesForTesting() {
@@ -1677,14 +2333,40 @@ extension ChatMarkdownDocument {
         parsedCharacterCount: Int = 0,
         reusedCharacterCount: Int = 0
     ) {
-        metricsLock.lock()
-        _parseMetrics.documentCacheHits += documentCacheHits
-        _parseMetrics.blockCacheHits += blockCacheHits
-        _parseMetrics.blocksParsed += blocksParsed
-        _parseMetrics.fullDocumentParses += fullDocumentParses
-        _parseMetrics.parsedCharacterCount += parsedCharacterCount
-        _parseMetrics.reusedCharacterCount += reusedCharacterCount
-        metricsLock.unlock()
+        guard metricsState.enabled else { return }
+        metricsState.lock.lock()
+        metricsState.metrics.documentCacheHits += documentCacheHits
+        metricsState.metrics.blockCacheHits += blockCacheHits
+        metricsState.metrics.blocksParsed += blocksParsed
+        metricsState.metrics.fullDocumentParses += fullDocumentParses
+        metricsState.metrics.parsedCharacterCount += parsedCharacterCount
+        metricsState.metrics.reusedCharacterCount += reusedCharacterCount
+        metricsState.lock.unlock()
+    }
+
+    /// Promotes an identical cached streaming document into the finalized `documentCache`
+    /// with zero parsing. Called outside `EquatableView` drawing short-circuits so
+    /// `streaming: true -> false` always promotes even when rendered text is unchanged.
+    @discardableResult
+    static func promoteCachedIfPresent(
+        effectiveSource: String,
+        rawDisplaySource: String,
+        allowsAttachmentLinks: Bool
+    ) -> Bool {
+        let key = documentCacheKey(
+            effectiveSource: effectiveSource,
+            rawDisplaySource: rawDisplaySource,
+            allowsAttachmentLinks: allowsAttachmentLinks
+        )
+        if documentCache.object(forKey: key) != nil {
+            return true
+        }
+        guard let hit = streamingDocumentCache.object(forKey: key) else {
+            return false
+        }
+        let cost = max(64, effectiveSource.utf8.count * 4)
+        documentCache.setObject(hit, forKey: key, cost: cost)
+        return true
     }
 
     /// Deterministic block ID derived from the top-level block ordinal (`topIndex`) and its
@@ -1785,6 +2467,7 @@ extension ChatMarkdownDocument {
         streaming: Bool
     ) -> [Block] {
         guard !effectiveSource.isEmpty || !rawDisplaySource.isEmpty else { return [] }
+        let collectMetrics = metricsState.enabled
 
         let appendedClosingStrong: Bool
         if effectiveSource == rawDisplaySource {
@@ -1794,7 +2477,9 @@ extension ChatMarkdownDocument {
                   effectiveSource.hasSuffix("**") {
             appendedClosingStrong = true
         } else {
-            recordMetrics(fullDocumentParses: 1, parsedCharacterCount: effectiveSource.count)
+            if collectMetrics {
+                recordMetrics(fullDocumentParses: 1, parsedCharacterCount: effectiveSource.count)
+            }
             return parseSliceBlocks(
                 effectiveSource: effectiveSource,
                 rawDisplaySource: rawDisplaySource,
@@ -1807,7 +2492,9 @@ extension ChatMarkdownDocument {
         let split = ChatMarkdownBlockSplitter.split(rawDisplaySource, streaming: effectiveStreaming)
 
         if split.requiresFullDocumentParse || (appendedClosingStrong && split.openTail.isEmpty) {
-            recordMetrics(fullDocumentParses: 1, parsedCharacterCount: effectiveSource.count)
+            if collectMetrics {
+                recordMetrics(fullDocumentParses: 1, parsedCharacterCount: effectiveSource.count)
+            }
             return parseSliceBlocks(
                 effectiveSource: effectiveSource,
                 rawDisplaySource: rawDisplaySource,
@@ -1817,7 +2504,9 @@ extension ChatMarkdownDocument {
         }
 
         if split.stableBlocks.isEmpty && split.openTail.isEmpty {
-            recordMetrics(fullDocumentParses: 1, parsedCharacterCount: effectiveSource.count)
+            if collectMetrics {
+                recordMetrics(fullDocumentParses: 1, parsedCharacterCount: effectiveSource.count)
+            }
             return parseSliceBlocks(
                 effectiveSource: effectiveSource,
                 rawDisplaySource: rawDisplaySource,
@@ -1840,8 +2529,10 @@ extension ChatMarkdownDocument {
                 let reused = hit.blocks(atBaseTopIndex: nextTopIndex)
                 assembled.append(contentsOf: reused)
                 nextTopIndex += reused.count
-                blockHits += 1
-                reusedChars += slice.source.count
+                if collectMetrics {
+                    blockHits += 1
+                    reusedChars += slice.source.count
+                }
             } else {
                 let parsed = parseSliceBlocks(
                     effectiveSource: slice.source,
@@ -1856,8 +2547,10 @@ extension ChatMarkdownDocument {
                 }
                 assembled.append(contentsOf: parsed)
                 nextTopIndex += parsed.count
-                blocksParsed += 1
-                parsedChars += slice.source.count
+                if collectMetrics {
+                    blocksParsed += 1
+                    parsedChars += slice.source.count
+                }
             }
         }
 
@@ -1872,16 +2565,20 @@ extension ChatMarkdownDocument {
             )
             assembled.append(contentsOf: tailBlocks)
             nextTopIndex += tailBlocks.count
-            blocksParsed += 1
-            parsedChars += effectiveTail.count
+            if collectMetrics {
+                blocksParsed += 1
+                parsedChars += effectiveTail.count
+            }
         }
 
-        recordMetrics(
-            blockCacheHits: blockHits,
-            blocksParsed: blocksParsed,
-            parsedCharacterCount: parsedChars,
-            reusedCharacterCount: reusedChars
-        )
+        if collectMetrics {
+            recordMetrics(
+                blockCacheHits: blockHits,
+                blocksParsed: blocksParsed,
+                parsedCharacterCount: parsedChars,
+                reusedCharacterCount: reusedChars
+            )
+        }
         return assembled
     }
 }
