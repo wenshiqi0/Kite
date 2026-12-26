@@ -1280,6 +1280,14 @@ final class ClientModel {
         }
     }
 
+    func refreshSkills(for target: Destination) {
+        guard destination == target, canChooseSkills, let agent = target.agent else { return }
+        command { [weak self] core in
+            try await core.refreshSkills(agentId: agent)
+            if let next = try? core.snapshot() { self?.accept(next) }
+        }
+    }
+
     func selectSkill(_ path: String, selected: Bool, for target: Destination) {
         guard canChooseSkills, let host = target.host, let agent = target.agent else { return }
         modifyComposerDraft(for: target, failure: "chat_skill_selection_failed") { core in

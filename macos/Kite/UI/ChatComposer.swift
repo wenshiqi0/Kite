@@ -3,14 +3,19 @@ import SwiftUI
 struct ChatComposer: View {
     @Bindable var model: ClientModel
     var keyboardActive = true
+    var skillMenu: ComposerSkillMenuState? = nil
     @Environment(\.openChatReadingPage) private var openPage
     @FocusState private var interruptFocused: Bool
     @State private var editorFocused = false
+    @State private var localSkillMenu = ComposerSkillMenuState()
+
+    private var activeSkillMenu: ComposerSkillMenuState { skillMenu ?? localSkillMenu }
 
     var body: some View {
         let target = model.destination
         let scope = ChatTranscriptScope(host: target.host, conversation: target.conversation)
         let provider = model.composerProvider
+        let selectedSkills = target.agent != nil ? (model.snapshot?.composer.skills.selected ?? []) : []
         VStack(alignment: .leading, spacing: 6) {
             if let session = model.sessionNeedingResume {
                 resumeControls(session, for: target)
@@ -55,29 +60,68 @@ struct ChatComposer: View {
                         .accessibilityIdentifier("chat-go-answer")
                 }
             }
-            if let composer = model.snapshot?.composer, target.agent != nil {
-                drafts(composer, for: target)
+            if let composer = model.snapshot?.composer, target.agent != nil, !composer.uploads.isEmpty {
+                uploadDrafts(composer, for: target)
             }
             let editorShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-            ComposerEditor(text: model.draft, onEdit: { text in
-                guard model.destination.host == scope.host, model.destination.conversation == scope.conversation else { return }
-                model.draft = text
-            }, onSubmit: {
-                guard model.destination.host == scope.host, model.destination.conversation == scope.conversation else { return }
-                send(for: model.destination)
-            }, keyboardActive: keyboardActive, onFocusChange: { focused in
-                editorFocused = focused
-            })
+            VStack(alignment: .leading, spacing: 0) {
+                if !selectedSkills.isEmpty {
+                    ComposerSkillChips(
+                        skills: selectedSkills,
+                        enabled: model.canChooseSkills,
+                        onRemove: { skill in model.selectSkill(skill.path, selected: false, for: target) }
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
+                }
+                ComposerEditor(
+                    text: model.draft,
+                    onEdit: { text in
+                        guard model.destination.host == scope.host, model.destination.conversation == scope.conversation else { return }
+                        model.draft = text
+                    },
+                    onSubmit: {
+                        guard model.destination.host == scope.host, model.destination.conversation == scope.conversation else { return }
+                        send(for: model.destination)
+                    },
+                    keyboardActive: keyboardActive,
+                    onFocusChange: { focused in
+                        editorFocused = focused
+                    },
+                    controller: activeSkillMenu.editorController,
+                    onSelectionChange: { text, selection, marked in
+                        guard model.destination.host == scope.host, model.destination.conversation == scope.conversation else { return }
+                        activeSkillMenu.updateEditor(text: text, selection: selection, hasMarkedText: marked)
+                    },
+                    onSkillKeyDown: { event in
+                        guard model.destination.host == scope.host, model.destination.conversation == scope.conversation else { return false }
+                        return activeSkillMenu.handleKeyDown(event, model: model, target: model.destination)
+                    },
+                    onSkillCancel: {
+                        guard model.destination.host == scope.host, model.destination.conversation == scope.conversation else { return false }
+                        return activeSkillMenu.handleCancel(canUseSkills: model.canChooseSkills)
+                    },
+                    onBackspaceAtStart: {
+                        guard model.destination.host == scope.host,
+                              model.destination.conversation == scope.conversation,
+                              model.canChooseSkills,
+                              let last = model.snapshot?.composer.skills.selected.last else { return false }
+                        model.selectSkill(last.path, selected: false, for: model.destination)
+                        return true
+                    }
+                )
                 .id(scope)
                 .frame(maxWidth: .infinity)
-                .background(KitePalette.field, in: editorShape)
-                .clipShape(editorShape)
-                .overlay {
-                    editorShape.strokeBorder(
-                        editorFocused ? KitePalette.focus : KitePalette.outline,
-                        lineWidth: editorFocused ? 1.5 : 1
-                    ).allowsHitTesting(false)
-                }
+            }
+            .background(KitePalette.field, in: editorShape)
+            .clipShape(editorShape)
+            .overlay {
+                editorShape.strokeBorder(
+                    editorFocused ? KitePalette.focus : KitePalette.outline,
+                    lineWidth: editorFocused ? 1.5 : 1
+                ).allowsHitTesting(false)
+            }
             HStack(spacing: 4) {
                 if provider?.attachments == true || provider?.skills == true {
                     ComposerAddMenu {
@@ -86,12 +130,13 @@ struct ChatComposer: View {
                         }
                         if provider?.skills == true {
                             Button(tr("choose_skills")) {
-                                guard keyboardActive, model.destination == target,
-                                      model.canChooseSkills, let agent = target.agent else { return }
-                                model.command { try await $0.refreshSkills(agentId: agent) }
-                                openPage(ChatReadingPage(title: tr("choose_skills")) {
-                                    SkillPicker(model: model, target: target)
-                                })
+                                guard keyboardActive, model.destination == target, model.canChooseSkills else { return }
+                                let alreadyLoaded = model.snapshot?.composer.skills.loaded == true
+                                let alreadyLoading = model.snapshot?.composer.skills.loading == true
+                                activeSkillMenu.openManual()
+                                if alreadyLoaded && !alreadyLoading {
+                                    model.refreshSkills(for: target)
+                                }
                             }.disabled(!model.canChooseSkills)
                         }
                     }
@@ -159,6 +204,7 @@ struct ChatComposer: View {
         guard keyboardActive, model.destination == target,
               (NSApp.keyWindow?.firstResponder as? ComposerTextView)?.hasMarkedText() != true else { return }
         if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return }
+        activeSkillMenu.close()
         model.send(for: target)
     }
 
@@ -178,44 +224,14 @@ struct ChatComposer: View {
         }
     }
 
-    private func drafts(_ composer: ComposerInfo, for target: Destination) -> some View {
-        Group {
-            if !composer.skills.selected.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 6) {
-                        ForEach(composer.skills.selected, id: \.path) { skill in
-                            Button { model.selectSkill(skill.path, selected: false, for: target) } label: {
-                                HStack(spacing: 5) {
-                                    Text(skill.displayName ?? skill.name)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(KitePalette.link)
-                                        .lineLimit(1)
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(KitePalette.muted)
-                                }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(KitePalette.selected, in: Capsule())
-                                .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .focusEffectDisabled()
-                            .disabled(!model.canChooseSkills)
-                        }
-                    }
-                }.scrollIndicators(.hidden).frame(height: 28)
+    private func uploadDrafts(_ composer: ComposerInfo, for target: Destination) -> some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(composer.uploads, id: \.file.id) { upload in
+                    attachmentDraft(upload, for: target)
+                }
             }
-            if !composer.uploads.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        ForEach(composer.uploads, id: \.file.id) { upload in
-                            attachmentDraft(upload, for: target)
-                        }
-                    }
-                }.scrollIndicators(.hidden)
-            }
-        }
+        }.scrollIndicators(.hidden)
     }
 
     private func attachmentDraft(_ upload: UploadInfo, for target: Destination) -> some View {
