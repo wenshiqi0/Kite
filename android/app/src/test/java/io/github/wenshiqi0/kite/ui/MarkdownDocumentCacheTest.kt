@@ -611,6 +611,102 @@ class MarkdownDocumentCacheTest {
         assertEquals(0, inlineFilesBuilds.get())
         assertTrue(inlineFilesOutcome.scannedBlocks <= PrewarmBudget().maxScannedBlocks)
         assertEquals(0, inlineFilesOutcome.warmedRuns)
+
+        // 10. B-7 R3: Verify `inlineAttachmentMarkdownLength` matches `inlineFileMarkdown` exact emitted length.
+        val sampleAttachments = listOf(
+            BlockInfo.Attachment(AttachmentInfo("a0", "a.txt", "text/plain", 1uL, false)),
+            BlockInfo.Attachment(AttachmentInfo("a1", "file[1](2)_a.b-c!.md", "text/markdown", 1uL, false)),
+            BlockInfo.Attachment(AttachmentInfo("a2", "中文\n换行\r名.log", "text/plain", 1uL, false)),
+        ) + (3..12).map { idx ->
+            BlockInfo.Attachment(AttachmentInfo("a$idx", "doc_$idx.txt", "text/plain", 1uL, false))
+        }
+        var computedLen = 0
+        sampleAttachments.forEachIndexed { idx, block ->
+            computedLen += inlineAttachmentMarkdownLength(block.file.name, idx, previousFile = idx > 0)
+        }
+        assertEquals(inlineFileMarkdown(sampleAttachments).length, computedLen)
+
+        // 11. B-7 R3: 64 mixed Text(127,990) + inline Attachment runs exceed 128k once formatted and must
+        //     be rejected BEFORE `inlineFileMarkdown` copies 8.19 MB, with attachment metadata charged.
+        val mixedOversizedItems = List(MAX_PREWARM_SCANNED_RUNS) { idx ->
+            ItemInfo(
+                id = "mixed-over-$idx",
+                role = ItemRole.ASSISTANT,
+                blocks = listOf(
+                    BlockInfo.Text("a".repeat(127_990)),
+                    BlockInfo.Attachment(AttachmentInfo("att-$idx", "a.txt", "text/plain", 12uL, false)),
+                ),
+                intermediate = false,
+                origin = null,
+            )
+        }
+        val mixedOversizedBuilds = AtomicInteger(0)
+        val mixedOversizedOutcome = runBoundedPrewarm(
+            items = mixedOversizedItems,
+            buildKey = { markdown, allowAttachments ->
+                mixedOversizedBuilds.incrementAndGet()
+                MarkdownKey(markdown, markdown, allowAttachments)
+            },
+            prewarmKey = { true },
+        )
+        assertEquals(0, mixedOversizedBuilds.get())
+        assertEquals(0, mixedOversizedOutcome.warmedRuns)
+        assertEquals(MAX_PREWARM_SCANNED_RUNS, mixedOversizedOutcome.skippedOversizedRuns)
+        assertTrue("Attachment metadata must be charged to scannedChars", mixedOversizedOutcome.scannedChars >= MAX_PREWARM_SCANNED_RUNS * 15)
+        assertTrue(mixedOversizedOutcome.scannedChars <= MAX_PREWARM_SCANNED_CHARS)
+
+        // Punctuation-escaped attachment filename pushing total over 128k is also rejected before copy.
+        val escapedOversizedItem = ItemInfo(
+            id = "escaped-over",
+            role = ItemRole.ASSISTANT,
+            blocks = listOf(
+                BlockInfo.Text("a".repeat(127_968)),
+                BlockInfo.Attachment(AttachmentInfo("att-esc", "a.b.c.d.e.txt", "text/plain", 12uL, false)),
+            ),
+            intermediate = false,
+            origin = null,
+        )
+        val escapedBuilds = AtomicInteger(0)
+        val escapedOutcome = runBoundedPrewarm(
+            items = listOf(escapedOversizedItem),
+            buildKey = { markdown, allowAttachments ->
+                escapedBuilds.incrementAndGet()
+                MarkdownKey(markdown, markdown, allowAttachments)
+            },
+            prewarmKey = { true },
+        )
+        assertEquals(0, escapedBuilds.get())
+        assertEquals(1, escapedOutcome.skippedOversizedRuns)
+
+        // 12. B-7 R3: Oversized attachment MIME/name metadata (inline or non-inline) stops at `maxScannedChars`
+        //     before scanning megabytes through `attachmentPreviewKind`.
+        val giantMetaItems = List(64) { idx ->
+            ItemInfo(
+                id = "giant-meta-$idx",
+                role = ItemRole.ASSISTANT,
+                blocks = listOf(
+                    BlockInfo.Attachment(
+                        AttachmentInfo(
+                            id = "gm-$idx",
+                            name = "n".repeat(100_000) + ".png",
+                            mime = "image/png;" + "m".repeat(100_000),
+                            size = 10uL,
+                            generatedImage = false,
+                        ),
+                    ),
+                ),
+                intermediate = false,
+                origin = null,
+            )
+        }
+        val giantMetaOutcome = runBoundedPrewarm(
+            items = giantMetaItems,
+            buildKey = { markdown, allowAttachments -> MarkdownKey(markdown, markdown, allowAttachments) },
+            prewarmKey = { true },
+        )
+        assertTrue("Giant attachment metadata must stop early at scan char budget: $giantMetaOutcome", giantMetaOutcome.scannedRuns <= 2)
+        assertTrue(giantMetaOutcome.scannedChars <= MAX_PREWARM_SCANNED_CHARS)
+        assertEquals(0, giantMetaOutcome.warmedRuns)
     }
 
     // --- Helpers -------------------------------------------------------------

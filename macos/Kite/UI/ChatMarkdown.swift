@@ -865,6 +865,29 @@ private func normalizeMarkdownLinkLabel(_ characters: ArraySlice<Character>) -> 
     return String(result).lowercased()
 }
 
+/// Invariant projection `g(s)` for CJK strong normalization: since normalization only ever inserts
+/// `" "` immediately after `"**"`, `g(normalized(s)) == g(s)` always holds. Comparing candidate
+/// reference keys under `g` prevents both losing an existing target and creating a spurious target
+/// when a definition already contains a space after `"**"`.
+private func stripSpacesAfterDoubleStar(_ normalizedLabel: String) -> String {
+    guard normalizedLabel.contains("** ") else { return normalizedLabel }
+    let chars = Array(normalizedLabel)
+    var out: [Character] = []
+    out.reserveCapacity(chars.count)
+    var i = 0
+    while i < chars.count {
+        let ch = chars[i]
+        out.append(ch)
+        if ch == "*" && out.count >= 2 && out[out.count - 2] == "*" {
+            while i + 1 < chars.count && chars[i + 1] == " " {
+                i += 1
+            }
+        }
+        i += 1
+    }
+    return String(out)
+}
+
 /// Scans a CommonMark reference link label `[...]` (including collapsed `[]`) starting at
 /// `characters[openBracketIndex] == "["`. Returns the index of the closing `]`, or `nil`.
 private func scanReferenceLinkLabelEnd(
@@ -1509,8 +1532,10 @@ private func appendNormalizedInlineLines(
                    stopAtUnescapedPipe: stopAtUnescapedPipe
                ),
                closeBracket > bracketIndex + 1 {
-                let label = normalizeMarkdownLinkLabel(characters[(bracketIndex + 1)..<closeBracket])
-                if definedRefLabels.contains(label) {
+                let collisionKey = stripSpacesAfterDoubleStar(
+                    normalizeMarkdownLinkLabel(characters[(bracketIndex + 1)..<closeBracket])
+                )
+                if definedRefLabels.contains(collisionKey) {
                     let afterClose = closeBracket + 1
                     let hasValidInlineTail = afterClose < characters.count
                         && characters[afterClose] == "("
@@ -1572,7 +1597,9 @@ private func appendNormalizedInlineLines(
                ) {
                 let isCollapsed = secondClose == next + 1
                 let matchesDef = isCollapsed
-                    || definedRefLabels.contains(normalizeMarkdownLinkLabel(characters[(next + 1)..<secondClose]))
+                    || definedRefLabels.contains(
+                        stripSpacesAfterDoubleStar(normalizeMarkdownLinkLabel(characters[(next + 1)..<secondClose]))
+                    )
                 if matchesDef {
                     if let bracketPos = bracketStack.popLast(), let opener = openerIndex, opener > bracketPos {
                         openerIndex = nil
@@ -1698,8 +1725,9 @@ func normalizeChatMarkdown(_ source: String) -> String {
     }
     finishParagraph()
 
-    // Collect all defined link reference labels across the entire document (forward or backward refs)
-    // before normalizing inline segments so full, collapsed, and shortcut link/image reference keys stay intact.
+    // Collect collision keys for all defined link reference labels across the entire document
+    // (forward or backward refs) before normalizing inline segments so normalization neither
+    // breaks an existing reference key nor collides an undefined label with a spaced definition.
     var definedRefLabels: Set<String> = []
     if source.contains("]:") {
         for segment in segments {
@@ -1707,7 +1735,7 @@ func normalizeChatMarkdown(_ source: String) -> String {
             var start = 0
             while start < pLines.count,
                   let match = matchLeadingLinkReferenceDefinition(in: pLines, from: start) {
-                definedRefLabels.insert(match.normalizedLabel)
+                definedRefLabels.insert(stripSpacesAfterDoubleStar(match.normalizedLabel))
                 start += match.linesConsumed
             }
         }

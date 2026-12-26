@@ -340,8 +340,24 @@ internal suspend fun runBoundedPrewarm(
             scannedChars >= budget.maxScannedChars ||
             scannedBlocks >= budget.maxScannedBlocks
 
-    fun isInlineContentBlock(block: BlockInfo): Boolean =
-        block is BlockInfo.Text || (block is BlockInfo.Attachment && isInlineFile(block.file))
+    // Bounded attachment classification: checks and charges `mime.length + name.length` against
+    // `maxScannedChars` BEFORE invoking `isInlineFile` / `attachmentPreviewKind`.
+    // Returns `true` for inline file, `false` for non-inline media, or `null` if scan budget exceeded.
+    fun classifyInlineAttachmentBounded(block: BlockInfo.Attachment): Boolean? {
+        val metaCost = block.file.mime.length + block.file.name.length
+        if (metaCost > budget.maxScannedChars - scannedChars) {
+            return null
+        }
+        scannedChars += metaCost
+        return isInlineFile(block.file)
+    }
+
+    // Returns `true` for inline content, `false` for non-inline, or `null` if scan budget exceeded.
+    fun classifyInlineContentBounded(block: BlockInfo): Boolean? = when (block) {
+        is BlockInfo.Text -> true
+        is BlockInfo.Attachment -> classifyInlineAttachmentBounded(block)
+        else -> false
+    }
 
     outer@ for (item in items) {
         onCheckActive()
@@ -404,8 +420,9 @@ internal suspend fun runBoundedPrewarm(
             scannedRuns++
             val startIdx = blockIdx
             val first = blocks[startIdx]
+            val firstIsInline = classifyInlineContentBounded(first) ?: break@outer
 
-            if (!isInlineContentBlock(first)) {
+            if (!firstIsInline) {
                 scannedBlocks++
                 blockIdx++
                 if (first is BlockInfo.Attachment) {
@@ -416,10 +433,14 @@ internal suspend fun runBoundedPrewarm(
                             break@outer
                         }
                         val next = blocks[blockIdx]
-                        if (next is BlockInfo.Attachment && !isInlineFile(next.file)) {
-                            scannedBlocks++
-                            blockIdx++
-                            continue
+                        if (next is BlockInfo.Attachment) {
+                            val nextInline = classifyInlineAttachmentBounded(next) ?: break@outer
+                            if (!nextInline) {
+                                scannedBlocks++
+                                blockIdx++
+                                continue
+                            }
+                            break
                         }
                         if (next is BlockInfo.Text) {
                             val remainingScanChars = budget.maxScannedChars - scannedChars
@@ -444,8 +465,11 @@ internal suspend fun runBoundedPrewarm(
                                         lookChars += candidate.text.length
                                         look++
                                     } else {
-                                        if (candidate is BlockInfo.Attachment && !isInlineFile(candidate.file)) {
-                                            foundNextMedia = true
+                                        if (candidate is BlockInfo.Attachment) {
+                                            val candidateInline = classifyInlineAttachmentBounded(candidate) ?: break@outer
+                                            if (!candidateInline) {
+                                                foundNextMedia = true
+                                            }
                                         }
                                         break
                                     }
@@ -464,47 +488,64 @@ internal suspend fun runBoundedPrewarm(
                 continue
             }
 
-            // Lazily group one inline content run (matching `itemContentRuns` semantics) within budget.
+            // Lazily group one inline content run (matching `itemContentRuns` semantics) within budget,
+            // computing the EXACT emitted Markdown length before allocating or copying any strings.
             val remainingWarmChars = budget.maxWarmedChars - warmedChars
             var endIdx = startIdx
-            var rawLowerBoundChars = 0
+            var exactMarkdownLen = 0
             var hasAttachments = false
+            var fileIndex = 0
+            var previousFile = false
             var oversizedRun = false
 
             while (endIdx < blocks.size) {
                 val block = blocks[endIdx]
-                if (!isInlineContentBlock(block)) break
-                if (endIdx > startIdx && blocks[endIdx - 1] is BlockInfo.Text && block is BlockInfo.Text) {
-                    break
+                if (endIdx > startIdx) {
+                    if (blocks[endIdx - 1] is BlockInfo.Text && block is BlockInfo.Text) {
+                        break
+                    }
+                    val blockIsInline = classifyInlineContentBounded(block) ?: break@outer
+                    if (!blockIsInline) break
                 }
                 if (scannedBlocks >= budget.maxScannedBlocks) {
                     break@outer
                 }
                 scannedBlocks++
-                val blockLen = when (block) {
-                    is BlockInfo.Text -> block.text.length
+                val blockEmittedLen = when (block) {
+                    is BlockInfo.Text -> {
+                        previousFile = false
+                        block.text.length
+                    }
                     is BlockInfo.Attachment -> {
                         hasAttachments = true
-                        block.file.name.length
+                        val len = inlineAttachmentMarkdownLength(
+                            fileName = block.file.name,
+                            fileIndex = fileIndex++,
+                            previousFile = previousFile,
+                        )
+                        previousFile = true
+                        len
                     }
                     else -> 0
                 }
                 endIdx++
-                if (blockLen > remainingWarmChars - rawLowerBoundChars) {
+                if (blockEmittedLen > remainingWarmChars - exactMarkdownLen) {
                     oversizedRun = true
                     break
                 }
-                rawLowerBoundChars += blockLen
+                exactMarkdownLen += blockEmittedLen
             }
 
             if (oversizedRun) {
-                // Skip any remaining blocks belonging to this oversized run within block budget.
+                // Skip any remaining blocks belonging to this oversized run within block/char budget
+                // without ever concatenating or copying the run's text.
                 while (endIdx < blocks.size) {
                     val block = blocks[endIdx]
-                    if (!isInlineContentBlock(block)) break
                     if (endIdx > startIdx && blocks[endIdx - 1] is BlockInfo.Text && block is BlockInfo.Text) {
                         break
                     }
+                    val blockIsInline = classifyInlineContentBounded(block) ?: break@outer
+                    if (!blockIsInline) break
                     if (scannedBlocks >= budget.maxScannedBlocks) {
                         break@outer
                     }
@@ -518,7 +559,7 @@ internal suspend fun runBoundedPrewarm(
             blockIdx = endIdx
 
             val remainingScanChars = budget.maxScannedChars - scannedChars
-            if (rawLowerBoundChars > remainingScanChars) {
+            if (exactMarkdownLen > remainingScanChars) {
                 break@outer
             }
 
@@ -528,13 +569,16 @@ internal suspend fun runBoundedPrewarm(
                 inlineFileMarkdown(blocks.subList(startIdx, endIdx))
             }
 
-            // Enforce remaining character budget BEFORE blank scan, normalization, or key construction (never truncate).
+            // Account for assembled/inspected characters BEFORE any skip decision so discarded
+            // allocations can never accumulate outside `maxScannedChars`.
+            if (markdown.length > remainingScanChars) {
+                scannedChars = budget.maxScannedChars
+                break@outer
+            }
             if (markdown.length > remainingWarmChars) {
+                scannedChars += markdown.length
                 skippedOversizedRuns++
                 continue
-            }
-            if (markdown.length > remainingScanChars) {
-                break@outer
             }
             if (markdown.isBlank()) {
                 scannedChars += markdown.length

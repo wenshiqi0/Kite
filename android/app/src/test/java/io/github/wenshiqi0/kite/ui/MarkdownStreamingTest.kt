@@ -633,6 +633,51 @@ class MarkdownStreamingTest {
         assertEquals(listOf("https://a.test"), collectImageDestinations(commonMarkParser.parse(normalizeCjkStrong("![**中文。**x][]$defSuffix"))))
         assertEquals(listOf("https://a.test"), collectLinkDestinations(commonMarkParser.parse(normalizeCjkStrong("[**中文。**x](bad url)$defSuffix"))))
         assertEquals(listOf("https://a.test"), collectLinkDestinations(commonMarkParser.parse(normalizeCjkStrong("[**中文。**x]($defSuffix"))))
+
+        // B-1 R3: When a definition ONLY matches the space-inserted label (`[**中文。** x]:`),
+        // normalizing unspaced prose labels must NOT accidentally create new links or images.
+        val spacedDefSuffix = "\n\n[**中文。** x]: https://a.test"
+        val spacedCollisionCases = listOf(
+            "[**中文。**x]$spacedDefSuffix",
+            "[**中文。**x][]$spacedDefSuffix",
+            "[a][**中文。**x]$spacedDefSuffix",
+            "[**中文。**x](bad url)$spacedDefSuffix",
+            "[**中文。**x]($spacedDefSuffix",
+            "[**中文。**x][unclosed$spacedDefSuffix",
+            "![**中文。**x]$spacedDefSuffix",
+            "![**中文。**x][]$spacedDefSuffix",
+            "![a][**中文。**x]$spacedDefSuffix",
+            "![**中文。**x](bad url)$spacedDefSuffix",
+            // Outer `**` opener before `[` colliding with a spaced definition
+            "**前缀[中文。**x]\n\n[中文。** x]: https://a.test",
+            // Nested bracket inside valid inline link must not hijack outer href
+            "[foo [**中文。**x]](https://b.test)$spacedDefSuffix",
+            // Multiple `**` in one label where only one has a space in definition
+            "[**甲。**a **乙。**b]\n\n[**甲。** a **乙。**b]: https://a.test",
+            // Valid inline link control still keeps its own target
+            "[**中文。**x](https://b.test)$spacedDefSuffix",
+            "![**中文。**x](https://b.test)$spacedDefSuffix",
+        )
+        for (source in spacedCollisionCases) {
+            val normalized = normalizeCjkStrong(source)
+            val originalDoc = commonMarkParser.parse(source)
+            val normalizedDoc = commonMarkParser.parse(normalized)
+            assertEquals(
+                "Spurious or lost link target after normalizeCjkStrong for:\n$source\nNormalized:\n$normalized",
+                collectLinkDestinations(originalDoc),
+                collectLinkDestinations(normalizedDoc),
+            )
+            assertEquals(
+                "Spurious or lost image target after normalizeCjkStrong for:\n$source\nNormalized:\n$normalized",
+                collectImageDestinations(originalDoc),
+                collectImageDestinations(normalizedDoc),
+            )
+        }
+        assertEquals(emptyList<String>(), collectLinkDestinations(commonMarkParser.parse(normalizeCjkStrong("[**中文。**x]$spacedDefSuffix"))))
+        assertEquals(emptyList<String>(), collectLinkDestinations(commonMarkParser.parse(normalizeCjkStrong("[a][**中文。**x]$spacedDefSuffix"))))
+        assertEquals(emptyList<String>(), collectLinkDestinations(commonMarkParser.parse(normalizeCjkStrong("[**中文。**x](bad url)$spacedDefSuffix"))))
+        assertEquals(emptyList<String>(), collectImageDestinations(commonMarkParser.parse(normalizeCjkStrong("![**中文。**x][]$spacedDefSuffix"))))
+        assertEquals(emptyList<String>(), collectImageDestinations(commonMarkParser.parse(normalizeCjkStrong("![a][**中文。**x]$spacedDefSuffix"))))
     }
 
     // --- Helpers -------------------------------------------------------------

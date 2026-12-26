@@ -1186,6 +1186,7 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         // across full, collapsed, shortcut, fallback-invalid-inline, heading, and table forms.
         let refDefSuffix = "\n\n[**中文。**x]: https://a.test"
         let expectedRefURL = try XCTUnwrap(URL(string: "https://a.test"))
+        let expectedAltURL = try XCTUnwrap(URL(string: "https://b.test"))
         let refLinkForms: [(name: String, markdown: String, expectedLinkURLs: [URL], expectedImageURLs: [URL])] = [
             ("full-link", "[x][**中文。**x]\(refDefSuffix)", [expectedRefURL], []),
             ("full-link-same-label", "[**中文。**x][**中文。**x]\(refDefSuffix)", [expectedRefURL], []),
@@ -1204,7 +1205,20 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             ("undefined-full-ref", "[**中文。**x][missing]\(refDefSuffix)", [], []),
             ("heading-ref-link", "## [x][**中文。**x]\(refDefSuffix)", [expectedRefURL], []),
             ("table-ref-link", "| Col |\n| --- |\n| [x][**中文。**x] |\(refDefSuffix)", [expectedRefURL], []),
-            ("backward-def", "[**中文。**x]: https://a.test\n\n[x][**中文。**x]", [expectedRefURL], [])
+            ("backward-def", "[**中文。**x]: https://a.test\n\n[x][**中文。**x]", [expectedRefURL], []),
+            // B-1 R3: Definition matching only the space-inserted label must NOT turn unspaced text into links/images.
+            ("spaced-def-shortcut-link", "[**中文。**x]\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-collapsed-link", "[**中文。**x][]\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-full-link", "[a][**中文。**x]\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-fallback-bad-url", "[**中文。**x](bad url)\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-fallback-open-paren", "[**中文。**x](\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-shortcut-image", "![**中文。**x]\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-collapsed-image", "![**中文。**x][]\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-full-image", "![a][**中文。**x]\n\n[**中文。** x]: https://a.test", [], []),
+            ("spaced-def-outer-opener", "**前缀[中文。**x]\n\n[中文。** x]: https://a.test", [], []),
+            ("spaced-def-multi-strong", "[**甲。**a **乙。**b]\n\n[**甲。** a **乙。**b]: https://a.test", [], []),
+            ("spaced-def-nested-inline-link", "[foo [**中文。**x]](https://b.test)\n\n[**中文。** x]: https://a.test", [expectedAltURL], []),
+            ("spaced-def-valid-inline-control", "[**中文。**x](https://b.test)\n\n[**中文。** x]: https://a.test", [expectedAltURL], [])
         ]
 
         func collapseAdjacent(_ urls: [URL]) -> [URL] {

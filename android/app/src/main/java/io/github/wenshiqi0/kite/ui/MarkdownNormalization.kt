@@ -16,8 +16,9 @@ internal fun normalizeCjkStrong(source: String): String {
     }
 
     val scanned = scanMarkdownStructure(source)
-    val definedRefLabels = if (source.contains("]:")) {
+    val protectedRefCollisionKeys = if (source.contains("]:")) {
         collectDefinedLinkReferenceLabels(source, scanned)
+            .mapTo(HashSet()) { stripSpacesAfterDoubleStar(it) }
     } else {
         emptySet()
     }
@@ -51,7 +52,7 @@ internal fun normalizeCjkStrong(source: String): String {
                     start = contentStart,
                     end = line.contentEnd,
                     stopAtUnescapedPipe = info.kind == MarkdownLineKind.TABLE,
-                    definedRefLabels = definedRefLabels,
+                    definedRefLabels = protectedRefCollisionKeys,
                     out = out,
                 )
                 out.append(source, line.contentEnd, line.end)
@@ -71,7 +72,7 @@ internal fun normalizeCjkStrong(source: String): String {
                     lineInfos = scanned.lineInfos,
                     pStart = lineIdx,
                     pEnd = pEnd,
-                    definedRefLabels = definedRefLabels,
+                    definedRefLabels = protectedRefCollisionKeys,
                     out = out,
                 )
                 lineIdx = pEnd + 1
@@ -239,8 +240,10 @@ private fun collectCjkSpaceInsertions(
             if (definedRefLabels.isNotEmpty()) {
                 val closeBracket = scanReferenceLinkLabelEnd(text, bracketIndex, end, stopAtUnescapedPipe)
                 if (closeBracket > bracketIndex + 1) {
-                    val normalized = normalizeLinkLabel(text, bracketIndex + 1, closeBracket)
-                    if (normalized in definedRefLabels) {
+                    val collisionKey = stripSpacesAfterDoubleStar(
+                        normalizeLinkLabel(text, bracketIndex + 1, closeBracket),
+                    )
+                    if (collisionKey in definedRefLabels) {
                         val afterClose = closeBracket + 1
                         val hasValidInlineTail = afterClose < end &&
                             text[afterClose] == '(' &&
@@ -253,7 +256,8 @@ private fun collectCjkSpaceInsertions(
                         val isCollapsed = secondBracketClose == afterClose + 1
                         val hasValidFullRefLabel = secondBracketClose > afterClose + 1
                         if (isCollapsed) {
-                            // Preserve collapsed `[label][]` / `![label][]` reference key verbatim.
+                            // Preserve collapsed `[label][]` / `![label][]` reference key verbatim
+                            // (prevents both losing an existing key and accidentally matching a spaced key).
                             i = secondBracketClose + 1
                             continue
                         }
@@ -287,7 +291,7 @@ private fun collectCjkSpaceInsertions(
                 if (closeBracket >= 0) {
                     val isCollapsed = closeBracket == i + 2
                     val matchesDef = isCollapsed ||
-                        normalizeLinkLabel(text, i + 2, closeBracket) in definedRefLabels
+                        stripSpacesAfterDoubleStar(normalizeLinkLabel(text, i + 2, closeBracket)) in definedRefLabels
                     if (matchesDef) {
                         if (bracketStack.isNotEmpty()) {
                             val bracketPos = bracketStack.removeAt(bracketStack.lastIndex)
@@ -600,6 +604,30 @@ private fun normalizeLinkLabel(text: CharSequence, start: Int, end: Int): String
         sb.setLength(sb.length - 1)
     }
     return sb.toString().lowercase(Locale.ROOT)
+}
+
+/**
+ * Invariant projection `g(s)` for CJK strong normalization: since normalization ONLY ever inserts
+ * `' '` immediately after `"**"`, `g(normalized(s)) == g(s)` always holds. Comparing reference
+ * keys under `g` guarantees normalization can neither break an existing reference target nor
+ * accidentally collide an undefined label with an existing `[... ** x]` definition.
+ */
+private fun stripSpacesAfterDoubleStar(normalizedLabel: String): String {
+    if (!normalizedLabel.contains("** ")) return normalizedLabel
+    val sb = StringBuilder(normalizedLabel.length)
+    var i = 0
+    val len = normalizedLabel.length
+    while (i < len) {
+        val c = normalizedLabel[i]
+        sb.append(c)
+        if (c == '*' && sb.length >= 2 && sb[sb.length - 2] == '*') {
+            while (i + 1 < len && normalizedLabel[i + 1] == ' ') {
+                i++
+            }
+        }
+        i++
+    }
+    return sb.toString()
 }
 
 private fun containsCjkIdeograph(source: String, start: Int, end: Int): Boolean {
