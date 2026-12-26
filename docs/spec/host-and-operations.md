@@ -84,6 +84,7 @@
 - Agent 能力经统一 `kite docs`、CLI 与标准 MCP（`kite mcp`）暴露，服务任意兼容 harness（Codex、Claude、DSH、Antigravity、Pi 等），不绑定特定 harness 私有命名空间或提示词插值。
 - 文档正文仅维护一份于 [docs/agent/](../agent/index.md)，薄发现文件位于 [skills/kite/SKILL.md](../../skills/kite/SKILL.md)；按主题及调用方显式传入的 revision 渐进返回，不得维护全局“已读”状态假定。
 - Linux X11 桌面动作由应用层校验与选择目标，Bun/TypeScript 平台适配器实现具体观测、输入与 `argv` 级进程启动（禁止经 shell 自动解释命令）。
+- **每显示端口独占锁文件与多 Agent 排队协调**：Linux 桌面动作在节点私有 `0700` 目录（`desktop-locks/`）按规范化 `DISPLAY`（去尾 `.0`）维护 `0600` 非符号链接锁文件（执行锁 `exec.lock`、元数据锁 `meta.lock` 与原子写入租约 `lease.json`，严格按 `exec.lock -> meta.lock` 顺序加锁避免死锁）。所有交互与截屏动作（`screenshot`/`move`/`click`/`scroll`/`key`/`type`/`launch`）均按显示端口串行执行；多步任务通过 `lock`（默认 TTL 60s、范围 `1s..300s`，等待 `wait_ms` 默认 15s、上限 60s）获取随机 32 位十六进制 `token` 并在各步骤携带 `lock_token`（CLI 支持 `--lock-token` 或 `KITE_DESKTOP_LOCK_TOKEN`）自动续租，完成后经 `unlock` 常量时间核验释放。其他并发 Agent 请求或无令牌单步调用自动等待至锁释放/过期，超时返回带持有者与剩余时间的 `desktop_locked`；过期或错配的显式 `lock_token` 立即 fail-closed 拒绝，防止焦点切换后误操作。`status` 非阻塞返回 `lock` 状态（绝不暴露 `token`），客户端只读 `desktop-handoff` 与 `windows` 不受 Agent 锁阻塞，启动 GUI 进程前剥离 `KITE_DESKTOP_LOCK_TOKEN` 且不向 Bun 适配器透传 `lock_token`。
 - 截图保存为私有制品并以标准 PNG 图像块返回，不得用 base64 文本消耗模型上下文；无视觉能力的消费者必须如实声明限制。
 - 客户端 Chat ↔ Desktop 交接通过独立只读主机命令 `kite-node desktop-handoff`（别名 `kite-node desktop handoff`）返回有界 JSON 上下文（活动窗口元数据、尺寸、可选 `<= 2 MiB` PNG base64 与 SHA-256 及 `captured_ms`，在 macOS 或缺少 `DISPLAY`/X11 时优雅返回 `available: false`）；该命令**不得**暴露到 MCP `kite_desktop` 工具中，以防止 base64 数据污染 agent 模型上下文。
 

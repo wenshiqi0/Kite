@@ -13,6 +13,8 @@ Desktop MCP parameters:
 - `key`: `keys`, an array of at most 16 complete chords. Symbols use X11 key names (`Return`, `Escape`, `ctrl+shift+t`, `space`). Separate held-key ownership is not exposed.
 - `type`: `text`, at most 512 characters / 2,048 UTF-8 bytes. CLI takes it only as `type --stdin`; stdout never repeats it.
 - `launch`: `argv`, 1…32 arguments and at most 8,192 UTF-8 bytes, optional absolute `cwd`. Characters are literal arguments; no shell is inserted automatically.
+- `lock`: optional `holder` (1…64 ASCII id chars), `ttl_ms` (1,000…300,000, default 60,000), `wait_ms` (0…60,000, default 15,000), and `lock_token` to renew. Returns `token` and expiry; actions accept optional `lock_token` and `wait_ms`.
+- `unlock`: required `lock_token` matching the active lease.
 
 CLI scroll accepts `DX DY` plus optional `--at X Y`. Screenshot optional `--output FILE.png` copies its owned artifact to your destination. Do not pass `--output` through MCP; its image block is already usable.
 
