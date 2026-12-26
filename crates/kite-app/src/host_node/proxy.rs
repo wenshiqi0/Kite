@@ -605,7 +605,11 @@ where
         return Ok(());
     }
     let policy = params.get("approvalPolicy").and_then(Value::as_str);
-    record_codex_turn_approval_policy_with(endpoint, thread_id, policy, uid, verify_owner)?;
+    // Validate live Codex owner identity before mutating catalog or per-turn permission state.
+    let verified_owner = match policy {
+        Some(p) if is_supported_approval_policy(p) => Some(verify_owner()?),
+        _ => None,
+    };
     let recognized = match policy {
         None | Some("") | Some("default") => true,
         Some(p) => is_supported_approval_policy(p),
@@ -623,6 +627,9 @@ where
             lock_timeout,
         )?;
     }
+    record_codex_turn_approval_policy_with(endpoint, thread_id, policy, uid, || {
+        verified_owner.ok_or_else(|| "missing verified owner".to_string())
+    })?;
     Ok(())
 }
 
@@ -1672,8 +1679,18 @@ mod tests {
                 .get("inheritedFromParent")
                 .is_none()
         );
-        // B-2 regression: catalog lock contention MUST fail closed and return Err.
-        fs::write(&sessions_path, serde_json::to_vec(&auto_catalog).unwrap()).unwrap();
+        // B-2 regression: catalog lock contention MUST fail closed, return Err,
+        // and NEVER overwrite an existing "on-request" per-turn policy with "never".
+        fs::write(
+            &sessions_path,
+            serde_json::to_vec(&catalog_downgraded).unwrap(),
+        )
+        .unwrap();
+        let saved_before: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(saved_before["approval_policy"], "on-request");
+        let never_line = format!(
+            "{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\",\"approvalPolicy\":\"never\"}}}}"
+        );
         let held_lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1685,13 +1702,15 @@ mod tests {
         held_lock.try_lock().unwrap();
         let err = observe_codex_proxy_line_with_timeout(
             &sideband_ep,
-            start_line.as_bytes(),
+            never_line.as_bytes(),
             uid,
             Duration::from_millis(60),
             || Ok((4242, "987654".into())),
         )
         .unwrap_err();
         assert!(err.contains("failed to lock session catalog"));
+        let saved_after: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(saved_after["approval_policy"], "on-request");
         drop(held_lock);
 
         // "default" deletes the override file.

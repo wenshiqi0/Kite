@@ -492,19 +492,13 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
     expect(downgraded?.policy).toBe("human_in_the_loop");
     expect(downgraded?.inheritedFromParent).toBeUndefined();
 
-    // B-2 regression: catalog lock contention in websocketProxy beforeSend MUST fail closed
-    // and NEVER forward the turn/start to the backend WebSocket.
-    await patchSession(record.id, {
-      delegation: {
-        policy: "auto",
-        inheritedFromParent: true,
-        spawnedBy: { machine: "mini", sessionId: "f".repeat(32) },
-      },
-    });
-    const blockedLine = JSON.stringify({
+    // B-2 regression: catalog lock contention in websocketProxy beforeSend MUST fail closed,
+    // NEVER forward turn/start to the backend, AND NEVER overwrite prior "on-request" with "never".
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    const blockedNeverLine = JSON.stringify({
       id: 902,
       method: "turn/start",
-      params: { threadId: thread, approvalPolicy: "on-request" },
+      params: { threadId: thread, approvalPolicy: "never" },
     });
     const releaseLock = tryLock(join(catalogRoot(), "sessions.lock"));
     expect(releaseLock).toBeDefined();
@@ -516,7 +510,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
           socketPath,
           new ReadableStream({
             start(controller) {
-              controller.enqueue(Buffer.from(`${blockedLine}\n`));
+              controller.enqueue(Buffer.from(`${blockedNeverLine}\n`));
               controller.close();
             },
           }),
@@ -528,6 +522,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
       ).rejects.toThrow("lock timed out");
       expect(blockedOutputs).toBe(0);
       expect(serverTurnStarts).toBe(turnsBeforeBlocked);
+      expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
     } finally {
       releaseLock?.();
     }

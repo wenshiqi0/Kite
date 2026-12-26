@@ -5,7 +5,8 @@ import { join, resolve } from "node:path";
 import { array, type ObjectValue, object, optionalString, parse } from "@kite/protocol";
 import { ACP_MESSAGE_LIMIT, ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
 import { reconcileStandaloneDelegationOnHumanTurn } from "@kite/providers/catalog";
-import { lines, startTicks } from "@kite/runtime";
+import { readCodexTurnApprovalPolicy } from "@kite/providers/codex";
+import { lines, startTicks, tryLock } from "@kite/runtime";
 import { serveAcp } from "@kite/runtime/acp";
 import { acpTask, acpToken, probeNativeExecHarness } from "../src/acp";
 
@@ -784,7 +785,7 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
   writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "on-request"\n');
   const codexPermDir = join(f.root, ".local/state/kite/codex/permissions");
   mkdirSync(codexPermDir, { recursive: true });
-  const pane = "codex:direct";
+  const pane = `codex:${codexStandaloneThread}`;
   const writeCodexPerm = (approvalPolicy: string) =>
     writeFileSync(
       join(codexPermDir, `${codexStandaloneThread}.json`),
@@ -1034,6 +1035,59 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
   expect((await spawn({ KITE_SESSION_ID: standaloneAutoId }, "--policy", "auto")).error).toContain(
     "requires a verified local parent",
   );
+  expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  expect(
+    (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+  ).toContain("requires a verified local parent");
+
+  // Round 2 B-2 regression: if catalog lock times out while upgrading a human_in_the_loop
+  // standalone Codex session from on-request -> never, per-turn permission MUST stay on-request
+  // and subsequent spawn MUST NOT inherit auto.
+  writeFileSync(
+    join(shareDir, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      revision: 100,
+      sessions: [
+        {
+          id: codexStandaloneId,
+          provider: "codex",
+          title: "Standalone HITL Codex",
+          cwd: f.root,
+          pane_id: pane,
+          archived: false,
+          reference: {
+            source: "kite:codex",
+            agent: "codex",
+            kind: "id",
+            value: codexStandaloneThread,
+          },
+          delegation: { policy: "human_in_the_loop" },
+        },
+      ],
+    }),
+  );
+  writeCodexPerm("on-request");
+  const prevHome3 = process.env.HOME;
+  const prevCodexHome3 = process.env.CODEX_HOME;
+  process.env.HOME = f.root;
+  process.env.CODEX_HOME = codexHome;
+  const holdCatalogLock = tryLock(join(shareDir, "sessions.lock"));
+  expect(holdCatalogLock).toBeDefined();
+  try {
+    await expect(
+      reconcileStandaloneDelegationOnHumanTurn({ codexThreadId: codexStandaloneThread }, false, 60),
+    ).rejects.toThrow("lock timed out");
+    expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBe("on-request");
+  } finally {
+    holdCatalogLock?.();
+    if (prevHome3 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome3;
+    if (prevCodexHome3 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome3;
+  }
   expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
   expect(latest().policy).toBe("human_in_the_loop");
   expect(latest().inheritedFromParent).toBeUndefined();

@@ -813,7 +813,10 @@ export async function observeCodexHumanTurn(
   const parsed = parseCodexTurnStart(line);
   if (!parsed) return;
   const { threadId, policy } = parsed;
-  recordCodexTurnApprovalPolicy(pane, threadId, policy);
+  // Validate live Codex owner identity before mutating either catalog or per-turn policy.
+  if (policy && policy !== "default" && CODEX_APPROVAL_POLICIES.has(policy)) {
+    readRegistry(pane);
+  }
   if (
     policy === undefined ||
     policy === "" ||
@@ -832,6 +835,7 @@ export async function observeCodexHumanTurn(
       options?.lockTimeoutMs,
     );
   }
+  recordCodexTurnApprovalPolicy(pane, threadId, policy);
 }
 
 export async function proxy(pane: string): Promise<void> {
