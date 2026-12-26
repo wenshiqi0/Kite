@@ -5,10 +5,10 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { check, object, type RpcMessage, type SessionRecord } from "@kite/protocol";
-import { startTicks } from "@kite/runtime";
+import { startTicks, tryLock } from "@kite/runtime";
 import { connectBackend } from "../src/acp-backend";
-import { catalogRead, catalogWrite, patchSession } from "../src/catalog";
-import { observeCodexProxyLine, readCodexTurnApprovalPolicy, registryPath } from "../src/codex";
+import { catalogRead, catalogRoot, catalogWrite, patchSession } from "../src/catalog";
+import { observeCodexHumanTurn, readCodexTurnApprovalPolicy, registryPath } from "../src/codex";
 import { websocketProxy, websocketRpc } from "../src/websocket";
 
 const root = mkdtempSync(join(tmpdir(), "kite-ws-test-"));
@@ -266,6 +266,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
   }> = [];
   let waveTimer: ReturnType<typeof setTimeout> | undefined;
   let sawConcurrentWave = false;
+  let serverTurnStarts = 0;
   let activeWs: { close(): void } | undefined;
 
   const server = Bun.serve({
@@ -355,6 +356,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
           return;
         }
         if (msg.method === "turn/start") {
+          serverTurnStarts++;
           ws.send(
             JSON.stringify({
               id: msg.id,
@@ -413,6 +415,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
     expect(backend.model).toBe("gpt-5.4");
     expect(backend.status).toBe("idle");
     expect(sawConcurrentWave).toBe(true);
+    const backendWs = activeWs;
 
     // Outbound turn/start via ACP connectBackend must persist approvalPolicy
     // without unlocking a standalone strict delegation (only human UI proxy turns unlock).
@@ -423,16 +426,14 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
       "strict",
     );
 
-    // Human UI proxy turn (humanTurn: true) unlocks standalone strict -> human_in_the_loop.
-    observeCodexProxyLine(
+    // Human UI proxy turn (observeCodexHumanTurn via websocketProxy) unlocks standalone strict -> human_in_the_loop.
+    await observeCodexHumanTurn(
       pane,
       JSON.stringify({
         method: "turn/start",
         params: { threadId: thread, approvalPolicy: "never" },
       }),
-      { humanTurn: true },
     );
-    await Bun.sleep(20);
     expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("never");
     expect((await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
       "human_in_the_loop",
@@ -446,32 +447,93 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
         spawnedBy: { machine: "mini", sessionId: "f".repeat(32) },
       },
     });
-    observeCodexProxyLine(
+    await observeCodexHumanTurn(
       pane,
       JSON.stringify({ method: "turn/start", params: { threadId: thread } }),
-      { humanTurn: true },
     );
-    await Bun.sleep(20);
     const keptAuto = (await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation;
     expect(keptAuto?.policy).toBe("auto");
     expect(keptAuto?.inheritedFromParent).toBe(true);
 
-    // Explicit human UI proxy downgrade on standalone auto clears inheritedFromParent and policy -> human_in_the_loop.
-    observeCodexProxyLine(
-      pane,
-      JSON.stringify({
-        method: "turn/start",
-        params: { threadId: thread, approvalPolicy: "on-request" },
+    // B-1 regression: >256 KiB (320 KiB) turn/start sent through real websocketProxy MUST be
+    // observed before forwarding, record approvalPolicy="on-request", and downgrade standalone auto.
+    const largePrompt = "x".repeat(320 * 1024);
+    const largeLine = JSON.stringify({
+      id: 901,
+      method: "turn/start",
+      params: {
+        threadId: thread,
+        approvalPolicy: "on-request",
+        input: [{ type: "text", text: largePrompt }],
+      },
+    });
+    expect(Buffer.byteLength(largeLine)).toBeGreaterThan(256 * 1024);
+    const turnsBeforeLarge = serverTurnStarts;
+    const proxyOut: Buffer[] = [];
+    let closeLargeInput: (() => void) | undefined;
+    await websocketProxy(
+      socketPath,
+      new ReadableStream({
+        start(controller) {
+          closeLargeInput = () => controller.close();
+          controller.enqueue(Buffer.from(`${largeLine}\n`));
+        },
       }),
-      { humanTurn: true },
+      (data) => {
+        proxyOut.push(data);
+        closeLargeInput?.();
+      },
+      (line) => observeCodexHumanTurn(pane, line.toString("utf8")),
     );
-    await Bun.sleep(20);
+    expect(serverTurnStarts).toBe(turnsBeforeLarge + 1);
+    expect(Buffer.concat(proxyOut).toString("utf8")).toContain('"id":901');
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
     const downgraded = (await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation;
     expect(downgraded?.policy).toBe("human_in_the_loop");
     expect(downgraded?.inheritedFromParent).toBeUndefined();
 
+    // B-2 regression: catalog lock contention in websocketProxy beforeSend MUST fail closed
+    // and NEVER forward the turn/start to the backend WebSocket.
+    await patchSession(record.id, {
+      delegation: {
+        policy: "auto",
+        inheritedFromParent: true,
+        spawnedBy: { machine: "mini", sessionId: "f".repeat(32) },
+      },
+    });
+    const blockedLine = JSON.stringify({
+      id: 902,
+      method: "turn/start",
+      params: { threadId: thread, approvalPolicy: "on-request" },
+    });
+    const releaseLock = tryLock(join(catalogRoot(), "sessions.lock"));
+    expect(releaseLock).toBeDefined();
+    let blockedOutputs = 0;
+    const turnsBeforeBlocked = serverTurnStarts;
+    try {
+      await expect(
+        websocketProxy(
+          socketPath,
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(Buffer.from(`${blockedLine}\n`));
+              controller.close();
+            },
+          }),
+          () => {
+            blockedOutputs++;
+          },
+          (line) => observeCodexHumanTurn(pane, line.toString("utf8"), { lockTimeoutMs: 60 }),
+        ),
+      ).rejects.toThrow("lock timed out");
+      expect(blockedOutputs).toBe(0);
+      expect(serverTurnStarts).toBe(turnsBeforeBlocked);
+    } finally {
+      releaseLock?.();
+    }
+
     // Upstream close must emit _kite/backend_closed.
-    activeWs?.close();
+    backendWs?.close();
     for (let i = 0; i < 40 && !events.some((e) => e.method === "_kite/backend_closed"); i++) {
       await Bun.sleep(15);
     }

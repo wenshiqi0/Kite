@@ -1272,6 +1272,22 @@ test("v2 auto policy runs target auto tier without linked worktree while preserv
     }),
   ).rejects.toThrow("mutually exclusive");
 
+  // 11. After human downgrade of a standalone auto session to human_in_the_loop,
+  // ACP submit MUST refuse restoring policy="auto".
+  const downgradedStandalone = f.records.find((row) => row.id === standaloneId);
+  expect(downgradedStandalone?.delegation?.policy).toBe("auto");
+  if (downgradedStandalone?.delegation) {
+    downgradedStandalone.delegation.policy = "human_in_the_loop";
+    delete downgradedStandalone.delegation.inheritedFromParent;
+  }
+  await expect(
+    client.call("_kite/session/submit", {
+      sessionId: standaloneId,
+      prompt: f.prompt,
+      policy: "auto",
+    }),
+  ).rejects.toThrow('cannot escalate to "auto"');
+
   client.close();
 });
 

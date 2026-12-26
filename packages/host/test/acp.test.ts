@@ -977,6 +977,69 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
   expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
   expect(latest().policy).toBe("human_in_the_loop");
   expect(latest().inheritedFromParent).toBeUndefined();
+
+  // Defense-in-depth (B-2): even if sessions.json still holds stale `policy: "auto"`,
+  // explicit live manual state (`tool_permission: "default"` or Codex `"on-request"`)
+  // MUST revoke auto inheritance and block `--policy auto`.
+  writeFileSync(
+    join(shareDir, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      revision: 99,
+      sessions: [
+        {
+          id: standaloneAutoId,
+          provider: "antigravity",
+          title: "Stale auto harness",
+          cwd: f.root,
+          archived: false,
+          reference: {
+            source: "kite:harness",
+            agent: "antigravity",
+            kind: "id",
+            value: standaloneAutoThread,
+          },
+          delegation: {
+            policy: "auto",
+            inheritedFromParent: true,
+            spawnedBy: { machine, sessionId: "9".repeat(32), provider: "codex" },
+          },
+        },
+        {
+          id: codexStandaloneId,
+          provider: "codex",
+          title: "Stale auto Codex",
+          cwd: f.root,
+          pane_id: pane,
+          archived: false,
+          reference: {
+            source: "kite:codex",
+            agent: "codex",
+            kind: "id",
+            value: codexStandaloneThread,
+          },
+          delegation: {
+            policy: "auto",
+            inheritedFromParent: true,
+            spawnedBy: { machine, sessionId: "9".repeat(32), provider: "antigravity" },
+          },
+        },
+      ],
+    }),
+  );
+  // standaloneAutoThread has state.json tool_permission="default"; codexStandaloneThread has on-request override.
+  expect(await spawn({ KITE_SESSION_ID: standaloneAutoId })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  expect((await spawn({ KITE_SESSION_ID: standaloneAutoId }, "--policy", "auto")).error).toContain(
+    "requires a verified local parent",
+  );
+  expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  expect(
+    (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+  ).toContain("requires a verified local parent");
 });
 
 test("ACP defaults to the least loaded eligible peer for a nested child and honors an explicit peer", async () => {

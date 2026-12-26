@@ -637,11 +637,7 @@ interface SpawnContext {
   parentAuto: boolean;
 }
 
-async function inspectParentAutoPermission(caller: SessionRecord): Promise<boolean> {
-  if (caller.delegation?.policy === "strict") return false;
-  if (caller.delegation?.policy === "auto" || caller.delegation?.policy === "isolated_auto") {
-    return true;
-  }
+async function inspectLiveAutoPermission(caller: SessionRecord): Promise<boolean | undefined> {
   if (
     isManagedProvider(caller.provider) &&
     caller.reference?.source === "kite:harness" &&
@@ -675,13 +671,16 @@ async function inspectParentAutoPermission(caller: SessionRecord): Promise<boole
     } catch {
       return false;
     }
-    return false;
+    return undefined;
   }
   if (caller.provider === "codex" && caller.reference?.kind === "id") {
     const threadId = caller.reference.value;
     if (!UUID.test(threadId)) return false;
     const turnOverride = readCodexTurnApprovalPolicy(caller.pane_id, threadId);
     if (turnOverride !== undefined) return turnOverride === "never";
+    if (caller.delegation?.policy === "auto" || caller.delegation?.policy === "isolated_auto") {
+      return true;
+    }
     if (caller.pane_id && existsSync(registryPath(caller.pane_id))) {
       try {
         readRegistry(caller.pane_id);
@@ -697,7 +696,14 @@ async function inspectParentAutoPermission(caller: SessionRecord): Promise<boole
     }
     return codexConfigApprovalPolicy() === "never";
   }
-  return false;
+  return undefined;
+}
+
+async function inspectParentAutoPermission(caller: SessionRecord): Promise<boolean> {
+  if (caller.delegation?.policy === "strict") return false;
+  const live = await inspectLiveAutoPermission(caller);
+  if (live !== undefined) return live;
+  return caller.delegation?.policy === "auto" || caller.delegation?.policy === "isolated_auto";
 }
 
 async function verifiedCaller(managed: string | undefined, codex: string | undefined) {

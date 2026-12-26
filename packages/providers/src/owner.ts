@@ -114,6 +114,7 @@ const SAFE_BACKEND_ERROR_MESSAGES = new Set([
   "Antigravity quota read timed out",
   "invalid Antigravity quota response",
   "unexpected Antigravity quota command",
+  "failed to persist standalone session policy",
 ]);
 function normalizeCwd(cwd: string): string {
   try {
@@ -1910,9 +1911,11 @@ export class Owner {
               settings.approval_mode !== "bypass" &&
               settings.approval_mode !== "auto"
             : false);
-      await reconcileStandaloneDelegationOnHumanTurn({ id: this.info.id }, manualPermission).catch(
-        () => undefined,
-      );
+      try {
+        await reconcileStandaloneDelegationOnHumanTurn({ id: this.info.id }, manualPermission);
+      } catch (error) {
+        throw new Error("failed to persist standalone session policy", { cause: error });
+      }
     }
     if (this.turn) {
       check(p._kiteRequireIdle !== true, "remote session already has an active turn");

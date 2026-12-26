@@ -248,25 +248,30 @@ function applyStandaloneHumanTurnPolicy(record: SessionRecord, manualPermission:
 export async function reconcileStandaloneDelegationOnHumanTurn(
   selector: { id?: string; codexThreadId?: string },
   manualPermission: boolean,
+  timeoutMs?: number,
 ): Promise<boolean> {
   if (selector.id !== undefined && !SESSION_ID.test(selector.id)) return false;
   if (selector.codexThreadId !== undefined && !UUID.test(selector.codexThreadId)) return false;
   if (selector.id === undefined && selector.codexThreadId === undefined) return false;
   const catalogFile = join(home(), ".local/share/kite/sessions.json");
   if (!existsSync(catalogFile)) return false;
-  return locked(join(catalogRoot(), "sessions.lock"), () => {
-    const current = catalogUnlocked();
-    const record = current.sessions.find((row) =>
-      selector.id !== undefined
-        ? row.id === selector.id
-        : !row.archived &&
-          row.provider === "codex" &&
-          row.reference?.kind === "id" &&
-          row.reference.agent === "codex" &&
-          row.reference.value === selector.codexThreadId,
-    );
-    if (!record || !applyStandaloneHumanTurnPolicy(record, manualPermission)) return false;
-    saveCatalogUnlocked(current);
-    return true;
-  });
+  return locked(
+    join(catalogRoot(), "sessions.lock"),
+    () => {
+      const current = catalogUnlocked();
+      const record = current.sessions.find((row) =>
+        selector.id !== undefined
+          ? row.id === selector.id
+          : !row.archived &&
+            row.provider === "codex" &&
+            row.reference?.kind === "id" &&
+            row.reference.agent === "codex" &&
+            row.reference.value === selector.codexThreadId,
+      );
+      if (!record || !applyStandaloneHumanTurnPolicy(record, manualPermission)) return false;
+      saveCatalogUnlocked(current);
+      return true;
+    },
+    timeoutMs,
+  );
 }

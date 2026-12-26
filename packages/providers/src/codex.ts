@@ -697,8 +697,6 @@ export async function noteSessionOpen(pane: string): Promise<void> {
   });
 }
 const CODEX_APPROVAL_POLICIES = new Set(["never", "on-request", "untrusted", "on-failure"]);
-const MAX_OBSERVED_PROXY_LINE = 256 * 1024;
-
 export function codexPermissionPath(threadId: string): string {
   check(UUID.test(threadId), "invalid Codex thread ID");
   return join(privateDir(join(stateDir(), "permissions")), `${threadId}.json`);
@@ -780,90 +778,60 @@ export function codexConfigApprovalPolicy(): string | undefined {
   return undefined;
 }
 
-export function observeCodexProxyLine(
-  pane: string,
+function parseCodexTurnStart(
   line: string,
-  options?: { humanTurn?: boolean },
-): void {
-  if (!line.includes('"turn/start"')) return;
+): { threadId: string; policy: string | undefined } | undefined {
+  if (!line.includes('"turn/start"')) return undefined;
+  let msg: ObjectValue;
   try {
-    const msg = object(parse(line));
-    if (msg.method !== "turn/start") return;
-    const params = optionalObject(msg.params);
-    if (typeof params.threadId !== "string" || !UUID.test(params.threadId)) return;
-    const policy = typeof params.approvalPolicy === "string" ? params.approvalPolicy : undefined;
-    recordCodexTurnApprovalPolicy(pane, params.threadId, policy);
-    if (
-      options?.humanTurn &&
-      (policy === undefined ||
-        policy === "" ||
-        policy === "default" ||
-        CODEX_APPROVAL_POLICIES.has(policy))
-    ) {
-      const explicitManual =
-        policy !== undefined &&
-        policy !== "" &&
-        policy !== "default" &&
-        policy !== "never" &&
-        CODEX_APPROVAL_POLICIES.has(policy);
-      void reconcileStandaloneDelegationOnHumanTurn(
-        { codexThreadId: params.threadId },
-        explicitManual,
-      ).catch(() => {});
-    }
+    msg = object(parse(line));
   } catch {
-    /* never interrupt proxy forwarding on malformed or partial client input */
+    return undefined;
+  }
+  if (msg.method !== "turn/start") return undefined;
+  const params = optionalObject(msg.params);
+  if (typeof params.threadId !== "string" || !UUID.test(params.threadId)) return undefined;
+  const policy = typeof params.approvalPolicy === "string" ? params.approvalPolicy : undefined;
+  return { threadId: params.threadId, policy };
+}
+
+export function observeCodexProxyLine(pane: string, line: string): void {
+  const parsed = parseCodexTurnStart(line);
+  if (!parsed) return;
+  try {
+    recordCodexTurnApprovalPolicy(pane, parsed.threadId, parsed.policy);
+  } catch {
+    /* never interrupt non-UI transport on malformed or partial input */
   }
 }
 
-function observeCodexProxyInput(
+export async function observeCodexHumanTurn(
   pane: string,
-  source: ReadableStream<Uint8Array>,
-): ReadableStream<Uint8Array> {
-  let chunks: Uint8Array[] = [];
-  let pendingBytes = 0;
-  let skipping = false;
-  const flushLine = () => {
-    if (!skipping && pendingBytes > 0) {
-      const line = Buffer.concat(chunks, pendingBytes).toString("utf8");
-      observeCodexProxyLine(pane, line, { humanTurn: true });
-    }
-    chunks = [];
-    pendingBytes = 0;
-    skipping = false;
-  };
-  return source.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        controller.enqueue(chunk);
-        let offset = 0;
-        while (offset < chunk.length) {
-          const nl = chunk.indexOf(10, offset);
-          const end = nl >= 0 ? nl : chunk.length;
-          if (!skipping && end > offset) {
-            const slice = chunk.subarray(offset, end);
-            if (pendingBytes + slice.length <= MAX_OBSERVED_PROXY_LINE) {
-              chunks.push(slice);
-              pendingBytes += slice.length;
-            } else {
-              chunks = [];
-              pendingBytes = 0;
-              skipping = true;
-            }
-          }
-          if (nl >= 0) {
-            flushLine();
-            offset = nl + 1;
-          } else {
-            break;
-          }
-        }
-      },
-      flush() {
-        flushLine();
-      },
-    }),
-  );
+  line: string,
+  options?: { lockTimeoutMs?: number },
+): Promise<void> {
+  const parsed = parseCodexTurnStart(line);
+  if (!parsed) return;
+  const { threadId, policy } = parsed;
+  recordCodexTurnApprovalPolicy(pane, threadId, policy);
+  if (
+    policy === undefined ||
+    policy === "" ||
+    policy === "default" ||
+    CODEX_APPROVAL_POLICIES.has(policy)
+  ) {
+    const explicitManual =
+      policy !== undefined &&
+      policy !== "" &&
+      policy !== "default" &&
+      policy !== "never" &&
+      CODEX_APPROVAL_POLICIES.has(policy);
+    await reconcileStandaloneDelegationOnHumanTurn(
+      { codexThreadId: threadId },
+      explicitManual,
+      options?.lockTimeoutMs,
+    );
+  }
 }
 
 export async function proxy(pane: string): Promise<void> {
@@ -872,7 +840,9 @@ export async function proxy(pane: string): Promise<void> {
     await bridgeSocket(endpoint.socket);
     return;
   }
-  await websocketProxy(endpoint.socket, observeCodexProxyInput(pane, Bun.stdin.stream()));
+  await websocketProxy(endpoint.socket, Bun.stdin.stream(), undefined, (line) =>
+    observeCodexHumanTurn(pane, line.toString("utf8")),
+  );
 }
 
 function hasControlChar(value: string): boolean {

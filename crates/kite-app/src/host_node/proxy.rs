@@ -42,7 +42,7 @@ const HANDSHAKE_HEADER_LIMIT: usize = 8192;
 #[cfg(target_os = "linux")]
 const MAX_REGISTRY_BYTES: u64 = 64 * 1024;
 #[cfg(any(target_os = "linux", test))]
-const MAX_OBSERVED_PROXY_LINE: usize = 256 * 1024;
+const STANDALONE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const INPUT_WAKE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -475,11 +475,12 @@ where
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn reconcile_standalone_delegation_on_human_turn(
+fn reconcile_standalone_delegation_on_human_turn_with_timeout(
     catalog_dir: &Path,
     thread_id: &str,
     manual_permission: bool,
     uid: u32,
+    lock_timeout: Duration,
 ) -> std::result::Result<bool, String> {
     if catalog_dir.as_os_str().is_empty() || !is_lowercase_uuid(thread_id) {
         return Ok(false);
@@ -498,14 +499,14 @@ fn reconcile_standalone_delegation_on_human_turn(
         .mode(0o600)
         .open(&lock_path)
         .map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + lock_timeout;
     loop {
         match lock_file.try_lock() {
             Ok(()) => break,
             Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(format!("failed to lock session catalog: {error}")),
         }
     }
     let raw = fs::read(&sessions_path).map_err(|e| e.to_string())?;
@@ -566,44 +567,45 @@ fn reconcile_standalone_delegation_on_human_turn(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn observe_codex_proxy_line_with<F>(
+fn observe_codex_proxy_line_with_timeout<F>(
     endpoint: &CodexEndpoint,
     line_bytes: &[u8],
     uid: u32,
+    lock_timeout: Duration,
     verify_owner: F,
-) where
+) -> std::result::Result<(), String>
+where
     F: FnOnce() -> std::result::Result<(u32, String), String>,
 {
-    if line_bytes.is_empty() || line_bytes.len() > MAX_OBSERVED_PROXY_LINE {
-        return;
+    if line_bytes.is_empty() {
+        return Ok(());
+    }
+    if line_bytes.len() > FRAME_LIMIT {
+        return Err("line exceeds limit".to_string());
     }
     let Ok(line) = std::str::from_utf8(line_bytes) else {
-        return;
+        return Ok(());
     };
     if !line.contains("\"turn/start\"") {
-        return;
+        return Ok(());
     }
     let Ok(Value::Object(msg)) = serde_json::from_str::<Value>(line) else {
-        return;
+        return Ok(());
     };
     if msg.get("method").and_then(Value::as_str) != Some("turn/start") {
-        return;
+        return Ok(());
     }
     let Some(params) = msg.get("params").and_then(Value::as_object) else {
-        return;
+        return Ok(());
     };
     let Some(thread_id) = params.get("threadId").and_then(Value::as_str) else {
-        return;
+        return Ok(());
     };
     if !is_lowercase_uuid(thread_id) {
-        return;
+        return Ok(());
     }
     let policy = params.get("approvalPolicy").and_then(Value::as_str);
-    if record_codex_turn_approval_policy_with(endpoint, thread_id, policy, uid, verify_owner)
-        .is_err()
-    {
-        return;
-    }
+    record_codex_turn_approval_policy_with(endpoint, thread_id, policy, uid, verify_owner)?;
     let recognized = match policy {
         None | Some("") | Some("default") => true,
         Some(p) => is_supported_approval_policy(p),
@@ -613,17 +615,42 @@ fn observe_codex_proxy_line_with<F>(
             policy,
             Some(p) if is_supported_approval_policy(p) && p != "never"
         );
-        let _ = reconcile_standalone_delegation_on_human_turn(
+        reconcile_standalone_delegation_on_human_turn_with_timeout(
             &endpoint.catalog_dir,
             thread_id,
             explicit_manual,
             uid,
-        );
+            lock_timeout,
+        )?;
     }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn observe_codex_proxy_line_with<F>(
+    endpoint: &CodexEndpoint,
+    line_bytes: &[u8],
+    uid: u32,
+    verify_owner: F,
+) -> std::result::Result<(), String>
+where
+    F: FnOnce() -> std::result::Result<(u32, String), String>,
+{
+    observe_codex_proxy_line_with_timeout(
+        endpoint,
+        line_bytes,
+        uid,
+        STANDALONE_LOCK_TIMEOUT,
+        verify_owner,
+    )
 }
 
 #[cfg(target_os = "linux")]
-fn observe_codex_proxy_line(endpoint: &CodexEndpoint, line_bytes: &[u8], uid: u32) {
+fn observe_codex_proxy_line(
+    endpoint: &CodexEndpoint,
+    line_bytes: &[u8],
+    uid: u32,
+) -> std::result::Result<(), String> {
     observe_codex_proxy_line_with(endpoint, line_bytes, uid, || {
         let fresh = read_codex_registry_with(
             &endpoint.state_dir,
@@ -633,11 +660,17 @@ fn observe_codex_proxy_line(endpoint: &CodexEndpoint, line_bytes: &[u8], uid: u3
             proc_argv,
         )?;
         Ok((fresh.pid, fresh.start_ticks))
-    });
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn observe_codex_proxy_line(_endpoint: &CodexEndpoint, _line_bytes: &[u8], _uid: u32) {}
+fn observe_codex_proxy_line(
+    _endpoint: &CodexEndpoint,
+    _line_bytes: &[u8],
+    _uid: u32,
+) -> std::result::Result<(), String> {
+    Ok(())
+}
 
 fn encode_masked_frame(opcode: u8, payload: &[u8]) -> std::result::Result<Vec<u8>, String> {
     if payload.len() > FRAME_LIMIT {
@@ -1109,7 +1142,16 @@ where
                         if nl > FRAME_LIMIT {
                             return Err(ProxyErr::Backend("line exceeds limit".into()));
                         }
-                        observe_codex_proxy_line(&endpoint, &pending[..nl], uid);
+                        if pending[..nl].windows(12).any(|w| w == b"\"turn/start\"") {
+                            let ep = endpoint.clone();
+                            let line = pending[..nl].to_vec();
+                            tokio::task::spawn_blocking(move || {
+                                observe_codex_proxy_line(&ep, &line, uid)
+                            })
+                            .await
+                            .map_err(|_| ProxyErr::Backend("proxy observation task failed".into()))?
+                            .map_err(ProxyErr::Backend)?;
+                        }
                         send_masked_frame(&send_sock_write, 1, &pending[..nl])
                             .await
                             .map_err(ProxyErr::Backend)?;
@@ -1554,7 +1596,8 @@ mod tests {
         );
         observe_codex_proxy_line_with(&sideband_ep, start_line.as_bytes(), uid, || {
             Ok((4242, "987654".into()))
-        });
+        })
+        .unwrap();
         let perm_file = state_dir.join("permissions").join(format!("{thread}.json"));
         let saved: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
         assert_eq!(saved["protocol"], 1);
@@ -1578,7 +1621,8 @@ mod tests {
         );
         observe_codex_proxy_line_with(&sideband_ep, child_line.as_bytes(), uid, || {
             Ok((4242, "987654".into()))
-        });
+        })
+        .unwrap();
         let catalog_child: Value =
             serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
         assert_eq!(
@@ -1597,7 +1641,8 @@ mod tests {
             format!("{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\"}}}}");
         observe_codex_proxy_line_with(&sideband_ep, default_line.as_bytes(), uid, || {
             Ok((4242, "987654".into()))
-        });
+        })
+        .unwrap();
         let catalog_kept: Value =
             serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
         assert_eq!(catalog_kept["sessions"][0]["delegation"]["policy"], "auto");
@@ -1605,10 +1650,17 @@ mod tests {
             catalog_kept["sessions"][0]["delegation"]["inheritedFromParent"],
             true
         );
-        // Standalone auto IS downgraded to human_in_the_loop (clearing inheritedFromParent) on explicit manual turn.
-        observe_codex_proxy_line_with(&sideband_ep, start_line.as_bytes(), uid, || {
+        // B-1 regression: >256 KiB (320 KiB) turn/start below 2 MiB FRAME_LIMIT MUST still
+        // record approvalPolicy and downgrade standalone auto -> human_in_the_loop.
+        let large_prompt = "x".repeat(320 * 1024);
+        let large_line = format!(
+            "{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\",\"approvalPolicy\":\"on-request\",\"input\":[{{\"type\":\"text\",\"text\":\"{large_prompt}\"}}]}}}}"
+        );
+        assert!(large_line.len() > 256 * 1024 && large_line.len() < FRAME_LIMIT);
+        observe_codex_proxy_line_with(&sideband_ep, large_line.as_bytes(), uid, || {
             Ok((4242, "987654".into()))
-        });
+        })
+        .unwrap();
         let catalog_downgraded: Value =
             serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
         assert_eq!(
@@ -1620,6 +1672,27 @@ mod tests {
                 .get("inheritedFromParent")
                 .is_none()
         );
+        // B-2 regression: catalog lock contention MUST fail closed and return Err.
+        fs::write(&sessions_path, serde_json::to_vec(&auto_catalog).unwrap()).unwrap();
+        let held_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(catalog_dir.join("sessions.lock"))
+            .unwrap();
+        held_lock.try_lock().unwrap();
+        let err = observe_codex_proxy_line_with_timeout(
+            &sideband_ep,
+            start_line.as_bytes(),
+            uid,
+            Duration::from_millis(60),
+            || Ok((4242, "987654".into())),
+        )
+        .unwrap_err();
+        assert!(err.contains("failed to lock session catalog"));
+        drop(held_lock);
 
         // "default" deletes the override file.
         let reset_line = format!(
@@ -1627,21 +1700,74 @@ mod tests {
         );
         observe_codex_proxy_line_with(&sideband_ep, reset_line.as_bytes(), uid, || {
             Ok((4242, "987654".into()))
-        });
+        })
+        .unwrap();
         assert!(!perm_file.exists());
 
         // Empty string "" also deletes an existing override file (parity with TS `!approvalPolicy`).
         observe_codex_proxy_line_with(&sideband_ep, start_line.as_bytes(), uid, || {
             Ok((4242, "987654".into()))
-        });
+        })
+        .unwrap();
         assert!(perm_file.exists());
         let empty_line = format!(
             "{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\",\"approvalPolicy\":\"\"}}}}"
         );
         observe_codex_proxy_line_with(&sideband_ep, empty_line.as_bytes(), uid, || {
             Ok((4242, "987654".into()))
-        });
+        })
+        .unwrap();
         assert!(!perm_file.exists());
+
+        // End-to-end B-2 check on serve_codex_websocket: when observe_codex_proxy_line fails
+        // (e.g. missing/invalid owner or lock failure), turn/start MUST NOT be forwarded to backend.
+        let fail_sock = state_dir.join("codex-fail-closed.sock");
+        let fail_listener = bind_private_socket(&fail_sock);
+        let forwarded_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let forwarded_clone = forwarded_turn.clone();
+        let fail_server = tokio::spawn(async move {
+            let (mut conn, _) = fail_listener.accept().await.unwrap();
+            accept_ws_handshake(&mut conn).await;
+            let mut buf = [0u8; 64];
+            if let Ok(n) = conn.read(&mut buf).await
+                && n > 0
+            {
+                forwarded_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let fail_ep = CodexEndpoint {
+            pane: pane.clone(),
+            socket: fail_sock,
+            pid: 4242,
+            start_ticks: "987654".into(),
+            state_dir: state_dir.clone(),
+            catalog_dir,
+        };
+        let (mut fail_in, fail_server_in) = tokio::io::duplex(4096);
+        let (fail_server_out, mut fail_out) = tokio::io::duplex(4096);
+        let fail_writer = Arc::new(Mutex::new(fail_server_out));
+        let fail_task = tokio::spawn(async move {
+            serve_codex_websocket(fail_server_in, fail_writer, fail_ep, uid, None).await
+        });
+        let fail_payload = format!("{start_line}\n");
+        wire::write(&mut fail_in, wire::INPUT, fail_payload.as_bytes())
+            .await
+            .unwrap();
+        let mut saw_error = false;
+        let mut exit_code = 0i32;
+        while let Some((kind, payload)) = wire::read(&mut fail_out).await.unwrap() {
+            if kind == wire::STDERR {
+                saw_error = true;
+            } else if kind == wire::EXIT {
+                exit_code = i32::from_be_bytes(payload.try_into().unwrap());
+                break;
+            }
+        }
+        fail_task.await.unwrap().unwrap();
+        fail_server.await.unwrap();
+        assert!(saw_error);
+        assert_eq!(exit_code, 1);
+        assert!(!forwarded_turn.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]

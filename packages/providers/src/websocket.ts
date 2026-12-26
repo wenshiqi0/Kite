@@ -4,7 +4,8 @@ import { Readable } from "node:stream";
 import { check } from "@kite/protocol";
 import { type ClientRpcOptions, RpcClient } from "@kite/runtime/rpc";
 
-const LIMIT = 2 * 1024 * 1024;
+export const WEBSOCKET_FRAME_LIMIT = 2 * 1024 * 1024;
+const LIMIT = WEBSOCKET_FRAME_LIMIT;
 class Bytes {
   private pending = Buffer.alloc(0);
   private reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
@@ -190,6 +191,7 @@ export async function websocketProxy(
     new Promise<void>((resolve, reject) => {
       process.stdout.write(data, (error) => (error ? reject(error) : resolve()));
     }),
+  beforeSend?: (line: Buffer) => void | Promise<void>,
 ): Promise<void> {
   const reader = source.getReader();
   const connection = new WebSocketConnection(path);
@@ -203,7 +205,9 @@ export async function websocketProxy(
       let at = pending.indexOf(10);
       while (at >= 0) {
         check(at <= LIMIT, "line exceeds limit");
-        await connection.send(1, Buffer.from(pending.subarray(0, at)));
+        const line = Buffer.from(pending.subarray(0, at));
+        await beforeSend?.(line);
+        await connection.send(1, line);
         pending = pending.subarray(at + 1);
         at = pending.indexOf(10);
       }

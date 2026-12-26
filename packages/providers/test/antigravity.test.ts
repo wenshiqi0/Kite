@@ -3858,6 +3858,26 @@ test("Owner human UI turn reconciles standalone delegation policy while ACP _kit
       policy: "human_in_the_loop",
       spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
     });
+
+    // 5. B-2 regression: persistence failure during human UI downgrade MUST fail closed
+    // and refuse starting the turn rather than silently leaving stale `auto` in sessions.json.
+    writeFileSync(join(shareDir, "sessions.json"), "{corrupt-json");
+    const historyBefore = existsSync(join(root, "history.jsonl"))
+      ? readFileSync(join(root, "history.jsonl"), "utf8")
+      : "";
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        sessionSettings: { tool_permission: "default" },
+        input: [{ type: "text", text: "should-not-start" }],
+      }),
+    ).rejects.toThrow("failed to persist standalone session policy");
+    const historyAfter = existsSync(join(root, "history.jsonl"))
+      ? readFileSync(join(root, "history.jsonl"), "utf8")
+      : "";
+    expect(historyAfter).toBe(historyBefore);
   } finally {
     owner.close();
     if (prevHome === undefined) delete process.env.HOME;
