@@ -53,10 +53,12 @@ import {
   processContext,
   readJson,
   run,
+  type StagedAtomicFile,
   same,
   selfCommand,
   sha256,
   sleep,
+  stageAtomicBytes,
   startTicks,
 } from "@kite/runtime";
 import type { RpcClient } from "@kite/runtime/rpc";
@@ -71,8 +73,9 @@ import {
   catalogRoot,
   catalogUnlocked,
   patchSessionWithRevision,
-  reconcileStandaloneDelegationOnHumanTurn,
+  reconcileStandaloneDelegationTransaction,
   registryKey,
+  type StandaloneSideEffect,
   saveCatalogUnlocked,
   sessionDeleted,
   sessionLock,
@@ -805,6 +808,49 @@ export function observeCodexProxyLine(pane: string, line: string): void {
   }
 }
 
+function stageCodexTurnApprovalPolicy(
+  pane: string,
+  threadId: string,
+  approvalPolicy?: string,
+): StandaloneSideEffect {
+  let staged: StagedAtomicFile | undefined;
+  let clearPath: string | undefined;
+  return {
+    prepare() {
+      if (!UUID.test(threadId)) return;
+      const path = codexPermissionPath(threadId);
+      if (!approvalPolicy || approvalPolicy === "default") {
+        clearPath = path;
+        return;
+      }
+      if (!CODEX_APPROVAL_POLICIES.has(approvalPolicy)) return;
+      const owner = readRegistry(pane);
+      const payload = Buffer.from(
+        JSON.stringify({
+          protocol: 1,
+          pane,
+          pid: owner.pid,
+          start_ticks: owner.start_ticks,
+          thread_id: threadId,
+          approval_policy: approvalPolicy,
+          updated_ms: Date.now(),
+        }),
+      );
+      staged = stageAtomicBytes(path, payload);
+    },
+    commit() {
+      if (staged) {
+        staged.commit();
+      } else if (clearPath) {
+        rmSync(clearPath, { force: true });
+      }
+    },
+    cleanup() {
+      staged?.cleanup();
+    },
+  };
+}
+
 export async function observeCodexHumanTurn(
   pane: string,
   line: string,
@@ -813,29 +859,24 @@ export async function observeCodexHumanTurn(
   const parsed = parseCodexTurnStart(line);
   if (!parsed) return;
   const { threadId, policy } = parsed;
-  // Validate live Codex owner identity before mutating either catalog or per-turn policy.
-  if (policy && policy !== "default" && CODEX_APPROVAL_POLICIES.has(policy)) {
-    readRegistry(pane);
-  }
-  if (
+  const recognized =
     policy === undefined ||
     policy === "" ||
     policy === "default" ||
-    CODEX_APPROVAL_POLICIES.has(policy)
-  ) {
-    const explicitManual =
-      policy !== undefined &&
-      policy !== "" &&
-      policy !== "default" &&
-      policy !== "never" &&
-      CODEX_APPROVAL_POLICIES.has(policy);
-    await reconcileStandaloneDelegationOnHumanTurn(
-      { codexThreadId: threadId },
-      explicitManual,
-      options?.lockTimeoutMs,
-    );
-  }
-  recordCodexTurnApprovalPolicy(pane, threadId, policy);
+    CODEX_APPROVAL_POLICIES.has(policy);
+  if (!recognized) return;
+  const explicitManual =
+    policy !== undefined &&
+    policy !== "" &&
+    policy !== "default" &&
+    policy !== "never" &&
+    CODEX_APPROVAL_POLICIES.has(policy);
+  await reconcileStandaloneDelegationTransaction(
+    { codexThreadId: threadId },
+    explicitManual,
+    stageCodexTurnApprovalPolicy(pane, threadId, policy),
+    options?.lockTimeoutMs,
+  );
 }
 
 export async function proxy(pane: string): Promise<void> {

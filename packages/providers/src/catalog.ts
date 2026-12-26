@@ -1,4 +1,4 @@
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   type Catalog,
@@ -15,7 +15,18 @@ import {
   string,
   UUID,
 } from "@kite/protocol";
-import { atomic, home, locked, privateDir, readJson, same, sha256 } from "@kite/runtime";
+import {
+  atomic,
+  atomicBytes,
+  home,
+  locked,
+  privateDir,
+  readJson,
+  type StagedAtomicFile,
+  same,
+  sha256,
+  stageAtomicBytes,
+} from "@kite/runtime";
 import { codexThread, setCodexArchived } from "./codex-storage";
 import {
   isRuntimeBackend,
@@ -104,7 +115,7 @@ function diskCatalog() {
   }
   return { version: value.version, revision: value.revision, sessions, foreign };
 }
-export function saveCatalogUnlocked(value: Catalog): Catalog {
+function prepareCatalogDisk(value: Catalog): { next: Catalog; bytes: Buffer } {
   const next = {
     ...value,
     revision: value.revision + 1,
@@ -120,8 +131,13 @@ export function saveCatalogUnlocked(value: Catalog): Catalog {
     reserved.add(record.id);
   }
   const disk = { ...next, sessions: [...next.sessions, ...foreign] };
-  check(Buffer.byteLength(JSON.stringify(disk)) <= 1024 * 1024, "session catalog is full");
-  atomic(join(catalogRoot(), "sessions.json"), disk);
+  const bytes = Buffer.from(JSON.stringify(disk));
+  check(bytes.byteLength <= 1024 * 1024, "session catalog is full");
+  return { next, bytes };
+}
+export function saveCatalogUnlocked(value: Catalog): Catalog {
+  const { next, bytes } = prepareCatalogDisk(value);
+  atomicBytes(join(catalogRoot(), "sessions.json"), bytes);
   return next;
 }
 export function catalogUnlocked(): Catalog {
@@ -241,23 +257,41 @@ function applyStandaloneHumanTurnPolicy(record: SessionRecord, manualPermission:
   }
   return false;
 }
+export interface StandaloneSideEffect {
+  prepare(): void;
+  commit(): void;
+  cleanup(): void;
+}
 /**
- * Reconcile a top-level standalone session's delegation policy when a human
- * starts a turn directly from Kite UI (never affects delegated children).
+ * Atomically coordinate a top-level standalone session's catalog policy update
+ * with a provider-specific per-turn permission file under `sessions.lock`, so
+ * neither file can widen permissions if the other fails to persist.
  */
-export async function reconcileStandaloneDelegationOnHumanTurn(
+export async function reconcileStandaloneDelegationTransaction(
   selector: { id?: string; codexThreadId?: string },
   manualPermission: boolean,
+  sideEffect?: StandaloneSideEffect,
   timeoutMs?: number,
 ): Promise<boolean> {
   if (selector.id !== undefined && !SESSION_ID.test(selector.id)) return false;
   if (selector.codexThreadId !== undefined && !UUID.test(selector.codexThreadId)) return false;
   if (selector.id === undefined && selector.codexThreadId === undefined) return false;
   const catalogFile = join(home(), ".local/share/kite/sessions.json");
-  if (!existsSync(catalogFile)) return false;
+  if (!existsSync(catalogFile)) {
+    if (!sideEffect) return false;
+    try {
+      sideEffect.prepare();
+      sideEffect.commit();
+    } finally {
+      sideEffect.cleanup();
+    }
+    return false;
+  }
   return locked(
     join(catalogRoot(), "sessions.lock"),
     () => {
+      const targetPath = join(catalogRoot(), "sessions.json");
+      const previousDiskBytes = existsSync(targetPath) ? readFileSync(targetPath) : undefined;
       const current = catalogUnlocked();
       const record = current.sessions.find((row) =>
         selector.id !== undefined
@@ -268,10 +302,43 @@ export async function reconcileStandaloneDelegationOnHumanTurn(
             row.reference.agent === "codex" &&
             row.reference.value === selector.codexThreadId,
       );
-      if (!record || !applyStandaloneHumanTurnPolicy(record, manualPermission)) return false;
-      saveCatalogUnlocked(current);
-      return true;
+      const changed = Boolean(record && applyStandaloneHumanTurnPolicy(record, manualPermission));
+      let stagedCatalog: StagedAtomicFile | undefined;
+      try {
+        // Stage side effect (e.g. per-turn permission file) before staging/committing catalog.
+        sideEffect?.prepare();
+        if (changed) {
+          const { bytes } = prepareCatalogDisk(current);
+          stagedCatalog = stageAtomicBytes(targetPath, bytes);
+        }
+        stagedCatalog?.commit();
+        sideEffect?.commit();
+        return changed;
+      } catch (error) {
+        if (stagedCatalog?.committed && previousDiskBytes) {
+          try {
+            atomicBytes(targetPath, previousDiskBytes);
+          } catch {
+            /* preserve original error while still under sessions.lock */
+          }
+        }
+        throw error;
+      } finally {
+        stagedCatalog?.cleanup();
+        sideEffect?.cleanup();
+      }
     },
     timeoutMs,
   );
+}
+/**
+ * Reconcile a top-level standalone session's delegation policy when a human
+ * starts a turn directly from Kite UI (never affects delegated children).
+ */
+export async function reconcileStandaloneDelegationOnHumanTurn(
+  selector: { id?: string; codexThreadId?: string },
+  manualPermission: boolean,
+  timeoutMs?: number,
+): Promise<boolean> {
+  return reconcileStandaloneDelegationTransaction(selector, manualPermission, undefined, timeoutMs);
 }

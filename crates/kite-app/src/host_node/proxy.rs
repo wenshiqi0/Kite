@@ -390,39 +390,78 @@ pub(super) fn resolve_endpoint(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
-    let mut nonce = [0u8; 8];
-    openssl::rand::rand_bytes(&mut nonce).map_err(|_| "random generator failed".to_string())?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "invalid target path".to_string())?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| "invalid target parent".to_string())?;
-    let pending = parent.join(format!(
-        "{file_name}.{}.{}.pending",
-        std::process::id(),
-        hex::encode(nonce)
-    ));
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&pending)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&pending, path)?;
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&pending);
-        return Err(error.to_string());
+struct StagedPrivateFile {
+    pending: PathBuf,
+    target: PathBuf,
+    committed: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl StagedPrivateFile {
+    fn stage(target: &Path, bytes: &[u8]) -> std::result::Result<Self, String> {
+        let mut nonce = [0u8; 8];
+        openssl::rand::rand_bytes(&mut nonce).map_err(|_| "random generator failed".to_string())?;
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "invalid target path".to_string())?;
+        let parent = target
+            .parent()
+            .ok_or_else(|| "invalid target parent".to_string())?;
+        let pending = parent.join(format!(
+            "{file_name}.{}.{}.pending",
+            std::process::id(),
+            hex::encode(nonce)
+        ));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&pending)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&pending);
+            return Err(error.to_string());
+        }
+        Ok(Self {
+            pending,
+            target: target.to_path_buf(),
+            committed: false,
+        })
     }
-    Ok(())
+
+    fn commit(&mut self) -> std::result::Result<(), String> {
+        if self.committed {
+            return Ok(());
+        }
+        fs::rename(&self.pending, &self.target).map_err(|e| e.to_string())?;
+        self.committed = true;
+        if let Some(parent) = self.target.parent() {
+            fs::File::open(parent)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for StagedPrivateFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.pending);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
+    let mut staged = StagedPrivateFile::stage(path, bytes)?;
+    staged.commit()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -431,31 +470,46 @@ fn is_supported_approval_policy(policy: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn record_codex_turn_approval_policy_with<F>(
+enum StagedPermissionChange {
+    Write(StagedPrivateFile),
+    Remove(PathBuf),
+    Noop,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl StagedPermissionChange {
+    fn commit(self) -> std::result::Result<(), String> {
+        match self {
+            Self::Write(mut file) => file.commit(),
+            Self::Remove(path) => match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.to_string()),
+            },
+            Self::Noop => Ok(()),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn stage_codex_turn_approval_policy_with<F>(
     endpoint: &CodexEndpoint,
     thread_id: &str,
     approval_policy: Option<&str>,
     uid: u32,
     verify_owner: F,
-) -> std::result::Result<(), String>
+) -> std::result::Result<StagedPermissionChange, String>
 where
     F: FnOnce() -> std::result::Result<(u32, String), String>,
 {
     if !is_lowercase_uuid(thread_id) {
-        return Ok(());
+        return Ok(StagedPermissionChange::Noop);
     }
     let permissions_dir = endpoint.state_dir.join("permissions");
     ensure_private_dir(&permissions_dir, uid)?;
     let path = permissions_dir.join(format!("{thread_id}.json"));
     match approval_policy {
-        None | Some("") | Some("default") => {
-            if let Err(error) = fs::remove_file(&path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(error.to_string());
-            }
-            Ok(())
-        }
+        None | Some("") | Some("default") => Ok(StagedPermissionChange::Remove(path)),
         Some(policy) if is_supported_approval_policy(policy) => {
             let (pid, start_ticks) = verify_owner()?;
             let payload = json!({
@@ -468,54 +522,26 @@ where
                 "updated_ms": now_ms(),
             });
             let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            atomic_write_private(&path, &bytes)
+            Ok(StagedPermissionChange::Write(StagedPrivateFile::stage(
+                &path, &bytes,
+            )?))
         }
-        Some(_) => Ok(()),
+        Some(_) => Ok(StagedPermissionChange::Noop),
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn reconcile_standalone_delegation_on_human_turn_with_timeout(
-    catalog_dir: &Path,
+fn apply_standalone_human_turn_catalog_bytes(
+    raw: &[u8],
     thread_id: &str,
     manual_permission: bool,
-    uid: u32,
-    lock_timeout: Duration,
-) -> std::result::Result<bool, String> {
-    if catalog_dir.as_os_str().is_empty() || !is_lowercase_uuid(thread_id) {
-        return Ok(false);
-    }
-    let sessions_path = catalog_dir.join("sessions.json");
-    if !sessions_path.exists() {
-        return Ok(false);
-    }
-    ensure_private_dir(catalog_dir, uid)?;
-    let lock_path = catalog_dir.join("sessions.lock");
-    let lock_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)
-        .map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + lock_timeout;
-    loop {
-        match lock_file.try_lock() {
-            Ok(()) => break,
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => return Err(format!("failed to lock session catalog: {error}")),
-        }
-    }
-    let raw = fs::read(&sessions_path).map_err(|e| e.to_string())?;
-    let mut catalog: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    let mut catalog: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let Some(root) = catalog.as_object_mut() else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(sessions) = root.get_mut("sessions").and_then(Value::as_array_mut) else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut changed = false;
     for row in sessions.iter_mut() {
@@ -555,15 +581,15 @@ fn reconcile_standalone_delegation_on_human_turn_with_timeout(
         break;
     }
     if !changed {
-        return Ok(false);
+        return Ok(None);
     }
     if let Some(revision) = root.get("revision").and_then(Value::as_u64) {
         root.insert("revision".to_string(), json!(revision + 1));
     }
     root.insert("now_ms".to_string(), json!(now_ms()));
-    let bytes = serde_json::to_vec(&catalog).map_err(|e| e.to_string())?;
-    atomic_write_private(&sessions_path, &bytes)?;
-    Ok(true)
+    serde_json::to_vec(&catalog)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -605,31 +631,79 @@ where
         return Ok(());
     }
     let policy = params.get("approvalPolicy").and_then(Value::as_str);
-    // Validate live Codex owner identity before mutating catalog or per-turn permission state.
-    let verified_owner = match policy {
-        Some(p) if is_supported_approval_policy(p) => Some(verify_owner()?),
-        _ => None,
-    };
     let recognized = match policy {
         None | Some("") | Some("default") => true,
         Some(p) => is_supported_approval_policy(p),
     };
-    if recognized {
-        let explicit_manual = matches!(
-            policy,
-            Some(p) if is_supported_approval_policy(p) && p != "never"
-        );
-        reconcile_standalone_delegation_on_human_turn_with_timeout(
-            &endpoint.catalog_dir,
-            thread_id,
-            explicit_manual,
-            uid,
-            lock_timeout,
-        )?;
+    if !recognized {
+        return Ok(());
     }
-    record_codex_turn_approval_policy_with(endpoint, thread_id, policy, uid, || {
-        verified_owner.ok_or_else(|| "missing verified owner".to_string())
-    })?;
+    let explicit_manual = matches!(
+        policy,
+        Some(p) if is_supported_approval_policy(p) && p != "never"
+    );
+    let sessions_path = if endpoint.catalog_dir.as_os_str().is_empty() {
+        None
+    } else {
+        let p = endpoint.catalog_dir.join("sessions.json");
+        p.exists().then_some(p)
+    };
+    // Hold `sessions.lock` across staging and committing BOTH the catalog and per-turn permission
+    // file so neither file can widen permissions if the other fails.
+    let _catalog_lock = if sessions_path.is_some() {
+        ensure_private_dir(&endpoint.catalog_dir, uid)?;
+        let lock_path = endpoint.catalog_dir.join("sessions.lock");
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + lock_timeout;
+        loop {
+            match lock_file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => return Err(format!("failed to lock session catalog: {error}")),
+            }
+        }
+        Some(lock_file)
+    } else {
+        None
+    };
+    let (previous_raw, next_catalog_bytes) = if let Some(path) = &sessions_path {
+        let raw = fs::read(path).map_err(|e| e.to_string())?;
+        let next = apply_standalone_human_turn_catalog_bytes(&raw, thread_id, explicit_manual)?;
+        (Some(raw), next)
+    } else {
+        (None, None)
+    };
+    // Stage permission file BEFORE staging/committing catalog so permissions dir/write failures
+    // leave `sessions.json` completely untouched.
+    let staged_perm =
+        stage_codex_turn_approval_policy_with(endpoint, thread_id, policy, uid, verify_owner)?;
+    let mut staged_catalog = match (&sessions_path, &next_catalog_bytes) {
+        (Some(path), Some(bytes)) => Some(StagedPrivateFile::stage(path, bytes)?),
+        _ => None,
+    };
+    let commit_result = (|| -> std::result::Result<(), String> {
+        if let Some(catalog) = staged_catalog.as_mut() {
+            catalog.commit()?;
+        }
+        staged_perm.commit()
+    })();
+    if let Err(error) = commit_result {
+        if staged_catalog.as_ref().is_some_and(|c| c.committed)
+            && let (Some(path), Some(raw)) = (&sessions_path, &previous_raw)
+        {
+            let _ = atomic_write_private(path, raw);
+        }
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -1712,6 +1786,74 @@ mod tests {
         let saved_after: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
         assert_eq!(saved_after["approval_policy"], "on-request");
         drop(held_lock);
+
+        // Round 3 B-2 reverse-failure regression (prepare phase): on a standalone `strict`
+        // session, if `permissions` dir cannot be created/used (blocked by a regular file),
+        // observation MUST fail closed and leave `sessions.json` untouched at `strict`.
+        let mut strict_catalog = catalog_downgraded.clone();
+        strict_catalog["revision"] = json!(10);
+        strict_catalog["sessions"][0]["delegation"] = json!({ "policy": "strict" });
+        fs::write(&sessions_path, serde_json::to_vec(&strict_catalog).unwrap()).unwrap();
+        let blocked_state_dir = root.path().join("codex-blocked-perms");
+        make_private_dir(&blocked_state_dir);
+        fs::write(blocked_state_dir.join("permissions"), b"not-a-dir").unwrap();
+        let blocked_ep = CodexEndpoint {
+            pane: pane.clone(),
+            socket: sideband_ep.socket.clone(),
+            pid: 4242,
+            start_ticks: "987654".into(),
+            state_dir: blocked_state_dir,
+            catalog_dir: catalog_dir.clone(),
+        };
+        assert!(
+            observe_codex_proxy_line_with(&blocked_ep, start_line.as_bytes(), uid, || {
+                Ok((4242, "987654".into()))
+            })
+            .is_err()
+        );
+        assert!(
+            observe_codex_proxy_line_with(&blocked_ep, never_line.as_bytes(), uid, || {
+                Ok((4242, "987654".into()))
+            })
+            .is_err()
+        );
+        let strict_unchanged: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(strict_unchanged["revision"], 10);
+        assert_eq!(
+            strict_unchanged["sessions"][0]["delegation"]["policy"],
+            "strict"
+        );
+
+        // Round 3 B-2 reverse-failure regression (commit phase rollback): when target
+        // `permissions/<thread>.json` is a directory so rename fails after catalog commit,
+        // `sessions.json` MUST be rolled back to `strict` before releasing `sessions.lock`.
+        let rollback_state_dir = root.path().join("codex-rollback-perms");
+        make_private_dir(&rollback_state_dir);
+        let rollback_perms_dir = rollback_state_dir.join("permissions");
+        make_private_dir(&rollback_perms_dir);
+        fs::create_dir(rollback_perms_dir.join(format!("{thread}.json"))).unwrap();
+        let rollback_ep = CodexEndpoint {
+            pane: pane.clone(),
+            socket: sideband_ep.socket.clone(),
+            pid: 4242,
+            start_ticks: "987654".into(),
+            state_dir: rollback_state_dir,
+            catalog_dir: catalog_dir.clone(),
+        };
+        assert!(
+            observe_codex_proxy_line_with(&rollback_ep, start_line.as_bytes(), uid, || {
+                Ok((4242, "987654".into()))
+            })
+            .is_err()
+        );
+        let strict_rolled_back: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(strict_rolled_back["revision"], 10);
+        assert_eq!(
+            strict_rolled_back["sessions"][0]["delegation"]["policy"],
+            "strict"
+        );
 
         // "default" deletes the override file.
         let reset_line = format!(

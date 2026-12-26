@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { array, type ObjectValue, object, optionalString, parse } from "@kite/protocol";
 import { ACP_MESSAGE_LIMIT, ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
 import { reconcileStandaloneDelegationOnHumanTurn } from "@kite/providers/catalog";
-import { readCodexTurnApprovalPolicy } from "@kite/providers/codex";
+import { observeCodexHumanTurn, readCodexTurnApprovalPolicy } from "@kite/providers/codex";
 import { lines, startTicks, tryLock } from "@kite/runtime";
 import { serveAcp } from "@kite/runtime/acp";
 import { acpTask, acpToken, probeNativeExecHarness } from "../src/acp";
@@ -1094,6 +1094,65 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
   expect(
     (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
   ).toContain("requires a verified local parent");
+
+  // Round 3 B-2 reverse-failure regression: on a standalone `strict` Codex session with
+  // config.toml `approval_policy = "never"`, if persisting `permissions/` fails (EEXIST),
+  // `observeCodexHumanTurn` MUST fail closed without unlocking `strict`, so subsequent spawn
+  // stays `strict` and cannot inherit `auto` from config.toml.
+  writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "never"\n');
+  writeFileSync(
+    join(shareDir, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      revision: 101,
+      sessions: [
+        {
+          id: codexStandaloneId,
+          provider: "codex",
+          title: "Standalone strict Codex reverse fail",
+          cwd: f.root,
+          pane_id: pane,
+          archived: false,
+          reference: {
+            source: "kite:codex",
+            agent: "codex",
+            kind: "id",
+            value: codexStandaloneThread,
+          },
+          delegation: { policy: "strict" },
+        },
+      ],
+    }),
+  );
+  rmSync(codexPermDir, { recursive: true, force: true });
+  writeFileSync(codexPermDir, "blocking-file");
+  const prevHome4 = process.env.HOME;
+  const prevCodexHome4 = process.env.CODEX_HOME;
+  process.env.HOME = f.root;
+  process.env.CODEX_HOME = codexHome;
+  try {
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: codexStandaloneThread, approvalPolicy: "on-request" },
+        }),
+      ),
+    ).rejects.toThrow();
+  } finally {
+    rmSync(codexPermDir, { force: true });
+    if (prevHome4 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome4;
+    if (prevCodexHome4 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome4;
+  }
+  expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("strict");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  expect(
+    (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+  ).toContain("Strict parent session cannot escalate");
 });
 
 test("ACP defaults to the least loaded eligible peer for a nested child and honors an explicit peer", async () => {

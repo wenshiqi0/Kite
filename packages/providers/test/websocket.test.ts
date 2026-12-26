@@ -527,6 +527,72 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
       releaseLock?.();
     }
 
+    // Round 3 B-2 reverse-failure regression: on a standalone `strict` Codex session (even with
+    // host config.toml `approval_policy = "never"`), if persisting the per-turn permission file
+    // fails (e.g. regular file blocking `permissions` dir), websocketProxy MUST fail closed,
+    // forward 0 turn/start frames, AND keep `sessions.json` at `strict` without unlocking it.
+    writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "never"\n');
+    await patchSession(record.id, { delegation: { policy: "strict" } });
+    const revBeforePermFail = (await catalogRead()).revision;
+    const permDirPath = join(dir, ".local/state/kite/codex/permissions");
+    rmSync(permDirPath, { recursive: true, force: true });
+    writeFileSync(permDirPath, "not-a-directory");
+    const turnsBeforePermFail = serverTurnStarts;
+    try {
+      await expect(
+        websocketProxy(
+          socketPath,
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                Buffer.from(
+                  `${JSON.stringify({
+                    id: 903,
+                    method: "turn/start",
+                    params: { threadId: thread, approvalPolicy: "on-request" },
+                  })}\n`,
+                ),
+              );
+              controller.close();
+            },
+          }),
+          () => {},
+          (line) => observeCodexHumanTurn(pane, line.toString("utf8")),
+        ),
+      ).rejects.toThrow();
+      expect(serverTurnStarts).toBe(turnsBeforePermFail);
+      const afterPermFail = await catalogRead();
+      expect(afterPermFail.revision).toBe(revBeforePermFail);
+      expect(afterPermFail.sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+        "strict",
+      );
+    } finally {
+      rmSync(permDirPath, { force: true });
+    }
+
+    // Also test commit-phase rollback: `permissions/<thread>.json` occupied by a directory causes
+    // rename/commit to fail AFTER catalog staging; sessions.json MUST roll back to `strict`.
+    mkdirSync(join(permDirPath, `${thread}.json`), { recursive: true, mode: 0o700 });
+    const revBeforeRollback = (await catalogRead()).revision;
+    try {
+      await expect(
+        observeCodexHumanTurn(
+          pane,
+          JSON.stringify({
+            method: "turn/start",
+            params: { threadId: thread, approvalPolicy: "on-request" },
+          }),
+        ),
+      ).rejects.toThrow();
+      const afterRollback = await catalogRead();
+      expect(afterRollback.revision).toBe(revBeforeRollback);
+      expect(afterRollback.sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+        "strict",
+      );
+    } finally {
+      rmSync(join(permDirPath, `${thread}.json`), { recursive: true, force: true });
+    }
+
     // Upstream close must emit _kite/backend_closed.
     backendWs?.close();
     for (let i = 0; i < 40 && !events.some((e) => e.method === "_kite/backend_closed"); i++) {

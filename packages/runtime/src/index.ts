@@ -32,10 +32,12 @@ export function privateDir(path: string): string {
   if ((info.mode & 0o7777) !== 0o700) chmodSync(path, 0o700);
   return path;
 }
-export function atomic(path: string, value: unknown): void {
-  atomicBytes(path, Buffer.from(JSON.stringify(value)));
+export interface StagedAtomicFile {
+  readonly committed: boolean;
+  commit(): void;
+  cleanup(): void;
 }
-export function atomicBytes(path: string, data: Uint8Array): void {
+export function stageAtomicBytes(path: string, data: Uint8Array): StagedAtomicFile {
   const tmp = `${path}.${randomUUID()}.pending`;
   const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try {
@@ -45,15 +47,42 @@ export function atomicBytes(path: string, data: Uint8Array): void {
     } finally {
       closeSync(fd);
     }
-    renameSync(tmp, path);
-    const dir = openSync(dirname(path), constants.O_RDONLY);
-    try {
-      fsyncSync(dir);
-    } finally {
-      closeSync(dir);
-    }
-  } finally {
+  } catch (error) {
     if (existsSync(tmp)) unlinkSync(tmp);
+    throw error;
+  }
+  let renamed = false;
+  let cleaned = false;
+  return {
+    get committed() {
+      return renamed;
+    },
+    commit() {
+      if (renamed) return;
+      renameSync(tmp, path);
+      renamed = true;
+      const dir = openSync(dirname(path), constants.O_RDONLY);
+      try {
+        fsyncSync(dir);
+      } finally {
+        closeSync(dir);
+      }
+    },
+    cleanup() {
+      if (!renamed && !cleaned && existsSync(tmp)) unlinkSync(tmp);
+      cleaned = true;
+    },
+  };
+}
+export function atomic(path: string, value: unknown): void {
+  atomicBytes(path, Buffer.from(JSON.stringify(value)));
+}
+export function atomicBytes(path: string, data: Uint8Array): void {
+  const staged = stageAtomicBytes(path, data);
+  try {
+    staged.commit();
+  } finally {
+    staged.cleanup();
   }
 }
 export function readJson(path: string, limit = 1024 * 1024, privateFile = false): Json {
