@@ -3859,6 +3859,19 @@ test("Owner human UI turn reconciles standalone delegation policy while ACP _kit
       spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
     });
 
+    // 4b. B-3 regression: after human downgrade to human_in_the_loop, a stale ACP
+    // `_kiteRequireIdle: true` turn requesting `tool_permission: "turbo"` MUST be rejected.
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "stale-auto-should-fail" }],
+      }),
+    ).rejects.toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
+
     // 5. B-2 regression: persistence failure during human UI downgrade MUST fail closed
     // and refuse starting the turn rather than silently leaving stale `auto` in sessions.json.
     writeFileSync(join(shareDir, "sessions.json"), "{corrupt-json");

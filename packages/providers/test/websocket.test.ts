@@ -900,6 +900,56 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
     ).rejects.toThrow("simulated concurrent create after unlink before sync error");
     expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
 
+    // Round 6 B-3 regression: after human UI downgrades standalone `auto` -> `human_in_the_loop`
+    // + `on-request`, a stale ACP `backend.call("turn/start", { approvalPolicy: "never" })` MUST
+    // re-check `sessions.json` under `sessions.lock -> permissions.lock`, reject before touching
+    // `permissions/<thread>.json`, and forward 0 frames to the Codex backend.
+    await patchSession(record.id, {
+      delegation: {
+        policy: "auto",
+        inheritedFromParent: true,
+        spawnedBy: { machine: "mini", sessionId: "f".repeat(32) },
+      },
+    });
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "on-request" },
+      }),
+    );
+    expect((await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+      "human_in_the_loop",
+    );
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    const turnsBeforeStaleAuto = serverTurnStarts;
+    await expect(
+      backend.call("turn/start", { threadId: thread, approvalPolicy: "never" }),
+    ).rejects.toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
+    expect(serverTurnStarts).toBe(turnsBeforeStaleAuto);
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    expect((await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+      "human_in_the_loop",
+    );
+    // Also verify ACP `never` waits on `sessions.lock` (same lock order as UI proxies).
+    const holdCatalogForAcp = tryLock(join(catalogRoot(), "sessions.lock"));
+    expect(holdCatalogForAcp).toBeDefined();
+    try {
+      expect(() =>
+        observeCodexProxyLine(
+          pane,
+          JSON.stringify({
+            method: "turn/start",
+            params: { threadId: thread, approvalPolicy: "never" },
+          }),
+          { lockTimeoutMs: 60 },
+        ),
+      ).toThrow("lock timed out");
+    } finally {
+      holdCatalogForAcp?.();
+    }
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+
     // Upstream close must emit _kite/backend_closed.
     backendWs?.close();
     for (let i = 0; i < 40 && !events.some((e) => e.method === "_kite/backend_closed"); i++) {

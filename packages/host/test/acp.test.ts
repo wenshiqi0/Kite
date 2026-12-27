@@ -7,6 +7,7 @@ import { ACP_MESSAGE_LIMIT, ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
 import { reconcileStandaloneDelegationOnHumanTurn } from "@kite/providers/catalog";
 import {
   observeCodexHumanTurn,
+  observeCodexProxyLine,
   readCodexTurnApprovalPolicy,
   registryPath,
 } from "@kite/providers/codex";
@@ -1311,6 +1312,79 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
     expect(latest().inheritedFromParent).toBeUndefined();
     expect(
       (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+    ).toContain("requires a verified local parent");
+
+    // Round 6 B-3 end-to-end regression: standalone `auto` Codex session downgraded by UI to
+    // `human_in_the_loop` + `on-request` -> stale ACP `observeCodexProxyLine(..., "never")` MUST
+    // reject without overwriting `on-request`, and subsequent ordinary child AND standalone spawns
+    // MUST stay `human_in_the_loop` and reject `--policy auto`.
+    writeFileSync(
+      join(shareDir, "sessions.json"),
+      JSON.stringify({
+        version: 1,
+        revision: 103,
+        sessions: [
+          {
+            id: codexStandaloneId,
+            provider: "codex",
+            title: "Standalone auto Codex B-3 race",
+            cwd: f.root,
+            pane_id: pane,
+            archived: false,
+            reference: {
+              source: "kite:codex",
+              agent: "codex",
+              kind: "id",
+              value: codexStandaloneThread,
+            },
+            delegation: {
+              policy: "auto",
+              inheritedFromParent: true,
+              spawnedBy: { machine, sessionId: "9".repeat(32), provider: "antigravity" },
+            },
+          },
+        ],
+      }),
+    );
+    process.env.HOME = f.root;
+    process.env.CODEX_HOME = codexHome;
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: codexStandaloneThread, approvalPolicy: "on-request" },
+      }),
+    );
+    expect(() =>
+      observeCodexProxyLine(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: codexStandaloneThread, approvalPolicy: "never" },
+        }),
+      ),
+    ).toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
+    expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBe("on-request");
+    if (prevHome5 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome5;
+    if (prevCodexHome5 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome5;
+    // Ordinary child spawn cannot inherit revoked auto.
+    expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+    expect(latest().policy).toBe("human_in_the_loop");
+    expect(latest().inheritedFromParent).toBeUndefined();
+    expect(
+      (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+    ).toContain("requires a verified local parent");
+    // Standalone spawn also cannot inherit revoked auto.
+    expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--standalone")).toMatchObject({
+      code: 0,
+    });
+    expect(latest().policy).toBe("human_in_the_loop");
+    expect(latest().inheritedFromParent).toBeUndefined();
+    expect(
+      (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--standalone", "--policy", "auto"))
+        .error,
     ).toContain("requires a verified local parent");
   } finally {
     if (prevHome5 === undefined) delete process.env.HOME;

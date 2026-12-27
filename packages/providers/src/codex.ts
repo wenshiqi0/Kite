@@ -75,6 +75,7 @@ import {
   requirePrivateSocket,
 } from "@kite/runtime/socket";
 import {
+  assertAutoDelegationAuthorizedUnlocked,
   catalogRead,
   catalogRoot,
   catalogUnlocked,
@@ -819,9 +820,21 @@ export function recordCodexTurnApprovalPolicy(
   const recognized =
     !approvalPolicy || approvalPolicy === "default" || CODEX_APPROVAL_POLICIES.has(approvalPolicy);
   if (!recognized) return;
-  const release = acquireLockSync(codexPermissionsLock(), options?.lockTimeoutMs);
+  const catalogFile = join(home(), ".local/share/kite/sessions.json");
+  // Strict global lock order: `sessions.lock` -> `permissions.lock`.
+  // When an ACP/non-UI turn requests `never`, re-verify the live catalog under BOTH locks so
+  // a concurrent human UI downgrade cannot be overwritten with a stale `never` override.
+  const releaseCatalogLock =
+    approvalPolicy === "never" && existsSync(catalogFile)
+      ? acquireLockSync(join(catalogRoot(), "sessions.lock"), options?.lockTimeoutMs)
+      : undefined;
+  let releasePermLock: (() => void) | undefined;
   const op = createCodexPermissionOp(pane, threadId, approvalPolicy, options?.syncDir);
   try {
+    releasePermLock = acquireLockSync(codexPermissionsLock(), options?.lockTimeoutMs);
+    if (releaseCatalogLock) {
+      assertAutoDelegationAuthorizedUnlocked({ codexThreadId: threadId });
+    }
     op.stage();
     op.commit();
   } catch (error) {
@@ -829,7 +842,8 @@ export function recordCodexTurnApprovalPolicy(
     throw error;
   } finally {
     op.cleanup();
-    release();
+    releasePermLock?.();
+    releaseCatalogLock?.();
   }
 }
 

@@ -346,6 +346,55 @@ export async function reconcileStandaloneDelegationTransaction(
   );
 }
 /**
+ * Verify under an already-held `sessions.lock` that an existing catalog session
+ * permits automatic execution (`auto` or `isolated_auto`).
+ */
+export function assertAutoDelegationAuthorizedUnlocked(selector: {
+  id?: string;
+  codexThreadId?: string;
+}): void {
+  if (selector.id !== undefined && !SESSION_ID.test(selector.id)) return;
+  if (selector.codexThreadId !== undefined && !UUID.test(selector.codexThreadId)) return;
+  if (selector.id === undefined && selector.codexThreadId === undefined) return;
+  const current = catalogUnlocked();
+  const matches = current.sessions.filter((row) =>
+    selector.id !== undefined
+      ? row.id === selector.id
+      : row.provider === "codex" &&
+        row.reference?.kind === "id" &&
+        row.reference.agent === "codex" &&
+        row.reference.value === selector.codexThreadId,
+  );
+  if (matches.length === 0) return;
+  const active = matches.filter((row) => !row.archived);
+  check(active.length > 0, "remote session is archived");
+  check(
+    active.every((row) => {
+      const basePolicy = row.delegation?.policy ?? "strict";
+      return basePolicy === "auto" || basePolicy === "isolated_auto";
+    }),
+    'session cannot escalate to "auto" policy from a non-automatic delegation',
+  );
+}
+/**
+ * Re-verify against `sessions.json` under `sessions.lock` that an existing
+ * session still permits automatic execution (`auto` or `isolated_auto`).
+ */
+export async function assertAutoDelegationAuthorized(
+  selector: { id?: string; codexThreadId?: string },
+  timeoutMs?: number,
+): Promise<void> {
+  const catalogFile = join(home(), ".local/share/kite/sessions.json");
+  if (!existsSync(catalogFile)) return;
+  await locked(
+    join(catalogRoot(), "sessions.lock"),
+    () => {
+      assertAutoDelegationAuthorizedUnlocked(selector);
+    },
+    timeoutMs,
+  );
+}
+/**
  * Reconcile a top-level standalone session's delegation policy when a human
  * starts a turn directly from Kite UI (never affects delegated children).
  */

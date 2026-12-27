@@ -1228,12 +1228,29 @@ export class AcpControl {
         requested,
         record.provider === "codex",
       );
-      const settings = acpTurnSettings(record.provider, backend.settings, policy);
-      const codexApprovalPolicy =
-        record.provider === "codex" && policy === "auto" ? "never" : undefined;
       check(!signal.aborted, "connection closed before submitting");
       check(!current.cancelRequested, "submission cancelled before delivery");
-      this.verifyRecordWriteCwd(record, cwd);
+      // Re-verify catalog delegation policy right before dispatch so a human UI
+      // downgrade completed while connecting cannot be bypassed by a stale policy.
+      const freshRecord = await this.executableRecord(id);
+      check(!freshRecord.archived, "remote session is archived");
+      const freshBasePolicy = freshRecord.delegation?.policy ?? "strict";
+      const freshPolicy =
+        params.policy === undefined ? freshBasePolicy : delegationPolicy(params.policy);
+      check(
+        freshBasePolicy !== "strict" || (freshPolicy !== "auto" && freshPolicy !== "isolated_auto"),
+        "strict delegated session cannot escalate to automatic permission policy",
+      );
+      check(
+        freshPolicy !== "auto" || freshBasePolicy === "auto" || freshBasePolicy === "isolated_auto",
+        'session cannot escalate to "auto" policy from a non-automatic delegation',
+      );
+      check(freshPolicy === policy, "session delegation policy changed before submission; retry");
+      current.record = freshRecord;
+      this.verifyRecordWriteCwd(freshRecord, cwd);
+      const settings = acpTurnSettings(freshRecord.provider, backend.settings, policy);
+      const codexApprovalPolicy =
+        freshRecord.provider === "codex" && policy === "auto" ? "never" : undefined;
       // Serialize against the actual owner, including clients outside the gateway.
       const ack = object(
         object(
@@ -1241,7 +1258,7 @@ export class AcpControl {
             threadId: backend.thread,
             input,
             ...current.selected,
-            ...(record.provider === "codex" ? {} : { _kiteRequireIdle: true }),
+            ...(freshRecord.provider === "codex" ? {} : { _kiteRequireIdle: true }),
             ...(settings ? { sessionSettings: settings } : {}),
             ...(codexApprovalPolicy ? { approvalPolicy: codexApprovalPolicy } : {}),
           }),

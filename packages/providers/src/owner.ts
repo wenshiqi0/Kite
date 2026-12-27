@@ -44,7 +44,10 @@ import {
   isHarnessStateDirManaged,
   readAntigravityCatalogCache,
 } from "./antigravity-catalog";
-import { reconcileStandaloneDelegationOnHumanTurn } from "./catalog";
+import {
+  assertAutoDelegationAuthorized,
+  reconcileStandaloneDelegationOnHumanTurn,
+} from "./catalog";
 import {
   connectHarness,
   type HarnessInfo,
@@ -115,6 +118,8 @@ const SAFE_BACKEND_ERROR_MESSAGES = new Set([
   "invalid Antigravity quota response",
   "unexpected Antigravity quota command",
   "failed to persist standalone session policy",
+  "remote session is archived",
+  'session cannot escalate to "auto" policy from a non-automatic delegation',
 ]);
 function normalizeCwd(cwd: string): string {
   try {
@@ -1915,6 +1920,16 @@ export class Owner {
         await reconcileStandaloneDelegationOnHumanTurn({ id: this.info.id }, manualPermission);
       } catch (error) {
         throw new Error("failed to persist standalone session policy", { cause: error });
+      }
+    } else if (method === "turn/start" && p._kiteRequireIdle === true) {
+      const requestsAuto =
+        this.info.provider === "antigravity" || this.info.provider === "pi"
+          ? settings.tool_permission === "turbo"
+          : this.info.provider === "ply"
+            ? settings.approval_mode === "bypass" || settings.approval_mode === "auto"
+            : false;
+      if (requestsAuto) {
+        await assertAutoDelegationAuthorized({ id: this.info.id });
       }
     }
     if (this.turn) {

@@ -361,6 +361,7 @@ function controlFixture(
   overrides: {
     discard?: (record: SessionRecord) => Promise<void>;
     failConnect?: () => Error | undefined;
+    onBackendConnect?: (record: SessionRecord) => void | Promise<void>;
     allowRemove?: boolean;
     humanAvailable?: boolean;
   } = {},
@@ -420,6 +421,7 @@ function controlFixture(
       record.archived = true;
     },
     async backend(record, event) {
+      await overrides.onBackendConnect?.(record);
       const connectError = overrides.failConnect?.();
       if (connectError) throw connectError;
       const thread = `thread-${record.id}`;
@@ -1257,7 +1259,66 @@ test("v2 auto policy runs target auto tier without linked worktree while preserv
   ).map(object);
   expect(childOnly.some((row) => row.sessionId === standaloneId)).toBe(false);
 
-  // 10. Reject mutually exclusive parent + spawnedBy.
+  // 10. B-3 regression: if a human UI downgrade completes AFTER submit() initially reads `auto`
+  //     and BEFORE turn/start is dispatched, BOTH default-inherited and explicit `policy: "auto"`
+  //     submissions MUST reject without sending turn/start or keeping stale `auto`.
+  let downgradeDuringConnect = false;
+  const raceFixture = controlFixture({
+    onBackendConnect(rec) {
+      if (downgradeDuringConnect) {
+        downgradeDuringConnect = false;
+        rec.delegation = {
+          policy: "human_in_the_loop",
+          ...(rec.delegation?.spawnedBy ? { spawnedBy: rec.delegation.spawnedBy } : {}),
+        };
+      }
+    },
+  });
+  const raceClient = await raceFixture.client();
+  const raceStandalone = await raceClient.call("session/new", {
+    cwd: raceFixture.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "codex",
+        controlPlaneVersion: 2,
+        delegation: {
+          spawnedBy: parent,
+          policy: "auto",
+          inheritedFromParent: true,
+        },
+      },
+    },
+  });
+  const raceId = string(raceStandalone.sessionId);
+  // (a) Default inherited (policy omitted): downgraded mid-connect -> must reject, 0 runs.
+  downgradeDuringConnect = true;
+  await expect(
+    raceClient.call("_kite/session/submit", { sessionId: raceId, prompt: raceFixture.prompt }),
+  ).rejects.toThrow("session delegation policy changed before submission");
+  expect(raceFixture.runs.has(raceId)).toBe(false);
+  expect(raceFixture.records.find((r) => r.id === raceId)?.delegation?.policy).toBe(
+    "human_in_the_loop",
+  );
+  // (b) Explicit `policy: "auto"`: reset to auto, then downgrade mid-connect -> must reject, 0 runs.
+  const raceRec = raceFixture.records.find((r) => r.id === raceId);
+  if (raceRec) {
+    raceRec.delegation = { policy: "auto", inheritedFromParent: true, spawnedBy: parent };
+  }
+  downgradeDuringConnect = true;
+  await expect(
+    raceClient.call("_kite/session/submit", {
+      sessionId: raceId,
+      policy: "auto",
+      prompt: raceFixture.prompt,
+    }),
+  ).rejects.toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
+  expect(raceFixture.runs.has(raceId)).toBe(false);
+  expect(raceFixture.records.find((r) => r.id === raceId)?.delegation?.policy).toBe(
+    "human_in_the_loop",
+  );
+
+  // 11. Reject mutually exclusive parent + spawnedBy.
   await expect(
     client.call("session/new", {
       cwd: f.root,
