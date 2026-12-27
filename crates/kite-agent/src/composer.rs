@@ -32,6 +32,7 @@ use skills::{Skill, SkillDraft};
 const DEADLINE: Duration = Duration::from_secs(25);
 const MAX_LINE: usize = 2 * 1024 * 1024;
 pub const MAX_FILE: u64 = 25 * 1024 * 1024;
+const MAX_THUMBNAIL: u64 = 96 * 1024;
 pub const BACKEND_PROTOCOL: u64 = 6;
 pub const BACKEND_SOURCE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/host.js"));
 pub const SPEED_SETTING: &str = "service_tier";
@@ -1265,7 +1266,21 @@ pub async fn download_image(ssh: &Session, id: &str) -> Result<Vec<u8>, Error> {
 }
 
 pub async fn download_attachment(ssh: &Session, file: &Attachment) -> Result<Vec<u8>, Error> {
-    if file.id.len() != 32
+    download_file(ssh, file, false).await
+}
+
+/// Only a dedicated thumbnail command may be used for speculative list reads.
+pub async fn download_thumbnail(ssh: &Session, file: &Attachment) -> Result<Vec<u8>, Error> {
+    download_file(ssh, file, true).await
+}
+
+async fn download_file(
+    ssh: &Session,
+    file: &Attachment,
+    thumbnail: bool,
+) -> Result<Vec<u8>, Error> {
+    let generated = thumbnail && file.path == format!("kite-image:{}", file.id);
+    if file.id.len() != if generated { 64 } else { 32 }
         || !file
             .id
             .bytes()
@@ -1274,27 +1289,41 @@ pub async fn download_attachment(ssh: &Session, file: &Attachment) -> Result<Vec
     {
         return Err(Error::Invalid("attachment identity or size"));
     }
-    tokio::time::timeout(Duration::from_secs(60), async {
+    let (action, limit, seconds) = if thumbnail {
+        ("attachment-thumbnail", MAX_THUMBNAIL, 12)
+    } else {
+        ("attachment-read", MAX_FILE, 60)
+    };
+    tokio::time::timeout(Duration::from_secs(seconds), async {
         let mut stream = ssh
             .open_command(&helper_command(&format!(
-                "attachment-read --id {} --name {}",
+                "{action} --id {} --name {}",
                 quote(&file.id),
                 quote(&file.name)
             )))
             .await?;
         stream.shutdown().await?;
         let mut reader = BufReader::new(stream);
-        let header = read_json(&mut reader).await?;
+        let header = read_json(&mut (&mut reader).take(2048)).await?;
         let size = header["size"]
             .as_u64()
-            .filter(|size| *size > 0 && *size <= MAX_FILE)
+            .filter(|size| *size > 0 && *size <= limit)
             .ok_or(Error::Invalid("attachment size"))?;
-        if header["name"] != file.name || file.size != 0 && size != file.size {
+        let source_size = if thumbnail {
+            header["sourceSize"]
+                .as_u64()
+                .filter(|n| header["id"] == file.id && *n > 0 && *n <= MAX_FILE)
+                .ok_or(Error::Invalid("thumbnail source"))?
+        } else {
+            size
+        };
+        if header["name"] != file.name || file.size != 0 && source_size != file.size {
             return Err(Error::Invalid("attachment metadata changed"));
         }
         let mut bytes = Vec::new();
-        reader.take(MAX_FILE + 1).read_to_end(&mut bytes).await?;
+        reader.take(size + 1).read_to_end(&mut bytes).await?;
         if bytes.len() as u64 != size
+            || thumbnail && (!bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"WEBP"))
             || header["sha256"] != hex::encode(openssl::sha::sha256(&bytes))
         {
             return Err(Error::Invalid("attachment download incomplete or changed"));

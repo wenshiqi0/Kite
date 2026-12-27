@@ -482,6 +482,7 @@ struct Connected {
     history_capabilities: history::HistoryCapabilities,
     supports_history_window: bool,
     supports_compact_history: bool,
+    supports_attachment_thumbnail: bool,
     supports_resource_summary: bool,
     supports_catalog_watch: bool,
     supports_workspace_watch: bool,
@@ -1263,6 +1264,7 @@ impl AppCore {
             history_capabilities: history::HistoryCapabilities::from_node(&node),
             supports_history_window: node["historyWindowApi"] == 1,
             supports_compact_history: node["compactHistoryApi"] == 1,
+            supports_attachment_thumbnail: node["attachmentThumbnailApi"] == 1,
             supports_resource_summary: node["resourceSummaryApi"] == 1,
             supports_catalog_watch: node["catalogWatchApi"] == 1,
             supports_workspace_watch: node["workspaceWatchApi"] == 1

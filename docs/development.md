@@ -82,6 +82,10 @@ Run the [testing checks](testing.md) before delivery. GitHub Actions also builds
 
 ## Conversation and input presentation
 
+Android requests [chat thumbnails](../rfcs/0044-attachment-thumbnails.md) from a host advertising `attachmentThumbnailApi=1`. Bun handles still images. For video posters, make `ffmpeg` available on the host service's `PATH` (included in the Docker image). Missing decoders, older hosts and uncached external links show a clickable placeholder. Android downloads originals when opened.
+
+macOS loads original images directly in chat and reuses the cached bytes for the viewer. Videos keep their file entry and load when opened. Desktop clients do not request mobile thumbnails.
+
 The host projection in packages/providers/src/codex.ts installs as host.js through Kite Node. It sends gzip-compressed record batches with source positions; kite-agent keeps message identity independent of transport metadata, and kite-app automatically builds and persists complete conversations. Rust snapshots hold shared immutable messages. CoreSnapshot contains metadata only; conversation_since supplies versioned range edits or an explicit reset. Kotlin maintains a read-only presentation mirror and stable tool groups. Video telemetry carries no message body. Scrolling is a native-only operation and never starts a history SSH request. See [RFC 0013](../rfcs/0013-complete-transcript-and-dark-workspace.md).
 
 `WorkspaceGeometry` budgets portrait desktop, controls, optional trackpad, Chat and composer in device-independent units. `DesktopViewport` remains the single source-to-view coordinate transform. `RemoteInputConnection` preserves IME composition; `RemoteTextBuffer` batches committed text over a fixed 200 ms window and invalidates pending callbacks when a destination closes. Keyboard, pointer and modifier transitions flush committed text in order.

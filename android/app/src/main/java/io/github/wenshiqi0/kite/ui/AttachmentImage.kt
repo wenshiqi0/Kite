@@ -26,6 +26,10 @@ internal fun decodeAttachmentImage(file: File, attachment: AttachmentInfo, maxPi
         val png = renderAttachmentSvg(file.readBytes(), maxPixels.toUInt()) ?: return null
         return BitmapFactory.decodeByteArray(png, 0, png.size)
     }
+    return decodeAttachmentBitmap(file, maxPixels)
+}
+
+internal fun decodeAttachmentBitmap(file: File, maxPixels: Int): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null

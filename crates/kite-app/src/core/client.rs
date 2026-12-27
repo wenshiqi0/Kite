@@ -1597,6 +1597,9 @@ impl ClientCore {
     pub async fn chat_attachment(&self, context: String, id: String) -> Result<Vec<u8>, AppError> {
         self.selected()?.chat_attachment(context, id).await
     }
+    pub async fn chat_thumbnail(&self, context: String, id: String) -> Result<Vec<u8>, AppError> {
+        self.selected()?.chat_thumbnail(context, id).await
+    }
     pub async fn chat_image(&self, context: String, id: String) -> Result<Vec<u8>, AppError> {
         self.selected()?.chat_image(context, id).await
     }
