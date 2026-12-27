@@ -362,6 +362,7 @@ function controlFixture(
     discard?: (record: SessionRecord) => Promise<void>;
     failConnect?: () => Error | undefined;
     onBackendConnect?: (record: SessionRecord) => void | Promise<void>;
+    onList?: () => void | Promise<void>;
     allowRemove?: boolean;
     humanAvailable?: boolean;
   } = {},
@@ -381,7 +382,10 @@ function controlFixture(
     humanAvailable: async () => overrides.humanAvailable ?? true,
     ...(overrides.discard ? { discard: overrides.discard } : {}),
     repository: {
-      list: async () => records,
+      list: async () => {
+        await overrides.onList?.();
+        return records;
+      },
       async create(provider, cwd, title, delegation, selection) {
         if (provider !== "codex" && provider !== "ply" && provider !== "antigravity")
           throw new Error("unexpected provider");
@@ -789,7 +793,10 @@ test("v2 rejects path traversal and attachment escape, permits separate linked w
     input: [{ type: "text", text: `file://${first}/owned%20file.txt` }],
   });
   await submit(two);
-  expect(f.runs.get(two)?.params).toMatchObject({ sessionSettings: { approval_mode: "bypass" } });
+  expect(f.runs.get(two)?.params).toMatchObject({
+    _kiteDelegationPolicy: "isolated_auto",
+    sessionSettings: { approval_mode: "bypass" },
+  });
   await expect(spawn(first)).rejects.toThrow("workspace");
   expect((await client.call("_kite/session/release", { sessionId: one })).released).toBe(false);
   expect(
@@ -797,6 +804,19 @@ test("v2 rejects path traversal and attachment escape, permits separate linked w
   ).toBe("released");
   expect(f.runs.has(two)).toBe(true);
   f.finish(two);
+  // B-4: human_in_the_loop + worktreeIsolated session explicitly submitting isolated_auto
+  // passes _kiteDelegationPolicy: "isolated_auto" alongside sessionSettings.
+  const hitlIsolated = string((await spawn(second, "ply", "human_in_the_loop")).sessionId);
+  await client.call("_kite/session/submit", {
+    sessionId: hitlIsolated,
+    policy: "isolated_auto",
+    prompt: f.prompt,
+  });
+  expect(f.runs.get(hitlIsolated)?.params).toMatchObject({
+    _kiteDelegationPolicy: "isolated_auto",
+    sessionSettings: { approval_mode: "bypass" },
+  });
+  f.finish(hitlIsolated);
   client.close();
 });
 
@@ -983,6 +1003,7 @@ test("v2 auto policy runs target auto tier without linked worktree while preserv
   });
   await client.call("_kite/session/submit", { sessionId: agyId, prompt: f.prompt });
   expect(f.runs.get(agyId)?.params).toMatchObject({
+    _kiteDelegationPolicy: "auto",
     sessionSettings: { tool_permission: "turbo" },
   });
 
@@ -1317,6 +1338,48 @@ test("v2 auto policy runs target auto tier without linked worktree while preserv
   expect(raceFixture.records.find((r) => r.id === raceId)?.delegation?.policy).toBe(
     "human_in_the_loop",
   );
+
+  // 10b. N-1 regression: cancellation arriving DURING the post-connect executableRecord()
+  //      catalog re-check MUST abort BEFORE calling turn/start (0 runs started).
+  let cancelAfterConnect = false;
+  let cancelSessionId = "";
+  let delayedClientRef: Awaited<ReturnType<typeof raceFixture.client>> | undefined;
+  const delayedCancelFixture = controlFixture({
+    onBackendConnect(rec) {
+      if (rec.id === cancelSessionId) cancelAfterConnect = true;
+    },
+    async onList() {
+      if (cancelAfterConnect) {
+        cancelAfterConnect = false;
+        await delayedClientRef?.call("session/cancel", { sessionId: cancelSessionId });
+      }
+    },
+  });
+  const delayedClient = await delayedCancelFixture.client();
+  delayedClientRef = delayedClient;
+  const delayedCreated = await delayedClient.call("session/new", {
+    cwd: delayedCancelFixture.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "antigravity",
+        controlPlaneVersion: 2,
+        delegation: {
+          parent,
+          policy: "auto",
+          inheritedFromParent: true,
+        },
+      },
+    },
+  });
+  cancelSessionId = string(delayedCreated.sessionId);
+  await expect(
+    delayedClient.call("_kite/session/submit", {
+      sessionId: cancelSessionId,
+      prompt: delayedCancelFixture.prompt,
+    }),
+  ).rejects.toThrow("submission cancelled before delivery");
+  expect(delayedCancelFixture.runs.has(cancelSessionId)).toBe(false);
 
   // 11. Reject mutually exclusive parent + spawnedBy.
   await expect(

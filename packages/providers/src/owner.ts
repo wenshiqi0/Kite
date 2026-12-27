@@ -19,6 +19,7 @@ import { currentScopeOomBaseline, readScopeOomKills, type ScopeOomBaseline } fro
 import {
   array,
   check,
+  delegationPolicy,
   type Json,
   json,
   type Model,
@@ -119,6 +120,8 @@ const SAFE_BACKEND_ERROR_MESSAGES = new Set([
   "unexpected Antigravity quota command",
   "failed to persist standalone session policy",
   "remote session is archived",
+  "strict delegated session cannot escalate to automatic permission policy",
+  "a separate linked Git worktree is required",
   'session cannot escalate to "auto" policy from a non-automatic delegation',
 ]);
 function normalizeCwd(cwd: string): string {
@@ -1928,8 +1931,13 @@ export class Owner {
           : this.info.provider === "ply"
             ? settings.approval_mode === "bypass" || settings.approval_mode === "auto"
             : false;
+      const requestedPolicy =
+        p._kiteDelegationPolicy === undefined
+          ? undefined
+          : delegationPolicy(p._kiteDelegationPolicy);
       if (requestsAuto) {
-        await assertAutoDelegationAuthorized({ id: this.info.id });
+        const targetPolicy = requestedPolicy === "isolated_auto" ? "isolated_auto" : "auto";
+        await assertAutoDelegationAuthorized({ id: this.info.id }, targetPolicy);
       }
     }
     if (this.turn) {

@@ -1233,6 +1233,8 @@ export class AcpControl {
       // Re-verify catalog delegation policy right before dispatch so a human UI
       // downgrade completed while connecting cannot be bypassed by a stale policy.
       const freshRecord = await this.executableRecord(id);
+      check(!signal.aborted, "connection closed before submitting");
+      check(!current.cancelRequested, "submission cancelled before delivery");
       check(!freshRecord.archived, "remote session is archived");
       const freshBasePolicy = freshRecord.delegation?.policy ?? "strict";
       const freshPolicy =
@@ -1258,7 +1260,9 @@ export class AcpControl {
             threadId: backend.thread,
             input,
             ...current.selected,
-            ...(freshRecord.provider === "codex" ? {} : { _kiteRequireIdle: true }),
+            ...(freshRecord.provider === "codex"
+              ? {}
+              : { _kiteRequireIdle: true, _kiteDelegationPolicy: policy }),
             ...(settings ? { sessionSettings: settings } : {}),
             ...(codexApprovalPolicy ? { approvalPolicy: codexApprovalPolicy } : {}),
           }),

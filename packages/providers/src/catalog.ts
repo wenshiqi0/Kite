@@ -347,12 +347,15 @@ export async function reconcileStandaloneDelegationTransaction(
 }
 /**
  * Verify under an already-held `sessions.lock` that an existing catalog session
- * permits automatic execution (`auto` or `isolated_auto`).
+ * permits the requested automatic delegation policy (`auto` or `isolated_auto`).
  */
-export function assertAutoDelegationAuthorizedUnlocked(selector: {
-  id?: string;
-  codexThreadId?: string;
-}): void {
+export function assertAutoDelegationAuthorizedUnlocked(
+  selector: {
+    id?: string;
+    codexThreadId?: string;
+  },
+  targetPolicy: "auto" | "isolated_auto" = "auto",
+): void {
   if (selector.id !== undefined && !SESSION_ID.test(selector.id)) return;
   if (selector.codexThreadId !== undefined && !UUID.test(selector.codexThreadId)) return;
   if (selector.id === undefined && selector.codexThreadId === undefined) return;
@@ -368,20 +371,32 @@ export function assertAutoDelegationAuthorizedUnlocked(selector: {
   if (matches.length === 0) return;
   const active = matches.filter((row) => !row.archived);
   check(active.length > 0, "remote session is archived");
-  check(
-    active.every((row) => {
-      const basePolicy = row.delegation?.policy ?? "strict";
-      return basePolicy === "auto" || basePolicy === "isolated_auto";
-    }),
-    'session cannot escalate to "auto" policy from a non-automatic delegation',
-  );
+  for (const row of active) {
+    const basePolicy = row.delegation?.policy ?? "strict";
+    check(
+      basePolicy !== "strict",
+      "strict delegated session cannot escalate to automatic permission policy",
+    );
+    if (targetPolicy === "isolated_auto") {
+      check(
+        row.delegation?.worktreeIsolated === true,
+        "a separate linked Git worktree is required",
+      );
+    } else {
+      check(
+        basePolicy === "auto" || basePolicy === "isolated_auto",
+        'session cannot escalate to "auto" policy from a non-automatic delegation',
+      );
+    }
+  }
 }
 /**
  * Re-verify against `sessions.json` under `sessions.lock` that an existing
- * session still permits automatic execution (`auto` or `isolated_auto`).
+ * session still permits the requested automatic delegation policy.
  */
 export async function assertAutoDelegationAuthorized(
   selector: { id?: string; codexThreadId?: string },
+  targetPolicy: "auto" | "isolated_auto" = "auto",
   timeoutMs?: number,
 ): Promise<void> {
   const catalogFile = join(home(), ".local/share/kite/sessions.json");
@@ -389,7 +404,7 @@ export async function assertAutoDelegationAuthorized(
   await locked(
     join(catalogRoot(), "sessions.lock"),
     () => {
-      assertAutoDelegationAuthorizedUnlocked(selector);
+      assertAutoDelegationAuthorizedUnlocked(selector, targetPolicy);
     },
     timeoutMs,
   );

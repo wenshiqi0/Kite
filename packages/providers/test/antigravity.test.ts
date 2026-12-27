@@ -3860,7 +3860,19 @@ test("Owner human UI turn reconciles standalone delegation policy while ACP _kit
     });
 
     // 4b. B-3 regression: after human downgrade to human_in_the_loop, a stale ACP
-    // `_kiteRequireIdle: true` turn requesting `tool_permission: "turbo"` MUST be rejected.
+    // `_kiteRequireIdle: true` turn requesting `tool_permission: "turbo"` with `auto` (or omitted
+    // `_kiteDelegationPolicy`) MUST be rejected.
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        _kiteDelegationPolicy: "auto",
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "stale-auto-should-fail" }],
+      }),
+    ).rejects.toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
     await expect(
       owner.request("turn/start", {
         threadId,
@@ -3868,9 +3880,81 @@ test("Owner human UI turn reconciles standalone delegation policy while ACP _kit
         effort: "low",
         _kiteRequireIdle: true,
         sessionSettings: { tool_permission: "turbo" },
-        input: [{ type: "text", text: "stale-auto-should-fail" }],
+        input: [{ type: "text", text: "omitted-policy-auto-should-fail" }],
       }),
     ).rejects.toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
+
+    // 4c. B-4 regression: Owner distinguishes `isolated_auto` from ordinary `auto`:
+    // - human_in_the_loop WITHOUT worktreeIsolated rejects `isolated_auto`.
+    // - human_in_the_loop WITH worktreeIsolated ALLOWS explicit `isolated_auto` (`turbo`),
+    //   while still rejecting ordinary `auto`.
+    // - strict (even WITH worktreeIsolated) rejects BOTH `isolated_auto` and `auto`.
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        _kiteDelegationPolicy: "isolated_auto",
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "isolated-without-worktree-should-fail" }],
+      }),
+    ).rejects.toThrow("a separate linked Git worktree is required");
+
+    writeCatalog({
+      policy: "human_in_the_loop",
+      worktreeIsolated: true,
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      _kiteRequireIdle: true,
+      _kiteDelegationPolicy: "isolated_auto",
+      sessionSettings: { tool_permission: "turbo" },
+      input: [{ type: "text", text: "quick" }],
+    });
+    await waitIdle();
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        _kiteDelegationPolicy: "auto",
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "ordinary-auto-still-rejected" }],
+      }),
+    ).rejects.toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
+
+    writeCatalog({
+      policy: "strict",
+      worktreeIsolated: true,
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        _kiteDelegationPolicy: "isolated_auto",
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "strict-isolated-auto-should-fail" }],
+      }),
+    ).rejects.toThrow("strict delegated session cannot escalate to automatic permission policy");
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        _kiteDelegationPolicy: "auto",
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "strict-auto-should-fail" }],
+      }),
+    ).rejects.toThrow("strict delegated session cannot escalate to automatic permission policy");
 
     // 5. B-2 regression: persistence failure during human UI downgrade MUST fail closed
     // and refuse starting the turn rather than silently leaving stale `auto` in sessions.json.
