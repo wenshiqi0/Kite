@@ -42,6 +42,19 @@ test("KITE_SYSTEM_PROMPT covers subtasks, runtime defaults, host/desktop, shared
   expect(KITE_SHARED_MEMORY_PROMPT).toContain("Never record facts derivable");
 });
 
+test("KITE_SYSTEM_PROMPT separates current work from user-approved standalone investigations", () => {
+  expect(KITE_SYSTEM_PROMPT).toContain("Never launch harness-local subagents");
+  expect(KITE_SYSTEM_PROMPT).toMatch(/current task.*spawn child sessions.*summarize/);
+  expect(KITE_SYSTEM_PROMPT).toMatch(/binds the parent.*KITE_SESSION_ID.*CODEX_THREAD_ID/);
+  expect(KITE_SYSTEM_PROMPT).toMatch(/unrelated issue.*impact.*Ask whether.*top-level session/);
+  expect(KITE_SYSTEM_PROMPT).toContain("Do not pursue it here or as a child");
+  expect(KITE_SYSTEM_PROMPT).toMatch(
+    /`standalone: true`.*`--standalone`.*only after user approval/,
+  );
+  expect(KITE_SYSTEM_PROMPT).toMatch(/explicitly requests an independent session.*directly/);
+  expect(KITE_SYSTEM_PROMPT).toMatch(/structured user-question tool.*standalone proposals/);
+});
+
 test("disk changes preserve prompt bytes and warn only at or below 20 GiB on any volume", () => {
   const cwd = "/private/workspace";
   const paths: string[] = [];

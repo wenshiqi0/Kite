@@ -19,6 +19,7 @@ import { currentScopeOomBaseline, readScopeOomKills, type ScopeOomBaseline } fro
 import {
   array,
   check,
+  delegationPolicy,
   type Json,
   json,
   type Model,
@@ -44,6 +45,10 @@ import {
   isHarnessStateDirManaged,
   readAntigravityCatalogCache,
 } from "./antigravity-catalog";
+import {
+  assertAutoDelegationAuthorized,
+  reconcileStandaloneDelegationOnHumanTurn,
+} from "./catalog";
 import {
   connectHarness,
   type HarnessInfo,
@@ -113,6 +118,12 @@ const SAFE_BACKEND_ERROR_MESSAGES = new Set([
   "Antigravity quota read timed out",
   "invalid Antigravity quota response",
   "unexpected Antigravity quota command",
+  "failed to persist standalone session policy",
+  "remote session is archived",
+  "strict delegated session cannot escalate to automatic permission policy",
+  "a separate linked Git worktree is required",
+  "provider has not enabled an isolated automatic permission mode",
+  'session cannot escalate to "auto" policy from a non-automatic delegation',
 ]);
 function normalizeCwd(cwd: string): string {
   try {
@@ -1464,7 +1475,11 @@ export class Owner {
       "event_msg",
     );
   }
-  private async run(first: Queued, turn: string): Promise<void> {
+  private async run(
+    first: Queued,
+    turn: string,
+    isolatedAutoSetting?: readonly [string, string],
+  ): Promise<void> {
     let current = first;
     let bootFailed = false;
     try {
@@ -1490,6 +1505,15 @@ export class Owner {
           liveEfforts.includes(effort) || (!liveEfforts.length && !effort),
           "reasoning effort unavailable",
         );
+        if (isolatedAutoSetting) {
+          const [settingId, autoValue] = isolatedAutoSetting;
+          const liveSetting = this.effectiveSettings.find((entry) => entry.id === settingId);
+          check(
+            liveSetting?.currentValue === autoValue,
+            "provider has not enabled an isolated automatic permission mode",
+          );
+          isolatedAutoSetting = undefined;
+        }
         try {
           this.assertPinnedCwdAvailable();
           await this.adapter.configure?.(settings);
@@ -1898,6 +1922,52 @@ export class Owner {
         inherited
           ? inherited[2]
           : permissionValues(p.sessionSettings, this.effectiveSettings);
+    let isolatedAutoSetting: readonly [string, string] | undefined;
+    if (method === "turn/start" && p._kiteRequireIdle !== true) {
+      const explicitSettings = p.sessionSettings !== undefined;
+      const manualPermission =
+        explicitSettings &&
+        (this.info.provider === "antigravity" || this.info.provider === "pi"
+          ? typeof settings.tool_permission === "string" && settings.tool_permission !== "turbo"
+          : this.info.provider === "ply"
+            ? typeof settings.approval_mode === "string" &&
+              settings.approval_mode !== "bypass" &&
+              settings.approval_mode !== "auto"
+            : false);
+      try {
+        await reconcileStandaloneDelegationOnHumanTurn({ id: this.info.id }, manualPermission);
+      } catch (error) {
+        throw new Error("failed to persist standalone session policy", { cause: error });
+      }
+    } else if (method === "turn/start" && p._kiteRequireIdle === true) {
+      const requestedAuto =
+        this.info.provider === "antigravity" || this.info.provider === "pi"
+          ? settings.tool_permission === "turbo"
+            ? (["tool_permission", "turbo"] as const)
+            : undefined
+          : this.info.provider === "ply"
+            ? settings.approval_mode === "bypass" || settings.approval_mode === "auto"
+              ? (["approval_mode", settings.approval_mode] as const)
+              : undefined
+            : undefined;
+      const requestedPolicy =
+        p._kiteDelegationPolicy === undefined
+          ? undefined
+          : delegationPolicy(p._kiteDelegationPolicy);
+      if (requestedAuto) {
+        const targetPolicy = requestedPolicy === "isolated_auto" ? "isolated_auto" : "auto";
+        await assertAutoDelegationAuthorized({ id: this.info.id }, targetPolicy);
+        if (targetPolicy === "isolated_auto") {
+          const [settingId, autoValue] = requestedAuto;
+          const liveSetting = this.effectiveSettings.find((entry) => entry.id === settingId);
+          check(
+            liveSetting?.currentValue === autoValue,
+            "provider has not enabled an isolated automatic permission mode",
+          );
+          isolatedAutoSetting = requestedAuto;
+        }
+      }
+    }
     if (this.turn) {
       check(p._kiteRequireIdle !== true, "remote session already has an active turn");
       check(!this.cancelled && this.appends < 16, "pending input limit reached");
@@ -1955,7 +2025,7 @@ export class Owner {
     }
     this.notify("turn/started", { turn: { id: turn } });
     queueMicrotask(() => {
-      void this.run([blocks, model, effort, settings], turn);
+      void this.run([blocks, model, effort, settings], turn, isolatedAutoSetting);
     });
     return { turn: { id: turn, status: "inProgress" } };
   }

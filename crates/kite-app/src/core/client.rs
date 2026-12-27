@@ -1910,6 +1910,7 @@ mod tests {
                         session_id: "same-session".into(),
                         provider: Some("codex".into()),
                     }),
+                    spawned_by: None,
                     label: None,
                     role: None,
                     policy: DelegationPolicy::Strict,

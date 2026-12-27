@@ -1,5 +1,14 @@
-import { chmodSync, closeSync, constants, existsSync, openSync, rmSync, unlinkSync } from "node:fs";
-import { basename, isAbsolute, join } from "node:path";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  unlinkSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import {
   admit,
   attachCoreTerminal,
@@ -35,20 +44,28 @@ import {
   UUID,
 } from "@kite/protocol";
 import {
+  acquireLock,
+  acquireLockSync,
   atomic,
+  atomicBytes,
+  atomicBytesIfAbsent,
   entry,
   home,
   locked,
+  lockedSharedSync,
   privateDir,
   processArgv,
   processContext,
   readJson,
   run,
+  type StagedAtomicFile,
   same,
   selfCommand,
   sha256,
   sleep,
+  stageAtomicBytes,
   startTicks,
+  syncDirectory,
 } from "@kite/runtime";
 import type { RpcClient } from "@kite/runtime/rpc";
 import {
@@ -58,11 +75,14 @@ import {
   requirePrivateSocket,
 } from "@kite/runtime/socket";
 import {
+  assertAutoDelegationAuthorizedUnlocked,
   catalogRead,
   catalogRoot,
   catalogUnlocked,
   patchSessionWithRevision,
+  reconcileStandaloneDelegationTransaction,
   registryKey,
+  type StandaloneSideEffect,
   saveCatalogUnlocked,
   sessionDeleted,
   sessionLock,
@@ -687,129 +707,286 @@ export async function noteSessionOpen(pane: string): Promise<void> {
   });
 }
 const CODEX_APPROVAL_POLICIES = new Set(["never", "on-request", "untrusted", "on-failure"]);
-const MAX_OBSERVED_PROXY_LINE = 256 * 1024;
-
+export const codexPermissionsLock = () => join(stateDir(), "permissions.lock");
 export function codexPermissionPath(threadId: string): string {
   check(UUID.test(threadId), "invalid Codex thread ID");
   return join(privateDir(join(stateDir(), "permissions")), `${threadId}.json`);
+}
+
+type PreviousPermState =
+  | { kind: "absent" }
+  | { kind: "non_regular" }
+  | { kind: "file"; bytes: Buffer };
+
+function snapshotPermissionFile(path: string): PreviousPermState {
+  let info: ReturnType<typeof lstatSync>;
+  try {
+    info = lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { kind: "absent" };
+    throw error;
+  }
+  if (!info.isFile()) return { kind: "non_regular" };
+  return { kind: "file", bytes: readFileSync(path) };
+}
+
+function createCodexPermissionOp(
+  pane: string,
+  threadId: string,
+  approvalPolicy: string | undefined,
+  syncDir: (dirPath: string) => void = syncDirectory,
+) {
+  let staged: StagedAtomicFile | undefined;
+  let targetPath: string | undefined;
+  let clearPath: string | undefined;
+  let previous: PreviousPermState | undefined;
+  let removed = false;
+  return {
+    stage() {
+      if (!UUID.test(threadId)) return;
+      const path = codexPermissionPath(threadId);
+      previous = snapshotPermissionFile(path);
+      if (!approvalPolicy || approvalPolicy === "default") {
+        clearPath = path;
+        return;
+      }
+      if (!CODEX_APPROVAL_POLICIES.has(approvalPolicy)) return;
+      const owner = readRegistry(pane);
+      const payload = Buffer.from(
+        JSON.stringify({
+          protocol: 1,
+          pane,
+          pid: owner.pid,
+          start_ticks: owner.start_ticks,
+          thread_id: threadId,
+          approval_policy: approvalPolicy,
+          updated_ms: Date.now(),
+        }),
+      );
+      targetPath = path;
+      staged = stageAtomicBytes(path, payload, syncDir);
+    },
+    commit() {
+      if (staged) {
+        staged.commit();
+      } else if (clearPath) {
+        try {
+          unlinkSync(clearPath);
+          removed = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+          throw error;
+        }
+        syncDir(dirname(clearPath));
+      }
+    },
+    rollback() {
+      if (staged?.matchesTarget() && targetPath) {
+        if (previous?.kind === "file") {
+          try {
+            atomicBytes(targetPath, previous.bytes);
+          } catch {
+            /* rename runs before dir fsync; preserve original error */
+          }
+        } else {
+          try {
+            unlinkSync(targetPath);
+            syncDirectory(dirname(targetPath));
+          } catch {
+            /* preserve original error */
+          }
+        }
+      } else if (removed && clearPath && previous?.kind === "file") {
+        try {
+          atomicBytesIfAbsent(clearPath, previous.bytes);
+        } catch {
+          /* link runs before dir fsync; preserve original error */
+        }
+      }
+    },
+    cleanup() {
+      staged?.cleanup();
+    },
+  };
 }
 
 export function recordCodexTurnApprovalPolicy(
   pane: string,
   threadId: string,
   approvalPolicy?: string,
+  options?: { lockTimeoutMs?: number; syncDir?: (dirPath: string) => void },
 ): void {
   if (!UUID.test(threadId)) return;
-  const path = codexPermissionPath(threadId);
-  if (!approvalPolicy || approvalPolicy === "default") {
-    rmSync(path, { force: true });
-    return;
+  const recognized =
+    !approvalPolicy || approvalPolicy === "default" || CODEX_APPROVAL_POLICIES.has(approvalPolicy);
+  if (!recognized) return;
+  const catalogFile = join(home(), ".local/share/kite/sessions.json");
+  // Strict global lock order: `sessions.lock` -> `permissions.lock`.
+  // When an ACP/non-UI turn requests `never`, re-verify the live catalog under BOTH locks so
+  // a concurrent human UI downgrade cannot be overwritten with a stale `never` override.
+  const releaseCatalogLock =
+    approvalPolicy === "never" && existsSync(catalogFile)
+      ? acquireLockSync(join(catalogRoot(), "sessions.lock"), options?.lockTimeoutMs)
+      : undefined;
+  let releasePermLock: (() => void) | undefined;
+  const op = createCodexPermissionOp(pane, threadId, approvalPolicy, options?.syncDir);
+  try {
+    releasePermLock = acquireLockSync(codexPermissionsLock(), options?.lockTimeoutMs);
+    if (releaseCatalogLock) {
+      assertAutoDelegationAuthorizedUnlocked({ codexThreadId: threadId });
+    }
+    op.stage();
+    op.commit();
+  } catch (error) {
+    op.rollback();
+    throw error;
+  } finally {
+    op.cleanup();
+    releasePermLock?.();
+    releaseCatalogLock?.();
   }
-  if (!CODEX_APPROVAL_POLICIES.has(approvalPolicy)) return;
-  const owner = readRegistry(pane);
-  atomic(path, {
-    protocol: 1,
-    pane,
-    pid: owner.pid,
-    start_ticks: owner.start_ticks,
-    thread_id: threadId,
-    approval_policy: approvalPolicy,
-    updated_ms: Date.now(),
-  });
 }
 
 export function readCodexTurnApprovalPolicy(
   pane: string | null | undefined,
   threadId: string,
+  options?: { lockTimeoutMs?: number },
 ): string | undefined {
   if (!UUID.test(threadId)) return undefined;
-  const path = join(stateDir(), "permissions", `${threadId}.json`);
+  return lockedSharedSync(
+    codexPermissionsLock(),
+    () => {
+      const path = join(stateDir(), "permissions", `${threadId}.json`);
+      if (!existsSync(path)) return undefined;
+      try {
+        const row = object(readJson(path));
+        if (
+          row.protocol !== 1 ||
+          row.thread_id !== threadId ||
+          typeof row.approval_policy !== "string" ||
+          !CODEX_APPROVAL_POLICIES.has(row.approval_policy) ||
+          typeof row.pid !== "number" ||
+          typeof row.start_ticks !== "string"
+        ) {
+          return undefined;
+        }
+        if (pane && existsSync(registryPath(pane))) {
+          const owner = readRegistry(pane);
+          if (owner.pid !== row.pid || owner.start_ticks !== row.start_ticks) return undefined;
+        } else if (startTicks(row.pid) !== row.start_ticks) {
+          return undefined;
+        }
+        return row.approval_policy;
+      } catch {
+        return undefined;
+      }
+    },
+    options?.lockTimeoutMs ?? 5_000,
+  );
+}
+
+export function codexConfigApprovalPolicy(): string | undefined {
+  const path = join(process.env.CODEX_HOME || join(home(), ".codex"), "config.toml");
   if (!existsSync(path)) return undefined;
   try {
-    const row = object(readJson(path));
-    if (
-      row.protocol !== 1 ||
-      row.thread_id !== threadId ||
-      typeof row.approval_policy !== "string" ||
-      !CODEX_APPROVAL_POLICIES.has(row.approval_policy) ||
-      typeof row.pid !== "number" ||
-      typeof row.start_ticks !== "string"
-    ) {
-      return undefined;
+    const content = readFileSync(path, "utf8");
+    if (content.length > 256 * 1024) return undefined;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (trimmed.startsWith("[")) break;
+      const match = /^approval_policy\s*=\s*(?:"([^"\\]+)"|'([^']+)')(?:\s*(?:#.*)?)?$/.exec(
+        trimmed,
+      );
+      if (match) return match[1] ?? match[2];
     }
-    if (pane && existsSync(registryPath(pane))) {
-      const owner = readRegistry(pane);
-      if (owner.pid !== row.pid || owner.start_ticks !== row.start_ticks) return undefined;
-    } else if (startTicks(row.pid) !== row.start_ticks) {
-      return undefined;
-    }
-    return row.approval_policy;
+  } catch {
+    /* fail closed */
+  }
+  return undefined;
+}
+
+function parseCodexTurnStart(
+  line: string,
+): { threadId: string; policy: string | undefined } | undefined {
+  if (!line.includes('"turn/start"')) return undefined;
+  let msg: ObjectValue;
+  try {
+    msg = object(parse(line));
   } catch {
     return undefined;
   }
+  if (msg.method !== "turn/start") return undefined;
+  const params = optionalObject(msg.params);
+  if (typeof params.threadId !== "string" || !UUID.test(params.threadId)) return undefined;
+  const policy = typeof params.approvalPolicy === "string" ? params.approvalPolicy : undefined;
+  return { threadId: params.threadId, policy };
 }
 
-export function observeCodexProxyLine(pane: string, line: string): void {
-  if (!line.includes('"turn/start"')) return;
-  try {
-    const msg = object(parse(line));
-    if (msg.method !== "turn/start") return;
-    const params = optionalObject(msg.params);
-    if (typeof params.threadId !== "string" || !UUID.test(params.threadId)) return;
-    const policy = typeof params.approvalPolicy === "string" ? params.approvalPolicy : undefined;
-    recordCodexTurnApprovalPolicy(pane, params.threadId, policy);
-  } catch {
-    /* never interrupt proxy forwarding on malformed or partial client input */
-  }
-}
-
-function observeCodexProxyInput(
+export function observeCodexProxyLine(
   pane: string,
-  source: ReadableStream<Uint8Array>,
-): ReadableStream<Uint8Array> {
-  let chunks: Uint8Array[] = [];
-  let pendingBytes = 0;
-  let skipping = false;
-  const flushLine = () => {
-    if (!skipping && pendingBytes > 0) {
-      const line = Buffer.concat(chunks, pendingBytes).toString("utf8");
-      observeCodexProxyLine(pane, line);
-    }
-    chunks = [];
-    pendingBytes = 0;
-    skipping = false;
+  line: string,
+  options?: { lockTimeoutMs?: number; syncDir?: (dirPath: string) => void },
+): void {
+  const parsed = parseCodexTurnStart(line);
+  if (!parsed) return;
+  recordCodexTurnApprovalPolicy(pane, parsed.threadId, parsed.policy, options);
+}
+
+function stageCodexTurnApprovalPolicy(
+  pane: string,
+  threadId: string,
+  approvalPolicy?: string,
+  options?: { lockTimeoutMs?: number; syncDir?: (dirPath: string) => void },
+): StandaloneSideEffect {
+  let releasePermLock: (() => void) | undefined;
+  const op = createCodexPermissionOp(pane, threadId, approvalPolicy, options?.syncDir);
+  return {
+    async prepare() {
+      if (!UUID.test(threadId)) return;
+      releasePermLock = await acquireLock(codexPermissionsLock(), options?.lockTimeoutMs);
+      op.stage();
+    },
+    commit() {
+      op.commit();
+    },
+    rollback() {
+      op.rollback();
+    },
+    cleanup() {
+      op.cleanup();
+      releasePermLock?.();
+      releasePermLock = undefined;
+    },
   };
-  return source.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        controller.enqueue(chunk);
-        let offset = 0;
-        while (offset < chunk.length) {
-          const nl = chunk.indexOf(10, offset);
-          const end = nl >= 0 ? nl : chunk.length;
-          if (!skipping && end > offset) {
-            const slice = chunk.subarray(offset, end);
-            if (pendingBytes + slice.length <= MAX_OBSERVED_PROXY_LINE) {
-              chunks.push(slice);
-              pendingBytes += slice.length;
-            } else {
-              chunks = [];
-              pendingBytes = 0;
-              skipping = true;
-            }
-          }
-          if (nl >= 0) {
-            flushLine();
-            offset = nl + 1;
-          } else {
-            break;
-          }
-        }
-      },
-      flush() {
-        flushLine();
-      },
-    }),
+}
+
+export async function observeCodexHumanTurn(
+  pane: string,
+  line: string,
+  options?: { lockTimeoutMs?: number; syncDir?: (dirPath: string) => void },
+): Promise<void> {
+  const parsed = parseCodexTurnStart(line);
+  if (!parsed) return;
+  const { threadId, policy } = parsed;
+  const recognized =
+    policy === undefined ||
+    policy === "" ||
+    policy === "default" ||
+    CODEX_APPROVAL_POLICIES.has(policy);
+  if (!recognized) return;
+  const explicitManual =
+    policy !== undefined &&
+    policy !== "" &&
+    policy !== "default" &&
+    policy !== "never" &&
+    CODEX_APPROVAL_POLICIES.has(policy);
+  await reconcileStandaloneDelegationTransaction(
+    { codexThreadId: threadId },
+    explicitManual,
+    stageCodexTurnApprovalPolicy(pane, threadId, policy, options),
+    options?.lockTimeoutMs,
+    options?.syncDir,
   );
 }
 
@@ -819,7 +996,9 @@ export async function proxy(pane: string): Promise<void> {
     await bridgeSocket(endpoint.socket);
     return;
   }
-  await websocketProxy(endpoint.socket, observeCodexProxyInput(pane, Bun.stdin.stream()));
+  await websocketProxy(endpoint.socket, Bun.stdin.stream(), undefined, (line) =>
+    observeCodexHumanTurn(pane, line.toString("utf8")),
+  );
 }
 
 function hasControlChar(value: string): boolean {

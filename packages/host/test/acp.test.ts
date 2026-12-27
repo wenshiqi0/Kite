@@ -1,10 +1,17 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { array, type ObjectValue, object, optionalString, parse } from "@kite/protocol";
 import { ACP_MESSAGE_LIMIT, ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
-import { lines, startTicks } from "@kite/runtime";
+import { reconcileStandaloneDelegationOnHumanTurn } from "@kite/providers/catalog";
+import {
+  observeCodexHumanTurn,
+  observeCodexProxyLine,
+  readCodexTurnApprovalPolicy,
+  registryPath,
+} from "@kite/providers/codex";
+import { lines, startTicks, tryLock } from "@kite/runtime";
 import { serveAcp } from "@kite/runtime/acp";
 import { acpTask, acpToken, probeNativeExecHarness } from "../src/acp";
 
@@ -307,7 +314,7 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
   };
   const shareDir = join(f.root, ".local/share/kite");
   const harnessDir = (thread: string) => join(f.root, ".local/state/kite/harnesses", thread);
-  mkdirSync(shareDir, { recursive: true });
+  mkdirSync(shareDir, { recursive: true, mode: 0o700 });
   writeFileSync(
     join(shareDir, "sessions.json"),
     JSON.stringify({
@@ -663,7 +670,7 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
   expect(await spawn({ CODEX_THREAD_ID: codexThread })).toMatchObject({ code: 0 });
   expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
 
-  // 11. Standalone & external callers CANNOT escalate to `auto` and NEVER set inheritedFromParent.
+  // 11. External standalone & external parent callers CANNOT escalate to `auto` and NEVER set inheritedFromParent.
   const standaloneEsc = await spawn({}, "--standalone", "--policy", "auto");
   expect(standaloneEsc.code).not.toBe(0);
   expect(standaloneEsc.error).toContain("requires a verified local parent");
@@ -678,6 +685,759 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
   );
   expect(externalEsc.code).not.toBe(0);
   expect(externalEsc.error).toContain("requires a verified local parent");
+
+  // 12. Verified local Kite sessions calling `--standalone` keep top-level topology (no `parent`),
+  // record `spawnedBy` provenance, and retain their verified permission tier without escalating.
+  expect(await spawn({ KITE_SESSION_ID: ids.agyTurbo }, "--standalone")).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({
+    policy: "auto",
+    inheritedFromParent: true,
+    spawnedBy: { machine, sessionId: ids.agyTurbo, provider: "antigravity" },
+  });
+  expect(latest().parent).toBeUndefined();
+
+  expect(
+    await spawn({ KITE_SESSION_ID: ids.agyTurbo }, "--standalone", "--policy", "human_in_the_loop"),
+  ).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({
+    policy: "human_in_the_loop",
+    spawnedBy: { machine, sessionId: ids.agyTurbo, provider: "antigravity" },
+  });
+  expect(latest().parent).toBeUndefined();
+  expect(latest().inheritedFromParent).toBeUndefined();
+
+  expect(await spawn({ KITE_SESSION_ID: ids.agyDefault }, "--standalone")).toMatchObject({
+    code: 0,
+  });
+  expect(latest()).toMatchObject({
+    policy: "human_in_the_loop",
+    spawnedBy: { machine, sessionId: ids.agyDefault, provider: "antigravity" },
+  });
+  expect(latest().parent).toBeUndefined();
+  expect(latest().inheritedFromParent).toBeUndefined();
+  const manualStandaloneEsc = await spawn(
+    { KITE_SESSION_ID: ids.agyDefault },
+    "--standalone",
+    "--policy",
+    "auto",
+  );
+  expect(manualStandaloneEsc.code).not.toBe(0);
+  expect(manualStandaloneEsc.error).toContain("requires a verified local parent");
+
+  expect(await spawn({ KITE_SESSION_ID: ids.strictParent }, "--standalone")).toMatchObject({
+    code: 0,
+  });
+  expect(latest()).toMatchObject({
+    policy: "strict",
+    spawnedBy: { machine, sessionId: ids.strictParent, provider: "antigravity" },
+  });
+  expect(latest().parent).toBeUndefined();
+  expect(
+    (await spawn({ KITE_SESSION_ID: ids.strictParent }, "--standalone", "--policy", "auto")).error,
+  ).toContain("Strict parent session cannot escalate");
+  expect(
+    (
+      await spawn(
+        { KITE_SESSION_ID: ids.strictParent },
+        "--standalone",
+        "--policy",
+        "isolated_auto",
+      )
+    ).error,
+  ).toContain("Strict parent session cannot escalate");
+
+  expect(await spawn({ CODEX_THREAD_ID: codexThread }, "--standalone")).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({
+    policy: "auto",
+    inheritedFromParent: true,
+    spawnedBy: { machine, sessionId: ids.codex, provider: "codex" },
+  });
+  expect(latest().parent).toBeUndefined();
+
+  // Invalid caller session ID with --standalone must still fail closed.
+  expect((await spawn({ KITE_SESSION_ID: "f".repeat(32) }, "--standalone")).error).toContain(
+    "Could not verify the active Kite parent",
+  );
+});
+
+test("Human UI takeover reconciles standalone delegation policy without unlocking delegated children", async () => {
+  const f = fixture();
+  const machine = "human-host";
+  const standaloneStrictId = "1".repeat(32);
+  const standaloneAutoId = "2".repeat(32);
+  const childStrictId = "3".repeat(32);
+  const codexStandaloneId = "4".repeat(32);
+  const standaloneStrictThread = "11111111-2222-3333-4444-555555555555";
+  const standaloneAutoThread = "22222222-2222-3333-4444-555555555555";
+  const childStrictThread = "33333333-2222-3333-4444-555555555555";
+  const codexStandaloneThread = "44444444-2222-3333-4444-555555555555";
+  const shareDir = join(f.root, ".local/share/kite");
+  const harnessDir = (thread: string) => join(f.root, ".local/state/kite/harnesses", thread);
+  mkdirSync(shareDir, { recursive: true, mode: 0o700 });
+  for (const [thread, permission] of [
+    [standaloneStrictThread, "turbo"],
+    [standaloneAutoThread, "default"],
+    [childStrictThread, "turbo"],
+  ] as const) {
+    mkdirSync(harnessDir(thread), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(harnessDir(thread), "state.json"),
+      JSON.stringify({ session_settings: { tool_permission: permission } }),
+      { mode: 0o600 },
+    );
+  }
+  const codexHome = join(f.root, ".codex");
+  mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+  writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "on-request"\n', {
+    mode: 0o600,
+  });
+  const codexPermDir = join(f.root, ".local/state/kite/codex/permissions");
+  mkdirSync(codexPermDir, { recursive: true, mode: 0o700 });
+  const pane = `codex:${codexStandaloneThread}`;
+  const writeCodexPerm = (approvalPolicy: string) =>
+    writeFileSync(
+      join(codexPermDir, `${codexStandaloneThread}.json`),
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        pid: process.pid,
+        start_ticks: startTicks(process.pid),
+        thread_id: codexStandaloneThread,
+        approval_policy: approvalPolicy,
+        updated_ms: Date.now(),
+      }),
+      { mode: 0o600 },
+    );
+  writeFileSync(
+    join(shareDir, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      revision: 1,
+      sessions: [
+        {
+          id: standaloneStrictId,
+          provider: "antigravity",
+          title: "Standalone strict",
+          cwd: f.root,
+          archived: false,
+          reference: {
+            source: "kite:harness",
+            agent: "antigravity",
+            kind: "id",
+            value: standaloneStrictThread,
+          },
+          delegation: { policy: "strict" },
+        },
+        {
+          id: standaloneAutoId,
+          provider: "antigravity",
+          title: "Standalone auto",
+          cwd: f.root,
+          archived: false,
+          reference: {
+            source: "kite:harness",
+            agent: "antigravity",
+            kind: "id",
+            value: standaloneAutoThread,
+          },
+          delegation: {
+            policy: "auto",
+            inheritedFromParent: true,
+            spawnedBy: { machine, sessionId: "9".repeat(32), provider: "codex" },
+          },
+        },
+        {
+          id: childStrictId,
+          provider: "antigravity",
+          title: "Child strict",
+          cwd: f.root,
+          archived: false,
+          reference: {
+            source: "kite:harness",
+            agent: "antigravity",
+            kind: "id",
+            value: childStrictThread,
+          },
+          delegation: {
+            parent: { machine, sessionId: "8".repeat(32), provider: "codex" },
+            policy: "strict",
+          },
+        },
+        {
+          id: codexStandaloneId,
+          provider: "codex",
+          title: "Codex standalone strict",
+          cwd: f.root,
+          pane_id: pane,
+          archived: false,
+          reference: {
+            source: "kite:codex",
+            agent: "codex",
+            kind: "id",
+            value: codexStandaloneThread,
+          },
+          delegation: { policy: "strict" },
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: f.root, KITE_ACP_MACHINE: machine };
+  delete env.CODEX_THREAD_ID;
+  delete env.KITE_SESSION_ID;
+  const spawn = async (extra: NodeJS.ProcessEnv, ...args: string[]) => {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        resolve("packages/host/src/cli.ts"),
+        "acp",
+        "spawn",
+        "--peers",
+        f.peers,
+        "--peer",
+        "mini",
+        "--cwd",
+        f.root,
+        "--provider",
+        "codex",
+        ...args,
+      ],
+      { env: { ...env, ...extra }, stdin: "ignore", stdout: "ignore", stderr: "pipe" },
+    );
+    const [code, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    return { code, error };
+  };
+  const latest = () => object(object(object(f.created.at(-1)?._meta).kite).delegation);
+
+  // Before human takeover, standalone strict stays strict and standalone auto stays auto.
+  expect(await spawn({ KITE_SESSION_ID: standaloneStrictId })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("strict");
+
+  const prevHome = process.env.HOME;
+  const prevCodexHome = process.env.CODEX_HOME;
+  process.env.HOME = f.root;
+  process.env.CODEX_HOME = codexHome;
+  try {
+    // Human sends a UI turn with Turbo on the standalone strict session -> unlocks strict.
+    expect(await reconcileStandaloneDelegationOnHumanTurn({ id: standaloneStrictId }, false)).toBe(
+      true,
+    );
+    // Human downgrades the standalone auto session to default -> clears auto & inheritedFromParent.
+    expect(await reconcileStandaloneDelegationOnHumanTurn({ id: standaloneAutoId }, true)).toBe(
+      true,
+    );
+    // Delegated child strict session is never unlocked by standalone reconciliation.
+    expect(await reconcileStandaloneDelegationOnHumanTurn({ id: childStrictId }, false)).toBe(
+      false,
+    );
+    // Human sends a Codex UI turn with approvalPolicy="never" -> unlocks standalone strict.
+    writeCodexPerm("never");
+    expect(
+      await reconcileStandaloneDelegationOnHumanTurn(
+        { codexThreadId: codexStandaloneThread },
+        false,
+      ),
+    ).toBe(true);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+  }
+
+  // Standalone strict session after human Turbo turn can now inherit `auto`.
+  expect(await spawn({ KITE_SESSION_ID: standaloneStrictId })).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
+
+  // Standalone auto session after human downgrade to default now stays human_in_the_loop and blocks auto.
+  expect(await spawn({ KITE_SESSION_ID: standaloneAutoId })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  expect((await spawn({ KITE_SESSION_ID: standaloneAutoId }, "--policy", "auto")).error).toContain(
+    "requires a verified local parent",
+  );
+
+  // Delegated strict child stays strict.
+  expect(await spawn({ KITE_SESSION_ID: childStrictId })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("strict");
+
+  // Codex standalone strict session after human UI turn with approvalPolicy="never" can now inherit `auto`.
+  expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({ policy: "auto", inheritedFromParent: true });
+
+  // Codex human downgrade back to on-request revokes auto.
+  writeCodexPerm("on-request");
+  const prevHome2 = process.env.HOME;
+  const prevCodexHome2 = process.env.CODEX_HOME;
+  process.env.HOME = f.root;
+  process.env.CODEX_HOME = codexHome;
+  try {
+    expect(
+      await reconcileStandaloneDelegationOnHumanTurn(
+        { codexThreadId: codexStandaloneThread },
+        true,
+      ),
+    ).toBe(false); // already human_in_the_loop
+  } finally {
+    if (prevHome2 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome2;
+    if (prevCodexHome2 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome2;
+  }
+  expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(latest().inheritedFromParent).toBeUndefined();
+
+  // Defense-in-depth (B-2): even if sessions.json still holds stale `policy: "auto"`,
+  // explicit live manual state (`tool_permission: "default"` or Codex `"on-request"`)
+  // MUST revoke auto inheritance and block `--policy auto`.
+  writeFileSync(
+    join(shareDir, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      revision: 99,
+      sessions: [
+        {
+          id: standaloneAutoId,
+          provider: "antigravity",
+          title: "Stale auto harness",
+          cwd: f.root,
+          archived: false,
+          reference: {
+            source: "kite:harness",
+            agent: "antigravity",
+            kind: "id",
+            value: standaloneAutoThread,
+          },
+          delegation: {
+            policy: "auto",
+            inheritedFromParent: true,
+            spawnedBy: { machine, sessionId: "9".repeat(32), provider: "codex" },
+          },
+        },
+        {
+          id: codexStandaloneId,
+          provider: "codex",
+          title: "Stale auto Codex",
+          cwd: f.root,
+          pane_id: pane,
+          archived: false,
+          reference: {
+            source: "kite:codex",
+            agent: "codex",
+            kind: "id",
+            value: codexStandaloneThread,
+          },
+          delegation: {
+            policy: "auto",
+            inheritedFromParent: true,
+            spawnedBy: { machine, sessionId: "9".repeat(32), provider: "antigravity" },
+          },
+        },
+      ],
+    }),
+  );
+  // standaloneAutoThread has state.json tool_permission="default"; codexStandaloneThread has on-request override.
+  expect(await spawn({ KITE_SESSION_ID: standaloneAutoId })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  expect((await spawn({ KITE_SESSION_ID: standaloneAutoId }, "--policy", "auto")).error).toContain(
+    "requires a verified local parent",
+  );
+  expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  expect(
+    (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+  ).toContain("requires a verified local parent");
+
+  // Round 2 B-2 regression: if catalog lock times out while upgrading a human_in_the_loop
+  // standalone Codex session from on-request -> never, per-turn permission MUST stay on-request
+  // and subsequent spawn MUST NOT inherit auto.
+  writeFileSync(
+    join(shareDir, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      revision: 100,
+      sessions: [
+        {
+          id: codexStandaloneId,
+          provider: "codex",
+          title: "Standalone HITL Codex",
+          cwd: f.root,
+          pane_id: pane,
+          archived: false,
+          reference: {
+            source: "kite:codex",
+            agent: "codex",
+            kind: "id",
+            value: codexStandaloneThread,
+          },
+          delegation: { policy: "human_in_the_loop" },
+        },
+      ],
+    }),
+  );
+  writeCodexPerm("on-request");
+  const prevHome3 = process.env.HOME;
+  const prevCodexHome3 = process.env.CODEX_HOME;
+  process.env.HOME = f.root;
+  process.env.CODEX_HOME = codexHome;
+  const holdCatalogLock = tryLock(join(shareDir, "sessions.lock"));
+  expect(holdCatalogLock).toBeDefined();
+  try {
+    await expect(
+      reconcileStandaloneDelegationOnHumanTurn({ codexThreadId: codexStandaloneThread }, false, 60),
+    ).rejects.toThrow("lock timed out");
+    expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBe("on-request");
+  } finally {
+    holdCatalogLock?.();
+    if (prevHome3 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome3;
+    if (prevCodexHome3 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome3;
+  }
+  expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("human_in_the_loop");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  expect(
+    (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+  ).toContain("requires a verified local parent");
+
+  // Round 3 B-2 reverse-failure regression: on a standalone `strict` Codex session with
+  // config.toml `approval_policy = "never"`, if persisting `permissions/` fails (EEXIST),
+  // `observeCodexHumanTurn` MUST fail closed without unlocking `strict`, so subsequent spawn
+  // stays `strict` and cannot inherit `auto` from config.toml.
+  writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "never"\n');
+  writeFileSync(
+    join(shareDir, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      revision: 101,
+      sessions: [
+        {
+          id: codexStandaloneId,
+          provider: "codex",
+          title: "Standalone strict Codex reverse fail",
+          cwd: f.root,
+          pane_id: pane,
+          archived: false,
+          reference: {
+            source: "kite:codex",
+            agent: "codex",
+            kind: "id",
+            value: codexStandaloneThread,
+          },
+          delegation: { policy: "strict" },
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+  rmSync(codexPermDir, { recursive: true, force: true });
+  writeFileSync(codexPermDir, "blocking-file");
+  const prevHome4 = process.env.HOME;
+  const prevCodexHome4 = process.env.CODEX_HOME;
+  process.env.HOME = f.root;
+  process.env.CODEX_HOME = codexHome;
+  try {
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: codexStandaloneThread, approvalPolicy: "on-request" },
+        }),
+      ),
+    ).rejects.toThrow();
+  } finally {
+    rmSync(codexPermDir, { force: true });
+    if (prevHome4 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome4;
+    if (prevCodexHome4 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome4;
+  }
+  expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+  expect(latest().policy).toBe("strict");
+  expect(latest().inheritedFromParent).toBeUndefined();
+  expect(
+    (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+  ).toContain("Strict parent session cannot escalate");
+
+  // Round 4 B-2 post-rename dir-fsync failure regression:
+  // (1) Standalone `human_in_the_loop` session with existing `on-request` perm file: if a `never`
+  //     turn renames the permission file and then parent dir fsync fails, rollback MUST restore
+  //     `on-request` so subsequent spawn stays `human_in_the_loop` and rejects `--policy auto`.
+  writeFileSync(
+    join(shareDir, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      revision: 102,
+      sessions: [
+        {
+          id: codexStandaloneId,
+          provider: "codex",
+          title: "Standalone HITL Codex post-rename fsync fail",
+          cwd: f.root,
+          pane_id: pane,
+          archived: false,
+          reference: {
+            source: "kite:codex",
+            agent: "codex",
+            kind: "id",
+            value: codexStandaloneThread,
+          },
+          delegation: { policy: "human_in_the_loop" },
+        },
+      ],
+    }),
+  );
+  mkdirSync(codexPermDir, { recursive: true, mode: 0o700 });
+  const ownerSock = join(f.root, "codex-r4.sock");
+  const ownerServer = Bun.serve({
+    unix: ownerSock,
+    fetch() {
+      return new Response("ok");
+    },
+  });
+  chmodSync(ownerSock, 0o600);
+  const ownerProc = Bun.spawn(
+    [process.execPath, "-e", "setInterval(() => {}, 1000)", "app-server", `unix://${ownerSock}`],
+    { stdout: "ignore", stderr: "ignore" },
+  );
+  const ownerTicks = startTicks(ownerProc.pid);
+  expect(ownerTicks).toBeTruthy();
+  const prevHome5 = process.env.HOME;
+  const prevCodexHome5 = process.env.CODEX_HOME;
+  process.env.HOME = f.root;
+  process.env.CODEX_HOME = codexHome;
+  let sawNeverBeforeRollback = false;
+  try {
+    writeFileSync(
+      registryPath(pane),
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        pid: ownerProc.pid,
+        start_ticks: ownerTicks,
+        socket: ownerSock,
+        last_open_ms: Date.now(),
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      join(codexPermDir, `${codexStandaloneThread}.json`),
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        pid: ownerProc.pid,
+        start_ticks: ownerTicks,
+        thread_id: codexStandaloneThread,
+        approval_policy: "on-request",
+        updated_ms: Date.now(),
+      }),
+      { mode: 0o600 },
+    );
+    const permFilePath = join(codexPermDir, `${codexStandaloneThread}.json`);
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: codexStandaloneThread, approvalPolicy: "never" },
+        }),
+        {
+          syncDir: (dirPath) => {
+            if (dirPath === codexPermDir) {
+              const raw = JSON.parse(readFileSync(permFilePath, "utf8")) as {
+                approval_policy?: string;
+              };
+              sawNeverBeforeRollback = raw.approval_policy === "never";
+              throw new Error("simulated permissions dir fsync failure");
+            }
+          },
+        },
+      ),
+    ).rejects.toThrow("simulated permissions dir fsync failure");
+    expect(sawNeverBeforeRollback).toBe(true);
+    expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBe("on-request");
+    if (prevHome5 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome5;
+    if (prevCodexHome5 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome5;
+    expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+    expect(latest().policy).toBe("human_in_the_loop");
+    expect(latest().inheritedFromParent).toBeUndefined();
+    expect(
+      (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+    ).toContain("requires a verified local parent");
+
+    // Round 5 B-2 concurrent-delete CAS regression end-to-end:
+    // Host config is manual (`on-request`), session starts with stale `never` per-turn override.
+    // UI submits `on-request`, a concurrent update deletes the override before `syncDir` throws ->
+    // rollback MUST NOT resurrect stale `never`, so subsequent spawn stays `human_in_the_loop`
+    // and rejects `--policy auto`.
+    writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "on-request"\n');
+    writeFileSync(
+      permFilePath,
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        pid: ownerProc.pid,
+        start_ticks: ownerTicks,
+        thread_id: codexStandaloneThread,
+        approval_policy: "never",
+        updated_ms: Date.now(),
+      }),
+    );
+    process.env.HOME = f.root;
+    process.env.CODEX_HOME = codexHome;
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: codexStandaloneThread, approvalPolicy: "on-request" },
+        }),
+        {
+          syncDir: (dirPath) => {
+            if (dirPath === codexPermDir) {
+              rmSync(permFilePath, { force: true });
+              throw new Error("simulated concurrent delete before sync error");
+            }
+          },
+        },
+      ),
+    ).rejects.toThrow("simulated concurrent delete before sync error");
+    expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBeUndefined();
+    if (prevHome5 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome5;
+    if (prevCodexHome5 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome5;
+    expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+    expect(latest().policy).toBe("human_in_the_loop");
+    expect(latest().inheritedFromParent).toBeUndefined();
+    expect(
+      (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+    ).toContain("requires a verified local parent");
+
+    // Round 6 B-3 end-to-end regression: standalone `auto` Codex session downgraded by UI to
+    // `human_in_the_loop` + `on-request` -> stale ACP `observeCodexProxyLine(..., "never")` MUST
+    // reject without overwriting `on-request`, and subsequent ordinary child AND standalone spawns
+    // MUST stay `human_in_the_loop` and reject `--policy auto`.
+    writeFileSync(
+      join(shareDir, "sessions.json"),
+      JSON.stringify({
+        version: 1,
+        revision: 103,
+        sessions: [
+          {
+            id: codexStandaloneId,
+            provider: "codex",
+            title: "Standalone auto Codex B-3 race",
+            cwd: f.root,
+            pane_id: pane,
+            archived: false,
+            reference: {
+              source: "kite:codex",
+              agent: "codex",
+              kind: "id",
+              value: codexStandaloneThread,
+            },
+            delegation: {
+              policy: "auto",
+              inheritedFromParent: true,
+              spawnedBy: { machine, sessionId: "9".repeat(32), provider: "antigravity" },
+            },
+          },
+        ],
+      }),
+    );
+    process.env.HOME = f.root;
+    process.env.CODEX_HOME = codexHome;
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: codexStandaloneThread, approvalPolicy: "on-request" },
+      }),
+    );
+    expect(() =>
+      observeCodexProxyLine(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: codexStandaloneThread, approvalPolicy: "never" },
+        }),
+      ),
+    ).toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
+    expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBe("on-request");
+    if (prevHome5 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome5;
+    if (prevCodexHome5 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome5;
+    // Ordinary child spawn cannot inherit revoked auto.
+    expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+    expect(latest().policy).toBe("human_in_the_loop");
+    expect(latest().inheritedFromParent).toBeUndefined();
+    expect(
+      (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+    ).toContain("requires a verified local parent");
+    // Standalone spawn also cannot inherit revoked auto.
+    expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--standalone")).toMatchObject({
+      code: 0,
+    });
+    expect(latest().policy).toBe("human_in_the_loop");
+    expect(latest().inheritedFromParent).toBeUndefined();
+    expect(
+      (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--standalone", "--policy", "auto"))
+        .error,
+    ).toContain("requires a verified local parent");
+
+    // PR #97 B-1 regression: with global Codex config.toml `approval_policy = "never"`,
+    // after human UI downgrades standalone `auto` -> `human_in_the_loop` + `on-request`,
+    // a subsequent ordinary non-auto ACP turn (passing `approvalPolicy: "on-request"`) MUST
+    // preserve the manual override so NEITHER ordinary child NOR standalone spawn re-inherits `auto`.
+    writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "never"\n', { mode: 0o600 });
+    process.env.HOME = f.root;
+    process.env.CODEX_HOME = codexHome;
+    observeCodexProxyLine(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: codexStandaloneThread, approvalPolicy: "on-request", input: [] },
+      }),
+    );
+    expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBe("on-request");
+    if (prevHome5 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome5;
+    if (prevCodexHome5 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome5;
+    expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+    expect(latest().policy).toBe("human_in_the_loop");
+    expect(latest().inheritedFromParent).toBeUndefined();
+    expect(
+      (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+    ).toContain("requires a verified local parent");
+    expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--standalone")).toMatchObject({
+      code: 0,
+    });
+    expect(latest().policy).toBe("human_in_the_loop");
+    expect(latest().inheritedFromParent).toBeUndefined();
+    expect(
+      (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--standalone", "--policy", "auto"))
+        .error,
+    ).toContain("requires a verified local parent");
+  } finally {
+    if (prevHome5 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome5;
+    if (prevCodexHome5 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome5;
+    ownerServer.stop(true);
+    ownerProc.kill("SIGTERM");
+    await ownerProc.exited;
+  }
 });
 
 test("ACP defaults to the least loaded eligible peer for a nested child and honors an explicit peer", async () => {

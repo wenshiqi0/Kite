@@ -1,4 +1,4 @@
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   type Catalog,
@@ -13,8 +13,20 @@ import {
   type SessionRecord,
   session,
   string,
+  UUID,
 } from "@kite/protocol";
-import { atomic, home, locked, privateDir, readJson, same, sha256 } from "@kite/runtime";
+import {
+  atomic,
+  atomicBytes,
+  home,
+  locked,
+  privateDir,
+  readJson,
+  type StagedAtomicFile,
+  same,
+  sha256,
+  stageAtomicBytes,
+} from "@kite/runtime";
 import { codexThread, setCodexArchived } from "./codex-storage";
 import {
   isRuntimeBackend,
@@ -103,7 +115,7 @@ function diskCatalog() {
   }
   return { version: value.version, revision: value.revision, sessions, foreign };
 }
-export function saveCatalogUnlocked(value: Catalog): Catalog {
+function prepareCatalogDisk(value: Catalog): { next: Catalog; bytes: Buffer } {
   const next = {
     ...value,
     revision: value.revision + 1,
@@ -119,8 +131,13 @@ export function saveCatalogUnlocked(value: Catalog): Catalog {
     reserved.add(record.id);
   }
   const disk = { ...next, sessions: [...next.sessions, ...foreign] };
-  check(Buffer.byteLength(JSON.stringify(disk)) <= 1024 * 1024, "session catalog is full");
-  atomic(join(catalogRoot(), "sessions.json"), disk);
+  const bytes = Buffer.from(JSON.stringify(disk));
+  check(bytes.byteLength <= 1024 * 1024, "session catalog is full");
+  return { next, bytes };
+}
+export function saveCatalogUnlocked(value: Catalog): Catalog {
+  const { next, bytes } = prepareCatalogDisk(value);
+  atomicBytes(join(catalogRoot(), "sessions.json"), bytes);
   return next;
 }
 export function catalogUnlocked(): Catalog {
@@ -224,4 +241,182 @@ export async function patchSession(
   fields: Partial<SessionRecord>,
 ): Promise<SessionRecord> {
   return (await patchSessionWithRevision(id, fields)).record;
+}
+function applyStandaloneHumanTurnPolicy(record: SessionRecord, manualPermission: boolean): boolean {
+  const delegation = record.delegation;
+  if (!delegation || delegation.parent) return false;
+  if (delegation.policy === "strict") {
+    delegation.policy = "human_in_the_loop";
+    delete delegation.inheritedFromParent;
+    return true;
+  }
+  if ((delegation.policy === "auto" || delegation.policy === "isolated_auto") && manualPermission) {
+    delegation.policy = "human_in_the_loop";
+    delete delegation.inheritedFromParent;
+    return true;
+  }
+  return false;
+}
+export interface StandaloneSideEffect {
+  prepare(): void | Promise<void>;
+  commit(): void;
+  rollback?(): void;
+  cleanup(): void;
+}
+/**
+ * Atomically coordinate a top-level standalone session's catalog policy update
+ * with a provider-specific per-turn permission file under `sessions.lock`, so
+ * neither file can widen permissions if the other fails to persist.
+ */
+export async function reconcileStandaloneDelegationTransaction(
+  selector: { id?: string; codexThreadId?: string },
+  manualPermission: boolean,
+  sideEffect?: StandaloneSideEffect,
+  timeoutMs?: number,
+  syncDir?: (dirPath: string) => void,
+): Promise<boolean> {
+  if (selector.id !== undefined && !SESSION_ID.test(selector.id)) return false;
+  if (selector.codexThreadId !== undefined && !UUID.test(selector.codexThreadId)) return false;
+  if (selector.id === undefined && selector.codexThreadId === undefined) return false;
+  const catalogFile = join(home(), ".local/share/kite/sessions.json");
+  if (!existsSync(catalogFile)) {
+    if (!sideEffect) return false;
+    try {
+      await sideEffect.prepare();
+      sideEffect.commit();
+    } catch (error) {
+      try {
+        sideEffect.rollback?.();
+      } catch {
+        /* preserve original error */
+      }
+      throw error;
+    } finally {
+      sideEffect.cleanup();
+    }
+    return false;
+  }
+  return locked(
+    join(catalogRoot(), "sessions.lock"),
+    async () => {
+      const targetPath = join(catalogRoot(), "sessions.json");
+      const previousDiskBytes = existsSync(targetPath) ? readFileSync(targetPath) : undefined;
+      const current = catalogUnlocked();
+      const record = current.sessions.find((row) =>
+        selector.id !== undefined
+          ? row.id === selector.id
+          : !row.archived &&
+            row.provider === "codex" &&
+            row.reference?.kind === "id" &&
+            row.reference.agent === "codex" &&
+            row.reference.value === selector.codexThreadId,
+      );
+      const changed = Boolean(record && applyStandaloneHumanTurnPolicy(record, manualPermission));
+      let stagedCatalog: StagedAtomicFile | undefined;
+      try {
+        // Stage side effect (e.g. per-turn permission file) before staging/committing catalog.
+        await sideEffect?.prepare();
+        if (changed) {
+          const { bytes } = prepareCatalogDisk(current);
+          stagedCatalog = stageAtomicBytes(targetPath, bytes, syncDir);
+        }
+        stagedCatalog?.commit();
+        sideEffect?.commit();
+        return changed;
+      } catch (error) {
+        try {
+          sideEffect?.rollback?.();
+        } catch {
+          /* preserve original error while still under sessions.lock */
+        }
+        if (stagedCatalog?.matchesTarget() && previousDiskBytes) {
+          try {
+            atomicBytes(targetPath, previousDiskBytes);
+          } catch {
+            /* preserve original error while still under sessions.lock */
+          }
+        }
+        throw error;
+      } finally {
+        stagedCatalog?.cleanup();
+        sideEffect?.cleanup();
+      }
+    },
+    timeoutMs,
+  );
+}
+/**
+ * Verify under an already-held `sessions.lock` that an existing catalog session
+ * permits the requested automatic delegation policy (`auto` or `isolated_auto`).
+ */
+export function assertAutoDelegationAuthorizedUnlocked(
+  selector: {
+    id?: string;
+    codexThreadId?: string;
+  },
+  targetPolicy: "auto" | "isolated_auto" = "auto",
+): void {
+  if (selector.id !== undefined && !SESSION_ID.test(selector.id)) return;
+  if (selector.codexThreadId !== undefined && !UUID.test(selector.codexThreadId)) return;
+  if (selector.id === undefined && selector.codexThreadId === undefined) return;
+  const current = catalogUnlocked();
+  const matches = current.sessions.filter((row) =>
+    selector.id !== undefined
+      ? row.id === selector.id
+      : row.provider === "codex" &&
+        row.reference?.kind === "id" &&
+        row.reference.agent === "codex" &&
+        row.reference.value === selector.codexThreadId,
+  );
+  if (matches.length === 0) return;
+  const active = matches.filter((row) => !row.archived);
+  check(active.length > 0, "remote session is archived");
+  for (const row of active) {
+    const basePolicy = row.delegation?.policy ?? "strict";
+    check(
+      basePolicy !== "strict",
+      "strict delegated session cannot escalate to automatic permission policy",
+    );
+    if (targetPolicy === "isolated_auto") {
+      check(
+        row.delegation?.worktreeIsolated === true,
+        "a separate linked Git worktree is required",
+      );
+    } else {
+      check(
+        basePolicy === "auto" || basePolicy === "isolated_auto",
+        'session cannot escalate to "auto" policy from a non-automatic delegation',
+      );
+    }
+  }
+}
+/**
+ * Re-verify against `sessions.json` under `sessions.lock` that an existing
+ * session still permits the requested automatic delegation policy.
+ */
+export async function assertAutoDelegationAuthorized(
+  selector: { id?: string; codexThreadId?: string },
+  targetPolicy: "auto" | "isolated_auto" = "auto",
+  timeoutMs?: number,
+): Promise<void> {
+  const catalogFile = join(home(), ".local/share/kite/sessions.json");
+  if (!existsSync(catalogFile)) return;
+  await locked(
+    join(catalogRoot(), "sessions.lock"),
+    () => {
+      assertAutoDelegationAuthorizedUnlocked(selector, targetPolicy);
+    },
+    timeoutMs,
+  );
+}
+/**
+ * Reconcile a top-level standalone session's delegation policy when a human
+ * starts a turn directly from Kite UI (never affects delegated children).
+ */
+export async function reconcileStandaloneDelegationOnHumanTurn(
+  selector: { id?: string; codexThreadId?: string },
+  manualPermission: boolean,
+  timeoutMs?: number,
+): Promise<boolean> {
+  return reconcileStandaloneDelegationTransaction(selector, manualPermission, undefined, timeoutMs);
 }

@@ -80,6 +80,7 @@ export interface SessionParent {
 }
 export interface SessionDelegation {
   parent?: SessionParent;
+  spawnedBy?: SessionParent;
   label?: string;
   role?: string;
   policy: DelegationPolicy;
@@ -135,9 +136,13 @@ export function sessionParent(value: unknown): SessionParent {
 }
 export function sessionDelegation(value: unknown): SessionDelegation {
   const row = object(value);
+  const parent = row.parent === undefined ? undefined : sessionParent(row.parent);
+  const spawnedBy = row.spawnedBy === undefined ? undefined : sessionParent(row.spawnedBy);
+  check(!(parent && spawnedBy), "delegation parent and spawnedBy are mutually exclusive");
   return {
     policy: delegationPolicy(row.policy),
-    ...(row.parent === undefined ? {} : { parent: sessionParent(row.parent) }),
+    ...(parent === undefined ? {} : { parent }),
+    ...(spawnedBy === undefined ? {} : { spawnedBy }),
     ...(row.label === undefined ? {} : { label: boundedString(row.label, 120) }),
     ...(row.role === undefined ? {} : { role: boundedString(row.role, 64) }),
     ...(row.writeLock === undefined ? {} : { writeLock: boolean(row.writeLock) }),

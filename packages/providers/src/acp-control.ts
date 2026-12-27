@@ -508,14 +508,18 @@ export class AcpControl {
         ? { policy: "strict" as const }
         : sessionDelegation(meta.delegation);
     check(
-      !delegation.inheritedFromParent ||
-        (delegation.policy === "auto" && Boolean(delegation.parent)),
-      "inheritedFromParent requires auto policy with a verified parent",
+      !(delegation.parent && delegation.spawnedBy),
+      "delegation parent and spawnedBy are mutually exclusive",
+    );
+    const provenance = delegation.parent ?? delegation.spawnedBy;
+    check(
+      !delegation.inheritedFromParent || (delegation.policy === "auto" && Boolean(provenance)),
+      "inheritedFromParent requires auto policy with a verified caller",
     );
     check(
       delegation.policy !== "auto" ||
-        (delegation.inheritedFromParent === true && Boolean(delegation.parent)),
-      'policy "auto" requires inheritedFromParent with a verified parent',
+        (delegation.inheritedFromParent === true && Boolean(provenance)),
+      'policy "auto" requires inheritedFromParent with a verified caller',
     );
     const title =
       delegation.label ?? (meta.title === undefined ? "" : boundedString(meta.title, 512));
@@ -670,6 +674,9 @@ export class AcpControl {
                 ...(row.delegation
                   ? {
                       parent: json(row.delegation.parent ?? null),
+                      ...(row.delegation.spawnedBy
+                        ? { spawnedBy: json(row.delegation.spawnedBy) }
+                        : {}),
                       label: row.delegation.label,
                       role: row.delegation.role,
                       policy: row.delegation.policy,
@@ -689,8 +696,15 @@ export class AcpControl {
     return { sessions, ...(end < rows.length ? { nextCursor: String(end) } : {}) };
   }
 
+  private tracksClientInteraction(turn: Turn): boolean {
+    return (
+      turn.policy === "human_in_the_loop" ||
+      (turn.policy === "auto" && !turn.record.delegation?.parent)
+    );
+  }
+
   private updateInteraction(turn: Turn): void {
-    if (turn.policy === "human_in_the_loop") {
+    if (this.tracksClientInteraction(turn)) {
       // A child contributes only its waiting state to session-facts.
       // Only the control plane carries forms and approval details.
       const p = this.pending(turn);
@@ -873,7 +887,10 @@ export class AcpControl {
       this.updateInteraction(turn);
       return;
     }
-    if (turn.policy === "human_in_the_loop" && (approval || question)) {
+    if (
+      (turn.policy === "human_in_the_loop" && (approval || question)) ||
+      (turn.policy === "auto" && !turn.record.delegation?.parent && question)
+    ) {
       const pending: DelegatedInteraction = {
         kind: approval ? "approval" : "question",
         id: tailText(String(id), 128),
@@ -1104,7 +1121,7 @@ export class AcpControl {
       this.turns.delete(turn.record.id);
       turn.backend?.close();
       try {
-        if (turn.policy === "human_in_the_loop")
+        if (this.tracksClientInteraction(turn))
           writeDelegatedInteraction(turn.record, undefined, this.directory());
       } finally {
         turn.unlock();
@@ -1211,12 +1228,31 @@ export class AcpControl {
         requested,
         record.provider === "codex",
       );
-      const settings = acpTurnSettings(record.provider, backend.settings, policy);
-      const codexApprovalPolicy =
-        record.provider === "codex" && policy === "auto" ? "never" : undefined;
       check(!signal.aborted, "connection closed before submitting");
       check(!current.cancelRequested, "submission cancelled before delivery");
-      this.verifyRecordWriteCwd(record, cwd);
+      // Re-verify catalog delegation policy right before dispatch so a human UI
+      // downgrade completed while connecting cannot be bypassed by a stale policy.
+      const freshRecord = await this.executableRecord(id);
+      check(!signal.aborted, "connection closed before submitting");
+      check(!current.cancelRequested, "submission cancelled before delivery");
+      check(!freshRecord.archived, "remote session is archived");
+      const freshBasePolicy = freshRecord.delegation?.policy ?? "strict";
+      const freshPolicy =
+        params.policy === undefined ? freshBasePolicy : delegationPolicy(params.policy);
+      check(
+        freshBasePolicy !== "strict" || (freshPolicy !== "auto" && freshPolicy !== "isolated_auto"),
+        "strict delegated session cannot escalate to automatic permission policy",
+      );
+      check(
+        freshPolicy !== "auto" || freshBasePolicy === "auto" || freshBasePolicy === "isolated_auto",
+        'session cannot escalate to "auto" policy from a non-automatic delegation',
+      );
+      check(freshPolicy === policy, "session delegation policy changed before submission; retry");
+      current.record = freshRecord;
+      this.verifyRecordWriteCwd(freshRecord, cwd);
+      const settings = acpTurnSettings(freshRecord.provider, backend.settings, policy);
+      const codexApprovalPolicy =
+        freshRecord.provider === "codex" ? (policy === "auto" ? "never" : "on-request") : undefined;
       // Serialize against the actual owner, including clients outside the gateway.
       const ack = object(
         object(
@@ -1224,7 +1260,9 @@ export class AcpControl {
             threadId: backend.thread,
             input,
             ...current.selected,
-            ...(record.provider === "codex" ? {} : { _kiteRequireIdle: true }),
+            ...(freshRecord.provider === "codex"
+              ? {}
+              : { _kiteRequireIdle: true, _kiteDelegationPolicy: policy }),
             ...(settings ? { sessionSettings: settings } : {}),
             ...(codexApprovalPolicy ? { approvalPolicy: codexApprovalPolicy } : {}),
           }),

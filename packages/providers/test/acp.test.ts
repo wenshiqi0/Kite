@@ -269,6 +269,9 @@ test("Codex ACP starts the first turn from live thread status and rejects an act
   const first = prompt(4);
   await until(() => owner.active);
   expect(owner.calls.slice(1).map(([method]) => method)).toEqual(["thread/read", "turn/start"]);
+  // PR #97 B-1: legacy strict Codex ACP prompt must explicitly pass approvalPolicy="on-request"
+  // so it never deletes an existing manual override or falls back to host config.toml="never".
+  expect(owner.calls[2]?.[1]).toMatchObject({ approvalPolicy: "on-request" });
   owner.event({
     method: "turn/completed",
     params: { threadId: `thread-${id}`, turn: { id: "turn", status: "completed" } },
@@ -361,6 +364,8 @@ function controlFixture(
   overrides: {
     discard?: (record: SessionRecord) => Promise<void>;
     failConnect?: () => Error | undefined;
+    onBackendConnect?: (record: SessionRecord) => void | Promise<void>;
+    onList?: () => void | Promise<void>;
     allowRemove?: boolean;
     humanAvailable?: boolean;
   } = {},
@@ -380,7 +385,10 @@ function controlFixture(
     humanAvailable: async () => overrides.humanAvailable ?? true,
     ...(overrides.discard ? { discard: overrides.discard } : {}),
     repository: {
-      list: async () => records,
+      list: async () => {
+        await overrides.onList?.();
+        return records;
+      },
       async create(provider, cwd, title, delegation, selection) {
         if (provider !== "codex" && provider !== "ply" && provider !== "antigravity")
           throw new Error("unexpected provider");
@@ -420,6 +428,7 @@ function controlFixture(
       record.archived = true;
     },
     async backend(record, event) {
+      await overrides.onBackendConnect?.(record);
       const connectError = overrides.failConnect?.();
       if (connectError) throw connectError;
       const thread = `thread-${record.id}`;
@@ -787,7 +796,10 @@ test("v2 rejects path traversal and attachment escape, permits separate linked w
     input: [{ type: "text", text: `file://${first}/owned%20file.txt` }],
   });
   await submit(two);
-  expect(f.runs.get(two)?.params).toMatchObject({ sessionSettings: { approval_mode: "bypass" } });
+  expect(f.runs.get(two)?.params).toMatchObject({
+    _kiteDelegationPolicy: "isolated_auto",
+    sessionSettings: { approval_mode: "bypass" },
+  });
   await expect(spawn(first)).rejects.toThrow("workspace");
   expect((await client.call("_kite/session/release", { sessionId: one })).released).toBe(false);
   expect(
@@ -795,6 +807,19 @@ test("v2 rejects path traversal and attachment escape, permits separate linked w
   ).toBe("released");
   expect(f.runs.has(two)).toBe(true);
   f.finish(two);
+  // B-4: human_in_the_loop + worktreeIsolated session explicitly submitting isolated_auto
+  // passes _kiteDelegationPolicy: "isolated_auto" alongside sessionSettings.
+  const hitlIsolated = string((await spawn(second, "ply", "human_in_the_loop")).sessionId);
+  await client.call("_kite/session/submit", {
+    sessionId: hitlIsolated,
+    policy: "isolated_auto",
+    prompt: f.prompt,
+  });
+  expect(f.runs.get(hitlIsolated)?.params).toMatchObject({
+    _kiteDelegationPolicy: "isolated_auto",
+    sessionSettings: { approval_mode: "bypass" },
+  });
+  f.finish(hitlIsolated);
   client.close();
 });
 
@@ -981,6 +1006,7 @@ test("v2 auto policy runs target auto tier without linked worktree while preserv
   });
   await client.call("_kite/session/submit", { sessionId: agyId, prompt: f.prompt });
   expect(f.runs.get(agyId)?.params).toMatchObject({
+    _kiteDelegationPolicy: "auto",
     sessionSettings: { tool_permission: "turbo" },
   });
 
@@ -1167,6 +1193,235 @@ test("v2 auto policy runs target auto tier without linked worktree while preserv
       },
     }),
   ).rejects.toThrow();
+
+  // 9. Verified standalone session (`spawnedBy`, no `parent`) supports inherited `auto`,
+  // routes user questions to Kite client/Inbox instead of failing with -32601, rejects
+  // `answer`/`decide` from the spawner, and exposes `spawnedBy` in `session/list`.
+  const standalone = await client.call("session/new", {
+    cwd: f.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "codex",
+        controlPlaneVersion: 2,
+        delegation: {
+          spawnedBy: parent,
+          policy: "auto",
+          inheritedFromParent: true,
+          label: "Side investigation",
+          writeLock: true,
+        },
+      },
+    },
+  });
+  const standaloneId = string(standalone.sessionId);
+  expect(object(object(standalone._meta).kite).delegation).toMatchObject({
+    spawnedBy: parent,
+    policy: "auto",
+    inheritedFromParent: true,
+    label: "Side investigation",
+  });
+  expect(object(object(standalone._meta).kite).delegation).not.toHaveProperty("parent");
+  await client.call("_kite/session/submit", { sessionId: standaloneId, prompt: f.prompt });
+  expect(f.runs.get(standaloneId)?.params).toMatchObject({ approvalPolicy: "never" });
+  f.runs.get(standaloneId)?.send({
+    id: "standalone-approve-1",
+    method: "item/commandExecution/requestApproval",
+    params: { command: "bun test", cwd: f.root },
+  });
+  f.runs.get(standaloneId)?.send({
+    id: "standalone-question-1",
+    method: "item/tool/requestUserInput",
+    params: { questions: [{ id: "scope", question: "Investigate prod logs too?" }] },
+  });
+  // Tool approval auto-accepts; question is NOT rejected with -32601 and awaits Kite client/user.
+  expect(f.writes.get(standaloneId)).toEqual([
+    { id: "standalone-approve-1", result: { decision: "accept" } },
+  ]);
+  expect(await client.call("_kite/session/status", { sessionId: standaloneId })).toMatchObject({
+    state: "waiting_question",
+    pendingInteraction: {
+      kind: "question",
+      id: "standalone-question-1",
+      question: "Investigate prod logs too?",
+    },
+  });
+  // Spawner is NOT a direct parent and cannot call answer/decide on a standalone session.
+  await expect(
+    client.call("_kite/session/answer", {
+      sessionId: standaloneId,
+      parent,
+      questionId: "standalone-question-1",
+      answers: ["yes"],
+    }),
+  ).rejects.toThrow("immediate parent");
+  f.runs.get(standaloneId)?.send({
+    method: "serverRequest/resolved",
+    params: { requestId: "standalone-question-1" },
+  });
+  expect((await client.call("_kite/session/status", { sessionId: standaloneId })).state).toBe(
+    "working",
+  );
+  f.finish(standaloneId);
+
+  const standaloneListed = array(
+    (await client.call("session/list", { _meta: { kite: {} } })).sessions,
+  )
+    .map(object)
+    .find((row) => row.sessionId === standaloneId);
+  expect(object(object(standaloneListed?._meta).kite)).toMatchObject({
+    parent: null,
+    spawnedBy: parent,
+    policy: "auto",
+    inheritedFromParent: true,
+    label: "Side investigation",
+  });
+  // Filtering by parentSessionId must NOT include standalone sessions that only set spawnedBy.
+  const childOnly = array(
+    (await client.call("session/list", { _meta: { kite: { parentSessionId: parent.sessionId } } }))
+      .sessions,
+  ).map(object);
+  expect(childOnly.some((row) => row.sessionId === standaloneId)).toBe(false);
+
+  // 10. B-3 regression: if a human UI downgrade completes AFTER submit() initially reads `auto`
+  //     and BEFORE turn/start is dispatched, BOTH default-inherited and explicit `policy: "auto"`
+  //     submissions MUST reject without sending turn/start or keeping stale `auto`.
+  let downgradeDuringConnect = false;
+  const raceFixture = controlFixture({
+    onBackendConnect(rec) {
+      if (downgradeDuringConnect) {
+        downgradeDuringConnect = false;
+        rec.delegation = {
+          policy: "human_in_the_loop",
+          ...(rec.delegation?.spawnedBy ? { spawnedBy: rec.delegation.spawnedBy } : {}),
+        };
+      }
+    },
+  });
+  const raceClient = await raceFixture.client();
+  const raceStandalone = await raceClient.call("session/new", {
+    cwd: raceFixture.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "codex",
+        controlPlaneVersion: 2,
+        delegation: {
+          spawnedBy: parent,
+          policy: "auto",
+          inheritedFromParent: true,
+        },
+      },
+    },
+  });
+  const raceId = string(raceStandalone.sessionId);
+  // (a) Default inherited (policy omitted): downgraded mid-connect -> must reject, 0 runs.
+  downgradeDuringConnect = true;
+  await expect(
+    raceClient.call("_kite/session/submit", { sessionId: raceId, prompt: raceFixture.prompt }),
+  ).rejects.toThrow("session delegation policy changed before submission");
+  expect(raceFixture.runs.has(raceId)).toBe(false);
+  expect(raceFixture.records.find((r) => r.id === raceId)?.delegation?.policy).toBe(
+    "human_in_the_loop",
+  );
+  // (b) Explicit `policy: "auto"`: reset to auto, then downgrade mid-connect -> must reject, 0 runs.
+  const raceRec = raceFixture.records.find((r) => r.id === raceId);
+  if (raceRec) {
+    raceRec.delegation = { policy: "auto", inheritedFromParent: true, spawnedBy: parent };
+  }
+  downgradeDuringConnect = true;
+  await expect(
+    raceClient.call("_kite/session/submit", {
+      sessionId: raceId,
+      policy: "auto",
+      prompt: raceFixture.prompt,
+    }),
+  ).rejects.toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
+  expect(raceFixture.runs.has(raceId)).toBe(false);
+  expect(raceFixture.records.find((r) => r.id === raceId)?.delegation?.policy).toBe(
+    "human_in_the_loop",
+  );
+  // (c) PR #97 B-1: subsequent ordinary (non-auto) ACP submit on the downgraded human_in_the_loop
+  //     Codex session MUST explicitly send approvalPolicy: "on-request" (never omit it).
+  await raceClient.call("_kite/session/submit", {
+    sessionId: raceId,
+    prompt: raceFixture.prompt,
+  });
+  expect(raceFixture.runs.get(raceId)?.params).toMatchObject({ approvalPolicy: "on-request" });
+  raceFixture.finish(raceId);
+
+  // 10b. N-1 regression: cancellation arriving DURING the post-connect executableRecord()
+  //      catalog re-check MUST abort BEFORE calling turn/start (0 runs started).
+  let cancelAfterConnect = false;
+  let cancelSessionId = "";
+  let delayedClientRef: Awaited<ReturnType<typeof raceFixture.client>> | undefined;
+  const delayedCancelFixture = controlFixture({
+    onBackendConnect(rec) {
+      if (rec.id === cancelSessionId) cancelAfterConnect = true;
+    },
+    async onList() {
+      if (cancelAfterConnect) {
+        cancelAfterConnect = false;
+        await delayedClientRef?.call("session/cancel", { sessionId: cancelSessionId });
+      }
+    },
+  });
+  const delayedClient = await delayedCancelFixture.client();
+  delayedClientRef = delayedClient;
+  const delayedCreated = await delayedClient.call("session/new", {
+    cwd: delayedCancelFixture.root,
+    mcpServers: [],
+    _meta: {
+      kite: {
+        provider: "antigravity",
+        controlPlaneVersion: 2,
+        delegation: {
+          parent,
+          policy: "auto",
+          inheritedFromParent: true,
+        },
+      },
+    },
+  });
+  cancelSessionId = string(delayedCreated.sessionId);
+  await expect(
+    delayedClient.call("_kite/session/submit", {
+      sessionId: cancelSessionId,
+      prompt: delayedCancelFixture.prompt,
+    }),
+  ).rejects.toThrow("submission cancelled before delivery");
+  expect(delayedCancelFixture.runs.has(cancelSessionId)).toBe(false);
+
+  // 11. Reject mutually exclusive parent + spawnedBy.
+  await expect(
+    client.call("session/new", {
+      cwd: f.root,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          provider: "codex",
+          controlPlaneVersion: 2,
+          delegation: { parent, spawnedBy: parent, policy: "human_in_the_loop" },
+        },
+      },
+    }),
+  ).rejects.toThrow("mutually exclusive");
+
+  // 11. After human downgrade of a standalone auto session to human_in_the_loop,
+  // ACP submit MUST refuse restoring policy="auto".
+  const downgradedStandalone = f.records.find((row) => row.id === standaloneId);
+  expect(downgradedStandalone?.delegation?.policy).toBe("auto");
+  if (downgradedStandalone?.delegation) {
+    downgradedStandalone.delegation.policy = "human_in_the_loop";
+    delete downgradedStandalone.delegation.inheritedFromParent;
+  }
+  await expect(
+    client.call("_kite/session/submit", {
+      sessionId: standaloneId,
+      prompt: f.prompt,
+      policy: "auto",
+    }),
+  ).rejects.toThrow('cannot escalate to "auto"');
 
   client.close();
 });

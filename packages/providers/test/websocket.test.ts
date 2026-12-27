@@ -1,14 +1,28 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { check, object, type RpcMessage, type SessionRecord } from "@kite/protocol";
-import { startTicks } from "@kite/runtime";
+import { startTicks, syncDirectory, tryLock } from "@kite/runtime";
 import { connectBackend } from "../src/acp-backend";
-import { catalogWrite } from "../src/catalog";
-import { readCodexTurnApprovalPolicy, registryPath } from "../src/codex";
+import { catalogRead, catalogRoot, catalogWrite, patchSession } from "../src/catalog";
+import {
+  codexPermissionsLock,
+  observeCodexHumanTurn,
+  observeCodexProxyLine,
+  readCodexTurnApprovalPolicy,
+  registryPath,
+} from "../src/codex";
 import { websocketProxy, websocketRpc } from "../src/websocket";
 
 const root = mkdtempSync(join(tmpdir(), "kite-ws-test-"));
@@ -266,6 +280,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
   }> = [];
   let waveTimer: ReturnType<typeof setTimeout> | undefined;
   let sawConcurrentWave = false;
+  let serverTurnStarts = 0;
   let activeWs: { close(): void } | undefined;
 
   const server = Bun.serve({
@@ -355,6 +370,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
           return;
         }
         if (msg.method === "turn/start") {
+          serverTurnStarts++;
           ws.send(
             JSON.stringify({
               id: msg.id,
@@ -413,13 +429,531 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
     expect(backend.model).toBe("gpt-5.4");
     expect(backend.status).toBe("idle");
     expect(sawConcurrentWave).toBe(true);
+    const backendWs = activeWs;
 
-    // Outbound turn/start must invoke observeCodexProxyLine and persist approvalPolicy.
+    // Outbound turn/start via ACP connectBackend must persist approvalPolicy
+    // without unlocking a standalone strict delegation (only human UI proxy turns unlock).
+    await patchSession(record.id, { delegation: { policy: "strict" } });
     await backend.call("turn/start", { threadId: thread, approvalPolicy: "on-request" });
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    expect((await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+      "strict",
+    );
+
+    // Human UI proxy turn (observeCodexHumanTurn via websocketProxy) unlocks standalone strict -> human_in_the_loop.
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "never" },
+      }),
+    );
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("never");
+    expect((await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+      "human_in_the_loop",
+    );
+
+    // Omitted/default approvalPolicy on standalone auto must NOT downgrade auto.
+    await patchSession(record.id, {
+      delegation: {
+        policy: "auto",
+        inheritedFromParent: true,
+        spawnedBy: { machine: "mini", sessionId: "f".repeat(32) },
+      },
+    });
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({ method: "turn/start", params: { threadId: thread } }),
+    );
+    const keptAuto = (await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation;
+    expect(keptAuto?.policy).toBe("auto");
+    expect(keptAuto?.inheritedFromParent).toBe(true);
+
+    // B-1 regression: >256 KiB (320 KiB) turn/start sent through real websocketProxy MUST be
+    // observed before forwarding, record approvalPolicy="on-request", and downgrade standalone auto.
+    const largePrompt = "x".repeat(320 * 1024);
+    const largeLine = JSON.stringify({
+      id: 901,
+      method: "turn/start",
+      params: {
+        threadId: thread,
+        approvalPolicy: "on-request",
+        input: [{ type: "text", text: largePrompt }],
+      },
+    });
+    expect(Buffer.byteLength(largeLine)).toBeGreaterThan(256 * 1024);
+    const turnsBeforeLarge = serverTurnStarts;
+    const proxyOut: Buffer[] = [];
+    let closeLargeInput: (() => void) | undefined;
+    await websocketProxy(
+      socketPath,
+      new ReadableStream({
+        start(controller) {
+          closeLargeInput = () => controller.close();
+          controller.enqueue(Buffer.from(`${largeLine}\n`));
+        },
+      }),
+      (data) => {
+        proxyOut.push(data);
+        closeLargeInput?.();
+      },
+      (line) => observeCodexHumanTurn(pane, line.toString("utf8")),
+    );
+    expect(serverTurnStarts).toBe(turnsBeforeLarge + 1);
+    expect(Buffer.concat(proxyOut).toString("utf8")).toContain('"id":901');
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    const downgraded = (await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation;
+    expect(downgraded?.policy).toBe("human_in_the_loop");
+    expect(downgraded?.inheritedFromParent).toBeUndefined();
+
+    // B-2 regression: catalog lock contention in websocketProxy beforeSend MUST fail closed,
+    // NEVER forward turn/start to the backend, AND NEVER overwrite prior "on-request" with "never".
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    const blockedNeverLine = JSON.stringify({
+      id: 902,
+      method: "turn/start",
+      params: { threadId: thread, approvalPolicy: "never" },
+    });
+    const releaseLock = tryLock(join(catalogRoot(), "sessions.lock"));
+    expect(releaseLock).toBeDefined();
+    let blockedOutputs = 0;
+    const turnsBeforeBlocked = serverTurnStarts;
+    try {
+      await expect(
+        websocketProxy(
+          socketPath,
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(Buffer.from(`${blockedNeverLine}\n`));
+              controller.close();
+            },
+          }),
+          () => {
+            blockedOutputs++;
+          },
+          (line) => observeCodexHumanTurn(pane, line.toString("utf8"), { lockTimeoutMs: 60 }),
+        ),
+      ).rejects.toThrow("lock timed out");
+      expect(blockedOutputs).toBe(0);
+      expect(serverTurnStarts).toBe(turnsBeforeBlocked);
+      expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    } finally {
+      releaseLock?.();
+    }
+
+    // Round 3 B-2 reverse-failure regression: on a standalone `strict` Codex session (even with
+    // host config.toml `approval_policy = "never"`), if persisting the per-turn permission file
+    // fails (e.g. regular file blocking `permissions` dir), websocketProxy MUST fail closed,
+    // forward 0 turn/start frames, AND keep `sessions.json` at `strict` without unlocking it.
+    writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "never"\n', { mode: 0o600 });
+    await patchSession(record.id, { delegation: { policy: "strict" } });
+    const revBeforePermFail = (await catalogRead()).revision;
+    const permDirPath = join(dir, ".local/state/kite/codex/permissions");
+    rmSync(permDirPath, { recursive: true, force: true });
+    writeFileSync(permDirPath, "not-a-directory");
+    const turnsBeforePermFail = serverTurnStarts;
+    try {
+      await expect(
+        websocketProxy(
+          socketPath,
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                Buffer.from(
+                  `${JSON.stringify({
+                    id: 903,
+                    method: "turn/start",
+                    params: { threadId: thread, approvalPolicy: "on-request" },
+                  })}\n`,
+                ),
+              );
+              controller.close();
+            },
+          }),
+          () => {},
+          (line) => observeCodexHumanTurn(pane, line.toString("utf8")),
+        ),
+      ).rejects.toThrow();
+      expect(serverTurnStarts).toBe(turnsBeforePermFail);
+      const afterPermFail = await catalogRead();
+      expect(afterPermFail.revision).toBe(revBeforePermFail);
+      expect(afterPermFail.sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+        "strict",
+      );
+    } finally {
+      rmSync(permDirPath, { force: true });
+    }
+
+    // Also test commit-phase rollback: `permissions/<thread>.json` occupied by a directory causes
+    // rename/commit to fail AFTER catalog staging; sessions.json MUST roll back to `strict`.
+    mkdirSync(join(permDirPath, `${thread}.json`), { recursive: true, mode: 0o700 });
+    const revBeforeRollback = (await catalogRead()).revision;
+    try {
+      await expect(
+        observeCodexHumanTurn(
+          pane,
+          JSON.stringify({
+            method: "turn/start",
+            params: { threadId: thread, approvalPolicy: "on-request" },
+          }),
+        ),
+      ).rejects.toThrow();
+      const afterRollback = await catalogRead();
+      expect(afterRollback.revision).toBe(revBeforeRollback);
+      expect(afterRollback.sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+        "strict",
+      );
+    } finally {
+      rmSync(join(permDirPath, `${thread}.json`), { recursive: true, force: true });
+    }
+
+    // Round 4 B-2 post-rename dir-fsync failure regression:
+    // (1) On a `human_in_the_loop` session with existing `on-request`, if `never` replaces the
+    //     permission file and parent dir fsync fails, websocketProxy MUST NOT forward the turn
+    //     and MUST roll back the permission file to `on-request`.
+    await patchSession(record.id, { delegation: { policy: "human_in_the_loop" } });
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "on-request" },
+      }),
+    );
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    const permFilePath = join(permDirPath, `${thread}.json`);
+    const readRawPermPolicy = () =>
+      existsSync(permFilePath)
+        ? (JSON.parse(readFileSync(permFilePath, "utf8")) as { approval_policy?: string })
+            .approval_policy
+        : undefined;
+    const observedDuringSync: Array<string | undefined> = [];
+    const failPermDirSync = (targetDir: string) => {
+      if (targetDir === permDirPath) {
+        observedDuringSync.push(readRawPermPolicy());
+        throw new Error("simulated permissions dir fsync failure");
+      }
+      syncDirectory(targetDir);
+    };
+    const turnsBeforeSyncFail = serverTurnStarts;
+    let syncFailOutputs = 0;
+    await expect(
+      websocketProxy(
+        socketPath,
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              Buffer.from(
+                `${JSON.stringify({
+                  id: 904,
+                  method: "turn/start",
+                  params: { threadId: thread, approvalPolicy: "never" },
+                })}\n`,
+              ),
+            );
+            controller.close();
+          },
+        }),
+        () => {
+          syncFailOutputs++;
+        },
+        (line) =>
+          observeCodexHumanTurn(pane, line.toString("utf8"), {
+            syncDir: failPermDirSync,
+          }),
+      ),
+    ).rejects.toThrow("simulated permissions dir fsync failure");
+    expect(observedDuringSync).toEqual(["never"]);
+    expect(syncFailOutputs).toBe(0);
+    expect(serverTurnStarts).toBe(turnsBeforeSyncFail);
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+
+    // (2) Existing `on-request` + `"default"` (Remove) where unlink succeeds then parent dir fsync
+    //     fails MUST restore `on-request` and not forward.
+    observedDuringSync.length = 0;
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: thread, approvalPolicy: "default" },
+        }),
+        { syncDir: failPermDirSync },
+      ),
+    ).rejects.toThrow("simulated permissions dir fsync failure");
+    expect(observedDuringSync).toEqual([undefined]);
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+
+    // (3) Absent permission file + `strict` catalog + `never` turn where both renames succeed then
+    //     permissions dir fsync fails MUST remove the newly written `never` file AND roll back
+    //     `sessions.json` to `strict` with unchanged revision.
+    rmSync(permFilePath, { force: true });
+    await patchSession(record.id, { delegation: { policy: "strict" } });
+    const revBeforeStrictSyncFail = (await catalogRead()).revision;
+    observedDuringSync.length = 0;
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: thread, approvalPolicy: "never" },
+        }),
+        { syncDir: failPermDirSync },
+      ),
+    ).rejects.toThrow("simulated permissions dir fsync failure");
+    expect(observedDuringSync).toEqual(["never"]);
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBeUndefined();
+    const afterStrictSyncFail = await catalogRead();
+    expect(afterStrictSyncFail.revision).toBe(revBeforeStrictSyncFail);
+    expect(afterStrictSyncFail.sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+      "strict",
+    );
+
+    // Round 5 B-2 concurrency & CAS rollback regressions:
+    // (1) Shared `permissions.lock`: ACP `observeCodexProxyLine`, UI `observeCodexHumanTurn`
+    //     (including when `sessions.json` is absent), and `readCodexTurnApprovalPolicy` all
+    //     serialize on `permissions.lock` and fail closed on lock contention.
+    await patchSession(record.id, { delegation: { policy: "human_in_the_loop" } });
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "on-request" },
+      }),
+    );
+    const heldPermLock = tryLock(codexPermissionsLock());
+    expect(heldPermLock).toBeDefined();
+    try {
+      expect(() =>
+        observeCodexProxyLine(
+          pane,
+          JSON.stringify({
+            method: "turn/start",
+            params: { threadId: thread, approvalPolicy: "never" },
+          }),
+          { lockTimeoutMs: 60 },
+        ),
+      ).toThrow("lock timed out");
+      expect(() => readCodexTurnApprovalPolicy(pane, thread, { lockTimeoutMs: 60 })).toThrow(
+        "lock timed out",
+      );
+      await expect(
+        observeCodexHumanTurn(
+          pane,
+          JSON.stringify({
+            method: "turn/start",
+            params: { threadId: thread, approvalPolicy: "never" },
+          }),
+          { lockTimeoutMs: 60 },
+        ),
+      ).rejects.toThrow("lock timed out");
+      // Even when `sessions.json` does not exist, UI proxy STILL acquires `permissions.lock`.
+      const catalogBackup = readFileSync(join(catalogRoot(), "sessions.json"));
+      rmSync(join(catalogRoot(), "sessions.json"));
+      try {
+        await expect(
+          observeCodexHumanTurn(
+            pane,
+            JSON.stringify({
+              method: "turn/start",
+              params: { threadId: thread, approvalPolicy: "never" },
+            }),
+            { lockTimeoutMs: 60 },
+          ),
+        ).rejects.toThrow("lock timed out");
+      } finally {
+        writeFileSync(join(catalogRoot(), "sessions.json"), catalogBackup, { mode: 0o600 });
+      }
+    } finally {
+      heldPermLock?.();
+    }
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+
+    // (2) Round 5 exact interleaving (Write rollback CAS vs concurrent delete):
+    //     existing `never` -> UI writes `on-request`, concurrent update deletes perm file before
+    //     `syncDir` fails -> rollback MUST NOT resurrect stale `never`!
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "never" },
+      }),
+    );
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("never");
+    const turnsBeforeCasDel = serverTurnStarts;
+    await expect(
+      websocketProxy(
+        socketPath,
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              Buffer.from(
+                `${JSON.stringify({
+                  id: 905,
+                  method: "turn/start",
+                  params: { threadId: thread, approvalPolicy: "on-request" },
+                })}\n`,
+              ),
+            );
+            controller.close();
+          },
+        }),
+        () => {},
+        (line) =>
+          observeCodexHumanTurn(pane, line.toString("utf8"), {
+            syncDir: (targetDir) => {
+              if (targetDir === permDirPath) {
+                expect(readRawPermPolicy()).toBe("on-request");
+                rmSync(permFilePath, { force: true });
+                throw new Error("simulated concurrent delete before sync error");
+              }
+              syncDirectory(targetDir);
+            },
+          }),
+      ),
+    ).rejects.toThrow("simulated concurrent delete before sync error");
+    expect(serverTurnStarts).toBe(turnsBeforeCasDel);
+    expect(existsSync(permFilePath)).toBe(false);
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBeUndefined();
+
+    // (3) Write rollback CAS vs concurrent replacement: existing `never` -> UI writes `on-request`,
+    //     concurrent update atomically replaces file with `untrusted` before `syncDir` fails ->
+    //     rollback MUST preserve `untrusted` (not overwrite with stale `never`).
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "never" },
+      }),
+    );
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: thread, approvalPolicy: "on-request" },
+        }),
+        {
+          syncDir: (targetDir) => {
+            if (targetDir === permDirPath) {
+              expect(readRawPermPolicy()).toBe("on-request");
+              rmSync(permFilePath, { force: true });
+              writeFileSync(
+                permFilePath,
+                JSON.stringify({
+                  protocol: 1,
+                  pane,
+                  pid: ownerProc.pid,
+                  start_ticks: ticks,
+                  thread_id: thread,
+                  approval_policy: "untrusted",
+                  updated_ms: Date.now() + 1,
+                }),
+                { mode: 0o600 },
+              );
+              throw new Error("simulated concurrent replace before sync error");
+            }
+            syncDirectory(targetDir);
+          },
+        },
+      ),
+    ).rejects.toThrow("simulated concurrent replace before sync error");
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("untrusted");
+
+    // (4) Remove rollback CAS (`atomicBytesIfAbsent`) vs concurrent creation: existing `never` ->
+    //     UI sends `"default"` (unlinks), concurrent update creates `on-request` before `syncDir`
+    //     fails -> rollback hits EEXIST and MUST preserve `on-request` (not resurrect `never`).
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "never" },
+      }),
+    );
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: thread, approvalPolicy: "default" },
+        }),
+        {
+          syncDir: (targetDir) => {
+            if (targetDir === permDirPath) {
+              expect(existsSync(permFilePath)).toBe(false);
+              writeFileSync(
+                permFilePath,
+                JSON.stringify({
+                  protocol: 1,
+                  pane,
+                  pid: ownerProc.pid,
+                  start_ticks: ticks,
+                  thread_id: thread,
+                  approval_policy: "on-request",
+                  updated_ms: Date.now() + 1,
+                }),
+                { mode: 0o600 },
+              );
+              throw new Error("simulated concurrent create after unlink before sync error");
+            }
+            syncDirectory(targetDir);
+          },
+        },
+      ),
+    ).rejects.toThrow("simulated concurrent create after unlink before sync error");
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+
+    // Round 6 B-3 regression: after human UI downgrades standalone `auto` -> `human_in_the_loop`
+    // + `on-request`, a stale ACP `backend.call("turn/start", { approvalPolicy: "never" })` MUST
+    // re-check `sessions.json` under `sessions.lock -> permissions.lock`, reject before touching
+    // `permissions/<thread>.json`, and forward 0 frames to the Codex backend.
+    await patchSession(record.id, {
+      delegation: {
+        policy: "auto",
+        inheritedFromParent: true,
+        spawnedBy: { machine: "mini", sessionId: "f".repeat(32) },
+      },
+    });
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "on-request" },
+      }),
+    );
+    expect((await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+      "human_in_the_loop",
+    );
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    const turnsBeforeStaleAuto = serverTurnStarts;
+    await expect(
+      backend.call("turn/start", { threadId: thread, approvalPolicy: "never" }),
+    ).rejects.toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
+    expect(serverTurnStarts).toBe(turnsBeforeStaleAuto);
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    expect((await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
+      "human_in_the_loop",
+    );
+    // Also verify ACP `never` waits on `sessions.lock` (same lock order as UI proxies).
+    const holdCatalogForAcp = tryLock(join(catalogRoot(), "sessions.lock"));
+    expect(holdCatalogForAcp).toBeDefined();
+    try {
+      expect(() =>
+        observeCodexProxyLine(
+          pane,
+          JSON.stringify({
+            method: "turn/start",
+            params: { threadId: thread, approvalPolicy: "never" },
+          }),
+          { lockTimeoutMs: 60 },
+        ),
+      ).toThrow("lock timed out");
+    } finally {
+      holdCatalogForAcp?.();
+    }
     expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
 
     // Upstream close must emit _kite/backend_closed.
-    activeWs?.close();
+    backendWs?.close();
     for (let i = 0; i < 40 && !events.some((e) => e.method === "_kite/backend_closed"); i++) {
       await Bun.sleep(15);
     }

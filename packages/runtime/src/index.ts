@@ -7,6 +7,7 @@ import {
   existsSync,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -32,10 +33,87 @@ export function privateDir(path: string): string {
   if ((info.mode & 0o7777) !== 0o700) chmodSync(path, 0o700);
   return path;
 }
+export function syncDirectory(dirPath: string): void {
+  const dir = openSync(dirPath, constants.O_RDONLY);
+  try {
+    fsyncSync(dir);
+  } finally {
+    closeSync(dir);
+  }
+}
+export interface StagedAtomicFile {
+  readonly committed: boolean;
+  commit(): void;
+  /** True iff the target path still refers to the exact inode and bytes committed by this handle. */
+  matchesTarget(): boolean;
+  cleanup(): void;
+}
+export function stageAtomicBytes(
+  path: string,
+  data: Uint8Array,
+  syncDir: (dirPath: string) => void = syncDirectory,
+): StagedAtomicFile {
+  const tmp = `${path}.${randomUUID()}.pending`;
+  const expected = Buffer.from(data);
+  let stagedDev = 0;
+  let stagedIno = 0;
+  const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+  try {
+    try {
+      writeFileSync(fd, expected);
+      fsyncSync(fd);
+      const info = fstatSync(fd);
+      stagedDev = info.dev;
+      stagedIno = info.ino;
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    if (existsSync(tmp)) unlinkSync(tmp);
+    throw error;
+  }
+  let renamed = false;
+  let cleaned = false;
+  return {
+    get committed() {
+      return renamed;
+    },
+    commit() {
+      if (renamed) return;
+      renameSync(tmp, path);
+      renamed = true;
+      syncDir(dirname(path));
+    },
+    matchesTarget() {
+      if (!renamed) return false;
+      try {
+        const current = lstatSync(path);
+        if (!current.isFile()) return false;
+        if (current.dev !== stagedDev || current.ino !== stagedIno) return false;
+        return Buffer.compare(readFileSync(path), expected) === 0;
+      } catch {
+        return false;
+      }
+    },
+    cleanup() {
+      if (!renamed && !cleaned && existsSync(tmp)) unlinkSync(tmp);
+      cleaned = true;
+    },
+  };
+}
 export function atomic(path: string, value: unknown): void {
   atomicBytes(path, Buffer.from(JSON.stringify(value)));
 }
 export function atomicBytes(path: string, data: Uint8Array): void {
+  const staged = stageAtomicBytes(path, data);
+  try {
+    staged.commit();
+  } finally {
+    staged.cleanup();
+  }
+}
+/** Atomically create `path` with `data` only if `path` does not exist (never overwrites). */
+export function atomicBytesIfAbsent(path: string, data: Uint8Array): boolean {
   const tmp = `${path}.${randomUUID()}.pending`;
   const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try {
@@ -45,13 +123,15 @@ export function atomicBytes(path: string, data: Uint8Array): void {
     } finally {
       closeSync(fd);
     }
-    renameSync(tmp, path);
-    const dir = openSync(dirname(path), constants.O_RDONLY);
     try {
-      fsyncSync(dir);
-    } finally {
-      closeSync(dir);
+      linkSync(tmp, path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "EEXIST") return false;
+      throw error;
     }
+    unlinkSync(tmp);
+    syncDirectory(dirname(path));
+    return true;
   } finally {
     if (existsSync(tmp)) unlinkSync(tmp);
   }
@@ -87,10 +167,10 @@ function libc() {
   return library;
 }
 
-export function tryLock(path: string): (() => void) | undefined {
+function tryLockMode(path: string, mode: number): (() => void) | undefined {
   const lib = libc();
   const fd = openSync(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
-  if (lib.symbols.flock(fd, 2 | 4) !== 0) {
+  if (lib.symbols.flock(fd, mode | 4) !== 0) {
     closeSync(fd);
     return undefined;
   }
@@ -99,11 +179,13 @@ export function tryLock(path: string): (() => void) | undefined {
     closeSync(fd);
   };
 }
-export async function locked<T>(
-  path: string,
-  fn: () => T | Promise<T>,
-  timeout = 30_000,
-): Promise<T> {
+export function tryLock(path: string): (() => void) | undefined {
+  return tryLockMode(path, 2);
+}
+export function tryLockShared(path: string): (() => void) | undefined {
+  return tryLockMode(path, 1);
+}
+export async function acquireLock(path: string, timeout = 30_000): Promise<() => void> {
   const deadline = Date.now() + timeout;
   let release = tryLock(path);
   while (!release) {
@@ -111,6 +193,38 @@ export async function locked<T>(
     await sleep(20);
     release = tryLock(path);
   }
+  return release;
+}
+export function acquireLockSync(path: string, timeout = 30_000): () => void {
+  const deadline = Date.now() + timeout;
+  let release = tryLock(path);
+  while (!release) {
+    check(Date.now() < deadline, "lock timed out");
+    Bun.sleepSync(20);
+    release = tryLock(path);
+  }
+  return release;
+}
+export function lockedSharedSync<T>(path: string, fn: () => T, timeout = 30_000): T {
+  const deadline = Date.now() + timeout;
+  let release = tryLockShared(path);
+  while (!release) {
+    check(Date.now() < deadline, "lock timed out");
+    Bun.sleepSync(20);
+    release = tryLockShared(path);
+  }
+  try {
+    return fn();
+  } finally {
+    release();
+  }
+}
+export async function locked<T>(
+  path: string,
+  fn: () => T | Promise<T>,
+  timeout = 30_000,
+): Promise<T> {
+  const release = await acquireLock(path, timeout);
   try {
     return await fn();
   } finally {

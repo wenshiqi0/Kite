@@ -1,6 +1,6 @@
 # 会话图谱、Provider 接入与交互规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-25
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-27
 > 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)、[RFC 0042](../../rfcs/0042-pi-rpc.md)
 
 ## 1. 会话图谱与核心模型（RFC 0027）
@@ -27,7 +27,7 @@
 - 显式断开或修改主机配置仅取消目标主机的任务；“断开全部”清除全部连接意图。
 - 会话列表与操作命令必须显式携带 `host_id` 与 `session_id`，异步执行不得随界面当前选中项漂移目标。
 - 会话排序按主机持久化，默认按创建时间从新到旧，同时支持从旧到新、最近活动和标题；时间相同时以会话 ID 稳定兜底，排序不改变当前选中会话。归档或删除当前选中项后，按操作前顺序选下一条可用会话（末尾选前一条）；操作非选中项不改变当前选中。
-- **跨主机统一收件箱（Inbox）**：Rust `ClientCore` 在快照中统一投影跨全部已连接主机的实时待处理动作（`pending_actions`：`Approval` / `Question`，附带 `host_label`、`session_title`、`provider`、`summary`、`updated_ms`），以及 `pending_action_count` 与耐久通知未读计数 `unread_count`（各耐久 `AgentNotice` 同样动态填充 `host_label`）。带 `delegation.parent` 的子会话保留在父任务的关联视图中，其提问、审批、完成和失败事件均不进入用户收件箱或系统推送。子任务的提问和审批只交给直接父任务，由父任务判断是否继续上报，收到答复后逐级回传。用户在任意会话完成审批、回答问题、中断或主机断线时，对应实时待处理动作必须立即清除；提供 `mark_all_notifications_read` 与 `mark_session_notifications_read(host_id, session_id)` 命令供各端复用。
+- **跨主机统一收件箱（Inbox）**：Rust `ClientCore` 在快照中统一投影跨全部已连接主机的实时待处理动作（`pending_actions`：`Approval` / `Question`，附带 `host_label`、`session_title`、`provider`、`summary`、`updated_ms`），以及 `pending_action_count` 与耐久通知未读计数 `unread_count`（各耐久 `AgentNotice` 同样动态填充 `host_label`）。带 `delegation.parent` 的子会话保留在父任务的关联视图中，其提问、审批、完成和失败事件均不进入用户收件箱或系统推送。子任务的提问和审批只交给直接父任务，由父任务判断是否继续上报，收到答复后逐级回传。顶层独立会话的待处理问题与审批直达用户收件箱，`delegation.spawnedBy` 不改变路由。用户在任意会话完成审批、回答问题、中断或主机断线时，对应实时待处理动作必须立即清除；提供 `mark_all_notifications_read` 与 `mark_session_notifications_read(host_id, session_id)` 命令供各端复用。
 - **终端后端（RFC 0041）**。Kite 使用 Herdr Core。显式选择无终端模式时，主机通告 `none`，支持独立 harness 和直连 Codex。恢复归档时使用会话 ID 与原生线程引用。主机读取目录时清除不支持的终端附着，仍有进程登记时阻止重复启动。客户端重连时从主机读取当前后端。客户端通过 Node 的 `terminal-api` 查询 Core 清单与进程、读屏、发送文本和按键。主机使用 Core 的 `terminal.list` 和 `events.subscribe`，通过 owner 核验 Provider 原生线程身份。详见[主机切换与回退](../herdr-core.md)。
 
 ### 2.2 自动重连与恢复边界
@@ -81,7 +81,8 @@
 - **前向兼容与未知 Provider 隔离（严禁整包拒收）**：客户端与主机交换的 provider 目录、运行中 harness 清单（`harness-scan`）与会话目录（`catalog-read` / `sessions.json`）**必须**采用逐项校验与前向兼容策略：遇到符合规范标识语法（`^[a-z][a-z0-9_-]{0,63}$`）但当前版本尚未注册的未知 provider ID，或新增的可选 JSON 扩展字段时，**必须**按项跳过未知 provider 能力/运行中 owner，或以原 ID 只读/不透明记录保留会话目录，**不得**因单个未知 provider 整包拒绝整个发现响应或导致已注册 provider 的支持全部失效。仅对 JSON 损坏、数量/体积越界、重复 provider ID、非法标识语法，以及已注册 provider 的非法字段或句柄（如已注册 harness owner 未使用 `kite-harness-*` 句柄，或 `codex`/`claude` 混入 harness 清单）执行 fail-closed 拒绝。显式写/执行入口（新建会话、恢复会话、交接目标选择等）**必须**拒绝未注册 provider，不得误判为其他 provider 或在宿主机启动旧客户端无法控制的进程。
 - 原生模型列表、思考强度、视觉/附件模态与权限配置必须从各自真实后端查询，并贯通同一客户端控件（harness 采用下拉选择器）；不得把适配器缺口伪装成 provider 原生不支持。
 - **流式输出优先与统一实时事件合同（能走流式尽可能走流式）**：凡上游 provider/CLI 协议原生支持公开回复增量流式输出（如 Codex `app-server`、Antigravity / Ply / DSH 的 ACP `agent_message_chunk`、Pi RPC `text_delta` 等），Kite 适配器、受管 owner、Rust Core 与原生客户端**必须**默认全链路透传实时流式增量，**不得**人为缓冲为整轮结束后一次性返回，也**不得**仅依赖慢速历史轮询充当常规回复通道。所有托管 provider owner 推送流式回复时**必须**遵循一致的生命周期事件合同：`turn/started` →（每条公开助手消息开始）`item/started`（`type: "agentMessage"`）→ `item/agentMessage/delta` →（消息收束落盘时）`item/completed`（`type: "agentMessage"`）→ `turn/completed`，并保持实时 `itemId` 与持久化历史记录 ID 一致，确保本端发起、切回活跃会话、断线重连及跨端/子任务旁观场景均可实时流式渲染且不与持久化历史重复。私有推理流（如 Codex `analysis`、ACP `agent_thought_chunk`、Pi `thinking_*`）保持私有，不进入公开聊天流。仅当上游协议确实不提供增量流式能力（如仅支持有界终端尾部的终端型路径）时，才允许降级为块级完成事件或历史轮询，并须在对应 provider 规范中显式说明局限。
-- **受管会话系统提示词与 Kite MCP 注入（[RFC 0035](../../rfcs/0035-provider-system-prompt-and-mcp.md)、[RFC 0039](../../rfcs/0039-shared-memory-v2.md)）**：Kite 在启动或恢复受管模型会话时，通过各 provider 原生非破坏通道统一追加全局 Kite 系统提示词（子任务派发走 `kite acp` v2 / `kite_session_*`、宿主机与桌面走 Kite、共享记忆写入纪律与负向排除、澄清优先使用结构化提问工具）并注入会话级 `kite` / `kite_acp` MCP 服务（显式透传 `KITE_SESSION_ID`）；当本机已配置 Outline 共享知识库且可定位 `kite-setup` 时，同时条件注入 `knowledge` MCP，并在存在本地索引缓存（`~/.cache/kite/knowledge-index.json`）时零网络阻塞附加当前项目与 `global` 的有界记忆索引摘要（硬限 20 条 / 3072 字节）；只读探针不预加载 MCP，不得覆写用户全局配置或污染可见聊天历史。
+- **受管会话系统提示词与 Kite MCP 注入（[RFC 0035](../../rfcs/0035-provider-system-prompt-and-mcp.md)、[RFC 0039](../../rfcs/0039-shared-memory-v2.md)）**：Kite 在启动或恢复受管模型会话时，通过各 provider 原生非破坏通道统一追加全局系统提示词 `KITE_SYSTEM_PROMPT`（宿主机与桌面走 Kite、共享记忆写入纪律与负向排除、澄清优先使用结构化提问工具）并注入会话级 `kite` / `kite_acp` MCP 服务（显式透传 `KITE_SESSION_ID`）；当本机已配置 Outline 共享知识库且可定位 `kite-setup` 时，同时条件注入 `knowledge` MCP，并在存在本地索引缓存（`~/.cache/kite/knowledge-index.json`）时零网络阻塞附加当前项目与 `global` 的有界记忆索引摘要（硬限 20 条 / 3072 字节）；只读探针不预加载 MCP，不得覆写用户全局配置或污染可见聊天历史。
+- 系统提示词要求通过 `kite acp` v2 / `kite_session_*` 派发当前任务的子步骤，由父会话汇总。发现无关问题时，主动提议另开顶层独立会话，用户同意后再创建。用户已明确要求独立会话时直接使用 `standalone: true`。
 - Kite 在启动或恢复会话、生成系统提示词时，用 `statfs` 查询工作目录所在文件系统。仅当用户**可用空间不超过 20 GiB** 时，Kite 在提示词末尾、共享记忆索引之外追加一行固定的 `WARNING`，由模型决定如何处理。空间充足或读取失败时，提示词保持原样。Kite 不扫描目录、不轮询磁盘。
 - 当前已注册 provider 分为两类（见 [packages/protocol/src/index.ts](../../packages/protocol/src/index.ts)）：
   - **结构化聊天 provider（`CHAT_PROVIDERS`）**：`codex`、`dsh`、`ply`、`antigravity`、`pi`
@@ -103,6 +104,7 @@
 ## 5. 会话权限设置与可读审批（RFC 0026）
 
 - 会话权限设置放在模型浮层中，只展示后端真实公布或本机管理约束（如 Codex `configRequirements/read`）允许的参数，按主机与会话保存，随下一条消息生效。
+- 从 Kite UI 直接发起顶层独立会话的轮次时，宿主机解除原 `strict` 限制，并尊重用户显式切回人工审批的选择。本轮执行和后续派发按实时权限核验。适用范围和目录更新见[网络 ACP 规范第 2.2 节](network-acp-and-collaboration.md#22-目录工作区和人工介入)。
 - 排队消息各自保留提交时的权限设置，新策略不回溯污染前一轮，也不自动批准已挂起审批。
 - 权限应答查询**统一实时 agent 清单**（涵盖 Core 终端与独立 owner 托管的 DSH / Ply / Antigravity / Pi），校验主机、会话、请求与选项身份，不重发应答。
 - 审批卡必须展示具体操作类型、完整命令、实际工作目录和结构化参数，明确区分“允许一次”与“拒绝”；“允许一次”不修改会话策略。

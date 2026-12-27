@@ -42,7 +42,7 @@ const HANDSHAKE_HEADER_LIMIT: usize = 8192;
 #[cfg(target_os = "linux")]
 const MAX_REGISTRY_BYTES: u64 = 64 * 1024;
 #[cfg(any(target_os = "linux", test))]
-const MAX_OBSERVED_PROXY_LINE: usize = 256 * 1024;
+const STANDALONE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const INPUT_WAKE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -55,6 +55,7 @@ pub(super) struct CodexEndpoint {
     pub(super) pid: u32,
     pub(super) start_ticks: String,
     pub(super) state_dir: PathBuf,
+    pub(super) catalog_dir: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,6 +347,7 @@ where
         pid,
         start_ticks,
         state_dir: state_dir.to_path_buf(),
+        catalog_dir: PathBuf::new(),
     })
 }
 
@@ -376,8 +378,9 @@ pub(super) fn resolve_endpoint(
     #[cfg(target_os = "linux")]
     {
         let state_dir = home.join(".local/state/kite/codex");
-        let endpoint =
+        let mut endpoint =
             read_codex_registry_with(&state_dir, pane, uid, proc_start_ticks, proc_argv)?;
+        endpoint.catalog_dir = home.join(".local/share/kite");
         Ok(PaneEndpoint::CodexWebSocket(endpoint))
     }
     #[cfg(not(target_os = "linux"))]
@@ -387,39 +390,162 @@ pub(super) fn resolve_endpoint(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
-    let mut nonce = [0u8; 8];
-    openssl::rand::rand_bytes(&mut nonce).map_err(|_| "random generator failed".to_string())?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "invalid target path".to_string())?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| "invalid target parent".to_string())?;
-    let pending = parent.join(format!(
-        "{file_name}.{}.{}.pending",
-        std::process::id(),
-        hex::encode(nonce)
-    ));
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&pending)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&pending, path)?;
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&pending);
-        return Err(error.to_string());
+fn sync_directory(dir: &Path) -> std::result::Result<(), String> {
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct StagedPrivateFile {
+    pending: PathBuf,
+    target: PathBuf,
+    dev: u64,
+    ino: u64,
+    bytes: Vec<u8>,
+    committed: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl StagedPrivateFile {
+    fn stage(target: &Path, bytes: &[u8]) -> std::result::Result<Self, String> {
+        let mut nonce = [0u8; 8];
+        openssl::rand::rand_bytes(&mut nonce).map_err(|_| "random generator failed".to_string())?;
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "invalid target path".to_string())?;
+        let parent = target
+            .parent()
+            .ok_or_else(|| "invalid target parent".to_string())?;
+        let pending = parent.join(format!(
+            "{file_name}.{}.{}.pending",
+            std::process::id(),
+            hex::encode(nonce)
+        ));
+        let write_result = (|| -> std::io::Result<(u64, u64)> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&pending)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            let meta = file.metadata()?;
+            Ok((meta.dev(), meta.ino()))
+        })();
+        let (dev, ino) = match write_result {
+            Ok(identity) => identity,
+            Err(error) => {
+                let _ = fs::remove_file(&pending);
+                return Err(error.to_string());
+            }
+        };
+        Ok(Self {
+            pending,
+            target: target.to_path_buf(),
+            dev,
+            ino,
+            bytes: bytes.to_vec(),
+            committed: false,
+        })
     }
-    Ok(())
+
+    fn commit(&mut self) -> std::result::Result<(), String> {
+        self.commit_with(sync_directory)
+    }
+
+    fn commit_with<S>(&mut self, mut sync_dir: S) -> std::result::Result<(), String>
+    where
+        S: FnMut(&Path) -> std::result::Result<(), String>,
+    {
+        if self.committed {
+            return Ok(());
+        }
+        fs::rename(&self.pending, &self.target).map_err(|e| e.to_string())?;
+        self.committed = true;
+        if let Some(parent) = self.target.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(())
+    }
+
+    /// True iff `self.target` still refers to the exact inode and bytes committed by this handle.
+    fn matches_target(&self) -> bool {
+        if !self.committed {
+            return false;
+        }
+        let Ok(meta) = fs::symlink_metadata(&self.target) else {
+            return false;
+        };
+        if !meta.file_type().is_file() || meta.dev() != self.dev || meta.ino() != self.ino {
+            return false;
+        }
+        fs::read(&self.target).is_ok_and(|current| current == self.bytes)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for StagedPrivateFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.pending);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
+    let mut staged = StagedPrivateFile::stage(path, bytes)?;
+    staged.commit()
+}
+
+/// Atomically create `path` with `bytes` only if `path` does not exist (never overwrites).
+#[cfg(any(target_os = "linux", test))]
+fn atomic_write_private_if_absent(path: &Path, bytes: &[u8]) -> std::result::Result<bool, String> {
+    let staged = StagedPrivateFile::stage(path, bytes)?;
+    match fs::hard_link(&staged.pending, &staged.target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&staged.pending);
+            if let Some(parent) = staged.target.parent() {
+                sync_directory(parent)?;
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn acquire_private_lock(
+    lock_path: &Path,
+    lock_timeout: Duration,
+    error_prefix: &str,
+) -> std::result::Result<fs::File, String> {
+    if let Ok(meta) = fs::symlink_metadata(lock_path)
+        && !meta.file_type().is_file()
+    {
+        return Err(format!("{error_prefix}: lock path is not a regular file"));
+    }
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)
+        .map_err(|e| format!("{error_prefix}: {e}"))?;
+    let deadline = Instant::now() + lock_timeout;
+    loop {
+        match lock_file.try_lock() {
+            Ok(()) => return Ok(lock_file),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(format!("{error_prefix}: {error}")),
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -428,31 +554,116 @@ fn is_supported_approval_policy(policy: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn record_codex_turn_approval_policy_with<F>(
+enum PreviousPermState {
+    Absent,
+    NonRegular,
+    File(Vec<u8>),
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn snapshot_permission_file(path: &Path) -> std::result::Result<PreviousPermState, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PreviousPermState::Absent);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(PreviousPermState::NonRegular);
+    }
+    fs::read(path)
+        .map(PreviousPermState::File)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(any(target_os = "linux", test))]
+enum StagedPermissionChange {
+    Write {
+        file: StagedPrivateFile,
+        previous: PreviousPermState,
+    },
+    Remove {
+        path: PathBuf,
+        previous: PreviousPermState,
+        removed: bool,
+    },
+    Noop,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl StagedPermissionChange {
+    fn commit_with<S>(&mut self, mut sync_dir: S) -> std::result::Result<(), String>
+    where
+        S: FnMut(&Path) -> std::result::Result<(), String>,
+    {
+        match self {
+            Self::Write { file, .. } => file.commit_with(sync_dir),
+            Self::Remove { path, removed, .. } => match fs::remove_file(&*path) {
+                Ok(()) => {
+                    *removed = true;
+                    if let Some(parent) = path.parent() {
+                        sync_dir(parent)?;
+                    }
+                    Ok(())
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.to_string()),
+            },
+            Self::Noop => Ok(()),
+        }
+    }
+
+    fn rollback(&self) {
+        match self {
+            Self::Write { file, previous } if file.matches_target() => match previous {
+                PreviousPermState::File(bytes) => {
+                    let _ = atomic_write_private(&file.target, bytes);
+                }
+                PreviousPermState::Absent | PreviousPermState::NonRegular => {
+                    if fs::remove_file(&file.target).is_ok()
+                        && let Some(parent) = file.target.parent()
+                    {
+                        let _ = sync_directory(parent);
+                    }
+                }
+            },
+            Self::Remove {
+                path,
+                previous: PreviousPermState::File(bytes),
+                removed: true,
+            } => {
+                let _ = atomic_write_private_if_absent(path, bytes);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn stage_codex_turn_approval_policy_with<F>(
     endpoint: &CodexEndpoint,
     thread_id: &str,
     approval_policy: Option<&str>,
     uid: u32,
     verify_owner: F,
-) -> std::result::Result<(), String>
+) -> std::result::Result<StagedPermissionChange, String>
 where
     F: FnOnce() -> std::result::Result<(u32, String), String>,
 {
     if !is_lowercase_uuid(thread_id) {
-        return Ok(());
+        return Ok(StagedPermissionChange::Noop);
     }
     let permissions_dir = endpoint.state_dir.join("permissions");
     ensure_private_dir(&permissions_dir, uid)?;
     let path = permissions_dir.join(format!("{thread_id}.json"));
+    let previous = snapshot_permission_file(&path)?;
     match approval_policy {
-        None | Some("") | Some("default") => {
-            if let Err(error) = fs::remove_file(&path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(error.to_string());
-            }
-            Ok(())
-        }
+        None | Some("") | Some("default") => Ok(StagedPermissionChange::Remove {
+            path,
+            previous,
+            removed: false,
+        }),
         Some(policy) if is_supported_approval_policy(policy) => {
             let (pid, start_ticks) = verify_owner()?;
             let payload = json!({
@@ -465,10 +676,215 @@ where
                 "updated_ms": now_ms(),
             });
             let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            atomic_write_private(&path, &bytes)
+            Ok(StagedPermissionChange::Write {
+                file: StagedPrivateFile::stage(&path, &bytes)?,
+                previous,
+            })
         }
-        Some(_) => Ok(()),
+        Some(_) => Ok(StagedPermissionChange::Noop),
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+const CATALOG_LIMIT: usize = 1024 * 1024;
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_standalone_human_turn_catalog_bytes(
+    raw: &[u8],
+    thread_id: &str,
+    manual_permission: bool,
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    if raw.len() > CATALOG_LIMIT {
+        return Err("session catalog is full".to_string());
+    }
+    let mut catalog: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    let Some(root) = catalog.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(sessions) = root.get_mut("sessions").and_then(Value::as_array_mut) else {
+        return Ok(None);
+    };
+    let mut changed = false;
+    for row in sessions.iter_mut() {
+        let Some(obj) = row.as_object_mut() else {
+            continue;
+        };
+        if obj.get("archived").and_then(Value::as_bool) == Some(true)
+            || obj.get("provider").and_then(Value::as_str) != Some("codex")
+        {
+            continue;
+        }
+        let matches_thread = obj
+            .get("reference")
+            .and_then(Value::as_object)
+            .is_some_and(|r| {
+                r.get("kind").and_then(Value::as_str) == Some("id")
+                    && r.get("agent").and_then(Value::as_str) == Some("codex")
+                    && r.get("value").and_then(Value::as_str) == Some(thread_id)
+            });
+        if !matches_thread {
+            continue;
+        }
+        let Some(delegation) = obj.get_mut("delegation").and_then(Value::as_object_mut) else {
+            break;
+        };
+        if delegation.get("parent").is_some_and(|p| !p.is_null()) {
+            break;
+        }
+        let policy = delegation.get("policy").and_then(Value::as_str);
+        if policy == Some("strict")
+            || (matches!(policy, Some("auto" | "isolated_auto")) && manual_permission)
+        {
+            delegation.insert("policy".to_string(), json!("human_in_the_loop"));
+            delegation.remove("inheritedFromParent");
+            changed = true;
+        }
+        break;
+    }
+    if !changed {
+        return Ok(None);
+    }
+    if let Some(revision) = root.get("revision").and_then(Value::as_u64) {
+        root.insert("revision".to_string(), json!(revision + 1));
+    }
+    root.insert("now_ms".to_string(), json!(now_ms()));
+    let bytes = serde_json::to_vec(&catalog).map_err(|e| e.to_string())?;
+    if bytes.len() > CATALOG_LIMIT {
+        return Err("session catalog is full".to_string());
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn observe_codex_proxy_line_with_timeout<F>(
+    endpoint: &CodexEndpoint,
+    line_bytes: &[u8],
+    uid: u32,
+    lock_timeout: Duration,
+    verify_owner: F,
+) -> std::result::Result<(), String>
+where
+    F: FnOnce() -> std::result::Result<(u32, String), String>,
+{
+    observe_codex_proxy_line_with_sync(
+        endpoint,
+        line_bytes,
+        uid,
+        lock_timeout,
+        verify_owner,
+        sync_directory,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn observe_codex_proxy_line_with_sync<F, S>(
+    endpoint: &CodexEndpoint,
+    line_bytes: &[u8],
+    uid: u32,
+    lock_timeout: Duration,
+    verify_owner: F,
+    mut sync_dir: S,
+) -> std::result::Result<(), String>
+where
+    F: FnOnce() -> std::result::Result<(u32, String), String>,
+    S: FnMut(&Path) -> std::result::Result<(), String>,
+{
+    if line_bytes.is_empty() {
+        return Ok(());
+    }
+    if line_bytes.len() > FRAME_LIMIT {
+        return Err("line exceeds limit".to_string());
+    }
+    let Ok(line) = std::str::from_utf8(line_bytes) else {
+        return Ok(());
+    };
+    if !line.contains("\"turn/start\"") {
+        return Ok(());
+    }
+    let Ok(Value::Object(msg)) = serde_json::from_str::<Value>(line) else {
+        return Ok(());
+    };
+    if msg.get("method").and_then(Value::as_str) != Some("turn/start") {
+        return Ok(());
+    }
+    let Some(params) = msg.get("params").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let Some(thread_id) = params.get("threadId").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if !is_lowercase_uuid(thread_id) {
+        return Ok(());
+    }
+    let policy = params.get("approvalPolicy").and_then(Value::as_str);
+    let recognized = match policy {
+        None | Some("") | Some("default") => true,
+        Some(p) => is_supported_approval_policy(p),
+    };
+    if !recognized {
+        return Ok(());
+    }
+    let explicit_manual = matches!(
+        policy,
+        Some(p) if is_supported_approval_policy(p) && p != "never"
+    );
+    let sessions_path = if endpoint.catalog_dir.as_os_str().is_empty() {
+        None
+    } else {
+        let p = endpoint.catalog_dir.join("sessions.json");
+        p.exists().then_some(p)
+    };
+    // Hold `sessions.lock` (when catalog exists) and `permissions.lock` (always, in strict order
+    // `sessions.lock` -> `permissions.lock`) across staging, committing, and rollback so all
+    // Codex permission writers (Bun UI, Rust UI, ACP) serialize and neither file can widen
+    // permissions or clobber concurrent updates on failure.
+    let _catalog_lock = if sessions_path.is_some() {
+        ensure_private_dir(&endpoint.catalog_dir, uid)?;
+        Some(acquire_private_lock(
+            &endpoint.catalog_dir.join("sessions.lock"),
+            lock_timeout,
+            "failed to lock session catalog",
+        )?)
+    } else {
+        None
+    };
+    ensure_private_dir(&endpoint.state_dir, uid)?;
+    let _perm_lock = acquire_private_lock(
+        &endpoint.state_dir.join("permissions.lock"),
+        lock_timeout,
+        "failed to lock codex permissions",
+    )?;
+    let (previous_raw, next_catalog_bytes) = if let Some(path) = &sessions_path {
+        let raw = fs::read(path).map_err(|e| e.to_string())?;
+        let next = apply_standalone_human_turn_catalog_bytes(&raw, thread_id, explicit_manual)?;
+        (Some(raw), next)
+    } else {
+        (None, None)
+    };
+    // Stage permission file BEFORE staging/committing catalog so permissions dir/write failures
+    // leave `sessions.json` completely untouched.
+    let mut staged_perm =
+        stage_codex_turn_approval_policy_with(endpoint, thread_id, policy, uid, verify_owner)?;
+    let mut staged_catalog = match (&sessions_path, &next_catalog_bytes) {
+        (Some(path), Some(bytes)) => Some(StagedPrivateFile::stage(path, bytes)?),
+        _ => None,
+    };
+    let commit_result = (|| -> std::result::Result<(), String> {
+        if let Some(catalog) = staged_catalog.as_mut() {
+            catalog.commit_with(&mut sync_dir)?;
+        }
+        staged_perm.commit_with(&mut sync_dir)
+    })();
+    if let Err(error) = commit_result {
+        staged_perm.rollback();
+        if staged_catalog.as_ref().is_some_and(|c| c.matches_target())
+            && let (Some(path), Some(raw)) = (&sessions_path, &previous_raw)
+        {
+            let _ = atomic_write_private(path, raw);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -477,39 +893,25 @@ fn observe_codex_proxy_line_with<F>(
     line_bytes: &[u8],
     uid: u32,
     verify_owner: F,
-) where
+) -> std::result::Result<(), String>
+where
     F: FnOnce() -> std::result::Result<(u32, String), String>,
 {
-    if line_bytes.is_empty() || line_bytes.len() > MAX_OBSERVED_PROXY_LINE {
-        return;
-    }
-    let Ok(line) = std::str::from_utf8(line_bytes) else {
-        return;
-    };
-    if !line.contains("\"turn/start\"") {
-        return;
-    }
-    let Ok(Value::Object(msg)) = serde_json::from_str::<Value>(line) else {
-        return;
-    };
-    if msg.get("method").and_then(Value::as_str) != Some("turn/start") {
-        return;
-    }
-    let Some(params) = msg.get("params").and_then(Value::as_object) else {
-        return;
-    };
-    let Some(thread_id) = params.get("threadId").and_then(Value::as_str) else {
-        return;
-    };
-    if !is_lowercase_uuid(thread_id) {
-        return;
-    }
-    let policy = params.get("approvalPolicy").and_then(Value::as_str);
-    let _ = record_codex_turn_approval_policy_with(endpoint, thread_id, policy, uid, verify_owner);
+    observe_codex_proxy_line_with_timeout(
+        endpoint,
+        line_bytes,
+        uid,
+        STANDALONE_LOCK_TIMEOUT,
+        verify_owner,
+    )
 }
 
 #[cfg(target_os = "linux")]
-fn observe_codex_proxy_line(endpoint: &CodexEndpoint, line_bytes: &[u8], uid: u32) {
+fn observe_codex_proxy_line(
+    endpoint: &CodexEndpoint,
+    line_bytes: &[u8],
+    uid: u32,
+) -> std::result::Result<(), String> {
     observe_codex_proxy_line_with(endpoint, line_bytes, uid, || {
         let fresh = read_codex_registry_with(
             &endpoint.state_dir,
@@ -519,11 +921,17 @@ fn observe_codex_proxy_line(endpoint: &CodexEndpoint, line_bytes: &[u8], uid: u3
             proc_argv,
         )?;
         Ok((fresh.pid, fresh.start_ticks))
-    });
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn observe_codex_proxy_line(_endpoint: &CodexEndpoint, _line_bytes: &[u8], _uid: u32) {}
+fn observe_codex_proxy_line(
+    _endpoint: &CodexEndpoint,
+    _line_bytes: &[u8],
+    _uid: u32,
+) -> std::result::Result<(), String> {
+    Ok(())
+}
 
 fn encode_masked_frame(opcode: u8, payload: &[u8]) -> std::result::Result<Vec<u8>, String> {
     if payload.len() > FRAME_LIMIT {
@@ -995,7 +1403,16 @@ where
                         if nl > FRAME_LIMIT {
                             return Err(ProxyErr::Backend("line exceeds limit".into()));
                         }
-                        observe_codex_proxy_line(&endpoint, &pending[..nl], uid);
+                        if pending[..nl].windows(12).any(|w| w == b"\"turn/start\"") {
+                            let ep = endpoint.clone();
+                            let line = pending[..nl].to_vec();
+                            tokio::task::spawn_blocking(move || {
+                                observe_codex_proxy_line(&ep, &line, uid)
+                            })
+                            .await
+                            .map_err(|_| ProxyErr::Backend("proxy observation task failed".into()))?
+                            .map_err(ProxyErr::Backend)?;
+                        }
                         send_masked_frame(&send_sock_write, 1, &pending[..nl])
                             .await
                             .map_err(ProxyErr::Backend)?;
@@ -1345,6 +1762,7 @@ mod tests {
             pid: std::process::id(),
             start_ticks: "12345".into(),
             state_dir: state_dir.clone(),
+            catalog_dir: PathBuf::new(),
         };
 
         let server = tokio::spawn(async move {
@@ -1394,19 +1812,53 @@ mod tests {
         server.await.unwrap();
 
         // Also test sideband policy writer/remover independently of /proc.
+        let catalog_dir = root.path().join("share-kite");
+        make_private_dir(&catalog_dir);
+        let child_thread = "66666666-6666-4777-8888-999999999999";
+        let sessions_path = catalog_dir.join("sessions.json");
+        atomic_write_private(
+            &sessions_path,
+            &serde_json::to_vec(&json!({
+                "version": 1,
+                "revision": 3,
+                "sessions": [
+                    {
+                        "id": "a".repeat(32),
+                        "provider": "codex",
+                        "title": "Standalone strict",
+                        "reference": { "source": "kite:codex", "agent": "codex", "kind": "id", "value": thread },
+                        "delegation": { "policy": "strict" }
+                    },
+                    {
+                        "id": "b".repeat(32),
+                        "provider": "codex",
+                        "title": "Child strict",
+                        "reference": { "source": "kite:codex", "agent": "codex", "kind": "id", "value": child_thread },
+                        "delegation": {
+                            "parent": { "machine": "mini", "sessionId": "c".repeat(32) },
+                            "policy": "strict"
+                        }
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let sideband_ep = CodexEndpoint {
             pane: pane.clone(),
             socket: sock,
             pid: 4242,
             start_ticks: "987654".into(),
             state_dir: state_dir.clone(),
+            catalog_dir: catalog_dir.clone(),
         };
         let start_line = format!(
             "{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\",\"approvalPolicy\":\"on-request\"}}}}"
         );
         observe_codex_proxy_line_with(&sideband_ep, start_line.as_bytes(), uid, || {
             Ok((4242, "987654".into()))
-        });
+        })
+        .unwrap();
         let perm_file = state_dir.join("permissions").join(format!("{thread}.json"));
         let saved: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
         assert_eq!(saved["protocol"], 1);
@@ -1416,6 +1868,470 @@ mod tests {
         assert_eq!(saved["thread_id"], thread);
         assert_eq!(saved["approval_policy"], "on-request");
         assert_eq!(fs::metadata(&perm_file).unwrap().mode() & 0o777, 0o600);
+        // Standalone strict promoted to human_in_the_loop on human UI turn.
+        let catalog_after: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(catalog_after["revision"], 4);
+        assert_eq!(
+            catalog_after["sessions"][0]["delegation"]["policy"],
+            "human_in_the_loop"
+        );
+        // Delegated child strict must NEVER be unlocked by standalone reconciliation.
+        let child_line = format!(
+            "{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{child_thread}\",\"approvalPolicy\":\"never\"}}}}"
+        );
+        observe_codex_proxy_line_with(&sideband_ep, child_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        let catalog_child: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(
+            catalog_child["sessions"][1]["delegation"]["policy"],
+            "strict"
+        );
+        // Standalone auto must NOT be downgraded by omitted/default approvalPolicy.
+        let mut auto_catalog = catalog_child;
+        auto_catalog["sessions"][0]["delegation"] = json!({
+            "policy": "auto",
+            "inheritedFromParent": true,
+            "spawnedBy": { "machine": "mini", "sessionId": "d".repeat(32) }
+        });
+        fs::write(&sessions_path, serde_json::to_vec(&auto_catalog).unwrap()).unwrap();
+        let default_line =
+            format!("{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\"}}}}");
+        observe_codex_proxy_line_with(&sideband_ep, default_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        let catalog_kept: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(catalog_kept["sessions"][0]["delegation"]["policy"], "auto");
+        assert_eq!(
+            catalog_kept["sessions"][0]["delegation"]["inheritedFromParent"],
+            true
+        );
+        // B-1 regression: >256 KiB (320 KiB) turn/start below 2 MiB FRAME_LIMIT MUST still
+        // record approvalPolicy and downgrade standalone auto -> human_in_the_loop.
+        let large_prompt = "x".repeat(320 * 1024);
+        let large_line = format!(
+            "{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\",\"approvalPolicy\":\"on-request\",\"input\":[{{\"type\":\"text\",\"text\":\"{large_prompt}\"}}]}}}}"
+        );
+        assert!(large_line.len() > 256 * 1024 && large_line.len() < FRAME_LIMIT);
+        observe_codex_proxy_line_with(&sideband_ep, large_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        let catalog_downgraded: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(
+            catalog_downgraded["sessions"][0]["delegation"]["policy"],
+            "human_in_the_loop"
+        );
+        assert!(
+            catalog_downgraded["sessions"][0]["delegation"]
+                .get("inheritedFromParent")
+                .is_none()
+        );
+        // B-2 regression: catalog lock contention MUST fail closed, return Err,
+        // and NEVER overwrite an existing "on-request" per-turn policy with "never".
+        fs::write(
+            &sessions_path,
+            serde_json::to_vec(&catalog_downgraded).unwrap(),
+        )
+        .unwrap();
+        let saved_before: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(saved_before["approval_policy"], "on-request");
+        let never_line = format!(
+            "{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\",\"approvalPolicy\":\"never\"}}}}"
+        );
+        let held_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(catalog_dir.join("sessions.lock"))
+            .unwrap();
+        held_lock.try_lock().unwrap();
+        let err = observe_codex_proxy_line_with_timeout(
+            &sideband_ep,
+            never_line.as_bytes(),
+            uid,
+            Duration::from_millis(60),
+            || Ok((4242, "987654".into())),
+        )
+        .unwrap_err();
+        assert!(err.contains("failed to lock session catalog"));
+        let saved_after: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(saved_after["approval_policy"], "on-request");
+        drop(held_lock);
+
+        // Round 3 B-2 reverse-failure regression (prepare phase): on a standalone `strict`
+        // session, if `permissions` dir cannot be created/used (blocked by a regular file),
+        // observation MUST fail closed and leave `sessions.json` untouched at `strict`.
+        let mut strict_catalog = catalog_downgraded.clone();
+        strict_catalog["revision"] = json!(10);
+        strict_catalog["sessions"][0]["delegation"] = json!({ "policy": "strict" });
+        fs::write(&sessions_path, serde_json::to_vec(&strict_catalog).unwrap()).unwrap();
+        let blocked_state_dir = root.path().join("codex-blocked-perms");
+        make_private_dir(&blocked_state_dir);
+        fs::write(blocked_state_dir.join("permissions"), b"not-a-dir").unwrap();
+        let blocked_ep = CodexEndpoint {
+            pane: pane.clone(),
+            socket: sideband_ep.socket.clone(),
+            pid: 4242,
+            start_ticks: "987654".into(),
+            state_dir: blocked_state_dir,
+            catalog_dir: catalog_dir.clone(),
+        };
+        assert!(
+            observe_codex_proxy_line_with(&blocked_ep, start_line.as_bytes(), uid, || {
+                Ok((4242, "987654".into()))
+            })
+            .is_err()
+        );
+        assert!(
+            observe_codex_proxy_line_with(&blocked_ep, never_line.as_bytes(), uid, || {
+                Ok((4242, "987654".into()))
+            })
+            .is_err()
+        );
+        let strict_unchanged: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(strict_unchanged["revision"], 10);
+        assert_eq!(
+            strict_unchanged["sessions"][0]["delegation"]["policy"],
+            "strict"
+        );
+
+        // Round 3 B-2 reverse-failure regression (commit phase rollback): when target
+        // `permissions/<thread>.json` is a directory so rename fails after catalog commit,
+        // `sessions.json` MUST be rolled back to `strict` before releasing `sessions.lock`.
+        let rollback_state_dir = root.path().join("codex-rollback-perms");
+        make_private_dir(&rollback_state_dir);
+        let rollback_perms_dir = rollback_state_dir.join("permissions");
+        make_private_dir(&rollback_perms_dir);
+        fs::create_dir(rollback_perms_dir.join(format!("{thread}.json"))).unwrap();
+        let rollback_ep = CodexEndpoint {
+            pane: pane.clone(),
+            socket: sideband_ep.socket.clone(),
+            pid: 4242,
+            start_ticks: "987654".into(),
+            state_dir: rollback_state_dir,
+            catalog_dir: catalog_dir.clone(),
+        };
+        assert!(
+            observe_codex_proxy_line_with(&rollback_ep, start_line.as_bytes(), uid, || {
+                Ok((4242, "987654".into()))
+            })
+            .is_err()
+        );
+        let strict_rolled_back: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(strict_rolled_back["revision"], 10);
+        assert_eq!(
+            strict_rolled_back["sessions"][0]["delegation"]["policy"],
+            "strict"
+        );
+
+        // Round 4 B-2 post-rename dir-fsync failure regression:
+        // (1) Existing `on-request` on `human_in_the_loop` session + `never` turn where rename
+        //     succeeds and parent dir fsync fails MUST roll back `perm_file` to `on-request`.
+        let mut hitl_catalog = catalog_downgraded.clone();
+        hitl_catalog["revision"] = json!(11);
+        hitl_catalog["sessions"][0]["delegation"] = json!({ "policy": "human_in_the_loop" });
+        fs::write(&sessions_path, serde_json::to_vec(&hitl_catalog).unwrap()).unwrap();
+        observe_codex_proxy_line_with(&sideband_ep, start_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        let perm_dir = state_dir.join("permissions");
+        let mut saw_never_on_disk = false;
+        let sync_err = observe_codex_proxy_line_with_sync(
+            &sideband_ep,
+            never_line.as_bytes(),
+            uid,
+            Duration::from_secs(1),
+            || Ok((4242, "987654".into())),
+            |dir| {
+                if dir == perm_dir {
+                    let mid: Value =
+                        serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+                    saw_never_on_disk = mid["approval_policy"] == "never";
+                    Err("simulated permissions dir fsync failure".to_string())
+                } else {
+                    sync_directory(dir)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(saw_never_on_disk);
+        assert!(sync_err.contains("simulated permissions dir fsync failure"));
+        let restored_perm: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(restored_perm["approval_policy"], "on-request");
+
+        // (2) Existing `on-request` + `"default"` (Remove) where unlink succeeds and parent dir
+        //     fsync fails MUST restore `on-request`.
+        let reset_sync_line = format!(
+            "{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\",\"approvalPolicy\":\"default\"}}}}"
+        );
+        let mut saw_removed_on_disk = false;
+        assert!(
+            observe_codex_proxy_line_with_sync(
+                &sideband_ep,
+                reset_sync_line.as_bytes(),
+                uid,
+                Duration::from_secs(1),
+                || Ok((4242, "987654".into())),
+                |dir| {
+                    if dir == perm_dir {
+                        saw_removed_on_disk = !perm_file.exists();
+                        Err("simulated remove dir fsync failure".to_string())
+                    } else {
+                        sync_directory(dir)
+                    }
+                },
+            )
+            .is_err()
+        );
+        assert!(saw_removed_on_disk);
+        let restored_after_remove: Value =
+            serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(restored_after_remove["approval_policy"], "on-request");
+
+        // (3) Absent perm file + `strict` catalog + `never` turn where both catalog & perm rename
+        //     succeed and perm dir fsync fails MUST remove the new `never` file AND roll back
+        //     `sessions.json` to `strict` with unchanged revision.
+        fs::remove_file(&perm_file).unwrap();
+        fs::write(&sessions_path, serde_json::to_vec(&strict_catalog).unwrap()).unwrap();
+        let mut saw_strict_unlocked_and_never = false;
+        assert!(
+            observe_codex_proxy_line_with_sync(
+                &sideband_ep,
+                never_line.as_bytes(),
+                uid,
+                Duration::from_secs(1),
+                || Ok((4242, "987654".into())),
+                |dir| {
+                    if dir == perm_dir {
+                        let mid_perm: Value =
+                            serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+                        let mid_cat: Value =
+                            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+                        saw_strict_unlocked_and_never = mid_perm["approval_policy"] == "never"
+                            && mid_cat["sessions"][0]["delegation"]["policy"]
+                                == "human_in_the_loop";
+                        Err("simulated strict+perm dir fsync failure".to_string())
+                    } else {
+                        sync_directory(dir)
+                    }
+                },
+            )
+            .is_err()
+        );
+        assert!(saw_strict_unlocked_and_never);
+        assert!(!perm_file.exists());
+        let strict_after_sync_fail: Value =
+            serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(strict_after_sync_fail["revision"], 10);
+        assert_eq!(
+            strict_after_sync_fail["sessions"][0]["delegation"]["policy"],
+            "strict"
+        );
+
+        // Round 5 B-2 concurrency & CAS rollback regressions:
+        // (1) `permissions.lock` is ALWAYS acquired, both with `sessions.json` present and when
+        //     `catalog_dir` is empty / no `sessions.json`.
+        fs::write(&sessions_path, serde_json::to_vec(&hitl_catalog).unwrap()).unwrap();
+        observe_codex_proxy_line_with(&sideband_ep, start_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        let held_perm_lock = acquire_private_lock(
+            &state_dir.join("permissions.lock"),
+            Duration::from_secs(1),
+            "test perm lock",
+        )
+        .unwrap();
+        let perm_lock_err = observe_codex_proxy_line_with_timeout(
+            &sideband_ep,
+            never_line.as_bytes(),
+            uid,
+            Duration::from_millis(60),
+            || Ok((4242, "987654".into())),
+        )
+        .unwrap_err();
+        assert!(perm_lock_err.contains("failed to lock codex permissions"));
+        let no_catalog_ep = CodexEndpoint {
+            pane: pane.clone(),
+            socket: sideband_ep.socket.clone(),
+            pid: 4242,
+            start_ticks: "987654".into(),
+            state_dir: state_dir.clone(),
+            catalog_dir: PathBuf::new(),
+        };
+        let no_catalog_lock_err = observe_codex_proxy_line_with_timeout(
+            &no_catalog_ep,
+            never_line.as_bytes(),
+            uid,
+            Duration::from_millis(60),
+            || Ok((4242, "987654".into())),
+        )
+        .unwrap_err();
+        assert!(no_catalog_lock_err.contains("failed to lock codex permissions"));
+        drop(held_perm_lock);
+
+        // (2) Round 5 exact interleaving (Write rollback CAS vs concurrent delete):
+        //     existing `never` -> UI writes `on-request`, concurrent update deletes perm file
+        //     before `sync_dir` fails -> rollback MUST NOT resurrect stale `never`.
+        observe_codex_proxy_line_with(&sideband_ep, never_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        assert!(
+            observe_codex_proxy_line_with_sync(
+                &sideband_ep,
+                start_line.as_bytes(),
+                uid,
+                Duration::from_secs(1),
+                || Ok((4242, "987654".into())),
+                |dir| {
+                    if dir == perm_dir {
+                        let mid: Value =
+                            serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+                        assert_eq!(mid["approval_policy"], "on-request");
+                        fs::remove_file(&perm_file).unwrap();
+                        Err("simulated concurrent delete before sync error".to_string())
+                    } else {
+                        sync_directory(dir)
+                    }
+                },
+            )
+            .is_err()
+        );
+        assert!(!perm_file.exists());
+
+        // (3) Write rollback CAS vs concurrent replacement: existing `never` -> UI writes
+        //     `on-request`, concurrent update replaces perm file with `untrusted` before
+        //     `sync_dir` fails -> rollback MUST preserve `untrusted`.
+        observe_codex_proxy_line_with(&sideband_ep, never_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        assert!(
+            observe_codex_proxy_line_with_sync(
+                &sideband_ep,
+                start_line.as_bytes(),
+                uid,
+                Duration::from_secs(1),
+                || Ok((4242, "987654".into())),
+                |dir| {
+                    if dir == perm_dir {
+                        let concurrent = serde_json::to_vec(&json!({
+                            "protocol": 1,
+                            "pane": pane,
+                            "pid": 4242,
+                            "start_ticks": "987654",
+                            "thread_id": thread,
+                            "approval_policy": "untrusted",
+                            "updated_ms": now_ms() + 1,
+                        }))
+                        .unwrap();
+                        atomic_write_private(&perm_file, &concurrent).unwrap();
+                        Err("simulated concurrent replace before sync error".to_string())
+                    } else {
+                        sync_directory(dir)
+                    }
+                },
+            )
+            .is_err()
+        );
+        let kept_untrusted: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(kept_untrusted["approval_policy"], "untrusted");
+
+        // (4) Remove rollback CAS (`atomic_write_private_if_absent`) vs concurrent creation:
+        //     existing `never` -> UI sends `"default"` (unlinks), concurrent update creates
+        //     `on-request` before `sync_dir` fails -> rollback hits AlreadyExists and MUST
+        //     preserve `on-request`.
+        observe_codex_proxy_line_with(&sideband_ep, never_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        assert!(
+            observe_codex_proxy_line_with_sync(
+                &sideband_ep,
+                reset_sync_line.as_bytes(),
+                uid,
+                Duration::from_secs(1),
+                || Ok((4242, "987654".into())),
+                |dir| {
+                    if dir == perm_dir {
+                        assert!(!perm_file.exists());
+                        let concurrent = serde_json::to_vec(&json!({
+                            "protocol": 1,
+                            "pane": pane,
+                            "pid": 4242,
+                            "start_ticks": "987654",
+                            "thread_id": thread,
+                            "approval_policy": "on-request",
+                            "updated_ms": now_ms() + 1,
+                        }))
+                        .unwrap();
+                        atomic_write_private(&perm_file, &concurrent).unwrap();
+                        Err("simulated concurrent create after unlink".to_string())
+                    } else {
+                        sync_directory(dir)
+                    }
+                },
+            )
+            .is_err()
+        );
+        let kept_on_request: Value =
+            serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(kept_on_request["approval_policy"], "on-request");
+
+        // PR #97 B-2 regression: updating `strict` -> `human_in_the_loop` (+11 bytes) MUST NOT
+        // write a catalog exceeding Bun's 1 MiB readJson limit; fail closed while preserving both
+        // the original 1 MiB catalog and existing permission file.
+        let mut full_catalog = json!({
+            "version": 1,
+            "revision": 100000,
+            "now_ms": now_ms(),
+            "sessions": [
+                {
+                    "id": "a".repeat(32),
+                    "provider": "codex",
+                    "title": "Boundary strict",
+                    "reference": { "source": "kite:codex", "agent": "codex", "kind": "id", "value": thread },
+                    "delegation": { "policy": "strict" }
+                },
+                {
+                    "id": "f".repeat(32),
+                    "provider": "future_unknown_provider",
+                    "title": "Opaque filler",
+                    "opaque": ""
+                }
+            ]
+        });
+        let base_len = serde_json::to_vec(&full_catalog).unwrap().len();
+        assert!(base_len < CATALOG_LIMIT);
+        let pad_len = CATALOG_LIMIT - base_len;
+        full_catalog["sessions"][1]["opaque"] = json!("p".repeat(pad_len));
+        let exact_1mib = serde_json::to_vec(&full_catalog).unwrap();
+        assert_eq!(exact_1mib.len(), CATALOG_LIMIT);
+        atomic_write_private(&sessions_path, &exact_1mib).unwrap();
+        let full_err =
+            observe_codex_proxy_line_with(&sideband_ep, never_line.as_bytes(), uid, || {
+                Ok((4242, "987654".into()))
+            })
+            .unwrap_err();
+        assert!(full_err.contains("session catalog is full"));
+        assert_eq!(fs::read(&sessions_path).unwrap(), exact_1mib);
+        let perm_unchanged: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(perm_unchanged["approval_policy"], "on-request");
+        // Restore compact catalog for subsequent assertions.
+        atomic_write_private(&sessions_path, &serde_json::to_vec(&hitl_catalog).unwrap()).unwrap();
 
         // "default" deletes the override file.
         let reset_line = format!(
@@ -1423,21 +2339,74 @@ mod tests {
         );
         observe_codex_proxy_line_with(&sideband_ep, reset_line.as_bytes(), uid, || {
             Ok((4242, "987654".into()))
-        });
+        })
+        .unwrap();
         assert!(!perm_file.exists());
 
         // Empty string "" also deletes an existing override file (parity with TS `!approvalPolicy`).
         observe_codex_proxy_line_with(&sideband_ep, start_line.as_bytes(), uid, || {
             Ok((4242, "987654".into()))
-        });
+        })
+        .unwrap();
         assert!(perm_file.exists());
         let empty_line = format!(
             "{{\"method\":\"turn/start\",\"params\":{{\"threadId\":\"{thread}\",\"approvalPolicy\":\"\"}}}}"
         );
         observe_codex_proxy_line_with(&sideband_ep, empty_line.as_bytes(), uid, || {
             Ok((4242, "987654".into()))
-        });
+        })
+        .unwrap();
         assert!(!perm_file.exists());
+
+        // End-to-end B-2 check on serve_codex_websocket: when observe_codex_proxy_line fails
+        // (e.g. missing/invalid owner or lock failure), turn/start MUST NOT be forwarded to backend.
+        let fail_sock = state_dir.join("codex-fail-closed.sock");
+        let fail_listener = bind_private_socket(&fail_sock);
+        let forwarded_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let forwarded_clone = forwarded_turn.clone();
+        let fail_server = tokio::spawn(async move {
+            let (mut conn, _) = fail_listener.accept().await.unwrap();
+            accept_ws_handshake(&mut conn).await;
+            let mut buf = [0u8; 64];
+            if let Ok(n) = conn.read(&mut buf).await
+                && n > 0
+            {
+                forwarded_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let fail_ep = CodexEndpoint {
+            pane: pane.clone(),
+            socket: fail_sock,
+            pid: 4242,
+            start_ticks: "987654".into(),
+            state_dir: state_dir.clone(),
+            catalog_dir,
+        };
+        let (mut fail_in, fail_server_in) = tokio::io::duplex(4096);
+        let (fail_server_out, mut fail_out) = tokio::io::duplex(4096);
+        let fail_writer = Arc::new(Mutex::new(fail_server_out));
+        let fail_task = tokio::spawn(async move {
+            serve_codex_websocket(fail_server_in, fail_writer, fail_ep, uid, None).await
+        });
+        let fail_payload = format!("{start_line}\n");
+        wire::write(&mut fail_in, wire::INPUT, fail_payload.as_bytes())
+            .await
+            .unwrap();
+        let mut saw_error = false;
+        let mut exit_code = 0i32;
+        while let Some((kind, payload)) = wire::read(&mut fail_out).await.unwrap() {
+            if kind == wire::STDERR {
+                saw_error = true;
+            } else if kind == wire::EXIT {
+                exit_code = i32::from_be_bytes(payload.try_into().unwrap());
+                break;
+            }
+        }
+        fail_task.await.unwrap().unwrap();
+        fail_server.await.unwrap();
+        assert!(saw_error);
+        assert_eq!(exit_code, 1);
+        assert!(!forwarded_turn.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -1466,6 +2435,7 @@ mod tests {
             pid: 99,
             start_ticks: "1".into(),
             state_dir: state_dir.clone(),
+            catalog_dir: PathBuf::new(),
         };
         let t1 = tokio::spawn(async move {
             serve_codex_websocket(
@@ -1508,6 +2478,7 @@ mod tests {
             pid: 99,
             start_ticks: "1".into(),
             state_dir: state_dir.clone(),
+            catalog_dir: PathBuf::new(),
         };
         let t2 = tokio::spawn(async move {
             serve_codex_websocket(
@@ -1546,6 +2517,7 @@ mod tests {
             pid: 99,
             start_ticks: "1".into(),
             state_dir,
+            catalog_dir: PathBuf::new(),
         };
         let t3 = tokio::spawn(async move {
             serve_codex_websocket(
@@ -1683,6 +2655,7 @@ mod tests {
             pid: 99,
             start_ticks: "1".into(),
             state_dir,
+            catalog_dir: PathBuf::new(),
         };
         let proxy_task = tokio::spawn(async move {
             serve_codex_websocket(server_in, Arc::new(Mutex::new(server_out)), ep, uid, None).await

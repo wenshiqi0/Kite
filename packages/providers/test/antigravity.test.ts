@@ -3734,3 +3734,297 @@ test("Antigravity fast-start serves cached catalog immediately, runs first turn 
     rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("Owner human UI turn reconciles standalone delegation policy while ACP _kiteRequireIdle turns do not", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-agy-standalone-reconcile-"));
+  const prevHome = process.env.HOME;
+  process.env.HOME = root;
+  const sessionId = "d".repeat(32);
+  const threadId = crypto.randomUUID();
+  const shareDir = join(root, ".local/share/kite");
+  mkdirSync(shareDir, { recursive: true });
+  const writeCatalog = (delegation: Record<string, unknown>) =>
+    writeFileSync(
+      join(shareDir, "sessions.json"),
+      JSON.stringify({
+        version: 1,
+        revision: 1,
+        sessions: [
+          {
+            id: sessionId,
+            provider: "antigravity",
+            title: "Standalone owner",
+            cwd: root,
+            archived: false,
+            reference: {
+              source: "kite:harness",
+              agent: "antigravity",
+              kind: "id",
+              value: threadId,
+            },
+            delegation,
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+  const readDelegation = () =>
+    object(array(object(parse(readFileSync(join(shareDir, "sessions.json"), "utf8"))).sessions)[0])
+      .delegation;
+
+  writeCatalog({ policy: "strict" });
+  writeFileSync(
+    join(root, "session.json"),
+    JSON.stringify({
+      id: sessionId,
+      thread: threadId,
+      provider: "antigravity",
+      cwd: root,
+      model: "gemini-pro",
+      command: [
+        "env",
+        `HOME=${root}`,
+        "KITE_FIXTURE_AGY_SIGNED_IN=1",
+        process.execPath,
+        resolve("packages/host/test/fixtures/antigravity.ts"),
+      ],
+    }),
+    { mode: 0o600 },
+  );
+  const owner = new Owner(root);
+  const waitIdle = async () => {
+    for (let i = 0; i < 200; i++) {
+      const statePath = join(root, "state.json");
+      if (existsSync(statePath)) {
+        const st = object(parse(readFileSync(statePath, "utf8"))).status;
+        if (st === "done" || st === "idle") return;
+      }
+      await Bun.sleep(15);
+    }
+    throw new Error("owner did not reach idle");
+  };
+  try {
+    await owner.initialize();
+    // 1. ACP turn (_kiteRequireIdle: true) must NOT unlock standalone strict policy.
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      _kiteRequireIdle: true,
+      sessionSettings: { tool_permission: "default" },
+      input: [{ type: "text", text: "quick" }],
+    });
+    await waitIdle();
+    expect(readDelegation()).toMatchObject({ policy: "strict" });
+
+    // 2. Human UI turn (no _kiteRequireIdle) with Turbo unlocks standalone strict -> human_in_the_loop.
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      sessionSettings: { tool_permission: "turbo" },
+      input: [{ type: "text", text: "quick" }],
+    });
+    await waitIdle();
+    expect(readDelegation()).toMatchObject({ policy: "human_in_the_loop" });
+
+    // 3. Human UI turn without sessionSettings must NOT downgrade standalone auto.
+    writeCatalog({
+      policy: "auto",
+      inheritedFromParent: true,
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      input: [{ type: "text", text: "quick" }],
+    });
+    await waitIdle();
+    expect(readDelegation()).toEqual({
+      policy: "auto",
+      inheritedFromParent: true,
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+
+    // 4. Human UI turn explicitly downgrading standalone auto -> default clears auto & inheritedFromParent.
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      sessionSettings: { tool_permission: "default" },
+      input: [{ type: "text", text: "quick" }],
+    });
+    await waitIdle();
+    expect(readDelegation()).toEqual({
+      policy: "human_in_the_loop",
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+
+    // 4b. B-3 regression: after human downgrade to human_in_the_loop, a stale ACP
+    // `_kiteRequireIdle: true` turn requesting `tool_permission: "turbo"` with `auto` (or omitted
+    // `_kiteDelegationPolicy`) MUST be rejected.
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        _kiteDelegationPolicy: "auto",
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "stale-auto-should-fail" }],
+      }),
+    ).rejects.toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "omitted-policy-auto-should-fail" }],
+      }),
+    ).rejects.toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
+
+    // 4c. B-4 & B-5 regression: Owner distinguishes `isolated_auto` from ordinary `auto` AND
+    //     enforces the live provider setting (`currentValue === "turbo"`):
+    // - After Step 4 human downgrade, live provider is on `tool_permission: "default"`.
+    //   Even with `worktreeIsolated: true`, a stale explicit `isolated_auto` (`turbo`) request
+    //   MUST be rejected AND live provider setting MUST stay `"default"`.
+    const liveToolPermission = async () => {
+      const cfg = object(object(await owner.request("config/read", {})).config);
+      const list = Array.isArray(cfg.session_settings) ? cfg.session_settings.map(object) : [];
+      return list.find((s) => s.id === "tool_permission")?.currentValue;
+    };
+    expect(await liveToolPermission()).toBe("default");
+    writeCatalog({
+      policy: "human_in_the_loop",
+      worktreeIsolated: true,
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        _kiteDelegationPolicy: "isolated_auto",
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "stale-isolated-after-downgrade-should-fail" }],
+      }),
+    ).rejects.toThrow("provider has not enabled an isolated automatic permission mode");
+    expect(await liveToolPermission()).toBe("default");
+
+    // - Once human UI explicitly re-enables `turbo`, live provider is on `tool_permission: "turbo"`:
+    //   (a) human_in_the_loop WITHOUT worktreeIsolated still rejects `isolated_auto`.
+    //   (b) human_in_the_loop WITH worktreeIsolated ALLOWS explicit `isolated_auto`,
+    //       while still rejecting ordinary `auto`.
+    //   (c) strict (even WITH worktreeIsolated + live turbo) rejects BOTH `isolated_auto` and `auto`.
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      sessionSettings: { tool_permission: "turbo" },
+      input: [{ type: "text", text: "quick" }],
+    });
+    await waitIdle();
+    expect(await liveToolPermission()).toBe("turbo");
+
+    writeCatalog({
+      policy: "human_in_the_loop",
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        _kiteDelegationPolicy: "isolated_auto",
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "isolated-without-worktree-should-fail" }],
+      }),
+    ).rejects.toThrow("a separate linked Git worktree is required");
+
+    writeCatalog({
+      policy: "human_in_the_loop",
+      worktreeIsolated: true,
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      _kiteRequireIdle: true,
+      _kiteDelegationPolicy: "isolated_auto",
+      sessionSettings: { tool_permission: "turbo" },
+      input: [{ type: "text", text: "quick" }],
+    });
+    await waitIdle();
+    expect(await liveToolPermission()).toBe("turbo");
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        _kiteDelegationPolicy: "auto",
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "ordinary-auto-still-rejected" }],
+      }),
+    ).rejects.toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
+
+    writeCatalog({
+      policy: "strict",
+      worktreeIsolated: true,
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        _kiteDelegationPolicy: "isolated_auto",
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "strict-isolated-auto-should-fail" }],
+      }),
+    ).rejects.toThrow("strict delegated session cannot escalate to automatic permission policy");
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        _kiteDelegationPolicy: "auto",
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "strict-auto-should-fail" }],
+      }),
+    ).rejects.toThrow("strict delegated session cannot escalate to automatic permission policy");
+
+    // 5. B-2 regression: persistence failure during human UI downgrade MUST fail closed
+    // and refuse starting the turn rather than silently leaving stale `auto` in sessions.json.
+    writeFileSync(join(shareDir, "sessions.json"), "{corrupt-json");
+    const historyBefore = existsSync(join(root, "history.jsonl"))
+      ? readFileSync(join(root, "history.jsonl"), "utf8")
+      : "";
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        sessionSettings: { tool_permission: "default" },
+        input: [{ type: "text", text: "should-not-start" }],
+      }),
+    ).rejects.toThrow("failed to persist standalone session policy");
+    const historyAfter = existsSync(join(root, "history.jsonl"))
+      ? readFileSync(join(root, "history.jsonl"), "utf8")
+      : "";
+    expect(historyAfter).toBe(historyBefore);
+  } finally {
+    owner.close();
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);

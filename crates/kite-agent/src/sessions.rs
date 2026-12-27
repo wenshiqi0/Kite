@@ -43,6 +43,8 @@ pub struct SessionDelegation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<SessionParent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_by: Option<SessionParent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -1002,6 +1004,7 @@ mod tests {
                 session_id: "root-1".into(),
                 provider: Some("codex".into()),
             }),
+            spawned_by: None,
             label: Some("Implement".into()),
             role: Some("builder".into()),
             policy: DelegationPolicy::Auto,
@@ -1049,6 +1052,42 @@ mod tests {
         let legacy_record: Record = serde_json::from_value(legacy).unwrap();
         assert!(legacy_record.handoff.is_none());
         assert!(legacy_record.delegation.is_none());
+    }
+
+    #[test]
+    fn standalone_spawned_by_round_trips_and_stays_top_level() {
+        let mut record = Record::draft(
+            "standalone-1".into(),
+            "antigravity".into(),
+            "Side investigation".into(),
+            Some("/home/user/Kite".into()),
+            200,
+        );
+        record.delegation = Some(SessionDelegation {
+            parent: None,
+            spawned_by: Some(SessionParent {
+                machine: "wen-mini".into(),
+                session_id: "root-1".into(),
+                provider: Some("codex".into()),
+            }),
+            label: Some("Investigate flakiness".into()),
+            role: Some("investigator".into()),
+            policy: DelegationPolicy::Auto,
+            worktree_isolated: None,
+            write_lock: Some(true),
+            inherited_from_parent: Some(true),
+        });
+        assert!(!record.is_delegated_child());
+        let wire = serde_json::to_value(&record).unwrap();
+        assert!(wire["delegation"].get("parent").is_none());
+        assert_eq!(wire["delegation"]["spawnedBy"]["machine"], "wen-mini");
+        assert_eq!(wire["delegation"]["spawnedBy"]["sessionId"], "root-1");
+        assert_eq!(wire["delegation"]["spawnedBy"]["provider"], "codex");
+        assert_eq!(wire["delegation"]["policy"], "auto");
+        assert_eq!(wire["delegation"]["inheritedFromParent"], true);
+        let restored: Record = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored, record);
+        assert!(!restored.is_delegated_child());
     }
 
     #[test]
