@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,6 +10,7 @@ import { historyProjection } from "../src/history";
 import { appendContent, projectContent } from "../src/media";
 import { Dsh } from "../src/native/dsh";
 import { Ply } from "../src/native/ply";
+import { attachmentThumbnail } from "../src/thumbnail";
 import { attachmentRead, uploadedFile } from "../src/uploads";
 
 let home = "";
@@ -192,6 +194,82 @@ test("ACP text chunks merge around, and never across, media boundaries", () => {
     inline,
     { type: "text", text: "After" },
   ]);
+});
+test("image and video covers are small, aspect-preserving WebP stills", async () => {
+  const cases: [string, number, number][] = [
+    ["docs/spec/assets/android-workspace.png", 230, 512],
+    ["desktop/linux/icons/kite-ready.png", 64, 64],
+  ];
+  if (Bun.which("ffmpeg"))
+    cases.push(["android/app/src/androidTest/assets/multimodal-owned.mp4", 512, 288]);
+  for (const [path, width, height] of cases) {
+    const file = object(projectContent([{ type: "file", path: resolve(path) }])[0]?.file);
+    const id = string(file.id),
+      name = string(file.name);
+    const response = await attachmentThumbnail(id, name);
+    const split = response.indexOf(10);
+    const bytes = response.subarray(split + 1);
+    expect(parse(response.subarray(0, split).toString())).toEqual({
+      id,
+      name,
+      sourceSize: file.size,
+      size: bytes.length,
+      sha256: sha256(bytes),
+    });
+    expect(bytes.length).toBeLessThanOrEqual(96 * 1024);
+    expect(await new Bun.Image(bytes).metadata()).toEqual({ format: "webp", width, height });
+    expect(uploadedFile(id, name)).toEqual(readFileSync(path));
+  }
+});
+test("noisy 512px covers retry at a smaller resolution to fit the transfer limit", async () => {
+  // An uncompressed 24-bit BMP with poorly compressible pixels.
+  const header = Buffer.alloc(54);
+  const pixels = randomBytes(512 * 512 * 3);
+  header.write("BM");
+  header.writeUInt32LE(header.length + pixels.length, 2);
+  header.writeUInt32LE(header.length, 10);
+  header.writeUInt32LE(40, 14);
+  header.writeUInt32LE(512, 18);
+  header.writeUInt32LE(512, 22);
+  header.writeUInt16LE(1, 26);
+  header.writeUInt16LE(24, 28);
+  const path = join(home, "noise.bmp");
+  writeFileSync(path, Buffer.concat([header, pixels]));
+  const file = object(projectContent([{ type: "file", path }])[0]?.file);
+  const response = await attachmentThumbnail(string(file.id), string(file.name));
+  const bytes = response.subarray(response.indexOf(10) + 1);
+  expect(bytes.length).toBeLessThanOrEqual(96 * 1024);
+  expect((await new Bun.Image(bytes).metadata()).width).toBe(320);
+});
+test("an uncached remote cover never causes a source download", async () => {
+  let requests = 0;
+  const png = readFileSync("docs/spec/assets/android-workspace.png");
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      requests++;
+      return new Response(png);
+    },
+  });
+  try {
+    const file = object(projectContent(`![screen](${server.url}screen.png)`)[0]?.file);
+    const id = string(file.id),
+      name = string(file.name);
+    await expect(attachmentThumbnail(id, name)).rejects.toThrow();
+    expect(requests).toBe(0);
+    const full = await attachmentRead(id, name);
+    expect(full.subarray(full.indexOf(10) + 1)).toEqual(png);
+    expect(requests).toBe(1);
+    expect((await attachmentThumbnail(id, name)).length).toBeLessThan(png.length / 4);
+    expect(requests).toBe(1);
+  } finally {
+    server.stop(true);
+  }
+});
+test("a broken source cannot fall back to sending its original bytes", async () => {
+  const file = object(projectContent([inline])[0]?.file);
+  await expect(attachmentThumbnail(string(file.id), string(file.name))).rejects.toThrow();
 });
 test("explicit remote audio and Markdown fetch only on viewing, then serve the same cached bytes", async () => {
   let requests = 0;

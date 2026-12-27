@@ -3215,6 +3215,12 @@ impl KiteCore {
             .await
             .map_err(Into::into)
     }
+    pub async fn chat_thumbnail(&self, context: String, id: String) -> Result<Vec<u8>, KiteError> {
+        self.inner
+            .chat_thumbnail(context, id)
+            .await
+            .map_err(Into::into)
+    }
     pub async fn set_chat_setting(
         &self,
         host_id: String,

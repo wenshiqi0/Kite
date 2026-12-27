@@ -102,7 +102,11 @@ fun MessageAttachments(vm: HostCheckViewModel, files: List<AttachmentInfo>, onEx
                 val file = files[index++]
                 key(conversation, start, file.id) {
                     Row(Modifier.fillMaxWidth().clickable { inspect(); selected = file }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        ProductIcon(attachmentMark(file.mime, file.name), KiteColors.Accent, Modifier.size(20.dp))
+                        if (attachmentPreviewKind(file.mime, file.name) == AttachmentPreviewKind.Video) {
+                            InlineVideoPoster(vm, conversation, file)
+                        } else {
+                            ProductIcon(attachmentMark(file.mime, file.name), KiteColors.Accent, Modifier.size(20.dp))
+                        }
                         Column(Modifier.weight(1f).padding(start = 8.dp)) {
                             Text(file.name, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Text(stringResource(R.string.attachment_open_preview), fontSize = 11.sp, color = KiteColors.Link)
@@ -137,30 +141,52 @@ private fun AttachmentImageGrid(vm: HostCheckViewModel, conversation: String, fi
 }
 
 @Composable
-private fun InlineAttachmentImage(vm: HostCheckViewModel, conversation: String, attachment: AttachmentInfo, modifier: Modifier = Modifier, albumCell: Boolean = false, preview: () -> Unit) {
-    var bitmap by remember(conversation, attachment.id) { mutableStateOf<Bitmap?>(null) }
-    var downloaded by remember(conversation, attachment.id) { mutableStateOf(false) }
-    var failed by remember(conversation, attachment.id) { mutableStateOf(false) }
-    var attempt by remember(conversation, attachment.id) { mutableIntStateOf(0) }
-    val svg = isSvgAttachment(attachment.mime, attachment.name)
-    LaunchedEffect(conversation, attachment.id, attempt) {
-        failed = false
+private fun rememberAttachmentCover(vm: HostCheckViewModel, conversation: String, attachment: AttachmentInfo): Result<Bitmap?>? {
+    var result by remember(conversation, attachment) { mutableStateOf<Result<Bitmap?>?>(null) }
+    LaunchedEffect(conversation, attachment) {
         try {
-            val file = vm.engine.messageAttachment(conversation, attachment)
-            bitmap = withContext(Dispatchers.IO) { decodeAttachmentImage(file, attachment, if (svg) 720 else 2048) }
-            downloaded = true
+            val cover = vm.engine.messageCover(conversation, attachment)
+            val bitmap = withContext(Dispatchers.IO) {
+                when {
+                    !cover.original -> decodeAttachmentBitmap(cover.file, 512)
+                    attachmentPreviewKind(attachment.mime, attachment.name) == AttachmentPreviewKind.Video -> readAttachmentVideo(cover.file).poster
+                    else -> decodeAttachmentImage(cover.file, attachment, 512)
+                }
+            }
+            result = Result.success(bitmap)
         } catch (cancel: CancellationException) { throw cancel }
-        catch (_: Exception) { failed = true }
+        catch (error: Exception) { result = Result.failure(error) }
     }
+    return result
+}
+
+@Composable
+private fun InlineVideoPoster(vm: HostCheckViewModel, conversation: String, attachment: AttachmentInfo) {
+    val poster = rememberAttachmentCover(vm, conversation, attachment)?.getOrNull()
+    Box(Modifier.size(96.dp, 56.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+        .background(KiteColors.Raised), contentAlignment = Alignment.Center) {
+        if (poster != null) {
+            Image(poster.asImageBitmap(), stringResource(R.string.attachment_video_poster),
+                contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        }
+        ProductIcon(Mark.Play, Color.White, Modifier.size(28.dp)
+            .background(Color.Black.copy(alpha = .55f), androidx.compose.foundation.shape.CircleShape).padding(4.dp))
+    }
+}
+
+@Composable
+private fun InlineAttachmentImage(vm: HostCheckViewModel, conversation: String, attachment: AttachmentInfo, modifier: Modifier = Modifier, albumCell: Boolean = false, preview: () -> Unit) {
+    val cover = rememberAttachmentCover(vm, conversation, attachment)
+    val svg = isSvgAttachment(attachment.mime, attachment.name)
     BoxWithConstraints(modifier.fillMaxWidth()) {
-        val image = bitmap
+        val image = cover?.getOrNull()
         val naturalHeight = image?.let { maxWidth / (it.width.toFloat() / it.height) }
         val height = if (albumCell) maxWidth else (naturalHeight ?: 160.dp).coerceAtMost(240.dp)
         val cropped = albumCell || naturalHeight != null && naturalHeight > height
         val longImage = image != null && image.height.toLong() > image.width.toLong() * 2
         Box(Modifier.fillMaxWidth().height(height).clip(androidx.compose.foundation.shape.RoundedCornerShape(if (albumCell) 8.dp else 12.dp))
             .background(if (svg && image != null) Color.White else KiteColors.Raised)
-            .clickable(enabled = downloaded, onClick = preview), contentAlignment = Alignment.Center) {
+            .clickable(onClick = preview), contentAlignment = Alignment.Center) {
             when {
                 image != null -> {
                     Image(image.asImageBitmap(), attachment.name,
@@ -171,11 +197,9 @@ private fun InlineAttachmentImage(vm: HostCheckViewModel, conversation: String, 
                         Text(stringResource(R.string.attachment_long_image), color = androidx.compose.ui.graphics.Color.White, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp))
                     }
                 }
-                downloaded -> Text(attachment.name, Modifier.padding(8.dp), fontSize = 12.sp, maxLines = 2,
-                    overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-                failed -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(stringResource(R.string.attachment_preview_failed), color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
-                    TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.retry)) }
+                cover != null -> Column(Modifier.padding(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(attachment.name, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                    Text(stringResource(R.string.attachment_open_preview), fontSize = 11.sp, color = KiteColors.Link)
                 }
                 else -> CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
             }

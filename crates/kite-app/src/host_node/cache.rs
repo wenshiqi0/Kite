@@ -82,6 +82,11 @@ pub(super) fn policy_for_request(request: &NodeRequest) -> Option<CachePolicy> {
             ttl: CATALOG_AND_FACTS_TTL,
             timeout: DEFAULT_READ_TIMEOUT,
         }),
+        // Coalesce simultaneous poster requests without caching full attachments.
+        "attachment-thumbnail" => Some(CachePolicy::Fixed {
+            ttl: Duration::from_secs(30),
+            timeout: Duration::from_secs(10),
+        }),
         "antigravity-swarm" | "antigravity-swarm-member" | "identity" => Some(CachePolicy::Fixed {
             ttl: SWARM_AND_IDENTITY_TTL,
             timeout: DEFAULT_READ_TIMEOUT,
@@ -399,6 +404,8 @@ mod tests {
         assert!(policy_for_request(&req("backend", &["antigravity-swarm"])).is_some());
         assert!(policy_for_request(&req("backend", &["antigravity-swarm-member"])).is_some());
         assert!(policy_for_request(&req("backend", &["identity"])).is_some());
+        assert!(policy_for_request(&req("backend", &["attachment-thumbnail"])).is_some());
+        assert!(policy_for_request(&req("backend", &["attachment-read"])).is_none());
 
         assert!(policy_for_request(&req("backend", &["catalog-write"])).is_none());
         assert!(policy_for_request(&req("backend", &["proxy", "--pane", "hc:t1"])).is_none());

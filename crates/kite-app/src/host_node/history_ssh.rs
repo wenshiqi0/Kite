@@ -879,6 +879,85 @@ async fn incremental_history_reuses_unchanged_question_controls() {
 }
 
 #[tokio::test]
+async fn thumbnail_and_original_cross_separate_ssh_commands() {
+    let fixture = Fixture::new(false).await;
+    let node = composer::require_node(&fixture.ssh).await.unwrap();
+    assert_eq!(node["attachmentThumbnailApi"], 1);
+    let png = include_bytes!("../../../../docs/spec/assets/android-workspace.png");
+    let id = hex::encode(openssl::sha::sha256(png));
+    let images = fixture
+        .root
+        .path()
+        .join(".local/state/kite/codex/generated-images");
+    fs::create_dir_all(&images).unwrap();
+    fs::write(images.join(&id), png).unwrap();
+    let generated = composer::Attachment {
+        path: format!("kite-image:{id}"),
+        id,
+        name: "generated.png".into(),
+        mime: "image/png".into(),
+        size: png.len() as u64,
+    };
+    let thumb = composer::download_thumbnail(&fixture.ssh, &generated)
+        .await
+        .unwrap();
+    assert!(thumb.len() < png.len() / 4);
+    assert_eq!(
+        composer::download_image(&fixture.ssh, &generated.id)
+            .await
+            .unwrap(),
+        png
+    );
+
+    let mut files = vec![("screen.png", "image/png", png.as_slice())];
+    if Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .await
+        .is_ok()
+    {
+        let mp4 =
+            include_bytes!("../../../../android/app/src/androidTest/assets/multimodal-owned.mp4");
+        files.push(("clip.mp4", "video/mp4", mp4.as_slice()));
+    }
+    for (name, mime, source) in files {
+        let id = hex::encode(&openssl::sha::sha256(source)[..16]);
+        let directory = fixture
+            .root
+            .path()
+            .join(".local/share/kite/uploads")
+            .join(&id);
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(name);
+        fs::write(&path, source).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let file = composer::Attachment {
+            path: path.to_string_lossy().into_owned(),
+            id,
+            name: name.into(),
+            mime: mime.into(),
+            size: source.len() as u64,
+        };
+        let thumb = composer::download_thumbnail(&fixture.ssh, &file)
+            .await
+            .unwrap();
+        eprintln!(
+            "{name}: {} original bytes, {} thumbnail bytes",
+            source.len(),
+            thumb.len()
+        );
+        assert!(thumb.len() < source.len() / 4);
+        assert_eq!(
+            composer::download_attachment(&fixture.ssh, &file)
+                .await
+                .unwrap(),
+            source
+        );
+    }
+    fixture.ssh.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
     let fixture = Fixture::new(false).await;
     let command = format!("echo {}", "input ".repeat(250));

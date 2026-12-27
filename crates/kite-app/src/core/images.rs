@@ -7,6 +7,23 @@ impl AppCore {
         context: String,
         id: String,
     ) -> Result<Vec<u8>, AppError> {
+        self.read_chat_attachment(context, id, false).await
+    }
+
+    pub async fn chat_thumbnail(
+        self: &Arc<Self>,
+        context: String,
+        id: String,
+    ) -> Result<Vec<u8>, AppError> {
+        self.read_chat_attachment(context, id, true).await
+    }
+
+    async fn read_chat_attachment(
+        self: &Arc<Self>,
+        context: String,
+        id: String,
+        thumbnail: bool,
+    ) -> Result<Vec<u8>, AppError> {
         let core = self.clone();
         dispatch(async move {
             let snapshot = core.snapshot();
@@ -50,7 +67,12 @@ impl AppCore {
                     )
                 })?;
             let connection = core.connection()?;
-            let bytes = if file.path == format!("kite-image:{id}") {
+            let bytes = if thumbnail {
+                if !connection.supports_attachment_thumbnail {
+                    return Err(AppError::State("host thumbnails unavailable".into()));
+                }
+                composer::download_thumbnail(&connection.ssh, file).await?
+            } else if file.path == format!("kite-image:{id}") {
                 composer::download_image(&connection.ssh, &id).await?
             } else {
                 composer::download_attachment(&connection.ssh, file).await?

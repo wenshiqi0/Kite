@@ -53,6 +53,7 @@ import {
 import { nativeHistoryFile } from "@kite/providers/native-history";
 import { serveOwner } from "@kite/providers/owner";
 import { isHerdrCoreHandle, isIdleShellProcessInfo } from "@kite/providers/terminal-backend";
+import { attachmentThumbnail } from "@kite/providers/thumbnail";
 import { attachmentRead, readGeneratedImage, upload } from "@kite/providers/uploads";
 import { worktreesAction } from "@kite/providers/worktrees";
 import { input, lines } from "@kite/runtime";
@@ -356,6 +357,9 @@ export async function main(argv: string[]): Promise<void> {
       break;
     case "attachment-read":
       process.stdout.write(await attachmentRead(arg("id"), arg("name")));
+      break;
+    case "attachment-thumbnail":
+      process.stdout.write(await attachmentThumbnail(arg("id"), arg("name")));
       break;
     case "image-read":
       process.stdout.write(readGeneratedImage(arg("id")));

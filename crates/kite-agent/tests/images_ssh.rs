@@ -1,6 +1,6 @@
 //! Real authenticated SSH channels, owned ephemeral keys and no local host changes.
 use kite_agent::composer::{
-    Attachment, download_attachment, download_image, helper_command, quote,
+    Attachment, download_attachment, download_image, download_thumbnail, helper_command, quote,
 };
 use kite_ssh::{Session, Target};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
@@ -158,6 +158,52 @@ async fn uploaded_attachment_headers_and_binary_payload_survive_authenticated_ss
     // Remote links have no declared size until their first bounded download.
     file.size = 0;
     assert_eq!(download_attachment(&ssh, &file).await.unwrap(), bytes);
+    ssh.close().await.unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn thumbnails_reject_originals_oversize_and_mismatched_sources() {
+    let file = Attachment {
+        id: "c".repeat(32),
+        name: "cover.png".into(),
+        mime: "image/png".into(),
+        size: 500_000,
+        path: "unused by transport".into(),
+    };
+    let command = helper_command(&format!(
+        "attachment-thumbnail --id {} --name {}",
+        quote(&file.id),
+        quote(&file.name)
+    ));
+    let thumb = b"RIFF....WEBP";
+    let header = serde_json::json!({
+        "id": file.id, "name": file.name, "sourceSize": file.size,
+        "size": thumb.len(), "sha256": hex::encode(openssl::sha::sha256(thumb)),
+    });
+    for (field, value) in [
+        ("size", serde_json::json!(96 * 1024 + 1)),
+        ("sourceSize", serde_json::json!(file.size + 1)),
+        ("id", serde_json::json!("a".repeat(32))),
+        ("sha256", serde_json::json!("0".repeat(64))),
+    ] {
+        let mut bad = header.clone();
+        bad[field] = value;
+        let mut response = format!("{bad}\n").into_bytes();
+        response.extend_from_slice(thumb);
+        let (ssh, task) = fixture_command(command.clone(), response).await;
+        assert!(download_thumbnail(&ssh, &file).await.is_err());
+        ssh.close().await.unwrap();
+        task.abort();
+    }
+    let png = b"\x89PNG\r\n\x1a\n";
+    let mut bad = header;
+    bad["size"] = serde_json::json!(png.len());
+    bad["sha256"] = serde_json::json!(hex::encode(openssl::sha::sha256(png)));
+    let mut response = format!("{bad}\n").into_bytes();
+    response.extend_from_slice(png);
+    let (ssh, task) = fixture_command(command, response).await;
+    assert!(download_thumbnail(&ssh, &file).await.is_err());
     ssh.close().await.unwrap();
     task.abort();
 }

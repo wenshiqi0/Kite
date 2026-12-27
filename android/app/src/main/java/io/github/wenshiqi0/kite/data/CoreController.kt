@@ -10,6 +10,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import io.github.wenshiqi0.kite.ConnectionService
 import io.github.wenshiqi0.kite.R
+import io.github.wenshiqi0.kite.core.AttachmentInfo
 import io.github.wenshiqi0.kite.core.ConnectionStatus
 import io.github.wenshiqi0.kite.core.CoreObserver
 import io.github.wenshiqi0.kite.core.CoreSnapshot
@@ -118,35 +119,15 @@ class CoreController(private val context: Context) {
     private var service: ConnectionService? = null
     private var initializing = true
 
-    private val imageDownloads = kotlinx.coroutines.sync.Mutex()
-    suspend fun generatedImage(conversation: String, id: String): File = withContext(Dispatchers.IO) {
-        require(id.matches(Regex("[a-f0-9]{64}")))
-        imageDownloads.lock()
-        try {
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            val namespace = digest.digest(conversation.toByteArray()).joinToString("") { "%02x".format(it) }
-            val root = File(context.filesDir, "generated-images/$namespace").apply { mkdirs() }
-            val file = File(root, id)
-            fun valid(): Boolean = file.isFile && file.length() in 1..(25L * 1024 * 1024) &&
-                file.inputStream().use { source ->
-                    digest.reset()
-                    val buffer = ByteArray(65536)
-                    while (true) { val count = source.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) }
-                    digest.digest().joinToString("") { "%02x".format(it) } == id
-                }
-            if (!valid()) {
-                val bytes = core.chatImage(conversation, id)
-                val temporary = File.createTempFile("image-", ".tmp", root)
-                try {
-                    temporary.outputStream().use { it.write(bytes) }
-                    check(temporary.renameTo(file)) { "Could not save image" }
-                } finally { temporary.delete() }
-            }
-            file
-        } finally { imageDownloads.unlock() }
-    }
+    private val attachments = MessageAttachmentCache(context.filesDir, context.cacheDir)
 
-    suspend fun messageAttachment(conversation: String, attachment: io.github.wenshiqi0.kite.core.AttachmentInfo): File =
+    internal suspend fun messageCover(conversation: String, attachment: AttachmentInfo) =
+        attachments.cover(conversation, attachment) { core.chatThumbnail(conversation, attachment.id) }
+
+    suspend fun generatedImage(conversation: String, id: String): File =
+        attachments.original(conversation, id, 0uL, generated = true) { core.chatImage(conversation, id) }
+
+    suspend fun messageAttachment(conversation: String, attachment: AttachmentInfo): File =
         if (attachment.generatedImage) generatedImage(conversation, attachment.id)
         else cachedAttachment(conversation, attachment.id, attachment.size)
 
@@ -154,29 +135,8 @@ class CoreController(private val context: Context) {
         cachedAttachment(conversation, id, 0uL).readText()
     }
 
-    private suspend fun cachedAttachment(conversation: String, id: String, expectedSize: ULong): File = withContext(Dispatchers.IO) {
-        require(id.matches(Regex("[a-f0-9]{32}")))
-        imageDownloads.lock()
-        try {
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            fun hash(bytes: ByteArray) = digest.digest(bytes).joinToString("") { "%02x".format(it) }
-            val root = File(context.filesDir, "message-attachments/" + hash(conversation.toByteArray())).apply { mkdirs() }
-            val file = File(root, id)
-            val checksum = File(root, "$id.sha256")
-            val valid = file.isFile && (expectedSize == 0uL || file.length() == expectedSize.toLong()) &&
-                file.length() in 1..(25L * 1024 * 1024) && checksum.isFile && hash(file.readBytes()) == checksum.readText()
-            if (!valid) {
-                val bytes = core.chatAttachment(conversation, id)
-                val temporary = File.createTempFile("attachment-", ".tmp", root)
-                try {
-                    temporary.writeBytes(bytes)
-                    check(temporary.renameTo(file)) { "Could not cache attachment" }
-                    checksum.writeText(hash(bytes))
-                } finally { temporary.delete() }
-            }
-            file
-        } finally { imageDownloads.unlock() }
-    }
+    private suspend fun cachedAttachment(conversation: String, id: String, expectedSize: ULong): File =
+        attachments.original(conversation, id, expectedSize, generated = false) { core.chatAttachment(conversation, id) }
 
     val core = KiteCore(DeviceKeyStore(context), object : CoreObserver {
         private val lock = Any()

@@ -132,7 +132,7 @@ struct ChatAttachmentContent: View {
                         } else {
                             ForEach(Array(group.enumerated()), id: \.offset) { _, file in
                                 if let target {
-                                    Button { open(file, at: target) } label: { fileLabel(file) }
+                                    Button { open(file, at: target) } label: { fileLabel(file, at: target) }
                                         .buttonStyle(.plain).help(tr("chat_attachment_open"))
                                 } else {
                                     fileLabel(file)
@@ -161,12 +161,12 @@ struct ChatAttachmentContent: View {
     @ViewBuilder
     private func imageGroup(_ files: [AttachmentInfo], at target: Destination) -> some View {
         if files.count == 1, let file = files.first {
-            ChatAttachmentThumbnail(model: model, file: file, target: target, square: false) { open(file, at: target) }
+            imageButton(file, at: target, square: false)
         } else {
             let count = files.count == 2 || files.count == 4 ? 2 : 3
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: count), spacing: 5) {
                 ForEach(Array(files.enumerated()), id: \.offset) { _, file in
-                    ChatAttachmentThumbnail(model: model, file: file, target: target, square: true) { open(file, at: target) }
+                    imageButton(file, at: target, square: true)
                 }
             }
         }
@@ -178,7 +178,17 @@ struct ChatAttachmentContent: View {
         openPage(ChatAttachmentPreview.page(model: model, file: file, target: target))
     }
 
-    private func fileLabel(_ file: AttachmentInfo) -> some View {
+    private func imageButton(_ file: AttachmentInfo, at target: Destination, square: Bool) -> some View {
+        Button { open(file, at: target) } label: {
+            ChatAttachmentThumbnail(model: model, file: file, target: target, square: square)
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .help(file.name)
+        .accessibilityLabel(file.name).accessibilityHint(tr("chat_attachment_open"))
+    }
+
+    private func fileLabel(_ file: AttachmentInfo, at target: Destination? = nil) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return Label {
             VStack(alignment: .leading, spacing: 2) {
@@ -194,7 +204,12 @@ struct ChatAttachmentContent: View {
                 }
             }
         } icon: {
-            Image(systemName: ChatAttachmentKind(file).icon).foregroundStyle(KitePalette.link)
+            if let target, ChatAttachmentKind(file) == .video {
+                ChatAttachmentThumbnail(model: model, file: file, target: target, square: false)
+                    .frame(width: 96, height: 56)
+            } else {
+                Image(systemName: ChatAttachmentKind(file).icon).foregroundStyle(KitePalette.link)
+            }
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -210,100 +225,88 @@ private struct ChatAttachmentThumbnail: View {
     let file: AttachmentInfo
     let target: Destination
     let square: Bool
-    let open: () -> Void
-    @State private var attempt = 0
-    @State private var loaded: (Request, Result<CGImage?, Error>)?
+    @State private var loaded: (Request, CGImage?)?
 
     private struct Request: Hashable {
         let target: Destination
         let file: AttachmentInfo
-        let attempt: Int
     }
 
     var body: some View {
-        let request = Request(target: target, file: file, attempt: attempt)
-        let result = loaded?.0 == request ? loaded?.1 : nil
+        let request = Request(target: target, file: file)
+        let video = ChatAttachmentKind(file) == .video
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let badgeShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         Group {
-            if square { KitePalette.toolSurface.aspectRatio(1, contentMode: .fit) }
+            if video { KitePalette.toolSurface }
+            else if square { KitePalette.toolSurface.aspectRatio(1, contentMode: .fit) }
             else { KitePalette.toolSurface.frame(height: 156) }
         }
         .overlay {
-            switch result {
-            case .success(let image):
-                Button(action: open) {
-                    GeometryReader { geometry in
-                        if let image {
-                            let long = !square && image.height > 2 * image.width
-                            Image(decorative: image, scale: 1).resizable()
-                                .aspectRatio(contentMode: square || long ? .fill : .fit)
-                                .frame(width: geometry.size.width, height: geometry.size.height,
-                                       alignment: long ? .top : .center).clipped()
-                                .background(isSVGChatAttachment(file) ? Color.white : Color.clear)
-                                .overlay(alignment: .bottomTrailing) {
-                                    if long {
-                                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                            .font(.caption)
-                                            .foregroundStyle(KitePalette.text)
-                                            .padding(6)
-                                            .background(KitePalette.surface.opacity(0.88), in: badgeShape)
-                                            .overlay {
-                                                badgeShape.strokeBorder(KitePalette.line, lineWidth: 1)
-                                                    .allowsHitTesting(false)
-                                            }
-                                            .padding(6).accessibilityHidden(true)
-                                    }
-                                }
-                        } else {
-                            Label(file.name, systemImage: "photo")
-                                .lineLimit(2)
-                                .font(.caption)
-                                .foregroundStyle(KitePalette.muted)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                    }.contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .help(file.name)
-                .accessibilityLabel(file.name).accessibilityHint(tr("chat_attachment_open"))
-            case .failure:
-                VStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.circle")
+            if let loaded, loaded.0 == request {
+                if let image = loaded.1 {
+                    thumbnail(image, video: video)
+                } else if !video {
+                    Label(file.name, systemImage: "photo")
+                        .lineLimit(2)
                         .font(.caption)
-                        .foregroundStyle(KitePalette.error)
-                        .accessibilityHidden(true)
-                    Text(tr("chat_attachment_failed"))
-                        .font(.caption2)
-                        .foregroundStyle(KitePalette.error)
-                        .multilineTextAlignment(.center)
-                    Button(tr("retry")) { attempt += 1 }
-                        .buttonStyle(KiteSecondaryButtonStyle(minHeight: 22, horizontalPadding: 8, cornerRadius: 6))
-                }.padding(4)
-            case nil:
+                        .foregroundStyle(KitePalette.muted)
+                }
+            } else if !video {
                 ProgressView()
                     .controlSize(.small)
                     .tint(KitePalette.running)
                     .accessibilityLabel(tr("chat_attachment_loading"))
             }
         }
+        .overlay {
+            if video {
+                Image(systemName: "play.fill")
+                    .foregroundStyle(.white)
+                    .padding(7)
+                    .background(.black.opacity(0.55), in: Circle())
+                    .accessibilityHidden(true)
+            }
+        }
         .clipShape(shape)
         .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
+        .contentShape(Rectangle())
         .task(id: request, priority: .utility) {
-            do {
-                let data = try await Self.downloads.load {
-                    guard model.destination == target else { throw CancellationError() }
-                    return try await model.loadChatAttachment(context: target.conversation, file: file)
-                }
-                let image = await decodeChatAttachmentImage(data, file: file, maxPixels: 720)
-                try Task.checkCancellation()
-                guard model.destination == target else { return }
-                loaded = (request, .success(image))
-            } catch {
-                guard !Task.isCancelled, !(error is CancellationError), model.destination == target else { return }
-                loaded = (request, .failure(error))
+            let data = try? await Self.downloads.load {
+                guard model.destination == target else { throw CancellationError() }
+                return try await model.loadChatAttachment(context: target.conversation, id: file.id, request: .thumbnail)
             }
+            var image: CGImage?
+            if let data {
+                image = await decodeChatAttachmentImage(data, file: nil, maxPixels: 512)
+            }
+            guard !Task.isCancelled, model.destination == target else { return }
+            loaded = (request, image)
+        }
+    }
+
+    private func thumbnail(_ image: CGImage, video: Bool) -> some View {
+        let badgeShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let long = !square && !video && image.height > 2 * image.width
+        return GeometryReader { geometry in
+            Image(decorative: image, scale: 1).resizable()
+                .aspectRatio(contentMode: square || long || video ? .fill : .fit)
+                .frame(width: geometry.size.width, height: geometry.size.height,
+                       alignment: long ? .top : .center).clipped()
+                .background(isSVGChatAttachment(file) ? Color.white : Color.clear)
+                .overlay(alignment: .bottomTrailing) {
+                    if long {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption)
+                            .foregroundStyle(KitePalette.text)
+                            .padding(6)
+                            .background(KitePalette.surface.opacity(0.88), in: badgeShape)
+                            .overlay {
+                                badgeShape.strokeBorder(KitePalette.line, lineWidth: 1)
+                                    .allowsHitTesting(false)
+                            }
+                            .padding(6).accessibilityHidden(true)
+                    }
+                }
         }
     }
 }
@@ -345,10 +348,10 @@ final class ChatAttachmentThumbnailDownloads {
     }
 }
 
-func decodeChatAttachmentImage(_ data: Data, file: AttachmentInfo, maxPixels: Int) async -> CGImage? {
+func decodeChatAttachmentImage(_ data: Data, file: AttachmentInfo?, maxPixels: Int) async -> CGImage? {
     guard !Task.isCancelled else { return nil }
     let imageData: Data
-    if isSVGChatAttachment(file) {
+    if let file, isSVGChatAttachment(file) {
         guard let png = renderAttachmentSvg(bytes: data, maxPixels: UInt32(maxPixels)) else { return nil }
         imageData = png
     } else {

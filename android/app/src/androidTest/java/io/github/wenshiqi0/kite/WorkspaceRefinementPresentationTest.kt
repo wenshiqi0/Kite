@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.wenshiqi0.kite.core.*
+import io.github.wenshiqi0.kite.data.MessageAttachmentCache
 import io.github.wenshiqi0.kite.ui.*
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import io.github.wenshiqi0.kite.ui.theme.KiteTheme
@@ -102,6 +103,54 @@ class WorkspaceRefinementPresentationTest {
                 screenshot("inline-document-preview.png")
             }
         } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun imageAndVideoCoversWorkBeforeTheOriginalIsAvailable() {
+        val context = test.targetContext
+        val conversation = "owned-attachment-covers"
+        val cache = MessageAttachmentCache(context.filesDir, context.cacheDir)
+        val image = AttachmentInfo("a".repeat(32), "screen.png", "image/png", 0uL, false)
+        val video = AttachmentInfo("b".repeat(32), "video.mp4", "video/mp4", 0uL, false)
+        val missing = image.copy(id = "c".repeat(32), name = "no-cover.png")
+        val bitmap = Bitmap.createBitmap(128, 72, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.BLUE) }
+        val webp = java.io.ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.WEBP, 72, it) }.toByteArray()
+        bitmap.eraseColor(android.graphics.Color.RED)
+        val original = java.io.ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+        bitmap.recycle()
+        val covers = runBlocking { listOf(image, video).map { cache.cover(conversation, it) { webp } } }
+        var originals: File? = null
+        try {
+            overlay({
+                val activity = LocalActivity.current as MainActivity
+                val vm = androidx.compose.runtime.remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+                Column(Modifier.fillMaxWidth().safeDrawingPadding().padding(12.dp)) {
+                    MessageAttachments(vm, listOf(image, video, missing), {}, {}, conversation)
+                }
+            }) {
+                waitFor("Covers and a clickable placeholder appear offline") {
+                    find(description = image.name) != null && find(description = context.getString(R.string.attachment_video_poster)) != null &&
+                        find(text = missing.name) != null
+                }
+                screenshot("image-and-video-covers.png")
+                for (attachment in listOf(image, missing)) {
+                    originals = runBlocking { cache.original(conversation, attachment.id, 0uL, false) { original } }.parentFile
+                    val node = if (attachment == image) find(description = image.name) else find(text = missing.name)
+                    assertTrue(actionNode(requireNotNull(node), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                    waitFor("Open uses the original") {
+                        if (find(text = context.getString(R.string.attachment_save))?.isEnabled != true) return@waitFor false
+                        val screen = test.uiAutomation.takeScreenshot()
+                        try { screen.getPixel(screen.width / 2, screen.height / 2) == android.graphics.Color.RED }
+                        finally { screen.recycle() }
+                    }
+                    val dismiss = requireNotNull(find(text = context.getString(R.string.dismiss)))
+                    assertTrue(actionNode(dismiss, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                    waitFor("Return to the list") { find(text = context.getString(R.string.attachment_save)) == null }
+                }
+            }
+        } finally {
+            covers.first().file.parentFile?.deleteRecursively()
+            originals?.deleteRecursively()
+        }
     }
 
     @Test fun toolMediaUsesFullWidthAndImagesFormCompactAlbums() {

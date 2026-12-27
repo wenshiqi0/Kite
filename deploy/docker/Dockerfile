@@ -19,7 +19,7 @@ RUN test "$TARGETARCH" = amd64 && \
       xserver-xorg-core xserver-xorg-video-dummy xserver-xorg-input-libinput \
       x11-xserver-utils x11-utils xauth xdotool xinput xclip \
       xfce4-session xfce4-panel xfwm4 xfdesktop4 xfce4-settings xfce4-terminal thunar libgtk-3-0t64 \
-      pulseaudio pulseaudio-utils \
+      pulseaudio pulseaudio-utils ffmpeg \
       fonts-noto-cjk fonts-noto-color-emoji fcitx5 fcitx5-pinyin fcitx5-frontend-gtk3 jq $EXTRA_APT_PACKAGES && \
     curl -fSL --retry 3 "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip" -o /tmp/bun.zip && \
     echo "$BUN_SHA256  /tmp/bun.zip" | sha256sum -c - && \

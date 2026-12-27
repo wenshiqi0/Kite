@@ -450,6 +450,7 @@ mod tests {
                 history_capabilities: Default::default(),
                 supports_history_window: false,
                 supports_compact_history: false,
+                supports_attachment_thumbnail: false,
                 supports_resource_summary: false,
                 supports_catalog_watch: false,
                 supports_workspace_watch: false,

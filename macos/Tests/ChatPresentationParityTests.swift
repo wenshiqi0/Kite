@@ -182,10 +182,19 @@ final class ChatPresentationParityTests: XCTestCase {
                                    generatedImage: true)
         let upload = AttachmentInfo(id: String(repeating: "b", count: 32), name: "uploaded.png", mime: "image/png", size: 1,
                                     generatedImage: false)
+        for file in [image, upload] {
+            let cover = try await model.loadChatAttachment(context: snapshot.conversationContext, id: file.id, request: .thumbnail)
+            XCTAssertEqual(cover, Data([3]))
+        }
+        XCTAssertEqual(core.attachmentCalls, 0)
         let generated = try await model.loadChatAttachment(context: snapshot.conversationContext, file: image)
         let uploaded = try await model.loadChatAttachment(context: snapshot.conversationContext, file: upload)
         XCTAssertEqual(generated, Data([1]))
         XCTAssertEqual(uploaded, Data([2]))
+        let cached = try await model.loadChatAttachment(context: snapshot.conversationContext, id: upload.id, request: .thumbnail)
+        XCTAssertEqual(cached, Data([3]))
+        XCTAssertEqual(core.thumbnailCalls, 2)
+        XCTAssertEqual(core.attachmentCalls, 1)
         do {
             _ = try await model.loadChatAttachment(context: "old-conversation", file: image)
             XCTFail("An attachment from a different conversation should be canceled")
@@ -272,6 +281,7 @@ private final class ChatAttachmentCoreFixture: KiteCore, @unchecked Sendable {
     private let delayNanoseconds: UInt64
     private var failAttachmentOnce: Bool
     private var attachmentCallCount = 0
+    private var thumbnailCallCount = 0
 
     init(generated: Data = Data([1]), delayNanoseconds: UInt64 = 0, failAttachmentOnce: Bool = false) {
         self.generated = generated
@@ -282,6 +292,13 @@ private final class ChatAttachmentCoreFixture: KiteCore, @unchecked Sendable {
     required init(unsafeFromHandle handle: UInt64) { fatalError("The attachment fixture uses a handle-less Core") }
 
     var attachmentCalls: Int { lock.withLock { attachmentCallCount } }
+    var thumbnailCalls: Int { lock.withLock { thumbnailCallCount } }
+
+    override func chatThumbnail(context: String, id: String) async throws -> Data {
+        XCTAssertEqual(context, "fixture-conversation")
+        lock.withLock { thumbnailCallCount += 1 }
+        return Data([3])
+    }
 
     override func conversationSince(context: String, revision: UInt64) -> ConversationDeltaInfo {
         ConversationDeltaInfo(context: context, revision: revision, reset: false, edits: [])
