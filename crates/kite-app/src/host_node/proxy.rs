@@ -686,11 +686,17 @@ where
 }
 
 #[cfg(any(target_os = "linux", test))]
+const CATALOG_LIMIT: usize = 1024 * 1024;
+
+#[cfg(any(target_os = "linux", test))]
 fn apply_standalone_human_turn_catalog_bytes(
     raw: &[u8],
     thread_id: &str,
     manual_permission: bool,
 ) -> std::result::Result<Option<Vec<u8>>, String> {
+    if raw.len() > CATALOG_LIMIT {
+        return Err("session catalog is full".to_string());
+    }
     let mut catalog: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let Some(root) = catalog.as_object_mut() else {
         return Ok(None);
@@ -742,9 +748,11 @@ fn apply_standalone_human_turn_catalog_bytes(
         root.insert("revision".to_string(), json!(revision + 1));
     }
     root.insert("now_ms".to_string(), json!(now_ms()));
-    serde_json::to_vec(&catalog)
-        .map(Some)
-        .map_err(|e| e.to_string())
+    let bytes = serde_json::to_vec(&catalog).map_err(|e| e.to_string())?;
+    if bytes.len() > CATALOG_LIMIT {
+        return Err("session catalog is full".to_string());
+    }
+    Ok(Some(bytes))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1808,9 +1816,9 @@ mod tests {
         make_private_dir(&catalog_dir);
         let child_thread = "66666666-6666-4777-8888-999999999999";
         let sessions_path = catalog_dir.join("sessions.json");
-        fs::write(
+        atomic_write_private(
             &sessions_path,
-            serde_json::to_vec(&json!({
+            &serde_json::to_vec(&json!({
                 "version": 1,
                 "revision": 3,
                 "sessions": [
@@ -2282,6 +2290,48 @@ mod tests {
         let kept_on_request: Value =
             serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
         assert_eq!(kept_on_request["approval_policy"], "on-request");
+
+        // PR #97 B-2 regression: updating `strict` -> `human_in_the_loop` (+11 bytes) MUST NOT
+        // write a catalog exceeding Bun's 1 MiB readJson limit; fail closed while preserving both
+        // the original 1 MiB catalog and existing permission file.
+        let mut full_catalog = json!({
+            "version": 1,
+            "revision": 100000,
+            "now_ms": now_ms(),
+            "sessions": [
+                {
+                    "id": "a".repeat(32),
+                    "provider": "codex",
+                    "title": "Boundary strict",
+                    "reference": { "source": "kite:codex", "agent": "codex", "kind": "id", "value": thread },
+                    "delegation": { "policy": "strict" }
+                },
+                {
+                    "id": "f".repeat(32),
+                    "provider": "future_unknown_provider",
+                    "title": "Opaque filler",
+                    "opaque": ""
+                }
+            ]
+        });
+        let base_len = serde_json::to_vec(&full_catalog).unwrap().len();
+        assert!(base_len < CATALOG_LIMIT);
+        let pad_len = CATALOG_LIMIT - base_len;
+        full_catalog["sessions"][1]["opaque"] = json!("p".repeat(pad_len));
+        let exact_1mib = serde_json::to_vec(&full_catalog).unwrap();
+        assert_eq!(exact_1mib.len(), CATALOG_LIMIT);
+        atomic_write_private(&sessions_path, &exact_1mib).unwrap();
+        let full_err =
+            observe_codex_proxy_line_with(&sideband_ep, never_line.as_bytes(), uid, || {
+                Ok((4242, "987654".into()))
+            })
+            .unwrap_err();
+        assert!(full_err.contains("session catalog is full"));
+        assert_eq!(fs::read(&sessions_path).unwrap(), exact_1mib);
+        let perm_unchanged: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(perm_unchanged["approval_policy"], "on-request");
+        // Restore compact catalog for subsequent assertions.
+        atomic_write_private(&sessions_path, &serde_json::to_vec(&hitl_catalog).unwrap()).unwrap();
 
         // "default" deletes the override file.
         let reset_line = format!(

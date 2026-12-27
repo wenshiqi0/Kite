@@ -545,7 +545,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
     // host config.toml `approval_policy = "never"`), if persisting the per-turn permission file
     // fails (e.g. regular file blocking `permissions` dir), websocketProxy MUST fail closed,
     // forward 0 turn/start frames, AND keep `sessions.json` at `strict` without unlocking it.
-    writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "never"\n');
+    writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "never"\n', { mode: 0o600 });
     await patchSession(record.id, { delegation: { policy: "strict" } });
     const revBeforePermFail = (await catalogRead()).revision;
     const permDirPath = join(dir, ".local/state/kite/codex/permissions");
@@ -761,7 +761,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
           ),
         ).rejects.toThrow("lock timed out");
       } finally {
-        writeFileSync(join(catalogRoot(), "sessions.json"), catalogBackup);
+        writeFileSync(join(catalogRoot(), "sessions.json"), catalogBackup, { mode: 0o600 });
       }
     } finally {
       heldPermLock?.();
@@ -848,6 +848,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
                   approval_policy: "untrusted",
                   updated_ms: Date.now() + 1,
                 }),
+                { mode: 0o600 },
               );
               throw new Error("simulated concurrent replace before sync error");
             }
@@ -890,6 +891,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
                   approval_policy: "on-request",
                   updated_ms: Date.now() + 1,
                 }),
+                { mode: 0o600 },
               );
               throw new Error("simulated concurrent create after unlink before sync error");
             }

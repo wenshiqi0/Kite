@@ -1252,7 +1252,7 @@ export class AcpControl {
       this.verifyRecordWriteCwd(freshRecord, cwd);
       const settings = acpTurnSettings(freshRecord.provider, backend.settings, policy);
       const codexApprovalPolicy =
-        freshRecord.provider === "codex" && policy === "auto" ? "never" : undefined;
+        freshRecord.provider === "codex" ? (policy === "auto" ? "never" : "on-request") : undefined;
       // Serialize against the actual owner, including clients outside the gateway.
       const ack = object(
         object(

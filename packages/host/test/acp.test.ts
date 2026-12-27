@@ -314,7 +314,7 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
   };
   const shareDir = join(f.root, ".local/share/kite");
   const harnessDir = (thread: string) => join(f.root, ".local/state/kite/harnesses", thread);
-  mkdirSync(shareDir, { recursive: true });
+  mkdirSync(shareDir, { recursive: true, mode: 0o700 });
   writeFileSync(
     join(shareDir, "sessions.json"),
     JSON.stringify({
@@ -773,23 +773,26 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
   const codexStandaloneThread = "44444444-2222-3333-4444-555555555555";
   const shareDir = join(f.root, ".local/share/kite");
   const harnessDir = (thread: string) => join(f.root, ".local/state/kite/harnesses", thread);
-  mkdirSync(shareDir, { recursive: true });
+  mkdirSync(shareDir, { recursive: true, mode: 0o700 });
   for (const [thread, permission] of [
     [standaloneStrictThread, "turbo"],
     [standaloneAutoThread, "default"],
     [childStrictThread, "turbo"],
   ] as const) {
-    mkdirSync(harnessDir(thread), { recursive: true });
+    mkdirSync(harnessDir(thread), { recursive: true, mode: 0o700 });
     writeFileSync(
       join(harnessDir(thread), "state.json"),
       JSON.stringify({ session_settings: { tool_permission: permission } }),
+      { mode: 0o600 },
     );
   }
   const codexHome = join(f.root, ".codex");
-  mkdirSync(codexHome, { recursive: true });
-  writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "on-request"\n');
+  mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+  writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "on-request"\n', {
+    mode: 0o600,
+  });
   const codexPermDir = join(f.root, ".local/state/kite/codex/permissions");
-  mkdirSync(codexPermDir, { recursive: true });
+  mkdirSync(codexPermDir, { recursive: true, mode: 0o700 });
   const pane = `codex:${codexStandaloneThread}`;
   const writeCodexPerm = (approvalPolicy: string) =>
     writeFileSync(
@@ -803,6 +806,7 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
         approval_policy: approvalPolicy,
         updated_ms: Date.now(),
       }),
+      { mode: 0o600 },
     );
   writeFileSync(
     join(shareDir, "sessions.json"),
@@ -876,6 +880,7 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
         },
       ],
     }),
+    { mode: 0o600 },
   );
 
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: f.root, KITE_ACP_MACHINE: machine };
@@ -1128,6 +1133,7 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
         },
       ],
     }),
+    { mode: 0o600 },
   );
   rmSync(codexPermDir, { recursive: true, force: true });
   writeFileSync(codexPermDir, "blocking-file");
@@ -1218,6 +1224,7 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
         socket: ownerSock,
         last_open_ms: Date.now(),
       }),
+      { mode: 0o600 },
     );
     writeFileSync(
       join(codexPermDir, `${codexStandaloneThread}.json`),
@@ -1230,6 +1237,7 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
         approval_policy: "on-request",
         updated_ms: Date.now(),
       }),
+      { mode: 0o600 },
     );
     const permFilePath = join(codexPermDir, `${codexStandaloneThread}.json`);
     await expect(
@@ -1377,6 +1385,41 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
       (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
     ).toContain("requires a verified local parent");
     // Standalone spawn also cannot inherit revoked auto.
+    expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--standalone")).toMatchObject({
+      code: 0,
+    });
+    expect(latest().policy).toBe("human_in_the_loop");
+    expect(latest().inheritedFromParent).toBeUndefined();
+    expect(
+      (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--standalone", "--policy", "auto"))
+        .error,
+    ).toContain("requires a verified local parent");
+
+    // PR #97 B-1 regression: with global Codex config.toml `approval_policy = "never"`,
+    // after human UI downgrades standalone `auto` -> `human_in_the_loop` + `on-request`,
+    // a subsequent ordinary non-auto ACP turn (passing `approvalPolicy: "on-request"`) MUST
+    // preserve the manual override so NEITHER ordinary child NOR standalone spawn re-inherits `auto`.
+    writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "never"\n', { mode: 0o600 });
+    process.env.HOME = f.root;
+    process.env.CODEX_HOME = codexHome;
+    observeCodexProxyLine(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: codexStandaloneThread, approvalPolicy: "on-request", input: [] },
+      }),
+    );
+    expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBe("on-request");
+    if (prevHome5 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome5;
+    if (prevCodexHome5 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome5;
+    expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+    expect(latest().policy).toBe("human_in_the_loop");
+    expect(latest().inheritedFromParent).toBeUndefined();
+    expect(
+      (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+    ).toContain("requires a verified local parent");
     expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--standalone")).toMatchObject({
       code: 0,
     });

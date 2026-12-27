@@ -269,6 +269,9 @@ test("Codex ACP starts the first turn from live thread status and rejects an act
   const first = prompt(4);
   await until(() => owner.active);
   expect(owner.calls.slice(1).map(([method]) => method)).toEqual(["thread/read", "turn/start"]);
+  // PR #97 B-1: legacy strict Codex ACP prompt must explicitly pass approvalPolicy="on-request"
+  // so it never deletes an existing manual override or falls back to host config.toml="never".
+  expect(owner.calls[2]?.[1]).toMatchObject({ approvalPolicy: "on-request" });
   owner.event({
     method: "turn/completed",
     params: { threadId: `thread-${id}`, turn: { id: "turn", status: "completed" } },
@@ -1338,6 +1341,14 @@ test("v2 auto policy runs target auto tier without linked worktree while preserv
   expect(raceFixture.records.find((r) => r.id === raceId)?.delegation?.policy).toBe(
     "human_in_the_loop",
   );
+  // (c) PR #97 B-1: subsequent ordinary (non-auto) ACP submit on the downgraded human_in_the_loop
+  //     Codex session MUST explicitly send approvalPolicy: "on-request" (never omit it).
+  await raceClient.call("_kite/session/submit", {
+    sessionId: raceId,
+    prompt: raceFixture.prompt,
+  });
+  expect(raceFixture.runs.get(raceId)?.params).toMatchObject({ approvalPolicy: "on-request" });
+  raceFixture.finish(raceId);
 
   // 10b. N-1 regression: cancellation arriving DURING the post-connect executableRecord()
   //      catalog re-check MUST abort BEFORE calling turn/start (0 runs started).

@@ -3766,6 +3766,7 @@ test("Owner human UI turn reconciles standalone delegation policy while ACP _kit
           },
         ],
       }),
+      { mode: 0o600 },
     );
   const readDelegation = () =>
     object(array(object(parse(readFileSync(join(shareDir, "sessions.json"), "utf8"))).sessions)[0])
@@ -3788,6 +3789,7 @@ test("Owner human UI turn reconciles standalone delegation policy while ACP _kit
         resolve("packages/host/test/fixtures/antigravity.ts"),
       ],
     }),
+    { mode: 0o600 },
   );
   const owner = new Owner(root);
   const waitIdle = async () => {

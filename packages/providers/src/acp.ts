@@ -564,7 +564,7 @@ export class KiteAcp implements AcpConnection {
               threadId: binding.backend.thread,
               input,
               ...(binding.record.provider === "codex"
-                ? {}
+                ? { approvalPolicy: "on-request" }
                 : { _kiteRequireIdle: true, _kiteDelegationPolicy: "strict" }),
               ...(settings ? { sessionSettings: settings } : {}),
               ...selectModel(
