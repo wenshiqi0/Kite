@@ -1,6 +1,14 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +16,13 @@ import { check, object, type RpcMessage, type SessionRecord } from "@kite/protoc
 import { startTicks, syncDirectory, tryLock } from "@kite/runtime";
 import { connectBackend } from "../src/acp-backend";
 import { catalogRead, catalogRoot, catalogWrite, patchSession } from "../src/catalog";
-import { observeCodexHumanTurn, readCodexTurnApprovalPolicy, registryPath } from "../src/codex";
+import {
+  codexPermissionsLock,
+  observeCodexHumanTurn,
+  observeCodexProxyLine,
+  readCodexTurnApprovalPolicy,
+  registryPath,
+} from "../src/codex";
 import { websocketProxy, websocketRpc } from "../src/websocket";
 
 const root = mkdtempSync(join(tmpdir(), "kite-ws-test-"));
@@ -606,10 +620,16 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
       }),
     );
     expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+    const permFilePath = join(permDirPath, `${thread}.json`);
+    const readRawPermPolicy = () =>
+      existsSync(permFilePath)
+        ? (JSON.parse(readFileSync(permFilePath, "utf8")) as { approval_policy?: string })
+            .approval_policy
+        : undefined;
     const observedDuringSync: Array<string | undefined> = [];
     const failPermDirSync = (targetDir: string) => {
       if (targetDir === permDirPath) {
-        observedDuringSync.push(readCodexTurnApprovalPolicy(pane, thread));
+        observedDuringSync.push(readRawPermPolicy());
         throw new Error("simulated permissions dir fsync failure");
       }
       syncDirectory(targetDir);
@@ -666,7 +686,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
     // (3) Absent permission file + `strict` catalog + `never` turn where both renames succeed then
     //     permissions dir fsync fails MUST remove the newly written `never` file AND roll back
     //     `sessions.json` to `strict` with unchanged revision.
-    rmSync(join(permDirPath, `${thread}.json`), { force: true });
+    rmSync(permFilePath, { force: true });
     await patchSession(record.id, { delegation: { policy: "strict" } });
     const revBeforeStrictSyncFail = (await catalogRead()).revision;
     observedDuringSync.length = 0;
@@ -687,6 +707,198 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
     expect(afterStrictSyncFail.sessions.find((s) => s.id === record.id)?.delegation?.policy).toBe(
       "strict",
     );
+
+    // Round 5 B-2 concurrency & CAS rollback regressions:
+    // (1) Shared `permissions.lock`: ACP `observeCodexProxyLine`, UI `observeCodexHumanTurn`
+    //     (including when `sessions.json` is absent), and `readCodexTurnApprovalPolicy` all
+    //     serialize on `permissions.lock` and fail closed on lock contention.
+    await patchSession(record.id, { delegation: { policy: "human_in_the_loop" } });
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "on-request" },
+      }),
+    );
+    const heldPermLock = tryLock(codexPermissionsLock());
+    expect(heldPermLock).toBeDefined();
+    try {
+      expect(() =>
+        observeCodexProxyLine(
+          pane,
+          JSON.stringify({
+            method: "turn/start",
+            params: { threadId: thread, approvalPolicy: "never" },
+          }),
+          { lockTimeoutMs: 60 },
+        ),
+      ).toThrow("lock timed out");
+      expect(() => readCodexTurnApprovalPolicy(pane, thread, { lockTimeoutMs: 60 })).toThrow(
+        "lock timed out",
+      );
+      await expect(
+        observeCodexHumanTurn(
+          pane,
+          JSON.stringify({
+            method: "turn/start",
+            params: { threadId: thread, approvalPolicy: "never" },
+          }),
+          { lockTimeoutMs: 60 },
+        ),
+      ).rejects.toThrow("lock timed out");
+      // Even when `sessions.json` does not exist, UI proxy STILL acquires `permissions.lock`.
+      const catalogBackup = readFileSync(join(catalogRoot(), "sessions.json"));
+      rmSync(join(catalogRoot(), "sessions.json"));
+      try {
+        await expect(
+          observeCodexHumanTurn(
+            pane,
+            JSON.stringify({
+              method: "turn/start",
+              params: { threadId: thread, approvalPolicy: "never" },
+            }),
+            { lockTimeoutMs: 60 },
+          ),
+        ).rejects.toThrow("lock timed out");
+      } finally {
+        writeFileSync(join(catalogRoot(), "sessions.json"), catalogBackup);
+      }
+    } finally {
+      heldPermLock?.();
+    }
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
+
+    // (2) Round 5 exact interleaving (Write rollback CAS vs concurrent delete):
+    //     existing `never` -> UI writes `on-request`, concurrent update deletes perm file before
+    //     `syncDir` fails -> rollback MUST NOT resurrect stale `never`!
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "never" },
+      }),
+    );
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("never");
+    const turnsBeforeCasDel = serverTurnStarts;
+    await expect(
+      websocketProxy(
+        socketPath,
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              Buffer.from(
+                `${JSON.stringify({
+                  id: 905,
+                  method: "turn/start",
+                  params: { threadId: thread, approvalPolicy: "on-request" },
+                })}\n`,
+              ),
+            );
+            controller.close();
+          },
+        }),
+        () => {},
+        (line) =>
+          observeCodexHumanTurn(pane, line.toString("utf8"), {
+            syncDir: (targetDir) => {
+              if (targetDir === permDirPath) {
+                expect(readRawPermPolicy()).toBe("on-request");
+                rmSync(permFilePath, { force: true });
+                throw new Error("simulated concurrent delete before sync error");
+              }
+              syncDirectory(targetDir);
+            },
+          }),
+      ),
+    ).rejects.toThrow("simulated concurrent delete before sync error");
+    expect(serverTurnStarts).toBe(turnsBeforeCasDel);
+    expect(existsSync(permFilePath)).toBe(false);
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBeUndefined();
+
+    // (3) Write rollback CAS vs concurrent replacement: existing `never` -> UI writes `on-request`,
+    //     concurrent update atomically replaces file with `untrusted` before `syncDir` fails ->
+    //     rollback MUST preserve `untrusted` (not overwrite with stale `never`).
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "never" },
+      }),
+    );
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: thread, approvalPolicy: "on-request" },
+        }),
+        {
+          syncDir: (targetDir) => {
+            if (targetDir === permDirPath) {
+              expect(readRawPermPolicy()).toBe("on-request");
+              rmSync(permFilePath, { force: true });
+              writeFileSync(
+                permFilePath,
+                JSON.stringify({
+                  protocol: 1,
+                  pane,
+                  pid: ownerProc.pid,
+                  start_ticks: ticks,
+                  thread_id: thread,
+                  approval_policy: "untrusted",
+                  updated_ms: Date.now() + 1,
+                }),
+              );
+              throw new Error("simulated concurrent replace before sync error");
+            }
+            syncDirectory(targetDir);
+          },
+        },
+      ),
+    ).rejects.toThrow("simulated concurrent replace before sync error");
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("untrusted");
+
+    // (4) Remove rollback CAS (`atomicBytesIfAbsent`) vs concurrent creation: existing `never` ->
+    //     UI sends `"default"` (unlinks), concurrent update creates `on-request` before `syncDir`
+    //     fails -> rollback hits EEXIST and MUST preserve `on-request` (not resurrect `never`).
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({
+        method: "turn/start",
+        params: { threadId: thread, approvalPolicy: "never" },
+      }),
+    );
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: thread, approvalPolicy: "default" },
+        }),
+        {
+          syncDir: (targetDir) => {
+            if (targetDir === permDirPath) {
+              expect(existsSync(permFilePath)).toBe(false);
+              writeFileSync(
+                permFilePath,
+                JSON.stringify({
+                  protocol: 1,
+                  pane,
+                  pid: ownerProc.pid,
+                  start_ticks: ticks,
+                  thread_id: thread,
+                  approval_policy: "on-request",
+                  updated_ms: Date.now() + 1,
+                }),
+              );
+              throw new Error("simulated concurrent create after unlink before sync error");
+            }
+            syncDirectory(targetDir);
+          },
+        },
+      ),
+    ).rejects.toThrow("simulated concurrent create after unlink before sync error");
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
 
     // Upstream close must emit _kite/backend_closed.
     backendWs?.close();

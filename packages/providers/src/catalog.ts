@@ -258,7 +258,7 @@ function applyStandaloneHumanTurnPolicy(record: SessionRecord, manualPermission:
   return false;
 }
 export interface StandaloneSideEffect {
-  prepare(): void;
+  prepare(): void | Promise<void>;
   commit(): void;
   rollback?(): void;
   cleanup(): void;
@@ -282,7 +282,7 @@ export async function reconcileStandaloneDelegationTransaction(
   if (!existsSync(catalogFile)) {
     if (!sideEffect) return false;
     try {
-      sideEffect.prepare();
+      await sideEffect.prepare();
       sideEffect.commit();
     } catch (error) {
       try {
@@ -298,7 +298,7 @@ export async function reconcileStandaloneDelegationTransaction(
   }
   return locked(
     join(catalogRoot(), "sessions.lock"),
-    () => {
+    async () => {
       const targetPath = join(catalogRoot(), "sessions.json");
       const previousDiskBytes = existsSync(targetPath) ? readFileSync(targetPath) : undefined;
       const current = catalogUnlocked();
@@ -315,7 +315,7 @@ export async function reconcileStandaloneDelegationTransaction(
       let stagedCatalog: StagedAtomicFile | undefined;
       try {
         // Stage side effect (e.g. per-turn permission file) before staging/committing catalog.
-        sideEffect?.prepare();
+        await sideEffect?.prepare();
         if (changed) {
           const { bytes } = prepareCatalogDisk(current);
           stagedCatalog = stageAtomicBytes(targetPath, bytes, syncDir);
@@ -329,7 +329,7 @@ export async function reconcileStandaloneDelegationTransaction(
         } catch {
           /* preserve original error while still under sessions.lock */
         }
-        if (stagedCatalog?.committed && previousDiskBytes) {
+        if (stagedCatalog?.matchesTarget() && previousDiskBytes) {
           try {
             atomicBytes(targetPath, previousDiskBytes);
           } catch {

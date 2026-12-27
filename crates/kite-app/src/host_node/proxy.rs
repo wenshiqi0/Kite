@@ -400,6 +400,9 @@ fn sync_directory(dir: &Path) -> std::result::Result<(), String> {
 struct StagedPrivateFile {
     pending: PathBuf,
     target: PathBuf,
+    dev: u64,
+    ino: u64,
+    bytes: Vec<u8>,
     committed: bool,
 }
 
@@ -420,7 +423,7 @@ impl StagedPrivateFile {
             std::process::id(),
             hex::encode(nonce)
         ));
-        let write_result = (|| -> std::io::Result<()> {
+        let write_result = (|| -> std::io::Result<(u64, u64)> {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -428,15 +431,22 @@ impl StagedPrivateFile {
                 .open(&pending)?;
             file.write_all(bytes)?;
             file.sync_all()?;
-            Ok(())
+            let meta = file.metadata()?;
+            Ok((meta.dev(), meta.ino()))
         })();
-        if let Err(error) = write_result {
-            let _ = fs::remove_file(&pending);
-            return Err(error.to_string());
-        }
+        let (dev, ino) = match write_result {
+            Ok(identity) => identity,
+            Err(error) => {
+                let _ = fs::remove_file(&pending);
+                return Err(error.to_string());
+            }
+        };
         Ok(Self {
             pending,
             target: target.to_path_buf(),
+            dev,
+            ino,
+            bytes: bytes.to_vec(),
             committed: false,
         })
     }
@@ -459,6 +469,20 @@ impl StagedPrivateFile {
         }
         Ok(())
     }
+
+    /// True iff `self.target` still refers to the exact inode and bytes committed by this handle.
+    fn matches_target(&self) -> bool {
+        if !self.committed {
+            return false;
+        }
+        let Ok(meta) = fs::symlink_metadata(&self.target) else {
+            return false;
+        };
+        if !meta.file_type().is_file() || meta.dev() != self.dev || meta.ino() != self.ino {
+            return false;
+        }
+        fs::read(&self.target).is_ok_and(|current| current == self.bytes)
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -474,6 +498,54 @@ impl Drop for StagedPrivateFile {
 fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
     let mut staged = StagedPrivateFile::stage(path, bytes)?;
     staged.commit()
+}
+
+/// Atomically create `path` with `bytes` only if `path` does not exist (never overwrites).
+#[cfg(any(target_os = "linux", test))]
+fn atomic_write_private_if_absent(path: &Path, bytes: &[u8]) -> std::result::Result<bool, String> {
+    let staged = StagedPrivateFile::stage(path, bytes)?;
+    match fs::hard_link(&staged.pending, &staged.target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&staged.pending);
+            if let Some(parent) = staged.target.parent() {
+                sync_directory(parent)?;
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn acquire_private_lock(
+    lock_path: &Path,
+    lock_timeout: Duration,
+    error_prefix: &str,
+) -> std::result::Result<fs::File, String> {
+    if let Ok(meta) = fs::symlink_metadata(lock_path)
+        && !meta.file_type().is_file()
+    {
+        return Err(format!("{error_prefix}: lock path is not a regular file"));
+    }
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)
+        .map_err(|e| format!("{error_prefix}: {e}"))?;
+    let deadline = Instant::now() + lock_timeout;
+    loop {
+        match lock_file.try_lock() {
+            Ok(()) => return Ok(lock_file),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(format!("{error_prefix}: {error}")),
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -544,7 +616,7 @@ impl StagedPermissionChange {
 
     fn rollback(&self) {
         match self {
-            Self::Write { file, previous } if file.committed => match previous {
+            Self::Write { file, previous } if file.matches_target() => match previous {
                 PreviousPermState::File(bytes) => {
                     let _ = atomic_write_private(&file.target, bytes);
                 }
@@ -561,7 +633,7 @@ impl StagedPermissionChange {
                 previous: PreviousPermState::File(bytes),
                 removed: true,
             } => {
-                let _ = atomic_write_private(path, bytes);
+                let _ = atomic_write_private_if_absent(path, bytes);
             }
             _ => {}
         }
@@ -754,33 +826,26 @@ where
         let p = endpoint.catalog_dir.join("sessions.json");
         p.exists().then_some(p)
     };
-    // Hold `sessions.lock` across staging and committing BOTH the catalog and per-turn permission
-    // file so neither file can widen permissions if the other fails.
+    // Hold `sessions.lock` (when catalog exists) and `permissions.lock` (always, in strict order
+    // `sessions.lock` -> `permissions.lock`) across staging, committing, and rollback so all
+    // Codex permission writers (Bun UI, Rust UI, ACP) serialize and neither file can widen
+    // permissions or clobber concurrent updates on failure.
     let _catalog_lock = if sessions_path.is_some() {
         ensure_private_dir(&endpoint.catalog_dir, uid)?;
-        let lock_path = endpoint.catalog_dir.join("sessions.lock");
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|e| e.to_string())?;
-        let deadline = Instant::now() + lock_timeout;
-        loop {
-            match lock_file.try_lock() {
-                Ok(()) => break,
-                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => return Err(format!("failed to lock session catalog: {error}")),
-            }
-        }
-        Some(lock_file)
+        Some(acquire_private_lock(
+            &endpoint.catalog_dir.join("sessions.lock"),
+            lock_timeout,
+            "failed to lock session catalog",
+        )?)
     } else {
         None
     };
+    ensure_private_dir(&endpoint.state_dir, uid)?;
+    let _perm_lock = acquire_private_lock(
+        &endpoint.state_dir.join("permissions.lock"),
+        lock_timeout,
+        "failed to lock codex permissions",
+    )?;
     let (previous_raw, next_catalog_bytes) = if let Some(path) = &sessions_path {
         let raw = fs::read(path).map_err(|e| e.to_string())?;
         let next = apply_standalone_human_turn_catalog_bytes(&raw, thread_id, explicit_manual)?;
@@ -804,7 +869,7 @@ where
     })();
     if let Err(error) = commit_result {
         staged_perm.rollback();
-        if staged_catalog.as_ref().is_some_and(|c| c.committed)
+        if staged_catalog.as_ref().is_some_and(|c| c.matches_target())
             && let (Some(path), Some(raw)) = (&sessions_path, &previous_raw)
         {
             let _ = atomic_write_private(path, raw);
@@ -2066,6 +2131,157 @@ mod tests {
             strict_after_sync_fail["sessions"][0]["delegation"]["policy"],
             "strict"
         );
+
+        // Round 5 B-2 concurrency & CAS rollback regressions:
+        // (1) `permissions.lock` is ALWAYS acquired, both with `sessions.json` present and when
+        //     `catalog_dir` is empty / no `sessions.json`.
+        fs::write(&sessions_path, serde_json::to_vec(&hitl_catalog).unwrap()).unwrap();
+        observe_codex_proxy_line_with(&sideband_ep, start_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        let held_perm_lock = acquire_private_lock(
+            &state_dir.join("permissions.lock"),
+            Duration::from_secs(1),
+            "test perm lock",
+        )
+        .unwrap();
+        let perm_lock_err = observe_codex_proxy_line_with_timeout(
+            &sideband_ep,
+            never_line.as_bytes(),
+            uid,
+            Duration::from_millis(60),
+            || Ok((4242, "987654".into())),
+        )
+        .unwrap_err();
+        assert!(perm_lock_err.contains("failed to lock codex permissions"));
+        let no_catalog_ep = CodexEndpoint {
+            pane: pane.clone(),
+            socket: sideband_ep.socket.clone(),
+            pid: 4242,
+            start_ticks: "987654".into(),
+            state_dir: state_dir.clone(),
+            catalog_dir: PathBuf::new(),
+        };
+        let no_catalog_lock_err = observe_codex_proxy_line_with_timeout(
+            &no_catalog_ep,
+            never_line.as_bytes(),
+            uid,
+            Duration::from_millis(60),
+            || Ok((4242, "987654".into())),
+        )
+        .unwrap_err();
+        assert!(no_catalog_lock_err.contains("failed to lock codex permissions"));
+        drop(held_perm_lock);
+
+        // (2) Round 5 exact interleaving (Write rollback CAS vs concurrent delete):
+        //     existing `never` -> UI writes `on-request`, concurrent update deletes perm file
+        //     before `sync_dir` fails -> rollback MUST NOT resurrect stale `never`.
+        observe_codex_proxy_line_with(&sideband_ep, never_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        assert!(
+            observe_codex_proxy_line_with_sync(
+                &sideband_ep,
+                start_line.as_bytes(),
+                uid,
+                Duration::from_secs(1),
+                || Ok((4242, "987654".into())),
+                |dir| {
+                    if dir == perm_dir {
+                        let mid: Value =
+                            serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+                        assert_eq!(mid["approval_policy"], "on-request");
+                        fs::remove_file(&perm_file).unwrap();
+                        Err("simulated concurrent delete before sync error".to_string())
+                    } else {
+                        sync_directory(dir)
+                    }
+                },
+            )
+            .is_err()
+        );
+        assert!(!perm_file.exists());
+
+        // (3) Write rollback CAS vs concurrent replacement: existing `never` -> UI writes
+        //     `on-request`, concurrent update replaces perm file with `untrusted` before
+        //     `sync_dir` fails -> rollback MUST preserve `untrusted`.
+        observe_codex_proxy_line_with(&sideband_ep, never_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        assert!(
+            observe_codex_proxy_line_with_sync(
+                &sideband_ep,
+                start_line.as_bytes(),
+                uid,
+                Duration::from_secs(1),
+                || Ok((4242, "987654".into())),
+                |dir| {
+                    if dir == perm_dir {
+                        let concurrent = serde_json::to_vec(&json!({
+                            "protocol": 1,
+                            "pane": pane,
+                            "pid": 4242,
+                            "start_ticks": "987654",
+                            "thread_id": thread,
+                            "approval_policy": "untrusted",
+                            "updated_ms": now_ms() + 1,
+                        }))
+                        .unwrap();
+                        atomic_write_private(&perm_file, &concurrent).unwrap();
+                        Err("simulated concurrent replace before sync error".to_string())
+                    } else {
+                        sync_directory(dir)
+                    }
+                },
+            )
+            .is_err()
+        );
+        let kept_untrusted: Value = serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(kept_untrusted["approval_policy"], "untrusted");
+
+        // (4) Remove rollback CAS (`atomic_write_private_if_absent`) vs concurrent creation:
+        //     existing `never` -> UI sends `"default"` (unlinks), concurrent update creates
+        //     `on-request` before `sync_dir` fails -> rollback hits AlreadyExists and MUST
+        //     preserve `on-request`.
+        observe_codex_proxy_line_with(&sideband_ep, never_line.as_bytes(), uid, || {
+            Ok((4242, "987654".into()))
+        })
+        .unwrap();
+        assert!(
+            observe_codex_proxy_line_with_sync(
+                &sideband_ep,
+                reset_sync_line.as_bytes(),
+                uid,
+                Duration::from_secs(1),
+                || Ok((4242, "987654".into())),
+                |dir| {
+                    if dir == perm_dir {
+                        assert!(!perm_file.exists());
+                        let concurrent = serde_json::to_vec(&json!({
+                            "protocol": 1,
+                            "pane": pane,
+                            "pid": 4242,
+                            "start_ticks": "987654",
+                            "thread_id": thread,
+                            "approval_policy": "on-request",
+                            "updated_ms": now_ms() + 1,
+                        }))
+                        .unwrap();
+                        atomic_write_private(&perm_file, &concurrent).unwrap();
+                        Err("simulated concurrent create after unlink".to_string())
+                    } else {
+                        sync_directory(dir)
+                    }
+                },
+            )
+            .is_err()
+        );
+        let kept_on_request: Value =
+            serde_json::from_slice(&fs::read(&perm_file).unwrap()).unwrap();
+        assert_eq!(kept_on_request["approval_policy"], "on-request");
 
         // "default" deletes the override file.
         let reset_line = format!(

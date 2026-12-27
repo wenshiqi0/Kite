@@ -6,7 +6,6 @@ import {
   lstatSync,
   openSync,
   readFileSync,
-  rmSync,
   unlinkSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -45,11 +44,15 @@ import {
   UUID,
 } from "@kite/protocol";
 import {
+  acquireLock,
+  acquireLockSync,
   atomic,
   atomicBytes,
+  atomicBytesIfAbsent,
   entry,
   home,
   locked,
+  lockedSharedSync,
   privateDir,
   processArgv,
   processContext,
@@ -703,64 +706,169 @@ export async function noteSessionOpen(pane: string): Promise<void> {
   });
 }
 const CODEX_APPROVAL_POLICIES = new Set(["never", "on-request", "untrusted", "on-failure"]);
+export const codexPermissionsLock = () => join(stateDir(), "permissions.lock");
 export function codexPermissionPath(threadId: string): string {
   check(UUID.test(threadId), "invalid Codex thread ID");
   return join(privateDir(join(stateDir(), "permissions")), `${threadId}.json`);
+}
+
+type PreviousPermState =
+  | { kind: "absent" }
+  | { kind: "non_regular" }
+  | { kind: "file"; bytes: Buffer };
+
+function snapshotPermissionFile(path: string): PreviousPermState {
+  let info: ReturnType<typeof lstatSync>;
+  try {
+    info = lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { kind: "absent" };
+    throw error;
+  }
+  if (!info.isFile()) return { kind: "non_regular" };
+  return { kind: "file", bytes: readFileSync(path) };
+}
+
+function createCodexPermissionOp(
+  pane: string,
+  threadId: string,
+  approvalPolicy: string | undefined,
+  syncDir: (dirPath: string) => void = syncDirectory,
+) {
+  let staged: StagedAtomicFile | undefined;
+  let targetPath: string | undefined;
+  let clearPath: string | undefined;
+  let previous: PreviousPermState | undefined;
+  let removed = false;
+  return {
+    stage() {
+      if (!UUID.test(threadId)) return;
+      const path = codexPermissionPath(threadId);
+      previous = snapshotPermissionFile(path);
+      if (!approvalPolicy || approvalPolicy === "default") {
+        clearPath = path;
+        return;
+      }
+      if (!CODEX_APPROVAL_POLICIES.has(approvalPolicy)) return;
+      const owner = readRegistry(pane);
+      const payload = Buffer.from(
+        JSON.stringify({
+          protocol: 1,
+          pane,
+          pid: owner.pid,
+          start_ticks: owner.start_ticks,
+          thread_id: threadId,
+          approval_policy: approvalPolicy,
+          updated_ms: Date.now(),
+        }),
+      );
+      targetPath = path;
+      staged = stageAtomicBytes(path, payload, syncDir);
+    },
+    commit() {
+      if (staged) {
+        staged.commit();
+      } else if (clearPath) {
+        try {
+          unlinkSync(clearPath);
+          removed = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+          throw error;
+        }
+        syncDir(dirname(clearPath));
+      }
+    },
+    rollback() {
+      if (staged?.matchesTarget() && targetPath) {
+        if (previous?.kind === "file") {
+          try {
+            atomicBytes(targetPath, previous.bytes);
+          } catch {
+            /* rename runs before dir fsync; preserve original error */
+          }
+        } else {
+          try {
+            unlinkSync(targetPath);
+            syncDirectory(dirname(targetPath));
+          } catch {
+            /* preserve original error */
+          }
+        }
+      } else if (removed && clearPath && previous?.kind === "file") {
+        try {
+          atomicBytesIfAbsent(clearPath, previous.bytes);
+        } catch {
+          /* link runs before dir fsync; preserve original error */
+        }
+      }
+    },
+    cleanup() {
+      staged?.cleanup();
+    },
+  };
 }
 
 export function recordCodexTurnApprovalPolicy(
   pane: string,
   threadId: string,
   approvalPolicy?: string,
+  options?: { lockTimeoutMs?: number; syncDir?: (dirPath: string) => void },
 ): void {
   if (!UUID.test(threadId)) return;
-  const path = codexPermissionPath(threadId);
-  if (!approvalPolicy || approvalPolicy === "default") {
-    rmSync(path, { force: true });
-    return;
+  const recognized =
+    !approvalPolicy || approvalPolicy === "default" || CODEX_APPROVAL_POLICIES.has(approvalPolicy);
+  if (!recognized) return;
+  const release = acquireLockSync(codexPermissionsLock(), options?.lockTimeoutMs);
+  const op = createCodexPermissionOp(pane, threadId, approvalPolicy, options?.syncDir);
+  try {
+    op.stage();
+    op.commit();
+  } catch (error) {
+    op.rollback();
+    throw error;
+  } finally {
+    op.cleanup();
+    release();
   }
-  if (!CODEX_APPROVAL_POLICIES.has(approvalPolicy)) return;
-  const owner = readRegistry(pane);
-  atomic(path, {
-    protocol: 1,
-    pane,
-    pid: owner.pid,
-    start_ticks: owner.start_ticks,
-    thread_id: threadId,
-    approval_policy: approvalPolicy,
-    updated_ms: Date.now(),
-  });
 }
 
 export function readCodexTurnApprovalPolicy(
   pane: string | null | undefined,
   threadId: string,
+  options?: { lockTimeoutMs?: number },
 ): string | undefined {
   if (!UUID.test(threadId)) return undefined;
-  const path = join(stateDir(), "permissions", `${threadId}.json`);
-  if (!existsSync(path)) return undefined;
-  try {
-    const row = object(readJson(path));
-    if (
-      row.protocol !== 1 ||
-      row.thread_id !== threadId ||
-      typeof row.approval_policy !== "string" ||
-      !CODEX_APPROVAL_POLICIES.has(row.approval_policy) ||
-      typeof row.pid !== "number" ||
-      typeof row.start_ticks !== "string"
-    ) {
-      return undefined;
-    }
-    if (pane && existsSync(registryPath(pane))) {
-      const owner = readRegistry(pane);
-      if (owner.pid !== row.pid || owner.start_ticks !== row.start_ticks) return undefined;
-    } else if (startTicks(row.pid) !== row.start_ticks) {
-      return undefined;
-    }
-    return row.approval_policy;
-  } catch {
-    return undefined;
-  }
+  return lockedSharedSync(
+    codexPermissionsLock(),
+    () => {
+      const path = join(stateDir(), "permissions", `${threadId}.json`);
+      if (!existsSync(path)) return undefined;
+      try {
+        const row = object(readJson(path));
+        if (
+          row.protocol !== 1 ||
+          row.thread_id !== threadId ||
+          typeof row.approval_policy !== "string" ||
+          !CODEX_APPROVAL_POLICIES.has(row.approval_policy) ||
+          typeof row.pid !== "number" ||
+          typeof row.start_ticks !== "string"
+        ) {
+          return undefined;
+        }
+        if (pane && existsSync(registryPath(pane))) {
+          const owner = readRegistry(pane);
+          if (owner.pid !== row.pid || owner.start_ticks !== row.start_ticks) return undefined;
+        } else if (startTicks(row.pid) !== row.start_ticks) {
+          return undefined;
+        }
+        return row.approval_policy;
+      } catch {
+        return undefined;
+      }
+    },
+    options?.lockTimeoutMs ?? 5_000,
+  );
 }
 
 export function codexConfigApprovalPolicy(): string | undefined {
@@ -801,109 +909,40 @@ function parseCodexTurnStart(
   return { threadId: params.threadId, policy };
 }
 
-export function observeCodexProxyLine(pane: string, line: string): void {
+export function observeCodexProxyLine(
+  pane: string,
+  line: string,
+  options?: { lockTimeoutMs?: number; syncDir?: (dirPath: string) => void },
+): void {
   const parsed = parseCodexTurnStart(line);
   if (!parsed) return;
-  try {
-    recordCodexTurnApprovalPolicy(pane, parsed.threadId, parsed.policy);
-  } catch {
-    /* never interrupt non-UI transport on malformed or partial input */
-  }
-}
-
-type PreviousPermState =
-  | { kind: "absent" }
-  | { kind: "non_regular" }
-  | { kind: "file"; bytes: Buffer };
-
-function snapshotPermissionFile(path: string): PreviousPermState {
-  let info: ReturnType<typeof lstatSync>;
-  try {
-    info = lstatSync(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { kind: "absent" };
-    throw error;
-  }
-  if (!info.isFile()) return { kind: "non_regular" };
-  return { kind: "file", bytes: readFileSync(path) };
+  recordCodexTurnApprovalPolicy(pane, parsed.threadId, parsed.policy, options);
 }
 
 function stageCodexTurnApprovalPolicy(
   pane: string,
   threadId: string,
   approvalPolicy?: string,
-  syncDir: (dirPath: string) => void = syncDirectory,
+  options?: { lockTimeoutMs?: number; syncDir?: (dirPath: string) => void },
 ): StandaloneSideEffect {
-  let staged: StagedAtomicFile | undefined;
-  let targetPath: string | undefined;
-  let clearPath: string | undefined;
-  let previous: PreviousPermState | undefined;
-  let removed = false;
+  let releasePermLock: (() => void) | undefined;
+  const op = createCodexPermissionOp(pane, threadId, approvalPolicy, options?.syncDir);
   return {
-    prepare() {
+    async prepare() {
       if (!UUID.test(threadId)) return;
-      const path = codexPermissionPath(threadId);
-      previous = snapshotPermissionFile(path);
-      if (!approvalPolicy || approvalPolicy === "default") {
-        clearPath = path;
-        return;
-      }
-      if (!CODEX_APPROVAL_POLICIES.has(approvalPolicy)) return;
-      const owner = readRegistry(pane);
-      const payload = Buffer.from(
-        JSON.stringify({
-          protocol: 1,
-          pane,
-          pid: owner.pid,
-          start_ticks: owner.start_ticks,
-          thread_id: threadId,
-          approval_policy: approvalPolicy,
-          updated_ms: Date.now(),
-        }),
-      );
-      targetPath = path;
-      staged = stageAtomicBytes(path, payload, syncDir);
+      releasePermLock = await acquireLock(codexPermissionsLock(), options?.lockTimeoutMs);
+      op.stage();
     },
     commit() {
-      if (staged) {
-        staged.commit();
-      } else if (clearPath) {
-        try {
-          unlinkSync(clearPath);
-          removed = true;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
-          throw error;
-        }
-        syncDir(dirname(clearPath));
-      }
+      op.commit();
     },
     rollback() {
-      if (staged?.committed && targetPath) {
-        if (previous?.kind === "file") {
-          try {
-            atomicBytes(targetPath, previous.bytes);
-          } catch {
-            /* rename runs before dir fsync; preserve original error */
-          }
-        } else {
-          try {
-            unlinkSync(targetPath);
-            syncDirectory(dirname(targetPath));
-          } catch {
-            /* preserve original error */
-          }
-        }
-      } else if (removed && clearPath && previous?.kind === "file") {
-        try {
-          atomicBytes(clearPath, previous.bytes);
-        } catch {
-          /* preserve original error */
-        }
-      }
+      op.rollback();
     },
     cleanup() {
-      staged?.cleanup();
+      op.cleanup();
+      releasePermLock?.();
+      releasePermLock = undefined;
     },
   };
 }
@@ -931,7 +970,7 @@ export async function observeCodexHumanTurn(
   await reconcileStandaloneDelegationTransaction(
     { codexThreadId: threadId },
     explicitManual,
-    stageCodexTurnApprovalPolicy(pane, threadId, policy, options?.syncDir),
+    stageCodexTurnApprovalPolicy(pane, threadId, policy, options),
     options?.lockTimeoutMs,
     options?.syncDir,
   );

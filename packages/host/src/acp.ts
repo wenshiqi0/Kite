@@ -676,7 +676,12 @@ async function inspectLiveAutoPermission(caller: SessionRecord): Promise<boolean
   if (caller.provider === "codex" && caller.reference?.kind === "id") {
     const threadId = caller.reference.value;
     if (!UUID.test(threadId)) return false;
-    const turnOverride = readCodexTurnApprovalPolicy(caller.pane_id, threadId);
+    let turnOverride: string | undefined;
+    try {
+      turnOverride = readCodexTurnApprovalPolicy(caller.pane_id, threadId);
+    } catch {
+      return false;
+    }
     if (turnOverride !== undefined) return turnOverride === "never";
     if (caller.delegation?.policy === "auto" || caller.delegation?.policy === "isolated_auto") {
       return true;

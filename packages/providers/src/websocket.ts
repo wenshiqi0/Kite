@@ -170,9 +170,9 @@ export function websocketRpc(path: string, options?: WebSocketRpcOptions): RpcCl
       incoming: connection.messages(),
       write(data) {
         const line = data.slice(0, -1);
-        options?.onWrite?.(line);
         const message = Buffer.from(line);
         check(message.length <= LIMIT, "line exceeds limit");
+        options?.onWrite?.(line);
         void connection.send(1, message).catch(() => connection.close());
       },
       close: () => connection.close(),

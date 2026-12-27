@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { array, type ObjectValue, object, optionalString, parse } from "@kite/protocol";
@@ -1230,6 +1230,7 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
         updated_ms: Date.now(),
       }),
     );
+    const permFilePath = join(codexPermDir, `${codexStandaloneThread}.json`);
     await expect(
       observeCodexHumanTurn(
         pane,
@@ -1240,8 +1241,10 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
         {
           syncDir: (dirPath) => {
             if (dirPath === codexPermDir) {
-              sawNeverBeforeRollback =
-                readCodexTurnApprovalPolicy(pane, codexStandaloneThread) === "never";
+              const raw = JSON.parse(readFileSync(permFilePath, "utf8")) as {
+                approval_policy?: string;
+              };
+              sawNeverBeforeRollback = raw.approval_policy === "never";
               throw new Error("simulated permissions dir fsync failure");
             }
           },
@@ -1250,6 +1253,55 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
     ).rejects.toThrow("simulated permissions dir fsync failure");
     expect(sawNeverBeforeRollback).toBe(true);
     expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBe("on-request");
+    if (prevHome5 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome5;
+    if (prevCodexHome5 === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome5;
+    expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+    expect(latest().policy).toBe("human_in_the_loop");
+    expect(latest().inheritedFromParent).toBeUndefined();
+    expect(
+      (await spawn({ CODEX_THREAD_ID: codexStandaloneThread }, "--policy", "auto")).error,
+    ).toContain("requires a verified local parent");
+
+    // Round 5 B-2 concurrent-delete CAS regression end-to-end:
+    // Host config is manual (`on-request`), session starts with stale `never` per-turn override.
+    // UI submits `on-request`, a concurrent update deletes the override before `syncDir` throws ->
+    // rollback MUST NOT resurrect stale `never`, so subsequent spawn stays `human_in_the_loop`
+    // and rejects `--policy auto`.
+    writeFileSync(join(codexHome, "config.toml"), 'approval_policy = "on-request"\n');
+    writeFileSync(
+      permFilePath,
+      JSON.stringify({
+        protocol: 1,
+        pane,
+        pid: ownerProc.pid,
+        start_ticks: ownerTicks,
+        thread_id: codexStandaloneThread,
+        approval_policy: "never",
+        updated_ms: Date.now(),
+      }),
+    );
+    process.env.HOME = f.root;
+    process.env.CODEX_HOME = codexHome;
+    await expect(
+      observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: codexStandaloneThread, approvalPolicy: "on-request" },
+        }),
+        {
+          syncDir: (dirPath) => {
+            if (dirPath === codexPermDir) {
+              rmSync(permFilePath, { force: true });
+              throw new Error("simulated concurrent delete before sync error");
+            }
+          },
+        },
+      ),
+    ).rejects.toThrow("simulated concurrent delete before sync error");
+    expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBeUndefined();
     if (prevHome5 === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome5;
     if (prevCodexHome5 === undefined) delete process.env.CODEX_HOME;
