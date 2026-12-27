@@ -3884,11 +3884,54 @@ test("Owner human UI turn reconciles standalone delegation policy while ACP _kit
       }),
     ).rejects.toThrow('session cannot escalate to "auto" policy from a non-automatic delegation');
 
-    // 4c. B-4 regression: Owner distinguishes `isolated_auto` from ordinary `auto`:
-    // - human_in_the_loop WITHOUT worktreeIsolated rejects `isolated_auto`.
-    // - human_in_the_loop WITH worktreeIsolated ALLOWS explicit `isolated_auto` (`turbo`),
-    //   while still rejecting ordinary `auto`.
-    // - strict (even WITH worktreeIsolated) rejects BOTH `isolated_auto` and `auto`.
+    // 4c. B-4 & B-5 regression: Owner distinguishes `isolated_auto` from ordinary `auto` AND
+    //     enforces the live provider setting (`currentValue === "turbo"`):
+    // - After Step 4 human downgrade, live provider is on `tool_permission: "default"`.
+    //   Even with `worktreeIsolated: true`, a stale explicit `isolated_auto` (`turbo`) request
+    //   MUST be rejected AND live provider setting MUST stay `"default"`.
+    const liveToolPermission = async () => {
+      const cfg = object(object(await owner.request("config/read", {})).config);
+      const list = Array.isArray(cfg.session_settings) ? cfg.session_settings.map(object) : [];
+      return list.find((s) => s.id === "tool_permission")?.currentValue;
+    };
+    expect(await liveToolPermission()).toBe("default");
+    writeCatalog({
+      policy: "human_in_the_loop",
+      worktreeIsolated: true,
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
+    await expect(
+      owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        _kiteRequireIdle: true,
+        _kiteDelegationPolicy: "isolated_auto",
+        sessionSettings: { tool_permission: "turbo" },
+        input: [{ type: "text", text: "stale-isolated-after-downgrade-should-fail" }],
+      }),
+    ).rejects.toThrow("provider has not enabled an isolated automatic permission mode");
+    expect(await liveToolPermission()).toBe("default");
+
+    // - Once human UI explicitly re-enables `turbo`, live provider is on `tool_permission: "turbo"`:
+    //   (a) human_in_the_loop WITHOUT worktreeIsolated still rejects `isolated_auto`.
+    //   (b) human_in_the_loop WITH worktreeIsolated ALLOWS explicit `isolated_auto`,
+    //       while still rejecting ordinary `auto`.
+    //   (c) strict (even WITH worktreeIsolated + live turbo) rejects BOTH `isolated_auto` and `auto`.
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-pro",
+      effort: "low",
+      sessionSettings: { tool_permission: "turbo" },
+      input: [{ type: "text", text: "quick" }],
+    });
+    await waitIdle();
+    expect(await liveToolPermission()).toBe("turbo");
+
+    writeCatalog({
+      policy: "human_in_the_loop",
+      spawnedBy: { machine: "mini", sessionId: "e".repeat(32) },
+    });
     await expect(
       owner.request("turn/start", {
         threadId,
@@ -3916,6 +3959,7 @@ test("Owner human UI turn reconciles standalone delegation policy while ACP _kit
       input: [{ type: "text", text: "quick" }],
     });
     await waitIdle();
+    expect(await liveToolPermission()).toBe("turbo");
     await expect(
       owner.request("turn/start", {
         threadId,
