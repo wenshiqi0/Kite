@@ -850,17 +850,15 @@ final class ClientModel {
         try await core?.inspectSwarmMember(hostId: hostId, sessionId: sessionId, memberName: memberName)
     }
 
-    enum AttachmentRequest: String { case attachment, generatedImage, thumbnail }
-
     func loadChatAttachment(context: String, file: AttachmentInfo) async throws -> Data {
-        try await loadChatAttachment(context: context, id: file.id, request: file.generatedImage ? .generatedImage : .attachment)
+        try await loadChatAttachment(context: context, id: file.id, generatedImage: file.generatedImage)
     }
 
-    func loadChatAttachment(context: String, id: String, request: AttachmentRequest = .attachment) async throws -> Data {
+    func loadChatAttachment(context: String, id: String, generatedImage: Bool = false) async throws -> Data {
         let target = destination
         try Task.checkCancellation()
         guard !context.isEmpty, target.conversation == context else { throw CancellationError() }
-        let cacheKey = "\(context)\u{0}\(request.rawValue)\u{0}\(id)"
+        let cacheKey = "\(context)\u{0}\(generatedImage ? "i" : "a")\u{0}\(id)"
         if let cached = chatAttachmentCache.object(forKey: cacheKey as NSString) {
             return Data(referencing: cached)
         }
@@ -880,12 +878,9 @@ final class ClientModel {
                     }
                 }
                 let data: Data
-                switch request {
-                case .thumbnail:
-                    data = try await core.chatThumbnail(context: context, id: id)
-                case .generatedImage:
+                if generatedImage {
                     data = try await core.chatImage(context: context, id: id)
-                case .attachment:
+                } else {
                     data = try await core.chatAttachment(context: context, id: id)
                 }
                 if !data.isEmpty, data.count <= 25 * 1024 * 1024 {

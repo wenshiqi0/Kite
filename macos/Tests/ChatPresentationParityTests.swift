@@ -170,7 +170,7 @@ final class ChatPresentationParityTests: XCTestCase {
     }
 
     @MainActor
-    func testGeneratedImageAndUploadedFileUseDifferentCoreMethods() async throws {
+    func testDesktopChatLoadsOriginalImagesBeforeOpeningAndReusesThem() async throws {
         let core = ChatAttachmentCoreFixture()
         let base = try KiteCore(secretStore: ChatParitySecrets(), observer: ChatParityObserver())
         var snapshot = try base.snapshot()
@@ -182,18 +182,20 @@ final class ChatPresentationParityTests: XCTestCase {
                                    generatedImage: true)
         let upload = AttachmentInfo(id: String(repeating: "b", count: 32), name: "uploaded.png", mime: "image/png", size: 1,
                                     generatedImage: false)
-        for file in [image, upload] {
-            let cover = try await model.loadChatAttachment(context: snapshot.conversationContext, id: file.id, request: .thumbnail)
-            XCTAssertEqual(cover, Data([3]))
-        }
-        XCTAssertEqual(core.attachmentCalls, 0)
+        let video = AttachmentInfo(id: String(repeating: "c", count: 32), name: "clip.mp4", mime: "video/mp4", size: 1,
+                                   generatedImage: false)
+        let content = ChatAttachmentContent(model: model, files: [image, upload, video], context: snapshot.conversationContext)
+        let (host, window) = fixture(content, size: CGSize(width: 400, height: 360))
+        defer { window.contentView = nil }
+        try await waitForLayout(host) { core.generatedCalls > 0 && core.attachmentCalls > 0 }
+        XCTAssertEqual(core.thumbnailCalls, 0)
+
+        // Opening either image reuses the bytes downloaded by the desktop grid.
         let generated = try await model.loadChatAttachment(context: snapshot.conversationContext, file: image)
         let uploaded = try await model.loadChatAttachment(context: snapshot.conversationContext, file: upload)
         XCTAssertEqual(generated, Data([1]))
         XCTAssertEqual(uploaded, Data([2]))
-        let cached = try await model.loadChatAttachment(context: snapshot.conversationContext, id: upload.id, request: .thumbnail)
-        XCTAssertEqual(cached, Data([3]))
-        XCTAssertEqual(core.thumbnailCalls, 2)
+        XCTAssertEqual(core.generatedCalls, 1)
         XCTAssertEqual(core.attachmentCalls, 1)
         do {
             _ = try await model.loadChatAttachment(context: "old-conversation", file: image)
@@ -281,6 +283,7 @@ private final class ChatAttachmentCoreFixture: KiteCore, @unchecked Sendable {
     private let delayNanoseconds: UInt64
     private var failAttachmentOnce: Bool
     private var attachmentCallCount = 0
+    private var generatedCallCount = 0
     private var thumbnailCallCount = 0
 
     init(generated: Data = Data([1]), delayNanoseconds: UInt64 = 0, failAttachmentOnce: Bool = false) {
@@ -292,6 +295,7 @@ private final class ChatAttachmentCoreFixture: KiteCore, @unchecked Sendable {
     required init(unsafeFromHandle handle: UInt64) { fatalError("The attachment fixture uses a handle-less Core") }
 
     var attachmentCalls: Int { lock.withLock { attachmentCallCount } }
+    var generatedCalls: Int { lock.withLock { generatedCallCount } }
     var thumbnailCalls: Int { lock.withLock { thumbnailCallCount } }
 
     override func chatThumbnail(context: String, id: String) async throws -> Data {
@@ -307,6 +311,7 @@ private final class ChatAttachmentCoreFixture: KiteCore, @unchecked Sendable {
     override func chatImage(context: String, id: String) async throws -> Data {
         XCTAssertEqual(context, "fixture-conversation")
         XCTAssertEqual(id, String(repeating: "a", count: 64))
+        lock.withLock { generatedCallCount += 1 }
         return generated
     }
 
