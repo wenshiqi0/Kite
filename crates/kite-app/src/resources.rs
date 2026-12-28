@@ -15,6 +15,10 @@ pub fn default_agent_memory_limit() -> u64 {
     DEFAULT_AGENT_MEMORY_LIMIT
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryPressure {
@@ -47,7 +51,7 @@ pub struct ProcessResource {
     pub managed: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HostResources {
     pub available: bool,
     pub problem: Option<String>,
@@ -74,6 +78,8 @@ pub struct HostResources {
     pub agent_cpu_percent: Option<f64>,
     pub agent_process_count: u32,
     pub agent_oom_kills: u64,
+    #[serde(default = "default_true")]
+    pub budget_supported: bool,
     pub limit_enforced: bool,
     pub memory_pressure: MemoryPressure,
     pub reason: ResourceReason,
@@ -99,6 +105,52 @@ pub struct HostResources {
     pub history: Vec<TelemetryPoint>,
 }
 
+impl Default for HostResources {
+    fn default() -> Self {
+        Self {
+            available: false,
+            problem: None,
+            sampled_at_ms: 0,
+            cpu_percent: None,
+            cpu_cores: 0,
+            cpu_threads: 0,
+            load_one: 0.0,
+            load_five: 0.0,
+            load_fifteen: 0.0,
+            memory_total_bytes: 0,
+            memory_available_bytes: 0,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            memory_pressure_some: 0.0,
+            memory_pressure_full: 0.0,
+            agent_memory_used_bytes: 0,
+            agent_reclaimable_bytes: 0,
+            agent_memory_limit_bytes: 0,
+            agent_migration_reserved_bytes: 0,
+            agent_startup_reserved_bytes: 0,
+            agent_kernel_limit_bytes: 0,
+            agent_cpu_percent: None,
+            agent_process_count: 0,
+            agent_oom_kills: 0,
+            budget_supported: true,
+            limit_enforced: false,
+            memory_pressure: MemoryPressure::default(),
+            reason: ResourceReason::default(),
+            can_start_agents: false,
+            processes: Vec::new(),
+            power_profile: None,
+            cpu_freq_mhz: None,
+            cpu_temp_c: None,
+            gpu: None,
+            storage_temp_c: None,
+            wifi_temp_c: None,
+            package_power_watts: None,
+            sensors: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+}
+
 impl HostResources {
     pub fn to_telemetry_point(&self) -> TelemetryPoint {
         let used = self
@@ -120,7 +172,11 @@ impl HostResources {
             gpu_temp_c: self.gpu.as_ref().and_then(|g| g.temperature_c).or_else(|| {
                 self.sensors
                     .iter()
-                    .find(|s| s.source.eq_ignore_ascii_case("amdgpu"))
+                    .find(|s| {
+                        s.source.eq_ignore_ascii_case("amdgpu")
+                            || (s.source.eq_ignore_ascii_case("smc")
+                                && s.label.eq_ignore_ascii_case("gpu"))
+                    })
                     .map(|s| s.temp_c)
             }),
             cpu_temp_c: self.cpu_temp_c,
@@ -137,14 +193,15 @@ impl HostResources {
             _ => return None,
         };
         if !self.available
-            || !self.limit_enforced
             || !self.can_start_agents
             || self.sampled_at_ms == 0
             || self.cpu_cores == 0
             || self.memory_total_bytes == 0
             || self.memory_available_bytes > self.memory_total_bytes
-            || self.agent_memory_limit_bytes == 0
         {
+            return None;
+        }
+        if self.budget_supported && (!self.limit_enforced || self.agent_memory_limit_bytes == 0) {
             return None;
         }
         if self.cpu_temp_c.is_some_and(|temp| temp >= 92.0) {
@@ -152,14 +209,18 @@ impl HostResources {
         }
         let cpu = self.cpu_percent.filter(|cpu| (0.0..95.0).contains(cpu))?;
         let host_used = 1.0 - self.memory_available_bytes as f64 / self.memory_total_bytes as f64;
-        let agent_used = self
-            .agent_memory_used_bytes
-            .saturating_add(self.agent_startup_reserved_bytes) as f64
-            / self.agent_memory_limit_bytes as f64;
-        if agent_used >= 1.0 {
-            return None;
-        }
-        let memory = host_used.max(agent_used);
+        let memory = if self.budget_supported {
+            let agent_used =
+                self.agent_memory_used_bytes
+                    .saturating_add(self.agent_startup_reserved_bytes) as f64
+                    / self.agent_memory_limit_bytes as f64;
+            if agent_used >= 1.0 {
+                return None;
+            }
+            host_used.max(agent_used)
+        } else {
+            host_used
+        };
         let thermal_penalty = self
             .cpu_temp_c
             .filter(|&temp| temp >= 82.0)
@@ -206,6 +267,8 @@ pub struct RawResources {
     pub agent_cpu_usage_usec: u64,
     pub agent_process_count: u32,
     pub agent_oom_kills: u64,
+    #[serde(default = "default_true")]
+    pub budget_supported: bool,
     pub enforced: bool,
     pub uncontained_owners: u32,
     pub processes: Vec<RawProcessResource>,
@@ -241,6 +304,7 @@ impl From<kite_telemetry::RawHostSample> for RawResources {
             agent_cpu_usage_usec: raw.agent_cpu_usage_usec,
             agent_process_count: raw.agent_process_count,
             agent_oom_kills: raw.agent_oom_kills,
+            budget_supported: raw.budget_supported,
             enforced: raw.enforced,
             uncontained_owners: raw.uncontained_owners,
             processes: raw
@@ -332,12 +396,19 @@ impl ResourceTracker {
         if previous.is_some_and(|old| raw.agent_oom_kills > old.agent_oom_kills) {
             self.last_oom_ms = Some(raw.sampled_at_ms);
         }
+        let budget_supported = raw.budget_supported;
         let used = raw
             .agent_current_bytes
             .saturating_sub(raw.agent_reclaimable_bytes)
             .saturating_add(raw.agent_reserved_bytes);
-        let allocated = used.saturating_add(startup_reserved);
-        let enforced = configured
+        let effective_limit = if budget_supported { limit } else { 0 };
+        let allocated = used.saturating_add(if budget_supported {
+            startup_reserved
+        } else {
+            0
+        });
+        let enforced = budget_supported
+            && configured
             && raw.enforced
             && raw.uncontained_owners == 0
             && raw.agent_effective_limit_bytes > 0
@@ -346,18 +417,23 @@ impl ResourceTracker {
                 .saturating_add(raw.agent_reserved_bytes)
                 <= limit;
         let available_fraction = raw.memory_available_bytes as f64 / raw.memory_total_bytes as f64;
-        let budget_fraction = allocated as f64 / limit.max(1) as f64;
+        let budget_fraction = if budget_supported {
+            allocated as f64 / limit.max(1) as f64
+        } else {
+            0.0
+        };
         let host_critical =
             raw.memory_available_bytes < 512 * 1024 * 1024 || available_fraction < 0.05;
         let host_warning = available_fraction < 0.15;
-        let budget_critical = budget_fraction >= 0.90;
-        let budget_warning = budget_fraction >= 0.80;
+        let budget_critical = budget_supported && budget_fraction >= 0.90;
+        let budget_warning = budget_supported && budget_fraction >= 0.80;
         let stalled = raw.memory_pressure_full >= 1.0 || raw.memory_pressure_some >= 10.0;
         let severe_stall = raw.memory_pressure_full >= 10.0;
-        let recent_oom = self
-            .last_oom_ms
-            .is_some_and(|time| raw.sampled_at_ms.saturating_sub(time) < 60_000);
-        let (requested, reason) = if !enforced {
+        let recent_oom = budget_supported
+            && self
+                .last_oom_ms
+                .is_some_and(|time| raw.sampled_at_ms.saturating_sub(time) < 60_000);
+        let (requested, reason) = if budget_supported && !enforced {
             (
                 MemoryPressure::Unknown,
                 ResourceReason::EnforcementUnavailable,
@@ -396,12 +472,21 @@ impl ResourceTracker {
         }
         let startup = STARTUP_RESERVATION.min(raw.memory_total_bytes / 4);
         let host_headroom = (raw.memory_total_bytes / 10).max(512 * 1024 * 1024);
-        let can_start = enforced
-            && self.pressure != MemoryPressure::Critical
-            && raw.memory_available_bytes >= host_headroom.saturating_add(startup)
-            && allocated.saturating_add(startup) <= limit;
+        let can_start = if budget_supported {
+            enforced
+                && self.pressure != MemoryPressure::Critical
+                && raw.memory_available_bytes >= host_headroom.saturating_add(startup)
+                && allocated.saturating_add(startup) <= limit
+        } else {
+            self.pressure != MemoryPressure::Critical
+                && raw.memory_available_bytes >= host_headroom.saturating_add(startup)
+        };
         let reason = if !can_start && reason == ResourceReason::None {
-            ResourceReason::StartupReservation
+            if budget_supported {
+                ResourceReason::StartupReservation
+            } else {
+                ResourceReason::HostMemory
+            }
         } else {
             reason
         };
@@ -423,13 +508,22 @@ impl ResourceTracker {
             memory_pressure_full: raw.memory_pressure_full,
             agent_memory_used_bytes: used,
             agent_reclaimable_bytes: raw.agent_reclaimable_bytes,
-            agent_memory_limit_bytes: limit,
+            agent_memory_limit_bytes: effective_limit,
             agent_migration_reserved_bytes: raw.agent_reserved_bytes,
-            agent_startup_reserved_bytes: startup_reserved,
-            agent_kernel_limit_bytes: raw.agent_effective_limit_bytes,
+            agent_startup_reserved_bytes: if budget_supported {
+                startup_reserved
+            } else {
+                0
+            },
+            agent_kernel_limit_bytes: if budget_supported {
+                raw.agent_effective_limit_bytes
+            } else {
+                0
+            },
             agent_cpu_percent,
             agent_process_count: raw.agent_process_count,
             agent_oom_kills: raw.agent_oom_kills,
+            budget_supported,
             limit_enforced: enforced,
             memory_pressure: self.pressure,
             reason,
@@ -475,6 +569,7 @@ mod tests {
             agent_cpu_usage_usec: 1_000_000,
             agent_process_count: 4,
             agent_oom_kills: 0,
+            budget_supported: true,
             enforced: true,
             uncontained_owners: 0,
             processes: vec![RawProcessResource {
@@ -717,5 +812,69 @@ mod tests {
         let legacy_profile = legacy_tracker.observe(legacy, 10 * GIB, 0, true);
         assert_eq!(legacy_profile.cpu_cores, 6);
         assert_eq!(legacy_profile.cpu_threads, 6);
+    }
+
+    #[test]
+    fn host_without_cgroup_budgets_reports_host_pressure_and_scores_placement() {
+        let mut tracker = ResourceTracker::default();
+        let mut mac_raw = raw();
+        mac_raw.budget_supported = false;
+        mac_raw.enforced = false;
+        mac_raw.agent_effective_limit_bytes = 0;
+        mac_raw.memory_total_bytes = 16 * GIB;
+        mac_raw.memory_available_bytes = 8 * GIB;
+        mac_raw.agent_current_bytes = 2 * GIB;
+        mac_raw.agent_process_count = 3;
+
+        let first = tracker.observe(mac_raw.clone(), 0, 0, false);
+        assert!(first.available);
+        assert!(!first.budget_supported);
+        assert!(!first.limit_enforced);
+        assert_eq!(first.agent_memory_limit_bytes, 0);
+        assert_eq!(first.agent_memory_used_bytes, 2 * GIB);
+        assert_eq!(first.memory_pressure, MemoryPressure::Normal);
+        assert_eq!(first.reason, ResourceReason::None);
+        assert!(first.can_start_agents);
+        // No CPU delta on first sample yet -> not scored yet.
+        assert_eq!(first.placement_score(), None);
+
+        let mut second_raw = mac_raw.clone();
+        second_raw.sampled_at_ms = 2000;
+        second_raw.cpu_total_ticks = 200;
+        second_raw.cpu_idle_ticks = 130; // 20% CPU used (100 - 80/100)
+        let second = tracker.observe(second_raw, 0, 0, false);
+        assert_eq!(second.cpu_percent, Some(20.0));
+        // 0 (Normal) + 200 (CPU 20%) + 500 (50% host RAM used) + 3 (agent procs) = 703
+        assert_eq!(second.placement_score(), Some(703));
+
+        // Thermal penalty & thermal exclusion still apply on hosts without cgroup budgets.
+        let mut warm = second.clone();
+        warm.cpu_temp_c = Some(86.0);
+        assert_eq!(warm.placement_score(), Some(703 + 900));
+        warm.cpu_temp_c = Some(92.0);
+        assert_eq!(warm.placement_score(), None);
+
+        // Severe macOS VM pressure blocks new starts and removes placement score.
+        let mut pressured = mac_raw.clone();
+        pressured.sampled_at_ms = 3000;
+        pressured.cpu_total_ticks = 300;
+        pressured.cpu_idle_ticks = 220;
+        pressured.memory_pressure_some = 100.0;
+        pressured.memory_pressure_full = 100.0;
+        let critical = tracker.observe(pressured, 0, 0, false);
+        assert_eq!(critical.memory_pressure, MemoryPressure::Critical);
+        assert_eq!(critical.reason, ResourceReason::MemoryStall);
+        assert!(!critical.can_start_agents);
+        assert_eq!(critical.placement_score(), None);
+
+        // Recovery requires 3 healthy samples.
+        for i in 0..3 {
+            let mut healthy = mac_raw.clone();
+            healthy.sampled_at_ms = 4000 + i * 1000;
+            healthy.cpu_total_ticks = 400 + i * 100;
+            healthy.cpu_idle_ticks = 300 + i * 80;
+            let observed = tracker.observe(healthy, 0, 0, false);
+            assert_eq!(observed.can_start_agents, i == 2);
+        }
     }
 }

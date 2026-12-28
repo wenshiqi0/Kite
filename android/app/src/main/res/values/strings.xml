@@ -440,6 +440,7 @@
     <string name="resource_refresh">刷新</string>
     <string name="resource_alert_channel">主机资源预警</string>
     <string name="resource_alert_body">主机可用内存 %1$s，Agent 预算已用 %2$s / %3$s。点击查看主机详情。</string>
+    <string name="resource_alert_body_host_only">主机可用内存 %1$s。点击查看主机详情。</string>
     <string name="resource_connect_hint">连接这台主机后查看实时资源。</string>
     <string name="resource_sampling">正在采样…</string>
     <string name="resource_unavailable">暂时无法获取主机资源</string>
@@ -464,9 +465,11 @@
     <string name="resource_host_memory">主机内存</string>
     <string name="resource_available_swap">可用 %1$s · Swap %2$s / %3$s</string>
     <string name="resource_agent_budget">Agent 内存预算</string>
+    <string name="resource_agent_usage">Agent 资源占用</string>
     <string name="resource_agent_count">%1$d 个进程 · CPU %2$s</string>
     <string name="resource_limit_enforced">系统内存上限已生效</string>
     <string name="resource_limit_not_enforced">系统内存上限未生效</string>
+    <string name="resource_budget_unsupported_platform">当前主机平台不支持 cgroup 内存硬限额，仅监控主机与 Agent 资源占用。</string>
     <string name="resource_reclaimable">可回收缓存（未计入用量）：%1$s</string>
     <string name="resource_migration_reserve">运行中会话已计入的内存预留：%1$s</string>
     <string name="resource_startup_reserve">启动中会话预留：%1$s</string>

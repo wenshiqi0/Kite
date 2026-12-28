@@ -1972,8 +1972,16 @@ internal sealed class MainWindow : Window
             long cpuThreads = resources.Number("cpu_threads");
             string cpuTopology = cpuThreads > cpuCores ? $"{cpuCores} 核 {cpuThreads} 线程" : $"{cpuCores} 核";
             panel.Children.Add(Ui.Label($"CPU：{OptNum(resources.Field("cpu_percent"), "%")} · {cpuTopology}\n{thermalLine}\n{profileLine}\n可用内存：{resources.Number("memory_available_bytes") / gb:F1} / {resources.Number("memory_total_bytes") / gb:F1} GiB\nAgent 用量：{resources.Number("agent_memory_used_bytes") / gb:F1} GiB\n运行进程：{resources.Number("agent_process_count")}"));
-            var limit = Ui.Field(panel, "Agent 共享内存预算（GiB）", (resources.Number("agent_memory_limit_bytes") / gb).ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
-            panel.Children.Add(Ui.Button("保存远程预算", async () => { if (!double.TryParse(limit.Text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double n) || !double.IsFinite(n) || n <= 0 || n > 1048576) throw new InvalidOperationException("请输入有效预算。"); await Core.Call(new { op = "set_agent_memory_limit", host_id = host, bytes = checked((ulong)(n * gb)) }); }));
+            bool budgetSupported = resources.Field("budget_supported").ValueKind != JsonValueKind.False;
+            if (budgetSupported)
+            {
+                var limit = Ui.Field(panel, "Agent 共享内存预算（GiB）", (resources.Number("agent_memory_limit_bytes") / gb).ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
+                panel.Children.Add(Ui.Button("保存远程预算", async () => { if (!double.TryParse(limit.Text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double n) || !double.IsFinite(n) || n <= 0 || n > 1048576) throw new InvalidOperationException("请输入有效预算。"); await Core.Call(new { op = "set_agent_memory_limit", host_id = host, bytes = checked((ulong)(n * gb)) }); }));
+            }
+            else
+            {
+                panel.Children.Add(Ui.Label("当前主机平台不支持 cgroup 内存硬限额，仅监控主机与 Agent 资源占用。", 12, Ui.Muted));
+            }
         }
         string backend = state.Text("terminal_backend");
         panel.Children.Add(Ui.Label(Strings.RuntimeBackendPrefix + Strings.TerminalBackendLabel(backend), 12, Ui.Muted));

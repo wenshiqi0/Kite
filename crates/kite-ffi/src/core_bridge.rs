@@ -276,6 +276,7 @@ pub struct HostResourcesInfo {
     pub agent_cpu_percent: Option<f64>,
     pub agent_process_count: u32,
     pub agent_oom_kills: u64,
+    pub budget_supported: bool,
     pub limit_enforced: bool,
     pub memory_pressure: HostMemoryPressure,
     pub reason: MemoryWarningReason,
@@ -320,6 +321,7 @@ impl From<kite_app::resources::HostResources> for HostResourcesInfo {
             agent_cpu_percent: value.agent_cpu_percent,
             agent_process_count: value.agent_process_count,
             agent_oom_kills: value.agent_oom_kills,
+            budget_supported: value.budget_supported,
             limit_enforced: value.limit_enforced,
             can_start_agents: value.can_start_agents,
             memory_pressure: match value.memory_pressure {

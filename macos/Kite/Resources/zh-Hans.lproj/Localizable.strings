@@ -563,9 +563,11 @@
 "resource_host_memory" = "主机内存";
 "resource_available_swap" = "可用 %@ · 交换空间 %@ / %@";
 "resource_agent_budget" = "Agent 内存预算";
+"resource_agent_usage" = "Agent 资源占用";
 "resource_agent_count" = "%ld 个进程 · CPU %@";
 "resource_limit_enforced" = "系统内存上限已生效";
 "resource_limit_not_enforced" = "系统内存上限未生效";
+"resource_budget_unsupported_platform" = "此主机平台不支持 cgroup 内存硬限额，仅监控主机与 Agent 资源占用。";
 "resource_reclaimable" = "可回收缓存 %@";
 "resource_migration_reserve" = "运行会话预留 %@";
 "resource_startup_reserve" = "启动预留 %@";

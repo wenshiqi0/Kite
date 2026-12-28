@@ -57,15 +57,16 @@ enum WorkspaceHostResources {
 
     static func canStart(_ profile: HostResourcesInfo?) -> Bool {
         guard let profile else { return false }
-        return profile.available && profile.limitEnforced && profile.canStartAgents
+        return profile.available && (!profile.budgetSupported || profile.limitEnforced) && profile.canStartAgents
     }
 
     static func warning(_ profile: HostResourcesInfo?) -> Warning? {
         guard let profile, profile.memoryPressure != .normal || !canStart(profile) else { return nil }
+        let missingEnforcement = profile.budgetSupported && !profile.limitEnforced
         let title: String
         if !profile.available {
             title = "resource_unavailable"
-        } else if !profile.limitEnforced {
+        } else if missingEnforcement {
             title = "resource_protection_unavailable"
         } else {
             title = switch profile.reason {
@@ -82,7 +83,7 @@ enum WorkspaceHostResources {
         if !profile.available { detail = nil }
         else if profile.reason == .recentOom { detail = "resource_oom_hint" }
         else { detail = canStart(profile) ? "resource_existing_tasks_continue" : "resource_new_sessions_paused" }
-        return Warning(title: title, detail: detail, critical: profile.memoryPressure == .critical || !profile.limitEnforced)
+        return Warning(title: title, detail: detail, critical: profile.memoryPressure == .critical || missingEnforcement)
     }
 
     static func budgetBytes(_ input: String) -> UInt64? {
@@ -183,7 +184,7 @@ struct WorkspaceHostResourcesPage: View {
 
     @ViewBuilder
     private var resourceFooter: some View {
-        if editingLimit, connected, let profile = connection?.resources, profile.available {
+        if editingLimit, connected, let profile = connection?.resources, profile.available, profile.budgetSupported {
             let committed = Double(profile.agentMemoryUsedBytes) + Double(profile.agentStartupReservedBytes)
             let parsed = WorkspaceHostResources.budgetBytes(limit)
             VStack(alignment: .leading, spacing: 8) {
@@ -286,31 +287,39 @@ struct WorkspaceHostResourcesPage: View {
         let committed = Double(profile.agentMemoryUsedBytes) + Double(profile.agentStartupReservedBytes)
         let detail = String(format: tr("resource_agent_count"), Int(profile.agentProcessCount), percent(profile.agentCpuPercent))
         return VStack(alignment: .leading, spacing: 8) {
-            meter(tr("resource_agent_budget"), value: memoryRatio(profile.agentMemoryUsedBytes, limitBytes),
-                  fraction: limitBytes > 0 ? committed / Double(limitBytes) : nil, detail: detail)
-            Text(tr(profile.limitEnforced ? "resource_limit_enforced" : "resource_limit_not_enforced"))
-                .font(.caption)
-                .foregroundStyle(profile.limitEnforced ? KitePalette.muted : KitePalette.warning)
-            if profile.agentReclaimableBytes > 0 {
-                Text(String(format: tr("resource_reclaimable"), WorkspaceHostResources.bytes(profile.agentReclaimableBytes)))
-                    .font(.caption).foregroundStyle(KitePalette.muted)
-            }
-            if profile.agentMigrationReservedBytes > 0 {
-                Text(String(format: tr("resource_migration_reserve"), WorkspaceHostResources.bytes(profile.agentMigrationReservedBytes)))
-                    .font(.caption).foregroundStyle(KitePalette.muted)
-            }
-            if profile.agentStartupReservedBytes > 0 {
-                Text(String(format: tr("resource_startup_reserve"), WorkspaceHostResources.bytes(profile.agentStartupReservedBytes)))
-                    .font(.caption).foregroundStyle(KitePalette.muted)
-            }
-            if !editingLimit {
-                Button(tr("resource_edit_limit")) {
-                    limit = WorkspaceHostResources.budgetInput(limitBytes)
-                    editingLimit = true
+            if profile.budgetSupported {
+                meter(tr("resource_agent_budget"), value: memoryRatio(profile.agentMemoryUsedBytes, limitBytes),
+                      fraction: limitBytes > 0 ? committed / Double(limitBytes) : nil, detail: detail)
+                Text(tr(profile.limitEnforced ? "resource_limit_enforced" : "resource_limit_not_enforced"))
+                    .font(.caption)
+                    .foregroundStyle(profile.limitEnforced ? KitePalette.muted : KitePalette.warning)
+                if profile.agentReclaimableBytes > 0 {
+                    Text(String(format: tr("resource_reclaimable"), WorkspaceHostResources.bytes(profile.agentReclaimableBytes)))
+                        .font(.caption).foregroundStyle(KitePalette.muted)
                 }
-                .buttonStyle(KiteSecondaryButtonStyle())
-                .disabled(working)
-                .accessibilityIdentifier("host-resource-limit-edit")
+                if profile.agentMigrationReservedBytes > 0 {
+                    Text(String(format: tr("resource_migration_reserve"), WorkspaceHostResources.bytes(profile.agentMigrationReservedBytes)))
+                        .font(.caption).foregroundStyle(KitePalette.muted)
+                }
+                if profile.agentStartupReservedBytes > 0 {
+                    Text(String(format: tr("resource_startup_reserve"), WorkspaceHostResources.bytes(profile.agentStartupReservedBytes)))
+                        .font(.caption).foregroundStyle(KitePalette.muted)
+                }
+                if !editingLimit {
+                    Button(tr("resource_edit_limit")) {
+                        limit = WorkspaceHostResources.budgetInput(limitBytes)
+                        editingLimit = true
+                    }
+                    .buttonStyle(KiteSecondaryButtonStyle())
+                    .disabled(working)
+                    .accessibilityIdentifier("host-resource-limit-edit")
+                }
+            } else {
+                meter(tr("resource_agent_usage"), value: WorkspaceHostResources.bytes(profile.agentMemoryUsedBytes),
+                      detail: detail)
+                Text(tr("resource_budget_unsupported_platform"))
+                    .font(.caption)
+                    .foregroundStyle(KitePalette.muted)
             }
         }
     }

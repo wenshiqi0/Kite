@@ -50,9 +50,13 @@ class ResourceNotifications(private val context: Context) {
         val title = context.getString(when (profile.reason) {
             MemoryWarningReason.HOST_MEMORY, MemoryWarningReason.MEMORY_STALL -> R.string.resource_host_memory_warning
             MemoryWarningReason.RECENT_OOM -> R.string.resource_oom_warning
-            else -> R.string.resource_agent_memory_warning
+            else -> if (profile.budgetSupported) R.string.resource_agent_memory_warning else R.string.resource_host_memory_warning
         })
-        val body = context.getString(R.string.resource_alert_body, resourceBytes(profile.memoryAvailableBytes), resourceBytes(profile.agentMemoryUsedBytes), resourceBytes(profile.agentMemoryLimitBytes))
+        val body = if (profile.budgetSupported) {
+            context.getString(R.string.resource_alert_body, resourceBytes(profile.memoryAvailableBytes), resourceBytes(profile.agentMemoryUsedBytes), resourceBytes(profile.agentMemoryLimitBytes))
+        } else {
+            context.getString(R.string.resource_alert_body_host_only, resourceBytes(profile.memoryAvailableBytes))
+        }
         val public = NotificationCompat.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("Kite").setContentText(context.getString(R.string.resource_alert_channel)).build()
         manager.notify("resource-$host", 3, NotificationCompat.Builder(context, CHANNEL)
