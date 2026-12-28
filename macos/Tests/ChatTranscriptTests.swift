@@ -3,6 +3,26 @@ import XCTest
 @testable import Kite
 
 final class ChatTranscriptTests: XCTestCase {
+    func testRepeatedDeltaAndLateAnswerEchoKeepOneAnswerBeforeProgress() {
+        let reply = BlockInfo.questionReply(reply: QuestionReplyInfo(id: "budget", question: "Budget?", answer: "USD 1"))
+        let progress = item("progress", .assistant, [.text(text: "Checking")])
+        let followUp = item("next", .user, [.text(text: "Check other models")])
+        var timeline = ChatTimeline()
+        XCTAssertTrue(timeline.apply(delta(1, reset: true, items: [call("ask")])))
+        let append = delta(2, at: 1, items: [item("local-answer", .user, [reply]), progress])
+        XCTAssertTrue(timeline.apply(append))
+        let version = timeline.version
+        XCTAssertTrue(timeline.apply(append))
+        XCTAssertEqual(timeline.version, version)
+        let echo = item("echo", .user, [reply])
+        let update = ConversationDeltaInfo(context: "fixture", revision: 4, reset: false, edits: [
+            ConversationEditInfo(at: 3, remove: 0, items: [followUp]),
+            ConversationEditInfo(at: 1, remove: 1, items: [echo])
+        ])
+        XCTAssertTrue(timeline.apply(update))
+        XCTAssertEqual(timeline.entries, ChatTimeline.project([call("ask"), echo, progress, followUp]))
+    }
+
     func testOnlyPureConsecutiveToolsShareAStableGroup() throws {
         let commentary = item("commentary", .assistant, [.text(text: "Check the working directory.")])
         let mixed = item("mixed", .tool, [.tool(tool: tool()), .attachment(file: attachment("notes.md", "text/markdown"))])

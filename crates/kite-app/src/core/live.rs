@@ -69,6 +69,8 @@ pub(super) struct LiveSession {
     pub(super) history_wake: Arc<Notify>,
     pub(super) pending: Vec<PendingItem>,
     pub(super) streamed: Vec<kite_agent::interaction::StreamedMessage>,
+    /// Last live message already seen in history, even if a later page omits it.
+    pub(super) streamed_through: Option<String>,
     pub(super) composer: Composer,
     pub(super) approval: Option<Approval>,
     pub(super) question: Option<QuestionPrompt>,
@@ -102,6 +104,7 @@ impl LiveSession {
             history_wake: Arc::new(Notify::new()),
             pending: Vec::new(),
             streamed: Vec::new(),
+            streamed_through: None,
             composer: Composer::default(),
             approval: None,
             question: None,
@@ -174,6 +177,7 @@ impl LiveSession {
         }
         if self.streamed.is_empty() && !saved.streamed.is_empty() {
             self.streamed = std::mem::take(&mut saved.streamed);
+            self.streamed_through = saved.streamed_through.take();
         }
         if !self.composer.ready && saved.composer.ready {
             self.composer = saved.composer.clone();
@@ -233,6 +237,7 @@ impl LiveSession {
         };
         if !self.streamed.is_empty() {
             self.streamed.clear();
+            self.streamed_through = None;
             self.rebuild_conversation(self.available);
         }
     }

@@ -38,6 +38,25 @@ M2 的两个最小反例分别要求 `requiresFullDocumentParse=false` 和 `true
 [r]: /real
 ```
 
+### 消息顺序与同步
+
+对应 [Chat Panel 规范](../spec/chat-panel.md)。先记录每一个中间状态的 Item ID 和出现次数，再比较补齐后的序列与一次完整读取的结果。表中的“已答”与“已在当前页找到回答正文”是两个独立条件。
+
+| 编号 | 操作 | 断言 | 自动化用例 |
+| --- | --- | --- | --- |
+| T3 | 回答预算问题后，分别跨过 63 条及 64 条后续记录，再补中间缺页 | 当前 64 条窗口在第二种情况下只从控制索引得知已答。问答保持在原调用和后续工作之间，回填只替换对应项，出现一次 | [主机分页](../../packages/providers/test/history.test.ts) · [Core 缺页与回填](../../crates/kite-app/src/core/conversation.rs) |
+| T4 | 回执已确认，再用不含该回执的历史页重置，翻回旧页 | 新窗口末尾没有旧回执，翻回后按原位置出现一次 | [Core 重置](../../crates/kite-app/src/core/conversation.rs) |
+| T5 | 同轮先后出现 P1、P2、P3，历史最近页从 P2 开始。再切换到只有工具的窗口并追加 P4 | 不能出现 P2、P1 倒序，不能在工具之后重播 P1、P2。保留尚未落盘的 P3、P4 | [Core 流式回复](../../crates/kite-app/src/core/conversation.rs) |
+| T6 | 发送追加指令后助手文本先落盘，或两次发送中后一次先收到回执 | 落盘不颠倒已经显示的先后关系。缺失的前序输入不越过后一次回执 | [本地输入与回执](../../crates/kite-app/src/core/pending.rs) |
+| T7 | A 的头插或全量重读挂起时切到 B 再回 A，随后旧请求返回。另测同一增量重复投递和本次读取越界 | 即使下标合法，旧请求也不得修改新镜像或推进版本。重复投递无副作用。当前请求越界只重读一次 | [Android 镜像](../../android/app/src/test/java/io/github/wenshiqi0/kite/ui/ChatTimelineStateTest.kt) |
+| T8 | 用隔离节点切换新旧历史能力，分别模拟纯追加、同文件改写与空闲后推送 | 重新握手后按能力选择读取路径，旧游标失效时可恢复，新消息只出现一次 | [SSH 与 Node 夹具](../../crates/kite-app/src/host_node/history_ssh.rs) |
+| T9 | Android 显示本地问答和进度，再在同批更新里追加新指令并用正式记录替换本地问答 | 从控件实际屏幕坐标验证提问、答案、进度、后续指令依次排列 | [Android 界面测试](../../android/app/src/androidTest/java/io/github/wenshiqi0/kite/WorkspaceRefinementPresentationTest.kt) 中的 `answeredQuestionStaysBeforeProgressWhenItsEchoArrives` |
+| T10 | 在独立的 systemd 测试服务上保持双向传输，执行 Node 热交接 | 原连接继续传输，进行中的写入只执行一次，新连接切换到新进程。该用例只验证传输与进程交接 | [热交接夹具](../../packages/linux-host/test/qa/live-upgrade.ts) |
+| T11 | 分别重放同一版本的追加增量，再追加新指令并替换本地问答 | 重复增量不增加行数或推进版本，替换后的条目及顺序与全量投影相同 | [macOS](../../macos/Tests/ChatTranscriptTests.swift) · [Android](../../android/app/src/test/java/io/github/wenshiqi0/kite/ui/ChatTimelineStateTest.kt) |
+| T12 | 补入题目和答案均相同的另一条历史问答，分别更换调用 ID 和题目下标 | 不同调用或不同题目的回执不得互相确认 | [问答身份匹配](../../crates/kite-agent/src/lib.rs) |
+
+手动联调时，用同一组无敏感内容的会话分别验证 Android 和 macOS。分别在跟随最新、阅读旧消息时操作，核对正文顺序和视口位置。热交接需另记连接是否保留、订阅是否重建、是否发生历史重置。隔离重连测试和线上热交接的结论分开记录。
+
 ### 像素验收
 
 1. 记录初始窗口尺寸与缩放，以手势结束后的可见内容行作锚点，记录 `(context, rowID, yPx)`。`yPx` 是行内容顶边减去列表可视区顶边，再按设备比例转换到整数物理像素。包括首行负偏移，排除状态栏、加载按钮、尾部空位和行外间距。更新前选好 ID，禁止事后挑选漂移最小的行。

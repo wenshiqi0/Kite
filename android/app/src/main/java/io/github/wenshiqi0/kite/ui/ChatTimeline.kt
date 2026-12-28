@@ -197,9 +197,25 @@ class ChatTimelineState internal constructor(private val maxChangeHistory: Int) 
         )
     }
 
+    internal suspend fun synchronize(read: suspend (String, ULong) -> ConversationDeltaInfo) {
+        // A -> B -> A can leave the same context but a different (empty)
+        // mirror. The queued refresh for the new selection owns that mirror.
+        val base = version
+        val delta = read(appliedContext, base.revision)
+        if (version != base || delta.context != base.context) return
+        try {
+            apply(delta)
+        } catch (_: IllegalArgumentException) {
+            val replacement = read("", 0uL)
+            if (version == base && replacement.context == base.context && replacement.reset) {
+                apply(replacement)
+            }
+        }
+    }
+
     fun apply(delta: ConversationDeltaInfo) {
         require(delta.context == context)
-        if (!delta.reset && delta.revision < revision) return
+        if (!delta.reset && delta.revision <= revision && appliedContext == context) return
         validateBatch(delta.edits, initialCount = if (delta.reset) 0uL else messageItems.size.toULong())
 
         Snapshot.withMutableSnapshot {
@@ -244,9 +260,6 @@ class ChatTimelineState internal constructor(private val maxChangeHistory: Int) 
                 val isEmptyBatch = delta.edits.all { it.remove == 0uL && it.items.isEmpty() }
                 if (isEmptyBatch) {
                     lastProjectedItemCount = 0
-                    if (delta.revision == revision && appliedContext == delta.context) {
-                        return@withMutableSnapshot
-                    }
                     revision = delta.revision
                     appliedContext = delta.context
                     nextGeneration += 1L

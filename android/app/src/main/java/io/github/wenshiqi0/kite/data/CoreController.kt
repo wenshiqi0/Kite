@@ -182,14 +182,9 @@ class CoreController(private val context: Context) {
         scope.launch{while(true){kotlinx.coroutines.delay(30_000);systemPush.refresh()}}
         scope.launch {
             for(signal in conversationRequests) {
-                val requestContext=timeline.appliedContext
-                val requestRevision=timeline.revision
                 try {
-                    var delta=withContext(Dispatchers.Default){core.conversationSince(requestContext,requestRevision)}
-                    if(delta.context!=current.value?.conversationContext)continue
-                    try {timeline.apply(delta)}catch(e:IllegalArgumentException) {
-                        delta=withContext(Dispatchers.Default){core.conversationSince("",0uL)}
-                        if(delta.context==current.value?.conversationContext)timeline.apply(delta)
+                    timeline.synchronize { context, revision ->
+                        withContext(Dispatchers.Default) { core.conversationSince(context, revision) }
                     }
                 }catch(e:CancellationException){throw e}
                 catch(e:Exception){platformError.value=context.getString(R.string.error_action)+"\n"+(e.message?:e.javaClass.simpleName)}

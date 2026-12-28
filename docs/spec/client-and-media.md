@@ -1,6 +1,6 @@
 # 客户端分界、通道与多端原生规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-25
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-28
 > 相关提案：[RFC 0001](../../rfcs/0001-architecture.md)、[RFC 0002](../../rfcs/0002-ios.md)、[RFC 0003](../../rfcs/0003-persistent-desktop.md)、[RFC 0004](../../rfcs/0004-chat-desktop-workspace.md)、[RFC 0005](../../rfcs/0005-mobile-operation-and-session-entry.md)、[RFC 0010](../../rfcs/0010-hybrid-input-and-clipboard.md)、[RFC 0011](../../rfcs/0011-compact-desktop-controls.md)、[RFC 0015](../../rfcs/0015-desktop-client-and-host.md)、[RFC 0016](../../rfcs/0016-desktop-audio.md)、[RFC 0027-mac](../../rfcs/0027-macos-client.md)、[RFC 0028-keychain](../../rfcs/0028-macos-keychain-access.md)、[RFC 0031](../../rfcs/0031-windows-client.md)、[RFC 0037](../../rfcs/0037-tailscale-identity-and-keyless-connectivity.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)
 
 ## 1. Rust 与原生界面的职责边界
@@ -87,6 +87,8 @@
 - 自动生成的 FFI 绑定禁止手改；所有可见文案放在平台字符串资源中。
 
 #### 4.1.1 长对话职责与版本
+
+消息的先后关系、异步请求的有效期和恢复顺序遵守 [Chat Panel 消息顺序与同步](chat-panel.md)。本节约定如何消费增量和派生展示行。
 
 以下五节约束原生聊天时间线。macOS 与 Android 按此验收。Windows 已有聊天工作区，现有分页和展示须遵守同一数据边界，长对话引擎、导航和基准列为后续对齐目标。iOS 在接入聊天工作区时对齐。仅提供主机面板的 Linux GTK 不在范围内。各端实现进度见[长对话验收矩阵](../testing/long-transcript.md)。
 

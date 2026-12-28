@@ -31,6 +31,11 @@ fn parse_question_item_id(id: &str) -> Option<(String, String, u64)> {
         .then_some((kind, call, index))
 }
 
+/// Call and field identify an answer even when the provider tool name is normalized.
+pub fn question_key(question_item_id: &str) -> Option<(String, u64)> {
+    parse_question_item_id(question_item_id).map(|(_, call, field)| (call, field))
+}
+
 pub fn replies(text: &str) -> Option<Vec<Reply>> {
     let body = text
         .trim()

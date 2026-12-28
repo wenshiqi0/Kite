@@ -1,6 +1,7 @@
 package io.github.wenshiqi0.kite.ui
 
 import io.github.wenshiqi0.kite.core.*
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -110,6 +111,83 @@ class ChatTimelineStateTest {
         timeline.prepareContext("host/thread")
         assertTrue(timeline.version.generation > oldVersion.generation)
         assertTrue(timeline.snapshotSince(oldVersion).change.reset)
+    }
+
+    @Test fun switchingAwayAndBackInvalidatesAnInFlightPrependEvenWhenItFits() = runBlocking {
+        val timeline = ChatTimelineState()
+        timeline.prepareContext("host/thread")
+        timeline.apply(delta(1uL, true, items = listOf(message(2))))
+
+        timeline.synchronize { context, revision ->
+            assertEquals("host/thread", context)
+            assertEquals(1uL, revision)
+            timeline.prepareContext("host/other")
+            timeline.prepareContext("host/thread")
+            // Index zero fits the empty list too. Accepting this would lose m2
+            // and falsely tell Core we already have the complete revision 2.
+            delta(2uL, at = 0, items = listOf(message(1)))
+        }
+        assertTrue(timeline.messages.isEmpty())
+        timeline.synchronize { context, revision ->
+            assertEquals("", context)
+            assertEquals(0uL, revision)
+            delta(2uL, true, items = listOf(message(1), message(2)))
+        }
+        assertEquals(listOf("m1", "m2"), timeline.messages.map { it.id })
+    }
+
+    @Test fun lateResetFromFailedDeltaCannotReplaceAReopenedConversation() = runBlocking {
+        val timeline = ChatTimelineState()
+        timeline.prepareContext("host/thread")
+        timeline.apply(delta(1uL, true, items = listOf(message(1))))
+        var reads = 0
+        timeline.synchronize { context, revision ->
+            if (++reads == 1) {
+                delta(2uL, at = 3, items = listOf(message(2)))
+            } else {
+                assertEquals("", context)
+                assertEquals(0uL, revision)
+                timeline.prepareContext("host/other")
+                timeline.prepareContext("host/thread")
+                delta(2uL, true, items = listOf(message(1), message(2)))
+            }
+        }
+        assertEquals(2, reads)
+        assertTrue(timeline.rows.isEmpty())
+        assertEquals("", timeline.appliedContext)
+    }
+
+    @Test fun failedDeltaRecoversWithOneFullReadForTheSameSelection() = runBlocking {
+        val timeline = ChatTimelineState()
+        timeline.prepareContext("host/thread")
+        timeline.apply(delta(1uL, true, items = listOf(message(1))))
+        val requests = mutableListOf<Pair<String, ULong>>()
+        timeline.synchronize { context, revision ->
+            requests.add(context to revision)
+            if (context.isEmpty()) delta(2uL, true, items = listOf(message(1), message(2)))
+            else delta(2uL, at = 3, items = listOf(message(2)))
+        }
+        assertEquals(listOf("host/thread" to 1uL, "" to 0uL), requests)
+        assertEquals(listOf("m1", "m2"), timeline.messages.map { it.id })
+        assertEquals(2uL, timeline.revision)
+    }
+
+    @Test fun aRepeatedAppendCannotDuplicateAnAnsweredQuestion() {
+        val timeline = ChatTimelineState()
+        timeline.prepareContext("host/thread")
+        val answer = ItemInfo("local-question", ItemRole.USER, listOf(
+            BlockInfo.QuestionReply(QuestionReplyInfo("budget", "Budget?", "USD 1")),
+        ), false, null)
+        timeline.apply(delta(1uL, true, items = listOf(tool("ask"))))
+        val append = delta(2uL, at = 1, items = listOf(answer, tool("run"), message(3)))
+        timeline.apply(append)
+        val version = timeline.version
+        timeline.apply(append)
+        assertEquals(version, timeline.version)
+        timeline.apply(delta(3uL, at = 1, remove = 1, items = listOf(answer.copy(id = "echo"))))
+        assertEquals(listOf("work:ask", "message:echo", "work:run", "message:m3"), timeline.rows.map { it.key })
+        assertEquals("USD 1", timeline.messages.single { it.role == ItemRole.USER }.questionReplies.single().answer)
+        assertAllRowIndicesSynchronized(timeline)
     }
 
     @Test fun sameConversationResyncRetainsRowsAndExpandedToolKeys() {

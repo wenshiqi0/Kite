@@ -311,6 +311,15 @@ impl Item {
     }
     /// Whether a provider echo carries what this optimistic row sent. IDs differ.
     pub fn same_content(&self, other: &Item) -> bool {
+        // A backfilled answer to a different form can have identical text.
+        let key = |reply: &QuestionReply| async_input::question_key(&reply.id);
+        if !self
+            .question_replies()
+            .filter_map(key)
+            .eq(other.question_replies().filter_map(key))
+        {
+            return false;
+        }
         if self.source_fingerprint.as_ref().is_some_and(|source| {
             composer::envelope::encode(&other.blocks)
                 .ok()
@@ -1183,6 +1192,26 @@ mod tests {
         assert_eq!(reply.answer, "Blue");
         assert!(items[0].tool().unwrap().complete);
     }
+    #[test]
+    fn identical_answers_to_different_async_questions_are_not_the_same_echo() {
+        let answer = |kind: &str, call: &str, index: u64| {
+            Item::new(
+                format!("{call}-{index}"),
+                Role::User,
+                vec![Block::QuestionReply(QuestionReply {
+                    id: serde_json::json!([kind, call, index]).to_string(),
+                    question: "Budget?".into(),
+                    answer: "$1".into(),
+                })],
+            )
+        };
+        let local = answer("request_user_input_async", "budget", 0);
+        assert!(!local.same_content(&answer("request_user_input_async", "older", 0)));
+        assert!(!local.same_content(&answer("request_user_input_async", "budget", 1)));
+        // Managed history can use the Codex namespace for an ask_question reply.
+        assert!(local.same_content(&answer("ask_question", "budget", 0)));
+    }
+
     #[test]
     fn async_question_replies_keep_each_question_paired_with_its_answer() {
         let replies = serde_json::json!([

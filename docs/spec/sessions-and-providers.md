@@ -1,6 +1,6 @@
 # 会话图谱、Provider 接入与交互规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-27
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-28
 > 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)、[RFC 0042](../../rfcs/0042-pi-rpc.md)
 
 ## 1. 会话图谱与核心模型（RFC 0027）
@@ -133,6 +133,8 @@
 - 答题卡/弹层可随时关闭并保留草稿，不隐藏普通输入区；用户显式发送普通新消息时，Rust 先对仍待答的阻塞问题回复空 answers 跳过，再发送新消息；仅关闭界面不提交也不跳过。
 
 ### 6.3 完整会话与界面稳定性（RFC 0013）
+
+多来源合并、异步问答占位和重连时的先后关系遵守 [Chat Panel 消息顺序与同步](chat-panel.md)。本节约定历史读取范围、频率和传输能力。
 
 - 原生展示镜像、增量 Markdown、头插锚点、轮次和本地查找按[长对话共同规则](client-and-media.md#411-长对话职责与版本)验收。轮次书签和查找态独立于 `Subscription`，不改变本节的历史读取范围与节奏。
 - 长会话由 Rust 管理消息、持久缓存和分页。打开时展示已缓存消息并只请求最近一页，追加时按游标取新内容。用户向前翻到顶部或点击加载时，每次只取一页更早的消息，保留阅读位置。切换会话取消未完成的翻页，迟到结果不得写进其他会话。状态快照不携带正文，原生按 `conversation_revision` 增量维护展示镜像并采用虚拟渲染。

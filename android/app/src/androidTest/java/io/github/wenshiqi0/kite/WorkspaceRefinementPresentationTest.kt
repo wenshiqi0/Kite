@@ -1886,6 +1886,45 @@ class WorkspaceRefinementPresentationTest {
         }
     }
 
+    @Test fun answeredQuestionStaysBeforeProgressWhenItsEchoArrives() {
+        val timeline = ChatTimelineState()
+        val context = "fixture/budget"
+        val reply = QuestionReplyInfo("budget", "本次测试的费用上限是多少？", "总预算 1 美元")
+        val answer = ItemInfo("local-question", ItemRole.USER, listOf(BlockInfo.QuestionReply(reply)), false, null)
+        val progress = ItemInfo("progress", ItemRole.ASSISTANT, listOf(BlockInfo.Text("验证正在进行")), true, null)
+        val followUp = ItemInfo("later", ItemRole.USER, listOf(BlockInfo.Text("再检查其他模型")), false, null)
+        main {
+            timeline.prepareContext(context)
+            timeline.apply(ConversationDeltaInfo(context, 1uL, true, listOf(
+                ConversationEditInfo(0uL, 0uL, listOf(answer, progress)),
+            )))
+        }
+        fun assertOrder(vararg labels: String) {
+            waitFor("Visible conversation rows") { labels.all { find(text = it) != null } }
+            val bounds = labels.map { label ->
+                Rect().also { requireNotNull(find(text = label)).getBoundsInScreen(it) }
+            }
+            assertTrue("Rows out of order: $bounds", bounds.zipWithNext().all { (a, b) -> a.bottom <= b.top })
+        }
+        overlay({
+            LazyColumn(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(timeline.rows, key = { it.key }) { entry -> ChatEntryContent(entry) { _, _ -> } }
+            }
+        }) {
+            assertOrder(reply.question, reply.answer, progress.text)
+            main {
+                timeline.apply(ConversationDeltaInfo(context, 3uL, false, listOf(
+                    ConversationEditInfo(2uL, 0uL, listOf(followUp)),
+                    ConversationEditInfo(0uL, 1uL, listOf(answer.copy(id = "echo"))),
+                )))
+            }
+            test.waitForIdleSync()
+            assertOrder(reply.question, reply.answer, progress.text, followUp.text)
+            screenshot("question-echo-order.png")
+        }
+    }
+
     @Test fun answeredQuestionsKeepPromptsAboveDistinctAnswerPanels() {
         val replies = listOf(
             QuestionReplyInfo("owned-q1", "你希望更新到哪个 `main` 分支？", "更新最新版本"),
