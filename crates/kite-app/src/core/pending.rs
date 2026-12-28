@@ -69,11 +69,6 @@ impl LiveSession {
             true
         });
         if !self.pending.is_empty() {
-            let mut acknowledged: BTreeSet<_> = self
-                .pending
-                .iter()
-                .filter_map(|p| p.receipt.as_ref().map(|m| m.id.clone()))
-                .collect();
             for index in 0..self.pending.len() {
                 let (earlier, remaining) = self.pending.split_at_mut(index);
                 let p = &mut remaining[0];
@@ -96,12 +91,12 @@ impl LiveSession {
                     let Some(echo) = proposed.iter_mut().find(|m| {
                         m.role == Role::User
                             && !p.previous.contains(&m.id)
-                            && !acknowledged.contains(&m.id)
+                            && !self.consumed_echo_ids.contains(&m.id)
                             && m.same_content(&p.item)
                     }) else {
                         continue;
                     };
-                    acknowledged.insert(echo.id.clone());
+                    self.consumed_echo_ids.insert(echo.id.clone());
                     inherit_skill_labels(echo, &p.item);
                     p.receipt = Some(echo.clone());
                 }

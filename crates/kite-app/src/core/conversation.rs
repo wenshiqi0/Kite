@@ -952,6 +952,47 @@ mod tests {
     }
 
     #[test]
+    fn a_new_send_after_reset_cannot_claim_an_evicted_echo_from_an_older_page() {
+        let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let key = ConversationKey::new("host", "chat");
+        select(&core, &key);
+        let sent_page = |start: usize, end, total| {
+            let mut history = page(start, end, total);
+            for (i, item) in history.items.iter_mut().enumerate() {
+                if start + i < 32 {
+                    item.role = Role::User;
+                }
+            }
+            history
+        };
+        for i in 0..32 {
+            let echo = sent_page(i, i + 1, i + 1);
+            stage(&core, &key, &format!("local-{i}"), echo.items[0].clone());
+            core.present_history(&key, &Arc::new(echo));
+        }
+        core.present_history(&key, &Arc::new(page(32, 65, 65)));
+        let mut window = sent_page(1, 65, 65);
+        window.page.as_mut().unwrap().reset = true;
+        core.present_history(&key, &Arc::new(window));
+        let first = sent_page(0, 1, 65);
+        stage(&core, &key, "local-new", first.items[0].clone());
+        assert_eq!(visible_ids(&core).last().unwrap(), "local-new");
+        backfill(&core, &key, &first);
+        let ids = visible_ids(&core);
+        assert_eq!(ids.len(), 66);
+        assert_eq!(ids[0], "message-0");
+        assert_eq!(ids[65], "local-new");
+        let mut echo = page(65, 66, 66);
+        echo.items[0].role = Role::User;
+        echo.items[0].blocks = first.items[0].blocks.clone();
+        core.present_history(&key, &Arc::new(echo));
+        assert_eq!(
+            visible_ids(&core),
+            (0..66).map(|i| format!("message-{i}")).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn reset_does_not_append_an_already_acknowledged_answer_to_the_new_window() {
         let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
         let key = ConversationKey::new("host", "chat");
