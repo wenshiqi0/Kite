@@ -528,7 +528,7 @@ final class WorkspaceLayoutMotionTests: XCTestCase {
             memoryPressureSome: 0, memoryPressureFull: 0, agentMemoryUsedBytes: 4 * gib,
             agentReclaimableBytes: gib, agentMemoryLimitBytes: 16 * gib, agentMigrationReservedBytes: 0,
             agentStartupReservedBytes: gib, agentKernelLimitBytes: 16 * gib, agentCpuPercent: 12,
-            agentProcessCount: 2, agentOomKills: 0, limitEnforced: true, memoryPressure: .normal,
+            agentProcessCount: 2, agentOomKills: 0, budgetSupported: true, limitEnforced: true, memoryPressure: .normal,
             reason: .none, canStartAgents: true, processes: [], powerProfile: nil, cpuFreqMhz: 3200,
             cpuTempC: 48, gpu: nil, storageTempC: 36, wifiTempC: nil, packagePowerWatts: 18,
             sensors: [], history: []

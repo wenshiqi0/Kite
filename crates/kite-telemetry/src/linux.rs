@@ -1045,6 +1045,7 @@ pub fn sample_host(paths: &LinuxPaths) -> std::io::Result<RawHostSample> {
         agent_cpu_usage_usec,
         agent_process_count,
         agent_oom_kills,
+        budget_supported: true,
         enforced,
         uncontained_owners: uncontained.len() as u32,
         processes,

@@ -11,6 +11,18 @@ final class WorkspaceManagementTests: XCTestCase {
         resources.limitEnforced = false
         XCTAssertFalse(WorkspaceHostResources.canStart(resources))
         XCTAssertEqual(WorkspaceHostResources.warning(resources)?.title, "resource_protection_unavailable")
+        resources.budgetSupported = false
+        resources.agentMemoryLimitBytes = 0
+        XCTAssertTrue(WorkspaceHostResources.canStart(resources))
+        XCTAssertNil(WorkspaceHostResources.warning(resources))
+        resources.memoryPressure = .warning
+        resources.reason = .hostMemory
+        XCTAssertEqual(WorkspaceHostResources.warning(resources)?.title, "resource_host_memory_warning")
+        XCTAssertEqual(WorkspaceHostResources.warning(resources)?.critical, false)
+        resources.memoryPressure = .normal
+        resources.reason = .none
+        resources.budgetSupported = true
+        resources.agentMemoryLimitBytes = 8 * 1_073_741_824
         resources.limitEnforced = true
         resources.available = false
         XCTAssertFalse(WorkspaceHostResources.canStart(resources))
@@ -457,7 +469,7 @@ final class WorkspaceManagementTests: XCTestCase {
             memoryPressureSome: 0, memoryPressureFull: 0, agentMemoryUsedBytes: 6 * gib,
             agentReclaimableBytes: gib, agentMemoryLimitBytes: 8 * gib, agentMigrationReservedBytes: 0,
             agentStartupReservedBytes: gib, agentKernelLimitBytes: 8 * gib, agentCpuPercent: 28,
-            agentProcessCount: 5, agentOomKills: 0, limitEnforced: true, memoryPressure: .normal,
+            agentProcessCount: 5, agentOomKills: 0, budgetSupported: true, limitEnforced: true, memoryPressure: .normal,
             reason: .none, canStartAgents: true,
             processes: [ResourceProcessInfo(pid: 42, name: "codex", memoryBytes: 3 * gib, cpuPercent: 21, managed: true)],
             powerProfile: nil, cpuFreqMhz: 3240, cpuTempC: 54, gpu: nil, storageTempC: 40,

@@ -65,6 +65,7 @@ function admission(profile: ObjectValue | null): Json {
     memory_pressure,
     reason,
     can_start_agents,
+    budget_supported,
     limit_enforced,
     agent_memory_limit_bytes,
   } = profile;
@@ -74,6 +75,7 @@ function admission(profile: ObjectValue | null): Json {
     memory_pressure,
     reason,
     can_start_agents,
+    budget_supported,
     limit_enforced,
     agent_memory_limit_bytes,
   });

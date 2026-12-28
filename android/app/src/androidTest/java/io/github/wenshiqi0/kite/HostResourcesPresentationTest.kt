@@ -36,7 +36,7 @@ class HostResourcesPresentationTest {
         swapTotalBytes=4uL*gib,swapUsedBytes=gib/2uL,memoryPressureSome=0.0,memoryPressureFull=0.0,
         agentMemoryUsedBytes=2uL*gib,agentReclaimableBytes=gib/4uL,agentMemoryLimitBytes=10uL*gib,
         agentMigrationReservedBytes=0uL,agentStartupReservedBytes=0uL,agentKernelLimitBytes=10uL*gib,
-        agentCpuPercent=15.0,agentProcessCount=10u,agentOomKills=0uL,limitEnforced=true,
+        agentCpuPercent=15.0,agentProcessCount=10u,agentOomKills=0uL,budgetSupported=true,limitEnforced=true,
         memoryPressure=HostMemoryPressure.NORMAL,reason=MemoryWarningReason.NONE,canStartAgents=true,
         processes=listOf(ResourceProcessInfo(42u,"fixture-worker",gib,10.0,true)),
         powerProfile=PowerProfileInfo("amd-pstate-epp","powersave","balance_performance","balanced",true),

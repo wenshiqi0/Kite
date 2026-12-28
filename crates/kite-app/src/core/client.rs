@@ -1703,7 +1703,7 @@ mod tests {
                 },
             ),
             ("d-ready".into(), ready.clone()),
-            ("z-ready".into(), ready),
+            ("z-ready".into(), ready.clone()),
         ]);
         assert_eq!(
             recommended_session_host(&workspaces, now).as_deref(),
@@ -1712,6 +1712,22 @@ mod tests {
         assert_eq!(
             recommended_session_host(&workspaces, now + Duration::from_secs(16)),
             None
+        );
+
+        // macOS hosts without cgroup hard budgets participate using host CPU/RAM telemetry.
+        let mut mac_idle = ready.clone();
+        if let Some(res) = mac_idle.host_resources.as_mut() {
+            res.budget_supported = false;
+            res.limit_enforced = false;
+            res.agent_memory_limit_bytes = 0;
+            res.cpu_percent = Some(5.0);
+            res.memory_available_bytes = 12 * GIB;
+        }
+        let mut with_mac = workspaces;
+        with_mac.insert("mac-mini".into(), mac_idle);
+        assert_eq!(
+            recommended_session_host(&with_mac, now).as_deref(),
+            Some("mac-mini")
         );
     }
 

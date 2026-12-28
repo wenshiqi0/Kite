@@ -14,7 +14,7 @@
 ### 1.2 macOS 本机主机角色（RFC 0029）
 
 - macOS 节点沿用 SSH、私有 IPC 与既有会话协议，进程机制使用 Darwin API，服务管理走 launchd 用户服务。
-- macOS 主机不声明 Linux cgroup 内存硬限额、进程暂停或 X11 桌面 MCP 能力；客户端独立持有机内 Keychain 身份（`ssh-ed25519` 设备私钥与 `sunshine-identity` 串流凭据）与应用支持目录，不跨设备迁移私钥材料。
+- macOS 主机通过纯 Rust 零子进程 `kite-telemetry::macos`（Mach / `sysctl` / `libproc` / `IOKit` / `AppleSMC` / `IOReport`）提供只读主机资源与工况遥测，并以 `budget_supported=false`、`limit_enforced=false`、`resourceApi=0` 如实声明不支持 Linux cgroup 内存硬限额（限额与准入写入接口仍显式拒绝），同时不声明进程暂停或 X11 桌面 MCP 能力；客户端独立持有机内 Keychain 身份（`ssh-ed25519` 设备私钥与 `sunshine-identity` 串流凭据）与应用支持目录，不跨设备迁移私钥材料。
 
 ---
 
@@ -39,7 +39,7 @@
 
 ## 4. 主机资源、工况遥测与共享 Agent 内存预算（RFC 0022）
 
-- 独立轻量工具 crate（`crates/kite-telemetry`）在 Linux 上以零子进程方式直接读取内核 `/proc`、`/sys` 与 cgroup v2，统一采集电源工况（`power_profile`）、CPU 物理核数/逻辑线程数/频率/占用/负载、GPU 利用率/显存/温度/频率、温度与功耗传感器及内存/Agent 预算事实；Rust 管理 CPU 差分（cgroup 占比按逻辑线程数归一化）、热态调度惩罚、内存预警、共享预算与启动预留。
+- 独立轻量工具 crate（`crates/kite-telemetry`）在 Linux 上以零子进程方式直接读取内核 `/proc`、`/sys` 与 cgroup v2，在 macOS 上以零子进程方式直接调用 Mach / `sysctl` / `libproc` / `IOKit` / `AppleSMC` / `IOReport`，统一采集电源工况（`power_profile`）、CPU 物理核数/逻辑线程数/频率/占用/负载、GPU 利用率/显存/温度/频率、温度与功耗传感器及内存/Agent 资源事实；Rust 管理 CPU 差分（按逻辑线程数归一化）、热态调度惩罚、内存预警，并在支持 cgroup 的 Linux 主机上管理共享预算与启动预留（macOS 诚实标记 `budget_supported=false`、`limit_enforced=false`，依据真实主机内存与 VM 压力评估可用性而不编造硬限额）。
 - **Linux cgroup v2 写入与范围收编双端同一契约**：Rust `kite-node exec-harness`（单线程预 Tokio 路径，由 Node 默认与 ACP 探测按能力启用）负责受管/Codex 新建 owner 的启动准入、热 slice 快速校验 / D-Bus `SetUnitProperties`、transient scope 收编与原地 `execve`；`@kite/platform` 负责 `configure` / `set_limit`、`exec-agent`、`attachCoreTerminal`、账本核对与孤儿回收、OOM 诊断及非原生 `exec-harness` 回退。两端**必须**共享同一 v1 `budget.lock` / `budget.json` 账本与 `kite-agents.slice` 契约；所有非显式 `set_limit` 的启动准入与迁移路径在持 `budget.lock` 后**必须**以账本内现行权威预算（`limit_bytes` / `high_bytes`）为准，严禁以锁外过期准入快照反向抬高已被调低的内核硬上限。
 - `TelemetryRecorder` 以有界环形缓冲定点记录最近工况历史（默认 60s 采样、温度/CPU 突变 15s 补记、每 5 分钟惰性原子落盘至 `telemetry-history.json`，常驻内存 < 30 KiB），经 `resources`、`resources --summary`、`resources --history` 与 `status.telemetry` 暴露给前端与 CLI。资源同步独立于聊天通道。
 - **资源准入摘要**。支持工作区推送的主机在订阅建立或准入状态、内存压力、预算发生变化时推送摘要，省略历史采样点与进程明细。客户端合并摘要时保留已缓存的详情，迟到的完整响应不得用较旧的读数覆盖当前指标。旧节点沿用 10 秒间隔的资源读取。

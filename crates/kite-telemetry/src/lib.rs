@@ -3,6 +3,8 @@
 pub mod history;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod types;
 
 pub use history::{
@@ -17,4 +19,9 @@ pub use types::{
 #[cfg(target_os = "linux")]
 pub fn sample_linux_host() -> std::io::Result<RawHostSample> {
     linux::sample_host(&linux::LinuxPaths::system())
+}
+
+#[cfg(target_os = "macos")]
+pub fn sample_macos_host() -> std::io::Result<RawHostSample> {
+    macos::sample_host()
 }

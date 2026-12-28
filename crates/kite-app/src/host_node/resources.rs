@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 const CONFIGURE_RECHECK_MS: u64 = 300_000;
 /// Maximum number of compact history points included in regular `resources` snapshots.
 const INLINE_HISTORY_POINTS: usize = 60;
-/// Background sampling interval (pure-Rust zero-subprocess on Linux).
+/// Background sampling interval (pure-Rust zero-subprocess on Linux and macOS).
 const WATCH_INTERVAL_SECS: u64 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,7 +155,11 @@ async fn platform(node: &Node, action: &str, input: Option<Value>) -> Result<Vec
 
 impl Resources {
     pub fn open(directory: &Path, limit: u64) -> Result<Self> {
-        Self::open_with_sampler(directory, limit, cfg!(target_os = "linux"))
+        Self::open_with_sampler(
+            directory,
+            limit,
+            cfg!(any(target_os = "linux", target_os = "macos")),
+        )
     }
 
     pub(crate) fn open_with_sampler(
@@ -201,6 +205,31 @@ impl Resources {
     }
 
     async fn refresh(&self, node: &Node, state: &mut State) -> Result<()> {
+        if cfg!(target_os = "macos") {
+            let raw: RawResources = if self.native_sampling {
+                #[cfg(target_os = "macos")]
+                {
+                    tokio::task::spawn_blocking(kite_telemetry::sample_macos_host)
+                        .await
+                        .map_err(|_| Error::Protocol("native telemetry sampling task failed"))??
+                        .into()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    unreachable!()
+                }
+            } else {
+                let bytes = platform(node, "sample", None).await?;
+                serde_json::from_slice(&bytes)?
+            };
+            let mut profile = state.tracker.observe(raw, 0, 0, false);
+            if profile.available {
+                state.recorder.record(profile.to_telemetry_point());
+                profile.history = state.recorder.recent(INLINE_HISTORY_POINTS);
+            }
+            state.profile = profile;
+            return Ok(());
+        }
         if node.config.source_path.is_none() {
             return Err(Error::Config(
                 "resource control requires a persistent host configuration",
@@ -315,12 +344,6 @@ impl Resources {
     }
 
     pub async fn profile(&self, node: &Node) -> HostResources {
-        if cfg!(target_os = "macos") {
-            return HostResources {
-                problem: Some("Agent memory budgets are not supported on macOS".into()),
-                ..HostResources::default()
-            };
-        }
         let mut state = self.state.lock().await;
         if now_ms().saturating_sub(state.profile.sampled_at_ms) > 5000
             && let Err(error) = self.refresh(node, &mut state).await
@@ -447,9 +470,6 @@ impl Drop for Watch {
 pub(super) fn start(node: &Arc<Node>) -> Watch {
     let weak = Arc::downgrade(node);
     Watch(tokio::spawn(async move {
-        if cfg!(target_os = "macos") {
-            return;
-        }
         loop {
             let Some(node) = weak.upgrade() else { return };
             let gate = node.observation_gate.read().await;
@@ -713,5 +733,108 @@ mod tests {
                 "expected invalid pane `{invalid}` to be rejected"
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    fn macos_node(root: &Path) -> Node {
+        let mut config = super::super::tests::config(root);
+        config.source_path = Some(root.join("config.json"));
+        fs::write(
+            config.source_path.as_ref().unwrap(),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        Node {
+            config,
+            started: Instant::now(),
+            requests: AtomicU64::new(0),
+            backend_calls: AtomicU64::new(0),
+            lifecycle_last_scan: AtomicU64::new(0),
+            lifecycle_reclaimed: AtomicU64::new(0),
+            lifecycle_scan: Mutex::new(()),
+            lifecycle_wake: tokio::sync::Notify::new(),
+            notification_wake: Arc::new(tokio::sync::Notify::new()),
+            backend_cache: Default::default(),
+            resources: Resources::open(root, 10 * GIB).unwrap(),
+            account_usage: Default::default(),
+            permits: Arc::new(Semaphore::new(4)),
+            notifications: None,
+            push: None,
+            notification_problem: None,
+            push_problem: None,
+            services: Mutex::new(None),
+            integration_health: Mutex::new(None),
+            upgrade: None,
+            observation_gate: RwLock::new(()),
+        }
+    }
+
+    #[tokio::test]
+    async fn samples_macos_telemetry_honestly_while_rejecting_cgroup_budgets() {
+        let root = tempfile::tempdir().unwrap();
+        let node = macos_node(root.path());
+
+        let first = node.resources.profile(&node).await;
+        assert!(first.available);
+        assert!(!first.budget_supported);
+        assert!(!first.limit_enforced);
+        assert_eq!(first.agent_memory_limit_bytes, 0);
+        assert!(first.memory_total_bytes > 0);
+        assert!(first.cpu_cores >= 1);
+        assert!(first.cpu_threads >= first.cpu_cores);
+        assert_eq!(first.history.len(), 1);
+
+        // Force a second sample so CPU counter deltas produce cpu_percent and placement score.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let mut state = node.resources.state.lock().await;
+            node.resources.refresh(&node, &mut state).await.unwrap();
+        }
+        let second = node.resources.profile(&node).await;
+        assert!(second.cpu_percent.is_some());
+
+        let summary: HostResources = serde_json::from_value(
+            node.control(&NodeRequest::new("resource-summary"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(summary.available);
+        assert!(!summary.budget_supported);
+        assert!(!summary.limit_enforced);
+        assert!(summary.history.is_empty());
+        assert!(summary.processes.is_empty());
+
+        let history = node
+            .control(&NodeRequest::new("resource-history"))
+            .await
+            .unwrap();
+        assert_eq!(history["available"], true);
+        assert!(!history["points"].as_array().unwrap().is_empty());
+
+        let telemetry = node.resources.telemetry_summary().await;
+        assert_eq!(telemetry["available"], true);
+        assert!(telemetry["cpuCores"].as_u64().unwrap() >= 1);
+
+        let placement = node
+            .control(&NodeRequest::new("resource-placement"))
+            .await
+            .unwrap();
+        if second.can_start_agents && second.cpu_percent.is_some_and(|c| c < 95.0) {
+            assert!(placement["score"].is_u64());
+        }
+
+        // Budget enforcement endpoints remain explicitly rejected on macOS.
+        assert!(node.resources.set_limit(&node, 8 * GIB).await.is_err());
+        assert!(
+            node.resources
+                .admit(&node, "hc:t1", std::process::id())
+                .await
+                .is_err()
+        );
     }
 }

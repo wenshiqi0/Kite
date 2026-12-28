@@ -31,6 +31,7 @@ targets:
         script: '"${SRCROOT}/scripts/embed-host.sh"'
         basedOnDependencyAnalysis: false
     dependencies:
+      - sdk: IOKit.framework
       - sdk: Security.framework
       - sdk: VideoToolbox.framework
       - sdk: MetalKit.framework

@@ -31,18 +31,19 @@ internal fun resourceBudgetBytes(value: String): ULong? = value.trim().toDoubleO
     ?.let { (it * RESOURCE_GIB).toULong() }
 
 internal fun canStartResourceAgent(profile: HostResourcesInfo?): Boolean =
-    profile?.let { it.available && it.limitEnforced && it.canStartAgents } == true
+    profile?.let { it.available && (!it.budgetSupported || it.limitEnforced) && it.canStartAgents } == true
 
 internal fun cpuTopologyCounts(cores: UInt, threads: UInt): Pair<Int, Int?> =
     cores.toInt() to threads.toInt().takeIf { threads > cores }
 
 @Composable
 internal fun ResourceWarning(profile: HostResourcesInfo?, modifier: Modifier = Modifier, onDetails: (() -> Unit)? = null) {
-    if (profile == null || profile.available && profile.memoryPressure == HostMemoryPressure.NORMAL && profile.canStartAgents) return
-    val critical = profile.memoryPressure == HostMemoryPressure.CRITICAL || !profile.limitEnforced
+    if (profile == null || profile.available && profile.memoryPressure == HostMemoryPressure.NORMAL && canStartResourceAgent(profile)) return
+    val missingEnforcement = profile.budgetSupported && !profile.limitEnforced
+    val critical = profile.memoryPressure == HostMemoryPressure.CRITICAL || missingEnforcement
     val title = stringResource(when {
         !profile.available -> R.string.resource_unavailable
-        !profile.limitEnforced -> R.string.resource_protection_unavailable
+        missingEnforcement -> R.string.resource_protection_unavailable
         else -> when (profile.reason) {
             MemoryWarningReason.HOST_MEMORY -> R.string.resource_host_memory_warning
             MemoryWarningReason.AGENT_BUDGET -> R.string.resource_agent_memory_warning
@@ -174,20 +175,32 @@ internal fun HostResourcesCard(
                         if (total > 0uL) (used.toDouble() / total.toDouble()).toFloat() else 0f,
                         stringResource(R.string.resource_available_swap, resourceBytes(profile.memoryAvailableBytes), resourceBytes(profile.swapUsedBytes), resourceBytes(profile.swapTotalBytes)))
                     HorizontalDivider()
-                    val committed = profile.agentMemoryUsedBytes.toDouble() + profile.agentStartupReservedBytes.toDouble()
-                    ResourceMeter(stringResource(R.string.resource_agent_budget), "${resourceBytes(profile.agentMemoryUsedBytes)} / ${resourceBytes(profile.agentMemoryLimitBytes)}",
-                        if (profile.agentMemoryLimitBytes > 0uL) (committed / profile.agentMemoryLimitBytes.toDouble()).toFloat() else 0f,
-                        stringResource(R.string.resource_agent_count, profile.agentProcessCount.toInt(), profile.agentCpuPercent?.let { String.format(Locale.ROOT, "%.1f%%", it) } ?: "—"))
-                    Text(stringResource(if (profile.limitEnforced) R.string.resource_limit_enforced else R.string.resource_limit_not_enforced),
-                        color = if (profile.limitEnforced) KiteColors.Success else MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall)
-                    if (profile.agentReclaimableBytes > 0uL) Text(stringResource(R.string.resource_reclaimable, resourceBytes(profile.agentReclaimableBytes)), style = MaterialTheme.typography.bodySmall, color = KiteColors.Muted)
-                    if (profile.agentMigrationReservedBytes > 0uL) Text(stringResource(R.string.resource_migration_reserve, resourceBytes(profile.agentMigrationReservedBytes)), style = MaterialTheme.typography.bodySmall, color = KiteColors.Muted)
-                    if (profile.agentStartupReservedBytes > 0uL) Text(stringResource(R.string.resource_startup_reserve, resourceBytes(profile.agentStartupReservedBytes)), style = MaterialTheme.typography.bodySmall, color = KiteColors.Muted)
-                    OutlinedButton(onClick = { editing = true }, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
-                        Text(stringResource(R.string.resource_edit_limit))
+                    val agentCountCaption = stringResource(R.string.resource_agent_count, profile.agentProcessCount.toInt(), profile.agentCpuPercent?.let { String.format(Locale.ROOT, "%.1f%%", it) } ?: "—")
+                    if (profile.budgetSupported) {
+                        val committed = profile.agentMemoryUsedBytes.toDouble() + profile.agentStartupReservedBytes.toDouble()
+                        ResourceMeter(stringResource(R.string.resource_agent_budget), "${resourceBytes(profile.agentMemoryUsedBytes)} / ${resourceBytes(profile.agentMemoryLimitBytes)}",
+                            if (profile.agentMemoryLimitBytes > 0uL) (committed / profile.agentMemoryLimitBytes.toDouble()).toFloat() else 0f,
+                            agentCountCaption)
+                        Text(stringResource(if (profile.limitEnforced) R.string.resource_limit_enforced else R.string.resource_limit_not_enforced),
+                            color = if (profile.limitEnforced) KiteColors.Success else MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall)
+                        if (profile.agentReclaimableBytes > 0uL) Text(stringResource(R.string.resource_reclaimable, resourceBytes(profile.agentReclaimableBytes)), style = MaterialTheme.typography.bodySmall, color = KiteColors.Muted)
+                        if (profile.agentMigrationReservedBytes > 0uL) Text(stringResource(R.string.resource_migration_reserve, resourceBytes(profile.agentMigrationReservedBytes)), style = MaterialTheme.typography.bodySmall, color = KiteColors.Muted)
+                        if (profile.agentStartupReservedBytes > 0uL) Text(stringResource(R.string.resource_startup_reserve, resourceBytes(profile.agentStartupReservedBytes)), style = MaterialTheme.typography.bodySmall, color = KiteColors.Muted)
+                        OutlinedButton(onClick = { editing = true }, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.resource_edit_limit))
+                        }
+                        Text(stringResource(R.string.resource_scope_hint), style = MaterialTheme.typography.bodySmall, color = KiteColors.Muted)
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(stringResource(R.string.resource_agent_usage), style = MaterialTheme.typography.labelLarge)
+                                Text(resourceBytes(profile.agentMemoryUsedBytes), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+                            }
+                            Text(agentCountCaption, style = MaterialTheme.typography.bodySmall, color = KiteColors.Muted)
+                            Text(stringResource(R.string.resource_budget_unsupported_platform), style = MaterialTheme.typography.bodySmall, color = KiteColors.Muted)
+                        }
                     }
-                    Text(stringResource(R.string.resource_scope_hint), style = MaterialTheme.typography.bodySmall, color = KiteColors.Muted)
                     if (profile.processes.isNotEmpty()) {
                         HorizontalDivider()
                         Text(stringResource(R.string.resource_top_processes), style = MaterialTheme.typography.labelLarge)
@@ -209,7 +222,7 @@ internal fun HostResourcesCard(
             if (saving) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
     }
-    if (editing && profile != null) {
+    if (editing && profile != null && profile.budgetSupported) {
         var value by remember(profile.agentMemoryLimitBytes) { mutableStateOf(String.format(Locale.ROOT, "%.2f", profile.agentMemoryLimitBytes.toDouble() / RESOURCE_GIB).trimEnd('0').trimEnd('.')) }
         val parsed = resourceBudgetBytes(value)
         AlertDialog(onDismissRequest = { if (!saving) editing = false }, title = { Text(stringResource(R.string.resource_edit_limit)) },

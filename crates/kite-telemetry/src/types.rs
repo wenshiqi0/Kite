@@ -143,7 +143,11 @@ pub struct RawProcessSample {
     pub managed: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RawHostSample {
     pub sampled_at_ms: u64,
     pub cpu_total_ticks: u64,
@@ -165,6 +169,8 @@ pub struct RawHostSample {
     pub agent_cpu_usage_usec: u64,
     pub agent_process_count: u32,
     pub agent_oom_kills: u64,
+    #[serde(default = "default_true")]
+    pub budget_supported: bool,
     pub enforced: bool,
     pub uncontained_owners: u32,
     pub processes: Vec<RawProcessSample>,
@@ -176,4 +182,38 @@ pub struct RawHostSample {
     pub gpu: Option<GpuTelemetry>,
     #[serde(default)]
     pub thermal: ThermalTelemetry,
+}
+
+impl Default for RawHostSample {
+    fn default() -> Self {
+        Self {
+            sampled_at_ms: 0,
+            cpu_total_ticks: 0,
+            cpu_idle_ticks: 0,
+            cpu_cores: 0,
+            cpu_threads: 0,
+            load_average: [0.0; 3],
+            memory_total_bytes: 0,
+            memory_available_bytes: 0,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            memory_pressure_some: 0.0,
+            memory_pressure_full: 0.0,
+            agent_current_bytes: 0,
+            agent_reclaimable_bytes: 0,
+            agent_reserved_bytes: 0,
+            agent_effective_limit_bytes: 0,
+            agent_cpu_usage_usec: 0,
+            agent_process_count: 0,
+            agent_oom_kills: 0,
+            budget_supported: true,
+            enforced: false,
+            uncontained_owners: 0,
+            processes: Vec::new(),
+            power_profile: None,
+            cpu_freq_mhz: None,
+            gpu: None,
+            thermal: ThermalTelemetry::default(),
+        }
+    }
 }
