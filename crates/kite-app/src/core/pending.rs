@@ -10,7 +10,7 @@ fn inherit_skill_labels(current: &mut ItemRef, previous: &Item) {
 impl LiveSession {
     /// Called under the publication lock: the conversation cannot change between
     /// the echo check and adding an optimistic row. All producers use the same path.
-    pub(super) fn stage_pending(&mut self, pending: PendingItem) {
+    pub(super) fn stage_pending(&mut self, mut pending: PendingItem) {
         if self.pending.iter().any(|p| p.item.id == pending.item.id) {
             return;
         }
@@ -22,6 +22,14 @@ impl LiveSession {
                 .unwrap_or(0);
             self.pending.remove(index);
         }
+        // A live form can be answered before its tool call arrives on disk.
+        pending.previous.extend(
+            pending
+                .item
+                .question_replies()
+                .filter_map(|reply| kite_agent::async_input::question_key(&reply.id))
+                .map(|(call, _)| call),
+        );
         self.pending.push(pending);
         self.publish_conversation(self.base_conversation.as_ref().clone(), true);
     }
@@ -29,6 +37,9 @@ impl LiveSession {
     pub(super) fn apply_streamed(&mut self, next: Vec<kite_agent::interaction::StreamedMessage>) {
         if self.streamed == next {
             return;
+        }
+        if next.is_empty() {
+            self.streamed_through = None;
         }
         self.streamed = next;
         self.rebuild_conversation(self.available);
@@ -58,31 +69,39 @@ impl LiveSession {
             true
         });
         if !self.pending.is_empty() {
-            let mut acknowledged: BTreeSet<_> = self
-                .pending
-                .iter()
-                .filter_map(|p| p.receipt.as_ref().map(|m| m.id.clone()))
-                .collect();
-            for p in &mut self.pending {
+            for index in 0..self.pending.len() {
+                let (earlier, remaining) = self.pending.split_at_mut(index);
+                let p = &mut remaining[0];
                 if let Some(receipt) = &p.receipt {
                     if let Some(current) = proposed.iter_mut().find(|m| m.id == receipt.id) {
                         inherit_skill_labels(current, receipt);
                         p.receipt = Some(current.clone());
                     }
-                    p.previous
-                        .retain(|id| self.streamed.iter().any(|s| s.id == *id));
-                } else if let Some(echo) = proposed.iter_mut().find(|m| {
-                    m.role == Role::User
-                        && m.same_content(&p.item)
-                        && !p.previous.contains(&m.id)
-                        && !acknowledged.contains(&m.id)
-                }) {
-                    acknowledged.insert(echo.id.clone());
+                } else {
+                    // Replace the local predecessor with its canonical ID while
+                    // both are known. It stays excluded even after the bounded
+                    // receipt cache evicts that send.
+                    for previous in earlier {
+                        if let Some(echo) = &previous.receipt
+                            && p.previous.remove(&previous.item.id)
+                        {
+                            p.previous.insert(echo.id.clone());
+                        }
+                    }
+                    let Some(echo) = proposed.iter_mut().find(|m| {
+                        m.role == Role::User
+                            && !p.previous.contains(&m.id)
+                            && !self.consumed_echo_ids.contains(&m.id)
+                            && m.same_content(&p.item)
+                    }) else {
+                        continue;
+                    };
+                    self.consumed_echo_ids.insert(echo.id.clone());
                     inherit_skill_labels(echo, &p.item);
                     p.receipt = Some(echo.clone());
-                    p.previous
-                        .retain(|id| self.streamed.iter().any(|s| s.id == *id));
                 }
+                p.previous
+                    .retain(|id| self.streamed.iter().any(|s| s.id == *id));
             }
         }
         kite_agent::resolve_skill_labels(&mut proposed, Arc::make_mut);
@@ -98,9 +117,16 @@ impl LiveSession {
         }
         let can_append_stream = available || !messages.is_empty() || !self.pending.is_empty();
         let mut max_persisted_turn: Option<u64> = None;
-        let mut unpersisted_streamed = Vec::new();
-        for s in &self.streamed {
+        // RuntimeState delivers public messages in source order. Only a suffix
+        // after the last confirmed ID can extend the transcript. Older rows
+        // outside the latest window must be restored by ordered backfill.
+        let mut confirmed = 0;
+        for (index, s) in self.streamed.iter().enumerate() {
+            if self.streamed_through.as_ref() == Some(&s.id) {
+                confirmed = index + 1;
+            }
             if let Some(existing) = messages.iter_mut().rev().find(|m| m.id == s.id) {
+                confirmed = index + 1;
                 max_persisted_turn =
                     Some(max_persisted_turn.map_or(s.turn, |turn| turn.max(s.turn)));
                 if existing.role == Role::Assistant
@@ -113,10 +139,17 @@ impl LiveSession {
                     updated.blocks = vec![Block::Text(s.text.clone())];
                     *existing = Arc::new(updated);
                 }
-            } else if can_append_stream {
-                unpersisted_streamed.push(s);
             }
         }
+        let last = self.streamed[..confirmed].last().map(|s| &s.id);
+        if self.streamed_through.as_ref() != last {
+            self.streamed_through = last.cloned();
+        }
+        let unpersisted_streamed = if can_append_stream {
+            &self.streamed[confirmed..]
+        } else {
+            &[]
+        };
         let superseded: std::collections::HashSet<&str> =
             if self.pending.is_empty() || unpersisted_streamed.is_empty() {
                 std::collections::HashSet::new()
@@ -132,7 +165,7 @@ impl LiveSession {
                     .flat_map(|p| p.previous.iter().map(String::as_str))
                     .collect()
             };
-        let mut extra_streamed = Vec::with_capacity(unpersisted_streamed.len());
+        let persisted = messages.len();
         for s in unpersisted_streamed {
             if max_persisted_turn.is_some_and(|turn| s.turn < turn) {
                 continue;
@@ -147,44 +180,75 @@ impl LiveSession {
             );
             item.intermediate = s.intermediate;
             if !item.blocks.is_empty() {
-                extra_streamed.push(Arc::new(item));
+                messages.push(Arc::new(item));
             }
         }
         if self.pending.is_empty() {
-            messages.extend(extra_streamed);
             self.commit_conversation(messages, available, false);
             return;
         }
-        let mut slots: Vec<Vec<ItemRef>> = vec![Vec::new(); extra_streamed.len() + 1];
-        {
-            let visible: std::collections::HashSet<&str> =
-                messages.iter().map(|m| m.id.as_str()).collect();
-            for p in &self.pending {
-                let row = p
-                    .receipt
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(p.item.clone()));
-                if visible.contains(row.id.as_str()) {
-                    continue;
+        // A later row can move from the live stream to disk before the
+        // user's echo arrives. Resolve send-time predecessors in both parts
+        // of the conversation, keeping consecutive local sends in order.
+        let positions: std::collections::HashMap<_, _> = messages
+            .iter()
+            .enumerate()
+            .map(|(index, m)| (m.id.as_str(), index))
+            .collect();
+        let mut insertions: Vec<(usize, ItemRef)> = Vec::new();
+        let mut after = 0;
+        for p in &self.pending {
+            let row = p.receipt.as_deref().unwrap_or(&p.item);
+            if let Some(&index) = positions.get(row.id.as_str()) {
+                // A later send can be the first one echoed in this window.
+                for (slot, _) in insertions.iter_mut().rev() {
+                    if *slot <= index {
+                        break;
+                    }
+                    *slot = index;
                 }
-                let slot = if p.receipt.is_none() {
-                    extra_streamed
-                        .iter()
-                        .rposition(|s| p.previous.contains(&s.id))
-                        .map_or(0, |index| index + 1)
-                } else {
-                    0
-                };
-                slots[slot].push(row);
+                after = index + 1;
+                continue;
             }
+            // Keep the consumed identity reserved, including across a reset.
+            // Only unpaged reads need the stale-read receipt as a display row.
+            if p.receipt.is_some() && self.transcript.windowed() {
+                continue;
+            }
+            let mut slot = persisted;
+            if p.receipt.is_none()
+                && let Some(index) = messages.iter().rposition(|m| p.previous.contains(&m.id))
+            {
+                slot = index + 1;
+                // Ordinary prompts can follow an in-flight tool group. A
+                // question already has its own specific call as an anchor.
+                if row.question_replies().next().is_none() {
+                    while slot < persisted && messages[slot].role == Role::Tool {
+                        slot += 1;
+                    }
+                }
+            } else if p.receipt.is_none()
+                && let Some(old) = self.conversation.iter().rposition(|m| m.id == row.id)
+            {
+                // A reset may drop every send-time predecessor while keeping
+                // newer progress. Preserve the first surviving successor.
+                if let Some(&next) = self.conversation[old + 1..]
+                    .iter()
+                    .find_map(|m| positions.get(m.id.as_str()))
+                {
+                    slot = slot.min(next);
+                }
+            }
+            after = after.max(slot);
+            insertions.push((
+                after,
+                p.receipt
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(p.item.clone())),
+            ));
         }
-        let mut slot_iter = slots.into_iter();
-        if let Some(before) = slot_iter.next() {
-            messages.extend(before);
-        }
-        for (streamed_item, after) in extra_streamed.into_iter().zip(slot_iter) {
-            messages.push(streamed_item);
-            messages.extend(after);
+        for (index, row) in insertions.into_iter().rev() {
+            messages.insert(index, row);
         }
         self.commit_conversation(messages, available || !self.pending.is_empty(), true);
     }
@@ -380,6 +444,42 @@ mod tests {
         assert_eq!(ids(&core), ["old", "echo-first", "echo-second"]);
     }
     #[test]
+    fn expiring_a_receipt_does_not_let_a_later_send_reuse_it() {
+        let (core, _) = core();
+        stage(&core, "local-first", &[]);
+        stage(&core, "local-second", &["local-first"]);
+        publish(&core, vec![row("echo-first")]);
+        for i in 0..31 {
+            stage(&core, &format!("local-extra-{i}"), &["echo-first"]);
+        }
+        assert_eq!(core.read_live(&key(), |live| live.pending.len()), Some(32));
+        assert_eq!(ids(&core)[..2], ["echo-first", "local-second"]);
+        publish(&core, vec![row("echo-first"), row("echo-second")]);
+        assert_eq!(ids(&core)[..2], ["echo-first", "echo-second"]);
+        assert_eq!(ids(&core).len(), 33);
+    }
+
+    #[test]
+    fn a_later_echo_bounds_a_missing_local_send_when_the_predecessor_is_out_of_view() {
+        let (core, _) = core();
+        publish(&core, vec![row("old")]);
+        stage(&core, "local-first", &["old"]);
+        let mut later = row("echo-second").as_ref().clone();
+        later.blocks = vec![Block::Text("Check other models".into())];
+        let mut local = later.clone();
+        local.id = "local-second".into();
+        core.update_live(&key(), |live| {
+            live.stage_pending(PendingItem {
+                item: local,
+                previous: live.conversation.iter().map(|m| m.id.clone()).collect(),
+                receipt: None,
+            });
+        });
+        publish(&core, vec![Arc::new(later)]);
+        assert_eq!(ids(&core), ["local-first", "echo-second"]);
+    }
+
+    #[test]
     fn another_host_or_assistant_text_cannot_acknowledge_the_prompt() {
         let (core, _) = core();
         stage(&core, "local-prompt", &[]);
@@ -548,7 +648,7 @@ mod tests {
             ]
         );
 
-        // Full disk handoff matches msg-final by stable ID with zero duplicates.
+        // Writing msg-final to disk must not move the earlier follow-up past it.
         publish(
             &core,
             vec![
@@ -564,8 +664,8 @@ mod tests {
                 "user-1",
                 "msg-commentary",
                 "call-1",
-                "msg-final",
                 "local-followup",
+                "msg-final",
             ]
         );
     }

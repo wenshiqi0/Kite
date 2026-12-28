@@ -407,6 +407,52 @@ test("a chat reads one recent window, then only appended records, with separate 
   expect(big.rows[0]?.length).toBeGreaterThan(80_000);
 });
 
+test("an answered form can be indexed before its display row reaches the client", async () => {
+  const file = join(home, "question-window.jsonl");
+  const row = (payload: Record<string, unknown>) =>
+    `${JSON.stringify({ type: "response_item", payload })}\n`;
+  const call = "budget";
+  const question = "Budget?";
+  const replies = [
+    {
+      questionItemId: JSON.stringify(["request_user_input_async", call, 0]),
+      question,
+      answer: "$1",
+    },
+  ];
+  const answer = row({
+    type: "message",
+    role: "user",
+    id: "answer",
+    content: [
+      {
+        type: "input_text",
+        text: `<send_user_message_question_reply>\n${JSON.stringify(replies)}\n</send_user_message_question_reply>`,
+      },
+    ],
+  });
+  writeFileSync(
+    file,
+    row({
+      type: "function_call",
+      call_id: call,
+      name: "request_user_input_async",
+      arguments: JSON.stringify({ questions: [{ title: question }] }),
+    }) + row({ type: "function_call_output", call_id: call, output: '{"accepted":true}' }),
+  );
+  const follow = async (cursor: string) =>
+    projection(await historyProjection(file, undefined, undefined, "codex", cursor));
+  const cursor = string(object(parse(string((await follow("latest")).rows[0]))).end);
+  appendFileSync(file, answer + message("progress").repeat(63));
+  expect((await follow(cursor)).rows[1]).toContain('"id":"answer"');
+  appendFileSync(file, message("one more"));
+  const latest = await follow(cursor);
+  expect(latest.control).toContain("$1");
+  expect(latest.rows.join("")).not.toContain('"id":"answer"');
+  const missing = projection(await historyProjection(file, undefined, cursor, "codex", "latest"));
+  expect(missing.rows[1]).toContain('"id":"answer"');
+});
+
 test("an append receipt omits streamed text and rejects a changed cursor anchor", async () => {
   const file = join(home, "append.jsonl");
   const latest = "Streamed final text. ".repeat(128);

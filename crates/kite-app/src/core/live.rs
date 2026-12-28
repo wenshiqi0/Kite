@@ -68,7 +68,12 @@ pub(super) struct LiveSession {
     pub(super) runtime_client_id: Option<u64>,
     pub(super) history_wake: Arc<Notify>,
     pub(super) pending: Vec<PendingItem>,
+    /// One ID per acknowledged input in this live conversation. History
+    /// windows and the 32 retained display rows can both discard its body.
+    pub(super) consumed_echo_ids: BTreeSet<String>,
     pub(super) streamed: Vec<kite_agent::interaction::StreamedMessage>,
+    /// Last live message already seen in history, even if a later page omits it.
+    pub(super) streamed_through: Option<String>,
     pub(super) composer: Composer,
     pub(super) approval: Option<Approval>,
     pub(super) question: Option<QuestionPrompt>,
@@ -101,7 +106,9 @@ impl LiveSession {
             runtime_client_id: None,
             history_wake: Arc::new(Notify::new()),
             pending: Vec::new(),
+            consumed_echo_ids: BTreeSet::new(),
             streamed: Vec::new(),
+            streamed_through: None,
             composer: Composer::default(),
             approval: None,
             question: None,
@@ -169,11 +176,13 @@ impl LiveSession {
                 merged.push(incoming.clone());
             }
         }
+        self.consumed_echo_ids.append(&mut saved.consumed_echo_ids);
         for pending in std::mem::take(&mut saved.pending) {
             self.stage_pending(pending);
         }
         if self.streamed.is_empty() && !saved.streamed.is_empty() {
             self.streamed = std::mem::take(&mut saved.streamed);
+            self.streamed_through = saved.streamed_through.take();
         }
         if !self.composer.ready && saved.composer.ready {
             self.composer = saved.composer.clone();
@@ -233,6 +242,7 @@ impl LiveSession {
         };
         if !self.streamed.is_empty() {
             self.streamed.clear();
+            self.streamed_through = None;
             self.rebuild_conversation(self.available);
         }
     }

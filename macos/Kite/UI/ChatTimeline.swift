@@ -205,6 +205,9 @@ struct ChatTimeline {
     @discardableResult
     mutating func apply(_ delta: ConversationDeltaInfo, changingConversation: Bool = false) -> Bool {
         let replaceAll = changingConversation || delta.reset
+        if !replaceAll, delta.context == version.context, delta.revision <= version.revision {
+            return true
+        }
         var count = replaceAll ? 0 : UInt64(items.count)
         for edit in delta.edits {
             guard edit.at <= count, edit.remove <= count - edit.at else { return false }
