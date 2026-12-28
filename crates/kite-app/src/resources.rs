@@ -847,6 +847,13 @@ mod tests {
         // 0 (Normal) + 200 (CPU 20%) + 500 (50% host RAM used) + 3 (agent procs) = 703
         assert_eq!(second.placement_score(), Some(703));
 
+        // Thermal penalty & thermal exclusion still apply on hosts without cgroup budgets.
+        let mut warm = second.clone();
+        warm.cpu_temp_c = Some(86.0);
+        assert_eq!(warm.placement_score(), Some(703 + 900));
+        warm.cpu_temp_c = Some(92.0);
+        assert_eq!(warm.placement_score(), None);
+
         // Severe macOS VM pressure blocks new starts and removes placement score.
         let mut pressured = mac_raw.clone();
         pressured.sampled_at_ms = 3000;

@@ -742,12 +742,10 @@ mod macos_tests {
 
     fn macos_node(root: &Path) -> Node {
         let mut config = super::super::tests::config(root);
-        config.source_path = Some(root.join("config.json"));
-        fs::write(
-            config.source_path.as_ref().unwrap(),
-            serde_json::to_vec(&config).unwrap(),
-        )
-        .unwrap();
+        let config_path = root.join("config.json");
+        config.source_path = Some(config_path.clone());
+        atomic(&config_path, &serde_json::to_vec(&config).unwrap()).unwrap();
+        assert_eq!(fs::metadata(&config_path).unwrap().mode() & 0o777, 0o600);
         Node {
             config,
             started: Instant::now(),
@@ -824,9 +822,7 @@ mod macos_tests {
             .control(&NodeRequest::new("resource-placement"))
             .await
             .unwrap();
-        if second.can_start_agents && second.cpu_percent.is_some_and(|c| c < 95.0) {
-            assert!(placement["score"].is_u64());
-        }
+        assert_eq!(placement["score"], json!(second.placement_score()));
 
         // Budget enforcement endpoints remain explicitly rejected on macOS.
         assert!(node.resources.set_limit(&node, 8 * GIB).await.is_err());

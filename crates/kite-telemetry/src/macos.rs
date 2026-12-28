@@ -721,52 +721,73 @@ fn read_smc_thermal(keys: &[(u32, SmcSensorKind)]) -> (ThermalTelemetry, Option<
     (thermal, system_power_w)
 }
 
+type IoHidCreateFn = unsafe extern "C" fn(CFAllocatorRef) -> *const c_void;
+type IoHidSetMatchFn = unsafe extern "C" fn(*const c_void, CFDictionaryRef) -> c_int;
+type IoHidCopySvcsFn = unsafe extern "C" fn(*const c_void) -> CFArrayRef;
+type IoHidCopyPropFn = unsafe extern "C" fn(*const c_void, CFStringRef) -> CFTypeRef;
+type IoHidCopyEventFn = unsafe extern "C" fn(*const c_void, i64, i32, i64) -> CFTypeRef;
+type IoHidGetFloatFn = unsafe extern "C" fn(CFTypeRef, i32) -> f64;
+
+struct IoHidFns {
+    create: IoHidCreateFn,
+    set_match: IoHidSetMatchFn,
+    copy_svcs: IoHidCopySvcsFn,
+    copy_prop: IoHidCopyPropFn,
+    copy_event: IoHidCopyEventFn,
+    get_float: IoHidGetFloatFn,
+}
+
+fn iohid_fns() -> Option<&'static IoHidFns> {
+    static FNS: OnceLock<Option<IoHidFns>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        let handle = unsafe {
+            dlopen(
+                c"/System/Library/Frameworks/IOKit.framework/IOKit".as_ptr(),
+                RTLD_LAZY,
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let sym = |name: &CStr| unsafe {
+            let p = dlsym(handle, name.as_ptr());
+            (!p.is_null()).then_some(p)
+        };
+        Some(unsafe {
+            IoHidFns {
+                create: std::mem::transmute::<*mut c_void, IoHidCreateFn>(sym(
+                    c"IOHIDEventSystemClientCreate",
+                )?),
+                set_match: std::mem::transmute::<*mut c_void, IoHidSetMatchFn>(sym(
+                    c"IOHIDEventSystemClientSetMatching",
+                )?),
+                copy_svcs: std::mem::transmute::<*mut c_void, IoHidCopySvcsFn>(sym(
+                    c"IOHIDEventSystemClientCopyServices",
+                )?),
+                copy_prop: std::mem::transmute::<*mut c_void, IoHidCopyPropFn>(sym(
+                    c"IOHIDServiceClientCopyProperty",
+                )?),
+                copy_event: std::mem::transmute::<*mut c_void, IoHidCopyEventFn>(sym(
+                    c"IOHIDServiceClientCopyEvent",
+                )?),
+                get_float: std::mem::transmute::<*mut c_void, IoHidGetFloatFn>(sym(
+                    c"IOHIDEventGetFloatValue",
+                )?),
+            }
+        })
+    })
+    .as_ref()
+}
+
 fn fill_iohid_thermal_fallback(thermal: &mut ThermalTelemetry) {
     if thermal.cpu_temp_c.is_some() && thermal.storage_temp_c.is_some() {
         return;
     }
-    type CreateFn = unsafe extern "C" fn(CFAllocatorRef) -> *const c_void;
-    type SetMatchFn = unsafe extern "C" fn(*const c_void, CFDictionaryRef) -> c_int;
-    type CopySvcsFn = unsafe extern "C" fn(*const c_void) -> CFArrayRef;
-    type CopyPropFn = unsafe extern "C" fn(*const c_void, CFStringRef) -> CFTypeRef;
-    type CopyEventFn = unsafe extern "C" fn(*const c_void, i64, i32, i64) -> CFTypeRef;
-    type GetFloatFn = unsafe extern "C" fn(CFTypeRef, i32) -> f64;
-
-    let handle = unsafe {
-        dlopen(
-            c"/System/Library/Frameworks/IOKit.framework/IOKit".as_ptr(),
-            RTLD_LAZY,
-        )
+    let Some(fns) = iohid_fns() else {
+        return;
     };
-    if handle.is_null() {
-        return;
-    }
-    let sym = |name: &CStr| unsafe { dlsym(handle, name.as_ptr()) };
-    let (p_create, p_match, p_svcs, p_prop, p_event, p_float) = (
-        sym(c"IOHIDEventSystemClientCreate"),
-        sym(c"IOHIDEventSystemClientSetMatching"),
-        sym(c"IOHIDEventSystemClientCopyServices"),
-        sym(c"IOHIDServiceClientCopyProperty"),
-        sym(c"IOHIDServiceClientCopyEvent"),
-        sym(c"IOHIDEventGetFloatValue"),
-    );
-    if p_create.is_null()
-        || p_match.is_null()
-        || p_svcs.is_null()
-        || p_prop.is_null()
-        || p_event.is_null()
-        || p_float.is_null()
-    {
-        return;
-    }
-    let create_fn = unsafe { std::mem::transmute::<*mut c_void, CreateFn>(p_create) };
-    let match_fn = unsafe { std::mem::transmute::<*mut c_void, SetMatchFn>(p_match) };
-    let svcs_fn = unsafe { std::mem::transmute::<*mut c_void, CopySvcsFn>(p_svcs) };
-    let prop_fn = unsafe { std::mem::transmute::<*mut c_void, CopyPropFn>(p_prop) };
-    let event_fn = unsafe { std::mem::transmute::<*mut c_void, CopyEventFn>(p_event) };
-    let float_fn = unsafe { std::mem::transmute::<*mut c_void, GetFloatFn>(p_float) };
 
-    let Some(client) = CfGuard::new(unsafe { create_fn(kCFAllocatorDefault) }) else {
+    let Some(client) = CfGuard::new(unsafe { (fns.create)(kCFAllocatorDefault) }) else {
         return;
     };
     let (page, usage): (c_int, c_int) = (0xff00, 5);
@@ -809,8 +830,8 @@ fn fill_iohid_thermal_fallback(thermal: &mut ThermalTelemetry) {
     }) else {
         return;
     };
-    unsafe { match_fn(client.as_ptr(), matching.as_ptr()) };
-    let Some(svcs) = CfGuard::new(unsafe { svcs_fn(client.as_ptr()) }) else {
+    unsafe { (fns.set_match)(client.as_ptr(), matching.as_ptr()) };
+    let Some(svcs) = CfGuard::new(unsafe { (fns.copy_svcs)(client.as_ptr()) }) else {
         return;
     };
     if unsafe { CFGetTypeID(svcs.as_ptr()) != CFArrayGetTypeID() } {
@@ -825,7 +846,7 @@ fn fill_iohid_thermal_fallback(thermal: &mut ThermalTelemetry) {
         if svc.is_null() {
             continue;
         }
-        let name_guard = CfGuard::new(unsafe { prop_fn(svc, k_prod.as_ptr()) });
+        let name_guard = CfGuard::new(unsafe { (fns.copy_prop)(svc, k_prod.as_ptr()) });
         let Some(name) = name_guard.as_ref().and_then(|g| cf_to_string(g.as_ptr())) else {
             continue;
         };
@@ -833,10 +854,10 @@ fn fill_iohid_thermal_fallback(thermal: &mut ThermalTelemetry) {
         if lower.contains("tcal") {
             continue;
         }
-        let Some(ev) = CfGuard::new(unsafe { event_fn(svc, 15, 0, 0) }) else {
+        let Some(ev) = CfGuard::new(unsafe { (fns.copy_event)(svc, 15, 0, 0) }) else {
             continue;
         };
-        let temp = unsafe { float_fn(ev.as_ptr(), 15 << 16) };
+        let temp = unsafe { (fns.get_float)(ev.as_ptr(), 15 << 16) };
         if !temp.is_finite() || !(5.0..=140.0).contains(&temp) {
             continue;
         }
@@ -1317,44 +1338,74 @@ pub(crate) fn energy_to_joules(value: u64, unit: &str) -> Option<f64> {
     }
 }
 
-fn read_power_profile() -> Option<PowerProfile> {
-    let foundation = unsafe {
-        dlopen(
-            c"/System/Library/Frameworks/Foundation.framework/Foundation".as_ptr(),
-            RTLD_LAZY,
-        )
-    };
-    let objc = unsafe { dlopen(c"/usr/lib/libobjc.A.dylib".as_ptr(), RTLD_LAZY) };
-    let mut low_power: Option<bool> = None;
-    let mut thermal_state: Option<isize> = None;
+type ObjcGetClassFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type ObjcRegisterSelFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type ObjcMsgIdFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+type ObjcMsgBoolFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool;
+type ObjcMsgLongFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
 
-    if !foundation.is_null() && !objc.is_null() {
-        type GetClassFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-        type RegisterSelFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-        type MsgIdFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
-        type MsgBoolFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool;
-        type MsgLongFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+struct ProcessInfoFns {
+    ns_process_info_cls: *mut c_void,
+    sel_process_info: *mut c_void,
+    sel_low_power: *mut c_void,
+    sel_thermal_state: *mut c_void,
+    msg_id: ObjcMsgIdFn,
+    msg_bool: ObjcMsgBoolFn,
+    msg_long: ObjcMsgLongFn,
+}
+// SAFETY: Objective-C class pointers and selectors are process-global immutable singletons.
+unsafe impl Send for ProcessInfoFns {}
+unsafe impl Sync for ProcessInfoFns {}
 
+fn process_info_fns() -> Option<&'static ProcessInfoFns> {
+    static FNS: OnceLock<Option<ProcessInfoFns>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        let foundation = unsafe {
+            dlopen(
+                c"/System/Library/Frameworks/Foundation.framework/Foundation".as_ptr(),
+                RTLD_LAZY,
+            )
+        };
+        let objc = unsafe { dlopen(c"/usr/lib/libobjc.A.dylib".as_ptr(), RTLD_LAZY) };
+        if foundation.is_null() || objc.is_null() {
+            return None;
+        }
         let p_cls = unsafe { dlsym(objc, c"objc_getClass".as_ptr()) };
         let p_sel = unsafe { dlsym(objc, c"sel_registerName".as_ptr()) };
         let p_msg = unsafe { dlsym(objc, c"objc_msgSend".as_ptr()) };
-        if !p_cls.is_null() && !p_sel.is_null() && !p_msg.is_null() {
-            let get_class = unsafe { std::mem::transmute::<*mut c_void, GetClassFn>(p_cls) };
-            let sel_reg = unsafe { std::mem::transmute::<*mut c_void, RegisterSelFn>(p_sel) };
-            let msg_id = unsafe { std::mem::transmute::<*mut c_void, MsgIdFn>(p_msg) };
-            let msg_bool = unsafe { std::mem::transmute::<*mut c_void, MsgBoolFn>(p_msg) };
-            let msg_long = unsafe { std::mem::transmute::<*mut c_void, MsgLongFn>(p_msg) };
-
-            let cls = unsafe { get_class(c"NSProcessInfo".as_ptr()) };
-            if !cls.is_null() {
-                let info = unsafe { msg_id(cls, sel_reg(c"processInfo".as_ptr())) };
-                if !info.is_null() {
-                    low_power =
-                        Some(unsafe { msg_bool(info, sel_reg(c"isLowPowerModeEnabled".as_ptr())) });
-                    thermal_state =
-                        Some(unsafe { msg_long(info, sel_reg(c"thermalState".as_ptr())) });
-                }
+        if p_cls.is_null() || p_sel.is_null() || p_msg.is_null() {
+            return None;
+        }
+        let get_class = unsafe { std::mem::transmute::<*mut c_void, ObjcGetClassFn>(p_cls) };
+        let sel_reg = unsafe { std::mem::transmute::<*mut c_void, ObjcRegisterSelFn>(p_sel) };
+        let cls = unsafe { get_class(c"NSProcessInfo".as_ptr()) };
+        if cls.is_null() {
+            return None;
+        }
+        Some(unsafe {
+            ProcessInfoFns {
+                ns_process_info_cls: cls,
+                sel_process_info: sel_reg(c"processInfo".as_ptr()),
+                sel_low_power: sel_reg(c"isLowPowerModeEnabled".as_ptr()),
+                sel_thermal_state: sel_reg(c"thermalState".as_ptr()),
+                msg_id: std::mem::transmute::<*mut c_void, ObjcMsgIdFn>(p_msg),
+                msg_bool: std::mem::transmute::<*mut c_void, ObjcMsgBoolFn>(p_msg),
+                msg_long: std::mem::transmute::<*mut c_void, ObjcMsgLongFn>(p_msg),
             }
+        })
+    })
+    .as_ref()
+}
+
+fn read_power_profile() -> Option<PowerProfile> {
+    let mut low_power: Option<bool> = None;
+    let mut thermal_state: Option<isize> = None;
+
+    if let Some(fns) = process_info_fns() {
+        let info = unsafe { (fns.msg_id)(fns.ns_process_info_cls, fns.sel_process_info) };
+        if !info.is_null() {
+            low_power = Some(unsafe { (fns.msg_bool)(info, fns.sel_low_power) });
+            thermal_state = Some(unsafe { (fns.msg_long)(info, fns.sel_thermal_state) });
         }
     }
 
@@ -1606,11 +1657,52 @@ fn collect_managed_pids(
     managed
 }
 
+#[derive(Default)]
+struct ManagedCpuTracker {
+    prev_sample_usec: Option<u64>,
+    prev_by_identity: HashMap<(u32, String), u64>,
+    accumulated_usec: u64,
+}
+
+impl ManagedCpuTracker {
+    /// Accumulate per-`(pid, started)` CPU deltas monotonically so exiting processes
+    /// never subtract from remaining processes and newly adopted long-lived processes
+    /// never inject historical lifetime CPU into the current interval.
+    fn observe(&mut self, sampled_at_usec: u64, current: &[(u32, String, u64)]) -> u64 {
+        let mut next = HashMap::with_capacity(current.len());
+        if let Some(prev_sample_usec) = self.prev_sample_usec {
+            for (pid, started, cpu_usec) in current {
+                let key = (*pid, started.clone());
+                if let Some(&prev_usec) = self.prev_by_identity.get(&key) {
+                    self.accumulated_usec = self
+                        .accumulated_usec
+                        .saturating_add(cpu_usec.saturating_sub(prev_usec));
+                } else if started
+                    .parse::<u64>()
+                    .is_ok_and(|born_usec| born_usec >= prev_sample_usec)
+                {
+                    // Short-lived child spawned after the prior sample: attribute its execution.
+                    self.accumulated_usec = self.accumulated_usec.saturating_add(*cpu_usec);
+                }
+                next.insert(key, *cpu_usec);
+            }
+        } else {
+            for (pid, started, cpu_usec) in current {
+                next.insert((*pid, started.clone()), *cpu_usec);
+            }
+        }
+        self.prev_by_identity = next;
+        self.prev_sample_usec = Some(sampled_at_usec);
+        self.accumulated_usec
+    }
+}
+
 struct MacSamplerState {
     timebase: MachTimebaseInfo,
     clk_tck: u64,
     prev_cpu_ticks: Option<[u32; 4]>,
     acc_cpu_ticks: [u64; 4],
+    managed_cpu: ManagedCpuTracker,
     smc_keys: Option<Vec<(u32, SmcSensorKind)>>,
     ioreport: Option<Option<IoReportHandle>>,
 }
@@ -1630,6 +1722,7 @@ impl MacSamplerState {
             clk_tck,
             prev_cpu_ticks: None,
             acc_cpu_ticks: [0; 4],
+            managed_cpu: ManagedCpuTracker::default(),
             smc_keys: None,
             ioreport: None,
         }
@@ -1764,19 +1857,24 @@ fn sample_host_with_state(
         sysctl_i32("vm.memory_pressure"),
     );
 
+    let sampled_at_ms = now_ms();
+    let sampled_at_usec = sampled_at_ms.saturating_mul(1_000);
     let proc_table = read_darwin_processes(state.timebase, state.clk_tck);
     let uid = unsafe { getuid() };
     let roots = read_managed_owner_roots(kite_state_dir);
     let managed_pids = collect_managed_pids(&proc_table, uid, &roots);
 
     let mut agent_current_bytes = 0u64;
-    let mut agent_cpu_usage_usec = 0u64;
+    let mut managed_cpu_rows = Vec::with_capacity(managed_pids.len());
     for pid in &managed_pids {
         if let Some(p) = proc_table.get(pid) {
             agent_current_bytes = agent_current_bytes.saturating_add(p.memory_bytes);
-            agent_cpu_usage_usec = agent_cpu_usage_usec.saturating_add(p.cpu_usec);
+            managed_cpu_rows.push((p.pid, p.started.clone(), p.cpu_usec));
         }
     }
+    let agent_cpu_usage_usec = state
+        .managed_cpu
+        .observe(sampled_at_usec, &managed_cpu_rows);
     let agent_process_count = managed_pids.len().min(u32::MAX as usize) as u32;
 
     let mut ranked: Vec<&DarwinProc> = proc_table.values().filter(|p| p.memory_bytes > 0).collect();
@@ -1814,7 +1912,7 @@ fn sample_host_with_state(
     let power_profile = read_power_profile();
 
     Ok(RawHostSample {
-        sampled_at_ms: now_ms(),
+        sampled_at_ms,
         cpu_total_ticks,
         cpu_idle_ticks,
         cpu_cores,
@@ -1940,6 +2038,49 @@ mod tests {
         let roots = vec![(10, "1000".into()), (20, "2000".into())];
         let managed = collect_managed_pids(&table, 501, &roots);
         assert_eq!(managed, HashSet::from([10, 11, 12, 13]));
+    }
+
+    #[test]
+    fn managed_cpu_tracker_preserves_monotonic_deltas_across_exit_join_and_pid_reuse() {
+        let mut tracker = ManagedCpuTracker::default();
+        // Sample 1 @ t=10_000_000us: A (10s CPU) and B (4s CPU) establish baseline without historical spike.
+        let s1 = tracker.observe(
+            10_000_000,
+            &[
+                (100, "1000000".into(), 10_000_000),
+                (200, "2000000".into(), 4_000_000),
+            ],
+        );
+        assert_eq!(s1, 0);
+
+        // Sample 2 @ t=13_000_000us: A gained +3s, B exited (must NOT subtract B's 4s!).
+        let s2 = tracker.observe(13_000_000, &[(100, "1000000".into(), 13_000_000)]);
+        assert_eq!(s2, 3_000_000);
+
+        // Sample 3 @ t=16_000_000us:
+        // - A gained +1s
+        // - PID 200 reused by brand-new child born at 14_000_000us (>= prev_sample 13_000_000us) with 500ms CPU -> counted!
+        // - PID 300 is a pre-existing process born at 5_000_000us (< prev_sample) newly adopted with 20s historical CPU -> baselined only!
+        let s3 = tracker.observe(
+            16_000_000,
+            &[
+                (100, "1000000".into(), 14_000_000),
+                (200, "14000000".into(), 500_000),
+                (300, "5000000".into(), 20_000_000),
+            ],
+        );
+        assert_eq!(s3 - s2, 1_500_000);
+
+        // Sample 4 @ t=19_000_000us: PID 300's subsequent +2s delta is attributed cleanly.
+        let s4 = tracker.observe(
+            19_000_000,
+            &[
+                (100, "1000000".into(), 14_000_000),
+                (200, "14000000".into(), 500_000),
+                (300, "5000000".into(), 22_000_000),
+            ],
+        );
+        assert_eq!(s4 - s3, 2_000_000);
     }
 
     #[test]
