@@ -223,6 +223,12 @@ impl ReadRetry {
 }
 
 impl Transcript {
+    /// An authoritative history window already reconciles overlapping reads.
+    /// Retained receipts outside that window must wait for ordered backfill.
+    pub(super) fn windowed(&self) -> bool {
+        self.replacement_pending || !self.ranges.is_empty()
+    }
+
     pub(super) fn cancel_sync(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.syncing = false;
@@ -540,10 +546,6 @@ impl AppCore {
                     // revalidation of this same page must keep any user backfill.
                     let mut saved = value.clone();
                     if value.page.as_ref().is_some_and(|page| page.reset) {
-                        // Receipts protect against an in-flight stale read. They do
-                        // not belong to a replacement history window. Older echoes
-                        // will return at their source positions during backfill.
-                        live.pending.retain(|p| p.receipt.is_none());
                         Arc::make_mut(&mut saved).page.as_mut().unwrap().reset = false;
                     }
                     live.history = Some(saved);
@@ -788,6 +790,36 @@ mod tests {
         )
     }
 
+    fn stage(core: &AppCore, key: &ConversationKey, id: &str, mut item: Item) {
+        item.id = id.into();
+        core.update_live(key, |live| {
+            live.stage_pending(PendingItem {
+                item,
+                previous: live.conversation.iter().map(|m| m.id.clone()).collect(),
+                receipt: None,
+            });
+        });
+    }
+
+    fn visible_ids(core: &AppCore) -> Vec<String> {
+        core.snapshot()
+            .conversation
+            .iter()
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
+    fn backfill(core: &AppCore, key: &ConversationKey, page: &history::History) {
+        core.update_live(key, |live| {
+            let request = live.transcript.next().unwrap();
+            let generation = live.transcript.generation;
+            assert_eq!(
+                live.ingest_page(&key.context(), generation, &request, page),
+                Some(true)
+            );
+        });
+    }
+
     fn stage_budget_answer(core: &AppCore, key: &ConversationKey) -> history::History {
         core.present_history(key, &Arc::new(page(0, 1, 1)));
         let mut answer = page(2, 3, 3);
@@ -800,15 +832,7 @@ mod tests {
                 answer: "$1".into(),
             })],
         );
-        let mut local = answer.items[0].clone();
-        local.id = "local-question-budget".into();
-        core.update_live(key, |live| {
-            live.stage_pending(PendingItem {
-                item: local,
-                previous: live.conversation.iter().map(|m| m.id.clone()).collect(),
-                receipt: None,
-            });
-        });
+        stage(core, key, "local-question-budget", answer.items[0].clone());
         let mut call = page(1, 2, 2);
         call.items[0] = tool(1, "request_user_input_async");
         core.present_history(key, &Arc::new(call));
@@ -825,13 +849,9 @@ mod tests {
         latest.items[0] = tool(3, "exec");
         latest.items[2].role = Role::User;
         core.present_history(&key, &Arc::new(latest));
-        let snapshot = core.snapshot();
+        let revision = core.snapshot().conversation_revision;
         assert_eq!(
-            snapshot
-                .conversation
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect::<Vec<_>>(),
+            visible_ids(&core),
             [
                 "message-0",
                 "message-1",
@@ -841,15 +861,8 @@ mod tests {
                 "message-5"
             ]
         );
-        core.update_live(&key, |live| {
-            let request = live.transcript.next().unwrap();
-            let generation = live.transcript.generation;
-            assert_eq!(
-                live.ingest_page(&key.context(), generation, &request, &answer),
-                Some(true)
-            );
-        });
-        let delta = core.conversation_since(&key.context(), snapshot.conversation_revision);
+        backfill(&core, &key, &answer);
+        let delta = core.conversation_since(&key.context(), revision);
         assert_eq!(delta.edits.len(), 1);
         assert_eq!(delta.edits[0].at, 2);
         assert_eq!(delta.edits[0].remove, 1);
@@ -858,34 +871,99 @@ mod tests {
     }
 
     #[test]
-    fn reset_does_not_append_an_already_acknowledged_answer_to_the_new_window() {
+    fn reset_keeps_the_unconfirmed_answer_before_surviving_progress_and_later_echoes() {
         let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
         let key = ConversationKey::new("host", "chat");
         select(&core, &key);
         let answer = stage_budget_answer(&core, &key);
-        let answer = Arc::new(answer);
+        let mut latest = page(3, 6, 6);
+        latest.items[0] = tool(3, "exec");
+        latest.items[2].role = Role::User;
+        stage(&core, &key, "local-followup", latest.items[2].clone());
+        core.present_history(&key, &Arc::new(latest.clone()));
+        assert_eq!(
+            visible_ids(&core)[2..],
+            [
+                "local-question-budget",
+                "message-3",
+                "message-4",
+                "message-5"
+            ]
+        );
+        latest.page.as_mut().unwrap().reset = true;
+        core.present_history(&key, &Arc::new(latest));
+        assert_eq!(
+            visible_ids(&core),
+            [
+                "local-question-budget",
+                "message-3",
+                "message-4",
+                "message-5"
+            ]
+        );
+        backfill(&core, &key, &answer);
+        assert_eq!(
+            visible_ids(&core),
+            ["message-2", "message-3", "message-4", "message-5"]
+        );
+    }
+
+    #[test]
+    fn reset_cannot_reuse_a_consumed_echo_for_an_identical_second_input() {
+        for echo_returns_by_backfill in [false, true] {
+            let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+            let key = ConversationKey::new("host", "chat");
+            select(&core, &key);
+            core.present_history(&key, &Arc::new(page(0, 1, 1)));
+            let mut first = page(0, 2, 2);
+            first.items[1].role = Role::User;
+            for id in ["local-first", "local-second"] {
+                stage(&core, &key, id, first.items[1].clone());
+            }
+            core.present_history(&key, &Arc::new(first.clone()));
+            let expected = ["message-0", "message-1", "local-second"];
+            assert_eq!(visible_ids(&core), expected);
+            if echo_returns_by_backfill {
+                let mut window = page(2, 3, 3);
+                core.present_history(&key, &Arc::new(window.clone()));
+                window.page.as_mut().unwrap().reset = true;
+                core.present_history(&key, &Arc::new(window));
+                assert_eq!(visible_ids(&core), ["local-second", "message-2"]);
+                backfill(&core, &key, &first);
+                assert_eq!(
+                    visible_ids(&core),
+                    ["message-0", "message-1", "local-second", "message-2"]
+                );
+            } else {
+                first.page.as_mut().unwrap().reset = true;
+                core.present_history(&key, &Arc::new(first.clone()));
+                assert_eq!(visible_ids(&core), expected);
+            }
+            let at = if echo_returns_by_backfill { 3 } else { 2 };
+            let mut second = page(at, at + 1, at + 1);
+            second.items[0].role = Role::User;
+            second.items[0].blocks = first.items[1].blocks.clone();
+            core.present_history(&key, &Arc::new(second));
+            assert_eq!(
+                visible_ids(&core),
+                (0..=at).map(|i| format!("message-{i}")).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn reset_does_not_append_an_already_acknowledged_answer_to_the_new_window() {
+        let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let key = ConversationKey::new("host", "chat");
+        select(&core, &key);
+        let answer = Arc::new(stage_budget_answer(&core, &key));
         core.present_history(&key, &answer);
         assert_eq!(core.snapshot().conversation[2].id, "message-2");
         let mut latest = page(3, 5, 5);
         latest.page.as_mut().unwrap().reset = true;
         core.present_history(&key, &Arc::new(latest));
-        let snapshot = core.snapshot();
-        assert_eq!(
-            snapshot
-                .conversation
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect::<Vec<_>>(),
-            ["message-3", "message-4"]
-        );
-        core.update_live(&key, |live| {
-            let request = live.transcript.next().unwrap();
-            let generation = live.transcript.generation;
-            assert_eq!(
-                live.ingest_page(&key.context(), generation, &request, &answer),
-                Some(true)
-            );
-        });
+        assert_eq!(visible_ids(&core), ["message-3", "message-4"]);
+        backfill(&core, &key, &answer);
         let snapshot = core.snapshot();
         assert_eq!(snapshot.conversation.len(), 3);
         assert_eq!(snapshot.conversation[0].id, "message-2");
@@ -909,15 +987,8 @@ mod tests {
         let mut latest = page(1, 2, 2);
         latest.items[0].intermediate = true;
         core.present_history(&key, &Arc::new(latest));
-        let ids = || {
-            core.snapshot()
-                .conversation
-                .iter()
-                .map(|m| m.id.clone())
-                .collect::<Vec<_>>()
-        };
         // A late subscriber can receive the whole stream but only a recent page.
-        assert_eq!(ids(), ["message-1", "message-3"]);
+        assert_eq!(visible_ids(&core), ["message-1", "message-3"]);
 
         // The next window contains only a tool. Neither old message may
         // appear beneath that tool, even when the stream grows again.
@@ -928,7 +999,7 @@ mod tests {
         core.update_live(&key, |live| {
             live.apply_streamed(vec![stream(0), stream(1), stream(3), stream(4)])
         });
-        assert_eq!(ids(), ["message-2", "message-3", "message-4"]);
+        assert_eq!(visible_ids(&core), ["message-2", "message-3", "message-4"]);
     }
 
     #[test]

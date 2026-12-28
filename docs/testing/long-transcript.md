@@ -54,6 +54,8 @@ M2 的两个最小反例分别要求 `requiresFullDocumentParse=false` 和 `true
 | T10 | 在独立的 systemd 测试服务上保持双向传输，执行 Node 热交接 | 原连接继续传输，进行中的写入只执行一次，新连接切换到新进程。该用例只验证传输与进程交接 | [热交接夹具](../../packages/linux-host/test/qa/live-upgrade.ts) |
 | T11 | 分别重放同一版本的追加增量，再追加新指令并替换本地问答 | 重复增量不增加行数或推进版本，替换后的条目及顺序与全量投影相同 | [macOS](../../macos/Tests/ChatTranscriptTests.swift) · [Android](../../android/app/src/test/java/io/github/wenshiqi0/kite/ui/ChatTimelineStateTest.kt) |
 | T12 | 补入题目和答案均相同的另一条历史问答，分别更换调用 ID 和题目下标 | 不同调用或不同题目的回执不得互相确认 | [问答身份匹配](../../crates/kite-agent/src/lib.rs) |
+| T13 | 显示本地回答和新进度后重置历史，只保留后续进度与另一条指令的回执 | 回答仍在这些消息之前，补页后只剩源记录 | [Core 重置与补页](../../crates/kite-app/src/core/conversation.rs) |
+| T14 | 连发两条同文消息，只有第一条已确认。通过重置页直接返回或后续补页返回第一条回执，另测回执缓存淘汰 | 第二条本地消息保持可见，直到收到自己的回执 | [Core 同文输入](../../crates/kite-app/src/core/conversation.rs) · [回执淘汰](../../crates/kite-app/src/core/pending.rs) |
 
 手动联调时，用同一组无敏感内容的会话分别验证 Android 和 macOS。分别在跟随最新、阅读旧消息时操作，核对正文顺序和视口位置。热交接需另记连接是否保留、订阅是否重建、是否发生历史重置。隔离重连测试和线上热交接的结论分开记录。
 

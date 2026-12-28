@@ -74,26 +74,39 @@ impl LiveSession {
                 .iter()
                 .filter_map(|p| p.receipt.as_ref().map(|m| m.id.clone()))
                 .collect();
-            for p in &mut self.pending {
+            for index in 0..self.pending.len() {
+                let (earlier, remaining) = self.pending.split_at_mut(index);
+                let p = &mut remaining[0];
                 if let Some(receipt) = &p.receipt {
                     if let Some(current) = proposed.iter_mut().find(|m| m.id == receipt.id) {
                         inherit_skill_labels(current, receipt);
                         p.receipt = Some(current.clone());
                     }
-                    p.previous
-                        .retain(|id| self.streamed.iter().any(|s| s.id == *id));
-                } else if let Some(echo) = proposed.iter_mut().find(|m| {
-                    m.role == Role::User
-                        && m.same_content(&p.item)
-                        && !p.previous.contains(&m.id)
-                        && !acknowledged.contains(&m.id)
-                }) {
+                } else {
+                    // Replace the local predecessor with its canonical ID while
+                    // both are known. It stays excluded even after the bounded
+                    // receipt cache evicts that send.
+                    for previous in earlier {
+                        if let Some(echo) = &previous.receipt
+                            && p.previous.remove(&previous.item.id)
+                        {
+                            p.previous.insert(echo.id.clone());
+                        }
+                    }
+                    let Some(echo) = proposed.iter_mut().find(|m| {
+                        m.role == Role::User
+                            && !p.previous.contains(&m.id)
+                            && !acknowledged.contains(&m.id)
+                            && m.same_content(&p.item)
+                    }) else {
+                        continue;
+                    };
                     acknowledged.insert(echo.id.clone());
                     inherit_skill_labels(echo, &p.item);
                     p.receipt = Some(echo.clone());
-                    p.previous
-                        .retain(|id| self.streamed.iter().any(|s| s.id == *id));
                 }
+                p.previous
+                    .retain(|id| self.streamed.iter().any(|s| s.id == *id));
             }
         }
         kite_agent::resolve_skill_labels(&mut proposed, Arc::make_mut);
@@ -202,6 +215,11 @@ impl LiveSession {
                 after = index + 1;
                 continue;
             }
+            // Keep the consumed identity reserved, including across a reset.
+            // Only unpaged reads need the stale-read receipt as a display row.
+            if p.receipt.is_some() && self.transcript.windowed() {
+                continue;
+            }
             let mut slot = persisted;
             if p.receipt.is_none()
                 && let Some(index) = messages.iter().rposition(|m| p.previous.contains(&m.id))
@@ -213,6 +231,17 @@ impl LiveSession {
                     while slot < persisted && messages[slot].role == Role::Tool {
                         slot += 1;
                     }
+                }
+            } else if p.receipt.is_none()
+                && let Some(old) = self.conversation.iter().rposition(|m| m.id == row.id)
+            {
+                // A reset may drop every send-time predecessor while keeping
+                // newer progress. Preserve the first surviving successor.
+                if let Some(&next) = self.conversation[old + 1..]
+                    .iter()
+                    .find_map(|m| positions.get(m.id.as_str()))
+                {
+                    slot = slot.min(next);
                 }
             }
             after = after.max(slot);
@@ -419,6 +448,22 @@ mod tests {
         );
         assert_eq!(ids(&core), ["old", "echo-first", "echo-second"]);
     }
+    #[test]
+    fn expiring_a_receipt_does_not_let_a_later_send_reuse_it() {
+        let (core, _) = core();
+        stage(&core, "local-first", &[]);
+        stage(&core, "local-second", &["local-first"]);
+        publish(&core, vec![row("echo-first")]);
+        for i in 0..31 {
+            stage(&core, &format!("local-extra-{i}"), &["echo-first"]);
+        }
+        assert_eq!(core.read_live(&key(), |live| live.pending.len()), Some(32));
+        assert_eq!(ids(&core)[..2], ["echo-first", "local-second"]);
+        publish(&core, vec![row("echo-first"), row("echo-second")]);
+        assert_eq!(ids(&core)[..2], ["echo-first", "echo-second"]);
+        assert_eq!(ids(&core).len(), 33);
+    }
+
     #[test]
     fn a_later_echo_bounds_a_missing_local_send_when_the_predecessor_is_out_of_view() {
         let (core, _) = core();
