@@ -12,6 +12,7 @@ internal static class Json
         return v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
     }
     public static bool Flag(this JsonElement e, string key) => e.Field(key).ValueKind == JsonValueKind.True;
+    public static string Raw(this JsonElement e) => e.ValueKind == JsonValueKind.Undefined ? "" : e.GetRawText();
     public static long Number(this JsonElement e, string key) => e.Field(key).TryNumber();
     public static long TryNumber(this JsonElement e) => e.ValueKind == JsonValueKind.Number && e.TryGetInt64(out var n) ? n : 0;
     public static IEnumerable<JsonElement> Array(this JsonElement e, string key = "")

@@ -980,15 +980,19 @@ internal sealed class MainWindow : Window
 
     internal ContextMenu OpenMainChatMoreMenuForAcceptance(out Button anchorButton)
     {
+        Activate();
         anchorButton = moreHeaderButton ?? throw new InvalidOperationException("Header More button is not mounted.");
         var menu = BuildMainChatMoreMenu(anchorButton, lastOverflowInboxCount);
+        menu.StaysOpen = true;
         menu.IsOpen = true;
         return menu;
     }
 
     internal void OpenSessionInfoPopoverForAcceptance(out Button anchorButton, out Border popoverBorder)
     {
+        Activate();
         sessionInfoPopup.IsOpen = false;
+        sessionInfoPopup.StaysOpen = true;
         OpenSessionInfoPopover();
         anchorButton = titleInfoButton;
         popoverBorder = sessionInfoBorder;
@@ -997,6 +1001,7 @@ internal sealed class MainWindow : Window
     internal void CloseSessionInfoPopoverForAcceptance()
     {
         sessionInfoPopup.IsOpen = false;
+        sessionInfoPopup.StaysOpen = false;
     }
 
     private async Task Safe(object command)
@@ -2082,8 +2087,8 @@ internal sealed class MainWindow : Window
 
         string unreadSig = string.Join(",", cachedNotices.Where(n => !n.Read).Select(n => n.HostId + "/" + n.SessionId).Distinct().OrderBy(x => x, StringComparer.Ordinal));
         string pendingSig = string.Join(",", pendingActions.Select(p => p.Text("host_id") + "/" + p.Text("session_id") + ":" + p.Text("kind")));
-        string signature = $"{order.GetRawText()}|{state.Field("hosts").GetRawText()}|{HostId}|{selectedId}|{ordering}|{showArchivedSessions}|{groupByProjectEnabled}|{activeSessionFilter}|{activeProviderFilter}|{query}|{state.Text("response_phase")}|{state.Text("agent_pause")}|{relativeTimeBucket}|{unreadSig}|{pendingSig}|"
-            + string.Concat(workspaces.Select(h => h.Text("connection") + h.Field("sessions").GetRawText()));
+        string signature = $"{order.Raw()}|{state.Field("hosts").Raw()}|{HostId}|{selectedId}|{ordering}|{showArchivedSessions}|{groupByProjectEnabled}|{activeSessionFilter}|{activeProviderFilter}|{query}|{state.Text("response_phase")}|{state.Text("agent_pause")}|{relativeTimeBucket}|{unreadSig}|{pendingSig}|"
+            + string.Concat(workspaces.Select(h => h.Text("connection") + h.Field("sessions").Raw()));
         if (signature == sessionSignature) return;
 
         var hostNames = state.Array("hosts").ToDictionary(h => h.Text("id"), h => h.Text("host"));
@@ -2465,7 +2470,7 @@ internal sealed class MainWindow : Window
     private void RenderComposer()
     {
         var composer = state.Field("composer");
-        string signature = composer.Field("models").GetRawText() + composer.Text("model") + composer.Text("effort");
+        string signature = composer.Field("models").Raw() + composer.Text("model") + composer.Text("effort");
         if (signature != modelSignature)
         {
             modelSignature = signature;
@@ -2619,7 +2624,7 @@ internal sealed class MainWindow : Window
     private void RenderMessages(bool wasReset)
     {
         int prefix = 0;
-        while (prefix < messages.Count && prefix < conversation.Items.Count && messages[prefix].Context == conversation.Context && messages[prefix].Item.GetRawText() == conversation.Items[prefix].GetRawText()) ++prefix;
+        while (prefix < messages.Count && prefix < conversation.Items.Count && messages[prefix].Context == conversation.Context && messages[prefix].Item.Raw() == conversation.Items[prefix].Raw()) ++prefix;
         int oldCount = messages.Count;
         var viewport = FindScroll(chat);
         double oldOffset = viewport?.VerticalOffset ?? 0;
@@ -3141,7 +3146,7 @@ internal sealed class MainWindow : Window
         var trust = state.Field("pending_host_key");
         var failure = state.Field("failure");
         bool hostKeyChanged = failure.ValueKind == JsonValueKind.Object && failure.Text("kind") == "HostKeyChanged";
-        string signature = context + HostId + approval.GetRawText() + question.GetRawText() + (trust.ValueKind == JsonValueKind.Undefined ? "" : trust.GetRawText()) + (hostKeyChanged ? failure.GetRawText() : "");
+        string signature = context + HostId + approval.Raw() + question.Raw() + trust.Raw() + (hostKeyChanged ? failure.Raw() : "");
         if (signature == interactionSignature) return;
         interactionSignature = signature;
         interactions.Children.Clear();
@@ -4549,7 +4554,7 @@ internal sealed class MainWindow : Window
         {
             var summary = InboxSnapshotSummary.FromSnapshot(state);
             var pendingEl = state.Field("pending_actions");
-            string pendingRaw = pendingEl.ValueKind == JsonValueKind.Undefined ? "" : pendingEl.GetRawText();
+            string pendingRaw = pendingEl.Raw();
             string signature = $"{filter}|{summary.PendingActionCount}|{summary.UnreadCount}|{summary.NotificationProblem}|{pendingRaw}|{lastNotificationRevision}|{cachedNotices.Count}|{cachedNotices.Count(n => !n.Read)}";
             if (signature == lastInboxSignature) return;
             lastInboxSignature = signature;

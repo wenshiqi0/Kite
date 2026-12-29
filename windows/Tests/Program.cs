@@ -1260,4 +1260,55 @@ using (var doc = JsonDocument.Parse("""
     Check(b8Tracker.PendingPrependJump is null, "B-8 conversation reset clears unconsumed PendingPrependJump");
 }
 
-Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), lazy tool detail loading, global instructions folding & hover preview state machine");
+// Json.Raw() safety on Undefined elements + full validation of SelfTest --ui-acceptance synthetic fixtures
+{
+    JsonElement undef = default;
+    Check(undef.Raw() == "", "Json.Raw() safely returns empty string on JsonValueKind.Undefined");
+    using (var minimal = JsonDocument.Parse("{}"))
+    {
+        var root = minimal.RootElement;
+        Check(root.Field("approval").Raw() == "" && root.Field("question").Raw() == ""
+            && root.Field("pending_host_key").Raw() == "" && root.Field("failure").Raw() == ""
+            && root.Field("models").Raw() == "" && root.Field("pending_actions").Raw() == "",
+            "Json.Raw() safely handles missing snapshot fields without throwing");
+    }
+
+    long nowMs = 1700000000000;
+    using var snapDoc = JsonDocument.Parse(SelfTest.BuildAcceptanceSnapshotJson(nowMs));
+    using var deltaDoc = JsonDocument.Parse(SelfTest.BuildAcceptanceConversationDeltaJson());
+    var notices = SelfTest.BuildAcceptanceNotices(nowMs);
+    var snap = snapDoc.RootElement;
+
+    // Exercise every .Raw() signature field accessed by MainWindow.RenderState / RenderSessions / RenderComposer / RenderInteractions.
+    Check(snap.Flag("initialized"), "acceptance snapshot initialized");
+    Check(snap.Field("approval").Raw() == "null" && snap.Field("question").Raw() == "null"
+        && snap.Field("pending_host_key").Raw() == "null" && snap.Field("failure").Raw() == "null",
+        "acceptance snapshot explicitly serializes CoreSnapshot nullable fields");
+    Check(snap.Field("workspace_session_order").Raw().Length > 2 && snap.Field("hosts").Raw().Length > 2
+        && snap.Field("composer").Field("models").Raw().Length > 2 && snap.Field("pending_actions").Raw().Length > 2,
+        "acceptance snapshot populates session order, hosts, models & pending actions");
+    Check(snap.Array("hosts").Select(Host.From).Count() == 2 && snap.Array("hosts").Select(Host.From).All(h => h.sunshine_port == 47990),
+        "acceptance hosts parse cleanly via Host.From");
+
+    var inbox = InboxSnapshotSummary.FromSnapshot(snap);
+    Check(inbox.PendingActionCount == 1 && inbox.UnreadCount == 2 && notices.Count == 2, "acceptance inbox counts valid");
+
+    var activeSession = snap.Array("sessions").First(s => s.Text("id") == snap.Text("selected_session"));
+    var activeRow = SessionRowPresenter.Build(activeSession, "h-prod", "wen-h255", connected: true, selected: true, hasUnread: false, nowMs: nowMs);
+    var activeInfo = SessionInfoPresenter.Build(activeSession, "h-prod", "wen-h255", "Connected", "HerdrCore", "agent-active", activeRow.Status, id => id == "h-mac" ? "wen-mini" : "wen-h255");
+    Check(activeInfo.Fields.Count >= 5, "acceptance Session Info popover has rich demoted metadata");
+
+    var accMirror = new ConversationMirror();
+    accMirror.Apply(deltaDoc.RootElement);
+    Check(accMirror.Items.Count == 18 && ChatItemPresentation.Classify(accMirror.Items[0]).Kind == ChatItemRenderKind.GlobalInstructionsNotice,
+        "acceptance conversation has 18 items starting with folded global AGENTS.md notice");
+    var accTurns = ChatTurnIndex.Build(accMirror.Items);
+    Check(accTurns.Count == 8 && accTurns.Any(t => t.Id == "t6"), "acceptance conversation indexes 8 user turns including t6");
+    var accGeom = TurnRailGeometry.Compute(756, 650, accTurns.Count, previouslyVisible: false);
+    Check(accGeom.RailVisible && accGeom.RailClearance >= TurnRailGeometry.RailGap, "acceptance rail geometry visible with >=12px clearance");
+    var accMore = MoreMenuPlanner.BuildDesktopMenu(hasSession: true, hostConnected: true, isArchived: false, railVisible: accGeom.RailVisible, canPause: true, isPaused: false, supportsTerminal: true);
+    Check(MoreMenuPlanner.CountCoreExecutableItems(accMore) == 6 && MoreMenuPlanner.CountCoreGroups(accMore) == 3,
+        "acceptance More menu has 6 items across 3 groups");
+}
+
+Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), lazy tool detail loading, global instructions folding, hover preview state machine & acceptance fixtures");
