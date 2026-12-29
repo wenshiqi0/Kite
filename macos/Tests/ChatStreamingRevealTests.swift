@@ -121,7 +121,9 @@ final class ChatStreamingRevealTests: XCTestCase {
         XCTAssertEqual(probeView.drawnCursor, 1)
         let drawFrameBeforePaint = ctrl.committedDrawFrame
         probeView.needsDisplay = true
+        probeView.layer?.setNeedsDisplay()
         window.displayIfNeeded()
+        CATransaction.flush()
         // Drain ONLY the queued DispatchQueue.main.async draw acknowledgement (without sleeping across a
         // full RunLoop frame that would let AppKit paint cursor == 2 as well).
         await withCheckedContinuation { continuation in
@@ -675,9 +677,15 @@ final class ChatStreamingRevealTests: XCTestCase {
             window.close()
         }
 
-        // Initial layout so the viewport table & streaming MessageRow are mounted.
-        hosting.view.layoutSubtreeIfNeeded()
-        window.layoutIfNeeded()
+        // Initial layout so the viewport table & streaming MessageRow (with DrawCommitProbeView) are mounted.
+        for _ in 0..<50 {
+            hosting.view.layoutSubtreeIfNeeded()
+            window.layoutIfNeeded()
+            if nativeView(StreamingDrawCommitProbe.DrawCommitProbeView.self, in: hosting.view) != nil {
+                break
+            }
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.002))
+        }
         window.displayIfNeeded()
 
         var sawCompactEarlyBubble = false
@@ -791,23 +799,43 @@ final class ChatStreamingRevealTests: XCTestCase {
                 "Must not advance again before DrawCommitProbeView.draw(_:) paints cursor=\(current)"
             )
 
-            // Paint the mounted row for real so DrawCommitProbeView.draw(_:) executes and queues the draw ack!
+            // Allow SwiftUI's nested NSHostingController to commit the @Observable update for `current`
+            // (on macOS 15 Sequoia, Observation invalidation commits on the RunLoop turn; because
+            // `committedDrawFrame` is locked until DrawCommitProbeView.draw(_:) paints `current`,
+            // spinning the RunLoop cannot advance past `current` before `current` is drawn).
+            let drawFrameBefore = revealController.committedDrawFrame
+            for _ in 0..<60 {
+                CATransaction.flush()
+                hosting.view.layoutSubtreeIfNeeded()
+                window.layoutIfNeeded()
+                if let liveProbe = nativeView(StreamingDrawCommitProbe.DrawCommitProbeView.self, in: hosting.view),
+                   liveProbe.drawnCursor >= current {
+                    break
+                }
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.001))
+                await Task.yield()
+            }
+            // Run one convergence layout pass after SwiftUI commits the bubble update so `scrollView.needsLayout`
+            // flushes any row-height growth synchronously before painting and measuring `bubbleRect`.
             hosting.view.layoutSubtreeIfNeeded()
             window.layoutIfNeeded()
+
             let probe = try XCTUnwrap(nativeView(StreamingDrawCommitProbe.DrawCommitProbeView.self, in: hosting.view))
+            let observedCursor = probe.drawnCursor
             XCTAssertEqual(probe.drawnScope, scope)
             XCTAssertEqual(probe.drawnMessageID, "m1")
-            XCTAssertEqual(probe.drawnCursor, current)
-            let drawFrameBefore = revealController.committedDrawFrame
-            probe.needsDisplay = true
-            probe.layer?.setNeedsDisplay()
-            window.displayIfNeeded()
-            CATransaction.flush()
+            XCTAssertEqual(observedCursor, current)
+            if revealController.committedDrawFrame == drawFrameBefore {
+                probe.needsDisplay = true
+                probe.layer?.setNeedsDisplay()
+                window.displayIfNeeded()
+                CATransaction.flush()
+            }
 
             // Verify zero horizontal/vertical bubble overflow against actual rounded bubble bounds!
-            try assertBubbleContainment(at: "cursor=\(current)", expectCompactBubble: current <= 3)
+            try assertBubbleContainment(at: "cursor=\(observedCursor)", expectCompactBubble: observedCursor <= 3)
             paintedFramesChecked += 1
-            lastPaintedCursor = current
+            lastPaintedCursor = observedCursor
 
             // Drain ONLY the queued DispatchQueue.main.async draw acknowledgement from DrawCommitProbeView.draw(_:).
             await withCheckedContinuation { continuation in
@@ -825,10 +853,20 @@ final class ChatStreamingRevealTests: XCTestCase {
 
         XCTAssertFalse(revealController.hasPendingReveal, "S5 must drain the full streaming backlog via real draw commits")
         XCTAssertTrue(sawCompactEarlyBubble, "S5 must measure the tight rounded bubble bounds (smaller than the 384pt lane on early characters)")
-        // Finalize streaming and verify the completed painted frame too!
+        // Finalize streaming and wait for SwiftUI to commit `streaming == false` before checking finalized bounds.
         revealController.ingest(scope: scope, entries: [.message(seedUser), .message(fullItem)],
                                 streamingMessageID: nil, reducedMotion: false)
         rowModel.streaming = false
+        for _ in 0..<60 {
+            CATransaction.flush()
+            hosting.view.layoutSubtreeIfNeeded()
+            window.layoutIfNeeded()
+            if nativeView(StreamingDrawCommitProbe.DrawCommitProbeView.self, in: hosting.view) == nil {
+                break
+            }
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.001))
+            await Task.yield()
+        }
         hosting.view.layoutSubtreeIfNeeded()
         window.layoutIfNeeded()
         window.displayIfNeeded()

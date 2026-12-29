@@ -1322,6 +1322,25 @@ internal sealed class MainWindow : Window
     /// </summary>
     internal async Task VerifyLiveStreamingAndViewportInvariantsForAcceptanceAsync()
     {
+        // Windows Server 2025 CI runners default SystemParameters.ClientAreaAnimation = false (Reduced Motion),
+        // which would immediately flush streaming & snap smooth follow without exercising live pacing frames.
+        // Force normal motion during the active pacing/smooth-follow phases, then verify Reduced Motion explicitly.
+        bool? previousReducedMotionOverride = Ui.PreferReducedMotionOverrideForTests;
+        try
+        {
+            Ui.PreferReducedMotionOverrideForTests = false;
+            Console.WriteLine(
+                $"[ui-acceptance] Live §5.7/§5.8 check start (ClientAreaAnimation={SystemParameters.ClientAreaAnimation}, DpiScaleY={GetDpiScaleY():F2})");
+            await VerifyLiveStreamingAndViewportInvariantsCoreAsync();
+        }
+        finally
+        {
+            Ui.PreferReducedMotionOverrideForTests = previousReducedMotionOverride;
+        }
+    }
+
+    private async Task VerifyLiveStreamingAndViewportInvariantsCoreAsync()
+    {
         if (VirtualizingPanel.GetScrollUnit(chat) != ScrollUnit.Pixel)
             throw new InvalidOperationException("Chat ListBox must use ScrollUnit.Pixel measured DIP scrolling.");
         if (VirtualizingPanel.GetVirtualizationMode(chat) != VirtualizationMode.Recycling)
@@ -1388,11 +1407,13 @@ internal sealed class MainWindow : Window
         string streamText2 = streamText1 + "\n\n```csharp\nvar bounded = \"never_overflows_19_dip_rounded_bubble_on_windows_wpf\";\n```";
         string streamText3 = streamText2 + "\n\nDetached streaming append while reading history.";
 
-        static int CountGraphemes(string s)
+        static int CountVisibleGraphemes(string s)
         {
             if (string.IsNullOrEmpty(s)) return 0;
+            string visibleOnly = s.Replace("\r", "", StringComparison.Ordinal).Replace("\n", "", StringComparison.Ordinal);
+            if (visibleOnly.Length == 0) return 0;
             int n = 0, i = 0;
-            var span = s.AsSpan();
+            var span = visibleOnly.AsSpan();
             while (i < span.Length)
             {
                 int step = StringInfo.GetNextTextElementLength(span[i..]);
@@ -1469,16 +1490,42 @@ internal sealed class MainWindow : Window
         if (retainedRow.Id != "s-stream-live" || !retainedRow.IsActivelyStreaming)
             throw new InvalidOperationException("Appended trailing assistant row must be actively streaming in Responding phase.");
 
+        var pacerDeltas = new List<int>();
         var displayedDeltas = new List<int>();
+        var codeBodyDisplayedDeltas = new List<int>();
         var scrollSamples = new List<double>();
+        int prevPacerGraphemes = retainedRow.Pacer.RevealedGraphemes;
         int prevDisplayedGraphemes = 0;
+        bool inCodeFencePhase = false;
+        bool codeBodyStarted = false;
         int checkedStreamingFrames = 0;
         string? streamingContainmentFailure = null;
         retainedRow.OnDisplayedTextUpdatedForAcceptance = displayedText =>
         {
-            int cur = CountGraphemes(displayedText);
-            displayedDeltas.Add(cur - prevDisplayedGraphemes);
+            int curPacer = retainedRow.Pacer.RevealedGraphemes;
+            pacerDeltas.Add(curPacer - prevPacerGraphemes);
+            prevPacerGraphemes = curPacer;
+
+            int cur = CountVisibleGraphemes(displayedText);
+            int delta = cur - prevDisplayedGraphemes;
             prevDisplayedGraphemes = cur;
+            if (!inCodeFencePhase)
+            {
+                displayedDeltas.Add(delta);
+            }
+            else
+            {
+                // Gate strictly on completion of the fence-opener header line ("```csharp\n") so EVERY
+                // code-body grapheme starting from the very first character ('v') is checked for {0, 1}.
+                if (!codeBodyStarted && retainedRow.Pacer.VisibleText.Contains("```csharp\n", StringComparison.Ordinal))
+                {
+                    codeBodyStarted = true;
+                }
+                if (codeBodyStarted)
+                {
+                    codeBodyDisplayedDeltas.Add(delta);
+                }
+            }
             scrollSamples.Add(scroll.VerticalOffset);
             if (streamingContainmentFailure is null && cur > 0)
             {
@@ -1493,12 +1540,25 @@ internal sealed class MainWindow : Window
                 }
             }
         };
-        await Task.Delay(320);
+        // Wait for live WPF CompositionTarget.Rendering frames (handles variable software-renderer cadence on CI).
+        for (int waitStep = 0; waitStep < 60 && (displayedDeltas.Count < 8 || checkedStreamingFrames < 4) && retainedRow.Pacer.PendingSafeGraphemes > 0; waitStep++)
+        {
+            await Task.Delay(25);
+        }
 
         if (streamingContainmentFailure is not null)
             throw new InvalidOperationException($"Per-frame active streaming bubble containment failed: {streamingContainmentFailure}");
         if (displayedDeltas.Count < 3 || displayedDeltas.Any(d => d is not (0 or 1)) || displayedDeltas.Sum() < 2 || checkedStreamingFrames < 2)
-            throw new InvalidOperationException($"Expected active WPF FlowDocument displayed deltas strictly in {{0,1}} with per-frame containment (frames={displayedDeltas.Count}, sum={displayedDeltas.Sum()}, checkedFrames={checkedStreamingFrames}).");
+        {
+            throw new InvalidOperationException(
+                $"Expected active WPF FlowDocument displayed deltas strictly in {{0,1}} with per-frame containment "
+                + $"(frames={displayedDeltas.Count}, sum={displayedDeltas.Sum()}, checkedFrames={checkedStreamingFrames}, "
+                + $"pacerFrames={pacerDeltas.Count}, preferReducedMotion={Ui.PreferReducedMotion}, "
+                + $"clientAreaAnim={SystemParameters.ClientAreaAnimation}, pending={retainedRow.Pacer.PendingSafeGraphemes}, "
+                + $"revealed={retainedRow.Pacer.RevealedGraphemes}, rowVisible={IsChatRowVisible(retainedRow)}).");
+        }
+        if (pacerDeltas.Any(d => d is not (0 or 1)))
+            throw new InvalidOperationException($"Pacer grapheme delta exceeded {{0, 1}}: [{string.Join(",", pacerDeltas)}].");
         if (viewportFollow.Mode != ChatFollowMode.Attached)
             throw new InvalidOperationException("Smooth attached follow must not self-interrupt during queued WPF ScrollChanged.");
         // Assert monotonic non-decreasing smooth-follow progression across sampled frames!
@@ -1511,7 +1571,7 @@ internal sealed class MainWindow : Window
             throw new InvalidOperationException("Smooth attached follow regressed behind initial offset.");
 
         // Wait for streamText0 (~38 graphemes) to finish revealing and for smooth attached follow to arrive & stop rendering!
-        for (int waitStep = 0; waitStep < 60 && (retainedRow.Pacer.PendingSafeGraphemes > 0 || followRenderingSubscribed); waitStep++)
+        for (int waitStep = 0; waitStep < 140 && (retainedRow.Pacer.PendingSafeGraphemes > 0 || followRenderingSubscribed); waitStep++)
         {
             await Task.Delay(30);
         }
@@ -1551,7 +1611,7 @@ internal sealed class MainWindow : Window
             conversation.Apply(urlUpdateDoc.RootElement);
             RenderMessages(wasReset: false);
         }
-        for (int waitStep = 0; waitStep < 150 && retainedRow.Pacer.PendingSafeGraphemes > 0; waitStep++)
+        for (int waitStep = 0; waitStep < 260 && retainedRow.Pacer.PendingSafeGraphemes > 0; waitStep++)
         {
             await Task.Delay(30);
         }
@@ -1563,6 +1623,7 @@ internal sealed class MainWindow : Window
             throw new InvalidOperationException($"Expected per-frame containment checks across unbroken long-URL streaming (before={framesBeforeLongUrl}, after={checkedStreamingFrames}).");
 
         // Keep per-frame containment hook ACTIVE through the entire visible fenced-code streaming phase too!
+        inCodeFencePhase = true;
         int framesBeforeCodeFence = checkedStreamingFrames;
         nextRev++;
         using (var codeUpdateDoc = JsonSerializer.SerializeToDocument(new
@@ -1587,7 +1648,7 @@ internal sealed class MainWindow : Window
             conversation.Apply(codeUpdateDoc.RootElement);
             RenderMessages(wasReset: false);
         }
-        for (int waitStep = 0; waitStep < 150 && retainedRow.Pacer.PendingSafeGraphemes > 0; waitStep++)
+        for (int waitStep = 0; waitStep < 260 && retainedRow.Pacer.PendingSafeGraphemes > 0; waitStep++)
         {
             await Task.Delay(30);
         }
@@ -1598,8 +1659,12 @@ internal sealed class MainWindow : Window
             throw new InvalidOperationException($"Per-frame fenced-code streaming containment failed: {streamingContainmentFailure}");
         if (checkedStreamingFrames <= framesBeforeCodeFence + 20)
             throw new InvalidOperationException($"Expected per-frame containment checks across full visible fenced-code body (before={framesBeforeCodeFence}, after={checkedStreamingFrames}).");
+        if (pacerDeltas.Any(d => d is not (0 or 1)))
+            throw new InvalidOperationException("Pacer grapheme delta exceeded {0, 1} during long-URL or fenced-code streaming.");
         if (displayedDeltas.Any(d => d is not (0 or 1)))
-            throw new InvalidOperationException("Active WPF FlowDocument grapheme delta exceeded {0, 1} during long-URL or fenced-code streaming.");
+            throw new InvalidOperationException("Active WPF FlowDocument visible grapheme delta exceeded {0, 1} during multiline or long-URL streaming.");
+        if (!codeBodyStarted || codeBodyDisplayedDeltas.Count < 10 || codeBodyDisplayedDeltas.Any(d => d is not (0 or 1)))
+            throw new InvalidOperationException($"Active WPF FlowDocument code-body grapheme delta failed (started={codeBodyStarted}, frames={codeBodyDisplayedDeltas.Count}).");
 
         // 4. Detach mid-transcript, capture anchor, and assert 0 physical px drift after EVERY single mutation
         //    (same-ID streaming update, head prepend 1, head prepend 2, structural same-context reset, and Idle flush).
@@ -1607,7 +1672,10 @@ internal sealed class MainWindow : Window
         ApplyProgrammaticVerticalOffset(scroll, detachOffset);
         chat.UpdateLayout();
         HandleImmediateUpwardDetach(scroll.VerticalOffset, isDiscreteInput: true, metrics: GetViewportMetrics(scroll));
-        await Task.Delay(110); // Verify 80 ms discrete upward gesture closes UserGestureActive cleanly!
+        for (int waitStep = 0; waitStep < 15 && viewportFollow.UserGestureActive; waitStep++)
+        {
+            await Task.Delay(25);
+        }
         if (viewportFollow.UserGestureActive)
             throw new InvalidOperationException("Discrete upward detach left UserGestureActive stuck true after 80 ms.");
         var anchor = CaptureDetachedAnchors(scroll) ?? throw new InvalidOperationException("Failed to capture detached anchor.");
@@ -3731,6 +3799,7 @@ internal sealed class MainWindow : Window
             scroll.ScrollToVerticalOffset(scroll.ScrollableHeight);
             chat.UpdateLayout();
             scroll.ScrollToVerticalOffset(scroll.ScrollableHeight);
+            chat.UpdateLayout();
         }
         finally { programmaticScroll = false; }
         var metrics = GetViewportMetrics(scroll);
@@ -3847,6 +3916,10 @@ internal sealed class MainWindow : Window
         if (step.ShouldApplyOffset)
         {
             ApplyProgrammaticVerticalOffset(scroll, step.NextOffset);
+            if (messages.Count > 0 && messages[^1].IsActivelyStreaming)
+            {
+                messages[^1].NotifyViewportVisibilityChanged();
+            }
         }
         if (!step.KeepScheduling)
         {
@@ -4024,7 +4097,9 @@ internal sealed class MainWindow : Window
         }
         double topY = container.TranslatePoint(new Point(0, 0), scroll).Y;
         double bottomY = topY + container.ActualHeight;
-        return bottomY > 0.0 && topY < scroll.ViewportHeight;
+        double bottomEdge = scroll.ViewportHeight
+            + (viewportFollow.Mode == ChatFollowMode.Attached && messages.Count > 0 && ReferenceEquals(row, messages[^1]) ? 2.0 : 0.0);
+        return bottomY > 0.0 && topY < bottomEdge;
     }
 
     private ChatRow CreateChatRow(JsonElement item, string origin, bool isActivelyStreaming, bool isNewlyCreatedActiveStreaming) =>

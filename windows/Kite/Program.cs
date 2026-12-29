@@ -74,7 +74,8 @@ internal static class Ui
         return brush;
     }
 
-    public static bool PreferReducedMotion => !SystemParameters.ClientAreaAnimation;
+    internal static bool? PreferReducedMotionOverrideForTests { get; set; }
+    public static bool PreferReducedMotion => PreferReducedMotionOverrideForTests ?? !SystemParameters.ClientAreaAnimation;
 
     public static void Configure(Application app)
     {
