@@ -6,6 +6,8 @@ use std::{
 };
 
 const NODE: &str = "io.github.wenshiqi0.kite.node";
+const MAX_PLIST_BYTES: u64 = 64 * 1024;
+const MAX_PLIST_XML_NODES: u32 = 4096;
 
 fn private(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
@@ -149,23 +151,210 @@ async fn inspect() -> Result<Value> {
         json!({"configured":default_path(".config/kite/node.json")?.is_file(),"hostname":hostname,"username":username.trim(),"sshPort":22,"sshAvailable":ssh,"dependencies":{"terminal":terminal_path,"bun":bun,"sunshine":sunshine()},"hostApplication":default_path(".local/lib/kite/macos/Kite Host.app")?,"terminalRunning":terminal_active,"desktopAvailable":desktop,"chatAvailable":node.is_some() && terminal_active,"node":node,"resourceLimitsAvailable":false}),
     )
 }
-fn xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+fn is_xml_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
 }
-fn plist(label: &str, argv: &[String], path: &str, log: &Path, keep_alive: bool) -> String {
+fn is_valid_env_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 256
+        && !key.contains('=')
+        && !key
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || !is_xml_char(c))
+}
+fn is_valid_env_value(value: &str) -> bool {
+    value.chars().all(is_xml_char)
+}
+fn xml(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\r' => out.push_str("&#13;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+fn plist_text(node: roxmltree::Node<'_, '_>) -> Option<String> {
+    let mut out = String::new();
+    for child in node.children() {
+        if child.is_text() {
+            if let Some(text) = child.text() {
+                out.push_str(text);
+            }
+        } else if child.is_element() {
+            return None;
+        }
+    }
+    Some(out)
+}
+fn parse_plist_environment(xml: &str) -> Option<BTreeMap<String, String>> {
+    if xml.len() as u64 > MAX_PLIST_BYTES {
+        return None;
+    }
+    let doc = roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            nodes_limit: MAX_PLIST_XML_NODES,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    let root = doc.root_element();
+    if !root.has_tag_name("plist") {
+        return None;
+    }
+    let mut top_elements = root.children().filter(|n| n.is_element());
+    let top_dict = match (top_elements.next(), top_elements.next()) {
+        (Some(node), None) if node.has_tag_name("dict") => node,
+        _ => return None,
+    };
+    let mut top_children = top_dict.children().filter(|n| n.is_element());
+    let mut env_node = None;
+    while let Some(key_node) = top_children.next() {
+        let val_node = top_children.next()?;
+        if !key_node.has_tag_name("key") {
+            return None;
+        }
+        if plist_text(key_node)? == "EnvironmentVariables" {
+            env_node = Some(val_node);
+        }
+    }
+    let Some(env_dict) = env_node else {
+        return Some(BTreeMap::new());
+    };
+    if !env_dict.has_tag_name("dict") {
+        return None;
+    }
+    let mut env = BTreeMap::new();
+    let mut env_children = env_dict.children().filter(|n| n.is_element());
+    while let Some(key_node) = env_children.next() {
+        let val_node = env_children.next()?;
+        if !key_node.has_tag_name("key") {
+            return None;
+        }
+        if !val_node.has_tag_name("string") {
+            continue;
+        }
+        let Some(key) = plist_text(key_node) else {
+            continue;
+        };
+        let Some(value) = plist_text(val_node) else {
+            continue;
+        };
+        if is_valid_env_key(&key) && is_valid_env_value(&value) {
+            env.insert(key, value);
+        }
+    }
+    Some(env)
+}
+fn read_existing_plist_env(path: &Path, owner_uid: u32) -> Result<BTreeMap<String, String>> {
+    let lstat = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(Error::Config(
+            "existing launch agent plist must be a user-owned regular file",
+        ));
+    }
+    if lstat.uid() != owner_uid {
+        return Err(Error::Config(
+            "existing launch agent plist must be user-owned",
+        ));
+    }
+    if lstat.permissions().mode() & 0o022 != 0 {
+        return Err(Error::Config(
+            "existing launch agent plist must not be writable by group or others",
+        ));
+    }
+    if lstat.len() > MAX_PLIST_BYTES {
+        log::warn!("existing launch agent plist exceeds size limit; ignoring saved environment");
+        return Ok(BTreeMap::new());
+    }
+    let file = fs::File::open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file()
+        || fstat.uid() != owner_uid
+        || fstat.permissions().mode() & 0o022 != 0
+        || fstat.dev() != lstat.dev()
+        || fstat.ino() != lstat.ino()
+    {
+        return Err(Error::Config(
+            "existing launch agent plist changed during verification",
+        ));
+    }
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(MAX_PLIST_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PLIST_BYTES {
+        log::warn!("existing launch agent plist exceeds size limit; ignoring saved environment");
+        return Ok(BTreeMap::new());
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        log::warn!(
+            "existing launch agent plist is not valid UTF-8 XML; ignoring saved environment"
+        );
+        return Ok(BTreeMap::new());
+    };
+    match parse_plist_environment(text) {
+        Some(environment) => Ok(environment),
+        None => {
+            log::warn!("existing launch agent plist is invalid XML; ignoring saved environment");
+            Ok(BTreeMap::new())
+        }
+    }
+}
+fn merge_config_environment(
+    existing: Option<&BTreeMap<String, String>>,
+    refreshed_path: &str,
+) -> BTreeMap<String, String> {
+    let mut environment = existing.cloned().unwrap_or_default();
+    environment.insert("PATH".into(), refreshed_path.to_owned());
+    environment
+}
+fn merge_plist_environment(
+    existing: BTreeMap<String, String>,
+    refreshed_path: &str,
+) -> BTreeMap<String, String> {
+    let mut environment = BTreeMap::new();
+    for (key, value) in existing {
+        if key != "PATH" && is_valid_env_key(&key) && is_valid_env_value(&value) {
+            environment.insert(key, value);
+        }
+    }
+    environment.insert("PATH".into(), refreshed_path.to_owned());
+    environment
+}
+fn plist(
+    label: &str,
+    argv: &[String],
+    environment: &BTreeMap<String, String>,
+    log: &Path,
+    keep_alive: bool,
+) -> String {
     let argv = argv
         .iter()
         .map(|a| format!("<string>{}</string>", xml(a)))
         .collect::<String>();
+    let env = environment
+        .iter()
+        .filter(|(k, v)| is_valid_env_key(k) && is_valid_env_value(v))
+        .map(|(k, v)| format!("<key>{}</key><string>{}</string>", xml(k), xml(v)))
+        .collect::<String>();
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>{}</string><key>ProgramArguments</key><array>{argv}</array><key>EnvironmentVariables</key><dict><key>PATH</key><string>{}</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key>{}<key>AbandonProcessGroup</key><true/><key>ThrottleInterval</key><integer>10</integer><key>Umask</key><integer>63</integer><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>{}</string><key>ProgramArguments</key><array>{argv}</array><key>EnvironmentVariables</key><dict>{env}</dict><key>RunAtLoad</key><true/><key>KeepAlive</key>{}<key>AbandonProcessGroup</key><true/><key>ThrottleInterval</key><integer>10</integer><key>Umask</key><integer>63</integer><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>",
         xml(label),
-        xml(path),
         if keep_alive {
             "<true/>"
         } else {
@@ -313,6 +502,16 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
     } else {
         None
     };
+    let agents = default_path("Library/LaunchAgents")?;
+    let plist_path = agents.join(format!("{NODE}.plist"));
+    let owner_uid = fs::metadata(default_path(".")?)?.uid();
+    let existing_plist_env = match read_existing_plist_env(&plist_path, owner_uid) {
+        Ok(env) => env,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&next_app);
+            return Err(error);
+        }
+    };
     if loaded(NODE).await {
         if !restart {
             fs::remove_dir_all(&next_app)?;
@@ -338,11 +537,12 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
     }
     command(Path::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"), &["-f",installed_app.to_str().ok_or(Error::Config("invalid installed app path"))?]).await?;
     let installed_bin = installed_app.join("Contents/MacOS");
-    let mut environment = existing
-        .as_ref()
-        .map(|c| c.environment.clone())
-        .unwrap_or_default();
-    environment.insert("PATH".into(), search_path()?);
+    let refreshed_path = search_path()?;
+    // Keep node.json environment (including provider keys) in node.json rather
+    // than mirroring it into the launchd plist, so Config::current() reloads and
+    // removals stay authoritative without duplicating secrets into LaunchAgents.
+    let environment =
+        merge_config_environment(existing.as_ref().map(|c| &c.environment), &refreshed_path);
     let machine = inspect().await?["hostname"]
         .as_str()
         .unwrap_or("Mac")
@@ -380,7 +580,6 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
     };
     config.validate()?;
     atomic(&config_path, &serde_json::to_vec_pretty(&config)?, 0o600)?;
-    let agents = default_path("Library/LaunchAgents")?;
     fs::create_dir_all(&agents)?;
     let logs = root.join("logs");
     private(&logs)?;
@@ -414,9 +613,10 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
                 .mode(0o600)
                 .open(&log)?;
         }
+        let plist_environment = merge_plist_environment(existing_plist_env, &refreshed_path);
         atomic(
-            &agents.join(format!("{label}.plist")),
-            plist(label, &argv, &search_path()?, &log, true).as_bytes(),
+            &plist_path,
+            plist(label, &argv, &plist_environment, &log, true).as_bytes(),
             0o600,
         )?;
     }
@@ -573,18 +773,322 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn current_uid(dir: &Path) -> u32 {
+        fs::metadata(dir).unwrap().uid()
+    }
+
     #[test]
     fn launch_agent_preserves_argv_and_uses_private_logs() {
+        let env = merge_plist_environment(BTreeMap::new(), "/path&bin");
         let p = plist(
             NODE,
             &["/Users/test/with space/kite-node".into(), "serve".into()],
-            "/path&bin",
+            &env,
             Path::new("/private/log"),
             true,
         );
         assert!(p.contains("<string>/Users/test/with space/kite-node</string>"));
-        assert!(p.contains("/path&amp;bin"));
+        assert!(p.contains("<key>PATH</key><string>/path&amp;bin</string>"));
         assert!(p.contains("<key>Umask</key><integer>63</integer>"));
         assert!(p.contains("AbandonProcessGroup"));
+    }
+
+    #[test]
+    fn update_preserves_existing_plist_and_config_custom_env_while_refreshing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = current_uid(dir.path());
+        let plist_path = dir.path().join(format!("{NODE}.plist"));
+        let existing_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.wenshiqi0.kite.node</string>
+    <key>KeepAlive</key>
+    <dict>
+        <key>EnvironmentVariables</key>
+        <dict>
+            <key>NESTED_IGNORED</key>
+            <string>should-not-win</string>
+        </dict>
+    </dict>
+    <!-- operator overrides -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/stale/old/bin</string>
+        <key>KITE_TAILSCALE_SOCKET</key>
+        <string>/var/run/tailscaled.socket</string>
+        <key>EMPTY_OVERRIDE</key>
+        <string/>
+        <key>CUSTOM_PROXY</key>
+        <string>http://127.0.0.1:7890</string>
+    </dict>
+</dict>
+</plist>"#;
+        atomic(&plist_path, existing_xml.as_bytes(), 0o600).unwrap();
+
+        let existing_config_env = BTreeMap::from([
+            ("PATH".to_owned(), "/stale/config/bin".to_owned()),
+            ("KITE_ENABLE_ANTIGRAVITY".to_owned(), "1".to_owned()),
+            ("GEMINI_API_KEY".to_owned(), "secret-token".to_owned()),
+        ]);
+        let refreshed_path = "/opt/homebrew/bin:/usr/bin:/bin";
+        let next_config_env = merge_config_environment(Some(&existing_config_env), refreshed_path);
+        assert_eq!(next_config_env["KITE_ENABLE_ANTIGRAVITY"], "1");
+        assert_eq!(next_config_env["GEMINI_API_KEY"], "secret-token");
+        assert_eq!(next_config_env["PATH"], refreshed_path);
+
+        let preserved = read_existing_plist_env(&plist_path, uid).unwrap();
+        let next_plist_env = merge_plist_environment(preserved, refreshed_path);
+        let rendered = plist(
+            NODE,
+            &["/Users/test/kite-node".into(), "serve".into()],
+            &next_plist_env,
+            Path::new("/private/log"),
+            true,
+        );
+        assert!(!rendered.contains("/stale/old/bin"));
+        assert!(!rendered.contains("NESTED_IGNORED"));
+        assert!(!rendered.contains("GEMINI_API_KEY"));
+        assert!(!rendered.contains("secret-token"));
+        assert!(!rendered.contains("KITE_ENABLE_ANTIGRAVITY"));
+
+        let parsed = parse_plist_environment(&rendered).unwrap();
+        assert_eq!(
+            parsed,
+            BTreeMap::from([
+                (
+                    "CUSTOM_PROXY".to_owned(),
+                    "http://127.0.0.1:7890".to_owned()
+                ),
+                ("EMPTY_OVERRIDE".to_owned(), String::new()),
+                (
+                    "KITE_TAILSCALE_SOCKET".to_owned(),
+                    "/var/run/tailscaled.socket".to_owned(),
+                ),
+                ("PATH".to_owned(), refreshed_path.to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn plist_xml_escaping_round_trips_without_double_escaping() {
+        let initial = BTreeMap::from([
+            (
+                "CUSTOM&KEY<1>".to_owned(),
+                "a&b<c>\"d\"'e'=1\r\nline2".to_owned(),
+            ),
+            (
+                "KITE_TAILSCALE_SOCKET".to_owned(),
+                "/var/run/tailscaled&test.socket".to_owned(),
+            ),
+        ]);
+        let refreshed_path = "/opt/a&b/<bin>:\"/usr/bin\"";
+        let env1 = merge_plist_environment(initial.clone(), refreshed_path);
+        let rendered1 = plist(
+            NODE,
+            &["/Users/test/kite-node".into(), "serve".into()],
+            &env1,
+            Path::new("/private/log&out"),
+            true,
+        );
+        assert!(rendered1.contains("<key>CUSTOM&amp;KEY&lt;1&gt;</key>"));
+        assert!(
+            rendered1.contains(
+                "<string>a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&apos;=1&#13;\nline2</string>"
+            )
+        );
+        assert!(rendered1.contains(
+            "<key>PATH</key><string>/opt/a&amp;b/&lt;bin&gt;:&quot;/usr/bin&quot;</string>"
+        ));
+
+        let parsed1 = parse_plist_environment(&rendered1).unwrap();
+        assert_eq!(parsed1, env1);
+
+        let env2 = merge_plist_environment(parsed1, refreshed_path);
+        let rendered2 = plist(
+            NODE,
+            &["/Users/test/kite-node".into(), "serve".into()],
+            &env2,
+            Path::new("/private/log&out"),
+            true,
+        );
+        assert_eq!(rendered2, rendered1);
+        assert_eq!(parse_plist_environment(&rendered2).unwrap(), env1);
+    }
+
+    #[test]
+    fn missing_or_invalid_existing_plist_falls_back_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = current_uid(dir.path());
+        let refreshed_path = "/opt/homebrew/bin:/usr/bin";
+
+        // Missing file (fresh install)
+        let missing = dir.path().join("missing.plist");
+        let missing_env = merge_plist_environment(
+            read_existing_plist_env(&missing, uid).unwrap(),
+            refreshed_path,
+        );
+        assert_eq!(
+            missing_env,
+            BTreeMap::from([("PATH".to_owned(), refreshed_path.to_owned())])
+        );
+
+        // Corrupt / malformed / binary / non-plist / oversized / XXE payloads
+        let cases: &[(&str, &[u8])] = &[
+            ("empty", b""),
+            ("malformed_xml", b"<plist><dict><key>EnvironmentVariables"),
+            ("invalid_utf8", &[0xff, 0xfe, 0x00, 0x01]),
+            ("binary_plist", b"bplist00\xd1\x01\x02_\x10\x14EnvironmentVariables"),
+            ("wrong_root", b"<?xml version=\"1.0\"?><dict/>"),
+            (
+                "odd_top_dict",
+                b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Label</key></dict></plist>",
+            ),
+            (
+                "non_dict_env",
+                b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>EnvironmentVariables</key><string>bad</string></dict></plist>",
+            ),
+            (
+                "odd_env_dict",
+                b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>EnvironmentVariables</key><dict><key>ONLY_KEY</key></dict></dict></plist>",
+            ),
+            (
+                "xxe_entity",
+                b"<?xml version=\"1.0\"?><!DOCTYPE plist [ <!ENTITY xxe SYSTEM \"file:///etc/passwd\"> ]><plist version=\"1.0\"><dict><key>EnvironmentVariables</key><dict><key>LEAK</key><string>&xxe;</string></dict></dict></plist>",
+            ),
+        ];
+        for (name, payload) in cases {
+            let path = dir.path().join(format!("{name}.plist"));
+            atomic(&path, payload, 0o600).unwrap();
+            let preserved = read_existing_plist_env(&path, uid).unwrap();
+            assert!(
+                preserved.is_empty(),
+                "expected empty preserved env for invalid case `{name}`, got {preserved:?}"
+            );
+            let merged = merge_plist_environment(preserved, refreshed_path);
+            assert_eq!(
+                merged,
+                BTreeMap::from([("PATH".to_owned(), refreshed_path.to_owned())])
+            );
+        }
+
+        // Oversized regular file (> MAX_PLIST_BYTES)
+        let oversized = dir.path().join("oversized.plist");
+        let big = vec![b' '; (MAX_PLIST_BYTES + 1) as usize];
+        atomic(&oversized, &big, 0o600).unwrap();
+        assert!(read_existing_plist_env(&oversized, uid).unwrap().is_empty());
+
+        // Valid plist without EnvironmentVariables key
+        let no_env = dir.path().join("no_env.plist");
+        atomic(
+            &no_env,
+            b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Label</key><string>io.github.wenshiqi0.kite.node</string></dict></plist>",
+            0o600,
+        )
+        .unwrap();
+        assert!(read_existing_plist_env(&no_env, uid).unwrap().is_empty());
+
+        // Partially invalid EnvironmentVariables skips invalid entries and keeps valid ones
+        let partial = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>EnvironmentVariables</key><dict>
+    <key>NON_STRING</key><integer>42</integer>
+    <key>BAD=KEY</key><string>ignored</string>
+    <key></key><string>ignored</string>
+    <key>HAS SPACE</key><string>ignored</string>
+    <key>NESTED_VAL</key><string><inner/></string>
+    <key>KITE_TAILSCALE_SOCKET</key><string>/var/run/tailscaled.socket</string>
+</dict></dict></plist>"#;
+        let parsed = parse_plist_environment(partial).unwrap();
+        assert_eq!(
+            parsed,
+            BTreeMap::from([(
+                "KITE_TAILSCALE_SOCKET".to_owned(),
+                "/var/run/tailscaled.socket".to_owned(),
+            )])
+        );
+    }
+
+    #[test]
+    fn existing_plist_enforces_file_safety_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = current_uid(dir.path());
+        let valid_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>EnvironmentVariables</key><dict><key>KITE_TAILSCALE_SOCKET</key><string>/var/run/tailscaled.socket</string></dict></dict></plist>"#;
+
+        // Symlink to a valid file must be rejected without reading through it.
+        let target = dir.path().join("target.plist");
+        atomic(&target, valid_xml, 0o600).unwrap();
+        let link = dir.path().join("symlink.plist");
+        symlink(&target, &link).unwrap();
+        assert!(matches!(
+            read_existing_plist_env(&link, uid),
+            Err(Error::Config(
+                "existing launch agent plist must be a user-owned regular file"
+            ))
+        ));
+
+        // Dangling symlink must also be rejected.
+        let dangling = dir.path().join("dangling.plist");
+        symlink(dir.path().join("does-not-exist"), &dangling).unwrap();
+        assert!(matches!(
+            read_existing_plist_env(&dangling, uid),
+            Err(Error::Config(
+                "existing launch agent plist must be a user-owned regular file"
+            ))
+        ));
+
+        // Directory at plist path must be rejected.
+        let subdir = dir.path().join("dir.plist");
+        fs::create_dir(&subdir).unwrap();
+        assert!(matches!(
+            read_existing_plist_env(&subdir, uid),
+            Err(Error::Config(
+                "existing launch agent plist must be a user-owned regular file"
+            ))
+        ));
+
+        // Foreign owner UID must be rejected.
+        assert!(matches!(
+            read_existing_plist_env(&target, uid.wrapping_add(1)),
+            Err(Error::Config(
+                "existing launch agent plist must be user-owned"
+            ))
+        ));
+
+        // Group-writable and world-writable files must be rejected.
+        let group_writable = dir.path().join("group_writable.plist");
+        atomic(&group_writable, valid_xml, 0o600).unwrap();
+        fs::set_permissions(&group_writable, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(matches!(
+            read_existing_plist_env(&group_writable, uid),
+            Err(Error::Config(
+                "existing launch agent plist must not be writable by group or others"
+            ))
+        ));
+
+        let world_writable = dir.path().join("world_writable.plist");
+        atomic(&world_writable, valid_xml, 0o600).unwrap();
+        fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(matches!(
+            read_existing_plist_env(&world_writable, uid),
+            Err(Error::Config(
+                "existing launch agent plist must not be writable by group or others"
+            ))
+        ));
+
+        // User-owned 0644 (e.g., operator edited with default umask 0022) is readable.
+        let user_edited = dir.path().join("user_edited.plist");
+        atomic(&user_edited, valid_xml, 0o600).unwrap();
+        fs::set_permissions(&user_edited, fs::Permissions::from_mode(0o644)).unwrap();
+        let preserved = read_existing_plist_env(&user_edited, uid).unwrap();
+        assert_eq!(
+            preserved.get("KITE_TAILSCALE_SOCKET").map(String::as_str),
+            Some("/var/run/tailscaled.socket")
+        );
     }
 }
