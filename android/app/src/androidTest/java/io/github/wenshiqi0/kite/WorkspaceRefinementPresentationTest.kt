@@ -1742,12 +1742,13 @@ class WorkspaceRefinementPresentationTest {
         val context = test.targetContext
         val operation = context.getString(R.string.tool_desktop_click)
         val expandLabel = context.getString(R.string.expand_tool_group, 1)
-        val collapseLabel = context.getString(R.string.collapse_tool_group, 1)
+        val detailsLabel = context.getString(R.string.tool_open_call_details)
         fun toolRow() = find(text = operation) { node ->
             // The group header and the individual call can display the same operation.
             node.text?.toString() == operation &&
-                generateSequence(node) { it.parent }.none { it.contentDescription?.toString() == collapseLabel } &&
-                findActionNode(node, AccessibilityNodeInfo.ACTION_CLICK) != null
+                findActionNode(node, AccessibilityNodeInfo.ACTION_CLICK)?.actionList?.any {
+                    it.id == AccessibilityNodeInfo.ACTION_CLICK && it.label?.toString() == detailsLabel
+                } == true
         }
         fun click(node: AccessibilityNodeInfo?) {
             assertTrue(actionNode(requireNotNull(node), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
@@ -1763,8 +1764,9 @@ class WorkspaceRefinementPresentationTest {
             assertNull(find(text = "MCP Tool"))
             assertNull(find(text = "owned-argument"))
             click(find(description = expandLabel))
-            waitFor("Expanded group exposes an inspectable call") { find(description = collapseLabel) != null && toolRow() != null }
+            waitFor("Expanded group exposes an inspectable call") { toolRow() != null }
             click(toolRow())
+            waitFor("The tool detail is open") { find(text = context.getString(R.string.tool_arguments)) != null }
             waitFor("Original call name, input and error retained") {
                 find(text = tool.name) != null && find(text = "owned-argument") != null && find(text = "owned-error") != null
             }

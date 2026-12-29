@@ -55,6 +55,7 @@ fun ToolGroupCard(
         else -> stringResource(R.string.tool_group_completed) to KiteColors.Success
     }
     val toggle = stringResource(if (expanded) R.string.collapse_tool_group else R.string.expand_tool_group, calls.size)
+    val openCallDetails = stringResource(R.string.tool_open_call_details)
     Surface(
         color = if (executing) KiteColors.RunningSurface else KiteColors.ToolSurface,
         contentColor = KiteColors.Text,
@@ -94,7 +95,13 @@ fun ToolGroupCard(
                     items(group.messages, key = { it.id },contentType={if(it.tool==null)"progress" else "call"}) { message ->
                         val tool = message.tool
                         if (tool == null) MarkdownMessage(message.text, color = KiteColors.Muted, size = 12f, streaming = working && message.id == group.messages.lastOrNull()?.id, onInspect = inspect, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
-                        else Row(Modifier.fillMaxWidth().clickable { inspect(); selectedCall = message.id }.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        else Row(
+                            Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = openCallDetails) {
+                                inspect()
+                                selectedCall = message.id
+                            }.padding(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             ProductIcon(if (tool.computer) Mark.Monitor else Mark.Terminal, if (tool.failed) MaterialTheme.colorScheme.error else KiteColors.Muted, Modifier.size(16.dp))
                             val action = toolActionLabel(tool)
                             val title = tool.summary.takeIf { it.isNotBlank() && it != action }?.let { "$it · $action" } ?: action

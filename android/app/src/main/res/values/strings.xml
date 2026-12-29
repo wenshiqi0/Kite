@@ -289,6 +289,7 @@
     <string name="tool_group_failed">%1$d 次失败</string>
     <string name="expand_tool_group">展开 %1$d 次工具调用</string>
     <string name="collapse_tool_group">收起 %1$d 次工具调用</string>
+    <string name="tool_open_call_details">查看调用详情</string>
     <string name="tool_action_command">运行命令</string>
     <string name="tool_action_script">运行 JavaScript 脚本</string>
     <string name="tool_action_python">运行 Python 脚本</string>
