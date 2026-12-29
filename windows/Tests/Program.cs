@@ -2533,20 +2533,49 @@ using (var doc = JsonDocument.Parse("""
         Check(listRefDoc.UsedReferenceFallback && listRefDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://kite.invalid/list")),
             "S6 list-nested reference definition triggers fallback resolution");
 
-        // B-1: Open streaming line Markdown re-parse NEVER jumps rendered visible text by >1 grapheme!
-        static string RenderVisibleMarkdownText(IncrementalMarkdownResult parsed)
+        // B-1: Open streaming line Markdown re-parse & reference-link retro-expansion NEVER jump rendered visible text by >1 grapheme!
+        static string RenderVisibleMarkdownText(IncrementalMarkdownResult parsed, bool isStreaming)
         {
             var sb = new System.Text.StringBuilder();
             foreach (var b in parsed.StableBlocks.Concat(parsed.TailBlocks))
             {
                 if (b.Kind == MarkdownBlockKind.CodeFence) sb.Append(b.CodeBody);
                 else if (b.Kind == MarkdownBlockKind.ThematicBreak) continue;
-                else foreach (var span in b.Inlines) sb.Append(span.Text);
+                else
+                {
+                    foreach (var span in b.Inlines)
+                    {
+                        if (span.Kind == MarkdownInlineKind.Link)
+                        {
+                            sb.Append(MarkdownLinkPolicy.Classify(span.Text, span.Target, isStreaming).DisplayText);
+                        }
+                        else
+                        {
+                            sb.Append(span.Text);
+                        }
+                    }
+                }
             }
             return sb.ToString().Replace("\r", "", StringComparison.Ordinal).Replace("\n", "", StringComparison.Ordinal);
         }
 
-        string[] openLineCases = ["------xyz", "***xyz", "___xyz", "- - -x", "* * *x", "Title\n---x", "Title\n===x", "```foo```"];
+        string[] openLineCases =
+        [
+            "------xyz",
+            "***xyz",
+            "___xyz",
+            "- - -x",
+            "* * *x",
+            "Title\n---x",
+            "Title\n===x",
+            "```foo```",
+            "# Title ###xy",
+            "[id]: https://example.org xy",
+            "[read][id]\n\n[id]: reads!",
+            "[read][id]\n\n[id]: reads\n",
+            "[read][id] [read][id]\n\n[id]: very-long-relative-target\n",
+            "[read][id]\n\n[id]: https://example.org xy\n",
+        ];
         foreach (string sample in openLineCases)
         {
             var streamMd = new IncrementalMarkdownEngine();
@@ -2556,7 +2585,7 @@ using (var doc = JsonDocument.Parse("""
             {
                 string prefix = sample[..len];
                 prevRes = streamMd.Parse(prefix, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: sample, previousResult: prevRes);
-                string vis = RenderVisibleMarkdownText(prevRes);
+                string vis = RenderVisibleMarkdownText(prevRes, isStreaming: true);
                 int delta = vis.Length - prevVisLen;
                 Check(delta <= 1, $"B-1 open-line streaming '{sample}' at len={len} ('{prefix}') jumped visible text by +{delta} ('{vis}')");
                 prevVisLen = vis.Length;
@@ -2569,12 +2598,20 @@ using (var doc = JsonDocument.Parse("""
             {
                 string prefix = sample[..len];
                 chunkPrev = chunkMd.Parse(prefix, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: prefix, previousResult: chunkPrev);
-                string vis = RenderVisibleMarkdownText(chunkPrev);
+                string vis = RenderVisibleMarkdownText(chunkPrev, isStreaming: true);
                 int delta = vis.Length - chunkPrevLen;
                 Check(delta <= 1, $"B-1 chunked streaming '{sample}' at len={len} jumped visible text by +{delta} ('{vis}')");
                 chunkPrevLen = vis.Length;
             }
         }
+        // Finalized non-HTTP reference link still surfaces N-1 readable fallback after streaming finishes!
+        var streamRetroRef = md.Parse("[read][id]\n\n[id]: reads\n", isStreaming: true, configKey: "assistant", fullAuthoritativeSource: "[read][id]\n\n[id]: reads\n");
+        Check(streamRetroRef.HasTemporaryStreamingTransform && RenderVisibleMarkdownText(streamRetroRef, isStreaming: true) == "read",
+            "B-1 active streaming keeps non-HTTP ref link label stable ('read') without retro-expanding");
+        var finalRetroRef = md.Parse("[read][id]\n\n[id]: reads\n", isStreaming: false, configKey: "assistant", previousResult: streamRetroRef);
+        Check(RenderVisibleMarkdownText(finalRetroRef, isStreaming: false) == "read (reads)",
+            "B-1/N-1 finalized non-HTTP ref link expands readable fallback ('read (reads)') cleanly");
+
         // Finalized thematic break (streaming=false) still renders as ThematicBreak immediately (and streaming->finalized re-parses when deferred!).
         var streamDash = md.Parse("------", isStreaming: true, configKey: "assistant", fullAuthoritativeSource: "------");
         Check(streamDash.HasTemporaryStreamingTransform && streamDash.TailBlocks[0].Kind == MarkdownBlockKind.Paragraph,
@@ -2583,7 +2620,7 @@ using (var doc = JsonDocument.Parse("""
         Check(finalDash.StableBlocks.Count == 1 && finalDash.StableBlocks[0].Kind == MarkdownBlockKind.ThematicBreak,
             "B-1 finalized '------' resolves to ThematicBreak cleanly without promoting temporary streaming Paragraph");
 
-        // B-6: Reference-definition scanner respects CommonMark container hierarchy (blockquote exit, list exit, reverse false-closer)!
+        // B-6: Reference-definition scanner & SplitTopLevelRawBlocks share unified container-stack hierarchy!
         var bqExitDoc = md.Parse("[read][id]\n\n> ```\n> code\n\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
         Check(bqExitDoc.UsedReferenceFallback
             && bqExitDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Text == "read" && i.Target == "https://example.org")),
@@ -2602,6 +2639,27 @@ using (var doc = JsonDocument.Parse("""
             && listExitDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Text == "read" && i.Target == "https://example.org")),
             "B-6 list-owned fence exits on unindented line so trailing [id] resolves as reference definition");
 
+        var listContFenceDoc = md.Parse("[read][id]\n\n- item\n  ~~~\n  code\n[id]: https://example.org\n正文", isStreaming: false, configKey: "assistant");
+        Check(listContFenceDoc.UsedReferenceFallback
+            && listContFenceDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Text == "read" && i.Target == "https://example.org"))
+            && listContFenceDoc.StableBlocks.All(b => b.Kind != MarkdownBlockKind.CodeFence)
+            && listContFenceDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.Paragraph && RenderVisibleMarkdownText(listContFenceDoc, false).Contains("正文", StringComparison.Ordinal)),
+            "B-6 list-continuation indented fence exits on unindented [id] without swallowing [id] or body '正文' into a top-level code fence");
+
+        var listContBlankFenceDoc = md.Parse("[read][id]\n\n- item\n\n  ~~~\n  code\n[id]: https://example.org\n正文", isStreaming: false, configKey: "assistant");
+        Check(listContBlankFenceDoc.UsedReferenceFallback
+            && listContBlankFenceDoc.StableBlocks.All(b => b.Kind != MarkdownBlockKind.CodeFence)
+            && RenderVisibleMarkdownText(listContBlankFenceDoc, false).Contains("正文", StringComparison.Ordinal),
+            "B-6 list-continuation indented fence after blank line stays owned by list item and preserves trailing body");
+
+        var listContNoRefDoc = md.Parse("- item\n  ~~~\n  code\n正文", isStreaming: false, configKey: "assistant");
+        Check(!listContNoRefDoc.UsedReferenceFallback
+            && listContNoRefDoc.StableBlocks.Count == 2
+            && listContNoRefDoc.StableBlocks[0].Kind == MarkdownBlockKind.ListItem
+            && listContNoRefDoc.StableBlocks[1].Kind == MarkdownBlockKind.Paragraph
+            && RenderVisibleMarkdownText(listContNoRefDoc, false).Contains("正文", StringComparison.Ordinal),
+            "B-6 list-continuation indented fence without ref-defs keeps fence inside ListItem and preserves body as Paragraph");
+
         var listIndentedInsideFenceDoc = md.Parse("- ```\n  code\n\n  [fake]: https://example.org\n  ```", isStreaming: false, configKey: "assistant");
         Check(!listIndentedInsideFenceDoc.UsedReferenceFallback,
             "B-6 indented [fake] after blank line inside list-owned fence stays inside fence");
@@ -2616,6 +2674,51 @@ using (var doc = JsonDocument.Parse("""
             && bqImmediateExitDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org")),
             "B-6 blockquote exit without blank line closes fence and resolves trailing [id]");
 
+        // B-7: Strict CommonMark §4.7 link-reference-definition parsing NEVER drops subsequent ordinary body lines!
+        string b7NoBlank = "[id]: https://example.org\n这行必须保留";
+        var b7Final = md.Parse(b7NoBlank, isStreaming: false, configKey: "assistant");
+        Check(b7Final.UsedReferenceFallback && RenderVisibleMarkdownText(b7Final, isStreaming: false) == "这行必须保留",
+            $"B-7 finalized ref-def followed immediately by body line preserves '这行必须保留' (got '{RenderVisibleMarkdownText(b7Final, false)}')");
+        var b7Streaming = md.Parse(b7NoBlank, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: b7NoBlank);
+        Check(RenderVisibleMarkdownText(b7Streaming, isStreaming: true) == "这行必须保留",
+            $"B-7 streaming ref-def followed immediately by body line preserves '这行必须保留' (got '{RenderVisibleMarkdownText(b7Streaming, true)}')");
+
+        var b7MultiDest = md.Parse("[read][id]\n\n[id]:\n  https://example.org\n这行必须保留", isStreaming: false, configKey: "assistant");
+        Check(b7MultiDest.UsedReferenceFallback
+            && b7MultiDest.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && RenderVisibleMarkdownText(b7MultiDest, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 two-line label+destination ref-def consumes only lines 1-2 and preserves line 3 body");
+
+        var b7ValidTitle = md.Parse("[read][id]\n\n[id]: https://example.org\n\"My Title\"\n这行必须保留", isStreaming: false, configKey: "assistant");
+        Check(b7ValidTitle.UsedReferenceFallback
+            && b7ValidTitle.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && !RenderVisibleMarkdownText(b7ValidTitle, false).Contains("My Title", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7ValidTitle, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 valid full-line delimited title is consumed while subsequent body line stays intact");
+
+        var b7TrailingAfterTitle = md.Parse("[read][id]\n\n[id]: https://example.org\n\"Not a title\" extra\n这行必须保留", isStreaming: false, configKey: "assistant");
+        Check(b7TrailingAfterTitle.UsedReferenceFallback
+            && RenderVisibleMarkdownText(b7TrailingAfterTitle, false).Contains("\"Not a title\" extra", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7TrailingAfterTitle, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 next line with trailing text after quotes is NOT consumed as title and stays intact");
+
+        var b7InvalidSameLineJunk = md.Parse("[read][id]\n\n[id]: https://example.org xy", isStreaming: false, configKey: "assistant");
+        Check(!b7InvalidSameLineJunk.UsedReferenceFallback
+            && RenderVisibleMarkdownText(b7InvalidSameLineJunk, false).Contains("[id]: https://example.org xy", StringComparison.Ordinal),
+            "B-7 CommonMark §4.7 rejects invalid trailing text on destination line ([id]: url xy)");
+
+        var b7ConsecutiveRefs = md.Parse("[a][1] [b][2]\n\n[1]: https://a.invalid\n[2]: https://b.invalid\n这行必须保留", isStreaming: false, configKey: "assistant");
+        Check(b7ConsecutiveRefs.UsedReferenceFallback
+            && b7ConsecutiveRefs.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://a.invalid"))
+            && b7ConsecutiveRefs.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://b.invalid"))
+            && RenderVisibleMarkdownText(b7ConsecutiveRefs, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 consecutive ref-defs without blank lines resolve both links and preserve trailing body line");
+
+        var b7CannotInterruptPara = md.Parse("First paragraph line\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(!b7CannotInterruptPara.UsedReferenceFallback
+            && RenderVisibleMarkdownText(b7CannotInterruptPara, false).Contains("[id]: https://example.org", StringComparison.Ordinal),
+            "B-7 CommonMark §4.7 ref-def cannot interrupt an active paragraph");
+
         // N-1: Safe Markdown link policy allows http/https clickable URIs and neutralizes non-allowed schemes cleanly
         var httpsLink = MarkdownLinkPolicy.Classify("Kite Spec", "https://kite.invalid/spec");
         Check(httpsLink.SafeHttpUri == "https://kite.invalid/spec" && httpsLink.DisplayText == "Kite Spec", "N-1 https link allowed");
@@ -2623,6 +2726,8 @@ using (var doc = JsonDocument.Parse("""
         Check(httpLink.SafeHttpUri == "http://localhost:8080/docs" && httpLink.DisplayText == "Local", "N-1 http link allowed");
         var jsLink = MarkdownLinkPolicy.Classify("Click", "javascript:alert(1)");
         Check(jsLink.SafeHttpUri is null && jsLink.DisplayText == "Click (javascript:alert(1))", "N-1 javascript: link blocked with readable target fallback");
+        var jsStreamingLink = MarkdownLinkPolicy.Classify("Click", "javascript:alert(1)", isStreaming: true);
+        Check(jsStreamingLink.SafeHttpUri is null && jsStreamingLink.DisplayText == "Click", "N-1/B-1 streaming non-HTTP link keeps label length stable");
         var fileLink = MarkdownLinkPolicy.Classify("Secret", "file:///C:/Windows/win.ini");
         Check(fileLink.SafeHttpUri is null && fileLink.DisplayText == "Secret (file:///C:/Windows/win.ini)", "N-1 file: link blocked with readable target fallback");
         var relLink = MarkdownLinkPolicy.Classify("Guide", "docs/spec.md");

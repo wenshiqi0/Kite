@@ -1864,6 +1864,242 @@ enum ChatMarkdownBlockSplitter {
 
     // MARK: - Link Reference Definitions & Multi-Line HTML Blocks
 
+    struct LinkReferenceDefinitionMatch: Equatable {
+        let startLineIdx: Int
+        let destEndLineIdx: Int
+        let titleStartLineIdx: Int?
+        let titleStartIndex: String.Index?
+        let endLineIdx: Int
+    }
+
+    private static func isASCIIPunctuation(_ byte: UInt8) -> Bool {
+        (byte >= 0x21 && byte <= 0x2F)
+            || (byte >= 0x3A && byte <= 0x40)
+            || (byte >= 0x5B && byte <= 0x60)
+            || (byte >= 0x7B && byte <= 0x7E)
+    }
+
+    /// Strict CommonMark §4.7 link reference definition parser over lines `startLineIdx...endLineIdx`
+    /// belonging to the same open paragraph and container chain.
+    /// Handles single-line and multi-line labels (`<= 999` chars, non-whitespace content, backslash escapes),
+    /// `<...>` and balanced-parenthesis bare destinations (same line or next line), and optional
+    /// `"..."`, `'...'`, or `(...)` titles (same line, next line, or multi-line with strict EOL check).
+    static func matchLinkReferenceDefinition(
+        in utf8: String.UTF8View,
+        lines: [MarkdownLineRecord],
+        lineResults: [MarkdownContainerScanner.LineResult],
+        startLineIdx: Int,
+        endLineIdx: Int
+    ) -> LinkReferenceDefinitionMatch? {
+        guard startLineIdx <= endLineIdx,
+              lineResults[startLineIdx].kind == .paragraph,
+              lineResults[startLineIdx].innerIndent <= 3 else {
+            return nil
+        }
+
+        var lineIdx = startLineIdx
+        var cursor = lineResults[lineIdx].innerStart
+        var lineEnd = lines[lineIdx].contentEnd
+        guard cursor < lineEnd, utf8[cursor] == 0x5B else { return nil } // '['
+        cursor = utf8.index(after: cursor)
+
+        // 1. Link label (`[...]`, up to 999 characters, at least 1 non-whitespace character, no unescaped `[`/`]`).
+        var labelChars = 0
+        var hasNonWhitespace = false
+        var labelClosed = false
+        while true {
+            if cursor >= lineEnd {
+                lineIdx += 1
+                guard lineIdx <= endLineIdx, lineResults[lineIdx].kind == .paragraph else { return nil }
+                cursor = lineResults[lineIdx].innerStart
+                lineEnd = lines[lineIdx].contentEnd
+                labelChars += 1
+                if labelChars > 999 { return nil }
+                continue
+            }
+            let b = utf8[cursor]
+            if b == 0x5C { // '\'
+                let next = utf8.index(after: cursor)
+                if next < lineEnd && isASCIIPunctuation(utf8[next]) {
+                    cursor = utf8.index(after: next)
+                    labelChars += 2
+                    hasNonWhitespace = true
+                } else {
+                    cursor = next
+                    labelChars += 1
+                    hasNonWhitespace = true
+                }
+                if labelChars > 999 { return nil }
+                continue
+            }
+            if b == 0x5B { return nil } // unescaped '[' forbidden in label
+            if b == 0x5D { // ']'
+                cursor = utf8.index(after: cursor)
+                labelClosed = true
+                break
+            }
+            if b != 0x20 && b != 0x09 {
+                hasNonWhitespace = true
+            }
+            labelChars += 1
+            if labelChars > 999 { return nil }
+            cursor = utf8.index(after: cursor)
+        }
+        guard labelClosed, hasNonWhitespace, cursor < lineEnd, utf8[cursor] == 0x3A else { return nil } // ':'
+        cursor = utf8.index(after: cursor)
+
+        // 2. Optional spaces/tabs + at most 1 line ending before link destination.
+        while cursor < lineEnd && (utf8[cursor] == 0x20 || utf8[cursor] == 0x09) {
+            cursor = utf8.index(after: cursor)
+        }
+        if cursor >= lineEnd {
+            lineIdx += 1
+            guard lineIdx <= endLineIdx, lineResults[lineIdx].kind == .paragraph else { return nil }
+            cursor = lineResults[lineIdx].innerStart
+            lineEnd = lines[lineIdx].contentEnd
+            guard cursor < lineEnd else { return nil }
+        }
+
+        // 3. Link destination (`<...>` or balanced-paren bare destination on a single line).
+        if utf8[cursor] == 0x3C { // '<'
+            cursor = utf8.index(after: cursor)
+            var closed = false
+            while cursor < lineEnd {
+                let b = utf8[cursor]
+                if b == 0x3E { // '>'
+                    cursor = utf8.index(after: cursor)
+                    closed = true
+                    break
+                }
+                if b == 0x3C { return nil }
+                if b == 0x5C {
+                    let next = utf8.index(after: cursor)
+                    if next < lineEnd && isASCIIPunctuation(utf8[next]) {
+                        cursor = utf8.index(after: next)
+                        continue
+                    }
+                }
+                cursor = utf8.index(after: cursor)
+            }
+            guard closed else { return nil }
+        } else {
+            let destStart = cursor
+            var parenDepth = 0
+            while cursor < lineEnd {
+                let b = utf8[cursor]
+                if b <= 0x20 || b == 0x7F { break }
+                if b == 0x5C {
+                    let next = utf8.index(after: cursor)
+                    if next < lineEnd && isASCIIPunctuation(utf8[next]) {
+                        cursor = utf8.index(after: next)
+                        continue
+                    }
+                } else if b == 0x28 { // '('
+                    parenDepth += 1
+                    if parenDepth > 32 { return nil }
+                } else if b == 0x29 { // ')'
+                    if parenDepth == 0 { return nil }
+                    parenDepth -= 1
+                }
+                cursor = utf8.index(after: cursor)
+            }
+            guard cursor > destStart, parenDepth == 0 else { return nil }
+        }
+        let destEndLineIdx = lineIdx
+
+        // 4. Whitespace after destination; record whether the definition is already valid without a title.
+        let afterDestCursor = cursor
+        while cursor < lineEnd && (utf8[cursor] == 0x20 || utf8[cursor] == 0x09) {
+            cursor = utf8.index(after: cursor)
+        }
+        let hadSpaceAfterDest = cursor > afterDestCursor
+        let canEndWithoutTitle = (cursor == lineEnd)
+
+        // 5. Try optional link title (must be preceded by whitespace on same line or by a single line break).
+        var titleCandidateLineIdx: Int?
+        var titleCandidateCursor: String.Index?
+        if cursor < lineEnd {
+            if hadSpaceAfterDest {
+                titleCandidateLineIdx = lineIdx
+                titleCandidateCursor = cursor
+            }
+        } else if lineIdx + 1 <= endLineIdx, lineResults[lineIdx + 1].kind == .paragraph {
+            let nextStart = lineResults[lineIdx + 1].innerStart
+            if nextStart < lines[lineIdx + 1].contentEnd {
+                titleCandidateLineIdx = lineIdx + 1
+                titleCandidateCursor = nextStart
+            }
+        }
+
+        if let tStartLine = titleCandidateLineIdx, let tStartCursor = titleCandidateCursor {
+            let opener = utf8[tStartCursor]
+            let closer: UInt8?
+            switch opener {
+            case 0x22: closer = 0x22 // '"'
+            case 0x27: closer = 0x27 // '\''
+            case 0x28: closer = 0x29 // '(' -> ')'
+            default: closer = nil
+            }
+            if let closer {
+                var tLine = tStartLine
+                var tCursor = utf8.index(after: tStartCursor)
+                var tLineEnd = lines[tLine].contentEnd
+                var titleValid = false
+                while true {
+                    if tCursor >= tLineEnd {
+                        tLine += 1
+                        guard tLine <= endLineIdx, lineResults[tLine].kind == .paragraph else { break }
+                        tCursor = lineResults[tLine].innerStart
+                        tLineEnd = lines[tLine].contentEnd
+                        continue
+                    }
+                    let b = utf8[tCursor]
+                    if b == 0x5C {
+                        let next = utf8.index(after: tCursor)
+                        if next < tLineEnd && isASCIIPunctuation(utf8[next]) {
+                            tCursor = utf8.index(after: next)
+                            continue
+                        }
+                    } else if b == closer {
+                        tCursor = utf8.index(after: tCursor)
+                        // After closing delimiter, only optional spaces/tabs may appear on the line.
+                        while tCursor < tLineEnd && (utf8[tCursor] == 0x20 || utf8[tCursor] == 0x09) {
+                            tCursor = utf8.index(after: tCursor)
+                        }
+                        if tCursor == tLineEnd {
+                            titleValid = true
+                        }
+                        break
+                    } else if opener == 0x28 && b == 0x28 {
+                        // CommonMark §4.7: unescaped '(' is forbidden inside parenthesized title.
+                        break
+                    }
+                    tCursor = utf8.index(after: tCursor)
+                }
+                if titleValid {
+                    return LinkReferenceDefinitionMatch(
+                        startLineIdx: startLineIdx,
+                        destEndLineIdx: destEndLineIdx,
+                        titleStartLineIdx: tStartLine,
+                        titleStartIndex: tStartCursor,
+                        endLineIdx: tLine
+                    )
+                }
+            }
+        }
+
+        if canEndWithoutTitle {
+            return LinkReferenceDefinitionMatch(
+                startLineIdx: startLineIdx,
+                destEndLineIdx: destEndLineIdx,
+                titleStartLineIdx: nil,
+                titleStartIndex: nil,
+                endLineIdx: destEndLineIdx
+            )
+        }
+        return nil
+    }
+
     /// Scans all lines outside fenced/indented code blocks (including inside nested blockquotes
     /// and lists) for link/footnote reference definitions (`[label]: ...`, `[^id]: ...`, or
     /// multiline `[multi\nline]: ...`) using the shared `MarkdownContainerScanner`.

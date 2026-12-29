@@ -848,47 +848,134 @@ func streamingOpenLineTransform(in source: String) -> StreamingOpenLineTransform
         return nil
     }
     let utf8 = source.utf8
-    // O(last line) fast reject: only lines containing CommonMark block-syntax markers can trigger
-    // an unstable open-line transform.
-    var lineStart = utf8.endIndex
-    var hasCandidateByte = false
-    while lineStart > utf8.startIndex {
-        let prev = utf8.index(before: lineStart)
+    // Sound O(trailing open paragraph) fast reject covering ALL 8 CommonMark/GFM open-line classes:
+    // 1. Fence opener/closer (` ``` ` / `~~~` on last line)
+    // 2. Thematic break (`-`/`*`/`_` as last non-space byte)
+    // 3. Setext underline (`-`/`=` as last non-space byte)
+    // 4. ATX heading empty opener OR trailing closing `#` (`#` anywhere on last line)
+    // 5. Empty list marker (`-`/`*`/`+`, or digit + `.`/`)` as last non-space byte)
+    // 6. GFM table delimiter (`-`, `:`, or `|` as last non-space byte)
+    // 7. Link reference definition (`]:` anywhere in the trailing open paragraph since the last blank line)
+    var hasCandidate = false
+    var scan = utf8.endIndex
+    var lastNonSpaceByte: UInt8?
+    var prevBeforeLastNonSpace: UInt8?
+    var backtickRun = 0
+    var tildeRun = 0
+    var prevByte: UInt8 = 0
+    while scan > utf8.startIndex {
+        let prev = utf8.index(before: scan)
         let b = utf8[prev]
         if b == 0x0A || b == 0x0D { break }
-        if b == 0x60 || b == 0x7E || b == 0x2D || b == 0x2A || b == 0x5F
-            || b == 0x3D || b == 0x23 || b == 0x2B || b == 0x2E || b == 0x29 {
-            hasCandidateByte = true
+        if lastNonSpaceByte == nil {
+            if b != 0x20 && b != 0x09 {
+                lastNonSpaceByte = b
+            }
+        } else if prevBeforeLastNonSpace == nil {
+            prevBeforeLastNonSpace = b
         }
-        lineStart = prev
+        if b == 0x23 { // '#'
+            hasCandidate = true
+        } else if b == 0x60 {
+            backtickRun += 1
+            tildeRun = 0
+            if backtickRun >= 3 { hasCandidate = true }
+        } else if b == 0x7E {
+            tildeRun += 1
+            backtickRun = 0
+            if tildeRun >= 3 { hasCandidate = true }
+        } else {
+            backtickRun = 0
+            tildeRun = 0
+        }
+        if b == 0x5D && prevByte == 0x3A { // "]:"
+            hasCandidate = true
+        }
+        prevByte = b
+        scan = prev
     }
-    guard hasCandidateByte else { return nil }
+    if !hasCandidate, let lastNonSpace = lastNonSpaceByte {
+        switch lastNonSpace {
+        case 0x2D, 0x3D, 0x2A, 0x5F, 0x2B, 0x7C, 0x3A: // '-', '=', '*', '_', '+', '|', ':'
+            hasCandidate = true
+        case 0x2E, 0x29: // '.', ')' preceded by digit (`1.`, `1)`)
+            if let before = prevBeforeLastNonSpace, before >= 0x30 && before <= 0x39 {
+                hasCandidate = true
+            }
+        default:
+            break
+        }
+    }
+    if !hasCandidate && scan > utf8.startIndex {
+        // Scan earlier lines of the trailing open paragraph (stopping at the first blank line)
+        // for `]:` to catch multi-line link reference definitions (`[id]:\nfoo`, `[id]: url\n"t"`).
+        var lineHasNonBlankContent = false
+        var pPrevByte: UInt8 = 0
+        var pScan = scan
+        while pScan > utf8.startIndex {
+            let prev = utf8.index(before: pScan)
+            let b = utf8[prev]
+            if b == 0x0A {
+                if !lineHasNonBlankContent && pScan != scan {
+                    break
+                }
+                lineHasNonBlankContent = false
+                pPrevByte = 0
+            } else if b == 0x0D {
+                pPrevByte = 0
+            } else {
+                if b != 0x20 && b != 0x09 && b != 0x3E {
+                    lineHasNonBlankContent = true
+                }
+                if b == 0x5D && pPrevByte == 0x3A { // "]:"
+                    hasCandidate = true
+                    break
+                }
+                pPrevByte = b
+            }
+            pScan = prev
+        }
+    }
+    guard hasCandidate else { return nil }
 
     let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
     guard let lastLine = lines.last, !lastLine.hasNewline else { return nil }
 
     var scanner = MarkdownContainerScanner()
+    var lineResults: [MarkdownContainerScanner.LineResult] = []
+    lineResults.reserveCapacity(lines.count)
+    var lineContainers: [[MarkdownContainerScanner.Container]] = []
+    lineContainers.reserveCapacity(lines.count)
     var prevContainerCount = 0
-    var lastResult: MarkdownContainerScanner.LineResult?
+    var tableStartLineIdx: Int?
     for idx in lines.indices {
         if idx == lines.count - 1 {
             prevContainerCount = scanner.containers.count
         }
+        let wasInTable = scanner.inTable
         let line = lines[idx]
         let nextRange = (idx + 1 < lines.count) ? lines[idx + 1].contentRange : nil
-        lastResult = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
+        let res = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
+        if !wasInTable && scanner.inTable {
+            tableStartLineIdx = idx
+        } else if !scanner.inTable {
+            tableStartLineIdx = nil
+        }
+        lineResults.append(res)
+        lineContainers.append(scanner.containers)
     }
-    guard let result = lastResult else { return nil }
+    let lastIdx = lines.count - 1
+    let result = lineResults[lastIdx]
 
     switch result.kind {
     case .fenceCloser:
-        // Inside an open fenced code block, keep unterminated closing-fence candidates open as code
-        // so ordinary code lines like ```` ```x ```` advance strictly 1 rendered char per frame.
+        // 1. Inside an open fenced code block, keep unterminated closing-fence candidates open as code
+        //    so ordinary code lines like ```` ```x ```` advance strictly 1 rendered char per frame.
         return .appendCodeSentinel("\u{E000}")
 
     case .fenceOpener:
-        // Outside an open fence, an unterminated opening fence (```` ``` ````, ```` ```foo ````, `~~~`)
-        // hides all characters as an empty code block and would burst if it turns into ```` ```foo`bar ````.
+        // 2. Outside an open fence, an unterminated opening fence (```` ``` ````, ```` ```foo ````, `~~~`)
+        //    hides all characters as an empty code block and would burst if it turns into ```` ```foo`bar ````.
         let marker = utf8[result.innerStart]
         var indices: [String.Index] = []
         var cursor = result.innerStart
@@ -899,19 +986,19 @@ func streamingOpenLineTransform(in source: String) -> StreamingOpenLineTransform
         return indices.isEmpty ? nil : .escapeIndices(indices)
 
     case .thematicBreak:
-        // Unterminated `---`, `***`, `___`, `------`, `- - -`, `* * *`: neutralize so `------xyz`,
-        // `***xyz`, `___xyz`, `- - -x`, `* * *x` advance strictly +1 char/frame without hiding as HR.
+        // 3. Unterminated `---`, `***`, `___`, `------`, `- - -`, `* * *`: neutralize so `------xyz`,
+        //    `***xyz`, `___xyz`, `- - -x`, `* * *x` advance strictly +1 char/frame without hiding as HR.
         let marker = utf8[result.innerStart]
         let nextAfterFirst = utf8.index(after: result.innerStart)
         let spacedListLike = (marker == 0x2D || marker == 0x2A)
             && nextAfterFirst < lastLine.contentEnd
             && (utf8[nextAfterFirst] == 0x20 || utf8[nextAfterFirst] == 0x09)
         if spacedListLike {
-            var scan = lastLine.contentEnd
-            while scan > result.innerStart {
-                scan = utf8.index(before: scan)
-                if utf8[scan] == marker {
-                    return .escapeIndices([scan])
+            var back = lastLine.contentEnd
+            while back > result.innerStart {
+                back = utf8.index(before: back)
+                if utf8[back] == marker {
+                    return .escapeIndices([back])
                 }
             }
         }
@@ -920,44 +1007,149 @@ func streamingOpenLineTransform(in source: String) -> StreamingOpenLineTransform
     case .heading:
         let firstByte = utf8[result.innerStart]
         if firstByte == 0x2D || firstByte == 0x3D {
-            // Unterminated Setext heading underline (`Title\n---`, `Title\n===`): keep as literal text
-            // until `\n` confirms Setext so `Title\n---x` / `Title\n===x` never bursts!
+            // 4. Unterminated Setext heading underline (`Title\n---`, `Title\n===`): keep as literal text
+            //    until `\n` confirms Setext so `Title\n---x` / `Title\n===x` never bursts!
             return .escapeIndices([result.innerStart])
         }
         if firstByte == 0x23 {
-            // Empty ATX heading (`#`, `##`, `###`, `###   `): keep as literal text until content or `\n`
-            // arrives so `###x` never jumps +4 chars!
-            var cursor = result.innerStart
-            while cursor < lastLine.contentEnd, utf8[cursor] == 0x23 {
-                cursor = utf8.index(after: cursor)
+            // 5. ATX heading:
+            //    (a) Empty ATX opener (`#`, `###`, `###   `): escape leading `#` so `###x` never jumps!
+            //    (b) Trailing optional closing `#` sequence (`# Title ###`, `# Title #   `, `# #`, `### ###`):
+            //        CommonMark §4.2 strips a trailing `#` run preceded by space/tab, which would burst
+            //        when `x` arrives (`# Title ###xy`); escape the first `#` of that closing sequence!
+            var hashEnd = result.innerStart
+            while hashEnd < lastLine.contentEnd, utf8[hashEnd] == 0x23 {
+                hashEnd = utf8.index(after: hashEnd)
             }
-            var onlyWhitespaceAfter = true
-            while cursor < lastLine.contentEnd {
-                let b = utf8[cursor]
-                if b != 0x20 && b != 0x09 {
-                    onlyWhitespaceAfter = false
+            var afterWs = hashEnd
+            while afterWs < lastLine.contentEnd, utf8[afterWs] == 0x20 || utf8[afterWs] == 0x09 {
+                afterWs = utf8.index(after: afterWs)
+            }
+            if afterWs == lastLine.contentEnd {
+                return .escapeIndices([result.innerStart])
+            }
+            var trimEnd = lastLine.contentEnd
+            while trimEnd > hashEnd {
+                let prev = utf8.index(before: trimEnd)
+                let b = utf8[prev]
+                if b == 0x20 || b == 0x09 {
+                    trimEnd = prev
+                } else {
                     break
                 }
-                cursor = utf8.index(after: cursor)
             }
-            return onlyWhitespaceAfter ? .escapeIndices([result.innerStart]) : nil
+            var closeHashStart = trimEnd
+            while closeHashStart > hashEnd {
+                let prev = utf8.index(before: closeHashStart)
+                if utf8[prev] == 0x23 {
+                    closeHashStart = prev
+                } else {
+                    break
+                }
+            }
+            if closeHashStart < trimEnd && closeHashStart > hashEnd {
+                let beforeClose = utf8[utf8.index(before: closeHashStart)]
+                if beforeClose == 0x20 || beforeClose == 0x09 {
+                    return .escapeIndices([closeHashStart])
+                }
+            }
         }
         return nil
 
     case .blank:
-        // Newly opened empty list marker at EOF (`-`, `*`, `+`, `1.`, `1)` with no content yet):
-        // keep as literal text so `-x`, `*x`, `1.x`, `1)x` advance strictly +1 char/frame!
+        // 6. Newly opened empty list marker at EOF (`-`, `*`, `+`, `1.`, `1)` with no content yet):
+        //    keep as literal text so `-x`, `*x`, `1.x`, `1)x` advance strictly +1 char/frame!
         guard scanner.containers.count > prevContainerCount,
               case .listItem = scanner.containers.last else {
             return nil
         }
-        var scan = lastLine.contentEnd
-        while scan > lastLine.start {
-            scan = utf8.index(before: scan)
-            let b = utf8[scan]
+        var back = lastLine.contentEnd
+        while back > lastLine.start {
+            back = utf8.index(before: back)
+            let b = utf8[back]
             if b != 0x20 && b != 0x09 {
-                return .escapeIndices([scan])
+                return .escapeIndices([back])
             }
+        }
+        return nil
+
+    case .tableRow:
+        // 7a. Unconfirmed GFM table delimiter row (`| a | b |\n| --- | ---` before `\n`):
+        //     neutralize the first `-` so `| --- | ---x` advances strictly +1 char/frame without bursting!
+        guard tableStartLineIdx == lastIdx - 1 else { return nil }
+        var cursor = result.innerStart
+        while cursor < lastLine.contentEnd {
+            if utf8[cursor] == 0x2D {
+                return .escapeIndices([cursor])
+            }
+            cursor = utf8.index(after: cursor)
+        }
+        return nil
+
+    case .paragraph:
+        // 7b. Paragraph-interrupting unconfirmed GFM table delimiter row in Apple `cmark-gfm`
+        //     (e.g. `Hello\n| a | b |\n| --- | ---` before `\n`).
+        if lastIdx >= 1,
+           result.innerIndent <= 3,
+           !result.isLazyContinuation,
+           lineContainers[lastIdx - 1] == lineContainers[lastIdx],
+           lineResults[lastIdx - 1].kind == .paragraph,
+           lineResults[lastIdx - 1].innerIndent <= 3,
+           let headerCols = ChatMarkdownBlockSplitter.tableHeaderCellCountAtContent(
+               in: utf8,
+               contentStart: lineResults[lastIdx - 1].innerStart,
+               upperBound: lines[lastIdx - 1].contentEnd
+           ),
+           let delimCols = ChatMarkdownBlockSplitter.tableDelimiterCellCountAtContent(
+               in: utf8,
+               contentStart: result.innerStart,
+               upperBound: lastLine.contentEnd
+           ),
+           headerCols == delimCols {
+            var cursor = result.innerStart
+            while cursor < lastLine.contentEnd {
+                if utf8[cursor] == 0x2D {
+                    return .escapeIndices([cursor])
+                }
+                cursor = utf8.index(after: cursor)
+            }
+        }
+
+        // 8. Unconfirmed CommonMark §4.7 link reference definition ending on the open last line
+        //    (single-line `[id]: https://example.org`, angle `<...>`, title `"t"`, multi-line label,
+        //    2-line destination `[id]:\nhttps://example.org`, or next-line/multi-line title `"title"`).
+        //    Neutralizes `[` (or the next-line title opener `"`, `'`, `(`) until `\n` or finalization so
+        //    `[id]: https://example.org xy` never hides and bursts +N characters!
+        var paraStart = lastIdx
+        while paraStart > 0 {
+            if lineResults[paraStart].containerChanged { break }
+            let prevIdx = paraStart - 1
+            guard lineResults[prevIdx].kind == .paragraph,
+                  lineContainers[prevIdx] == lineContainers[lastIdx] else {
+                break
+            }
+            paraStart = prevIdx
+        }
+        var cur = paraStart
+        while cur <= lastIdx {
+            guard let match = ChatMarkdownBlockSplitter.matchLinkReferenceDefinition(
+                in: utf8,
+                lines: lines,
+                lineResults: lineResults,
+                startLineIdx: cur,
+                endLineIdx: lastIdx
+            ) else {
+                break
+            }
+            if match.endLineIdx == lastIdx {
+                if let titleLine = match.titleStartLineIdx,
+                   let titleIdx = match.titleStartIndex,
+                   titleLine > match.destEndLineIdx {
+                    return .escapeIndices([titleIdx])
+                }
+                return .escapeIndices([lineResults[match.startLineIdx].innerStart])
+            }
+            cur = match.endLineIdx + 1
         }
         return nil
 

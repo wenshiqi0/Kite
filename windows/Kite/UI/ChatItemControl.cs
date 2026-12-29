@@ -1013,6 +1013,7 @@ public sealed class ChatItemControl : ContentControl
             return;
         }
 
+        bool wasStreaming = host.LastRenderedStreaming;
         host.LastRenderedSource = text;
         host.LastRenderedStreaming = isStreaming;
 
@@ -1020,7 +1021,7 @@ public sealed class ChatItemControl : ContentControl
         host.LastParsedResult = parsed;
         var doc = host.Editor.Document;
 
-        if (parsed.UsedReferenceFallback)
+        if (parsed.UsedReferenceFallback || (wasStreaming && !isStreaming && parsed.HasNonHttpLink))
         {
             doc.Blocks.Clear();
             host.MountedStableKeys.Clear();
@@ -1029,12 +1030,12 @@ public sealed class ChatItemControl : ContentControl
             int idx = 0;
             foreach (var b in parsed.StableBlocks)
             {
-                doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast: idx == total - 1));
+                doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast: idx == total - 1, isStreaming));
                 idx++;
             }
             foreach (var b in parsed.TailBlocks)
             {
-                doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast: idx == total - 1));
+                doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast: idx == total - 1, isStreaming));
                 idx++;
             }
             if (doc.Blocks.Count == 0)
@@ -1073,7 +1074,7 @@ public sealed class ChatItemControl : ContentControl
         {
             var b = parsed.StableBlocks[i];
             bool isLast = i == totalBlocks - 1;
-            doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast));
+            doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast, isStreaming));
             host.MountedStableKeys.Add(b.RawText);
         }
 
@@ -1081,7 +1082,7 @@ public sealed class ChatItemControl : ContentControl
         {
             var b = parsed.TailBlocks[i];
             bool isLast = (parsed.StableBlocks.Count + i) == totalBlocks - 1;
-            doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast));
+            doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast, isStreaming));
         }
         if (doc.Blocks.Count == 0)
         {
@@ -1103,7 +1104,7 @@ public sealed class ChatItemControl : ContentControl
         return paragraph;
     }
 
-    private static Paragraph BuildWpfParagraph(ParsedMarkdownBlock block, Brush foreground, bool isLast)
+    private static Paragraph BuildWpfParagraph(ParsedMarkdownBlock block, Brush foreground, bool isLast, bool isStreaming)
     {
         var paragraph = new Paragraph
         {
@@ -1169,7 +1170,7 @@ public sealed class ChatItemControl : ContentControl
                     break;
                 case MarkdownInlineKind.Link:
                 {
-                    var link = MarkdownLinkPolicy.Classify(span.Text, span.Target);
+                    var link = MarkdownLinkPolicy.Classify(span.Text, span.Target, isStreaming);
                     if (link.SafeHttpUri is { } safeUrl)
                     {
                         var hyperlink = new Hyperlink(new Run(link.DisplayText))

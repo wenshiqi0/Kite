@@ -193,21 +193,34 @@ internal fun sessionRowHostMaxWidthDp(textColumnWidthDp: Float): Float =
     if (textColumnWidthDp <= 0f) 0f
     else minOf(SESSION_ROW_HOST_MAX_WIDTH_DP, textColumnWidthDp * SESSION_ROW_HOST_WIDTH_FRACTION)
 
-private val FORBIDDEN_ALIAS_CHARS = charArrayOf('@', ':', '/', '\\', '[', ']', '\uFF20', '\uFF0F', '\uFF3C', '\uFF3B', '\uFF3D')
+private val FORBIDDEN_ALIAS_CHARS = charArrayOf('@', '/', '\\', '[', ']')
 private val EMBEDDED_SSH_COMMAND_REGEX = Regex("""(?i)(?:^|[\s\p{P}\p{S}])ssh\s+""")
-private val FULLWIDTH_HOST_PORT_REGEX = Regex("""[A-Za-z0-9._-]+\uFF1A[0-9]{1,5}(?![A-Za-z0-9])""")
-private val FULLWIDTH_DOTTED_IP_REGEX = Regex("""[\uFF10-\uFF19]+(?:[.\uFF0E][\uFF10-\uFF19]+)+""")
+private val EMBEDDED_HOST_PORT_REGEX = Regex("""[A-Za-z0-9._-]+:[0-9]{1,5}(?![A-Za-z0-9\p{L}])""")
 
-private fun Char.isNetworkAddressChar(): Boolean =
-    this in '0'..'9' ||
-        this in 'a'..'z' ||
-        this in 'A'..'Z' ||
-        this == '.' ||
-        this == ':' ||
-        this == '@' ||
-        this == '[' ||
-        this == ']' ||
-        this == '%'
+/**
+ * Folds full-width ASCII (`U+FF01..U+FF5E`, including `．` `U+FF0E`, `：`, `＠`, `（）`, `０..９`, etc.),
+ * ideographic space (`U+3000`), and small full-width punctuation (`﹒`, `﹕`, `﹫`) into ASCII ONCE
+ * before scanning for embedded IPs, ports, usernames, or SSH targets (§2.2 B-5).
+ */
+private fun foldFullWidthForHostCheck(input: String): String = buildString(input.length) {
+    for (ch in input) {
+        val code = ch.code
+        when {
+            code in 0xFF01..0xFF5E -> append((code - 0xFEE0).toChar())
+            code == 0x3000 -> append(' ')
+            code == 0xFE52 -> append('.')
+            code == 0xFE55 -> append(':')
+            code == 0xFE6B -> append('@')
+            else -> append(ch)
+        }
+    }
+}
+
+private fun Char.isAsciiAlphaNumOrDot(): Boolean =
+    this in '0'..'9' || this in 'a'..'z' || this in 'A'..'Z' || this == '.'
+
+private fun Char.isAsciiColonRunChar(): Boolean =
+    isAsciiAlphaNumOrDot() || this == ':' || this == '%'
 
 private fun Char.isValidRawHostnameChar(): Boolean =
     this in '0'..'9' ||
@@ -217,10 +230,32 @@ private fun Char.isValidRawHostnameChar(): Boolean =
         this == '.' ||
         this == '_'
 
-private fun isIpv6Literal(withoutZone: String): Boolean =
-    ':' in withoutZone && withoutZone.all { ch ->
-        ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' || ch == ':' || ch == '.'
+private fun isHexGroup(group: String): Boolean =
+    group.length in 1..4 && group.all { ch ->
+        ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
     }
+
+private fun isIpv6Literal(withoutZone: String): Boolean {
+    if (':' !in withoutZone) return false
+    if (!withoutZone.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' || ch == ':' || ch == '.' }) {
+        return false
+    }
+    val hasDoubleColon = withoutZone.contains("::")
+    if (hasDoubleColon) {
+        if (withoutZone.indexOf("::") != withoutZone.lastIndexOf("::")) return false
+        val parts = withoutZone.split(':')
+        val lastNonEmpty = parts.lastOrNull { it.isNotEmpty() }
+        val hasTrailingIpv4 = lastNonEmpty != null && '.' in lastNonEmpty && isDottedNumericIpLiteral(lastNonEmpty)
+        val hexParts = if (hasTrailingIpv4) parts.dropLast(1) else parts
+        return hexParts.all { it.isEmpty() || isHexGroup(it) }
+    }
+    val parts = withoutZone.split(':')
+    return when {
+        parts.size == 8 -> parts.all(::isHexGroup)
+        parts.size == 7 -> parts.dropLast(1).all(::isHexGroup) && isDottedNumericIpLiteral(parts.last())
+        else -> false
+    }
+}
 
 private fun isDottedNumericIpLiteral(withoutZone: String): Boolean {
     val parts = withoutZone.split('.')
@@ -246,28 +281,53 @@ private fun isIpAddressLiteral(candidate: String, rejectPureDigits: Boolean = tr
 }
 
 /**
- * Scans [candidate] across Unicode/CJK punctuation boundaries (e.g. `（）【】「」：、，。`) by
- * extracting maximal contiguous ASCII address-character runs and checking for embedded IPv4,
- * IPv6, `host:port`, `user@host`, and SSH targets while preserving valid aliases such as
- * `Studio Box`, `Mac Studio 2`, and `研发主机（主力）` (§2.2 B-5).
+ * Folds full-width ASCII (`0xFF01..0xFF5E`, incl. `．` `U+FF0E`, `：`, `＠`, `（）`, `０..９`) first,
+ * then scans embedded IPv4, IPv6 (compressed & full, even after label prefixes like `IP:`),
+ * `host:port`, `user@host`, URL schemes, and SSH targets across ANY prefix/colon/punctuation
+ * boundary while preserving valid aliases (`Studio Box`, `Mac Studio 2`, `研发主机（主力）`,
+ * `主机：北京`, `Work: Dev`, `Build-Box v2.0`) (§2.2 B-5).
  */
 private fun containsForbiddenAliasContent(candidate: String): Boolean {
-    if (candidate.indexOfAny(FORBIDDEN_ALIAS_CHARS) >= 0) return true
-    if (candidate.contains("\uFF1A\uFF1A")) return true
-    if (EMBEDDED_SSH_COMMAND_REGEX.containsMatchIn(candidate)) return true
-    if (FULLWIDTH_HOST_PORT_REGEX.containsMatchIn(candidate)) return true
-    if (FULLWIDTH_DOTTED_IP_REGEX.containsMatchIn(candidate)) return true
+    val folded = foldFullWidthForHostCheck(candidate)
+    if (folded.indexOfAny(FORBIDDEN_ALIAS_CHARS) >= 0) return true
+    if (folded.contains("::")) return true
+    if (EMBEDDED_SSH_COMMAND_REGEX.containsMatchIn(folded)) return true
+    if (EMBEDDED_HOST_PORT_REGEX.containsMatchIn(folded)) return true
 
+    val len = folded.length
+    // 1. Scan maximal [0-9A-Za-z.] runs across any punctuation/colon/hyphen/CJK boundary for embedded IPv4.
     var i = 0
-    val len = candidate.length
     while (i < len) {
-        while (i < len && !candidate[i].isNetworkAddressChar()) i++
+        while (i < len && !folded[i].isAsciiAlphaNumOrDot()) i++
         if (i >= len) break
         val start = i
-        while (i < len && candidate[i].isNetworkAddressChar()) i++
-        val run = candidate.substring(start, i).trim('.', '-')
-        if (run.isNotEmpty() && isIpAddressLiteral(run, rejectPureDigits = false)) {
+        while (i < len && folded[i].isAsciiAlphaNumOrDot()) i++
+        val run = folded.substring(start, i).trim('.')
+        if (run.isNotEmpty() && isDottedNumericIpLiteral(run)) {
             return true
+        }
+    }
+
+    // 2. Scan maximal [0-9A-Za-z.:%] runs (checking every colon-delimited suffix) for embedded IPv6
+    //    even after label prefixes such as `IP:2001:db8:...`.
+    i = 0
+    while (i < len) {
+        while (i < len && !folded[i].isAsciiColonRunChar()) i++
+        if (i >= len) break
+        val start = i
+        while (i < len && folded[i].isAsciiColonRunChar()) i++
+        val run = folded.substring(start, i).trim('.', ':')
+        if (':' in run) {
+            var suffixStart = 0
+            while (suffixStart < run.length) {
+                val suffix = run.substring(suffixStart).trim('.', ':')
+                if (':' in suffix && isIpAddressLiteral(suffix, rejectPureDigits = false)) {
+                    return true
+                }
+                val nextColon = run.indexOf(':', suffixStart)
+                if (nextColon < 0) break
+                suffixStart = nextColon + 1
+            }
         }
     }
     return false

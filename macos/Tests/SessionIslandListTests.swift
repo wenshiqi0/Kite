@@ -773,11 +773,15 @@ final class SessionIslandListTests: XCTestCase {
         for badAlias in [
             "Lab 192.168.1.42", "Lab 192.168.1.42:2222", "myhost:2222",
             "Lab myhost:2222", "Lab 2001:db8::1", "Lab [2001:db8::1]:22", "Lab root@wen-mini",
-            // B-5: Unicode/CJK full-width punctuation & full-width ASCII around IPv4, IPv6, host:port, and user@host targets!
+            // B-5: Unicode/CJK full-width punctuation, full-width ASCII, and prefix/colon boundaries around
+            // IPv4, IPv6, host:port, user@host, and explicit SSH targets!
             "A （10.0.0.1）", "A（10.0.0.1）", "主机：192.168.1.2", "主机:192.168.1.2",
             "节点（[fe80::1]）", "节点（[fe80::1]:22）", "节点：fe80::1%en0", "节点：::1",
             "foo（user@10.0.0.1）", "节点【studio.local:22】", "Box-10.0.0.1",
-            "A（１０．０．０．１）", "node（studio：22）", "foo（user＠10.0.0.1）"
+            "A（１０．０．０．１）", "A（10．0．0．1）", "node（studio：22）", "foo（user＠10.0.0.1）",
+            "服务器（IP：10.0.0.1:22）", "IP:10.0.0.1:22", "服务器（IP：studio.local:22）",
+            "IP:studio.local:22", "Host:my-box:2222", "IP:fe80::1%en0", "IP:[fe80::1]:22",
+            "节点（［fe80：：1］：22）", "Box-2001:db8::1", "节点（ssh -p 22 studio）", "节点（ssh studio.local）"
         ] {
             XCTAssertEqual(SessionHostLabelFormatter.format(alias: badAlias, host: "studio.local"), "studio",
                            "Disallowed alias '\(badAlias)' must fall back to stripped hostname")
@@ -786,15 +790,16 @@ final class SessionIslandListTests: XCTestCase {
         }
         // Legitimate multi-word and CJK aliases (including full-width punctuation) must be preserved!
         for validAlias in [
-            "Studio Box", "Mac Studio 2", "研发主机（深圳）", "主机：开发机", "Work: Dev", "Build-Box v2.0", "研发主机：2号"
+            "Studio Box", "Mac Studio 2", "研发主机（深圳）", "主机：北京", "主机：开发机",
+            "Work: Dev", "Work:Dev", "Build-Box v2.0", "研发主机：2号", "SSH Relay"
         ] {
             XCTAssertEqual(SessionHostLabelFormatter.format(alias: validAlias, host: "studio.local"), validAlias,
                            "Valid alias '\(validAlias)' must be preserved")
         }
         // Similar-site check: `SessionRowPresentation(hostLabelOverride:)` also enforces §2.2 filtering.
         let sampleRow = try XCTUnwrap(multiList.rows(for: .all).first { $0.id == key("mini", "notes") })
-        let overrideBad = SessionRowPresentation(row: sampleRow, hostDisplayName: "wen-mini", showsHost: true, hostLabelOverride: "A （10.0.0.1）")
-        XCTAssertEqual(overrideBad.hostLabel, "wen-mini", "SessionRowPresentation hostLabelOverride must filter raw IP aliases")
+        let overrideBad = SessionRowPresentation(row: sampleRow, hostDisplayName: "wen-mini", showsHost: true, hostLabelOverride: "服务器（IP：10.0.0.1:22）")
+        XCTAssertEqual(overrideBad.hostLabel, "wen-mini", "SessionRowPresentation hostLabelOverride must filter compound IP:port aliases")
         let overrideGood = SessionRowPresentation(row: sampleRow, hostDisplayName: "wen-mini", showsHost: true, hostLabelOverride: "研发主机（深圳）")
         XCTAssertEqual(overrideGood.hostLabel, "研发主机（深圳）")
 

@@ -609,7 +609,8 @@ internal sealed record IncrementalMarkdownResult(
     int ReusedStableBlocks,
     int ParsedStableBlocks,
     string ConfigKey = "default",
-    bool HasTemporaryStreamingTransform = false)
+    bool HasTemporaryStreamingTransform = false,
+    bool HasNonHttpLink = false)
 {
     public int TotalBlockCount => StableBlocks.Count + TailBlocks.Count;
 }
@@ -678,20 +679,11 @@ internal sealed class IncrementalMarkdownEngine
     public const int MaxStableBlockCacheEntries = 2048;
     public const int MaxFinalizedDocCacheEntries = 512;
 
-    private static readonly Regex RefDefSingleLineRegex = new(
-        @"^[ ]{0,3}\[([^\]]+)\]:[ \t]*(.+?)\s*$",
-        RegexOptions.Compiled);
-    private static readonly Regex RefDefLabelOnlyRegex = new(
-        @"^[ ]{0,3}\[([^\]]+)\]:[ \t]*$",
-        RegexOptions.Compiled);
     private static readonly Regex HeadingRegex = new(
         @"^[ ]{0,3}(#{1,6})[ \t]+(.*)$",
         RegexOptions.Compiled);
     private static readonly Regex ThematicBreakRegex = new(
         @"^[ ]{0,3}([-*_])([ \t]*\1){2,}[ \t]*$",
-        RegexOptions.Compiled);
-    private static readonly Regex ListItemRegex = new(
-        @"^[ ]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+(.*)$",
         RegexOptions.Compiled);
     private static readonly Regex InlineTokenRegex = new(
         @"(`[^`]+`|\*\*[^*\n]+\*\*|\[[^\]]+\]\([^)\s]+\)|\[[^\]]+\]\[[^\]]+\])",
@@ -752,7 +744,8 @@ internal sealed class IncrementalMarkdownEngine
                     ReusedStableBlocks: promotedBlocks.Count,
                     ParsedStableBlocks: 0,
                     ConfigKey: configKey,
-                    HasTemporaryStreamingTransform: false);
+                    HasTemporaryStreamingTransform: false,
+                    HasNonHttpLink: previousResult.HasNonHttpLink);
                 finalizedDocCache.Put(docKey, promoted);
                 TotalStableBlocksReused += promotedBlocks.Count;
                 TotalFinalizedPromotions++;
@@ -770,11 +763,20 @@ internal sealed class IncrementalMarkdownEngine
             isStreaming,
             streamingAuth,
             out var refLinks,
+            out var refDefLineIndices,
             out bool refScanDeferredTransform);
 
         if (hasRefDefs)
         {
-            var fullBlocks = SplitAndParseAllBlocks(effective, refLinks, isStreaming, streamingAuth, out int parsed, out bool hadDeferredTransform);
+            var fullBlocks = SplitAndParseAllBlocks(
+                effective,
+                refLinks,
+                refDefLineIndices,
+                isStreaming,
+                streamingAuth,
+                out int parsed,
+                out bool hadDeferredTransform);
+            bool fallbackHasNonHttpLink = ContainsNonHttpLink(fullBlocks);
             var fallbackResult = new IncrementalMarkdownResult(
                 Source: source,
                 StablePrefix: isStreaming ? "" : source,
@@ -785,12 +787,13 @@ internal sealed class IncrementalMarkdownEngine
                 ReusedStableBlocks: 0,
                 ParsedStableBlocks: parsed,
                 ConfigKey: configKey,
-                HasTemporaryStreamingTransform: strippedPartialFence || refScanDeferredTransform || hadDeferredTransform);
+                HasTemporaryStreamingTransform: strippedPartialFence || refScanDeferredTransform || hadDeferredTransform || (isStreaming && fallbackHasNonHttpLink),
+                HasNonHttpLink: fallbackHasNonHttpLink);
             if (!isStreaming) finalizedDocCache.Put(configKey + "\0" + source, fallbackResult);
             return fallbackResult;
         }
 
-        var rawBlocks = SplitTopLevelRawBlocks(effective, isStreaming, streamingAuth, out bool deferredStreamingTransform);
+        var rawBlocks = SplitTopLevelRawBlocks(effective, isStreaming, streamingAuth, excludedRefDefLines: null, out bool deferredStreamingTransform);
         int stableCount = isStreaming ? ComputeFrozenBlockCount(rawBlocks) : rawBlocks.Count;
 
         var prevStable = previousResult is { UsedReferenceFallback: false } ? previousResult.StableBlocks : null;
@@ -837,6 +840,7 @@ internal sealed class IncrementalMarkdownEngine
             ? source[stablePrefix.Length..]
             : tailBuilder.ToString();
 
+        bool hasNonHttpLink = ContainsNonHttpLink(stableParsed) || ContainsNonHttpLink(tailParsed);
         var result = new IncrementalMarkdownResult(
             Source: source,
             StablePrefix: stablePrefix,
@@ -847,13 +851,31 @@ internal sealed class IncrementalMarkdownEngine
             ReusedStableBlocks: reusedCount,
             ParsedStableBlocks: parsedCount,
             ConfigKey: configKey,
-            HasTemporaryStreamingTransform: strippedPartialFence || refScanDeferredTransform || deferredStreamingTransform);
+            HasTemporaryStreamingTransform: strippedPartialFence || refScanDeferredTransform || deferredStreamingTransform || (isStreaming && hasNonHttpLink),
+            HasNonHttpLink: hasNonHttpLink);
 
         if (!isStreaming)
         {
             finalizedDocCache.Put(configKey + "\0" + source, result);
         }
         return result;
+    }
+
+    private static bool ContainsNonHttpLink(IReadOnlyList<ParsedMarkdownBlock> blocks)
+    {
+        for (int i = 0; i < blocks.Count; i++)
+        {
+            var inlines = blocks[i].Inlines;
+            for (int j = 0; j < inlines.Count; j++)
+            {
+                if (inlines[j].Kind == MarkdownInlineKind.Link
+                    && MarkdownLinkPolicy.Classify(inlines[j].Text, inlines[j].Target, isStreaming: false).SafeHttpUri is null)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// <summary>
@@ -946,64 +968,37 @@ internal sealed class IncrementalMarkdownEngine
     private IReadOnlyList<ParsedMarkdownBlock> SplitAndParseAllBlocks(
         string effective,
         Dictionary<string, string> refLinks,
+        HashSet<int> refDefLineIndices,
         bool isStreaming,
         string? fullAuthoritativeSource,
         out int parsedCount,
         out bool hadDeferredTransform)
     {
-        var rawBlocks = SplitTopLevelRawBlocks(effective, isStreaming, fullAuthoritativeSource, out hadDeferredTransform);
+        var rawBlocks = SplitTopLevelRawBlocks(effective, isStreaming, fullAuthoritativeSource, refDefLineIndices, out hadDeferredTransform);
         var list = new List<ParsedMarkdownBlock>(rawBlocks.Count);
         parsedCount = 0;
         foreach (var raw in rawBlocks)
         {
-            if (raw.Kind != MarkdownBlockKind.CodeFence && IsPureReferenceDefinitionBlock(raw.RawText)) continue;
             list.Add(ParseSingleBlock(raw.RawText, raw.Kind, refLinks, isClosed: raw.IsClosed));
             parsedCount++;
         }
         return list;
     }
 
-    private static bool IsPureReferenceDefinitionBlock(string rawText)
-    {
-        var lines = SplitLinesPreservingNewlines(rawText);
-        var nonBlank = new List<string>();
-        foreach (string line in lines)
-        {
-            string stripped = StripContainerPrefixes(TrimLineEnding(line)).Trim();
-            if (stripped.Length > 0) nonBlank.Add(stripped);
-        }
-        if (nonBlank.Count == 0) return false;
-        if (nonBlank.Count == 1) return RefDefSingleLineRegex.IsMatch(nonBlank[0]);
-        if (nonBlank.Count == 2 && RefDefLabelOnlyRegex.IsMatch(nonBlank[0]) && !TryParseFenceOpener(nonBlank[1].AsSpan(), out _, out _))
-        {
-            return true;
-        }
-        string joined = string.Join(" ", nonBlank);
-        return RefDefSingleLineRegex.IsMatch(joined);
-    }
-
-    private static string StripContainerPrefixes(string line)
-    {
-        string cur = line;
-        while (true)
-        {
-            if (TryStripBlockQuotePrefix(cur, out string afterBq, out _))
-            {
-                cur = afterBq;
-                continue;
-            }
-            if (TryStripListItemOpener(cur, out string afterList, out _, out _))
-            {
-                cur = afterList;
-                continue;
-            }
-            break;
-        }
-        return cur;
-    }
-
     private static string NormalizeReferenceKey(string key) =>
         Regex.Replace(key.Trim(), @"\s+", " ");
+
+    private static int MeasureLeadingColumns(string line)
+    {
+        int cols = 0;
+        for (int i = 0; i < line.Length; i++)
+        {
+            if (line[i] == ' ') cols++;
+            else if (line[i] == '\t') cols += 4 - (cols % 4);
+            else break;
+        }
+        return cols;
+    }
 
     private enum ContainerFrameKind
     {
@@ -1052,6 +1047,18 @@ internal sealed class IncrementalMarkdownEngine
             if (!inFence) return false;
             int matched = MatchExistingStack(rawLine, fenceOwnerDepth, out remainder, out charsConsumed);
             return matched == fenceOwnerDepth;
+        }
+
+        public bool TryMatchExactStack(string rawLine, out string remainder)
+        {
+            int matched = MatchExistingStack(rawLine, stack.Count, out remainder, out _);
+            return matched == stack.Count;
+        }
+
+        public bool MatchesPrefix(string rawLine, int depth, out string remainder)
+        {
+            int matched = MatchExistingStack(rawLine, depth, out remainder, out _);
+            return matched == depth;
         }
 
         public ContainerLineOutcome ProcessLine(
@@ -1273,14 +1280,279 @@ internal sealed class IncrementalMarkdownEngine
         return true;
     }
 
+    private readonly record struct ParsedRefDef(string Key, string Destination, int EndLineIndex);
+
+    /// <summary>
+    /// Strict CommonMark §4.7 link reference definition parser:
+    /// - Parses <c>[label]:</c> (up to 5 lines within the same container stack, no unescaped <c>[</c>/<c>]</c>),
+    /// - Parses destination on the same line OR immediately following line (<c>&lt;...&gt;</c> or balanced bare URI),
+    /// - Parses optional delimited title (<c>"..."</c>, <c>'...'</c>, <c>(...)</c>) ONLY when properly delimited with
+    ///   no trailing non-whitespace on its closing line; ordinary next lines (e.g. <c>这行必须保留</c>) are NEVER consumed,
+    /// - Rejects invalid trailing junk on the destination line (e.g. <c>[id]: https://example.org xy</c>),
+    /// - Defers unterminated trailing lines during active streaming (<c>isStreaming &amp;&amp; !hasNewline</c>) so
+    ///   incomplete ref-defs never activate early and cause visible-text jumps!
+    /// </summary>
+    private static bool TryParseCommonMarkRefDefAt(
+        IReadOnlyList<string> lines,
+        int startIndex,
+        string firstLineContent,
+        MarkdownContainerTracker trackerAtStart,
+        bool isStreaming,
+        out ParsedRefDef parsed,
+        out bool deferredStreaming)
+    {
+        parsed = default;
+        deferredStreaming = false;
+
+        int p = 0;
+        while (p < firstLineContent.Length && p < 3 && firstLineContent[p] == ' ') p++;
+        if (p >= firstLineContent.Length || firstLineContent[p] != '[') return false;
+
+        // 1. Parse [label]: (allowing cross-line labels within the same container stack, max 5 lines / 999 chars).
+        var labelSb = new StringBuilder();
+        int curLineIdx = startIndex;
+        string curContent = firstLineContent;
+        int pos = p + 1;
+        bool closedBracket = false;
+
+        while (true)
+        {
+            while (pos < curContent.Length)
+            {
+                char ch = curContent[pos];
+                if (ch == '\\' && pos + 1 < curContent.Length)
+                {
+                    labelSb.Append(ch).Append(curContent[pos + 1]);
+                    pos += 2;
+                    continue;
+                }
+                if (ch == '[') return false;
+                if (ch == ']')
+                {
+                    pos++;
+                    closedBracket = true;
+                    break;
+                }
+                labelSb.Append(ch);
+                if (labelSb.Length > 999) return false;
+                pos++;
+            }
+            if (closedBracket) break;
+
+            int nextIdx = curLineIdx + 1;
+            if (nextIdx >= lines.Count || nextIdx - startIndex >= 5) return false;
+            string nextRaw = TrimLineEnding(lines[nextIdx]);
+            if (!trackerAtStart.TryMatchExactStack(nextRaw, out string nextContent)) return false;
+            if (string.IsNullOrWhiteSpace(nextContent) || TryParseFenceOpener(nextContent.AsSpan(), out _, out _)) return false;
+            labelSb.Append(' ');
+            curLineIdx = nextIdx;
+            curContent = nextContent;
+            pos = 0;
+        }
+
+        if (pos >= curContent.Length || curContent[pos] != ':') return false;
+        string normalizedKey = NormalizeReferenceKey(labelSb.ToString());
+        if (normalizedKey.Length == 0) return false;
+        pos++; // consume ':'
+
+        // 2. Parse destination on the same line OR on the immediately following line.
+        while (pos < curContent.Length && (curContent[pos] == ' ' || curContent[pos] == '\t')) pos++;
+        int destLineIdx = curLineIdx;
+        string destLineContent = curContent;
+        if (pos >= destLineContent.Length)
+        {
+            int nextIdx = curLineIdx + 1;
+            if (nextIdx >= lines.Count) return false;
+            string nextRaw = TrimLineEnding(lines[nextIdx]);
+            if (!trackerAtStart.TryMatchExactStack(nextRaw, out string nextContent)) return false;
+            if (string.IsNullOrWhiteSpace(nextContent) || TryParseFenceOpener(nextContent.AsSpan(), out _, out _)) return false;
+            destLineIdx = nextIdx;
+            destLineContent = nextContent;
+            pos = 0;
+            while (pos < destLineContent.Length && (destLineContent[pos] == ' ' || destLineContent[pos] == '\t')) pos++;
+        }
+
+        if (!TryParseCommonMarkDestination(destLineContent, ref pos, out string destination)) return false;
+
+        int afterDestWsStart = pos;
+        while (pos < destLineContent.Length && (destLineContent[pos] == ' ' || destLineContent[pos] == '\t')) pos++;
+        int endLineIdx = destLineIdx;
+
+        if (pos < destLineContent.Length)
+        {
+            // Non-whitespace remains on the destination line: MUST be separated by whitespace AND be a valid
+            // delimited title with zero trailing non-whitespace on its closing line (else whole ref-def is INVALID!).
+            if (pos == afterDestWsStart) return false;
+            if (!TryParseCommonMarkTitle(lines, destLineIdx, destLineContent, pos, trackerAtStart, out int titleEndLine))
+            {
+                return false;
+            }
+            endLineIdx = titleEndLine;
+        }
+        else if (destLineIdx + 1 < lines.Count)
+        {
+            // Destination ended cleanly at EOL: consume next line ONLY if it is a valid full-line delimited title!
+            // Ordinary body lines (e.g. "这行必须保留") are NEVER consumed.
+            string candRaw = TrimLineEnding(lines[destLineIdx + 1]);
+            if (trackerAtStart.TryMatchExactStack(candRaw, out string candContent))
+            {
+                int tp = 0;
+                while (tp < candContent.Length && (candContent[tp] == ' ' || candContent[tp] == '\t')) tp++;
+                if (tp < candContent.Length && (candContent[tp] is '"' or '\'' or '(')
+                    && TryParseCommonMarkTitle(lines, destLineIdx + 1, candContent, tp, trackerAtStart, out int titleEndLine))
+                {
+                    // Guard against deferring a completed destination line because an unterminated next line looks like a title.
+                    if (!isStreaming || lines[titleEndLine].EndsWith('\n'))
+                    {
+                        endLineIdx = titleEndLine;
+                    }
+                    else
+                    {
+                        deferredStreaming = true;
+                    }
+                }
+            }
+        }
+
+        // §5.7: During active streaming, do NOT activate an unterminated reference definition line
+        // (prevents "[id]: https://example.org" -> " xy" or "[id]: read" -> "s!" re-parse jumps!).
+        if (isStreaming && !lines[endLineIdx].EndsWith('\n'))
+        {
+            deferredStreaming = true;
+            return false;
+        }
+
+        parsed = new ParsedRefDef(normalizedKey, destination, endLineIdx);
+        return true;
+    }
+
+    private static bool TryParseCommonMarkDestination(string line, ref int pos, out string destination)
+    {
+        destination = "";
+        if (pos >= line.Length) return false;
+
+        if (line[pos] == '<')
+        {
+            int start = pos + 1;
+            int i = start;
+            while (i < line.Length)
+            {
+                char ch = line[i];
+                if (ch == '\\' && i + 1 < line.Length)
+                {
+                    i += 2;
+                    continue;
+                }
+                if (ch == '<') return false;
+                if (ch == '>')
+                {
+                    destination = line[start..i];
+                    pos = i + 1;
+                    return true;
+                }
+                i++;
+            }
+            return false;
+        }
+
+        int bareStart = pos;
+        int parenDepth = 0;
+        int j = pos;
+        while (j < line.Length)
+        {
+            char ch = line[j];
+            if (ch <= ' ' || ch == 0x7F) break;
+            if (ch == '\\' && j + 1 < line.Length)
+            {
+                j += 2;
+                continue;
+            }
+            if (ch == '(')
+            {
+                parenDepth++;
+                if (parenDepth > 32) return false;
+            }
+            else if (ch == ')')
+            {
+                if (parenDepth == 0) return false;
+                parenDepth--;
+            }
+            j++;
+        }
+        if (j == bareStart || parenDepth != 0) return false;
+        destination = line[bareStart..j];
+        pos = j;
+        return true;
+    }
+
+    private static bool TryParseCommonMarkTitle(
+        IReadOnlyList<string> lines,
+        int startLineIdx,
+        string startLineContent,
+        int startPos,
+        MarkdownContainerTracker trackerAtStart,
+        out int endLineIdx)
+    {
+        endLineIdx = startLineIdx;
+        if (startPos >= startLineContent.Length) return false;
+        char open = startLineContent[startPos];
+        char close = open switch
+        {
+            '"' => '"',
+            '\'' => '\'',
+            '(' => ')',
+            _ => '\0',
+        };
+        if (close == '\0') return false;
+
+        int curLineIdx = startLineIdx;
+        string curContent = startLineContent;
+        int pos = startPos + 1;
+
+        while (true)
+        {
+            while (pos < curContent.Length)
+            {
+                char ch = curContent[pos];
+                if (ch == '\\' && pos + 1 < curContent.Length)
+                {
+                    pos += 2;
+                    continue;
+                }
+                if (open == '(' && ch == '(') return false;
+                if (ch == close)
+                {
+                    pos++;
+                    // CommonMark §4.7: NO other non-whitespace characters may appear after the title on the same line!
+                    while (pos < curContent.Length && (curContent[pos] == ' ' || curContent[pos] == '\t')) pos++;
+                    if (pos != curContent.Length) return false;
+                    endLineIdx = curLineIdx;
+                    return true;
+                }
+                pos++;
+            }
+
+            int nextIdx = curLineIdx + 1;
+            if (nextIdx >= lines.Count || nextIdx - startLineIdx >= 8) return false;
+            string nextRaw = TrimLineEnding(lines[nextIdx]);
+            if (!trackerAtStart.TryMatchExactStack(nextRaw, out string nextContent)) return false;
+            if (string.IsNullOrWhiteSpace(nextContent)) return false;
+            curLineIdx = nextIdx;
+            curContent = nextContent;
+            pos = 0;
+        }
+    }
+
     private static bool ContainsReferenceDefinitionsOutsideFences(
         string text,
         bool isStreaming,
         string? fullAuthoritativeSource,
         out Dictionary<string, string> refLinks,
+        out HashSet<int> refDefLineIndices,
         out bool deferredStreamingTransform)
     {
         refLinks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        refDefLineIndices = new HashSet<int>();
         deferredStreamingTransform = false;
         if (text.Length == 0) return false;
 
@@ -1294,86 +1566,77 @@ internal sealed class IncrementalMarkdownEngine
         }
 
         var tracker = new MarkdownContainerTracker();
+        bool inParagraph = false;
+        int prevDepth = 0;
+
         for (int i = 0; i < lines.Count; i++)
         {
             string rawLine = TrimLineEnding(lines[i]);
             bool hasNl = lines[i].EndsWith('\n');
+            bool wasInFence = tracker.InFence;
             var outcome = tracker.ProcessLine(rawLine, isStreaming, hasNl, lineOffsets[i], fullAuthoritativeSource, out bool lineDeferred);
             if (lineDeferred) deferredStreamingTransform = true;
-            if (outcome.InsideFence || outcome.ClosedFence) continue;
 
-            string stripped = outcome.ContentAfterContainers;
-            if (string.IsNullOrWhiteSpace(stripped)) continue;
-
-            var single = RefDefSingleLineRegex.Match(stripped);
-            if (single.Success)
+            if (outcome.InsideFence || outcome.ClosedFence)
             {
-                refLinks[NormalizeReferenceKey(single.Groups[1].Value)] = single.Groups[2].Value.Trim();
+                inParagraph = false;
+                prevDepth = outcome.ContainerDepth;
                 continue;
             }
 
-            var labelOnly = RefDefLabelOnlyRegex.Match(stripped);
-            if (labelOnly.Success && i + 1 < lines.Count)
+            // Exiting a fence or changing container depth (entering/exiting blockquote or list item) closes any prior paragraph.
+            if (wasInFence || outcome.ContainerDepth != prevDepth)
             {
-                string nextRaw = TrimLineEnding(lines[i + 1]);
-                string nextStripped = StripContainerPrefixes(nextRaw).Trim();
-                if (nextStripped.Length > 0 && !TryParseFenceOpener(nextStripped.AsSpan(), out _, out _))
+                inParagraph = false;
+            }
+            prevDepth = outcome.ContainerDepth;
+
+            string stripped = outcome.ContentAfterContainers;
+            if (string.IsNullOrWhiteSpace(stripped))
+            {
+                inParagraph = false;
+                continue;
+            }
+
+            if (HeadingRegex.IsMatch(stripped) || ThematicBreakRegex.IsMatch(stripped))
+            {
+                inParagraph = false;
+                continue;
+            }
+
+            // CommonMark §4.7: Link reference definitions cannot interrupt a paragraph.
+            if (!inParagraph)
+            {
+                if (TryParseCommonMarkRefDefAt(lines, i, stripped, tracker, isStreaming, out var refDef, out bool refDeferred))
                 {
-                    // Advance tracker cleanly for the consumed destination line.
-                    _ = tracker.ProcessLine(nextRaw, isStreaming, lines[i + 1].EndsWith('\n'), lineOffsets[i + 1], fullAuthoritativeSource, out bool nextDef);
-                    if (nextDef) deferredStreamingTransform = true;
-                    refLinks[NormalizeReferenceKey(labelOnly.Groups[1].Value)] = nextStripped;
-                    i++;
+                    refLinks.TryAdd(refDef.Key, refDef.Destination);
+                    for (int ln = i; ln <= refDef.EndLineIndex; ln++)
+                    {
+                        refDefLineIndices.Add(ln);
+                    }
+                    for (int step = i + 1; step <= refDef.EndLineIndex; step++)
+                    {
+                        _ = tracker.ProcessLine(
+                            TrimLineEnding(lines[step]),
+                            isStreaming,
+                            lines[step].EndsWith('\n'),
+                            lineOffsets[step],
+                            fullAuthoritativeSource,
+                            out bool stepDef);
+                        if (stepDef) deferredStreamingTransform = true;
+                    }
+                    prevDepth = tracker.Depth;
+                    i = refDef.EndLineIndex;
+                    inParagraph = false;
                     continue;
+                }
+                if (refDeferred)
+                {
+                    deferredStreamingTransform = true;
                 }
             }
 
-            // Cross-line reference label definition: [multi\nline]: URL (or [multi\nline]:\n  URL) per CommonMark.
-            string trimStart = stripped.TrimStart();
-            if (trimStart.StartsWith('[') && !trimStart.Contains(']'))
-            {
-                var labelBuilder = new StringBuilder(trimStart);
-                int j = i + 1;
-                bool matchedCrossLine = false;
-                while (j < lines.Count && j - i <= 4)
-                {
-                    string cont = StripContainerPrefixes(TrimLineEnding(lines[j]));
-                    if (string.IsNullOrWhiteSpace(cont) || TryParseFenceOpener(cont.AsSpan(), out _, out _)) break;
-                    labelBuilder.Append(' ').Append(cont.Trim());
-                    string combined = labelBuilder.ToString();
-                    var cmSingle = RefDefSingleLineRegex.Match(combined);
-                    if (cmSingle.Success)
-                    {
-                        refLinks[NormalizeReferenceKey(cmSingle.Groups[1].Value)] = cmSingle.Groups[2].Value.Trim();
-                        for (int step = i + 1; step <= j; step++)
-                        {
-                            _ = tracker.ProcessLine(TrimLineEnding(lines[step]), isStreaming, lines[step].EndsWith('\n'), lineOffsets[step], fullAuthoritativeSource, out _);
-                        }
-                        i = j;
-                        matchedCrossLine = true;
-                        break;
-                    }
-                    var cmLabelOnly = RefDefLabelOnlyRegex.Match(combined);
-                    if (cmLabelOnly.Success && j + 1 < lines.Count)
-                    {
-                        string dest = StripContainerPrefixes(TrimLineEnding(lines[j + 1])).Trim();
-                        if (dest.Length > 0 && !TryParseFenceOpener(dest.AsSpan(), out _, out _))
-                        {
-                            refLinks[NormalizeReferenceKey(cmLabelOnly.Groups[1].Value)] = dest;
-                            for (int step = i + 1; step <= j + 1; step++)
-                            {
-                                _ = tracker.ProcessLine(TrimLineEnding(lines[step]), isStreaming, lines[step].EndsWith('\n'), lineOffsets[step], fullAuthoritativeSource, out _);
-                            }
-                            i = j + 1;
-                            matchedCrossLine = true;
-                            break;
-                        }
-                    }
-                    if (cont.Contains(']')) break;
-                    j++;
-                }
-                if (matchedCrossLine) continue;
-            }
+            inParagraph = true;
         }
 
         return refLinks.Count > 0;
@@ -1476,6 +1739,7 @@ internal sealed class IncrementalMarkdownEngine
         string text,
         bool isStreaming,
         string? fullAuthoritativeSource,
+        HashSet<int>? excludedRefDefLines,
         out bool deferredStreamingTransform)
     {
         deferredStreamingTransform = false;
@@ -1494,6 +1758,16 @@ internal sealed class IncrementalMarkdownEngine
         int i = 0;
         while (i < lines.Count)
         {
+            if (excludedRefDefLines is not null && excludedRefDefLines.Contains(i))
+            {
+                if (blocks.Count > 0)
+                {
+                    blocks[^1] = blocks[^1] with { IsClosed = true };
+                }
+                i++;
+                continue;
+            }
+
             string trimmed = TrimLineEnding(lines[i]);
             bool hasNl = lines[i].EndsWith('\n');
 
@@ -1557,12 +1831,13 @@ internal sealed class IncrementalMarkdownEngine
                 i++;
                 while (i < lines.Count)
                 {
+                    if (excludedRefDefLines is not null && excludedRefDefLines.Contains(i)) break;
                     string nextTrim = TrimLineEnding(lines[i]);
                     if (string.IsNullOrWhiteSpace(nextTrim) || !nextTrim.Contains('|')) break;
                     sb.Append(lines[i]);
                     i++;
                 }
-                bool closed = i < lines.Count && string.IsNullOrWhiteSpace(TrimLineEnding(lines[i]));
+                bool closed = i < lines.Count && (string.IsNullOrWhiteSpace(TrimLineEnding(lines[i])) || (excludedRefDefLines?.Contains(i) == true));
                 blocks.Add(new RawBlock(sb.ToString(), MarkdownBlockKind.TableRow, closed));
                 continue;
             }
@@ -1576,6 +1851,7 @@ internal sealed class IncrementalMarkdownEngine
                 i++;
                 while (i < lines.Count)
                 {
+                    if (excludedRefDefLines is not null && excludedRefDefLines.Contains(i)) break;
                     string nextTrim = TrimLineEnding(lines[i]);
                     if (!TryStripBlockQuotePrefix(nextTrim, out _, out _)) break;
                     _ = bqTracker.ProcessLine(nextTrim, isStreaming, lines[i].EndsWith('\n'), lineOffsets[i], fullAuthoritativeSource, out bool nextBqDef);
@@ -1583,46 +1859,87 @@ internal sealed class IncrementalMarkdownEngine
                     sb.Append(lines[i]);
                     i++;
                 }
-                bool closed = i < lines.Count && string.IsNullOrWhiteSpace(TrimLineEnding(lines[i]));
+                bool closed = i < lines.Count && (string.IsNullOrWhiteSpace(TrimLineEnding(lines[i])) || !TryStripBlockQuotePrefix(TrimLineEnding(lines[i]), out _, out _));
                 blocks.Add(new RawBlock(sb.ToString(), MarkdownBlockKind.BlockQuote, closed));
                 continue;
             }
 
-            if (TryStripListItemOpener(trimmed, out _, out _, out _))
+            if (TryStripListItemOpener(trimmed, out _, out _, out int rootContentIndent))
             {
                 var listTracker = new MarkdownContainerTracker();
                 var sb = new StringBuilder(lines[i]);
-                _ = listTracker.ProcessLine(trimmed, isStreaming, hasNl, lineOffsets[i], fullAuthoritativeSource, out bool liDef);
+                var firstOutcome = listTracker.ProcessLine(trimmed, isStreaming, hasNl, lineOffsets[i], fullAuthoritativeSource, out bool liDef);
                 if (liDef) deferredStreamingTransform = true;
+                bool prevLineClosedFence = firstOutcome.ClosedFence;
                 i++;
                 while (i < lines.Count)
                 {
+                    if (excludedRefDefLines is not null && excludedRefDefLines.Contains(i)) break;
                     string nextTrim = TrimLineEnding(lines[i]);
                     bool nextHasNl = lines[i].EndsWith('\n');
+
                     if (listTracker.InFence)
                     {
-                        if (!listTracker.TryStripActiveFenceOwnerPrefixes(nextTrim, out _, out _))
+                        bool inFenceOwner = listTracker.TryStripActiveFenceOwnerPrefixes(nextTrim, out _, out _);
+                        if (!inFenceOwner && (string.IsNullOrWhiteSpace(nextTrim) || MeasureLeadingColumns(nextTrim) < rootContentIndent))
                         {
-                            // Unindented line exited the list item and closed its fence!
+                            // Unindented line exited the root list item and closed its owned fence!
                             break;
                         }
-                        _ = listTracker.ProcessLine(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out bool nextLiDef);
+                        var fenceOutcome = listTracker.ProcessLine(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out bool nextLiDef);
                         if (nextLiDef) deferredStreamingTransform = true;
+                        prevLineClosedFence = fenceOutcome.ClosedFence;
                         sb.Append(lines[i]);
                         i++;
                         continue;
                     }
 
-                    if (string.IsNullOrWhiteSpace(nextTrim)
+                    if (string.IsNullOrWhiteSpace(nextTrim))
+                    {
+                        // Keep blank line inside the list item ONLY if the next non-blank line is an indented continuation.
+                        int lookAhead = i + 1;
+                        while (lookAhead < lines.Count && string.IsNullOrWhiteSpace(TrimLineEnding(lines[lookAhead])))
+                        {
+                            lookAhead++;
+                        }
+                        if (lookAhead < lines.Count
+                            && (excludedRefDefLines is null || !excludedRefDefLines.Contains(lookAhead))
+                            && MeasureLeadingColumns(TrimLineEnding(lines[lookAhead])) >= rootContentIndent)
+                        {
+                            _ = listTracker.ProcessLine(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out bool blankDef);
+                            if (blankDef) deferredStreamingTransform = true;
+                            prevLineClosedFence = false;
+                            sb.Append(lines[i]);
+                            i++;
+                            continue;
+                        }
+                        break;
+                    }
+
+                    // Indented continuation (>= rootContentIndent) belongs to this list item and MUST flow through
+                    // listTracker.ProcessLine FIRST (so indented fences/quotes/sublists like "  ~~~" never break out!).
+                    if (MeasureLeadingColumns(nextTrim) >= rootContentIndent)
+                    {
+                        var contOutcome = listTracker.ProcessLine(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out bool contLiDef);
+                        if (contLiDef) deferredStreamingTransform = true;
+                        prevLineClosedFence = contOutcome.ClosedFence;
+                        sb.Append(lines[i]);
+                        i++;
+                        continue;
+                    }
+
+                    // Unindented non-blank line: cannot lazily continue a closed fence, and breaks on any top-level block starter.
+                    if (prevLineClosedFence
                         || TryStripListItemOpener(nextTrim, out _, out _, out _)
                         || HeadingRegex.IsMatch(nextTrim)
+                        || TryStripBlockQuotePrefix(nextTrim, out _, out _)
+                        || (nextTrim.Contains('|') && nextTrim.TrimStart().StartsWith('|'))
                         || IsConfirmedStreamingThematicBreak(nextTrim, isStreaming, nextHasNl, out _)
                         || IsConfirmedStreamingFenceOpener(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out _, out _, out _))
                     {
                         break;
                     }
-                    _ = listTracker.ProcessLine(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out bool contLiDef);
-                    if (contLiDef) deferredStreamingTransform = true;
+
                     sb.Append(lines[i]);
                     i++;
                 }
@@ -1635,6 +1952,7 @@ internal sealed class IncrementalMarkdownEngine
             i++;
             while (i < lines.Count)
             {
+                if (excludedRefDefLines is not null && excludedRefDefLines.Contains(i)) break;
                 string nextTrim = TrimLineEnding(lines[i]);
                 bool nextHasNl = lines[i].EndsWith('\n');
                 bool nextIsBreak = IsConfirmedStreamingThematicBreak(nextTrim, isStreaming, nextHasNl, out bool nextDefBreak);
@@ -1844,7 +2162,7 @@ internal readonly record struct ResolvedMarkdownLink(
 /// </summary>
 internal static class MarkdownLinkPolicy
 {
-    public static ResolvedMarkdownLink Classify(string? label, string? target)
+    public static ResolvedMarkdownLink Classify(string? label, string? target, bool isStreaming = false)
     {
         string cleanLabel = label ?? "";
         string cleanTarget = (target ?? "").Trim();
@@ -1855,6 +2173,16 @@ internal static class MarkdownLinkPolicy
             return new ResolvedMarkdownLink(
                 DisplayText: cleanLabel.Length > 0 ? cleanLabel : uri.AbsoluteUri,
                 SafeHttpUri: uri.AbsoluteUri,
+                RawTarget: cleanTarget);
+        }
+
+        // §5.7: During active streaming, keep link label length stable (never retroactively append " (target)"
+        // to an earlier link when a reference definition arrives or mutates); expand readable fallback on finalize!
+        if (isStreaming)
+        {
+            return new ResolvedMarkdownLink(
+                DisplayText: cleanLabel.Length > 0 ? cleanLabel : cleanTarget,
+                SafeHttpUri: null,
                 RawTarget: cleanTarget);
         }
 

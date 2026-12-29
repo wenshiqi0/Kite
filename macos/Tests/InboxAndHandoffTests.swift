@@ -364,14 +364,21 @@ final class InboxAndHandoffTests: XCTestCase {
         XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "Lab 192.168.1.42", host: "wenshiqideMac-mini.local", fallback: ""), "wenshiqideMac-mini")
         XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "Lab 192.168.1.42:2222", host: "192.168.1.42", fallback: ""), "")
         XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "myhost:2222", host: "192.168.1.42", fallback: ""), "")
-        // B-5: Full-width / CJK punctuation & full-width ASCII around embedded IPs, IPv6, host:port, and user@host targets.
+        // B-5: Full-width / CJK punctuation, full-width ASCII, and prefix/colon boundaries on BOTH alias and fallback.
         XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "A （10.0.0.1）", host: "studio.local", fallback: ""), "studio")
         XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "主机：192.168.1.2", host: "studio.local", fallback: ""), "studio")
         XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "节点（[fe80::1]）", host: "10.0.0.1", fallback: ""), "")
         XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "foo（user@10.0.0.1）", host: "studio.local", fallback: ""), "studio")
         XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "A（１０．０．０．１）", host: "studio.local", fallback: ""), "studio")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "A（10．0．0．1）", host: "studio.local", fallback: ""), "studio")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "服务器（IP：10.0.0.1:22）", host: "studio.local", fallback: ""), "studio")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "服务器（IP：studio.local:22）", host: "10.0.0.1", fallback: ""), "")
         XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "node（studio：22）", host: "10.0.0.1", fallback: ""), "")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: nil, host: nil, fallback: "服务器（IP：10.0.0.1:22）"), "")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: nil, host: nil, fallback: "A（10．0．0．1）"), "")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: nil, host: nil, fallback: "研发主机（深圳）"), "研发主机（深圳）")
         XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "研发主机（深圳）", host: "10.0.0.1", fallback: ""), "研发主机（深圳）")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "主机：北京", host: "10.0.0.1", fallback: ""), "主机：北京")
     }
 
     func testEmptyInboxHasZeroRowsInEveryFilter() {

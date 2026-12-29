@@ -310,10 +310,14 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         assertAllBlockIDsUnique(in: openTildeDoc)
 
         // 3. Pipe table growing row-by-row.
+        //    B-1: An unterminated delimiter row (`| --- | --- |` without `\n`) stays literal while
+        //    actively streaming so `| --- | --- |x` never bursts; once confirmed by `\n` (frame 3+)
+        //    or finalized (`streaming: false`), it parses as a real `.table` block.
         let tableFrames = [
             "结果如下\n\n| Name | Score |",
             "结果如下\n\n| Name | Score |\n| --- |",
             "结果如下\n\n| Name | Score |\n| --- | --- |",
+            "结果如下\n\n| Name | Score |\n| --- | --- |\n",
             "结果如下\n\n| Name | Score |\n| --- | --- |\n| Alpha | 10 |",
             "结果如下\n\n| Name | Score |\n| --- | --- |\n| Alpha | 10 |\n| Beta | 20 |",
             "结果如下\n\n| Name | Score |\n| --- | --- |\n| Alpha | 10 |\n| Beta | 20 |\n\n收尾"
@@ -321,11 +325,20 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         for (idx, frame) in tableFrames.enumerated() {
             let doc = ChatMarkdownDocument(source: frame, streaming: true)
             assertAllBlockIDsUnique(in: doc)
-            if idx >= 2 {
+            if idx == 2 {
+                // Unterminated delimiter row deferred during active streaming, real table when finalized.
+                XCTAssertEqual(doc.blocks.dropFirst().first?.kind, .paragraph)
+                let finalizedTable = ChatMarkdownDocument(source: frame, streaming: false)
+                if case .table(let columns) = finalizedTable.blocks.dropFirst().first?.kind {
+                    XCTAssertEqual(columns.count, 2)
+                } else {
+                    XCTFail("Expected finalized table block at frame 2")
+                }
+            } else if idx >= 3 {
                 let tableBlock = try XCTUnwrap(doc.blocks.dropFirst().first)
                 if case .table(let columns) = tableBlock.kind {
                     XCTAssertEqual(columns.count, 2)
-                    let expectedRows = idx == 2 ? 1 : (idx == 3 ? 2 : 3)
+                    let expectedRows = idx == 3 ? 1 : (idx == 4 ? 2 : 3)
                     XCTAssertEqual(tableBlock.children.count, expectedRows)
                 } else {
                     XCTFail("Expected table block at frame \(idx)")
@@ -685,12 +698,14 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                 "Expected requiresFullDocumentParse for \(testCase.name) link reference definition"
             )
 
-            let streamed = ChatMarkdownDocument(source: testCase.markdown, streaming: true)
+            // Confirmed (`\n`-terminated) definition resolves identically during active streaming,
+            // and even without trailing `\n` resolves cleanly on finalization (`streaming: false`).
+            let confirmedStreamed = ChatMarkdownDocument(source: testCase.markdown + "\n", streaming: true)
             let direct = ChatMarkdownDocument(source: testCase.markdown, streaming: false)
-            XCTAssertEqual(streamed.blocks, direct.blocks, "Mismatch for \(testCase.name)")
-            XCTAssertEqual(streamed.selectionText, direct.selectionText, "Selection mismatch for \(testCase.name)")
+            XCTAssertEqual(confirmedStreamed.blocks, direct.blocks, "Mismatch for \(testCase.name)")
+            XCTAssertEqual(confirmedStreamed.selectionText, direct.selectionText, "Selection mismatch for \(testCase.name)")
 
-            let links = streamed.blocks.flatMap { block -> [URL] in
+            let links = confirmedStreamed.blocks.flatMap { block -> [URL] in
                 block.text.runs.compactMap(\.link)
             }
             XCTAssertFalse(links.isEmpty, "Expected resolved link URL in first paragraph for \(testCase.name)")
@@ -982,7 +997,9 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                 streaming: true
             )
 
-            let streamed = ChatMarkdownDocument(source: externalMarkdown, streaming: true)
+            // Confirmed (`\n`-terminated) definition resolves identically during active streaming;
+            // unterminated EOF definition resolves identically when finalized (`streaming: false`).
+            let streamed = ChatMarkdownDocument(source: externalMarkdown + "\n", streaming: true)
             let finalized = ChatMarkdownDocument(source: externalMarkdown, streaming: false)
             let reference = ChatMarkdownDocument.parseSliceBlocks(
                 effectiveSource: normalizeChatMarkdown(externalMarkdown),
@@ -1470,10 +1487,15 @@ final class ChatMarkdownStreamingTests: XCTestCase {
 
     @MainActor
     func testStreamingOpenLineSyntaxNeverReParsesWithMultiCharJump() {
-        // B-1: Verify streaming open lines that temporarily resemble thematic breaks (`---`/`***`/`___`),
-        // setext underlines (`Title\n---x`, `Title\n===x`), empty ATX headings (`###x`), empty list markers
-        // (`-x`, `1.x`), or unconfirmed opening code fences (` ```foo`bar `) NEVER temporarily hide characters
-        // or burst >1 rendered character in a single frame — across top-level, blockquote, and ref-def fallback!
+        // B-1: Verify that under active streaming (`streaming: true`), unterminated open-line Markdown
+        // syntax — thematic breaks (`------xyz`, `***xyz`, `___xyz`, `- - -x`, `* * *x`),
+        // Setext underlines (`Title\n---x`, `Title\n===x`), empty ATX headings (`###x`) AND
+        // trailing closing ATX hashes (`# Title ###xy`, `# #xy`), empty list markers (`-x`, `1.x`),
+        // unconfirmed opening code fences (` ```foo`bar `), unconfirmed GFM table delimiters
+        // (`| a | b |\n| --- | ---x`, paragraph-interrupting `Hello\n| a | b |\n| --- | ---x`),
+        // and unconfirmed CommonMark §4.7 link reference definitions (`[id]: https://example.org xy`,
+        // angle `<...>`, titles, 2-line dest/title, multi-line label, chained, ref-link + def) —
+        // NEVER temporarily hide characters or burst >1 rendered character in a single frame!
         func renderedVisibleText(_ doc: ChatMarkdownDocument) -> String {
             func collect(_ blocks: [ChatMarkdownDocument.Block]) -> String {
                 blocks.map { block in
@@ -1494,11 +1516,39 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             ("setext-dash", "", "Title\n---x\n", "---x"),
             ("setext-equals", "", "Title\n===x\n", "===x"),
             ("atx-no-space", "", "###x\n", "###x"),
+            ("atx-closing-hashes", "", "# Title ###xy", "Title ###xy"),
+            ("atx-closing-hashes-nl", "", "# Title ###xy\n", "Title ###xy"),
+            ("atx-closing-hashes-trailing-ws", "", "# Title #   xy", "Title #   xy"),
+            ("atx-empty-closing-single", "", "# #xy", "#xy"),
+            ("atx-empty-closing-triple", "", "### ###xy", "###xy"),
+            ("atx-closing-in-quote", "", "> # Title ###xy", "Title ###xy"),
+            ("atx-closing-in-list", "", "- # Title ###xy", "Title ###xy"),
             ("ordered-no-space", "", "1.x\n", "1.x"),
             ("unordered-no-space", "", "-x\n", "-x"),
             ("invalid-backtick-fence", "", "```foo`bar\n", "```foo`bar"),
             ("blockquote-thematic", "", "> ------xyz\n", "------xyz"),
-            ("ref-def-thematic", "[ref]: https://example.com\n\n", "------xyz\n", "------xyz")
+            ("ref-def-thematic", "[ref]: https://example.com\n\n", "------xyz\n", "------xyz"),
+            ("ref-def-single-line", "", "[id]: https://example.org xy", "[id]: https://example.org xy"),
+            ("ref-def-single-line-nl", "", "[id]: https://example.org xy\n", "[id]: https://example.org xy"),
+            ("ref-def-angle-dest", "", "[id]: <https://example.org> xy", "[id]: https://example.org xy"),
+            ("ref-def-angle-nonurl", "", "[id]: <foo> xy", "[id]: <foo> xy"),
+            ("ref-def-empty-angle-dest", "", "[id]: <> xy", "[id]: <> xy"),
+            ("ref-def-with-title", "", "[id]: https://example.org \"t\" xy", "[id]: https://example.org \"t\" xy"),
+            ("ref-def-two-line-dest", "", "[id]:\nhttps://example.org xy", "https://example.org xy"),
+            ("ref-def-two-line-title-dquote", "[id]: https://example.org\n", "\"title\" xy", "\"title\" xy"),
+            ("ref-def-two-line-title-squote", "[id]: https://example.org\n", "'title' xy", "'title' xy"),
+            ("ref-def-two-line-title-paren", "[id]: https://example.org\n", "(title) xy", "(title) xy"),
+            ("ref-def-multiline-label", "", "[a\nb]: https://example.org xy", "b]: https://example.org xy"),
+            ("ref-def-chained", "[a]: https://a.co\n", "[b]: https://b.co xy", "[b]: https://b.co xy"),
+            ("ref-def-in-quote", "", "> [id]: https://example.org xy", "[id]: https://example.org xy"),
+            ("ref-def-in-list", "", "- [id]: https://example.org xy", "[id]: https://example.org xy"),
+            ("ref-link-plus-invalid-def", "[read][id]\n\n", "[id]: https://example.org xy", "[id]: https://example.org xy"),
+            ("ref-link-plus-non-http-def", "[read][id]\n\n", "[id]: reads!", "[id]: reads!"),
+            ("gfm-table-delim", "| a | b |\n", "| --- | ---x", "| --- | ---x"),
+            ("gfm-table-colon-delim", "| a | b |\n", "| :- | -:x", "| :- | -:x"),
+            ("gfm-table-no-outer-pipes", "a | b\n", "--- | ---x", "--- | ---x"),
+            ("gfm-table-after-para", "Hello\n| a | b |\n", "| --- | ---x", "| --- | ---x"),
+            ("gfm-table-in-quote", "> | a | b |\n", "> | --- | ---x", "| --- | ---x")
         ]
 
         for testCase in plainLineCases {
@@ -1524,12 +1574,14 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                 let displayed = ctrl.displayedMessage(for: item, streaming: true).chatText
                 let doc = ChatMarkdownDocument(source: displayed, streaming: true)
                 let rendered = renderedVisibleText(doc)
-                // Ignore the single soft-break space CommonMark inserts when line 2 begins after `Title\n`.
-                let prevNoSoft = prevRendered.replacingOccurrences(of: " ", with: "")
-                let curNoSoft = rendered.replacingOccurrences(of: " ", with: "")
-                let growth = curNoSoft.count - prevNoSoft.count
+                // Ignore synthetic block-join newlines and soft-break spaces when counting rendered chars.
+                let prevNoWs = prevRendered.filter { !$0.isWhitespace }
+                let curNoWs = rendered.filter { !$0.isWhitespace }
+                let growth = curNoWs.count - prevNoWs.count
+                // Closing an autolink `<https://...>` strips the two angle brackets (-1 net char); all other cases are non-shrinking.
+                let minGrowth = testCase.name == "ref-def-angle-dest" ? -1 : 0
                 XCTAssertGreaterThanOrEqual(
-                    growth, 0,
+                    growth, minGrowth,
                     "Rendered text must never shrink/disappear mid-line (\(testCase.name)): '\(prevRendered)' -> '\(rendered)' (src='\(displayed.debugDescription)')"
                 )
                 XCTAssertLessThanOrEqual(
@@ -1539,10 +1591,24 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                 prevRendered = rendered
                 if !ctrl.hasPendingReveal { break }
             }
+            // Active streaming holds 1 trailing extensible lookahead cluster when `full` does not end in `\n`.
+            let expectedSuffix = full.hasSuffix("\n")
+                ? testCase.expectedFinalSuffix
+                : String(testCase.expectedFinalSuffix.dropLast())
             XCTAssertTrue(
-                prevRendered.hasSuffix(testCase.expectedFinalSuffix),
-                "Expected final rendered text to end with '\(testCase.expectedFinalSuffix)' for \(testCase.name), got '\(prevRendered)'"
+                prevRendered.hasSuffix(expectedSuffix),
+                "Expected final rendered text to end with '\(expectedSuffix)' for \(testCase.name), got '\(prevRendered)'"
             )
+            // Verify finalized (`streaming: false`) behavior for each case as well.
+            let finalizedRendered = renderedVisibleText(ChatMarkdownDocument(source: full, streaming: false))
+            if testCase.name == "ref-link-plus-non-http-def" {
+                XCTAssertEqual(finalizedRendered, "read")
+            } else {
+                XCTAssertTrue(
+                    finalizedRendered.hasSuffix(testCase.expectedFinalSuffix),
+                    "Expected finalized text to end with '\(testCase.expectedFinalSuffix)' for \(testCase.name), got '\(finalizedRendered)'"
+                )
+            }
         }
 
         // Also verify confirmed real Markdown syntax still parses as proper blocks (and finalized EOF closes!).
@@ -1554,6 +1620,39 @@ final class ChatMarkdownStreamingTests: XCTestCase {
 
         let confirmedSetext = ChatMarkdownDocument(source: "Title\n---\n", streaming: true)
         XCTAssertEqual(confirmedSetext.blocks.first?.kind, .header(level: 2))
+
+        // Closing ATX hashes: literal while open during streaming, stripped on newline or finalization.
+        let streamingATXClose = ChatMarkdownDocument(source: "# Title ###", streaming: true)
+        XCTAssertEqual(streamingATXClose.blocks.first.map { String($0.text.characters) }, "Title ###")
+        let finalizedATXClose = ChatMarkdownDocument(source: "# Title ###", streaming: false)
+        XCTAssertEqual(finalizedATXClose.blocks.first?.kind, .header(level: 1))
+        XCTAssertEqual(finalizedATXClose.blocks.first.map { String($0.text.characters) }, "Title")
+        XCTAssertNotEqual(ChatMarkdown(source: "# Title ###", streaming: true), ChatMarkdown(source: "# Title ###", streaming: false))
+
+        // Link reference definition: literal while open during streaming, resolves link on newline or finalization,
+        // and preserves following body lines without blank line (`[id]: https://example.org\n这行必须保留`).
+        let openRefDefSrc = "[read][id]\n\n[id]: https://example.org"
+        let streamingRefDef = ChatMarkdownDocument(source: openRefDefSrc, streaming: true)
+        XCTAssertTrue(renderedVisibleText(streamingRefDef).contains("[id]: https://example.org"))
+        let finalizedRefDef = ChatMarkdownDocument(source: openRefDefSrc, streaming: false)
+        XCTAssertEqual(renderedVisibleText(finalizedRefDef), "read")
+        XCTAssertEqual(finalizedRefDef.blocks.flatMap(collectLinks), [URL(string: "https://example.org")!])
+        XCTAssertNotEqual(ChatMarkdown(source: openRefDefSrc, streaming: true), ChatMarkdown(source: openRefDefSrc, streaming: false))
+
+        let refDefBody = ChatMarkdownDocument(source: "[id]: https://example.org\n这行必须保留", streaming: false)
+        XCTAssertEqual(renderedVisibleText(refDefBody), "这行必须保留")
+
+        // GFM table delimiter: literal while open during streaming, real `.table` on newline or finalization.
+        let openTableSrc = "| a | b |\n| --- | ---"
+        let streamingTable = ChatMarkdownDocument(source: openTableSrc, streaming: true)
+        XCTAssertEqual(streamingTable.blocks.first?.kind, .paragraph)
+        let finalizedTable = ChatMarkdownDocument(source: openTableSrc, streaming: false)
+        if case .table = finalizedTable.blocks.first?.kind {
+            // Expected GFM table on finalization.
+        } else {
+            XCTFail("Expected finalized GFM table, got \(String(describing: finalizedTable.blocks.first?.kind))")
+        }
+        XCTAssertNotEqual(ChatMarkdown(source: openTableSrc, streaming: true), ChatMarkdown(source: openTableSrc, streaming: false))
 
         // Confirmed ATX heading (`### Title\n`) skips `### ` atomically with `T` so `#` never flashes!
         let headingCtrl = ChatStreamingRevealController()

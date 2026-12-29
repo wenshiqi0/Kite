@@ -27,6 +27,21 @@ enum SessionHostLabelFormatter {
         var value = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return nil }
 
+        let folded = foldFullWidthASCII(value)
+        if containsEmbeddedIPAddress(folded) {
+            return nil
+        }
+
+        // Free-form fallback labels (containing whitespace or non-ASCII characters, e.g. from
+        // Rust `hostLabel` in Inbox rows) must pass the same alias safety check instead of being
+        // naively truncated at `.` or `:` (`服务器（IP：studio.local:22）` -> `nil`, `研发主机（深圳）` -> preserved).
+        let isFreeFormLabel = value.unicodeScalars.contains { scalar in
+            scalar.value > 0x7F || scalar.properties.isWhitespace
+        }
+        if isFreeFormLabel {
+            return isDisallowedRawTarget(value) ? nil : value
+        }
+
         // Strip any URL scheme (e.g. `ssh://user@host:22/path`).
         if let schemeRange = value.range(of: "://") {
             value = String(value[schemeRange.upperBound...])
@@ -43,10 +58,6 @@ enum SessionHostLabelFormatter {
 
         // Handle bracketed IPv6 (`[::1]` or `[2001:db8::1]:22`).
         if value.hasPrefix("[") {
-            if let closeBracket = value.firstIndex(of: "]") {
-                let inside = String(value[value.index(after: value.startIndex)..<closeBracket])
-                return isIPAddress(inside) ? nil : nil
-            }
             return nil
         }
 
@@ -55,8 +66,8 @@ enum SessionHostLabelFormatter {
         if colonCount == 1, let colon = value.lastIndex(of: ":") {
             value = String(value[..<colon])
         } else if colonCount >= 2 {
-            // Unbracketed IPv6 (with or without `%zone`).
-            return isIPAddress(value) ? nil : nil
+            // Unbracketed IPv6 or multi-colon raw target.
+            return nil
         }
 
         value = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -76,37 +87,175 @@ enum SessionHostLabelFormatter {
         if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
             trimmed = String(trimmed.dropFirst().dropLast())
         }
+        return isIPv4Address(trimmed) || isIPv6Address(trimmed)
+    }
+
+    private static func isIPv4Address(_ candidate: String) -> Bool {
+        guard !candidate.isEmpty else { return false }
+        var addr4 = in_addr()
+        return candidate.withCString { inet_pton(AF_INET, $0, &addr4) } == 1
+    }
+
+    private static func isIPv6Address(_ candidate: String) -> Bool {
+        var trimmed = candidate
+        guard !trimmed.isEmpty else { return false }
         // Strip IPv6 zone identifier (e.g. `fe80::1%en0`).
         if let pct = trimmed.firstIndex(of: "%") {
             trimmed = String(trimmed[..<pct])
         }
-        var addr4 = in_addr()
-        if trimmed.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
-            return true
-        }
+        guard trimmed.contains(":") else { return false }
         var addr6 = in6_addr()
-        if trimmed.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
-            return true
-        }
-        return false
+        return trimmed.withCString { inet_pton(AF_INET6, $0, &addr6) } == 1
     }
 
-    /// Rejects aliases containing raw IPv4, IPv6, `host:port`, `user@host`, or URL/SSH targets,
-    /// scanning by ASCII address-character boundaries (after folding full-width ASCII forms like
-    /// `０-９`, `．`, `：`, `［`, `］`, `＠`) so embedded addresses wrapped in Unicode/CJK
-    /// punctuation (`（）【】「」：、，。` etc.) or glued to CJK text are always caught while valid
-    /// multi-word and CJK aliases (`Studio Box`, `Mac Studio 2`, `研发主机（深圳）`, `主机：开发机`)
-    /// are preserved (§2.2).
+    /// Rejects aliases containing raw IPv4, IPv6, `host:port`, `user@host`, URL schemes, or
+    /// explicit SSH targets across ANY ASCII, Unicode/CJK punctuation, full-width ASCII
+    /// (`0xFF01..0xFF5E`, e.g. `．`, `：`, `＠`, `（）`, `０-９`), or `label:` prefix boundary
+    /// (e.g. `服务器（IP：10.0.0.1:22）`, `A（10．0．0．1）`, `IP:studio.local:22`, `节点（[fe80::1]:22）`)
+    /// while preserving valid multi-word and CJK aliases (`Studio Box`, `Mac Studio 2`,
+    /// `研发主机（深圳）`, `主机：北京`, `Work: Dev`, `Build-Box v2.0`, `研发主机：2号`) (§2.2).
     private static func isDisallowedRawTarget(_ value: String) -> Bool {
         let normalized = foldFullWidthASCII(value)
         if normalized.contains("://") || normalized.contains("@") {
             return true
         }
-        if isDisallowedToken(normalized) {
+        if containsExplicitSSHTarget(normalized) {
             return true
         }
-        // Extract contiguous ASCII address-character runs (splitting on whitespace, ASCII delimiters,
-        // and all Unicode/CJK punctuation and letters).
+        if containsEmbeddedIPAddress(normalized) {
+            return true
+        }
+        // Scan contiguous ASCII address-character runs for `<host>:<port>` across ANY prefix/colon
+        // chain (e.g. `myhost:2222`, `node(studio:22)`, `IP:studio.local:22`, `Host:my-box:2222`),
+        // while keeping `Work: Dev`, `主机：北京`, `研发主机：2号`, and `Work:Dev` allowed.
+        for run in asciiAddressRuns(in: normalized) {
+            if containsHostPortPair(in: run) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func foldFullWidthASCII(_ value: String) -> String {
+        var result = String.UnicodeScalarView()
+        result.reserveCapacity(value.unicodeScalars.count)
+        for scalar in value.unicodeScalars {
+            if scalar.value >= 0xFF01 && scalar.value <= 0xFF5E,
+               let ascii = UnicodeScalar(scalar.value - 0xFEE0) {
+                result.append(ascii)
+            } else if scalar.value == 0x3000 {
+                result.append(UnicodeScalar(0x20)!)
+            } else {
+                result.append(scalar)
+            }
+        }
+        return String(result)
+    }
+
+    /// Detects explicit SSH command target syntax (`ssh -p 22 host`, `ssh host.local`) without
+    /// rejecting benign display aliases like `"SSH Relay"` or `"SSH Bastion"`.
+    private static func containsExplicitSSHTarget(_ normalized: String) -> Bool {
+        let tokens = normalized.split { scalar in
+            let v = scalar.unicodeScalars.first?.value ?? 0
+            return scalar.isWhitespace || v == 0x28 || v == 0x29 || v == 0x5B || v == 0x5D
+                || v == 0x2C || v == 0x3B || v == 0x22 || v == 0x27 || v > 0x7F
+        }
+        for idx in tokens.indices where tokens[idx].lowercased() == "ssh" {
+            guard idx + 1 < tokens.count else { continue }
+            let next = tokens[idx + 1]
+            if next.hasPrefix("-") && next.count >= 2 {
+                return true
+            }
+            if next.contains(".") || next.contains(":") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Complete embedded IPv4 and IPv6 detector over a full-width-folded string:
+    /// 1. Any bracketed `[...]` substring whose interior is an IPv4/IPv6 address (with optional `%zone`).
+    /// 2. Any maximal contiguous `[0-9.]+` run that validates under `inet_pton(AF_INET)`.
+    /// 3. Any suffix of a multi-colon address run starting at `:`, or after `:`, `-`, `_`, that
+    ///    validates under `inet_pton(AF_INET6)` (with optional `%zone`).
+    private static func containsEmbeddedIPAddress(_ normalized: String) -> Bool {
+        // 1. Bracketed `[...]` IPv6 / IPv4 anywhere in the string.
+        var searchStart = normalized.startIndex
+        while searchStart < normalized.endIndex,
+              let open = normalized[searchStart...].firstIndex(of: "["),
+              let close = normalized[normalized.index(after: open)...].firstIndex(of: "]") {
+            let inside = String(normalized[normalized.index(after: open)..<close])
+            if isIPAddress(inside) {
+                return true
+            }
+            searchStart = normalized.index(after: close)
+        }
+
+        // 2. Embedded IPv4: scan every maximal `[0-9.]+` run regardless of prefix/suffix punctuation or labels.
+        var digitDotRun = ""
+        for scalar in normalized.unicodeScalars {
+            let v = scalar.value
+            if (v >= 0x30 && v <= 0x39) || v == 0x2E {
+                digitDotRun.unicodeScalars.append(scalar)
+            } else if !digitDotRun.isEmpty {
+                let candidate = digitDotRun.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                if candidate.contains("."), isIPv4Address(candidate) {
+                    return true
+                }
+                digitDotRun.removeAll(keepingCapacity: true)
+            }
+        }
+        if !digitDotRun.isEmpty {
+            let candidate = digitDotRun.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if candidate.contains("."), isIPv4Address(candidate) {
+                return true
+            }
+        }
+
+        // 3. Embedded IPv6: inspect every ASCII address run containing `>= 2` colons at every
+        //    start, `:`, `-`, and `_` boundary (catching `fe80::1`, `节点：::1`, `IP:fe80::1%en0`,
+        //    `Box-2001:db8::1`, `a:b:2001:db8::1` with zero false positives on `12:30:45`).
+        for run in asciiAddressRuns(in: normalized) {
+            var colonCount = 0
+            for ch in run where ch == ":" { colonCount += 1 }
+            guard colonCount >= 2 else { continue }
+
+            var candidateStarts: [String.Index] = [run.startIndex]
+            var idx = run.startIndex
+            while idx < run.endIndex {
+                let ch = run[idx]
+                let next = run.index(after: idx)
+                if ch == ":" {
+                    // Check starting AT `:` (for `::1` inside `:::1`) and AFTER `:` (for `IP:fe80::1`).
+                    if idx != run.startIndex {
+                        candidateStarts.append(idx)
+                    }
+                    if next < run.endIndex {
+                        candidateStarts.append(next)
+                    }
+                } else if ch == "-" || ch == "_" {
+                    if next < run.endIndex {
+                        candidateStarts.append(next)
+                    }
+                }
+                idx = next
+            }
+
+            for start in candidateStarts {
+                var slice = String(run[start...]).trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                if slice.hasSuffix(":"), !slice.hasSuffix("::") {
+                    slice = String(slice.dropLast())
+                }
+                if isIPv6Address(slice) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    private static func asciiAddressRuns(in normalized: String) -> [String] {
         var runs: [String] = []
         var current = ""
         for scalar in normalized.unicodeScalars {
@@ -120,35 +269,7 @@ enum SessionHostLabelFormatter {
         if !current.isEmpty {
             runs.append(current)
         }
-        for run in runs {
-            if isDisallowedToken(run) {
-                return true
-            }
-            // Also detect IPv4/IPv6 embedded with `-` or `_` separators (e.g., `Box-10.0.0.1`, `node_192.168.1.2`).
-            if run.contains("-") || run.contains("_") {
-                for sub in run.split(whereSeparator: { $0 == "-" || $0 == "_" }) {
-                    let trimmedSub = trimEdgePunctuation(String(sub))
-                    if !trimmedSub.isEmpty && isIPAddress(trimmedSub) {
-                        return true
-                    }
-                }
-            }
-        }
-        return false
-    }
-
-    private static func foldFullWidthASCII(_ value: String) -> String {
-        var result = String.UnicodeScalarView()
-        result.reserveCapacity(value.unicodeScalars.count)
-        for scalar in value.unicodeScalars {
-            if scalar.value >= 0xFF01 && scalar.value <= 0xFF5E,
-               let ascii = UnicodeScalar(scalar.value - 0xFEE0) {
-                result.append(ascii)
-            } else {
-                result.append(scalar)
-            }
-        }
-        return String(result)
+        return runs
     }
 
     private static func isAddressTokenScalar(_ scalar: UnicodeScalar) -> Bool {
@@ -160,56 +281,30 @@ enum SessionHostLabelFormatter {
             || v == 0x3A // ':'
             || v == 0x2D // '-'
             || v == 0x5F // '_'
-            || v == 0x5B // '['
-            || v == 0x5D // ']'
             || v == 0x25 // '%'
     }
 
-    private static func trimEdgePunctuation(_ value: String) -> String {
-        var s = value.trimmingCharacters(in: CharacterSet(charactersIn: "(),;\"'."))
-        // Trim a single leading/trailing ASCII `:` (e.g. `主机:10.0.0.1` -> `10.0.0.1`, `Work:` -> `Work`),
-        // while preserving `::` needed for compressed IPv6 addresses (`::1`, `fe80::`).
-        if s.hasPrefix(":"), !s.hasPrefix("::") {
-            s = String(s.dropFirst())
-        }
-        if s.hasSuffix(":"), !s.hasSuffix("::") {
-            s = String(s.dropLast())
-        }
-        return s.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-    }
-
-    private static func isDisallowedToken(_ rawToken: String) -> Bool {
-        let token = trimEdgePunctuation(rawToken)
-        guard !token.isEmpty else { return false }
-        if token.contains("://") || token.contains("@") || token.contains("＠") {
+    /// Detects any `<host>:<digits>` segment pair inside an ASCII address run (including
+    /// label-prefixed forms like `IP:studio.local:22` or `Host:my-box:2222`) without
+    /// rejecting empty-host prefixes like `:2` (`研发主机：2号`) or non-numeric labels (`Work:Dev`).
+    private static func containsHostPortPair(in run: String) -> Bool {
+        guard run.contains(":") else { return false }
+        let segments = run.split(separator: ":", omittingEmptySubsequences: false)
+        guard segments.count >= 2 else { return false }
+        for i in 0..<(segments.count - 1) {
+            let hostPart = String(segments[i]).trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            let portPart = String(segments[i + 1]).trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !hostPart.isEmpty,
+                  hostPart.unicodeScalars.contains(where: { v in
+                      (v.value >= 0x30 && v.value <= 0x39)
+                          || (v.value >= 0x41 && v.value <= 0x5A)
+                          || (v.value >= 0x61 && v.value <= 0x7A)
+                  }),
+                  !portPart.isEmpty,
+                  portPart.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                continue
+            }
             return true
-        }
-        if isIPAddress(token) {
-            return true
-        }
-        // Bracketed IPv6 anywhere in the token (`[fe80::1]`, `[2001:db8::1]:22`).
-        if let open = token.firstIndex(of: "["),
-           let close = token[open...].firstIndex(of: "]"),
-           close > open {
-            let inside = String(token[token.index(after: open)..<close])
-            if isIPAddress(inside) { return true }
-        }
-        let colonCount = token.filter { $0 == ":" }.count
-        if colonCount == 1, let colon = token.lastIndex(of: ":") {
-            let hostPart = String(token[..<colon])
-            let portPart = String(token[token.index(after: colon)...])
-            if !hostPart.isEmpty && !portPart.isEmpty && portPart.allSatisfy(\.isASCII) && portPart.allSatisfy(\.isNumber) {
-                return true
-            }
-            if isIPAddress(hostPart) || isIPAddress(portPart) {
-                return true
-            }
-        } else if colonCount >= 2, let firstColon = token.firstIndex(of: ":") {
-            // Catch `label:fe80::1` where an ASCII label precedes an unbracketed IPv6 address.
-            let afterFirst = String(token[token.index(after: firstColon)...])
-            if isIPAddress(afterFirst) {
-                return true
-            }
         }
         return false
     }
