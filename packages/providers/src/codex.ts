@@ -366,6 +366,7 @@ async function ensureWithStatus(
     }
     delete env.CODEX_THREAD_ID;
     delete env.KITE_SESSION_ID;
+    delete env.KITE_CODEX_MCP_SOCKET;
     let resolvedCwd =
       explicitCwd && isAbsolute(explicitCwd) && existsSync(explicitCwd) ? explicitCwd : undefined;
     if (!resolvedCwd && backendKind === "herdr_core" && isHerdrCoreHandle(pane)) {
@@ -408,7 +409,7 @@ async function ensureWithStatus(
       "codex",
       "-c",
       "check_for_update_on_startup=false",
-      ...codexConfigOverrides(process.env, undefined, undefined, undefined, cwd),
+      ...codexConfigOverrides(env, undefined, undefined, undefined, cwd, socket),
       "app-server",
       "--listen",
       `unix://${socket}`,
@@ -522,6 +523,23 @@ async function withBackendRpc<T>(
   } finally {
     rpc.close();
   }
+}
+
+/** Resolve a Codex-launched MCP server only after the owner has loaded a thread.
+ * Never infer an identity from cwd, the last active session, or tool arguments. */
+export async function codexMcpThread(socket: string): Promise<string> {
+  const args = processArgv(process.ppid);
+  check(
+    isAbsolute(socket) && args.includes("app-server") && args.includes(`unix://${socket}`),
+    "Codex MCP parent does not own the configured socket",
+  );
+  requirePrivateSocket(socket);
+  const loaded = await withSocketRpc(socket, 2_000, async (rpc) =>
+    object(await rpc.call("thread/loaded/list", { limit: 2 }, 2_000)),
+  );
+  const threads = array(loaded.data);
+  check(threads.length === 1 && loaded.nextCursor == null, "Expected one loaded Codex MCP thread");
+  return string(threads[0]);
 }
 
 async function createOwnedThreadOnSocket(

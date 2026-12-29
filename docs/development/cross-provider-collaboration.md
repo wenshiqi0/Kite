@@ -17,7 +17,8 @@
 | `packages/providers/src/catalog.ts` | 在 `SessionRecord` 读写与原子修订号 CAS 更新中保留可选 `delegation` 及来源，持久化人类接管后的策略 | 不得破坏旧版 `sessions.json` 读取；不得在目录中存对话正文或密钥 |
 | `packages/providers/src/owner.ts`<br>`packages/providers/src/codex.ts`<br>`crates/kite-app/src/host_node/proxy.rs` | 在受管 harness、Bun Codex 代理与原生 `kite-node` Codex 代理的 `turn/start` 识别人类接管和显式降权 | 不得因 ACP 提交触发接管或改写派生子会话策略 |
 | `packages/providers/src/acp.ts`<br>`packages/providers/src/acp-control.ts` | `KiteAcp` 发布 v2 能力，透传 `model`/`effort`/`serviceTier`，实现异步控制、四档权限校验、交互路由和同 `cwd` 写锁检测。`session/list` 返回已有的 `spawnedBy` | **严禁**在 `KiteAcp` 中新增独立模型循环；**严禁**绕过 `HarnessLifecycle` 直接 `kill` 未知进程；**严禁**在断线时重放 prompt 或审批 |
-| `packages/host/src/acp.ts` | 提供 `kite acp` CLI 与 MCP v2 工具及兼容 `kite_remote_task`，核实 `spawn` 调用方并解析来源与策略，跨 peer 并行 `wait_any` 与读写分桶限流 | 不得把 token、SSH 私钥或 provider API key 打印到 stdout/stderr/日志；不得取消 `StrictHostKeyChecking=yes` |
+| `packages/providers/src/acp-caller.ts` | 统一核验 `spawn`、`answer`、`decide` 的调用方，提供创建时的实时权限 | 不得从工具参数推断权限或把核验失败的受管调用当作外部调用 |
+| `packages/host/src/acp.ts` | 提供 `kite acp` CLI 与 MCP v2 工具及兼容 `kite_remote_task`，依照核验结果绑定任务来源，跨 peer 并行 `wait_any` 与读写分桶限流 | 不得把 token、SSH 私钥或 provider API key 打印到 stdout/stderr/日志，不得取消 `StrictHostKeyChecking=yes` |
 | `crates/kite-agent/src/sessions.rs`<br>`crates/kite-agent/src/subagents.rs` | 保留 `SessionDelegation.spawned_by`（协议字段 `spawnedBy`）。仅 `parent` 使 `is_delegated_child()` 返回 `true`，与 Codex 原生后代统一投影为 `AssociatedTask` | 不得在 Rust 中拼接 UI 文案；不得把缺失实时事实伪造成 `working` |
 | `crates/kite-app/src/core.rs`<br>`crates/kite-app/src/host_node/` | 多主机目录下关联父子会话、推送待审批/待回答通知（复用 RFC 0017）、处理客户端“打开并接管”原子切主机切会话 | 不得在点击通知时自动批准或发送消息；不得在切换选中项时丢失后台运行态 |
 | `crates/kite-ffi/` 与原生客户端（`android/`、`macos/`、`windows/`） | 暴露更新后的 `AssociatedTask`（含来源主机、provider、状态与打开接管动作）；与主聊天复用同一条目渲染组件 | 不得在 ViewModel 实现协议逻辑；不得手改 UniFFI 生成绑定 |
@@ -57,9 +58,9 @@
 1. **工作区与附件路径边界**：
    - `cwd` 与所有本地附件 `resource_link` 路径都必须经 `realpathSync` 校验位于 `--workspace` 配置根目录内，拒绝符号链接逃逸与 `..` 穿越。
 2. **四档权限策略校验与人类接管**
-   - `spawn` 中 `standalone: true` 与显式 `parent` 互斥。设置了 `KITE_SESSION_ID` 或 `CODEX_THREAD_ID` 时必须核实本机目录，标识非法、未唯一匹配、已归档或与显式父引用冲突时拒绝创建。默认绑定 `parent`，独立会话只记 `spawnedBy`。两者均按本机权威运行态解析权限。
+   - `spawn` 中 `standalone: true` 与显式 `parent` 互斥。遵循[统一调用方核验规则](../spec/network-acp-and-collaboration.md#任务分工与会话来源)，覆盖受管 harness、Codex 命令行和没有命令行线程标识的 Codex MCP。默认绑定 `parent`，独立会话只记 `spawnedBy`。两者均按本机权威运行态解析权限。
    - 仅已核实的 Turbo / Full-Auto 调用方默认继承 `auto` 并设 `inheritedFromParent: true`，显式选择其他三档时省略标记。`auto` 保留 `realpath` 与 `writeLock` 校验，不强制独立 Git linked worktree。
-   - 普通人工审批调用方默认 `human_in_the_loop`。`strict` 调用方默认 `strict`，并禁止 `isolated_auto`。两个环境变量均缺失时，外部父引用与显式独立会话均默认 `strict`，后者不写 `parent` 或 `spawnedBy`。上述调用方均不得申请 `auto` 或设置继承标记。
+   - 普通人工审批调用方默认 `human_in_the_loop`。`strict` 调用方默认 `strict`，并禁止 `isolated_auto`。无任何受管绑定时，外部父引用与显式独立会话均默认 `strict`，后者不写 `parent` 或 `spawnedBy`。上述调用方均不得申请 `auto` 或设置继承标记。
    - 执行端 `session/new` 拒绝同时携带 `parent` 与 `spawnedBy`，无来源的原始请求默认 `strict`。`auto` 与 `inheritedFromParent: true` 必须成对出现且 `delegation.parent ?? delegation.spawnedBy` 有值。`_kite/session/submit` 只允许基础策略为 `auto` / `isolated_auto` 的会话使用 `auto`，并禁止 `strict` 提权到 `isolated_auto`。
    - `strict` 仅放行 `allowCommands` 精确匹配且 `raw.cwd === session.cwd` 的命令。`isolated_auto` 须显式声明 `worktreeIsolated: true`，并由执行端验证为独立 Git linked worktree、与已知活动会话无目录重叠且 provider 允许该档位，否则拒绝 `spawn` / `send`。
    - `human_in_the_loop` 下仅独立会话要求执行主机的 Kite Node 可达，问题与审批直达用户客户端与 Inbox。`spawnedBy` 无权代答、代批。子任务由直接父会话检查完整参数，按原请求 ID 分别通过 `_kite/session/answer` 答复问题、`_kite/session/decide` 作一次性决定。存疑或缺少授权时在自己的会话提问，再逐级回传。

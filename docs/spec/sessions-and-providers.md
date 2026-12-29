@@ -81,7 +81,7 @@
 - **前向兼容与未知 Provider 隔离（严禁整包拒收）**：客户端与主机交换的 provider 目录、运行中 harness 清单（`harness-scan`）与会话目录（`catalog-read` / `sessions.json`）**必须**采用逐项校验与前向兼容策略：遇到符合规范标识语法（`^[a-z][a-z0-9_-]{0,63}$`）但当前版本尚未注册的未知 provider ID，或新增的可选 JSON 扩展字段时，**必须**按项跳过未知 provider 能力/运行中 owner，或以原 ID 只读/不透明记录保留会话目录，**不得**因单个未知 provider 整包拒绝整个发现响应或导致已注册 provider 的支持全部失效。仅对 JSON 损坏、数量/体积越界、重复 provider ID、非法标识语法，以及已注册 provider 的非法字段或句柄（如已注册 harness owner 未使用 `kite-harness-*` 句柄，或 `codex`/`claude` 混入 harness 清单）执行 fail-closed 拒绝。显式写/执行入口（新建会话、恢复会话、交接目标选择等）**必须**拒绝未注册 provider，不得误判为其他 provider 或在宿主机启动旧客户端无法控制的进程。
 - 原生模型列表、思考强度、视觉/附件模态与权限配置必须从各自真实后端查询，并贯通同一客户端控件（harness 采用下拉选择器）；不得把适配器缺口伪装成 provider 原生不支持。
 - **流式输出优先与统一实时事件合同（能走流式尽可能走流式）**：凡上游 provider/CLI 协议原生支持公开回复增量流式输出（如 Codex `app-server`、Antigravity / Ply / DSH 的 ACP `agent_message_chunk`、Pi RPC `text_delta` 等），Kite 适配器、受管 owner、Rust Core 与原生客户端**必须**默认全链路透传实时流式增量，**不得**人为缓冲为整轮结束后一次性返回，也**不得**仅依赖慢速历史轮询充当常规回复通道。所有托管 provider owner 推送流式回复时**必须**遵循一致的生命周期事件合同：`turn/started` →（每条公开助手消息开始）`item/started`（`type: "agentMessage"`）→ `item/agentMessage/delta` →（消息收束落盘时）`item/completed`（`type: "agentMessage"`）→ `turn/completed`，并保持实时 `itemId` 与持久化历史记录 ID 一致，确保本端发起、切回活跃会话、断线重连及跨端/子任务旁观场景均可实时流式渲染且不与持久化历史重复。私有推理流（如 Codex `analysis`、ACP `agent_thought_chunk`、Pi `thinking_*`）保持私有，不进入公开聊天流。仅当上游协议确实不提供增量流式能力（如仅支持有界终端尾部的终端型路径）时，才允许降级为块级完成事件或历史轮询，并须在对应 provider 规范中显式说明局限。
-- **受管会话系统提示词与 Kite MCP 注入（[RFC 0035](../../rfcs/0035-provider-system-prompt-and-mcp.md)、[RFC 0039](../../rfcs/0039-shared-memory-v2.md)）**：Kite 在启动或恢复受管模型会话时，通过各 provider 原生非破坏通道统一追加全局系统提示词 `KITE_SYSTEM_PROMPT`（宿主机与桌面走 Kite、共享记忆写入纪律与负向排除、澄清优先使用结构化提问工具）并注入会话级 `kite` / `kite_acp` MCP 服务（显式透传 `KITE_SESSION_ID`）；当本机已配置 Outline 共享知识库且可定位 `kite-setup` 时，同时条件注入 `knowledge` MCP，并在存在本地索引缓存（`~/.cache/kite/knowledge-index.json`）时零网络阻塞附加当前项目与 `global` 的有界记忆索引摘要（硬限 20 条 / 3072 字节）；只读探针不预加载 MCP，不得覆写用户全局配置或污染可见聊天历史。
+- **受管会话系统提示词与 Kite MCP 注入（[RFC 0035](../../rfcs/0035-provider-system-prompt-and-mcp.md)、[RFC 0039](../../rfcs/0039-shared-memory-v2.md)）**：Kite 在启动或恢复受管模型会话时，通过各 provider 原生非破坏通道统一追加全局系统提示词 `KITE_SYSTEM_PROMPT`（宿主机与桌面走 Kite、共享记忆写入纪律与负向排除、澄清优先使用结构化提问工具）并注入会话级 `kite` / `kite_acp` MCP 服务（按 §4.2 绑定当前调用方）；当本机已配置 Outline 共享知识库且可定位 `kite-setup` 时，同时条件注入 `knowledge` MCP，并在存在本地索引缓存（`~/.cache/kite/knowledge-index.json`）时零网络阻塞附加当前项目与 `global` 的有界记忆索引摘要（硬限 20 条 / 3072 字节）；只读探针不预加载 MCP，不得覆写用户全局配置或污染可见聊天历史。
 - 系统提示词要求通过 `kite acp` v2 / `kite_session_*` 派发当前任务的子步骤，由父会话汇总。发现无关问题时，主动提议另开顶层独立会话，用户同意后再创建。用户已明确要求独立会话时直接使用 `standalone: true`。
 - Kite 在启动或恢复会话、生成系统提示词时，用 `statfs` 查询工作目录所在文件系统。仅当用户**可用空间不超过 20 GiB** 时，Kite 在提示词末尾、共享记忆索引之外追加一行固定的 `WARNING`，由模型决定如何处理。空间充足或读取失败时，提示词保持原样。Kite 不扫描目录、不轮询磁盘。
 - 当前已注册 provider 分为两类（见 [packages/protocol/src/index.ts](../../packages/protocol/src/index.ts)）：
@@ -89,6 +89,11 @@
   - **终端型 provider**：`claude`（属于 `PROVIDERS`，未连接时明确显示待连接状态）
 
 ### 4.2 各 Provider 关键规则
+
+所有适配器遵循[调用方身份与权限规则](network-acp-and-collaboration.md#任务分工与会话来源)。新建或恢复会话时，适配器只能传递属于当前会话的身份依据。不得把发起进程的旧标识交给新会话，也不得在模型提示中写死权限。
+
+- Antigravity 等受管 harness 在启动后设置自身的 `KITE_SESSION_ID`，并传给当前会话的 MCP 服务。
+- Codex 启动 app-server 时尚未分配新线程 ID。只向它的 `kite_acp` MCP 注入私有套接字路径 `KITE_CODEX_MCP_SOCKET`。使用时核对直接父进程、私有套接字、唯一已加载线程和本机目录，再校验登记的进程 ID、启动时间与套接字一致。任何一步失败都不得以匿名身份创建独立会话。
 
 | Provider | 协议与机制 | 专项规则 |
 | --- | --- | --- |
