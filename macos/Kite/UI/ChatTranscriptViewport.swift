@@ -1084,23 +1084,25 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 let shouldFollow = tracker.following && !tracker.isLiveScrolling
                 let restoreAboveViewport = !shouldFollow && hasRowStrictlyAboveViewport(in: changedHeights)
                 let anchor = restoreAboveViewport ? captureReadingAnchor() : nil
-                withImmediateLayout {
+                withAtomicAnchorTransaction {
                     tableView.beginUpdates()
                     tableView.insertRows(at: inserted, withAnimation: [])
                     tableView.endUpdates()
                     if !changedHeights.isEmpty {
                         tableView.noteHeightOfRows(withIndexesChanged: changedHeights)
                     }
-                    if let anchor {
+                    tableView.tile()
+                    if shouldFollow {
+                        settleToLatestInCurrentTransaction()
+                    } else if let anchor {
                         restoreAnchor(anchor)
                     }
                 }
-
+                syncTrackerGeometry()
                 if shouldFollow {
-                    settleToLatest()
-                } else {
-                    syncTrackerGeometry()
+                    emitInitialActiveRowsIfNeeded()
                 }
+                self.onLayoutPass?()
                 return
             }
 
@@ -1526,68 +1528,82 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         }
 
         private func settleToLatest() {
-            guard let scrollView, let tableView, !rows.isEmpty else {
+            guard let scrollView, tableView != nil, !rows.isEmpty else {
                 needsInitialBottomAlignment = false
                 syncTrackerGeometry()
+                return
+            }
+            guard scrollView.contentView.bounds.height > 0, currentContentWidth > 0 else { return }
+
+            withAtomicAnchorTransaction {
+                settleToLatestInCurrentTransaction()
+            }
+            syncTrackerGeometry()
+            emitInitialActiveRowsIfNeeded()
+        }
+
+        private func emitInitialActiveRowsIfNeeded() {
+            guard needsInitialActiveRowsEmit, !rows.isEmpty,
+                  let scrollView, scrollView.contentView.bounds.height > 0 else { return }
+            needsInitialActiveRowsEmit = false
+            emitActiveRowsSnapshot()
+        }
+
+        private func settleToLatestInCurrentTransaction() {
+            guard let scrollView, let tableView, !rows.isEmpty else {
+                needsInitialBottomAlignment = false
                 return
             }
             let clip = scrollView.contentView
             guard clip.bounds.height > 0, currentContentWidth > 0 else { return }
 
             let wasInitial = needsInitialBottomAlignment
-            withImmediateLayout {
-                for _ in 0..<6 {
-                    if hasPendingHeightRows {
-                        tableView.noteHeightOfRows(withIndexesChanged: takePendingHeightRows())
-                    }
-                    let viewportHeight = clip.bounds.height
-                    let targetY = max(0, contentTotalHeight - viewportHeight)
-                    let constrained = clip.constrainBoundsRect(
-                        NSRect(origin: NSPoint(x: clip.bounds.minX, y: targetY), size: clip.bounds.size)
-                    )
-                    if abs(constrained.origin.y - clip.bounds.minY) > 0.5 {
-                        clip.scroll(to: constrained.origin)
-                        scrollView.reflectScrolledClipView(clip)
-                    }
-                    tableView.layoutSubtreeIfNeeded()
-                    let settledTargetY = max(0, contentTotalHeight - clip.bounds.height)
-                    if !hasPendingHeightRows && abs(clip.bounds.minY - settledTargetY) <= 0.5 {
-                        break
-                    }
+            for _ in 0..<6 {
+                if hasPendingHeightRows {
+                    tableView.noteHeightOfRows(withIndexesChanged: takePendingHeightRows())
                 }
+                let viewportHeight = clip.bounds.height
+                let targetY = max(0, contentTotalHeight - viewportHeight)
+                let constrained = clip.constrainBoundsRect(
+                    NSRect(origin: NSPoint(x: clip.bounds.minX, y: targetY), size: clip.bounds.size)
+                )
+                if abs(constrained.origin.y - clip.bounds.minY) > 0.5 {
+                    clip.scroll(to: constrained.origin)
+                    scrollView.reflectScrolledClipView(clip)
+                }
+                tableView.layoutSubtreeIfNeeded()
+                let settledTargetY = max(0, contentTotalHeight - clip.bounds.height)
+                if !hasPendingHeightRows && abs(clip.bounds.minY - settledTargetY) <= 0.5 {
+                    break
+                }
+            }
 
-                // Adapt unmeasured row estimate once on initial settle when no custom estimator
-                // is provided, so tall transcripts do not instantiate wasted offscreen rows.
-                if wasInitial && estimatedHeight == nil && !heightCache.isEmpty {
-                    let average = heightCache.values.reduce(0, +) / CGFloat(heightCache.count)
-                    let nextDefault = min(
-                        ChatTranscriptLayoutConstants.maxAdaptiveRowHeight,
-                        max(ChatTranscriptLayoutConstants.estimatedRowHeight, floor(average))
-                    )
-                    if abs(nextDefault - defaultRowHeight) > 4 {
-                        defaultRowHeight = nextDefault
-                        let unmeasured = IndexSet(rows.indices.filter { heightCache[rows[$0].id] == nil })
-                        if !unmeasured.isEmpty {
-                            tableView.noteHeightOfRows(withIndexesChanged: unmeasured)
-                            let targetY = max(0, contentTotalHeight - clip.bounds.height)
-                            let constrained = clip.constrainBoundsRect(
-                                NSRect(origin: NSPoint(x: clip.bounds.minX, y: targetY), size: clip.bounds.size)
-                            )
-                            if abs(constrained.origin.y - clip.bounds.minY) > 0.5 {
-                                clip.scroll(to: constrained.origin)
-                                scrollView.reflectScrolledClipView(clip)
-                            }
-                            tableView.layoutSubtreeIfNeeded()
+            // Adapt unmeasured row estimate once on initial settle when no custom estimator
+            // is provided, so tall transcripts do not instantiate wasted offscreen rows.
+            if wasInitial && estimatedHeight == nil && !heightCache.isEmpty {
+                let average = heightCache.values.reduce(0, +) / CGFloat(heightCache.count)
+                let nextDefault = min(
+                    ChatTranscriptLayoutConstants.maxAdaptiveRowHeight,
+                    max(ChatTranscriptLayoutConstants.estimatedRowHeight, floor(average))
+                )
+                if abs(nextDefault - defaultRowHeight) > 4 {
+                    defaultRowHeight = nextDefault
+                    let unmeasured = IndexSet(rows.indices.filter { heightCache[rows[$0].id] == nil })
+                    if !unmeasured.isEmpty {
+                        tableView.noteHeightOfRows(withIndexesChanged: unmeasured)
+                        let targetY = max(0, contentTotalHeight - clip.bounds.height)
+                        let constrained = clip.constrainBoundsRect(
+                            NSRect(origin: NSPoint(x: clip.bounds.minX, y: targetY), size: clip.bounds.size)
+                        )
+                        if abs(constrained.origin.y - clip.bounds.minY) > 0.5 {
+                            clip.scroll(to: constrained.origin)
+                            scrollView.reflectScrolledClipView(clip)
                         }
+                        tableView.layoutSubtreeIfNeeded()
                     }
                 }
             }
             needsInitialBottomAlignment = false
-            syncTrackerGeometry()
-            if needsInitialActiveRowsEmit && !rows.isEmpty && clip.bounds.height > 0 {
-                needsInitialActiveRowsEmit = false
-                emitActiveRowsSnapshot()
-            }
         }
 
         private func applyHeightChanges(
@@ -1597,10 +1613,14 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         ) {
             guard let tableView, !changedRows.isEmpty else { return }
             if tracker.following && !tracker.isLiveScrolling {
-                withImmediateLayout {
+                withAtomicAnchorTransaction {
                     tableView.noteHeightOfRows(withIndexesChanged: changedRows)
+                    tableView.tile()
+                    settleToLatestInCurrentTransaction()
                 }
-                settleToLatest()
+                syncTrackerGeometry()
+                emitInitialActiveRowsIfNeeded()
+                self.onLayoutPass?()
                 return
             }
 

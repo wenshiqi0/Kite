@@ -378,6 +378,8 @@ class MarkdownTextView(context: Context) : TextView(context) {
         if (sanitized > 0) {
             maxWidth = sanitized
         }
+        forceLayout()
+        (parent as? View)?.forceLayout()
         requestLayout()
     }
 
@@ -386,20 +388,15 @@ class MarkdownTextView(context: Context) : TextView(context) {
         if (selStart >= 0 && selEnd > selStart) onInspect?.invoke()
     }
 
-    /** Keep the measured view reusable without carrying selection, stale width, or actions to another row. */
+    /** Keep the measured view reusable without carrying selection, stale cap, or actions to another row. */
     internal fun resetForReuse() {
         onInspect = null
         onDrawObserver = null
         clearFocus()
         (text as? Spannable)?.let { Selection.removeSelection(it) }
         scrollTo(0, 0)
-        widthLimit = 0
         maxContentWidthPx = 0
         maxWidth = Int.MAX_VALUE
-        boundEffective = null
-        boundAllowAttachments = false
-        boundSpans = null
-        tableRows = emptyArray()
         attachments = emptyList()
         onAttachmentClick = {}
     }
@@ -501,7 +498,7 @@ class MarkdownTextView(context: Context) : TextView(context) {
         val boundedMax = when {
             specMode == MeasureSpec.UNSPECIFIED -> fallbackMax
             maxContentWidthPx > 0 -> minOf(specSize, maxContentWidthPx)
-            else -> minOf(specSize, defaultBoundedWidthPx())
+            else -> specSize
         }.coerceAtLeast(1)
         widthLimit = boundedMax
         if (maxWidth != boundedMax) {

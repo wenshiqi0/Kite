@@ -124,6 +124,7 @@ internal static class ThemeIcons
                 Foreground = Ui.Text,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
+                Margin = iconSize >= 24 && unreadCount > 0 ? new Thickness(0, 2, 0, 0) : new Thickness(0),
             },
         };
         container.Children.Add(iconPlate);

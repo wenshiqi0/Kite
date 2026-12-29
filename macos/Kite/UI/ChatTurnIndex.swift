@@ -1787,9 +1787,10 @@ struct ChatTurnRail: View {
         .focusEffectDisabled()
         .background {
             GeometryReader { proxy in
+                let midY = (proxy.frame(in: .named(Self.coordinateSpaceName)).midY * 2).rounded() / 2
                 Color.clear.preference(
                     key: ChatTurnTickMidYPreference.self,
-                    value: [stop.id: proxy.frame(in: .named(Self.coordinateSpaceName)).midY]
+                    value: [stop.id: midY]
                 )
             }
         }
@@ -1884,6 +1885,7 @@ struct ChatTurnPreviewOverlay: View {
             }
         }
         .frame(width: viewportSize.width, height: viewportSize.height, alignment: .topLeading)
+        .allowsHitTesting(controller.isOpen)
         .animation(activeStop != nil ? motion.micro : KiteMotion.fade, value: activeStop != nil)
     }
 

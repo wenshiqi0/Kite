@@ -1425,8 +1425,8 @@ using (var doc = JsonDocument.Parse("""
     Check(snap.Field("workspace_session_order").Raw().Length > 2 && snap.Field("hosts").Raw().Length > 2
         && snap.Field("composer").Field("models").Raw().Length > 2 && snap.Field("pending_actions").Raw().Length > 2,
         "acceptance snapshot populates session order, hosts, models & pending actions");
-    Check(snap.Array("hosts").Select(Host.From).Count() == 2 && snap.Array("hosts").Select(Host.From).All(h => h.sunshine_port == 47990),
-        "acceptance hosts parse cleanly via Host.From");
+    Check(snap.Array("hosts").Select(Host.From).Count() == 3 && snap.Array("hosts").Select(Host.From).All(h => h.sunshine_port == 47990),
+        "acceptance hosts parse cleanly via Host.From (connected, long .local, and offline hosts)");
 
     var inbox = InboxSnapshotSummary.FromSnapshot(snap);
     var accUnread = InboxProjection.CountUnreadBySession(notices);
@@ -1434,8 +1434,17 @@ using (var doc = JsonDocument.Parse("""
     Check(inbox.PendingActionCount == 1 && inbox.UnreadCount == actualMultiUnread
         && snap.Field("control_room").Number("unread_count") == actualMultiUnread
         && accUnread[("h-prod", "s-approval")] == 1
-        && accUnread[("h-mac", "s-question")] == 12 && accUnread[("h-prod", "s-failed")] == 105,
-        "acceptance fixture unread_count matches actual unread notices and covers 1 / 12 / 99+ (105)");
+        && accUnread[("h-mac", "s-question")] == 12
+        && accUnread[("h-prod", "s-failed")] == 105
+        && accUnread[("h-offline", "s-done")] == 3,
+        "acceptance fixture unread_count matches actual unread notices and covers 1 / 3 (offline) / 12 / 99+ (105)");
+
+    var offlineConn = snap.Array("host_connections").First(hc => hc.Text("host_id") == "h-offline");
+    var offlineSession = offlineConn.Array("sessions").First(s => s.Text("id") == "s-done");
+    var offlineRow = SessionRowPresenter.Build(offlineSession, "h-offline", "gpu-box.ts.net", connected: false, selected: false, unreadCount: accUnread[("h-offline", "s-done")], nowMs: nowMs, showHostCue: true);
+    Check(offlineRow.Status.DimIcon && offlineRow.Line2Text.StartsWith(Strings.StatusOffline, StringComparison.Ordinal)
+        && offlineRow.HostCue == "gpu-box" && offlineRow.UnreadCount == 3,
+        "acceptance offline row dims icon, prefixes 离线, keeps opaque unread badge, and strips .ts.net -> gpu-box");
 
     var activeSession = snap.Array("sessions").First(s => s.Text("id") == snap.Text("selected_session"));
     var activeRow = SessionRowPresenter.Build(activeSession, "h-prod", "wen-h255", connected: true, selected: true, unreadCount: accUnread.GetValueOrDefault(("h-prod", "s-active")), nowMs: nowMs);

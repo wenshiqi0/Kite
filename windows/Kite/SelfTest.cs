@@ -89,11 +89,20 @@ internal static partial class SelfTest
                     Check(m.HostWidth <= expectedCap + 0.5 && m.HostMaxWidth <= SessionRowPresentation.MaxHostCueWidth + 0.01,
                         $"Host cue width ({m.HostWidth:F2}) exceeded cap ({expectedCap:F2})");
 
+                    if (m.SessionId is "s-question" or "s-running")
+                    {
+                        Check(m.HostText!.Contains('…')
+                            && m.HostText.StartsWith("we", StringComparison.Ordinal)
+                            && m.HostText.EndsWith("ni", StringComparison.Ordinal)
+                            && !m.HostText.Contains(".local", StringComparison.Ordinal),
+                            $"Long .local host cue must strip domain and middle-truncate preserving suffix on {m.SessionId}: '{m.HostText}'");
+                    }
+
                     if (m.SessionId == "s-active")
                     {
                         Check(m.UnreadCount == 0 && m.PillRight is null, "Selected session must never render an unread badge");
                     }
-                    else if (m.SessionId is "s-approval" or "s-question" or "s-failed")
+                    else if (m.SessionId is "s-approval" or "s-question" or "s-failed" or "s-done")
                     {
                         Check(m.PillLeft is not null && m.PillTop is not null && m.PillRight is not null
                             && m.RingLeft is not null && m.RingTop is not null, $"Unread badge pill/ring missing on {m.SessionId}");
@@ -111,6 +120,11 @@ internal static partial class SelfTest
                         if (m.SessionId == "s-failed")
                         {
                             Check(m.HasStatusDot && m.UnreadCount == 105, "Failed row must render BOTH red status dot and 99+ blue unread badge");
+                        }
+                        if (m.SessionId == "s-done")
+                        {
+                            Check(m.UnreadCount == 3 && m.HostText == "gpu-box" && m.IconPlateOpacity <= 0.45 && m.BadgeOpacity >= 0.99,
+                                $"Offline row must dim icon ({m.IconPlateOpacity:F2}), keep badge opaque ({m.BadgeOpacity:F2}), and show 'gpu-box' (got '{m.HostText}')");
                         }
                     }
                     else
@@ -160,12 +174,22 @@ internal static partial class SelfTest
                 window.CloseSessionInfoPopoverForAcceptance();
                 await Task.Delay(80);
 
-                // 5. Redesigned Inbox window (Pending + Notice History, zero unread filter/styling)
+                // 5. Redesigned Inbox window (Pending + Notice History, zero unread filter/styling, left-aligned cards)
                 string inboxPath = Path.Combine(outputDir, "windows-ui-inbox.png");
                 var inboxWin = window.CreateInboxWindowForAcceptance();
                 inboxWin.Show();
                 await Task.Delay(180);
                 inboxWin.UpdateLayout();
+                var inboxCards = FindVisualDescendants<Button>(inboxWin)
+                    .Where(b => b.HorizontalContentAlignment == HorizontalAlignment.Left && b.Content is TextBlock)
+                    .ToList();
+                Check(inboxCards.Count >= 4, $"Expected >= 4 left-aligned Inbox cards, got {inboxCards.Count}");
+                foreach (var card in inboxCards)
+                {
+                    var cardText = (TextBlock)card.Content;
+                    var offset = cardText.TranslatePoint(new Point(0, 0), card);
+                    Check(offset.X <= 24.0, $"Inbox card text must be left-aligned (got x={offset.X:F1} inside width={card.ActualWidth:F1})");
+                }
                 CaptureWindowWithOverlay(inboxWin, inboxPath);
                 inboxWin.Close();
                 await Task.Delay(80);
@@ -308,6 +332,17 @@ internal static partial class SelfTest
         }
 
         SavePng(rootBitmap, outputPath);
+    }
+
+    private static IEnumerable<T> FindVisualDescendants<T>(DependencyObject root) where T : DependencyObject
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) yield return match;
+            foreach (var nested in FindVisualDescendants<T>(child)) yield return nested;
+        }
     }
 
     private static void SavePng(BitmapSource bitmap, string outputPath)

@@ -623,9 +623,10 @@ extension String {
 /// Compute the effective Markdown text rendered on screen so phase flips without visible text changes keep view identity.
 /// Uses the shared container/fence scanner and validates synthetic closing `**` strictly inside the trailing open paragraph.
 func effectiveChatMarkdownSource(_ source: String, streaming: Bool, normalized: String? = nil) -> String {
-    let display = normalized ?? normalizeChatMarkdown(source)
-    guard streaming,
-          display.contains("**"),
+    let rawDisplay = normalized ?? normalizeChatMarkdown(source)
+    guard streaming else { return rawDisplay }
+    let display = stripTrailingPartialClosingFence(in: rawDisplay)
+    guard display.contains("**"),
           let lastCharacter = display.last,
           !lastCharacter.isWhitespace,
           !lastCharacter.isNewline,
@@ -658,6 +659,33 @@ func effectiveChatMarkdownSource(_ source: String, streaming: Bool, normalized: 
         return display
     }
     return display + "**"
+}
+
+private func stripTrailingPartialClosingFence(in source: String) -> String {
+    guard let lastChar = source.last, lastChar == "`" || lastChar == "~" else { return source }
+    let utf8 = source.utf8
+    let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
+    guard lines.count >= 2, let lastLine = lines.last, !lastLine.hasNewline else { return source }
+
+    var scanner = MarkdownContainerScanner()
+    var lastResult: MarkdownContainerScanner.LineResult?
+    for idx in lines.indices {
+        let line = lines[idx]
+        let nextRange = (idx + 1 < lines.count) ? lines[idx + 1].contentRange : nil
+        lastResult = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
+    }
+    guard let fence = scanner.openFence,
+          let result = lastResult,
+          result.kind == .fenceBody,
+          result.innerIndent <= 3 else {
+        return source
+    }
+    let content = utf8[result.innerStart..<lastLine.contentEnd]
+    guard !content.isEmpty, content.count < fence.length,
+          content.allSatisfy({ $0 == fence.marker }) else {
+        return source
+    }
+    return String(source[..<lastLine.start])
 }
 
 private func trailingOpenParagraphText(in source: String) -> String? {

@@ -2470,12 +2470,19 @@ extension ChatMarkdownDocument {
         let collectMetrics = metricsState.enabled
 
         let appendedClosingStrong: Bool
+        let splitSource: String
         if effectiveSource == rawDisplaySource {
             appendedClosingStrong = false
+            splitSource = rawDisplaySource
         } else if effectiveSource.utf8.count == rawDisplaySource.utf8.count + 2,
                   effectiveSource.hasPrefix(rawDisplaySource),
                   effectiveSource.hasSuffix("**") {
             appendedClosingStrong = true
+            splitSource = rawDisplaySource
+        } else if effectiveSource.utf8.count < rawDisplaySource.utf8.count,
+                  rawDisplaySource.hasPrefix(effectiveSource) {
+            appendedClosingStrong = false
+            splitSource = effectiveSource
         } else {
             if collectMetrics {
                 recordMetrics(fullDocumentParses: 1, parsedCharacterCount: effectiveSource.count)
@@ -2489,7 +2496,7 @@ extension ChatMarkdownDocument {
         }
 
         let effectiveStreaming = streaming || appendedClosingStrong
-        let split = ChatMarkdownBlockSplitter.split(rawDisplaySource, streaming: effectiveStreaming)
+        let split = ChatMarkdownBlockSplitter.split(splitSource, streaming: effectiveStreaming)
 
         if split.requiresFullDocumentParse || (appendedClosingStrong && split.openTail.isEmpty) {
             if collectMetrics {

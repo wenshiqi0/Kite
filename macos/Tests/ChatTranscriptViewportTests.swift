@@ -840,6 +840,91 @@ final class ChatTranscriptViewportTests: XCTestCase {
         XCTAssertEqual(clockProbe.clockCalls, callsAfterDisable)
         XCTAssertEqual(clockProbe.callbacks, callbacksAfterDisable)
     }
+
+    @MainActor
+    func testOffscreenRowHeightChangesWhileFollowingCommitAtomicallyWithoutIntermediateShift() async throws {
+        let model = AtomicFollowTranscriptModel()
+        let (hosting, window) = presentTranscriptFixture(AtomicFollowTranscript(model: model))
+        defer { window.close() }
+
+        try await waitForLayout(hosting, describing: "Expected atomic follow transcript layout", every: .milliseconds(10)) {
+            guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
+            return scroll.documentView != nil && scroll.contentView.bounds.height > 0 && transcriptAtLatest(scroll)
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        hosting.layoutSubtreeIfNeeded()
+
+        let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
+        let lastRow = tableView.numberOfRows - 1
+        let baselineTailBottomY = tableView.rect(ofRow: lastRow).maxY - scrollView.documentVisibleRect.minY
+
+        var maxIntermediateGapToBottom: CGFloat = 0
+        var maxTailScreenYShift: CGFloat = 0
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                let clip = scrollView.contentView.bounds
+                let totalH = tableView.rect(ofRow: tableView.numberOfRows - 1).maxY
+                let maxOff = max(0, totalH - clip.height)
+                maxIntermediateGapToBottom = max(maxIntermediateGapToBottom, max(0, maxOff - clip.minY))
+                let tailBottomY = tableView.rect(ofRow: tableView.numberOfRows - 1).maxY - clip.minY
+                maxTailScreenYShift = max(maxTailScreenYShift, abs(tailBottomY - baselineTailBottomY))
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        // Mutate offscreen rows above the viewport (simulating idlePremeasure refining earlier estimates)
+        // AND append a tail row while following at bottom.
+        for step in 0..<6 {
+            model.offscreenExtraHeight += (step.isMultiple(of: 2) ? 64 : -40)
+            model.rowCount += 1
+            try await Task.sleep(for: .milliseconds(30))
+            hosting.layoutSubtreeIfNeeded()
+            XCTAssertTrue(transcriptAtLatest(scrollView), "Must remain pinned at latest after atomic step \(step)")
+        }
+
+        XCTAssertLessThanOrEqual(
+            maxIntermediateGapToBottom, 1.0,
+            "Atomic offscreen height changes & tail appends while following must never expose an intermediate gap to bottom (saw \(maxIntermediateGapToBottom)pt)"
+        )
+        XCTAssertLessThanOrEqual(
+            maxTailScreenYShift, 1.0,
+            "Visible tail bottom Y must stay visually locked during offscreen height changes while following (saw \(maxTailScreenYShift)pt)"
+        )
+    }
+}
+
+@MainActor @Observable
+private final class AtomicFollowTranscriptModel {
+    var offscreenExtraHeight: CGFloat = 0
+    var rowCount: Int = 40
+}
+
+private struct AtomicFollowTranscript: View {
+    let model: AtomicFollowTranscriptModel
+
+    private struct Row: Identifiable, Equatable {
+        let id: Int
+        let height: CGFloat
+    }
+
+    var body: some View {
+        let rows = (0..<model.rowCount).map { index in
+            let extra: CGFloat = index < 5 ? model.offscreenExtraHeight : 0
+            return Row(id: index, height: max(28, 60 + extra))
+        }
+        ChatTranscriptViewport(
+            scope: ChatTranscriptScope(host: "fixture", conversation: "atomic-follow"),
+            rows: rows
+        ) { row, _ in
+            Text("Atomic Row \(row.id)")
+                .frame(maxWidth: .infinity, minHeight: row.height, maxHeight: row.height, alignment: .topLeading)
+        }
+    }
 }
 
 @MainActor @Observable

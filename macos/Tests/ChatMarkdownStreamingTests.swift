@@ -1307,6 +1307,61 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testStreamingPartialClosingCodeFenceDoesNotFlashPhantomLineOrCollapseHeight() {
+        let body = "Intro\n\n```swift\nfunc measure() -> CGFloat {\n    return 42\n}\n"
+
+        // Partial backtick closing fences (1..2 backticks, with optional 0..3 leading spaces) are stripped while streaming
+        // so the code block does not temporarily grow by a phantom line and collapse when the 3rd backtick arrives.
+        XCTAssertEqual(effectiveChatMarkdownSource(body + "`", streaming: true), body)
+        XCTAssertEqual(effectiveChatMarkdownSource(body + "``", streaming: true), body)
+        XCTAssertEqual(effectiveChatMarkdownSource(body + "   ``", streaming: true), body)
+
+        // Complete closing fence is preserved as-is.
+        XCTAssertEqual(effectiveChatMarkdownSource(body + "```", streaming: true), body + "```")
+        XCTAssertEqual(effectiveChatMarkdownSource(body + "```\n", streaming: true), body + "```\n")
+
+        // Real code lines starting with backticks or 4+ spaces indentation are NOT stripped.
+        XCTAssertEqual(effectiveChatMarkdownSource(body + "`hello`", streaming: true), body + "`hello`")
+        XCTAssertEqual(effectiveChatMarkdownSource(body + "    ``", streaming: true), body + "    ``")
+
+        // Tilde fences and 4-backtick fences follow the exact same rule.
+        let tildeBody = "Intro\n\n~~~sh\necho ok\n"
+        XCTAssertEqual(effectiveChatMarkdownSource(tildeBody + "~", streaming: true), tildeBody)
+        XCTAssertEqual(effectiveChatMarkdownSource(tildeBody + "~~", streaming: true), tildeBody)
+        XCTAssertEqual(effectiveChatMarkdownSource(tildeBody + "~~~", streaming: true), tildeBody + "~~~")
+
+        let quadBody = "````md\n```\ncode\n"
+        XCTAssertEqual(effectiveChatMarkdownSource(quadBody + "```", streaming: true), quadBody)
+        XCTAssertEqual(effectiveChatMarkdownSource(quadBody + "````", streaming: true), quadBody + "````")
+
+        // Blockquote-nested fences strip only the trailing partial fence line inside the quote.
+        let quotedBody = "> ```swift\n> let x = 1\n"
+        XCTAssertEqual(effectiveChatMarkdownSource(quotedBody + "> ``", streaming: true), quotedBody)
+
+        // Non-streaming (finalized) rendering is 100% lossless and untouched.
+        XCTAssertEqual(effectiveChatMarkdownSource(body + "``", streaming: false), body + "``")
+        XCTAssertEqual(effectiveChatMarkdownSource(tildeBody + "~~", streaming: false), tildeBody + "~~")
+
+        // Verify live rendered SwiftUI height stays monotonic across partial closing fence arrival (0pt bounce/collapse).
+        let sequence = [body, body + "`", body + "``", body + "```", body + "```\n"]
+        let heights: [CGFloat] = sequence.map { text in
+            let host = NSHostingView(
+                rootView: ChatMarkdown(source: text, streaming: true)
+                    .frame(width: 380, alignment: .leading)
+            )
+            host.frame = NSRect(x: 0, y: 0, width: 380, height: 400)
+            host.layoutSubtreeIfNeeded()
+            return ceil(host.fittingSize.height)
+        }
+        for i in 1..<heights.count {
+            XCTAssertEqual(
+                heights[i], heights[0], accuracy: 0.5,
+                "Partial closing fence step \(i) must not spike or collapse code block height: \(heights)"
+            )
+        }
+    }
+
     // MARK: - Helpers
 
     private func collectLinks(in block: ChatMarkdownDocument.Block) -> [URL] {

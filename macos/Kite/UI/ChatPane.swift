@@ -496,7 +496,6 @@ private struct ChatTranscriptSection: View {
                             toggleBookmark(stopID, bookmarkContext: bookmarkContext, destination: destination)
                         }
                     )
-                    .allowsHitTesting(previewController.isOpen)
                 }
             }
             .overlay {
@@ -506,7 +505,7 @@ private struct ChatTranscriptSection: View {
             }
             .coordinateSpace(name: ChatTurnRail.coordinateSpaceName)
             .onPreferenceChange(ChatTurnTickMidYPreference.self) { next in
-                if tickMidYs != next {
+                if !Self.tickMidYsMatch(tickMidYs, next) {
                     tickMidYs = next
                 }
             }
@@ -517,6 +516,17 @@ private struct ChatTranscriptSection: View {
                 syncRailVisibility(stopCount: count, viewportSize: viewportSize)
             }
         }
+    }
+
+    private static func tickMidYsMatch(
+        _ lhs: [ChatEntry.ID: CGFloat],
+        _ rhs: [ChatEntry.ID: CGFloat]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (key, value) in lhs {
+            guard let other = rhs[key], abs(value - other) < 0.5 else { return false }
+        }
+        return true
     }
 
     @MainActor

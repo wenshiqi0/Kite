@@ -187,7 +187,9 @@ internal sealed class MainWindow : Window
         double? PillTop,
         double? PillRight,
         bool PillColorsValid,
-        bool HasStatusDot);
+        bool HasStatusDot,
+        double IconPlateOpacity,
+        double BadgeOpacity);
 
     public MainWindow(string? dataDirectory = null, bool restoreConnections = true, bool syntheticAcceptanceMode = false)
     {
@@ -1068,12 +1070,18 @@ internal sealed class MainWindow : Window
             }
 
             double? ringLeft = null, ringTop = null;
+            double badgeOpacity = 1.0;
             if (ThemeIcons.GetAvatarUnreadBadgeRing(handles.AvatarBadge) is { ActualWidth: > 0 } badgeRing)
             {
                 var rp = badgeRing.TranslatePoint(new Point(0, 0), handles.RowPlate);
                 ringLeft = rp.X;
                 ringTop = rp.Y;
+                badgeOpacity = badgeRing.Opacity;
             }
+
+            double iconPlateOpacity = handles.AvatarBadge.Children.Count > 0 && handles.AvatarBadge.Children[0] is UIElement plate
+                ? plate.Opacity
+                : 1.0;
 
             double? pillLeft = null, pillTop = null, pillRight = null;
             bool pillColorsValid = false;
@@ -1108,7 +1116,9 @@ internal sealed class MainWindow : Window
                 pillTop,
                 pillRight,
                 pillColorsValid,
-                hasStatusDot));
+                hasStatusDot,
+                iconPlateOpacity,
+                badgeOpacity));
         }
         return result;
     }
@@ -2530,12 +2540,14 @@ internal sealed class MainWindow : Window
             };
         }
 
+        // §2.1: 2 DIP vertical gap between consecutive session rows.
         var item = new ListBoxItem
         {
             Content = rowPlate,
             Tag = target,
             ToolTip = model.Tooltip,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(0, 1, 0, 1),
         };
         AutomationProperties.SetName(item, model.AccessibilityLabel);
 
@@ -4796,6 +4808,7 @@ internal sealed class MainWindow : Window
             Content = body,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
         };
+        window.Resources[typeof(ScrollBar)] = Ui.CreateSlimScrollBarStyle();
         string lastInboxSignature = "";
         void Rebuild()
         {
@@ -4815,7 +4828,32 @@ internal sealed class MainWindow : Window
                 Rebuild();
             });
             markAll.IsEnabled = summary.UnreadCount > 0 || unreadNoticeCount > 0;
-            topPanel.Children.Add(Ui.Row(Ui.Label(Strings.InboxTitle, 18), markAll, Ui.Button(Strings.InboxClose, () => { window.Close(); return Task.CompletedTask; })));
+            markAll.Margin = new Thickness(0, 0, 8, 0);
+            var closeButton = Ui.Button(Strings.InboxClose, () => { window.Close(); return Task.CompletedTask; });
+            closeButton.Margin = new Thickness(0);
+
+            var headerActions = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            headerActions.Children.Add(markAll);
+            headerActions.Children.Add(closeButton);
+
+            var titleLabel = Ui.Label(Strings.InboxTitle, 18);
+            titleLabel.FontWeight = FontWeights.SemiBold;
+            titleLabel.Margin = new Thickness(0);
+            titleLabel.VerticalAlignment = VerticalAlignment.Center;
+
+            var headerBar = new DockPanel
+            {
+                LastChildFill = true,
+                Margin = new Thickness(0, 0, 0, 12),
+            };
+            DockPanel.SetDock(headerActions, Dock.Right);
+            headerBar.Children.Add(headerActions);
+            headerBar.Children.Add(titleLabel);
+            topPanel.Children.Add(headerBar);
             if (!string.IsNullOrWhiteSpace(summary.NotificationProblem))
             {
                 var problemBanner = Ui.Label(Strings.InboxProblemBanner, 12, Ui.Warning);
@@ -4849,10 +4887,18 @@ internal sealed class MainWindow : Window
                         + (metaLine.Length > 0 ? "\n" + metaLine : "")
                         + (string.IsNullOrWhiteSpace(action.Summary) ? "" : "\n" + action.Summary);
                     var button = Ui.Button(caption, () => NavigateToSessionAsync(action.Target, closeWindow: window));
+                    button.Content = new TextBlock
+                    {
+                        Text = caption,
+                        TextWrapping = TextWrapping.Wrap,
+                        TextAlignment = TextAlignment.Left,
+                        Foreground = Ui.Text,
+                    };
                     button.HorizontalAlignment = HorizontalAlignment.Stretch;
                     button.HorizontalContentAlignment = HorizontalAlignment.Left;
                     button.Background = Ui.PendingCardBg;
-                    button.Margin = new Thickness(0, 0, 0, 6);
+                    button.Padding = new Thickness(12, 9, 12, 9);
+                    button.Margin = new Thickness(0, 0, 0, 8);
                     content.Children.Add(button);
                 }
             }
@@ -4890,18 +4936,33 @@ internal sealed class MainWindow : Window
                         + (metaLine.Length > 0 ? "\n" + metaLine : "")
                         + (detail.Length > 0 ? "\n" + detail : "");
                     var button = Ui.Button(caption, () => NavigateToSessionAsync(notice.Target, closeWindow: window));
+                    button.Content = new TextBlock
+                    {
+                        Text = caption,
+                        TextWrapping = TextWrapping.Wrap,
+                        TextAlignment = TextAlignment.Left,
+                        Foreground = Ui.Text,
+                    };
                     button.HorizontalAlignment = HorizontalAlignment.Stretch;
                     button.HorizontalContentAlignment = HorizontalAlignment.Left;
                     button.Background = Ui.Surface;
-                    button.Margin = new Thickness(0, 0, 0, 6);
+                    button.Padding = new Thickness(12, 9, 12, 9);
+                    button.Margin = new Thickness(0, 0, 0, 8);
                     content.Children.Add(button);
                 }
             }
         }
         DockPanel.SetDock(topPanel, Dock.Top); body.Children.Add(topPanel);
         var hint = Ui.Label(Strings.InboxNavigateOnlyHint, 11, Ui.Muted);
+        hint.Margin = new Thickness(0, 10, 0, 0);
         DockPanel.SetDock(hint, Dock.Bottom); body.Children.Add(hint);
-        body.Children.Add(new ScrollViewer { Content = content });
+        body.Children.Add(new ScrollViewer
+        {
+            Content = content,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Padding = new Thickness(0, 0, 4, 0),
+        });
         rebuildAction = Rebuild;
         rebuildAction();
         return window;

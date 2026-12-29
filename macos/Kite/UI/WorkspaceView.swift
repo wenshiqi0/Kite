@@ -41,6 +41,7 @@ struct WorkspaceView: View {
     @State private var chatHasTurns = false
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @State private var measuredHeights: [SessionIslandHeightPart: CGFloat] = [:]
+    @State private var heightMeasurementCache = SessionIslandHeightCache()
     @State private var pageFitHeights: [WorkspacePage.ID: CGFloat] = [:]
 
     private var motion: KiteMotionContext {
@@ -139,9 +140,33 @@ struct WorkspaceView: View {
         .onChange(of: list.providers) { _, providers in
             if let sessionProvider, !providers.contains(sessionProvider) { self.sessionProvider = nil }
         }
-        .onPreferenceChange(SessionIslandHeightPreference.self) { measuredHeights = $0 }
+        .onPreferenceChange(SessionIslandHeightPreference.self) { incoming in
+            heightMeasurementCache.latest = incoming
+            // Ignore hidden list preference churn while viewing an active conversation (preferredContentHeight is nil).
+            guard usesMeasuredSessionIslandHeights else { return }
+            if !Self.heightsMatch(measuredHeights, incoming) {
+                measuredHeights = incoming
+            }
+        }
+        .onChange(of: usesMeasuredSessionIslandHeights) { _, active in
+            guard active else { return }
+            let latest = heightMeasurementCache.latest
+            if !Self.heightsMatch(measuredHeights, latest) {
+                measuredHeights = latest
+            }
+        }
         .onPreferenceChange(WorkspacePageFitHeight.self) { incoming in
-            pageFitHeights.merge(incoming) { _, new in new }
+            var next = pageFitHeights
+            var changed = false
+            for (key, value) in incoming {
+                let quantized = ceil(max(0, value))
+                if let existing = next[key], abs(existing - quantized) < 0.5 { continue }
+                next[key] = quantized
+                changed = true
+            }
+            if changed {
+                pageFitHeights = next
+            }
         }
         .onChange(of: preferredContentSize, initial: true) { _, size in
             island?.setPreferredContentSize(width: size.width, height: size.height)
@@ -163,6 +188,21 @@ struct WorkspaceView: View {
             let measured = pageFitHeights[top.id] ?? lastAppliedHeight ?? hi
             return WorkspacePanelSize(width: width, height: min(hi, max(lo, ceil(measured))))
         }
+    }
+
+    private static func heightsMatch(
+        _ lhs: [SessionIslandHeightPart: CGFloat],
+        _ rhs: [SessionIslandHeightPart: CGFloat]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (key, value) in lhs {
+            guard let other = rhs[key], abs(value - other) < 0.5 else { return false }
+        }
+        return true
+    }
+
+    private var usesMeasuredSessionIslandHeights: Bool {
+        showingInbox || (!showingConversation && opening == nil)
     }
 
     private var preferredContentHeight: CGFloat? {
@@ -1737,7 +1777,11 @@ private struct NewSessionActionButtonStyle: ButtonStyle {
     }
 }
 
-private struct SessionIslandHeightPreference: PreferenceKey {
+private final class SessionIslandHeightCache {
+    var latest: [SessionIslandHeightPart: CGFloat] = [:]
+}
+
+struct SessionIslandHeightPreference: PreferenceKey {
     static let defaultValue: [SessionIslandHeightPart: CGFloat] = [:]
 
     static func reduce(value: inout [SessionIslandHeightPart: CGFloat], nextValue: () -> [SessionIslandHeightPart: CGFloat]) {
@@ -1749,7 +1793,17 @@ extension View {
     func measuredForSessionIsland(_ part: SessionIslandHeightPart) -> some View {
         background {
             GeometryReader { geometry in
-                Color.clear.preference(key: SessionIslandHeightPreference.self, value: [part: geometry.size.height])
+                let rawHeight = geometry.size.height.isFinite ? max(0, geometry.size.height) : 0
+                let quantized = ceil(rawHeight)
+                // Cap scrollable LazyVStack row measurements at the island's max expanded height
+                // so scrolling tall lists/Inboxes never triggers preference feedback loops.
+                let reported: CGFloat = switch part {
+                case .listRows, .inboxRows:
+                    min(quantized, SessionIslandPlacement.expandedSize.height)
+                default:
+                    quantized
+                }
+                Color.clear.preference(key: SessionIslandHeightPreference.self, value: [part: reported])
             }
         }
     }

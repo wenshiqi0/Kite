@@ -350,6 +350,7 @@ struct SessionIslandRow: View {
     var availableRowWidth: CGFloat? = nil
     @FocusState private var rowFocused: Bool
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var session: SessionInfo { row.session }
     private var connected: Bool { row.connection == .connected }
@@ -430,6 +431,8 @@ struct SessionIslandRow: View {
                 ringColor: badgeRingColor,
                 decorative: true
             )
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: selected)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(presentation.title)

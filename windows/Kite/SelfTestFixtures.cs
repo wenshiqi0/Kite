@@ -34,11 +34,11 @@ internal static partial class SelfTest
                 Command: "prisma migrate deploy",
                 Cwd: "/work/kite",
                 Question: ""),
-            // Newest of 12 unread on s-question -> renders "12" badge
+            // Newest of 12 unread on s-question -> renders "12" badge and middle-truncated .local host cue
             new(
                 Id: "h-mac/n-question-1",
                 HostId: "h-mac",
-                HostLabel: "wen-mini",
+                HostLabel: "wenshiqideMac-mini.local",
                 SessionId: "s-question",
                 Title: "设计 Android 原生表单 Sheet",
                 Kind: "Question",
@@ -62,16 +62,56 @@ internal static partial class SelfTest
                 Command: "windows/scripts/build-linux.sh",
                 Cwd: "/work/kite",
                 Question: ""),
-            // Already-read history notice on s-done (verifies 0 unread badge + visible in Inbox 通知记录)
+            // Already-read history notice on s-running (verifies 0 unread badge + domain-stripped host in Inbox)
             new(
-                Id: "h-mac/n-done-1",
+                Id: "h-mac/n-running-read",
                 HostId: "h-mac",
-                HostLabel: "wen-mini",
+                HostLabel: "wenshiqideMac-mini.local",
+                SessionId: "s-running",
+                Title: "macOS 灵动岛快捷键回归测试",
+                Kind: "Completed",
+                CreatedMs: nowMs - 750_000,
+                Read: true,
+                Alerted: false,
+                Command: "",
+                Cwd: "/work/kite",
+                Question: ""),
+            // 3 unread notices on offline host h-offline / s-done -> renders dimmed icon + opaque "3" badge + "离线 · preview" + "gpu-box"
+            new(
+                Id: "h-offline/n-done-1",
+                HostId: "h-offline",
+                HostLabel: "gpu-box.ts.net",
                 SessionId: "s-done",
                 Title: "重构聊天记录分页游标校验",
                 Kind: "Completed",
                 CreatedMs: nowMs - 900_000,
-                Read: true,
+                Read: false,
+                Alerted: false,
+                Command: "",
+                Cwd: "/work/kite",
+                Question: ""),
+            new(
+                Id: "h-offline/n-done-2",
+                HostId: "h-offline",
+                HostLabel: "gpu-box.ts.net",
+                SessionId: "s-done",
+                Title: "重构聊天记录分页游标校验",
+                Kind: "Completed",
+                CreatedMs: nowMs - 960_000,
+                Read: false,
+                Alerted: false,
+                Command: "",
+                Cwd: "/work/kite",
+                Question: ""),
+            new(
+                Id: "h-offline/n-done-3",
+                HostId: "h-offline",
+                HostLabel: "gpu-box.ts.net",
+                SessionId: "s-done",
+                Title: "重构聊天记录分页游标校验",
+                Kind: "Completed",
+                CreatedMs: nowMs - 1_020_000,
+                Read: false,
                 Alerted: false,
                 Command: "",
                 Cwd: "/work/kite",
@@ -84,7 +124,7 @@ internal static partial class SelfTest
             list.Add(new(
                 Id: $"h-mac/n-question-{i}",
                 HostId: "h-mac",
-                HostLabel: "wen-mini",
+                HostLabel: "wenshiqideMac-mini.local",
                 SessionId: "s-question",
                 Title: "设计 Android 原生表单 Sheet",
                 Kind: "Completed",
@@ -352,19 +392,20 @@ internal static partial class SelfTest
           "desktop": { "status": "Idle", "takeover": false, "pin": "", "width": 0, "height": 0, "source_width": 0, "source_height": 0 },
           "control_room": {
             "connected_hosts": 2,
-            "total_hosts": 2,
+            "total_hosts": 3,
             "working_sessions": 1,
             "blocked_sessions": 1,
             "pending_action_count": 1,
-            "unread_count": 119,
+            "unread_count": 122,
             "recommended_host_id": "h-prod",
             "hosts": [
               { "host_id": "h-prod", "host_label": "wen-h255", "address": "wen-h255", "connection": "Connected", "terminal_backend": "HerdrCore" },
-              { "host_id": "h-mac", "host_label": "wen-mini", "address": "wen-mini", "connection": "Connected", "terminal_backend": "HerdrCore" }
+              { "host_id": "h-mac", "host_label": "wenshiqideMac-mini.local", "address": "wenshiqideMac-mini.local", "connection": "Connected", "terminal_backend": "HerdrCore" },
+              { "host_id": "h-offline", "host_label": "gpu-box.ts.net", "address": "gpu-box.ts.net", "connection": "Disconnected", "terminal_backend": "HerdrCore" }
             ]
           },
           "pending_action_count": 1,
-          "unread_count": 119,
+          "unread_count": 122,
           "pending_actions": [
             {
               "host_id": "h-prod",
@@ -379,7 +420,8 @@ internal static partial class SelfTest
           ],
           "hosts": [
             { "id": "h-prod", "host": "wen-h255", "port": 22, "username": "wenshiqi", "terminal_path": null, "stream_host": null, "sunshine_port": 47990 },
-            { "id": "h-mac", "host": "wen-mini", "port": 22, "username": "wenshiqi", "terminal_path": null, "stream_host": null, "sunshine_port": 47990 }
+            { "id": "h-mac", "host": "wenshiqideMac-mini.local", "port": 22, "username": "wenshiqi", "terminal_path": null, "stream_host": null, "sunshine_port": 47990 },
+            { "id": "h-offline", "host": "gpu-box.ts.net", "port": 22, "username": "wenshiqi", "terminal_path": null, "stream_host": null, "sunshine_port": 47990 }
           ],
           "providers": [
             { "id": "codex", "name": "Codex", "terminal": true, "skills": true, "attachments": true },
@@ -419,7 +461,7 @@ internal static partial class SelfTest
             { "host_id": "h-mac", "session_id": "s-question" },
             { "host_id": "h-mac", "session_id": "s-running" },
             { "host_id": "h-prod", "session_id": "s-failed" },
-            { "host_id": "h-mac", "session_id": "s-done" }
+            { "host_id": "h-offline", "session_id": "s-done" }
           ],
           "sessions": [
             {
@@ -565,7 +607,17 @@ internal static partial class SelfTest
                   "archived": false,
                   "updated_ms": {{t18m}},
                   "status": "working"
-                },
+                }
+              ]
+            },
+            {
+              "host_id": "h-offline",
+              "connection": "Disconnected",
+              "terminal_backend": "HerdrCore",
+              "providers": [
+                { "id": "claude" }
+              ],
+              "sessions": [
                 {
                   "id": "s-done",
                   "provider": "claude",
