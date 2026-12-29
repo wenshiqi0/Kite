@@ -2,7 +2,9 @@ package io.github.wenshiqi0.kite.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -106,6 +108,13 @@ internal fun SessionHandoffDialog(
     }
 
     var subView by remember(sourceKey) { mutableStateOf<SessionFormSubView>(SessionFormSubView.Main) }
+    val mainScrollState = remember(sourceKey) { ScrollState(0) }
+    var hostPickerQuery by remember(sourceKey) { mutableStateOf("") }
+    val hostPickerListState = remember(sourceKey) { LazyListState() }
+    var worktreePickerQuery by remember(sourceKey, targetHostId) { mutableStateOf("") }
+    val worktreePickerListState = remember(sourceKey, targetHostId) { LazyListState() }
+    var repoPickerQuery by remember(sourceKey, targetHostId) { mutableStateOf("") }
+    val repoPickerListState = remember(sourceKey, targetHostId) { LazyListState() }
     var executing by remember(sourceKey) { mutableStateOf(false) }
     var executeFailed by remember(sourceKey) { mutableStateOf(false) }
 
@@ -268,7 +277,7 @@ internal fun SessionHandoffDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .verticalScroll(rememberScrollState())
+                            .verticalScroll(mainScrollState)
                             .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
@@ -507,6 +516,9 @@ internal fun SessionHandoffDialog(
                         hostConnectionsById = hostConnectionsById,
                         selectedHostId = targetHostId,
                         recommendedHostId = recommendedHostId,
+                        query = hostPickerQuery,
+                        onQueryChange = { hostPickerQuery = it },
+                        listState = hostPickerListState,
                         onSelect = { hostId ->
                             selectTargetHost(hostId)
                             subView = SessionFormSubView.Main
@@ -522,6 +534,9 @@ internal fun SessionHandoffDialog(
                         loading = worktreeState.loadingWorktrees,
                         errorRes = worktreeState.worktreeError,
                         busy = worktreeState.busy,
+                        query = worktreePickerQuery,
+                        onQueryChange = { worktreePickerQuery = it },
+                        listState = worktreePickerListState,
                         onRefresh = worktreeState::refresh,
                         onSelect = { path ->
                             targetCwd = path
@@ -542,6 +557,9 @@ internal fun SessionHandoffDialog(
                     RepoPickerSubView(
                         repos = worktreeState.repos,
                         selectedRepoRoot = worktreeState.effectiveRepoRoot,
+                        query = repoPickerQuery,
+                        onQueryChange = { repoPickerQuery = it },
+                        listState = repoPickerListState,
                         onSelect = { root ->
                             worktreeState.createRepoRoot = root
                             subView = SessionFormSubView.Main

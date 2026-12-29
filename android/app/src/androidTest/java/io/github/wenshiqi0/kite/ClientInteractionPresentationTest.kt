@@ -3,6 +3,7 @@ package io.github.wenshiqi0.kite
 import android.content.Intent
 import android.graphics.Rect
 import android.os.Build
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
@@ -78,6 +79,29 @@ class ClientInteractionPresentationTest {
     private fun actionNode(node: AccessibilityNodeInfo, action: Int): AccessibilityNodeInfo =
         generateSequence(node) { it.parent }.firstOrNull { cur -> cur.actionList.any { it.id == action } }
             ?: error("No ancestor supporting action=$action for text=${node.text} desc=${node.contentDescription}")
+
+    private fun rectOf(node: AccessibilityNodeInfo): Rect = Rect().also { node.getBoundsInScreen(it) }
+
+    private fun editableNodeOf(node: AccessibilityNodeInfo): AccessibilityNodeInfo {
+        fun findEditable(cur: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+            cur ?: return null
+            if (cur.isEditable || cur.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }) return cur
+            for (i in 0 until cur.childCount) findEditable(cur.getChild(i))?.let { return it }
+            return null
+        }
+        return findEditable(node) ?: actionNode(node, AccessibilityNodeInfo.ACTION_SET_TEXT)
+    }
+
+    private fun setText(node: AccessibilityNodeInfo, value: String) {
+        val editable = editableNodeOf(node)
+        editable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) }
+        assertTrue(
+            "ACTION_SET_TEXT failed on ${editable.className} desc=${editable.contentDescription}",
+            editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args),
+        )
+        SystemClock.sleep(100)
+    }
 
     private fun overlay(content: @Composable () -> Unit, block: () -> Unit) {
         val activity = test.startActivitySync(
@@ -726,6 +750,369 @@ class ClientInteractionPresentationTest {
                 find(exactText = ctx.getString(R.string.handoff_session_title)) != null &&
                     find(exactText = ctx.getString(R.string.handoff_session_send_confirm_title)) == null
             }
+        }
+    }
+
+    @Test
+    fun sessionFormSubViewsPreserveQueryAndScrollAcrossReturns() {
+        val ctx = test.targetContext
+        val density = ctx.resources.displayMetrics.density
+        val hosts = (1..7).map { i ->
+            HostRecord("h$i", "host-alpha-%02d".format(i), 22u, "dev", null, null, 47989u)
+        }
+        val codex = ProviderInfo("codex", true, true, true, true, true, true, true, true)
+        val claude = ProviderInfo("claude", true, true, true, true, true, true, true, true)
+        val antigravity = ProviderInfo("antigravity", true, true, true, false, false, false, false, true)
+        val providers = listOf(codex, claude, antigravity)
+        val worktreeItems = buildList {
+            for (i in 0 until 6) {
+                add(
+                    WorktreeInfo(
+                        path = "/home/dev/Kite-other-%02d".format(i),
+                        branch = "feat/other-%02d".format(i),
+                        headSha = "10000%02d".format(i),
+                        linked = true,
+                        dirty = false,
+                        activeSessionIds = emptyList(),
+                        writeLockedBy = null,
+                    ),
+                )
+            }
+            for (i in 0 until 24) {
+                add(
+                    WorktreeInfo(
+                        path = "/home/dev/Kite-match-%02d".format(i),
+                        branch = "feat/match-%02d".format(i),
+                        headSha = "20000%02d".format(i),
+                        linked = true,
+                        dirty = false,
+                        activeSessionIds = emptyList(),
+                        writeLockedBy = null,
+                    ),
+                )
+            }
+        }
+        val worktrees = WorktreeInventoryInfo(
+            hostId = "h1",
+            roots = listOf("/home/dev"),
+            repos = listOf(
+                WorktreeRepoInfo(
+                    repoRoot = "/home/dev/Kite",
+                    repoName = "Kite",
+                    worktrees = worktreeItems,
+                ),
+            ),
+        )
+        val searchDesc = ctx.getString(R.string.worktree_picker_search)
+        val worktreeActionLabel = ctx.getString(R.string.worktree_picker_action)
+        val removeDesc = ctx.getString(R.string.worktree_remove)
+
+        fun assertWorktreePickerPreservesQueryAndScrollAcrossRemoveReturn(sheetWindowId: Int) {
+            waitFor("Worktree picker opens with unfiltered items") {
+                find(exactText = ctx.getString(R.string.worktree_picker_title)) != null &&
+                    find(text = "Kite @ feat/other-00") != null
+            }
+            assertEquals(
+                "Worktree picker must stay in the same modal window",
+                sheetWindowId,
+                requireNotNull(find(exactText = ctx.getString(R.string.worktree_picker_title))).windowId,
+            )
+
+            // Type query "match-" so only the 24 matching linked worktrees remain.
+            setText(requireNotNull(find(description = searchDesc)), "match-")
+            waitFor("Search query filters worktree list to matching branches") {
+                find(text = "Kite @ feat/other-00") == null &&
+                    find(text = "Kite @ feat/match-00") != null
+            }
+
+            // Scroll the filtered WorktreePicker list forward until feat/match-00 scrolls off top.
+            val listScroller = actionNode(
+                requireNotNull(find(text = "Kite @ feat/match-00")),
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,
+            )
+            assertTrue(listScroller.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD))
+            waitFor("Filtered WorktreePicker list scrolls past feat/match-00") {
+                find(text = "Kite @ feat/match-00") == null
+            }
+            val visibleMatches = (5..23).mapNotNull { idx ->
+                val label = "Kite @ feat/match-%02d".format(idx)
+                find(text = label)?.let { label to rectOf(it).top }
+            }
+            assertTrue("Expected scrolled-to matching worktrees to be visible", visibleMatches.isNotEmpty())
+            val (scrolledLabel, scrolledTopBefore) = visibleMatches[visibleMatches.size / 2]
+
+            // Open inline removal confirmation, then press Back to return to WorktreePicker.
+            val removeBtn = actionNode(requireNotNull(find(description = removeDesc)), AccessibilityNodeInfo.ACTION_CLICK)
+            assertTrue(removeBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Remove confirmation opens inline inside same window") {
+                find(exactText = ctx.getString(R.string.worktree_remove_confirm_title)) != null
+            }
+            assertEquals(
+                "Remove confirmation must stay in the same modal window",
+                sheetWindowId,
+                requireNotNull(find(exactText = ctx.getString(R.string.worktree_remove_confirm_title))).windowId,
+            )
+            test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+            waitFor("Back returns from ConfirmRemoveWorktree to WorktreePicker") {
+                find(exactText = ctx.getString(R.string.worktree_picker_title)) != null &&
+                    find(exactText = ctx.getString(R.string.worktree_remove_confirm_title)) == null
+            }
+
+            // Both search query AND LazyColumn scroll position must be preserved.
+            val restoredSearch = editableNodeOf(requireNotNull(find(description = searchDesc)))
+            assertEquals("WorktreePicker search query must be preserved after returning from removal confirmation", "match-", restoredSearch.text?.toString())
+            assertNull("Non-matching worktrees must stay filtered out after return", find(text = "Kite @ feat/other-00"))
+            assertNull("WorktreePicker scroll must NOT reset back to feat/match-00", find(text = "Kite @ feat/match-00"))
+            val restoredItem = requireNotNull(find(text = scrolledLabel)) {
+                "Previously visible item '$scrolledLabel' must remain visible at preserved scroll position"
+            }
+            val scrolledTopAfter = rectOf(restoredItem).top
+            assertTrue(
+                "WorktreePicker scroll offset drifted (before=$scrolledTopBefore after=$scrolledTopAfter)",
+                kotlin.math.abs(scrolledTopAfter - scrolledTopBefore) <= (12 * density).toInt(),
+            )
+        }
+
+        // 1. NewSessionDialog: verify WorktreePicker -> ConfirmRemoveWorktree -> WorktreePicker AND WorktreePicker -> Main.
+        var selectedHost by mutableStateOf("h1")
+        var selectedProvider by mutableStateOf("codex")
+        var selectedProject by mutableStateOf("")
+        var sessionName by mutableStateOf("Draft Title Kept")
+
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            val state = vm.engine.state.collectAsState().value
+            val snapshot = state?.copy(
+                hosts = hosts,
+                hostConnections = hosts.map { host ->
+                    HostConnectionInfo(host.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, emptyList(), null, providers, SessionSortOrder.NEWEST)
+                },
+            )
+            NewSessionDialog(
+                vm = vm,
+                state = snapshot,
+                selectedHost = selectedHost,
+                onSelectHost = { selectedHost = it },
+                provider = selectedProvider,
+                onSelectProvider = { selectedProvider = it },
+                sessionName = sessionName,
+                onSessionNameChange = { sessionName = it },
+                project = selectedProject,
+                onProjectChange = { selectedProject = it },
+                onConfirm = {},
+                onDismiss = {},
+                previewWorktrees = worktrees,
+            )
+        }) {
+            waitFor("NewSessionDialog opens with top host visible") {
+                find(exactText = ctx.getString(R.string.new_session)) != null &&
+                    find(text = "host-alpha-01") != null
+            }
+            val sheetWindowId = requireNotNull(find(exactText = ctx.getString(R.string.new_session))).windowId
+            val host1TopInitial = rectOf(requireNotNull(find(text = "host-alpha-01"))).top
+
+            // Scroll Main form down so host-alpha-01 scrolls off and bottom draft field + worktree card are visible.
+            val mainScroller = actionNode(
+                requireNotNull(find(text = "host-alpha-01")),
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,
+            )
+            assertTrue(mainScroller.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD))
+            waitFor("NewSessionDialog main form scrolls to reveal worktree card and session draft") {
+                val host1Node = find(text = "host-alpha-01")
+                val hostScrolled = host1Node == null || rectOf(host1Node).top < host1TopInitial - (100 * density).toInt()
+                hostScrolled &&
+                    find(text = worktreeActionLabel) != null &&
+                    find(text = "Draft Title Kept") != null
+            }
+            val worktreeTopBefore = rectOf(requireNotNull(find(text = worktreeActionLabel))).top
+            val draftTopBefore = rectOf(requireNotNull(find(text = "Draft Title Kept"))).top
+
+            // Open WorktreePicker -> ConfirmRemoveWorktree -> Back -> verify WorktreePicker query & scroll.
+            assertTrue(
+                actionNode(requireNotNull(find(text = worktreeActionLabel)), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            assertWorktreePickerPreservesQueryAndScrollAcrossRemoveReturn(sheetWindowId)
+
+            // Back from WorktreePicker -> Main must preserve main form scroll position and draft text.
+            test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+            waitFor("Back returns from WorktreePicker to NewSessionDialog Main") {
+                find(exactText = ctx.getString(R.string.new_session)) != null &&
+                    find(exactText = ctx.getString(R.string.worktree_picker_title)) == null
+            }
+            val host1After = find(text = "host-alpha-01")
+            assertTrue(
+                "NewSessionDialog main scroll must NOT reset to top (host1After=$host1After)",
+                host1After == null || rectOf(host1After).top < host1TopInitial - (100 * density).toInt(),
+            )
+            val worktreeTopAfter = rectOf(requireNotNull(find(text = worktreeActionLabel))).top
+            val draftTopAfter = rectOf(requireNotNull(find(text = "Draft Title Kept"))).top
+            assertTrue(
+                "NewSessionDialog main scroll offset drifted on return (worktree before=$worktreeTopBefore after=$worktreeTopAfter)",
+                kotlin.math.abs(worktreeTopAfter - worktreeTopBefore) <= (12 * density).toInt(),
+            )
+            assertTrue(
+                "NewSessionDialog draft field position drifted on return (draft before=$draftTopBefore after=$draftTopAfter)",
+                kotlin.math.abs(draftTopAfter - draftTopBefore) <= (12 * density).toInt(),
+            )
+            assertEquals("Draft Title Kept", sessionName)
+        }
+
+        // 2. SessionHandoffDialog: verify WorktreePicker -> ConfirmRemoveWorktree -> WorktreePicker, WorktreePicker -> Main, and ConfirmImmediateSend -> Main.
+        val handoffHosts = hosts.take(4)
+        val sourceSession = SessionInfo(
+            id = "s-src-hoist",
+            provider = "codex",
+            title = "Hoist sub-view state",
+            preview = "Preserve scroll and search",
+            cwd = "",
+            archived = false,
+            updatedMs = System.currentTimeMillis(),
+            agentId = "a-src",
+            status = "done",
+            recorded = true,
+            subagents = emptyList(),
+            subagentsError = false,
+            delegatedChild = false,
+            gitWorkspace = GitWorkspaceInfo("Kite", "/home/dev/Kite", "feat/ui-audit", linked = true, writeLocked = false),
+            delegationPolicy = null,
+            inheritedFromParent = false,
+            role = null,
+            label = null,
+            handoffOrigin = null,
+            workflowSummary = null,
+        )
+        val handoffPrompt = "Continue Android §5.6 verification on target host."
+        val previewBrief = SessionHandoffBriefInfo(
+            sourceHostId = "h1",
+            sourceHostLabel = "host-alpha-01",
+            sourceSessionId = "s-src-hoist",
+            sourceProvider = "codex",
+            title = "Hoist sub-view state",
+            cwd = "",
+            gitWorkspace = sourceSession.gitWorkspace,
+            gitStatusSummary = "M android/NewSessionDialog.kt\nM android/SessionHandoffDialog.kt",
+            gitDiffStat = "2 files changed, 80 insertions(+)",
+            recentSummary = "Hoisted scroll and search state across sub-views.",
+            suggestedPrompt = handoffPrompt,
+            capturedMs = System.currentTimeMillis(),
+        )
+        val sourceLabel = ctx.getString(R.string.handoff_session_source_label)
+
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            val state = vm.engine.state.collectAsState().value
+            val snapshot = state?.copy(
+                hosts = handoffHosts,
+                hostConnections = handoffHosts.mapIndexed { idx, host ->
+                    HostConnectionInfo(
+                        host.id,
+                        ConnectionStatus.CONNECTED,
+                        TerminalBackendKind.HERDR_CORE,
+                        null,
+                        if (idx == 0) listOf(sourceSession) else emptyList(),
+                        null,
+                        providers,
+                        SessionSortOrder.NEWEST,
+                    )
+                },
+            )
+            SessionHandoffDialog(
+                vm = vm,
+                state = snapshot,
+                source = SessionHandoffTarget("h1", sourceSession),
+                onCompleted = {},
+                onDismiss = {},
+                previewBrief = previewBrief,
+                previewWorktrees = worktrees,
+            )
+        }) {
+            waitFor("SessionHandoffDialog opens with source card visible") {
+                find(exactText = ctx.getString(R.string.handoff_session_title)) != null &&
+                    find(exactText = sourceLabel) != null
+            }
+            val handoffWindowId = requireNotNull(find(exactText = ctx.getString(R.string.handoff_session_title))).windowId
+            val sourceTopInitial = rectOf(requireNotNull(find(exactText = sourceLabel))).top
+
+            // Scroll Handoff Main form down until worktree card and prompt draft are both visible.
+            for (step in 1..4) {
+                if (find(text = worktreeActionLabel) != null && find(text = handoffPrompt) != null) break
+                val anchor = find(text = worktreeActionLabel)
+                    ?: find(text = "Antigravity")
+                    ?: find(text = "Codex")
+                    ?: find(text = "host-alpha-04")
+                    ?: find(exactText = sourceLabel)
+                val scroller = actionNode(requireNotNull(anchor), AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                if (!scroller.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) break
+                SystemClock.sleep(250)
+            }
+            waitFor("SessionHandoffDialog main form scrolls past source card to reveal worktree card and prompt") {
+                val sourceNode = find(exactText = sourceLabel)
+                val sourceScrolled = sourceNode == null || rectOf(sourceNode).top < sourceTopInitial - (100 * density).toInt()
+                sourceScrolled &&
+                    find(text = worktreeActionLabel) != null &&
+                    find(text = handoffPrompt) != null
+            }
+            val handoffWorktreeTopBefore = rectOf(requireNotNull(find(text = worktreeActionLabel))).top
+            val handoffPromptTopBefore = rectOf(requireNotNull(find(text = handoffPrompt))).top
+
+            // Open WorktreePicker -> ConfirmRemoveWorktree -> Back -> verify WorktreePicker query & scroll.
+            assertTrue(
+                actionNode(requireNotNull(find(text = worktreeActionLabel)), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            assertWorktreePickerPreservesQueryAndScrollAcrossRemoveReturn(handoffWindowId)
+
+            // Return WorktreePicker -> Main and assert Handoff main scroll + prompt draft preserved.
+            test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+            waitFor("Back returns from WorktreePicker to SessionHandoffDialog Main") {
+                find(exactText = ctx.getString(R.string.handoff_session_title)) != null &&
+                    find(exactText = ctx.getString(R.string.worktree_picker_title)) == null
+            }
+            val sourceAfterWorktree = find(exactText = sourceLabel)
+            assertTrue(
+                "Handoff main scroll must NOT reset after WorktreePicker return",
+                sourceAfterWorktree == null || rectOf(sourceAfterWorktree).top < sourceTopInitial - (100 * density).toInt(),
+            )
+            val handoffPromptTopAfterWorktree = rectOf(requireNotNull(find(text = handoffPrompt))).top
+            assertTrue(
+                "Handoff prompt position drifted after WorktreePicker return (before=$handoffPromptTopBefore after=$handoffPromptTopAfterWorktree)",
+                kotlin.math.abs(handoffPromptTopAfterWorktree - handoffPromptTopBefore) <= (12 * density).toInt(),
+            )
+
+            // Open ConfirmImmediateSend -> Cancel -> assert Handoff main scroll + prompt draft preserved.
+            assertTrue(
+                actionNode(requireNotNull(find(exactText = ctx.getString(R.string.handoff_session_send_action))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("Immediate-send confirmation opens inline inside Handoff sheet") {
+                find(exactText = ctx.getString(R.string.handoff_session_send_confirm_title)) != null
+            }
+            assertTrue(
+                actionNode(requireNotNull(find(exactText = ctx.getString(R.string.cancel))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("Cancel returns from ConfirmImmediateSend to Handoff Main") {
+                find(exactText = ctx.getString(R.string.handoff_session_title)) != null &&
+                    find(exactText = ctx.getString(R.string.handoff_session_send_confirm_title)) == null
+            }
+            val sourceAfterConfirm = find(exactText = sourceLabel)
+            assertTrue(
+                "Handoff main scroll must NOT reset after ConfirmImmediateSend return",
+                sourceAfterConfirm == null || rectOf(sourceAfterConfirm).top < sourceTopInitial - (100 * density).toInt(),
+            )
+            val handoffWorktreeTopAfterConfirm = rectOf(requireNotNull(find(text = worktreeActionLabel))).top
+            val handoffPromptTopAfterConfirm = rectOf(requireNotNull(find(text = handoffPrompt))).top
+            assertTrue(
+                "Handoff worktree card drifted after ConfirmImmediateSend return (before=$handoffWorktreeTopBefore after=$handoffWorktreeTopAfterConfirm)",
+                kotlin.math.abs(handoffWorktreeTopAfterConfirm - handoffWorktreeTopBefore) <= (12 * density).toInt(),
+            )
+            assertTrue(
+                "Handoff prompt drifted after ConfirmImmediateSend return (before=$handoffPromptTopBefore after=$handoffPromptTopAfterConfirm)",
+                kotlin.math.abs(handoffPromptTopAfterConfirm - handoffPromptTopBefore) <= (12 * density).toInt(),
+            )
         }
     }
 }

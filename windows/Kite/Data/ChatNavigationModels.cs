@@ -1498,7 +1498,7 @@ internal sealed class ChatFindController : IDisposable
             prior = activeCts;
             activeCts = null;
         }
-        CancelAndDispose(prior);
+        CancelQuietly(prior);
     }
 
     public void CancelPending()
@@ -1512,13 +1512,14 @@ internal sealed class ChatFindController : IDisposable
             prior = activeCts;
             activeCts = null;
         }
-        CancelAndDispose(prior);
+        CancelQuietly(prior);
     }
 
     /// <summary>
     /// Schedules a cancellable background search against an immutable item snapshot.
     /// Typing debounces; streaming refreshes coalesce; an active explicit head-prepend jump search
-    /// is NEVER cancelled by passive tail streaming updates (passive updates coalesce and run immediately after).
+    /// is NEVER cancelled by passive tail streaming updates (passive updates coalesce and run immediately after
+    /// unless superseded by any newer search, option toggle, cancellation, or context switch).
     /// </summary>
     public Task ScheduleSearchAsync(
         string context,
@@ -1532,15 +1533,56 @@ internal sealed class ChatFindController : IDisposable
         Action<ChatFindSearchResult> onCompleted,
         long userNavigationGeneration = 0,
         FindPendingPrependJump? pendingPrependJump = null,
-        int? overrideDelayMs = null)
+        int? overrideDelayMs = null) =>
+        ScheduleSearchCoreAsync(
+            context,
+            revision,
+            immutableSnapshot,
+            query,
+            includeTools,
+            navigateToFirst,
+            immediate,
+            passiveCoalesced,
+            onCompleted,
+            userNavigationGeneration,
+            pendingPrependJump,
+            overrideDelayMs,
+            requiredCurrentGeneration: null);
+
+    private Task ScheduleSearchCoreAsync(
+        string context,
+        long revision,
+        IReadOnlyList<JsonElement> immutableSnapshot,
+        string query,
+        bool includeTools,
+        bool navigateToFirst,
+        bool immediate,
+        bool passiveCoalesced,
+        Action<ChatFindSearchResult> onCompleted,
+        long userNavigationGeneration,
+        FindPendingPrependJump? pendingPrependJump,
+        int? overrideDelayMs,
+        long? requiredCurrentGeneration)
     {
         long gen;
         CancellationTokenSource? prior;
         CancellationTokenSource cts;
+        CancellationToken token;
 
         lock (gate)
         {
             if (disposed) return Task.CompletedTask;
+
+            // §4.1.4 B-8: When claiming a deferred passive refresh after a prepend completion callback,
+            // validate atomically under the same lock that nothing superseded the original prepend generation.
+            if (requiredCurrentGeneration is { } expectedGen
+                && (currentGeneration != expectedGen
+                    || context != currentContext
+                    || query != currentQuery
+                    || includeTools != currentIncludeTools))
+            {
+                return Task.CompletedTask;
+            }
 
             // §4.1.4 B-8: A passive tail/streaming refresh arriving while an explicit head-prepend search
             // is in flight must NEVER cancel or drop the prepend jump. Coalesce and defer it until after.
@@ -1551,14 +1593,17 @@ internal sealed class ChatFindController : IDisposable
                 && query == currentQuery
                 && includeTools == currentIncludeTools)
             {
-                deferredPassive = new DeferredPassiveSearch(
-                    context,
-                    revision,
-                    immutableSnapshot,
-                    query,
-                    includeTools,
-                    userNavigationGeneration,
-                    onCompleted);
+                if (deferredPassive is null || revision >= deferredPassive.Revision)
+                {
+                    deferredPassive = new DeferredPassiveSearch(
+                        context,
+                        revision,
+                        immutableSnapshot,
+                        query,
+                        includeTools,
+                        userNavigationGeneration,
+                        onCompleted);
+                }
                 return Task.CompletedTask;
             }
 
@@ -1571,37 +1616,48 @@ internal sealed class ChatFindController : IDisposable
             deferredPassive = null;
             prior = activeCts;
             cts = new CancellationTokenSource();
+            token = cts.Token;
             activeCts = cts;
         }
 
-        CancelAndDispose(prior);
+        CancelQuietly(prior);
 
         if (string.IsNullOrWhiteSpace(query) || immutableSnapshot.Count == 0)
         {
+            bool deliverEmpty;
             lock (gate)
             {
-                if (gen == currentGeneration) activeHasPrependJump = false;
+                if (gen == currentGeneration)
+                {
+                    activeHasPrependJump = false;
+                    if (ReferenceEquals(activeCts, cts)) activeCts = null;
+                }
+                deliverEmpty = !disposed
+                    && !token.IsCancellationRequested
+                    && gen == currentGeneration
+                    && context == currentContext
+                    && query == currentQuery
+                    && includeTools == currentIncludeTools;
             }
-            var empty = new ChatFindSearchResult(
-                gen,
-                context,
-                revision,
-                query,
-                includeTools,
-                navigateToFirst,
-                userNavigationGeneration,
-                Array.Empty<ChatFindMatch>(),
-                pendingPrependJump,
-                PrependedMatch: null);
-            if (IsLatest(gen, context, query, includeTools, cts.Token))
+            cts.Dispose();
+            if (deliverEmpty)
             {
-                onCompleted(empty);
+                onCompleted(new ChatFindSearchResult(
+                    gen,
+                    context,
+                    revision,
+                    query,
+                    includeTools,
+                    navigateToFirst,
+                    userNavigationGeneration,
+                    Array.Empty<ChatFindMatch>(),
+                    pendingPrependJump,
+                    PrependedMatch: null));
             }
             return Task.CompletedTask;
         }
 
         int delayMs = overrideDelayMs ?? (pendingPrependJump is not null || immediate ? 0 : (passiveCoalesced ? passiveCoalesceMs : inputDebounceMs));
-        var token = cts.Token;
 
         return Task.Run(async () =>
         {
@@ -1630,6 +1686,7 @@ internal sealed class ChatFindController : IDisposable
                     if (gen == currentGeneration)
                     {
                         activeHasPrependJump = false;
+                        if (ReferenceEquals(activeCts, cts)) activeCts = null;
                         if (deliver)
                         {
                             nextPassive = deferredPassive;
@@ -1655,7 +1712,10 @@ internal sealed class ChatFindController : IDisposable
 
                 if (nextPassive is not null)
                 {
-                    await ScheduleSearchAsync(
+                    // Atomically verify gen is STILL currentGeneration under gate before claiming deferred work;
+                    // if a new query, passive refresh, cancellation, or context switch arrived during/after
+                    // onCompleted, ScheduleSearchCoreAsync drops nextPassive without touching active state.
+                    await ScheduleSearchCoreAsync(
                         nextPassive.Context,
                         nextPassive.Revision,
                         nextPassive.Snapshot,
@@ -1666,37 +1726,33 @@ internal sealed class ChatFindController : IDisposable
                         passiveCoalesced: true,
                         nextPassive.OnCompleted,
                         userNavigationGeneration: nextPassive.UserNavigationGeneration,
-                        pendingPrependJump: null).ConfigureAwait(false);
+                        pendingPrependJump: null,
+                        overrideDelayMs: null,
+                        requiredCurrentGeneration: gen).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException)
             {
                 lock (gate)
                 {
-                    if (gen == currentGeneration) activeHasPrependJump = false;
+                    if (gen == currentGeneration)
+                    {
+                        activeHasPrependJump = false;
+                        if (ReferenceEquals(activeCts, cts)) activeCts = null;
+                    }
                 }
+            }
+            finally
+            {
+                cts.Dispose();
             }
         }, CancellationToken.None);
     }
 
-    private bool IsLatest(long gen, string context, string query, bool includeTools, CancellationToken token)
-    {
-        if (token.IsCancellationRequested) return false;
-        lock (gate)
-        {
-            return !disposed
-                && gen == currentGeneration
-                && context == currentContext
-                && query == currentQuery
-                && includeTools == currentIncludeTools;
-        }
-    }
-
-    private static void CancelAndDispose(CancellationTokenSource? cts)
+    private static void CancelQuietly(CancellationTokenSource? cts)
     {
         if (cts is null) return;
         try { cts.Cancel(); } catch (ObjectDisposedException) { }
-        try { cts.Dispose(); } catch (ObjectDisposedException) { }
     }
 
     public void Dispose()
@@ -1712,7 +1768,7 @@ internal sealed class ChatFindController : IDisposable
             prior = activeCts;
             activeCts = null;
         }
-        CancelAndDispose(prior);
+        CancelQuietly(prior);
     }
 }
 

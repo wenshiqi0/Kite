@@ -1258,6 +1258,126 @@ using (var doc = JsonDocument.Parse("""
     Check(b8Tracker.PendingPrependJump is not null, "B-8 PendingPrependJump armed before reset");
     b8Tracker.OnConversationDelta("h1/s1", 7, wasReset: true, new HashSet<string>(), historyStillLoading: false);
     Check(b8Tracker.PendingPrependJump is null, "B-8 conversation reset clears unconsumed PendingPrependJump");
+
+    // Ordering 4 (Round 3 race): Query B submitted synchronously INSIDE query A's prepend completion callback
+    // MUST NOT be cancelled or starved by query A's stale deferred passive refresh!
+    {
+        var raceMirror = new ConversationMirror();
+        using (var d1 = JsonDocument.Parse("""{"context":"h1/s1","revision":1,"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"beta-hit","role":"Assistant","blocks":[{"Text":{"text":"beta target match"}}]}]}]}"""))
+            raceMirror.Apply(d1.RootElement);
+        using (var d2 = JsonDocument.Parse("""{"context":"h1/s1","revision":2,"reset":false,"edits":[{"at":0,"remove":0,"items":[{"id":"alpha-old","role":"User","blocks":[{"Text":{"text":"alpha older match"}}]}]}]}"""))
+            raceMirror.Apply(d2.RootElement);
+        var snapAtPrepend = raceMirror.ImmutableSnapshot;
+        using (var d3 = JsonDocument.Parse("""{"context":"h1/s1","revision":3,"reset":false,"edits":[{"at":2,"remove":0,"items":[{"id":"alpha-tail","role":"Assistant","blocks":[{"Text":{"text":"alpha tail stream"}}]}]}]}"""))
+            raceMirror.Apply(d3.RootElement);
+        var snapAtTail = raceMirror.ImmutableSnapshot;
+
+        var jumpA = new FindPendingPrependJump(
+            RequestGeneration: 99,
+            Context: "h1/s1",
+            Query: "alpha",
+            IncludeTools: false,
+            BoundUserNavigationGeneration: 1,
+            PrependedItemIds: new HashSet<string> { "alpha-old" });
+
+        var queryBResultTcs = new TaskCompletionSource<ChatFindSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deliveredInRace = new List<ChatFindSearchResult>();
+        using var raceCtrl = new ChatFindController(inputDebounceMs: 25, passiveCoalesceMs: 20);
+
+        _ = raceCtrl.ScheduleSearchAsync(
+            "h1/s1",
+            2,
+            snapAtPrepend,
+            "alpha",
+            includeTools: false,
+            navigateToFirst: false,
+            immediate: true,
+            passiveCoalesced: false,
+            onCompleted: r =>
+            {
+                lock (deliveredInRace) { deliveredInRace.Add(r); }
+                // Synchronously submit new query B ("beta") right inside query A's prepend completion callback!
+                _ = raceCtrl.ScheduleSearchAsync(
+                    "h1/s1",
+                    3,
+                    snapAtTail,
+                    "beta",
+                    includeTools: false,
+                    navigateToFirst: true,
+                    immediate: false,
+                    passiveCoalesced: false,
+                    onCompleted: rb =>
+                    {
+                        lock (deliveredInRace) { deliveredInRace.Add(rb); }
+                        queryBResultTcs.TrySetResult(rb);
+                    },
+                    userNavigationGeneration: 2);
+            },
+            userNavigationGeneration: 1,
+            pendingPrependJump: jumpA,
+            overrideDelayMs: 40);
+
+        // Queue deferred passive refresh for query A while query A's prepend search is in flight.
+        _ = raceCtrl.ScheduleSearchAsync(
+            "h1/s1",
+            3,
+            snapAtTail,
+            "alpha",
+            includeTools: false,
+            navigateToFirst: false,
+            immediate: false,
+            passiveCoalesced: true,
+            onCompleted: r => { lock (deliveredInRace) { deliveredInRace.Add(r); } },
+            userNavigationGeneration: 1);
+
+        var raceDone = await Task.WhenAny(queryBResultTcs.Task, Task.Delay(3000));
+        Check(raceDone == queryBResultTcs.Task, "B-8 Ordering 4 query B submitted inside prepend callback completes (not cancelled by stale deferred query A)");
+        await Task.Delay(80);
+        lock (deliveredInRace)
+        {
+            Check(deliveredInRace.Count == 2, $"B-8 Ordering 4 expected exactly 2 deliveries (prepend A + query B; stale deferred A dropped), got {deliveredInRace.Count}");
+            Check(deliveredInRace[0].Query == "alpha" && deliveredInRace[0].PrependedMatch?.ItemId == "alpha-old",
+                "B-8 Ordering 4 first delivery is prepend A");
+            Check(deliveredInRace[1].Query == "beta" && deliveredInRace[1].Matches.Select(m => m.ItemId).SequenceEqual(new[] { "beta-hit" })
+                && deliveredInRace[1].Generation == raceCtrl.CurrentGeneration,
+                "B-8 Ordering 4 second delivery is query B at latest generation with zero stale deferred A overwrite");
+        }
+
+        // Ordering 5: CancelPending() called synchronously inside prepend completion callback drops stale deferred passive refresh.
+        int deferredAfterCancel = 0;
+        var cancelCallbackRan = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = raceCtrl.ScheduleSearchAsync(
+            "h1/s1",
+            2,
+            snapAtPrepend,
+            "alpha",
+            includeTools: false,
+            navigateToFirst: false,
+            immediate: true,
+            passiveCoalesced: false,
+            onCompleted: _ =>
+            {
+                raceCtrl.CancelPending();
+                cancelCallbackRan.TrySetResult(true);
+            },
+            userNavigationGeneration: 3,
+            pendingPrependJump: jumpA,
+            overrideDelayMs: 35);
+        _ = raceCtrl.ScheduleSearchAsync(
+            "h1/s1",
+            3,
+            snapAtTail,
+            "alpha",
+            includeTools: false,
+            navigateToFirst: false,
+            immediate: false,
+            passiveCoalesced: true,
+            onCompleted: _ => Interlocked.Increment(ref deferredAfterCancel),
+            userNavigationGeneration: 3);
+        Check(await Task.WhenAny(cancelCallbackRan.Task, Task.Delay(3000)) == cancelCallbackRan.Task, "B-8 Ordering 5 prepend callback ran");
+        await Task.Delay(80);
+        Check(Volatile.Read(ref deferredAfterCancel) == 0, "B-8 Ordering 5 CancelPending inside callback atomically drops stale deferred passive refresh");
+    }
 }
 
 // Json.Raw() safety on Undefined elements + full validation of SelfTest --ui-acceptance synthetic fixtures

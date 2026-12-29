@@ -6,7 +6,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -82,6 +84,13 @@ internal fun NewSessionDialog(
     val closeLabel = stringResource(R.string.dismiss)
 
     var subView by remember { mutableStateOf<SessionFormSubView>(SessionFormSubView.Main) }
+    val mainScrollState = rememberScrollState()
+    var hostPickerQuery by remember { mutableStateOf("") }
+    val hostPickerListState = rememberLazyListState()
+    var worktreePickerQuery by remember(selectedHost) { mutableStateOf("") }
+    val worktreePickerListState = remember(selectedHost) { LazyListState() }
+    var repoPickerQuery by remember(selectedHost) { mutableStateOf("") }
+    val repoPickerListState = remember(selectedHost) { LazyListState() }
     val worktreeState = rememberWorktreeFormState(
         vm = vm,
         selectedHost = selectedHost,
@@ -158,7 +167,7 @@ internal fun NewSessionDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .verticalScroll(rememberScrollState())
+                            .verticalScroll(mainScrollState)
                             .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
@@ -275,6 +284,9 @@ internal fun NewSessionDialog(
                         hostConnectionsById = hostConnectionsById,
                         selectedHostId = selectedHost,
                         recommendedHostId = recommendedHostId,
+                        query = hostPickerQuery,
+                        onQueryChange = { hostPickerQuery = it },
+                        listState = hostPickerListState,
                         onSelect = { hostId ->
                             onSelectHost(hostId)
                             onProjectChange("")
@@ -291,6 +303,9 @@ internal fun NewSessionDialog(
                         loading = worktreeState.loadingWorktrees,
                         errorRes = worktreeState.worktreeError,
                         busy = worktreeState.busy,
+                        query = worktreePickerQuery,
+                        onQueryChange = { worktreePickerQuery = it },
+                        listState = worktreePickerListState,
                         onRefresh = worktreeState::refresh,
                         onSelect = { path ->
                             onProjectChange(path)
@@ -311,6 +326,9 @@ internal fun NewSessionDialog(
                     RepoPickerSubView(
                         repos = worktreeState.repos,
                         selectedRepoRoot = worktreeState.effectiveRepoRoot,
+                        query = repoPickerQuery,
+                        onQueryChange = { repoPickerQuery = it },
+                        listState = repoPickerListState,
                         onSelect = { root ->
                             worktreeState.createRepoRoot = root
                             subView = SessionFormSubView.Main
@@ -517,10 +535,12 @@ internal fun HostPickerSubView(
     hostConnectionsById: Map<String, HostConnectionInfo>,
     selectedHostId: String,
     recommendedHostId: String?,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    listState: LazyListState,
     onSelect: (String) -> Unit,
     onBack: () -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
     var searchFocused by remember { mutableStateOf(false) }
     val filtered = remember(hosts, query) { filterHosts(hosts, query) }
     val pinnedSelected = remember(filtered, selectedHostId) { filtered.filter { it.id == selectedHostId } }
@@ -536,8 +556,8 @@ internal fun HostPickerSubView(
             query = query,
             hint = stringResource(R.string.host_picker_search),
             focused = searchFocused,
-            onQueryChange = { query = it },
-            onClear = { query = "" },
+            onQueryChange = onQueryChange,
+            onClear = { onQueryChange("") },
             onFocusChange = { searchFocused = it },
         )
 
@@ -547,10 +567,11 @@ internal fun HostPickerSubView(
             SheetEmptyState(
                 message = stringResource(R.string.host_picker_no_match),
                 hasQuery = query.isNotBlank(),
-                onClearQuery = { query = "" },
+                onClearQuery = { onQueryChange("") },
             )
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
@@ -985,12 +1006,14 @@ internal fun WorktreePickerSubView(
     loading: Boolean,
     errorRes: Int?,
     busy: Boolean,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    listState: LazyListState,
     onRefresh: () -> Unit,
     onSelect: (String) -> Unit,
     onRequestRemove: (WorktreeRepoInfo, WorktreeInfo) -> Unit,
     onBack: () -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
     var searchFocused by remember { mutableStateOf(false) }
     val filtered = remember(repos, query) { filterWorktreeEntries(repos, query) }
     val pinnedSelected = remember(filtered, selectedPath) {
@@ -1028,8 +1051,8 @@ internal fun WorktreePickerSubView(
             query = query,
             hint = stringResource(R.string.worktree_picker_search),
             focused = searchFocused,
-            onQueryChange = { query = it },
-            onClear = { query = "" },
+            onQueryChange = onQueryChange,
+            onClear = { onQueryChange("") },
             onFocusChange = { searchFocused = it },
         )
 
@@ -1067,10 +1090,11 @@ internal fun WorktreePickerSubView(
             SheetEmptyState(
                 message = stringResource(if (query.isNotBlank()) R.string.worktree_picker_no_match else R.string.worktree_empty),
                 hasQuery = query.isNotBlank(),
-                onClearQuery = { query = "" },
+                onClearQuery = { onQueryChange("") },
             )
         } else if (filtered.isNotEmpty()) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
@@ -1222,10 +1246,12 @@ private fun WorktreePickerRow(
 internal fun RepoPickerSubView(
     repos: List<WorktreeRepoInfo>,
     selectedRepoRoot: String,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    listState: LazyListState,
     onSelect: (String) -> Unit,
     onBack: () -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
     var searchFocused by remember { mutableStateOf(false) }
     val filtered = remember(repos, query) { filterWorktreeRepos(repos, query) }
 
@@ -1239,8 +1265,8 @@ internal fun RepoPickerSubView(
             query = query,
             hint = stringResource(R.string.repo_picker_search),
             focused = searchFocused,
-            onQueryChange = { query = it },
-            onClear = { query = "" },
+            onQueryChange = onQueryChange,
+            onClear = { onQueryChange("") },
             onFocusChange = { searchFocused = it },
         )
 
@@ -1250,10 +1276,11 @@ internal fun RepoPickerSubView(
             SheetEmptyState(
                 message = stringResource(R.string.repo_picker_no_match),
                 hasQuery = query.isNotBlank(),
-                onClearQuery = { query = "" },
+                onClearQuery = { onQueryChange("") },
             )
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
