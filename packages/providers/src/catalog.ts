@@ -36,6 +36,11 @@ import {
 export const catalogRoot = () => privateDir(join(home(), ".local/share/kite"));
 export const stateDir = () => privateDir(join(home(), ".local/state/kite/codex"));
 export const registryKey = (handle: string) => sha256(handle).slice(0, 20);
+// Stable digest of catalog contents excluding the volatile `now_ms` clock.
+export function catalogStamp(current: Catalog): string {
+  const { version, revision, sessions } = current;
+  return sha256(JSON.stringify({ version, revision, sessions }).slice(0, -1));
+}
 
 function unsupportedOwner(record: SessionRecord): boolean {
   return (

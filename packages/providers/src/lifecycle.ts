@@ -7,7 +7,6 @@ import {
   readdirSync,
   readFileSync,
   readSync,
-  realpathSync,
   statSync,
   unlinkSync,
 } from "node:fs";
@@ -84,8 +83,8 @@ import {
   sanitizeErrorObject,
   socketListening,
 } from "./harness-recovery";
-import { historyFiles, historyStamp, questionRecords } from "./history";
-import { nativeHistoryFile } from "./native-history";
+import { historyStamp, questionRecords } from "./history";
+import { resolveHistorySource } from "./history-source";
 import { pruneRetiredOwner, sessionForUpdate } from "./retired-owner";
 import { codexSubagents } from "./subagents";
 import {
@@ -1183,10 +1182,14 @@ export async function notificationFacts(
     if (reference?.source === "kite:harness" && isManagedProvider(reference.agent)) {
       try {
         const dir = harnessDirectory(reference.value);
-        const historyPath = join(dir, "history.jsonl");
-        if (existsSync(historyPath)) {
-          observeHistory(historyPath);
-          if (agent) controls = (await questionRecords(historyPath)).toString();
+        const resolved = await resolveHistorySource({
+          provider: reference.agent,
+          kind: "id",
+          value: reference.value,
+        });
+        if (resolved) {
+          observeHistory(resolved.file);
+          if (agent) controls = (await questionRecords(resolved.file)).toString();
         }
         const state = object(readJson(join(dir, "state.json")));
         const stateStatus = String(state.status);
@@ -1214,78 +1217,36 @@ export async function notificationFacts(
         known = false;
       }
     }
-    if (reference?.agent === "codex") {
+    if (reference?.agent === "codex" && (reference.kind === "id" || reference.kind === "path")) {
       try {
-        const codexHome = process.env.CODEX_HOME || join(home(), ".codex");
-        const activeRoot = join(codexHome, "sessions");
-        const archivedRoot = join(codexHome, "archived_sessions");
-        let file: string | undefined;
-        if (reference.kind === "id" && UUID.test(reference.value)) {
-          const sources = existsSync(activeRoot) ? historyFiles(activeRoot, reference.value) : [];
-          check(sources.length <= 1, "ambiguous source");
-          file = sources[0];
-          if (!file && forSessions && existsSync(archivedRoot)) {
-            const archivedSources = historyFiles(archivedRoot, reference.value);
-            check(archivedSources.length <= 1, "ambiguous source");
-            file = archivedSources[0];
+        const resolved = await resolveHistorySource({
+          provider: "codex",
+          kind: reference.kind,
+          value: reference.value,
+          includeArchived: forSessions,
+          allowNativeFallback: trackHistory && Boolean(observation),
+        });
+        if (resolved) {
+          observeHistory(resolved.file);
+          if (agent && !resolved.native) {
+            controls = (await questionRecords(resolved.file)).toString();
           }
-        } else if (reference.kind === "path") file = reference.value;
-        if (file) {
-          const resolvedFile = realpathSync(file);
-          const underActive =
-            existsSync(activeRoot) && resolvedFile.startsWith(`${realpathSync(activeRoot)}/`);
-          const underArchived =
-            forSessions &&
-            existsSync(archivedRoot) &&
-            resolvedFile.startsWith(`${realpathSync(archivedRoot)}/`);
-          check(
-            (underActive || underArchived) && file.endsWith(".jsonl"),
-            "invalid history source",
-          );
-          observeHistory(resolvedFile);
-          if (agent) controls = (await questionRecords(file)).toString();
-        } else if (
-          trackHistory &&
-          observation &&
-          reference.kind === "id" &&
-          UUID.test(reference.value)
-        ) {
-          const native = await nativeHistoryFile(reference.value).catch(() => null);
-          if (native) observeHistory(native);
         }
       } catch {
         known = false;
       }
     }
-    if (reference?.agent === "claude") {
+    if (reference?.agent === "claude" && (reference.kind === "id" || reference.kind === "path")) {
       try {
-        const claudeRoot = process.env.CLAUDE_CONFIG_DIR || join(home(), ".claude");
-        let file: string | undefined;
-        if (reference.kind === "path") file = reference.value;
-        else if (reference.kind === "id" && UUID.test(reference.value)) {
-          const projectsDir = join(claudeRoot, "projects");
-          if (existsSync(projectsDir)) {
-            const matches = Array.from(
-              new Bun.Glob(`**/${reference.value}.jsonl`).scanSync({
-                cwd: projectsDir,
-                absolute: true,
-                onlyFiles: true,
-              }),
-            );
-            check(matches.length <= 1, "ambiguous source");
-            file = matches[0];
-          }
-        }
-        if (file) {
-          check(
-            existsSync(claudeRoot) &&
-              realpathSync(file).startsWith(`${realpathSync(claudeRoot)}/`) &&
-              file.endsWith(".jsonl"),
-            "invalid history source",
-          );
-          observeHistory(file);
+        const resolved = await resolveHistorySource({
+          provider: "claude",
+          kind: reference.kind,
+          value: reference.value,
+        });
+        if (resolved) {
+          observeHistory(resolved.file);
           if (agent) {
-            const claudeState = claudeAskQuestionState(file);
+            const claudeState = claudeAskQuestionState(resolved.file);
             controls = claudeState.controls;
             if (!pending && claudeState.interaction) pending = claudeState.interaction;
           }

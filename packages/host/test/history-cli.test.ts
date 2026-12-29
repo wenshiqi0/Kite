@@ -1,0 +1,153 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
+import { object, parse } from "@kite/protocol";
+import { run } from "@kite/runtime";
+
+const cli = join(import.meta.dir, "../src/cli.ts");
+const roots: string[] = [];
+
+afterEach(() => {
+  while (roots.length) rmSync(roots.pop() as string, { recursive: true, force: true });
+});
+
+async function runCli(home: string, args: string[]) {
+  return run([process.execPath, cli, ...args], {
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: home,
+    },
+    timeout: 15_000,
+    allowFailure: true,
+  });
+}
+
+test("unified host CLI history handles codex, claude and harness providers and rejects harness-history", async () => {
+  const home = mkdtempSync(join(tmpdir(), "kite-history-cli-"));
+  roots.push(home);
+  const thread = "12345678-1234-1234-1234-123456789abc";
+
+  // Pending before log exists
+  const pending = await runCli(home, ["history", "--provider", "codex", "--thread", thread]);
+  expect(pending.code).toBe(0);
+  expect(pending.stdout.toString()).toBe("kite-history-pending-v1\n");
+
+  // Codex rollout
+  const codexDir = join(home, ".codex/sessions/2026/12/29");
+  mkdirSync(codexDir, { recursive: true });
+  writeFileSync(
+    join(codexDir, `rollout-2026-12-29-${thread}.jsonl`),
+    `${JSON.stringify({
+      type: "response_item",
+      payload: {
+        id: "m1",
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "Hello from Codex" }],
+      },
+    })}\n`,
+  );
+  const codexFirst = await runCli(home, [
+    "history",
+    "--provider",
+    "codex",
+    "--thread",
+    thread,
+    "--history-window",
+    "latest",
+    "--lazy-tool-details",
+    "--known-controls",
+    "",
+  ]);
+  expect(codexFirst.code, codexFirst.stderr.toString()).toBe(0);
+  const nl1 = codexFirst.stdout.indexOf(10);
+  const nl2 = codexFirst.stdout.indexOf(10, nl1 + 1);
+  expect(codexFirst.stdout.subarray(0, nl1).toString()).toBe("kite-history-v1");
+  const stamp = codexFirst.stdout.subarray(nl1 + 1, nl2).toString();
+  expect(stamp.endsWith(":media-v3")).toBe(true);
+  const codexBody = gunzipSync(codexFirst.stdout.subarray(nl2 + 1)).toString();
+  expect(codexBody).toContain("Hello from Codex");
+
+  // Unchanged stamp returns header only
+  const codexCached = await runCli(home, [
+    "history",
+    "--provider",
+    "codex",
+    "--thread",
+    thread,
+    "--name",
+    stamp,
+  ]);
+  expect(codexCached.code).toBe(0);
+  expect(codexCached.stdout.toString()).toBe(`kite-history-v1\n${stamp}\n`);
+
+  // Claude log
+  const claudeDir = join(home, ".claude/projects/demo");
+  mkdirSync(claudeDir, { recursive: true });
+  writeFileSync(
+    join(claudeDir, "claude-1.jsonl"),
+    `${JSON.stringify({
+      uuid: "c1",
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Hello from Claude" }] },
+    })}\n`,
+  );
+  const claude = await runCli(home, ["history", "--provider", "claude", "--thread", "claude-1"]);
+  expect(claude.code, claude.stderr.toString()).toBe(0);
+  const cnl2 = claude.stdout.indexOf(10, claude.stdout.indexOf(10) + 1);
+  expect(gunzipSync(claude.stdout.subarray(cnl2 + 1)).toString()).toContain("Hello from Claude");
+
+  // Managed harness log
+  const agyDir = join(home, ".local/state/kite/harnesses", thread);
+  mkdirSync(agyDir, { recursive: true });
+  writeFileSync(
+    join(agyDir, "history.jsonl"),
+    `${JSON.stringify({
+      type: "response_item",
+      payload: {
+        id: "a1",
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "Hello from Antigravity" }],
+      },
+    })}\n`,
+  );
+  const agy = await runCli(home, ["history", "--provider", "antigravity", "--thread", thread]);
+  expect(agy.code, agy.stderr.toString()).toBe(0);
+  const anl2 = agy.stdout.indexOf(10, agy.stdout.indexOf(10) + 1);
+  expect(gunzipSync(agy.stdout.subarray(anl2 + 1)).toString()).toContain("Hello from Antigravity");
+
+  // Legacy harness-history action is removed
+  const removed = await runCli(home, ["harness-history", "--thread", thread]);
+  expect(removed.code).not.toBe(0);
+});
+
+test("catalog-read --compressed --name and session-facts --compressed natively compress without shell wrappers", async () => {
+  const home = mkdtempSync(join(tmpdir(), "kite-catalog-cli-"));
+  roots.push(home);
+
+  const first = await runCli(home, ["catalog-read", "--compressed", "--name", ""]);
+  expect(first.code, first.stderr.toString()).toBe(0);
+  const n1 = first.stdout.indexOf(10);
+  const n2 = first.stdout.indexOf(10, n1 + 1);
+  const n3 = first.stdout.indexOf(10, n2 + 1);
+  expect(first.stdout.subarray(0, n1).toString()).toBe("kite-catalog-v1");
+  const stamp = first.stdout.subarray(n1 + 1, n2).toString();
+  expect(stamp).toMatch(/^[0-9a-f]{64}$/);
+  const decoded = object(parse(gunzipSync(first.stdout.subarray(n3 + 1)).toString()));
+  expect(decoded.sessions).toEqual([]);
+
+  const unchanged = await runCli(home, ["catalog-read", "--compressed", "--name", stamp]);
+  expect(unchanged.code).toBe(0);
+  const u3 = unchanged.stdout.indexOf(
+    10,
+    unchanged.stdout.indexOf(10, unchanged.stdout.indexOf(10) + 1) + 1,
+  );
+  expect(unchanged.stdout.subarray(u3 + 1).length).toBe(0);
+
+  const facts = await runCli(home, ["session-facts", "--terminal-path", "none", "--compressed"]);
+  expect(facts.code, facts.stderr.toString()).toBe(0);
+  expect(object(parse(gunzipSync(facts.stdout).toString())).facts).toEqual([]);
+});

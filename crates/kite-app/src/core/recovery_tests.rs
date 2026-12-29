@@ -51,6 +51,39 @@ fn finish(
 ) -> Result<(), russh::Error> {
     finish_status(session, channel, 0, bytes)
 }
+fn gzip_bytes(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+fn encode_catalog_read(command: &str, catalog: &Value) -> Vec<u8> {
+    use std::hash::{Hash, Hasher};
+    let mut stable = catalog.clone();
+    if let Some(obj) = stable.as_object_mut() {
+        obj.remove("now_ms");
+    }
+    let raw = serde_json::to_vec(&stable).unwrap();
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut h1);
+    let a = h1.finish();
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    raw.len().hash(&mut h2);
+    a.hash(&mut h2);
+    let b = h2.finish();
+    let stamp = format!("{a:016x}{b:016x}{a:016x}{b:016x}");
+    let now_ms = catalog["now_ms"].as_i64().unwrap_or(0);
+    let known = command
+        .split("--name '")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .unwrap_or("");
+    let mut frame = format!("kite-catalog-v1\n{stamp}\n{now_ms}\n").into_bytes();
+    if known != stamp {
+        frame.extend(gzip_bytes(format!("{catalog}\n").as_bytes()));
+    }
+    frame
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PeerMode {
     CoreBridge,
@@ -74,6 +107,7 @@ struct Peer {
     worktree_create_channels: BTreeSet<ChannelId>,
     worktree_remove_channels: BTreeSet<ChannelId>,
     catalog_write_channels: BTreeSet<ChannelId>,
+    session_create_open_channels: BTreeSet<ChannelId>,
     probe_channels: BTreeSet<ChannelId>,
     workspace_channels: BTreeSet<ChannelId>,
     workspace_interests: Arc<Mutex<Vec<Value>>>,
@@ -134,27 +168,41 @@ impl server::Handler for Peer {
             "recovery replayed work: {command}"
         );
         session.channel_success(channel)?;
-        if self.mode == PeerMode::WorkspacePush && command.contains("catalog-watch") {
+        if command.contains("catalog-watch") {
             use std::io::Write;
             assert!(command.contains("--terminal-path"));
             self.workspace_channels.insert(channel);
             self.pending.insert(channel, Vec::new());
-            let frames = [
-                json!({
-                    "stamp": "a".repeat(64), "revision": 1, "now_ms": 2,
-                    "changed": self.catalog["sessions"],
-                }),
-                json!({"workspace":{"topic":"inventory","value":{"terminal":[],"agents":[],"providers":[]}}}),
-                json!({"workspace":{"topic":"facts","value":{"changed":[{
-                    "session_id": "a".repeat(32), "thread": "", "controls": "", "controls_known": false,
-                    "interaction": null, "git_workspace": {
-                        "repo_name": "Kite", "repo_root": "/home/fixture/workspace/Kite",
-                        "branch": "pushed", "linked": true, "write_locked": false
-                    }
-                }],"removed":[]}}}),
-                json!({"workspace":{"topic":"notifications","value":"1"}}),
-                json!({"workspace":{"topic":"admission","value":crate::resources::HostResources::default()}}),
-            ];
+            let mut frames = vec![json!({
+                "stamp": "a".repeat(64), "revision": 1, "now_ms": 2,
+                "changed": self.catalog["sessions"],
+            })];
+            match self.mode {
+                PeerMode::WorkspacePush => {
+                    frames.extend([
+                        json!({"workspace":{"topic":"inventory","value":{"terminal":[],"agents":[],"providers":[]}}}),
+                        json!({"workspace":{"topic":"facts","value":{"changed":[{
+                            "session_id": "a".repeat(32), "thread": "", "controls": "", "controls_known": false,
+                            "interaction": null, "git_workspace": {
+                                "repo_name": "Kite", "repo_root": "/home/fixture/workspace/Kite",
+                                "branch": "pushed", "linked": true, "write_locked": false
+                            }
+                        }],"removed":[]}}}),
+                        json!({"workspace":{"topic":"notifications","value":"1"}}),
+                        json!({"workspace":{"topic":"admission","value":crate::resources::HostResources::default()}}),
+                    ]);
+                }
+                PeerMode::NoHerdr => {
+                    frames.push(json!({"workspace":{"topic":"facts","value":{"changed":[{
+                        "session_id": "a".repeat(32), "thread": "", "controls": "", "controls_known": false,
+                        "interaction": null, "git_workspace": {
+                            "repo_name": "Kite", "repo_root": "/home/fixture/workspace/Kite",
+                            "branch": "feat/wave2", "linked": true, "write_locked": false
+                        }
+                    }],"removed":[]}}}));
+                }
+                _ => {}
+            }
             for frame in frames {
                 let mut gzip =
                     flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -164,6 +212,11 @@ impl server::Handler for Peer {
                 wire.extend_from_slice(&bytes);
                 session.data(channel, wire)?;
             }
+            return Ok(());
+        }
+        if command.contains("session-create-open") && self.mode == PeerMode::SessionHandoff {
+            self.pending.insert(channel, vec![]);
+            self.session_create_open_channels.insert(channel);
             return Ok(());
         }
         if command.contains("catalog-read") && self.blocked_catalog.load(Ordering::SeqCst) {
@@ -202,7 +255,7 @@ impl server::Handler for Peer {
             match self.mode {
                 PeerMode::CoreBridge => json!({
                     "api": 1,
-                    "backendProtocol": 6,
+                    "backendProtocol": 7,
                     "harnessApi": 2,
                     "worktreeApi": 1,
                     "terminalBackend": "herdr_core", "terminalBridgeApi":2
@@ -210,7 +263,7 @@ impl server::Handler for Peer {
                 .to_string(),
                 PeerMode::HerdrCore | PeerMode::SessionHandoff => json!({
                     "api": 1,
-                    "backendProtocol": 6,
+                    "backendProtocol": 7,
                     "harnessApi": 2,
                     "worktreeApi": 1,
                     "terminalBackend": "herdr_core", "terminalBridgeApi": 2
@@ -218,12 +271,10 @@ impl server::Handler for Peer {
                 .to_string(),
                 PeerMode::NoHerdr | PeerMode::FutureProvider | PeerMode::WorkspacePush => json!({
                     "api": 1,
-                    "backendProtocol": 6,
+                    "backendProtocol": 7,
                     "harnessApi": 2,
                     "worktreeApi": 1,
                     "terminalBackend": "none", "terminalBridgeApi": 2,
-                    "catalogWatchApi": u8::from(self.mode == PeerMode::WorkspacePush),
-                    "workspaceWatchApi": u8::from(self.mode == PeerMode::WorkspacePush),
                     "configurationApi": 2,
                     "configuration": {
                         "terminal": { "executable": null },
@@ -262,6 +313,7 @@ impl server::Handler for Peer {
                 "kind": "id",
                 "value": "claude-handoff-1"
             });
+            let mut opened_record = None;
             if let Some(sessions) = self.catalog["sessions"].as_array_mut()
                 && let Some(record) = sessions
                     .iter_mut()
@@ -270,7 +322,10 @@ impl server::Handler for Peer {
                 record["reference"] = reference.clone();
                 record["terminal_id"] = "hc:t9".into();
                 record["pane_id"] = "hc:t9".into();
+                record["archived"] = json!(false);
+                opened_record = Some(record.clone());
             }
+            let rev = self.catalog["revision"].as_u64().unwrap_or(1);
             json!({
                 "agent": {
                     "terminal_id": "hc:t9",
@@ -287,7 +342,9 @@ impl server::Handler for Peer {
                     "interactive_ready": true,
                     "state_change_seq": 1,
                     "agent_session": reference
-                }
+                },
+                "record": opened_record.unwrap(),
+                "revision": rev
             })
             .to_string()
         } else if command.contains("worktrees list") {
@@ -329,7 +386,11 @@ impl server::Handler for Peer {
             })
             .to_string()
         } else if command.contains("catalog-read") {
-            self.catalog.to_string()
+            return finish(
+                session,
+                channel,
+                encode_catalog_read(&command, &self.catalog),
+            );
         } else if command.ends_with("harness-scan") {
             if self.mode == PeerMode::NoHerdr {
                 json!({
@@ -498,7 +559,7 @@ impl server::Handler for Peer {
             ])
             .to_string()
         } else if command.contains("session-facts") {
-            json!({
+            let body = json!({
                 "facts": [{
                     "session_id": "a".repeat(32),
                     "thread": "",
@@ -514,7 +575,11 @@ impl server::Handler for Peer {
                     }
                 }]
             })
-            .to_string()
+            .to_string();
+            return finish(session, channel, gzip_bytes(body.as_bytes()));
+        } else if command.contains(" resources") {
+            let body = json!(crate::resources::HostResources::default()).to_string();
+            return finish(session, channel, gzip_bytes(body.as_bytes()));
         } else if command.contains("notifications") {
             if let Some((status, value)) = lock(&self.notification_responses).pop_front() {
                 return finish_status(session, channel, status, value.to_string().into_bytes());
@@ -563,6 +628,60 @@ impl server::Handler for Peer {
                 );
             }
             return finish_status(session, channel, 127, Vec::new());
+        }
+        if self.session_create_open_channels.contains(&channel) {
+            if let Ok(req) = serde_json::from_slice::<Value>(buffer) {
+                self.session_create_open_channels.remove(&channel);
+                self.opened_handoff = true;
+                let id = req["id"].as_str().unwrap().to_string();
+                let provider = req["provider"].as_str().unwrap().to_string();
+                let title = req["title"].as_str().unwrap_or("").to_string();
+                let cwd = req["cwd"].as_str().map(str::to_owned);
+                let reference = json!({
+                    "source": format!("kite:{provider}"),
+                    "agent": provider,
+                    "kind": "id",
+                    "value": "claude-handoff-1"
+                });
+                let next_rev = self.catalog["revision"].as_u64().unwrap_or(1) + 1;
+                self.catalog["revision"] = next_rev.into();
+                let mut record = serde_json::to_value(kite_agent::sessions::Record::draft(
+                    id, provider, title, cwd, 2,
+                ))
+                .unwrap();
+                record["handoff"] = req["handoff"].clone();
+                record["reference"] = reference.clone();
+                record["terminal_id"] = "hc:t9".into();
+                record["pane_id"] = "hc:t9".into();
+                record["workspace_id"] = "default".into();
+                self.catalog["sessions"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(record.clone());
+                lock(&self.catalog_writes).push(self.catalog.clone());
+                let reply = json!({
+                    "agent": {
+                        "terminal_id": "hc:t9",
+                        "name": "Claude",
+                        "agent": "claude",
+                        "title": "Handoff",
+                        "agent_status": "idle",
+                        "workspace_id": "default",
+                        "tab_id": "default:t9",
+                        "pane_id": "hc:t9",
+                        "cwd": "/home/fixture/Kite",
+                        "revision": 1,
+                        "launch_pending": false,
+                        "interactive_ready": true,
+                        "state_change_seq": 1,
+                        "agent_session": reference
+                    },
+                    "record": record,
+                    "revision": next_rev
+                });
+                return finish(session, channel, reply.to_string().into_bytes());
+            }
+            return Ok(());
         }
         if self.catalog_write_channels.contains(&channel) {
             if let Ok(mut written) = serde_json::from_slice::<Value>(buffer) {
@@ -780,6 +899,7 @@ impl Fixture {
                     worktree_create_channels: BTreeSet::new(),
                     worktree_remove_channels: BTreeSet::new(),
                     catalog_write_channels: BTreeSet::new(),
+                    session_create_open_channels: BTreeSet::new(),
                     probe_channels: BTreeSet::new(),
                     workspace_channels: BTreeSet::new(),
                     workspace_interests: server_interests.clone(),
@@ -1555,8 +1675,8 @@ async fn herdr_free_host_connects_cleanly_runs_harness_worktrees_and_persists_gi
     assert!(
         lock(&f.seen)
             .iter()
-            .any(|cmd| cmd.contains("session-facts --terminal-path 'none'")),
-        "Herdr-free host should pass --terminal-path 'none' to session-facts"
+            .any(|cmd| cmd.contains("catalog-watch") && cmd.contains("--terminal-path 'none'")),
+        "Herdr-free host should pass --terminal-path 'none' to catalog-watch"
     );
 
     let session = snapshot
@@ -1727,6 +1847,7 @@ async fn spawn_handoff_peer(
                 worktree_create_channels: BTreeSet::new(),
                 worktree_remove_channels: BTreeSet::new(),
                 catalog_write_channels: BTreeSet::new(),
+                session_create_open_channels: BTreeSet::new(),
                 probe_channels: BTreeSet::new(),
                 workspace_channels: BTreeSet::new(),
                 workspace_interests: Arc::new(Mutex::new(Vec::new())),

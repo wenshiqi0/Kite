@@ -244,7 +244,7 @@ mod tests {
                 send_json(
                     session,
                     channel,
-                    json!({"api":1,"backendProtocol":6,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
+                    json!({"api":1,"backendProtocol":7,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
                 )?;
                 return close_exec(session, channel, 0);
             }
@@ -447,14 +447,6 @@ mod tests {
                 version: Some("fixture".into()),
                 path: Some("/fixture/herdr-core".into()),
                 capability: None,
-                history_capabilities: Default::default(),
-                supports_history_window: false,
-                supports_compact_history: false,
-                supports_attachment_thumbnail: false,
-                supports_resource_summary: false,
-                supports_catalog_watch: false,
-                supports_workspace_watch: false,
-                supports_session_create_open: false,
                 provider_scan: Mutex::new(ProviderScanState::default()),
             });
             core.chat_clients
