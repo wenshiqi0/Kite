@@ -54,6 +54,47 @@ fn finish(
     send(session, channel, value)?;
     close_exec(session, channel, 0)
 }
+fn finish_bytes(
+    session: &mut ServerSession,
+    channel: ChannelId,
+    bytes: Vec<u8>,
+) -> Result<(), russh::Error> {
+    session.data(channel, bytes)?;
+    close_exec(session, channel, 0)
+}
+fn gzip_json(value: &Value) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(format!("{value}\n").as_bytes()).unwrap();
+    encoder.finish().unwrap()
+}
+fn encode_catalog_read(command: &str, catalog: &Value) -> Vec<u8> {
+    use std::hash::{Hash, Hasher};
+    let mut stable = catalog.clone();
+    if let Some(obj) = stable.as_object_mut() {
+        obj.remove("now_ms");
+    }
+    let raw = serde_json::to_vec(&stable).unwrap();
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut h1);
+    let a = h1.finish();
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    raw.len().hash(&mut h2);
+    a.hash(&mut h2);
+    let b = h2.finish();
+    let stamp = format!("{a:016x}{b:016x}{a:016x}{b:016x}");
+    let now_ms = catalog["now_ms"].as_i64().unwrap_or(0);
+    let known = command
+        .split("--name '")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .unwrap_or("");
+    let mut frame = format!("kite-catalog-v1\n{stamp}\n{now_ms}\n").into_bytes();
+    if known != stamp {
+        frame.extend(gzip_json(catalog));
+    }
+    frame
+}
 fn close_exec(
     session: &mut ServerSession,
     channel: ChannelId,
@@ -131,13 +172,13 @@ impl server::Handler for Peer {
             );
         }
         if command.contains("session-facts") {
-            return finish(session, channel, json!({"facts":[]}));
+            return finish_bytes(session, channel, gzip_json(&json!({"facts":[]})));
         }
         if command.contains(" resources") {
-            return finish(
+            return finish_bytes(
                 session,
                 channel,
-                json!(crate::resources::HostResources::default()),
+                gzip_json(&json!(crate::resources::HostResources::default())),
             );
         }
         if command.starts_with("\"$HOME/.local/bin/kite-node\" notifications") {
@@ -266,7 +307,7 @@ impl server::Handler for Peer {
         }
         if command.contains("catalog-read") {
             let catalog = lock(&self.catalog).clone();
-            return finish(session, channel, catalog);
+            return finish_bytes(session, channel, encode_catalog_read(&command, &catalog));
         }
         if let Some(id) = command
             .strip_prefix("\"$HOME/.local/bin/kite-node\" backend session-delete --id '")
@@ -2099,18 +2140,18 @@ impl server::Handler for MultiProxyPeer {
             );
         }
         if command.contains("session-facts") {
-            return finish(session, channel, json!({"facts":[]}));
+            return finish_bytes(session, channel, gzip_json(&json!({"facts":[]})));
         }
         if command.contains(" resources") {
-            return finish(
+            return finish_bytes(
                 session,
                 channel,
-                json!(crate::resources::HostResources::default()),
+                gzip_json(&json!(crate::resources::HostResources::default())),
             );
         }
         if command.contains("catalog-read") {
             let catalog = lock(&self.catalog).clone();
-            return finish(session, channel, catalog);
+            return finish_bytes(session, channel, encode_catalog_read(&command, &catalog));
         }
         if command.contains("catalog-watch") || command.contains("catalog-note") {
             self.channels.insert(channel, (command, vec![]));

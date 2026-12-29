@@ -51,6 +51,18 @@ test("produces identical archives with only distribution files and a standalone 
   expect(manifest.runtime).toBe("bun");
   expect(manifest.installer).toBe("install.js");
   expect(manifest.nodeApi).toBe(1);
+  expect(manifest.backendProtocol).toBe(7);
+  const repoRoot = join(import.meta.dir, "../../..");
+  const rustProtocol = readFileSync(
+    join(repoRoot, "crates/kite-agent/src/composer.rs"),
+    "utf8",
+  ).match(/pub const BACKEND_PROTOCOL: u64 = (\d+);/)?.[1];
+  expect(Number(rustProtocol)).toBe(manifest.backendProtocol);
+  const releaseProtocol = readFileSync(
+    join(repoRoot, "android/scripts/release-alpha.py"),
+    "utf8",
+  ).match(/"backendProtocol":\s*(\d+)/)?.[1];
+  expect(Number(releaseProtocol)).toBe(manifest.backendProtocol);
   expect(
     (await command(["tar", "-xzOf", a, `${prefix}/kite-antigravity-dbus.service`])).stdout,
   ).toBe(readFileSync("desktop/linux/kite-antigravity-dbus.service", "utf8"));

@@ -510,6 +510,46 @@ fn finish_json(
     close_exec(session, channel, 0)
 }
 
+fn finish_bytes(
+    session: &mut ServerSession,
+    channel: ChannelId,
+    bytes: Vec<u8>,
+) -> Result<(), russh::Error> {
+    session.data(channel, bytes)?;
+    close_exec(session, channel, 0)
+}
+
+fn gzip_json(value: &Value) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(format!("{value}\n").as_bytes()).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn encode_catalog_read(command: &str, catalog: &Value) -> Vec<u8> {
+    use std::hash::{Hash, Hasher};
+    let mut stable = catalog.clone();
+    if let Some(obj) = stable.as_object_mut() {
+        obj.remove("now_ms");
+    }
+    let raw = serde_json::to_vec(&stable).unwrap();
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut h1);
+    let a = h1.finish();
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    raw.len().hash(&mut h2);
+    a.hash(&mut h2);
+    let b = h2.finish();
+    let stamp = format!("{a:016x}{b:016x}{a:016x}{b:016x}");
+    let now_ms = catalog["now_ms"].as_i64().unwrap_or(0);
+    let known = extract_quoted_arg(command, "--name").unwrap_or_default();
+    let mut frame = format!("kite-catalog-v1\n{stamp}\n{now_ms}\n").into_bytes();
+    if known != stamp {
+        frame.extend(gzip_json(catalog));
+    }
+    frame
+}
+
 fn extract_quoted_arg(command: &str, flag: &str) -> Option<String> {
     let idx = command.find(flag)?;
     let rest = command[idx + flag.len()..].trim_start();
@@ -587,7 +627,7 @@ impl server::Handler for BenchPeer {
         }
         if command.contains("catalog-read") {
             let catalog = self.catalog.lock().unwrap().clone();
-            return finish_json(session, channel, catalog);
+            return finish_bytes(session, channel, encode_catalog_read(&command, &catalog));
         }
         if command.ends_with("catalog-write") {
             self.channels.insert(channel, (command, Vec::new()));
@@ -676,14 +716,14 @@ impl server::Handler for BenchPeer {
             );
         }
         if command.contains(" resources") {
-            return finish_json(
+            return finish_bytes(
                 session,
                 channel,
-                json!(kite_app::resources::HostResources::default()),
+                gzip_json(&json!(kite_app::resources::HostResources::default())),
             );
         }
         if command.contains("session-facts") {
-            return finish_json(session, channel, json!({"facts": []}));
+            return finish_bytes(session, channel, gzip_json(&json!({"facts": []})));
         }
         if command.ends_with("account-usage") {
             return finish_json(session, channel, json!([]));

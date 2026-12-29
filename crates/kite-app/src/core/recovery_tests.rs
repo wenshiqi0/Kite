@@ -51,6 +51,39 @@ fn finish(
 ) -> Result<(), russh::Error> {
     finish_status(session, channel, 0, bytes)
 }
+fn gzip_bytes(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+fn encode_catalog_read(command: &str, catalog: &Value) -> Vec<u8> {
+    use std::hash::{Hash, Hasher};
+    let mut stable = catalog.clone();
+    if let Some(obj) = stable.as_object_mut() {
+        obj.remove("now_ms");
+    }
+    let raw = serde_json::to_vec(&stable).unwrap();
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut h1);
+    let a = h1.finish();
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    raw.len().hash(&mut h2);
+    a.hash(&mut h2);
+    let b = h2.finish();
+    let stamp = format!("{a:016x}{b:016x}{a:016x}{b:016x}");
+    let now_ms = catalog["now_ms"].as_i64().unwrap_or(0);
+    let known = command
+        .split("--name '")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .unwrap_or("");
+    let mut frame = format!("kite-catalog-v1\n{stamp}\n{now_ms}\n").into_bytes();
+    if known != stamp {
+        frame.extend(gzip_bytes(format!("{catalog}\n").as_bytes()));
+    }
+    frame
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PeerMode {
     CoreBridge,
@@ -353,7 +386,11 @@ impl server::Handler for Peer {
             })
             .to_string()
         } else if command.contains("catalog-read") {
-            self.catalog.to_string()
+            return finish(
+                session,
+                channel,
+                encode_catalog_read(&command, &self.catalog),
+            );
         } else if command.ends_with("harness-scan") {
             if self.mode == PeerMode::NoHerdr {
                 json!({
@@ -522,7 +559,7 @@ impl server::Handler for Peer {
             ])
             .to_string()
         } else if command.contains("session-facts") {
-            json!({
+            let body = json!({
                 "facts": [{
                     "session_id": "a".repeat(32),
                     "thread": "",
@@ -538,7 +575,11 @@ impl server::Handler for Peer {
                     }
                 }]
             })
-            .to_string()
+            .to_string();
+            return finish(session, channel, gzip_bytes(body.as_bytes()));
+        } else if command.contains(" resources") {
+            let body = json!(crate::resources::HostResources::default()).to_string();
+            return finish(session, channel, gzip_bytes(body.as_bytes()));
         } else if command.contains("notifications") {
             if let Some((status, value)) = lock(&self.notification_responses).pop_front() {
                 return finish_status(session, channel, status, value.to_string().into_bytes());

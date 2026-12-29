@@ -42,6 +42,7 @@ import {
   notificationFacts,
   reapOrphanedCodexOwners,
   sessionArchiveRelease,
+  type WorkspaceObservation,
 } from "../src/lifecycle";
 
 let root = "",
@@ -1673,5 +1674,92 @@ process.exit(0);
     ownerProc.kill("SIGTERM");
     tuiProc.kill("SIGTERM");
     await Promise.all([ownerProc.exited, tuiProc.exited]);
+  }
+});
+
+test("notificationFacts observes history creation and idle appends for non-UUID codex and claude IDs", async () => {
+  const prevCodexHome = process.env.CODEX_HOME;
+  const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CODEX_HOME = join(root, "non-uuid-codex");
+  process.env.CLAUDE_CONFIG_DIR = join(root, "non-uuid-claude");
+
+  try {
+    const codexRecord: SessionRecord = {
+      id: "7".repeat(32),
+      provider: "codex",
+      title: "Non-UUID Codex",
+      archived: false,
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: "owned-thread" },
+    };
+    const claudeRecord: SessionRecord = {
+      id: "8".repeat(32),
+      provider: "claude",
+      title: "Non-UUID Claude",
+      archived: false,
+      reference: { source: "kite:claude", agent: "claude", kind: "id", value: "claude-1" },
+    };
+    const records = [codexRecord, claudeRecord];
+
+    const observe = async (target: string) => {
+      const observation: WorkspaceObservation = {
+        records,
+        agents: [],
+        history: {},
+        historyTarget: target,
+      };
+      await notificationFacts("none", true, observation);
+      return observation;
+    };
+
+    // Pending before history files exist
+    expect((await observe(codexRecord.id)).history[codexRecord.id]).toBeUndefined();
+    expect((await observe(claudeRecord.id)).history[claudeRecord.id]).toBeUndefined();
+
+    // First write for both non-UUID sessions is immediately observed
+    const codexDir = privateDir(join(process.env.CODEX_HOME, "sessions", "2026", "12", "29"));
+    const codexFile = join(codexDir, "rollout-2026-12-29-owned-thread.jsonl");
+    writeFileSync(
+      codexFile,
+      '{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}\n',
+    );
+
+    const claudeDir = privateDir(join(process.env.CLAUDE_CONFIG_DIR, "projects", "demo"));
+    const claudeFile = join(claudeDir, "claude-1.jsonl");
+    writeFileSync(claudeFile, '{"type":"user","message":{"role":"user","content":"hello"}}\n');
+
+    const codexInitial = await observe(codexRecord.id);
+    expect(codexInitial.history[codexRecord.id]).toBeTruthy();
+    expect(codexInitial.historySource?.file.endsWith("rollout-2026-12-29-owned-thread.jsonl")).toBe(
+      true,
+    );
+
+    const claudeInitial = await observe(claudeRecord.id);
+    expect(claudeInitial.history[claudeRecord.id]).toBeTruthy();
+    expect(claudeInitial.historySource?.file.endsWith("/claude-1.jsonl")).toBe(true);
+
+    // Subsequent idle appends advance the observed history stamp
+    writeFileSync(
+      codexFile,
+      `${readFileSync(codexFile, "utf8")}{"type":"event_msg","payload":{"type":"agent_message","message":"done"}}\n`,
+    );
+    writeFileSync(
+      claudeFile,
+      `${readFileSync(claudeFile, "utf8")}{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"world"}]}}\n`,
+    );
+
+    const codexAppended = await observe(codexRecord.id);
+    expect(codexAppended.history[codexRecord.id]).toBeTruthy();
+    expect(codexAppended.history[codexRecord.id]).not.toBe(codexInitial.history[codexRecord.id]);
+
+    const claudeAppended = await observe(claudeRecord.id);
+    expect(claudeAppended.history[claudeRecord.id]).toBeTruthy();
+    expect(claudeAppended.history[claudeRecord.id]).not.toBe(
+      claudeInitial.history[claudeRecord.id],
+    );
+  } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
   }
 });

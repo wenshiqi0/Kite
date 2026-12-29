@@ -1219,16 +1219,13 @@ export async function notificationFacts(
     }
     if (reference?.agent === "codex" && (reference.kind === "id" || reference.kind === "path")) {
       try {
-        const resolved =
-          reference.kind === "id" && !UUID.test(reference.value)
-            ? null
-            : await resolveHistorySource({
-                provider: "codex",
-                kind: reference.kind,
-                value: reference.value,
-                includeArchived: forSessions,
-                allowNativeFallback: trackHistory && Boolean(observation),
-              });
+        const resolved = await resolveHistorySource({
+          provider: "codex",
+          kind: reference.kind,
+          value: reference.value,
+          includeArchived: forSessions,
+          allowNativeFallback: trackHistory && Boolean(observation),
+        });
         if (resolved) {
           observeHistory(resolved.file);
           if (agent && !resolved.native) {
@@ -1241,14 +1238,11 @@ export async function notificationFacts(
     }
     if (reference?.agent === "claude" && (reference.kind === "id" || reference.kind === "path")) {
       try {
-        const resolved =
-          reference.kind === "id" && !UUID.test(reference.value)
-            ? null
-            : await resolveHistorySource({
-                provider: "claude",
-                kind: reference.kind,
-                value: reference.value,
-              });
+        const resolved = await resolveHistorySource({
+          provider: "claude",
+          kind: reference.kind,
+          value: reference.value,
+        });
         if (resolved) {
           observeHistory(resolved.file);
           if (agent) {

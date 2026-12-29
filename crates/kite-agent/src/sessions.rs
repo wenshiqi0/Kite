@@ -286,7 +286,7 @@ impl CatalogCache {
     fn decode(&mut self, output: &[u8]) -> Result<Catalog, Error> {
         let Some(response) = output.strip_prefix(CATALOG_READ_HEADER) else {
             self.snapshot = None;
-            return Ok(serde_json::from_slice(output)?);
+            return Err(Error::Invalid("session catalog header"));
         };
         let mut parts = response.splitn(3, |byte| *byte == b'\n');
         let stamp = parts
@@ -312,6 +312,10 @@ impl CatalogCache {
                 now_ms,
                 ..snapshot.clone()
             });
+        }
+        if !body.starts_with(&[0x1f, 0x8b]) {
+            self.snapshot = None;
+            return Err(Error::Invalid("session catalog compression"));
         }
         let mut json = Vec::new();
         flate2::read::GzDecoder::new(body)
@@ -727,6 +731,24 @@ mod tests {
             format!(r#"{{"version":1,"revision":8,"sessions":{archived_records},"now_ms":300}}"#);
         let next = encode_catalog_frame(&next_json, &stamp_b, cache.stamp(), 300);
         assert_eq!(cache.decode(&next).unwrap().sessions, vec![archived]);
+    }
+
+    #[test]
+    fn catalog_cache_rejects_unframed_and_uncompressed_responses() {
+        let bare = br#"{"version":1,"revision":1,"now_ms":100,"sessions":[]}"#;
+        assert!(matches!(
+            CatalogCache::default().decode(bare),
+            Err(Error::Invalid("session catalog header"))
+        ));
+
+        let uncompressed_frame = format!(
+            "kite-catalog-v1\n{}\n100\n{{\"version\":1,\"revision\":1,\"now_ms\":100,\"sessions\":[]}}",
+            "a".repeat(64)
+        );
+        assert!(matches!(
+            CatalogCache::default().decode(uncompressed_frame.as_bytes()),
+            Err(Error::Invalid("session catalog compression"))
+        ));
     }
 
     #[test]

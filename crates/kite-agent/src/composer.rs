@@ -69,28 +69,32 @@ pub fn helper_command(args: &str) -> String {
     format!("\"$HOME/.local/bin/kite-node\" backend {args}")
 }
 
-/// Execute a host JSON command that natively returns gzip-compressed or plain JSON.
-pub async fn read_compressed_json(
-    ssh: &Session,
-    command: &str,
-    limit: usize,
-) -> Result<Vec<u8>, Error> {
+fn decode_compressed_json(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     use std::io::Read;
-    let output = ssh.exec(command, &[]).await?;
-    if output.exit_status != Some(0) || output.stdout.len() > limit {
+    if bytes.len() > limit || !bytes.starts_with(&[0x1f, 0x8b]) {
         return Err(Error::Invalid("host JSON response"));
     }
-    if !output.stdout.starts_with(&[0x1f, 0x8b]) {
-        return Ok(output.stdout);
-    }
     let mut data = Vec::new();
-    flate2::read::GzDecoder::new(output.stdout.as_slice())
+    flate2::read::GzDecoder::new(bytes)
         .take(limit as u64 + 1)
         .read_to_end(&mut data)?;
     if data.len() > limit {
         return Err(Error::Invalid("host JSON response too large"));
     }
     Ok(data)
+}
+
+/// Execute a host JSON command that natively returns gzip-compressed JSON.
+pub async fn read_compressed_json(
+    ssh: &Session,
+    command: &str,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
+    let output = ssh.exec(command, &[]).await?;
+    if output.exit_status != Some(0) {
+        return Err(Error::Invalid("host JSON response"));
+    }
+    decode_compressed_json(&output.stdout, limit)
 }
 
 /// Require the matching live host node; the desktop installation owns the adapter.
@@ -2619,6 +2623,29 @@ fn asynchronous_answers_steer_the_current_turn_and_start_only_after_completion()
         )
         .is_err()
     );
+}
+
+#[test]
+fn compressed_json_decoder_requires_gzip_and_enforces_limit() {
+    use std::io::Write;
+    assert!(matches!(
+        decode_compressed_json(br#"{"facts":[]}"#, 1024),
+        Err(Error::Invalid("host JSON response"))
+    ));
+
+    let payload = br#"{"facts":[]}"#;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(payload).unwrap();
+    let compressed = encoder.finish().unwrap();
+    assert_eq!(decode_compressed_json(&compressed, 1024).unwrap(), payload);
+
+    let mut huge = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    huge.write_all(&[b'a'; 128]).unwrap();
+    let compressed_huge = huge.finish().unwrap();
+    assert!(matches!(
+        decode_compressed_json(&compressed_huge, 64),
+        Err(Error::Invalid("host JSON response too large"))
+    ));
 }
 
 /// Native DSH plugin, bundled from strictly checked TypeScript.
