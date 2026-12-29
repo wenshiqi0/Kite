@@ -59,6 +59,7 @@ import {
   catalogRead,
   catalogRoot,
   catalogUnlocked,
+  normalizedSessionTitle,
   registryKey,
   saveCatalogUnlocked,
   sessionLock,
@@ -854,7 +855,7 @@ function replaceManagedTerminalControl(
 
 function claudeSessionState(file: string): {
   controls: string;
-  title?: string;
+  title?: string | undefined;
   interaction?: DelegatedInteraction;
 } {
   const fd = openSync(file, "r");
@@ -875,8 +876,7 @@ function claudeSessionState(file: string): {
     closeSync(fd);
   }
   const pending = new Map<string, { id: string; questions: ObjectValue[] }>();
-  let aiTitle = "",
-    customTitle = "";
+  let title: string | undefined;
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
     let row: ObjectValue;
@@ -885,8 +885,9 @@ function claudeSessionState(file: string): {
     } catch {
       continue;
     }
-    if (row.type === "ai-title") aiTitle = optionalString(row.aiTitle);
-    if (row.type === "custom-title") customTitle = optionalString(row.customTitle);
+    // Keep scanning for questions, but freeze the first valid title in file order.
+    if (row.type === "ai-title") title ??= normalizedSessionTitle(row.aiTitle);
+    if (row.type === "custom-title") title ??= normalizedSessionTitle(row.customTitle);
     if (row.type === "assistant") {
       const msg = row.message && typeof row.message === "object" ? object(row.message) : undefined;
       const content = Array.isArray(msg?.content) ? msg.content : [];
@@ -955,7 +956,6 @@ function claudeSessionState(file: string): {
       }
     }
   }
-  const title = customTitle || aiTitle;
   if (!pending.size) return { controls: "", title };
   const rows = [...pending.values()];
   const controls = `${rows

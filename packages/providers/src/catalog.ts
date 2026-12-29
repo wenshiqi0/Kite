@@ -228,6 +228,12 @@ export async function noteSession(id: string, input: unknown) {
   });
 }
 
+export function normalizedSessionTitle(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  const title = value.trim();
+  return /^[^\p{Cc}\p{Zl}\p{Zp}]{1,48}$/u.test(title) ? title : undefined;
+}
+
 /** A title is local catalog metadata. A late suggestion must never change a
  * named, archived, deleted or rebound session, or reorder it by activity. */
 export async function acceptSessionTitle(
@@ -235,8 +241,8 @@ export async function acceptSessionTitle(
   reference: NonNullable<SessionRecord["reference"]>,
   suggestion: string,
 ): Promise<boolean> {
-  const title = suggestion.trim();
-  if (!title || [...title].length > 48 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(title)) return false;
+  const title = normalizedSessionTitle(suggestion);
+  if (!title) return false;
   return locked(join(catalogRoot(), "sessions.lock"), () => {
     const catalog = catalogUnlocked();
     const record = catalog.sessions.find((row) => row.id === id);

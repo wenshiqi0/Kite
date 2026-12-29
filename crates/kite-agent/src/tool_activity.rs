@@ -98,16 +98,18 @@ impl Tool {
     }
 
     fn purpose(&self, args: &Value) -> String {
-        // An MCP description or title may be the contents of a ticket or document.
-        let allow_description = self.mcp_action().is_none() && !self.name.starts_with("mcp__");
-        let script = matches!(self.name.as_str(), "exec" | "functions.exec" | "js");
-        let browser = self.name.contains("cua_repl") || self.name == "js";
+        // Only a known tool contract makes an overloaded field activity metadata.
+        // TaskCreate.description, for instance, is the actual task body.
+        let name = self.name.as_str();
+        let shell =
+            matches!(name, "Bash" | "exec_command") || (name == "exec" && command(args).is_some());
+        let script = matches!(name, "exec" | "functions.exec");
+        let browser = matches!(name, "mcp__cua_repl__js" | "mcp__cua_repl.js");
         let cmd = command(args).and_then(|cmd| cmd.trim().lines().next());
         [
             args["toolSummary"].as_str(),
             args["tool_summary"].as_str(),
-            args["description"].as_str().filter(|_| allow_description),
-            args["Description"].as_str().filter(|_| allow_description),
+            args["description"].as_str().filter(|_| shell),
             if script {
                 script_purpose(self.script(args))
             } else {
@@ -251,6 +253,31 @@ mod tests {
                 .count(),
             120
         );
+    }
+
+    #[test]
+    fn business_fields_are_not_activity_metadata() {
+        let payload = json!({"subject":"跟进","description":"客户要求周五前提供内部报价","Description":"内部报价","title":"内部事项"});
+        for name in [
+            "TaskCreate",
+            "TaskUpdate",
+            "CreateIssue",
+            "js",
+            "other_cua_repl",
+            "mcp__cua_repl__create",
+            "mcp__other__Bash",
+        ] {
+            assert!(call(name, &payload).activity().summary.is_empty(), "{name}");
+        }
+        for text in ["内部报价".to_owned(), "内部报价".repeat(500)] {
+            let message = json!({"type":"assistant","uuid":"a","message":{"content":[{
+                "type":"tool_use","id":"t","name":"TaskCreate","input":{"subject":"跟进","description":text}
+            }]}});
+            let items = crate::parse_history("claude", message.to_string().as_bytes());
+            let tool = items.iter().find_map(|item| item.tool()).unwrap();
+            assert!(tool.activity().summary.is_empty());
+            assert!(tool.arguments.contains(&text));
+        }
     }
 
     #[test]

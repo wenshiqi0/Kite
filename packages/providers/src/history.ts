@@ -583,16 +583,26 @@ function previewArguments(original: string, name: string): ObjectValue {
     "command",
     "cmd",
     "CommandLine",
-    "description",
-    "Description",
   ]) {
     const value = optionalString(args[field]);
     if (value) preview[field] = firstLinePreview(value);
   }
-  if ((name.includes("cua_repl") || name === "js") && typeof args.title === "string") {
+  // Match the same exact activity contracts as kite-agent's tool_activity.
+  const shell =
+    name === "Bash" ||
+    name === "exec_command" ||
+    (name === "exec" &&
+      [args.cmd, args.command, args.CommandLine].some((v) => typeof v === "string"));
+  if (shell && typeof args.description === "string") {
+    preview.description = firstLinePreview(args.description);
+  }
+  if (
+    (name === "mcp__cua_repl__js" || name === "mcp__cua_repl.js") &&
+    typeof args.title === "string"
+  ) {
     preview.title = firstLinePreview(args.title);
   }
-  if (["exec", "functions.exec", "js"].includes(name)) {
+  if (name === "exec" || name === "functions.exec") {
     // Preserve the purpose line even when a Codex execution directive has to
     // occupy the first line of the script. The original stays in the attachment.
     const code = optionalString(args.code) || optionalString(args.text) || original;

@@ -888,6 +888,52 @@ esac
   }
 });
 
+test("Claude accepts the first valid title in a batch across ai-title and custom-title", async () => {
+  const previous = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = join(root, "claude-titles");
+  try {
+    const dir = privateDir(join(process.env.CLAUDE_CONFIG_DIR, "projects", "demo"));
+    const ai = (aiTitle: unknown) => ({ type: "ai-title", aiTitle });
+    const custom = (customTitle: unknown) => ({ type: "custom-title", customTitle });
+    const long = "x".repeat(49);
+    const batches = [
+      [ai("First"), ai("Second")],
+      [ai("First"), ai(long)],
+      [ai("First"), custom("Second")],
+      [custom("First"), ai("Second"), custom(long)],
+      [custom(" "), ai(42), ai("two\nlines"), custom(long), ai(" First "), custom("Second")],
+      [ai(long), custom("bad\u2028title"), custom("First")],
+    ];
+    const records = batches.map((rows, index): SessionRecord => {
+      const path = join(dir, `${index}.jsonl`);
+      writeFileSync(path, rows.map((row) => JSON.stringify(row)).join("\n"));
+      return {
+        id: String(index + 1).repeat(32),
+        provider: "claude",
+        title: "provisional",
+        automatic_title: true,
+        reference: { source: "kite:claude", agent: "claude", kind: "path", value: path },
+      };
+    });
+    await catalogWrite({ revision: 0, sessions: records });
+    for (const record of records) {
+      await notificationFacts("none", true, {
+        records: [record],
+        agents: [],
+        history: {},
+        historyTarget: record.id,
+      });
+    }
+    const saved = await catalogRead();
+    expect(saved.sessions).toHaveLength(batches.length);
+    for (const record of saved.sessions)
+      expect(record).toMatchObject({ title: "First", automatic_title: false });
+  } finally {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = previous;
+  }
+});
+
 test("notificationFacts covers codex, antigravity, ply, dsh, and claude with accurate terminal/approval/question facts", async () => {
   const prevCodexHome = process.env.CODEX_HOME;
   const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;

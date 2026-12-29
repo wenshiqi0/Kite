@@ -188,6 +188,45 @@ describe("append-safe complete history projection", () => {
     expect(uploadedFile(string(detail.id), string(detail.name)).toString()).toBe(payload.arguments);
   });
 
+  test("deferred business descriptions and titles are preserved only in details", async () => {
+    const input = {
+      subject: "跟进",
+      description: "内部报价".repeat(500),
+      Description: "private",
+      title: "private",
+    };
+    for (const name of [
+      "TaskCreate",
+      "TaskUpdate",
+      "js",
+      "other_cua_repl",
+      "mcp__cua_repl__create",
+      "mcp__other__Bash",
+      "mcp__cua_repl__js",
+    ]) {
+      const file = join(home, `${name}.jsonl`);
+      const block = { type: "tool_use", id: "t", name, input };
+      const record = { type: "assistant", message: { content: [block] } };
+      writeFileSync(file, `${JSON.stringify(record)}\n`);
+      const page = await historyProjection(
+        file,
+        undefined,
+        undefined,
+        "claude",
+        "latest",
+        "",
+        true,
+      );
+      const message = object(object(parse(string(projection(page).rows[1]))).message);
+      const tool = object(Array.isArray(message.content) && message.content[0]);
+      expect(tool.input).toEqual(name === "mcp__cua_repl__js" ? { title: input.title } : {});
+      const detail = object(tool._kite_arguments_file);
+      expect(uploadedFile(string(detail.id), string(detail.name)).toString()).toBe(
+        JSON.stringify(input, null, 2),
+      );
+    }
+  });
+
   test("retains failed terminal records in display pages and only their outcome in controls", async () => {
     const file = join(home, "failed-turn.jsonl");
     const error = {
